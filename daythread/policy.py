@@ -54,8 +54,8 @@ def decide(conn: sqlite3.Connection, risk: str) -> str:
 # --- Capability policy rules (slice a of #50) -------------------------------
 #
 # Precedence contract, in this exact order: collect enabled matching rules -> deny
-# wins -> highest specificity (dimensions constrained to something other than `*`) ->
-# highest priority -> lexicographically smallest rule id.
+# wins -> highest specificity (pinned units: literal characters and narrow classes;
+# see `_pinned_units`) -> highest priority -> lexicographically smallest rule id.
 #
 # Rules are glob-only (`fnmatch`, no regex). Legacy `policy.<risk>` settings compile
 # to `legacy.<risk>` at priority -1000 with `match={"risk": risk}`, so a legacy-only
@@ -241,35 +241,89 @@ def _matches(rule: Rule, request: Request) -> bool:
     return True
 
 
-def _is_broad_pattern(pattern: str) -> bool:
-    """True when an unescaped * or ? appears outside a bracketed class.
+# A bracket class counts as one pinned unit only when it names at most this many
+# characters: such a class is nearly a literal, while a range or a negated set is a
+# search space. Two is the smallest width that keeps `[mn]` specific.
+NARROW_CLASS_WIDTH = 2
 
-    A bracket class consumes exactly one character, so `[a-z]*` is broad while
-    `[*]`, `[.]` and `[a-z]` are not. This is a classifier, not a second glob
-    parser: malformed classes are still rejected by validation.
+
+def _class_end(pattern: str, start: int) -> int:
+    """Index of the `]` closing the class opened at `start`, or -1 when unclosed."""
+    index = start + 1
+    if index < len(pattern) and pattern[index] == "!":
+        index += 1
+    if index < len(pattern) and pattern[index] == "]":
+        index += 1
+    while index < len(pattern) and pattern[index] != "]":
+        index += 1
+    return index if index < len(pattern) else -1
+
+
+def _class_width(body: str) -> Optional[int]:
+    """Characters this class body can match, or None when negated or malformed."""
+    if body.startswith("!"):
+        return None
+    width = 0
+    index = 0
+    while index < len(body):
+        if index + 2 < len(body) and body[index + 1] == "-":
+            low, high = ord(body[index]), ord(body[index + 2])
+            if high < low:
+                return None
+            width += high - low + 1
+            index += 3
+        else:
+            width += 1
+            index += 1
+    return width
+
+
+def _pinned_units(pattern: str) -> Tuple[int, int]:
+    """(pinned units, pinned prefix length) for one glob pattern.
+
+    A unit is pinned when it narrows a match to one literal character or to a narrow
+    class; `*`, `?`, wide classes and negated classes pin nothing. Specificity is
+    graded, not classified: `mail.send` pins 9 units, `mail.*` pins 5, `*` pins 0,
+    and `[a-z]` pins nothing per position, so a run of wide classes pins nothing
+    even though it is long and contains no wildcard.
     """
-    in_class = False
-    escaped = False
-    for character in pattern:
-        if escaped:
-            escaped = False
-            continue
-        if character == "\\":
-            escaped = True
-            continue
-        if in_class:
-            if character == "]":
-                in_class = False
-            continue
-        if character == "[":
-            in_class = True
+    total = 0
+    prefix = 0
+    open_prefix = True
+    index = 0
+    while index < len(pattern):
+        character = pattern[index]
+        if character == "\\" and index + 1 < len(pattern):
+            index += 2
+            total += 1
+        elif character == "[":
+            end = _class_end(pattern, index)
+            if end < 0:
+                # Validation rejects unbalanced classes; count the bracket literally.
+                index += 1
+                total += 1
+            else:
+                width = _class_width(pattern[index + 1:end])
+                index = end + 1
+                if width is not None and width <= NARROW_CLASS_WIDTH:
+                    total += 1
+                else:
+                    open_prefix = False
+                    continue
         elif character in "*?":
-            return True
-    return False
+            index += 1
+            open_prefix = False
+            continue
+        else:
+            index += 1
+            total += 1
+        if open_prefix:
+            prefix += 1
+    return total, prefix
 
 
 def rule_specificity(rule: Rule) -> int:
-    return sum(1 for pattern in rule.match.values() if not _is_broad_pattern(pattern))
+    return sum(_pinned_units(pattern)[0] for pattern in rule.match.values())
 
 
 def _order_key(rule: Rule) -> Tuple[int, int, str]:
@@ -305,6 +359,12 @@ def compile_legacy(values: Mapping[str, str]) -> Tuple[Rule, ...]:
 def _explicit_destructive(rule: Rule) -> bool:
     pattern = rule.match.get("risk")
     if pattern is None or not fnmatch.fnmatchcase("destructive", pattern):
+        return False
+    # Consent is decided by constraint, not by finite-domain coincidence: the pattern
+    # must pin a prefix. `d*` pins "d", `*e` pins nothing before its wildcard, and a
+    # run of wide classes pins nothing even though it matches only `destructive`
+    # among the tiers.
+    if not _pinned_units(pattern)[1]:
         return False
     # An explicit destructive rule must not also select another risk tier.
     return not any(

@@ -63,7 +63,8 @@ class PolicyRuleTest(unittest.TestCase):
         result = policy.evaluate(rules, self._request())
         self.assertEqual(result.decision, "ask")
         self.assertEqual(result.rule_id, "narrow.ask")
-        self.assertEqual(result.specificity, 2)
+        # Graded units: "mail.send" pins 9 characters, "external" pins 8.
+        self.assertEqual(result.specificity, 17)
 
     def test_priority_breaks_specificity_ties(self):
         rules = self._rules(
@@ -156,7 +157,7 @@ class PolicyRuleTest(unittest.TestCase):
     def test_double_star_does_not_outrank_a_concrete_pattern(self):
         star = policy.Rule(id="a.dstar", decision="ask", match={"capability": "**"})
         concrete = policy.Rule(id="b.concrete", decision="ask", match={"capability": "mail.send"})
-        self.assertEqual((policy.rule_specificity(star), policy.rule_specificity(concrete)), (0, 1))
+        self.assertEqual((policy.rule_specificity(star), policy.rule_specificity(concrete)), (0, 9))
         self.assertEqual(policy.evaluate([star, concrete], self._request()).rule_id, "b.concrete")
 
     def test_patterns_matching_other_tiers_are_not_explicit_destructive(self):
@@ -227,14 +228,24 @@ class PolicyRuleTest(unittest.TestCase):
         )
 
     def test_specificity_classifier_table(self):
-        broad = ("*", "**", "***", "?*", "**?", "*?", "*e", "[a-z]*", "[!x]*", "d*")
-        specific = ("[*]", "[.]", "[a-z]", "mail.send")
-        for pattern in broad:
+        unpinned = ("*", "**", "***", "?*", "**?", "*?", "[a-z]*", "[!x]*",
+                    "[a-z]", "[a-z]" * 11, "[mno]")
+        counted = {
+            "*e": 1,
+            "d*": 1,
+            "[*]": 1,
+            "[.]": 1,
+            "[mn]": 1,
+            "[a-z][a-z][a-z][a-z].[a-z][a-z][a-z][a-z]": 1,
+            "mail.*": 5,
+            "mail.send": 9,
+        }
+        for pattern in unpinned:
             rule = policy.Rule(id="p", decision="ask", match={"capability": pattern})
             self.assertEqual(policy.rule_specificity(rule), 0, pattern)
-        for pattern in specific:
+        for pattern, expected in counted.items():
             rule = policy.Rule(id="p", decision="ask", match={"capability": pattern})
-            self.assertEqual(policy.rule_specificity(rule), 1, pattern)
+            self.assertEqual(policy.rule_specificity(rule), expected, pattern)
 
     def test_question_star_does_not_score_specificity(self):
         star = policy.Rule(id="a.qstar", decision="allow", priority=10,
@@ -265,6 +276,76 @@ class PolicyRuleTest(unittest.TestCase):
     def test_star_class_pattern_stays_specific(self):
         rule = policy.Rule(id="s", decision="ask", match={"capability": "[*]"})
         self.assertEqual(policy.rule_specificity(rule), 1)
+
+    def test_specificity_is_graded_by_pinned_units(self):
+        def specificity(pattern):
+            rule = policy.Rule(id="p", decision="ask", match={"capability": pattern})
+            return policy.rule_specificity(rule)
+
+        self.assertEqual(specificity("mail.*"), 5)
+        self.assertEqual(specificity("mail.send"), 9)
+        self.assertGreater(specificity("mail.*"), specificity("*"))
+        self.assertGreater(specificity("mail.send"), specificity("mail.*"))
+        # A run of wide classes pins nothing per position, so it sits at the bottom
+        # even though it contains no wildcard at all.
+        self.assertEqual(specificity("[a-z]" * 11), 0)
+
+    def test_positional_class_pattern_does_not_outrank_a_concrete_rule(self):
+        wide = "[a-z][a-z][a-z][a-z].[a-z][a-z][a-z][a-z]"
+        self.assertTrue(policy.fnmatch.fnmatchcase("mail.send", wide))
+        broad = policy.Rule(id="a.broad", decision="allow", priority=999,
+                            match={"capability": wide})
+        concrete = policy.Rule(id="b.concrete", decision="ask",
+                               match={"capability": "mail.send"})
+        self.assertEqual(policy.rule_specificity(broad), 1)
+        self.assertEqual(
+            policy.evaluate([broad, concrete], self._request()).rule_id, "b.concrete"
+        )
+        result = policy.evaluate([broad, concrete], self._request())
+        self.assertEqual(result.decision, "ask")
+
+    def test_narrower_glob_outranks_a_bare_star(self):
+        prefix = policy.Rule(id="a.prefix", decision="allow", priority=999,
+                             match={"capability": "mail.*"})
+        concrete = policy.Rule(id="b.concrete", decision="ask",
+                               match={"capability": "mail.send"})
+        everything = policy.Rule(id="a.all", decision="allow", priority=999,
+                                 match={"capability": "*"})
+        self.assertEqual(
+            policy.evaluate([prefix, concrete], self._request()).rule_id, "b.concrete"
+        )
+        self.assertEqual(
+            policy.evaluate([everything, prefix], self._request()).rule_id, "a.prefix"
+        )
+
+    def test_narrow_class_width_boundary(self):
+        self.assertEqual(policy.NARROW_CLASS_WIDTH, 2)
+        narrow = policy.Rule(id="narrow", decision="ask", match={"capability": "[mn]"})
+        wide = policy.Rule(id="wide", decision="ask", match={"capability": "[mno]"})
+        self.assertEqual(policy.rule_specificity(narrow), 1)
+        self.assertEqual(policy.rule_specificity(wide), 0)
+
+    def test_positional_class_run_is_not_destructive_consent(self):
+        pattern = "[a-z]" * 11
+        # The finite tier set cannot tell this apart from consent: among RISKS only
+        # `destructive` matches. Constraint can, and constraint decides.
+        self.assertEqual(
+            [risk for risk in policy.RISKS if policy.fnmatch.fnmatchcase(risk, pattern)],
+            ["destructive"],
+        )
+        rules = self._rules(
+            {"id": "allow.all", "decision": "allow", "priority": 999,
+             "match": {"risk": pattern}}
+        )
+        self.assertEqual(
+            policy.evaluate(rules, self._request(risk="destructive")).decision, "ask"
+        )
+        narrow = self._rules(
+            {"id": "allow.d", "decision": "allow", "match": {"risk": "[d]*"}}
+        )
+        self.assertEqual(
+            policy.evaluate(narrow, self._request(risk="destructive")).decision, "allow"
+        )
 
     def test_allow_with_no_risk_fails_closed(self):
         rules = self._rules(
