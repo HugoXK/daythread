@@ -426,10 +426,13 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
   callback, encrypted tokens, and refresh-on-expiry. Client secrets come from
   `env:` or `secret:` references, never the command line. Google, Microsoft 365,
   Feishu, and Lark are supported.
-- **Network egress**: every outbound HTTP(S) call goes through one guard; the address
-  policy is deny-by-default, and `net.allow_private=1` / `net.allow_hosts` are the
-  explicit opt-in for LAN connectors. It does **not** open link-local metadata
-  (`169.254.169.254`) or carrier-grade NAT (`100.64.0.0/10`), which stay denied.
+- **Network egress**: calls made through `daythread.net` use one guard whose address
+  policy is deny-by-default; `net.allow_private=1` / `net.allow_hosts` are the explicit
+  opt-in for LAN connectors, and link-local metadata (`169.254.169.254`) and
+  carrier-grade NAT (`100.64.0.0/10`) stay denied even then. The remaining direct
+  `urlopen` call sites (`models.py`, `oauth.py`, `sync.py`, `connectors.py`) are
+  migrated to the guard in `#142 (c)`; until that lands this bullet describes the
+  guard, not every call in the tree.
 - **Model egress**: `model.egress=local_only` rejects non-local providers;
   retries use bounded exponential backoff; streaming is opt-in.
 - **Webhooks**: generic HMAC-SHA256, Microsoft `clientState` + validation
