@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import platform
+import random
 import statistics
 import subprocess
 import sys
@@ -321,12 +324,13 @@ def _seed_scenario(conn, home: Path, seed: Dict[str, Any], source: str) -> None:
     conn.commit()
 
 
-def _scenario_child(scenario_path: str, home: str, probe: str = "") -> int:
+def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = "0") -> int:
     """Subprocess entry point: guard, seed, execute, assert; never a traceback."""
     home_path = Path(home).resolve()
     record: Dict[str, Any] = {"name": None, "pass": False, "error": None, "ms": None, "home": str(home_path)}
     started = time.perf_counter()
     try:
+        random.seed(int(seed))
         _install_scenario_guards(home_path)
         if probe == "path":
             Path("/etc/passwd").read_text(encoding="utf-8", errors="ignore")
@@ -368,7 +372,7 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "") -> int:
 
 
 def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optional[int] = None,
-                 python: Optional[str] = None) -> Dict[str, Any]:
+                 python: Optional[str] = None, seed: int = 0) -> Dict[str, Any]:
     """Run one scenario in its own process and temp home. Never raises."""
     if isinstance(scenario, dict):
         _validate_scenario(scenario, str(scenario.get("_source") or "scenario"))
@@ -385,7 +389,8 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
     root = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = root + ((os.pathsep + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
     entry = "import sys; from daythread.bench import _scenario_child; sys.exit(_scenario_child(*sys.argv[1:]))"
-    command = [python or sys.executable, "-c", entry, str(scenario_file), str(home_dir), probe or ""]
+    command = [python or sys.executable, "-c", entry, str(scenario_file), str(home_dir),
+               probe or "", str(int(seed))]
     record = {"name": data["name"], "pass": False, "error": None, "ms": None, "returncode": None,
               "stderr": "", "home": str(home_dir)}
     started = time.perf_counter()
@@ -422,3 +427,95 @@ def run_suite(suite: str, root: Optional[Path] = None, probe: Optional[str] = No
     scenarios = load_scenarios(suite, root=root)
     results = [run_scenario(item, probe=probe, python=python) for item in scenarios]
     return {"suite": suite, "scenarios": results, "pass": all(item["pass"] for item in results)}
+
+# Bench v1 slice b (#49): deterministic runner and normalized summary.
+SUMMARY_FORMAT = "daythread.bench.summary.v1"
+SUMMARY_VERSION = 1
+TIMING_KEYS = ("durations_ms", "p50_ms", "p95_ms", "p99_ms", "mean_ms", "max_ms")
+
+
+def _percentile(samples: List[float], q: float) -> float:
+    """Nearest-rank percentile: p50 of 1..100 is 50, p99 is 99."""
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    rank = max(1, int(math.ceil((q / 100.0) * len(ordered))))
+    return round(float(ordered[rank - 1]), 3)
+
+
+def environment_fingerprint() -> Dict[str, Any]:
+    return {
+        "python": "{}.{}.{}".format(*sys.version_info[:3]),
+        "platform": "{}-{}".format(sys.platform, platform.machine()),
+        "cpu_count": os.cpu_count() or 0,
+    }
+
+
+def _git_sha(root: Path) -> Dict[str, Any]:
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"sha": None, "reason": "git unavailable: {}".format(type(exc).__name__)}
+    sha = (proc.stdout or "").strip()
+    if proc.returncode != 0 or len(sha) != 40:
+        return {"sha": None, "reason": "not a git checkout (exit {})".format(proc.returncode)}
+    return {"sha": sha}
+
+
+def deterministic_projection(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Canonical view for byte-equality: timestamps and timing samples stripped."""
+    def _strip(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {key: _strip(value) for key, value in sorted(node.items())
+                    if key not in TIMING_KEYS and key != "generated_at"}
+        if isinstance(node, list):
+            return [_strip(item) for item in node]
+        return node
+
+    return _strip(summary)
+
+
+def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
+              root: Optional[Path] = None, python: Optional[str] = None) -> Dict[str, Any]:
+    """Repeat each scenario after warmup and summarise durations and errors."""
+    scenarios = load_scenarios(suite, root=root)
+    seed, repeat, warmup = int(seed), max(int(repeat), 1), max(int(warmup), 0)
+    records: List[Dict[str, Any]] = []
+    samples: List[float] = []
+    total_errors = 0
+    for data in scenarios:
+        for _ in range(warmup):
+            run_scenario(data, seed=seed, python=python)
+        durations: List[float] = []
+        errors = 0
+        for _ in range(repeat):
+            record = run_scenario(data, seed=seed, python=python)
+            durations.append(float(record.get("ms") or 0.0))
+            errors += 0 if record.get("pass") else 1
+        samples.extend(durations)
+        total_errors += errors
+        records.append({
+            "name": data["name"], "suite": data["suite"], "runs": repeat,
+            "errors": errors, "error_rate": round(errors / repeat, 6),
+            "durations_ms": [round(item, 3) for item in durations],
+            "p50_ms": _percentile(durations, 50), "p95_ms": _percentile(durations, 95),
+            "p99_ms": _percentile(durations, 99), "pass": errors == 0,
+        })
+    repo_root = Path(root) if root is not None else SCENARIO_ROOT.parent.parent
+    runs = len(samples)
+    summary = {
+        "format": SUMMARY_FORMAT, "version": SUMMARY_VERSION,
+        "seed": seed, "repeat": repeat, "warmup": warmup, "suite": suite,
+        "environment": environment_fingerprint(), "git": _git_sha(repo_root),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "scenarios": records,
+        "suite_metrics": {
+            "runs": runs, "errors": total_errors,
+            "error_rate": round(total_errors / runs, 6) if runs else 0.0,
+            "p50_ms": _percentile(samples, 50), "p95_ms": _percentile(samples, 95),
+            "p99_ms": _percentile(samples, 99),
+        },
+        "pass": all(item["pass"] for item in records),
+    }
+    return summary
