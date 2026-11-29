@@ -1,8 +1,11 @@
-"""Central network egress guard: URL validation and address policy.
+"""Central network egress guard: the policy question and the socket half.
 
-Every outbound HTTP(S) request in Daythread goes through this module. This half
-answers one question before a socket is opened: *may this request be made?*
-Policy is deny-by-default:
+Every outbound HTTP(S) request in Daythread goes through this module. It answers
+two questions, not one: *may this request be made?* (below), and *does the socket
+carry exactly what policy approved?* — the connection is dialled to the vetted IP
+with the original hostname kept for SNI, every hop is re-resolved and re-vetted,
+and per-hop limits bound the body, the headers and the redirect chain, with
+``status >= 400`` mapped to ``urllib.error.HTTPError``. Policy is deny-by-default:
 
 * only ``http``/``https``, no URL credentials, bounded URL length;
 * the hostname is resolved once per hop and **every** returned address must be
@@ -16,12 +19,19 @@ Policy is deny-by-default:
 from __future__ import annotations
 
 import contextlib
+import http.client
+import io
 import ipaddress
+import json
 import socket
 import sqlite3
+import ssl
+import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .db import get_setting
@@ -32,6 +42,8 @@ DEFAULT_MAX_HEADER_BYTES = 64 * 1024
 DEFAULT_MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT = 30.0
 MAX_URL_LENGTH = 8192
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+SENSITIVE_HEADERS = ("authorization", "cookie", "proxy-authorization")
 
 _DENIED: Dict[str, int] = {}
 _DENIED_TOTAL = 0
@@ -294,3 +306,256 @@ def vet_addresses(host: str, addresses: Iterable[str], policy: EgressPolicy) -> 
             )
         vetted.append(str(parsed))
     return tuple(vetted)
+
+
+@dataclass
+class Response:
+    status: int
+    headers: Dict[str, str]
+    body: bytes
+    url: str
+
+    def read(self) -> bytes:
+        return self.body
+
+    def json(self) -> Any:
+        return json.loads(self.body.decode("utf-8"))
+
+    def close(self) -> None:
+        return None
+
+
+class StreamResponse:
+    def __init__(self, connection, response, headers, url, max_bytes, timeout):
+        self._connection = connection
+        self._response = response
+        self.status = response.status
+        self.headers = headers
+        self.url = url
+        self._max_bytes = max_bytes
+        self._timeout = timeout
+        self._read = 0
+
+    def __iter__(self) -> Iterator[bytes]:
+        deadline = time.monotonic() + self._timeout
+        while True:
+            if time.monotonic() > deadline:
+                self.close()
+                raise _deny(
+                    "timeout",
+                    "response exceeded the {}s egress timeout".format(self._timeout),
+                )
+            line = self._response.readline()
+            if not line:
+                break
+            self._read += len(line)
+            if self._read > self._max_bytes:
+                self.close()
+                raise _deny(
+                    "response_too_large",
+                    "response exceeded {} bytes".format(self._max_bytes),
+                )
+            yield line
+
+    def close(self) -> None:
+        try:
+            self._response.close()
+        finally:
+            self._connection.close()
+
+    def __enter__(self) -> "StreamResponse":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port, ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = ip
+
+    def connect(self) -> None:  # pragma: no cover - exercised by local servers
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout, self.source_address
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port, ip, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._pinned_ip = ip
+
+    def connect(self) -> None:  # pragma: no cover - exercised by local TLS servers
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout, self.source_address
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _headers_from(response, policy: EgressPolicy) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    total = 0
+    for key, value in response.getheaders():
+        total += len(key) + len(value) + 4
+        if total > policy.max_header_bytes:
+            raise _deny(
+                "headers_too_large",
+                "response headers exceeded {} bytes".format(policy.max_header_bytes),
+            )
+        headers[key] = value
+    return headers
+
+
+def _request_parts(request: Any) -> Tuple[str, str, Optional[bytes], Dict[str, str]]:
+    if isinstance(request, urllib.request.Request):
+        headers = {key: value for key, value in request.header_items()}
+        return request.get_method(), request.full_url, request.data, headers
+    return "GET", str(request), None, {}
+
+
+def _origin(target: Target) -> Tuple[str, str, int]:
+    return target.scheme, target.host, target.port
+
+
+def _read_body(response, policy: EgressPolicy, deadline: float) -> bytes:
+    length = response.getheader("Content-Length")
+    if length is not None:
+        try:
+            if int(length) > policy.max_bytes:
+                raise _deny(
+                    "response_too_large",
+                    "response Content-Length {} exceeds {} bytes".format(
+                        length, policy.max_bytes
+                    ),
+                )
+        except ValueError:
+            pass
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise _deny(
+                "timeout", "response exceeded the {}s egress timeout".format(policy.timeout)
+            )
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > policy.max_bytes:
+            raise _deny(
+                "response_too_large", "response exceeded {} bytes".format(policy.max_bytes)
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _single_hop(method, target, headers, body, policy, *, stream):
+    addresses = _resolve(target.host, target.port)
+    vetted = vet_addresses(target.host, addresses, policy)
+    if target.scheme == "https":
+        connection: http.client.HTTPConnection = _PinnedHTTPSConnection(
+            target.host, target.port, vetted[0], policy.timeout, ssl.create_default_context()
+        )
+    else:
+        connection = _PinnedHTTPConnection(target.host, target.port, vetted[0], policy.timeout)
+    try:
+        connection.putrequest(method, target.path, skip_accept_encoding=True)
+        connection.putheader("Accept-Encoding", "identity")
+        for key, value in headers.items():
+            if key.lower() in ("host", "content-length", "accept-encoding"):
+                continue
+            connection.putheader(key, value)
+        if body is not None:
+            connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders(body)
+        response = connection.getresponse()
+    except EgressDenied:
+        connection.close()
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        connection.close()
+        raise _deny(
+            "connect_failed", "request to {} failed: {}".format(target.host, exc), host=target.host
+        )
+    handed_off = False
+    try:
+        response_headers = _headers_from(response, policy)
+        location = response_headers.get("Location") or response_headers.get("location") or ""
+        if stream:
+            handed = StreamResponse(connection, response, response_headers, target.url,
+                                    policy.max_bytes, policy.timeout)
+            handed_off = True
+            return handed, response_headers, response.status, location
+        deadline = time.monotonic() + policy.timeout
+        payload = _read_body(response, policy, deadline)
+    except EgressDenied:
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        # The read phase is where a real network fails: a reset or a stalled socket
+        # must reach callers as EgressDenied, not as a bare OSError they cannot map.
+        raise _deny(
+            "read_failed",
+            "reading the response from {} failed: {}".format(target.host, exc),
+            host=target.host,
+        )
+    finally:
+        # Header parsing and the body read sit inside the close path on purpose: a denial
+        # or reset there must not outlive the socket. A streaming response takes ownership.
+        if not handed_off:
+            response.close()
+            connection.close()
+    return (Response(response.status, response_headers, payload, target.url),
+            response_headers, response.status, location)
+
+
+def open(request, *, timeout=None, policy=None, stream=False):
+    """Fetch a URL or ``urllib.request.Request`` through the egress guard."""
+    global _ALLOWED_TOTAL
+    active = policy or current_policy()
+    if timeout is not None:
+        active = replace(active, timeout=timeout)
+    method, url, body, headers = _request_parts(request)
+    target = parse_url(url, active)
+    origin = _origin(target)
+    hops = 0
+    while True:
+        response, response_headers, status, location = _single_hop(
+            method, target, headers, body, active, stream=stream
+        )
+        _ALLOWED_TOTAL += 1
+        if status >= 400:
+            if isinstance(response, StreamResponse):
+                payload = b"".join(iter(response))
+                response.close()
+            else:
+                payload = response.body
+            raise urllib.error.HTTPError(
+                target.url, status, "HTTP {}".format(status), response_headers, io.BytesIO(payload)
+            )
+        if status not in REDIRECT_STATUSES or not location:
+            return response
+        if hops >= active.max_redirects:
+            response.close()
+            raise _deny("too_many_redirects", "more than {} redirects".format(active.max_redirects))
+        response.close()
+        hops += 1
+        next_url = urllib.parse.urljoin(target.url, location)
+        next_target = parse_url(next_url, active)
+        if _origin(next_target) != origin:
+            headers = {
+                k: v for k, v in headers.items() if k.lower() not in SENSITIVE_HEADERS
+            }
+            origin = _origin(next_target)
+        if status == 303 or (status in (301, 302) and method not in ("GET", "HEAD")):
+            method, body = "GET", None
+            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+        target = next_target
+
+
+def fetch(request, *, timeout=None, policy=None) -> Response:
+    return open(request, timeout=timeout, policy=policy, stream=False)
+
+
+def stream(request, *, timeout=None, policy=None) -> StreamResponse:
+    return open(request, timeout=timeout, policy=policy, stream=True)
