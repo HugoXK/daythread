@@ -392,6 +392,58 @@ class ReviewGateTest(unittest.TestCase):
         )
         self.assertEqual(review_gate.parse_verdict("Verdict: PASS"), "PASS")
 
+    def test_comment_path_is_a_separate_workflow(self):
+        root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        comment = root / "review-gate-comment.yml"
+        # The issue_comment run is attached to the default branch, so it needs
+        # its own workflow name; `main` must never show a `review-gate` run that
+        # did not gate `main`.
+        self.assertTrue(comment.exists(), "review-gate-comment.yml must exist")
+        text = comment.read_text()
+        self.assertIn("name: review-gate-comment", text)
+        self.assertIn("issue_comment:", text)
+        self.assertIn("types: [created, edited]", text)
+        self.assertIn("github.event.issue.pull_request != null", text)
+        main_workflow = (root / "review-gate.yml").read_text()
+        self.assertNotIn("issue_comment:", main_workflow)
+
+    def test_publish_check_refuses_default_branch(self):
+        posts = []
+
+        def fake(path, method="GET", data=None):
+            if method == "POST":
+                posts.append(data)
+                return {}
+            if "/commits/main" in path:
+                return {"sha": "f" * 40}
+            return {"check_runs": []}
+
+        pull = {"head": {"sha": "f" * 40}}
+        with patch.object(review_gate, "api", fake), patch.object(
+            review_gate, "event", lambda: {"repository": {"default_branch": "main"}}
+        ):
+            review_gate.publish_check(pull, True, "ok")
+        self.assertEqual(posts, [])
+
+    def test_publish_check_still_publishes_on_a_pull_request_head(self):
+        posts = []
+
+        def fake(path, method="GET", data=None):
+            if method == "POST":
+                posts.append(data)
+                return {}
+            if "/commits/main" in path:
+                return {"sha": "f" * 40}
+            return {"check_runs": []}
+
+        pull = {"head": {"sha": "a" * 40}}
+        with patch.object(review_gate, "api", fake), patch.object(
+            review_gate, "event", lambda: {"repository": {"default_branch": "main"}}
+        ):
+            review_gate.publish_check(pull, True, "ok")
+        self.assertEqual([post["name"] for post in posts], ["review-gate"])
+        self.assertEqual(posts[0]["head_sha"], "a" * 40)
+
     def test_inline_and_quoted_verdict_forms_are_already_non_parsing(self):
         old = "b" * 40
         self.assertIsNone(review_gate.parse_verdict("Earlier: Verdict: PASS at " + old))
