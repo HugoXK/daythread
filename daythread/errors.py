@@ -65,3 +65,15 @@ class BenchError(DaythreadError):
 
     code = "bench_error"
     status = 500
+
+
+class EgressDenied(DaythreadError):
+    """An outbound request violated the network egress policy."""
+
+    code = "egress_denied"
+    status = 403
+
+    def __init__(self, message: str, *, reason: str = "denied", host: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.host = host
