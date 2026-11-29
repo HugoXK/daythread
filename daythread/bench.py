@@ -499,6 +499,8 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
             record = run_scenario(data, seed=seed, python=python)
             durations.append(float(record.get("ms") or 0.0))
             errors += 0 if record.get("pass") else 1
+            effective_timeout = record.get("timeout_ms")
+            timeout_clamped = bool(record.get("timeout_clamped"))
         samples.extend(durations)
         total_errors += errors
         records.append({
@@ -507,6 +509,7 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
             "durations_ms": [round(item, 3) for item in durations],
             "p50_ms": _percentile(durations, 50), "p95_ms": _percentile(durations, 95),
             "p99_ms": _percentile(durations, 99), "pass": errors == 0,
+            "timeout_ms": effective_timeout, "timeout_clamped": timeout_clamped,
         })
     repo_root = Path(root) if root is not None else SCENARIO_ROOT.parent.parent
     runs = len(samples)

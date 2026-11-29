@@ -69,6 +69,8 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(len(summary["scenarios"]), 1)
         self.assertIn("error_rate", summary["scenarios"][0])
         self.assertEqual(summary["suite_metrics"]["runs"], 2)
+        self.assertEqual(summary["scenarios"][0]["timeout_ms"], bench.DEFAULT_SCENARIO_TIMEOUT_MS)
+        self.assertFalse(summary["scenarios"][0]["timeout_clamped"])
         self.assertTrue(summary["pass"])
 
     def test_shipped_suite_summary_carries_git_sha(self):
