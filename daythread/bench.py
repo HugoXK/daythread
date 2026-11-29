@@ -158,6 +158,7 @@ def run(
 SCENARIO_FORMAT = "daythread.bench.scenario.v1"
 SCENARIO_ROOT = Path(__file__).resolve().parent.parent / "bench" / "scenarios"
 DEFAULT_SCENARIO_TIMEOUT_MS = 5000
+MAX_SCENARIO_TIMEOUT_MS = 600000  # 10 minutes; bounds the schema and caller paths
 _RESULT_PREFIX = "BENCH_RESULT "
 
 
@@ -203,6 +204,9 @@ def _validate_fields(data: Dict[str, Any]) -> None:
     if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int)
                                 or timeout <= 0):
         raise BenchScenarioError("timeout_ms: expected positive integer")
+    if isinstance(timeout, int) and timeout > MAX_SCENARIO_TIMEOUT_MS:
+        raise BenchScenarioError("timeout_ms: must be <= {} (got {})".format(
+            MAX_SCENARIO_TIMEOUT_MS, timeout))
     for key, names in _SEED_FIELDS.items():
         for index, item in enumerate(_require(seed, key, (list,), "seed." + key)):
             path = "seed.{}[{}]".format(key, index)
@@ -379,7 +383,8 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
         data = dict(scenario)
     else:
         data = _load_one(Path(scenario))
-    limit = timeout_ms or data.get("timeout_ms") or DEFAULT_SCENARIO_TIMEOUT_MS
+    requested = int(timeout_ms or data.get("timeout_ms") or DEFAULT_SCENARIO_TIMEOUT_MS)
+    limit = min(requested, MAX_SCENARIO_TIMEOUT_MS)
     home_dir = Path(tempfile.mkdtemp(prefix="daythread-bench-"))
     scenario_file = home_dir / "scenario.json"
     payload = {k: v for k, v in data.items() if k != "_source"}
@@ -392,7 +397,8 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
     command = [python or sys.executable, "-c", entry, str(scenario_file), str(home_dir),
                probe or "", str(int(seed))]
     record = {"name": data["name"], "pass": False, "error": None, "ms": None, "returncode": None,
-              "stderr": "", "home": str(home_dir)}
+              "stderr": "", "home": str(home_dir), "timeout_ms": limit,
+              "timeout_clamped": requested > limit}
     started = time.perf_counter()
     try:
         proc = subprocess.run(command, cwd=str(home_dir), env=env, capture_output=True,

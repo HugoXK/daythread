@@ -81,6 +81,26 @@ class SummaryTest(unittest.TestCase):
         self.assertIsNone(info["sha"])
         self.assertIn("not a git checkout", info["reason"])
 
+    def test_scenario_timeout_above_the_ceiling_is_rejected_at_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(tmp, "slow.json", _payload("slow", timeout_ms=86400000))
+            with self.assertRaises(bench.BenchScenarioError) as ctx:
+                bench.load_scenarios("memory", root=Path(tmp))
+        self.assertIn("timeout_ms", str(ctx.exception))
+        self.assertIn(str(bench.MAX_SCENARIO_TIMEOUT_MS), str(ctx.exception))
+
+    def test_caller_timeout_above_the_ceiling_is_clamped_and_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(tmp, "a.json", _payload("a"))
+            scenario = bench.load_scenarios("memory", root=Path(tmp))[0]
+            clamped = bench.run_scenario(scenario, timeout_ms=86400000)
+            normal = bench.run_scenario(scenario)
+        self.assertTrue(clamped["pass"], clamped)
+        self.assertTrue(clamped["timeout_clamped"])
+        self.assertEqual(clamped["timeout_ms"], bench.MAX_SCENARIO_TIMEOUT_MS)
+        self.assertFalse(normal["timeout_clamped"])
+        self.assertEqual(normal["timeout_ms"], bench.DEFAULT_SCENARIO_TIMEOUT_MS)
+
     def test_crashing_scenario_is_recorded_and_suite_continues(self):
         with tempfile.TemporaryDirectory() as tmp:
             _write(tmp, "a-crash.json", _payload("crash", steps=[{"tool": "nope", "args": {}}]))
