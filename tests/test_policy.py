@@ -199,6 +199,18 @@ class PolicyRuleTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             rule.match["risk"] = "destructive"
 
+    def test_forced_setattr_cannot_re_tier_a_rule(self):
+        rule = policy.Rule(id="all", decision="allow")
+        with self.assertRaises(AttributeError):
+            object.__setattr__(rule, "match", {"risk": "destructive"})
+        self.assertEqual(
+            policy.evaluate([rule], self._request(risk="destructive")).decision, "ask"
+        )
+
+    def test_star_class_pattern_stays_specific(self):
+        rule = policy.Rule(id="s", decision="ask", match={"capability": "[*]"})
+        self.assertEqual(policy.rule_specificity(rule), 1)
+
     def test_allow_with_no_risk_fails_closed(self):
         rules = self._rules(
             {"id": "allow.all", "decision": "allow", "priority": 999}

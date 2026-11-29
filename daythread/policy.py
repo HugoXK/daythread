@@ -6,7 +6,7 @@ import fnmatch
 import sqlite3
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 RISKS = ("read", "write", "external", "destructive")
 DECISIONS = ("allow", "ask", "deny")
@@ -141,15 +141,29 @@ def _validate_rule_fields(rule_id, decision, version, priority, enabled, reason,
     return _validate_match(match, "{}.match".format(path))
 
 
-@dataclass(frozen=True)
-class Rule:
+class _RuleFields(NamedTuple):
     id: str
     decision: str
-    match: Mapping[str, str] = field(default_factory=dict)
+    match: Mapping[str, str] = MappingProxyType({})
     version: int = 1
     priority: int = 0
     enabled: bool = True
     reason: str = ""
+
+
+class Rule(_RuleFields):
+    __slots__ = ()
+
+    def __new__(cls, id, decision="ask", match=None, version=1, priority=0, enabled=True, reason=""):
+        cleaned = _validate_rule_fields(
+            id, decision, version, priority, enabled, reason,
+            dict(match) if match else {}, "rule",
+        )
+        # Frozen at the tuple level: neither item assignment nor object.__setattr__
+        # can re-tier a rule after construction.
+        return tuple.__new__(
+            cls, (id, decision, MappingProxyType(dict(cleaned)), version, priority, enabled, reason)
+        )
 
     @classmethod
     def from_mapping(cls, data: object, path: str = "rule") -> "Rule":
@@ -169,10 +183,6 @@ class Rule:
             enabled=fields[4], reason=fields[5], match=match,
         )
 
-    def __post_init__(self) -> None:
-        _validate_rule_fields(self.id, self.decision, self.version, self.priority, self.enabled, self.reason, self.match, "rule")
-        # Freeze the mapping: a frozen Rule must not be re-tiered by mutating match.
-        object.__setattr__(self, "match", MappingProxyType(dict(self.match)))
 
 
 def _validate_risk_value(value: Optional[str], path: str) -> None:
