@@ -181,6 +181,33 @@ class PolicyRuleTest(unittest.TestCase):
                 pattern,
             )
 
+    def test_match_rejects_non_mapping_values_with_named_error(self):
+        for bad in ([], "", 0, False, 5, "abc", [("risk", "*")]):
+            with self.assertRaises(policy.PolicyRuleError) as raised:
+                policy.Rule(id="bad", decision="allow", match=bad)
+            self.assertIn("rule.match: expected an object", str(raised.exception))
+
+    def test_none_match_is_the_only_empty_form(self):
+        rule = policy.Rule(id="none", decision="allow", match=None)
+        self.assertEqual(dict(rule.match), {})
+
+    def test_replace_and_make_validate_and_do_not_alias(self):
+        source = {"risk": "read"}
+        rule = policy.Rule(id="y", decision="ask")._replace(
+            decision="allow", match=source
+        )
+        self.assertEqual(rule.match["risk"], "read")
+        with self.assertRaises(TypeError):
+            rule.match["risk"] = "destructive"
+        source["risk"] = "destructive"
+        self.assertEqual(rule.match["risk"], "read")
+        with self.assertRaises(policy.PolicyRuleError):
+            rule._replace(decision="Deny")
+        made = policy.Rule._make(["z", "allow", {"risk": "read"}, 1, 0, True, ""])
+        self.assertEqual(made.match["risk"], "read")
+        with self.assertRaises(TypeError):
+            made.match["risk"] = "destructive"
+
     def test_question_star_does_not_score_specificity(self):
         star = policy.Rule(id="a.qstar", decision="allow", priority=10,
                            match={"capability": "?*"})

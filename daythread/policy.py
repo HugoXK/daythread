@@ -155,15 +155,26 @@ class Rule(_RuleFields):
     __slots__ = ()
 
     def __new__(cls, id, decision="ask", match=None, version=1, priority=0, enabled=True, reason=""):
+        if match is None:
+            match = {}
+        elif not isinstance(match, Mapping):
+            raise PolicyRuleError("rule.match: expected an object")
         cleaned = _validate_rule_fields(
-            id, decision, version, priority, enabled, reason,
-            dict(match) if match else {}, "rule",
+            id, decision, version, priority, enabled, reason, dict(match), "rule",
         )
         # Frozen at the tuple level: neither item assignment nor object.__setattr__
         # can re-tier a rule after construction.
         return tuple.__new__(
             cls, (id, decision, MappingProxyType(dict(cleaned)), version, priority, enabled, reason)
         )
+
+    @classmethod
+    def _make(cls, iterable):
+        # Route copy APIs through validation instead of tuple.__new__.
+        return cls(*iterable)
+
+    def _replace(self, **kw):
+        return Rule(**{**self._asdict(), **kw})
 
     @classmethod
     def from_mapping(cls, data: object, path: str = "rule") -> "Rule":
