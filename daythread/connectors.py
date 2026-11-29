@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import sqlite3
 import time
 import urllib.error
@@ -237,6 +238,16 @@ def _sync_google_gmail(
     return items
 
 
+TOKEN_QUERY_RE = re.compile(
+    r"([?&](?:page_token|sync_token|access_token|refresh_token|code)=)[^&\s]+"
+)
+
+
+def _redact_tokens(message: str) -> str:
+    """Remove provider tokens from error text before it reaches logs or users."""
+    return TOKEN_QUERY_RE.sub(r"\1<redacted>", message)
+
+
 def _http_json(
     url: str,
     token: Optional[Dict[str, Any]],
@@ -289,8 +300,8 @@ def _http_json(
             error.provider_status = exc.code
             raise error
         except Exception as exc:  # noqa: BLE001 - normalized provider error
-            raise ProviderError("connector request failed: {}".format(exc))
-    raise ProviderError("connector request failed: {}".format(last_error))
+            raise ProviderError("connector request failed: {}".format(_redact_tokens(str(exc))))
+    raise ProviderError("connector request failed: {}".format(_redact_tokens(str(last_error))))
 
 
 
@@ -543,7 +554,14 @@ def _feishu_calendar_full(
         page_token = str(data.get("page_token") or "")
         if not page_token:
             break
-    result = [_feishu_calendar_item(event) for event in events]
+    result = []
+    seen_events = set()
+    for event in events:
+        item = _feishu_calendar_item(event)
+        if item["external_id"] in seen_events:
+            continue
+        seen_events.add(item["external_id"])
+        result.append(item)
     if not state.get("calendar_sync_token"):
         try:
             incremental = _feishu_calendar_changelog(
@@ -594,7 +612,12 @@ def _feishu_task_sync(base: str):
             if not page_token:
                 break
         result = []
+        seen = set()
         for task in tasks:
+            external_id = str(task.get("guid", ""))
+            if not external_id or external_id in seen:
+                continue
+            seen.add(external_id)
             due = task.get("due") or {}
             due_ts = due.get("timestamp") if isinstance(due, dict) else None
             status = str(task.get("status", "")).lower()

@@ -166,6 +166,64 @@ class FeishuConnectorTest(unittest.TestCase):
         self.assertEqual(len(items), 2)
         self.assertTrue(any("page_token=tp2" in r.full_url for r in opener.requests))
 
+    def test_task_sync_dedupes_same_guid_across_pages(self):
+        opener = PaginatedFeishuOpener(
+            task_pages=[
+                {"data": {"items": [_task("t1")], "has_more": True, "page_token": "tp2"}},
+                {
+                    "data": {
+                        "items": [_task("t1", summary="dup"), _task("t2")],
+                        "has_more": False,
+                    }
+                },
+            ]
+        )
+        items = connectors._feishu_task_sync("https://open.feishu.cn")(
+            NOW, {"access_token": "x"}, opener
+        )
+        self.assertEqual([item["external_id"] for item in items], ["t1", "t2"])
+
+    def test_task_sync_bounds_repeated_page_token(self):
+        repeated = {
+            "data": {"items": [_task("t1")], "has_more": True, "page_token": "tp2"}
+        }
+        opener = PaginatedFeishuOpener(task_pages=[repeated, repeated])
+        items = connectors._feishu_task_sync("https://open.feishu.cn")(
+            NOW, {"access_token": "x"}, opener
+        )
+        # A server that repeats the same cursor must not loop forever: the page
+        # cap bounds the request count and id dedupe collapses the repeats.
+        self.assertEqual(len(opener.requests), connectors.MAX_PAGES)
+        self.assertEqual([item["external_id"] for item in items], ["t1"])
+
+    def test_task_sync_error_redacts_page_token(self):
+        class LeakyOpener:
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, request):
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps(
+                        {
+                            "data": {
+                                "items": [_task("t1")],
+                                "has_more": True,
+                                "page_token": "tp2",
+                            }
+                        }
+                    ).encode("utf-8")
+                raise urllib.error.URLError("boom " + request.full_url)
+
+        with self.assertRaises(ProviderError) as raised:
+            connectors._feishu_task_sync("https://open.feishu.cn")(
+                NOW, {"access_token": "secret-token"}, LeakyOpener()
+            )
+        message = str(raised.exception)
+        self.assertNotIn("tp2", message)
+        self.assertNotIn("secret-token", message)
+        self.assertIn("<redacted>", message)
+
     def test_task_status_mapping(self):
         opener = PaginatedFeishuOpener(
             task_pages=[
