@@ -330,29 +330,27 @@ class TransportCleanupTest(unittest.TestCase):
     """
 
     class _Fake:
+        """close() is observable; everything else is inert."""
+        status = 200
+        headers: list = []
+
         def __init__(self, response=None):
             self._response = response
-            self.status = 200
-            self.headers = []
             self.closed = False
-
-        def read(self, amount=-1):
-            return b""
-
-        def putrequest(self, *args, **kwargs):
-            return None
-
-        def putheader(self, *args, **kwargs):
-            return None
-
-        def endheaders(self, body=None):
-            return None
 
         def getresponse(self):
             return self._response
 
+        def getheader(self, name):
+            return None
+
+        def read(self, amount=-1):
+            return b""
+
         def close(self):
             self.closed = True
+
+        putrequest = putheader = endheaders = staticmethod(lambda *args, **kwargs: None)
 
     def _hop(self, response, connection, stream=False):
         policy = net.EgressPolicy(allow_private=True, timeout=5.0)
@@ -380,3 +378,19 @@ class TransportCleanupTest(unittest.TestCase):
         self.assertFalse(connection.closed, "the streaming response did not take ownership")
         result.close()
         self.assertTrue(connection.closed)
+
+    def test_read_phase_failures_are_mapped_to_read_failed(self):
+        cases = ((ConnectionResetError("reset"), "read_failed"),
+                 (TimeoutError("timed out"), "read_failed"),
+                 (EgressDenied("too large", reason="response_too_large"), "response_too_large"))
+        for exc, reason in cases:
+            response = self._Fake()
+            connection = self._Fake(response)
+
+            response.read = mock.Mock(side_effect=exc)
+            with mock.patch.object(net, "_headers_from", return_value={}), \
+                    self.assertRaises(EgressDenied) as raised:
+                self._hop(response, connection)
+            self.assertEqual(raised.exception.reason, reason)
+            self.assertTrue(response.closed, reason)
+            self.assertTrue(connection.closed, reason)

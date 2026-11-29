@@ -483,18 +483,25 @@ def _single_hop(method, target, headers, body, policy, *, stream):
         response_headers = _headers_from(response, policy)
         location = response_headers.get("Location") or response_headers.get("location") or ""
         if stream:
+            handed = StreamResponse(connection, response, response_headers, target.url,
+                                    policy.max_bytes, policy.timeout)
             handed_off = True
-            return (
-                StreamResponse(connection, response, response_headers, target.url,
-                               policy.max_bytes, policy.timeout),
-                response_headers, response.status, location,
-            )
+            return handed, response_headers, response.status, location
         deadline = time.monotonic() + policy.timeout
         payload = _read_body(response, policy, deadline)
+    except EgressDenied:
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        # The read phase is where a real network fails: a reset or a stalled socket
+        # must reach callers as EgressDenied, not as a bare OSError they cannot map.
+        raise _deny(
+            "read_failed",
+            "reading the response from {} failed: {}".format(target.host, exc),
+            host=target.host,
+        )
     finally:
-        # Header parsing sits inside the close path on purpose: a denied header set
-        # raises before the body is read, and the socket must not outlive it. A
-        # streaming response takes ownership, so that is the one case left open.
+        # Header parsing and the body read sit inside the close path on purpose: a denial
+        # or reset there must not outlive the socket. A streaming response takes ownership.
         if not handed_off:
             response.close()
             connection.close()
