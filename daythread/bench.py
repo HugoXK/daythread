@@ -531,11 +531,11 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
 
 # Bench v1 slice c (#49): checked-in baselines, gate math, guarded update.
 BASELINE_FORMAT = "daythread.bench.baseline.v1"
-BASELINE_VERSION = 1
 BASELINE_ROOT = Path(__file__).resolve().parent.parent / "bench" / "baselines"
 BASELINE_METRICS = ("p50_ms", "p95_ms", "p99_ms", "error_rate")
 RELATIVE_REGRESSION = 0.10
 RELEASE_BRANCHES = ("main", "master")
+PROVENANCE_FIELDS = ("seed", "repeat", "warmup")
 
 
 class BenchBaselineError(BenchScenarioError):
@@ -554,9 +554,9 @@ def _validate_baseline(data: Any, source: str) -> None:
                 type(data).__name__))
         if _require(data, "format", (str,), "format") != BASELINE_FORMAT:
             raise BenchScenarioError("format: unknown format {!r}".format(data["format"]))
-        _require(data, "version", (int,), "version")
-        _require(data, "suite", (str,), "suite")
-        _require(data, "seed", (int,), "seed")
+        for field, kind in (("version", int), ("suite", str), ("seed", int),
+                            ("repeat", int), ("warmup", int)):
+            _require(data, field, (kind,), field)
         _require(data, "environment", (dict,), "environment")
         _require(data, "git", (dict,), "git")
         thresholds = _require(data, "thresholds", (dict,), "thresholds")
@@ -586,8 +586,22 @@ def load_baseline(suite: str, root: Optional[Path] = None) -> Dict[str, Any]:
     return data
 
 
+def provenance_mismatches(summary: Dict[str, Any], baseline: Dict[str, Any]) -> List[str]:
+    """Name every recorded run parameter the baseline does not match."""
+    run_env, recorded_env = summary.get("environment") or {}, baseline.get("environment") or {}
+    pairs = [(field, summary.get(field), baseline.get(field)) for field in PROVENANCE_FIELDS]
+    pairs += [("environment." + field, run_env.get(field), recorded_env.get(field))
+              for field in ("python", "platform", "cpu_count")]
+    return ["{} (run {}, baseline {})".format(*pair) for pair in pairs if pair[1] != pair[2]]
+
+
 def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
-    """Relative regression > threshold fails; an absolute SLO breach fails regardless."""
+    """An absolute SLO breach blocks; a relative regression is a warning in this slice.
+
+    A shared host's spread is wider than the band, so blocking would gate the scheduler;
+    #141 owns the variance machinery that turns the relative band into a blocker.
+    """
+    mismatches = provenance_mismatches(summary, baseline)
     measured = summary.get("suite_metrics") or {}
     thresholds = baseline["thresholds"]
     relative = float(thresholds.get("relative_regression", RELATIVE_REGRESSION))
@@ -605,7 +619,10 @@ def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict
             verdict = "pass"
         checks.append({"metric": name, "baseline": base, "actual": actual,
                        "delta": round(delta, 6), "verdict": verdict})
-    return {"pass": all(item["verdict"] == "pass" for item in checks), "checks": checks}
+    blocking = [item["metric"] for item in checks if item["verdict"] == "slo_breach"]
+    warnings = [item["metric"] for item in checks if item["verdict"] == "relative_regression"]
+    return {"pass": not mismatches and not blocking, "mismatches": mismatches,
+            "blocking": blocking, "warnings": warnings, "checks": checks}
 
 
 def _git_output(root: Path, *argv: str) -> Tuple[int, str]:
@@ -638,6 +655,10 @@ def update_baseline(suite: str, summary: Dict[str, Any], root: Optional[Path] = 
     require_update_allowed(explicit, repo_root)
     path = _baseline_path(suite, root)
     baseline = load_baseline(suite, root)
+    mismatches = provenance_mismatches(summary, baseline)
+    if mismatches:
+        raise BenchBaselineError(
+            "baseline update refused: provenance mismatch: {}".format(", ".join(mismatches)))
     measured = summary.get("suite_metrics") or {}
     baseline["metrics"] = {name: round(float(measured.get(name, 0.0)), 6)
                            for name in BASELINE_METRICS}

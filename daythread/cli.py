@@ -1412,6 +1412,9 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
 
 
 def _bench(args: argparse.Namespace) -> None:
+    if not args.suite and (args.baseline or args.update_baseline):
+        raise BenchError("--baseline and --update-baseline require --suite")
+    human = sys.stderr if args.as_json else sys.stdout
     if args.suite:
         summary = bench.run_bench(args.suite, seed=args.seed, repeat=args.repeat,
                                   warmup=args.warmup)
@@ -1431,7 +1434,7 @@ def _bench(args: argparse.Namespace) -> None:
             raise BenchError("bench suite failed: {}".format(", ".join(failed) or "unknown"))
         if args.update_baseline:
             bench.update_baseline(args.suite, summary, explicit=True)
-            print("baseline updated: {}".format(bench._baseline_path(args.suite)))
+            print("baseline updated: {}".format(bench._baseline_path(args.suite)), file=human)
             return
         if args.baseline:
             path = bench._baseline_path(args.suite)
@@ -1442,11 +1445,15 @@ def _bench(args: argparse.Namespace) -> None:
                 print("warning: {}".format(decision["message"]), file=sys.stderr)
                 return
             verdict = bench.evaluate_baseline(summary, bench.load_baseline(args.suite))
-            if not verdict["pass"]:
-                failed = [item["metric"] for item in verdict["checks"]
-                          if item["verdict"] != "pass"]
-                raise BenchError("baseline regression: {}".format(", ".join(failed)))
-            print("baseline: OK")
+            if verdict["mismatches"]:
+                raise BenchError(
+                    "baseline provenance mismatch: {}".format(", ".join(verdict["mismatches"])))
+            if verdict["blocking"]:
+                raise BenchError("baseline regression: {}".format(", ".join(verdict["blocking"])))
+            if verdict["warnings"]:
+                print("baseline warning: relative regression in {}".format(
+                    ", ".join(verdict["warnings"])), file=human)
+            print("baseline: OK", file=human)
         return
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)

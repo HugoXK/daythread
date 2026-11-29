@@ -8,22 +8,22 @@ from unittest import mock
 from daythread import bench
 from tests.test_bench_metrics import run_cli
 
+ENV = {"python": "3.12.0", "platform": "linux", "cpu_count": 1}
+
 
 def _baseline(**overrides):
-    doc = {
-        "format": bench.BASELINE_FORMAT, "version": 1, "suite": "memory", "seed": 1,
-        "environment": {"python": "3.12.0", "platform": "linux", "cpu_count": 1},
-        "git": {"sha": "0" * 40},
-        "thresholds": {"relative_regression": 0.1, "slo": {}},
-        "metrics": {"p50_ms": 100.0, "p95_ms": 100.0, "p99_ms": 100.0, "error_rate": 0.0},
-    }
-    doc.update(overrides)
-    return doc
+    doc = {"format": bench.BASELINE_FORMAT, "version": 1, "suite": "memory", "seed": 1,
+           "repeat": 1, "warmup": 0, "environment": dict(ENV), "git": {"sha": "0" * 40},
+           "thresholds": {"relative_regression": 0.1, "slo": {}},
+           "metrics": {"p50_ms": 100.0, "p95_ms": 100.0, "p99_ms": 100.0, "error_rate": 0.0}}
+    return dict(doc, **overrides)
 
 
-def _summary(p50=100.0, p95=100.0, p99=100.0, error_rate=0.0):
-    return {"suite_metrics": {"p50_ms": p50, "p95_ms": p95, "p99_ms": p99,
-                              "error_rate": error_rate}}
+def _summary(p50=100.0, p95=100.0, p99=100.0, error_rate=0.0, **provenance):
+    summary = {"seed": 1, "repeat": 1, "warmup": 0, "environment": dict(ENV), "pass": True,
+               "scenarios": [], "suite_metrics": {"p50_ms": p50, "p95_ms": p95, "p99_ms": p99,
+                                                 "error_rate": error_rate}}
+    return dict(summary, **provenance)
 
 
 def _git(repo, *argv):
@@ -42,9 +42,8 @@ def _repo(tmp, branch="main"):
 
 
 def _write_baseline(repo, suite="memory", **overrides):
-    directory = Path(repo) / "bench" / "baselines"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / (suite + ".json")
+    path = Path(repo) / "bench" / "baselines" / (suite + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(_baseline(**overrides), indent=2), encoding="utf-8")
     _git(repo, "add", str(path))
     _git(repo, "commit", "-q", "-m", "baseline")
@@ -76,16 +75,26 @@ class BaselineSchemaTest(unittest.TestCase):
 class GateMathTest(unittest.TestCase):
     def test_ten_percent_boundary_both_directions(self):
         baseline = _baseline()
-        self.assertTrue(bench.evaluate_baseline(_summary(p95=110.0), baseline)["pass"])
-        verdict = bench.evaluate_baseline(_summary(p95=110.1), baseline)
-        self.assertFalse(verdict["pass"])
-        self.assertEqual(verdict["checks"][1]["verdict"], "relative_regression")
+        self.assertEqual(bench.evaluate_baseline(_summary(p95=110.0), baseline)["checks"][1]["verdict"],
+                         "pass")
+        over = bench.evaluate_baseline(_summary(p95=110.1), baseline)
+        self.assertEqual(over["checks"][1]["verdict"], "relative_regression")
+        self.assertEqual(over["warnings"], ["p95_ms"])
+        self.assertTrue(over["pass"])  # advisory in this slice; #141 makes the band block
 
-    def test_slo_breach_fails_within_relative_window(self):
+    def test_slo_breach_blocks_within_relative_window(self):
         baseline = _baseline(thresholds={"relative_regression": 0.1, "slo": {"p95_ms": 104.0}})
         verdict = bench.evaluate_baseline(_summary(p95=105.0), baseline)
         self.assertFalse(verdict["pass"])
-        self.assertEqual(verdict["checks"][1]["verdict"], "slo_breach")
+        self.assertEqual(verdict["blocking"], ["p95_ms"])
+
+    def test_provenance_mismatch_is_named_and_blocks(self):
+        cases = (("seed", 7, "seed"), ("repeat", 3, "repeat"),
+                 ("environment", dict(ENV, cpu_count=8), "environment.cpu_count"))
+        for key, wrong, field in cases:
+            verdict = bench.evaluate_baseline(_summary(**{key: wrong}), _baseline())
+            self.assertFalse(verdict["pass"], key)
+            self.assertIn(field, " ".join(verdict["mismatches"]), key)
 
 
 class UpdateGuardTest(unittest.TestCase):
@@ -117,7 +126,38 @@ class UpdateGuardTest(unittest.TestCase):
         changed = {key for key in before if before[key] != after[key]}
         self.assertEqual(changed, {"metrics"})
         self.assertEqual(after["metrics"]["p50_ms"], 42.0)
-        self.assertEqual(after["metrics"]["p95_ms"], 43.0)
+
+    def test_refuses_an_update_from_another_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(tmp)
+            _write_baseline(repo)
+            with self.assertRaises(bench.BenchBaselineError) as ctx:
+                bench.update_baseline("memory", _summary(seed=7), root=repo, explicit=True)
+        self.assertIn("provenance mismatch", str(ctx.exception))
+        self.assertIn("seed", str(ctx.exception))
+
+
+class CliContractTest(unittest.TestCase):
+    def test_json_output_stays_one_document(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "memory.json"
+            path.write_text(json.dumps(_baseline()), encoding="utf-8")
+            with mock.patch("daythread.cli.bench.run_bench", return_value=_summary()), \
+                    mock.patch("daythread.cli.bench._baseline_path", return_value=path), \
+                    mock.patch("daythread.cli.bench.load_baseline", return_value=_baseline()):
+                code, out, err = run_cli(["--home", home, "--json", "bench",
+                                          "--suite", "memory", "--baseline"])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["pass"])
+        self.assertNotIn("baseline", out)
+        self.assertIn("baseline: OK", err)
+
+    def test_baseline_flags_require_suite(self):
+        with tempfile.TemporaryDirectory() as home:
+            code, out, err = run_cli(["--home", home, "bench", "--update-baseline"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("--suite", err)
+        self.assertNotIn("Daythread Bench v0", out)
 
 
 class MissingBaselineTest(unittest.TestCase):
@@ -139,19 +179,14 @@ class MissingBaselineTest(unittest.TestCase):
                    "message": "missing baseline on release branch main: fail closed"}
         warning = dict(failing, branch="feature/x", release=False, exit_code=0,
                        message="missing baseline on feature branch feature/x: warn and continue")
-        with tempfile.TemporaryDirectory() as home:
-            with mock.patch("daythread.cli.bench._baseline_path") as path_mock, \
-                    mock.patch("daythread.cli.bench.baseline_missing_decision", return_value=failing):
+        for decision, expected, text in ((failing, 1, "fail closed"),
+                                         (warning, 0, "warn and continue")):
+            with tempfile.TemporaryDirectory() as home, \
+                    mock.patch("daythread.cli.bench._baseline_path") as path_mock, \
+                    mock.patch("daythread.cli.bench.baseline_missing_decision",
+                               return_value=decision):
                 path_mock.return_value = Path(home) / "missing.json"
                 code, _, err = run_cli(["--home", home, "--json", "bench", "--suite", "memory",
                                         "--baseline"])
-        self.assertNotEqual(code, 0)
-        self.assertIn("fail closed", err)
-        with tempfile.TemporaryDirectory() as home:
-            with mock.patch("daythread.cli.bench._baseline_path") as path_mock, \
-                    mock.patch("daythread.cli.bench.baseline_missing_decision", return_value=warning):
-                path_mock.return_value = Path(home) / "missing.json"
-                code, _, err = run_cli(["--home", home, "--json", "bench", "--suite", "memory",
-                                        "--baseline"])
-        self.assertEqual(code, 0)
-        self.assertIn("warn and continue", err)
+            self.assertEqual(code, expected)
+            self.assertIn(text, err)

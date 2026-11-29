@@ -10,11 +10,12 @@
   },
   "metrics": {
     "error_rate": 0.0,
-    "p50_ms": 66.4,
-    "p95_ms": 82.5,
-    "p99_ms": 82.5
+    "p50_ms": 81.2,
+    "p95_ms": 110.1,
+    "p99_ms": 110.1
   },
-  "seed": 1,
+  "repeat": 7,
+  "seed": 0,
   "suite": "memory",
   "thresholds": {
     "relative_regression": 0.1,
@@ -23,5 +24,6 @@
       "p95_ms": 2000.0
     }
   },
-  "version": 1
+  "version": 1,
+  "warmup": 2
 }
