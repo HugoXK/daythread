@@ -367,6 +367,10 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--seed", type=int, default=0)
     bench_p.add_argument("--repeat", type=int, default=1)
     bench_p.add_argument("--warmup", type=int, default=0)
+    bench_p.add_argument("--baseline", action="store_true",
+                         help="gate the run against bench/baselines/<suite>.json")
+    bench_p.add_argument("--update-baseline", action="store_true",
+                         help="rewrite the metrics block of the suite baseline")
 
     restore = sub.add_parser("restore", help="restore or verify a backup")
     restore.add_argument("path")
@@ -1425,6 +1429,24 @@ def _bench(args: argparse.Namespace) -> None:
         if not summary["pass"]:
             failed = [item["name"] for item in summary["scenarios"] if not item["pass"]]
             raise BenchError("bench suite failed: {}".format(", ".join(failed) or "unknown"))
+        if args.update_baseline:
+            bench.update_baseline(args.suite, summary, explicit=True)
+            print("baseline updated: {}".format(bench._baseline_path(args.suite)))
+            return
+        if args.baseline:
+            path = bench._baseline_path(args.suite)
+            if not path.is_file():
+                decision = bench.baseline_missing_decision()
+                if decision["exit_code"]:
+                    raise BenchError(decision["message"])
+                print("warning: {}".format(decision["message"]), file=sys.stderr)
+                return
+            verdict = bench.evaluate_baseline(summary, bench.load_baseline(args.suite))
+            if not verdict["pass"]:
+                failed = [item["metric"] for item in verdict["checks"]
+                          if item["verdict"] != "pass"]
+                raise BenchError("baseline regression: {}".format(", ".join(failed)))
+            print("baseline: OK")
         return
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)

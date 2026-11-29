@@ -1,0 +1,27 @@
+{
+  "environment": {
+    "cpu_count": 16,
+    "platform": "linux-x86_64",
+    "python": "3.12.3"
+  },
+  "format": "daythread.bench.baseline.v1",
+  "git": {
+    "sha": "6794f72abab656e152f07498738a267fd7f2e879"
+  },
+  "metrics": {
+    "error_rate": 0.0,
+    "p50_ms": 58.2,
+    "p95_ms": 80.0,
+    "p99_ms": 80.0
+  },
+  "seed": 1,
+  "suite": "safety",
+  "thresholds": {
+    "relative_regression": 0.1,
+    "slo": {
+      "error_rate": 0.0,
+      "p95_ms": 2000.0
+    }
+  },
+  "version": 1
+}

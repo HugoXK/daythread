@@ -528,3 +528,135 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
         "pass": all(item["pass"] for item in records),
     }
     return summary
+
+# Bench v1 slice c (#49): checked-in baselines, gate math, guarded update.
+BASELINE_FORMAT = "daythread.bench.baseline.v1"
+BASELINE_VERSION = 1
+BASELINE_ROOT = Path(__file__).resolve().parent.parent / "bench" / "baselines"
+BASELINE_METRICS = ("p50_ms", "p95_ms", "p99_ms", "error_rate")
+RELATIVE_REGRESSION = 0.10
+RELEASE_BRANCHES = ("main", "master")
+
+
+class BenchBaselineError(BenchScenarioError):
+    """Malformed baseline document, or a refused baseline update."""
+
+
+def _baseline_path(suite: str, root: Optional[Path] = None) -> Path:
+    repo_root = Path(root) if root is not None else BASELINE_ROOT.parent.parent
+    return repo_root / "bench" / "baselines" / "{}.json".format(suite)
+
+
+def _validate_baseline(data: Any, source: str) -> None:
+    try:
+        if not isinstance(data, dict):
+            raise BenchScenarioError("baseline: expected object, got {}".format(
+                type(data).__name__))
+        if _require(data, "format", (str,), "format") != BASELINE_FORMAT:
+            raise BenchScenarioError("format: unknown format {!r}".format(data["format"]))
+        _require(data, "version", (int,), "version")
+        _require(data, "suite", (str,), "suite")
+        _require(data, "seed", (int,), "seed")
+        _require(data, "environment", (dict,), "environment")
+        _require(data, "git", (dict,), "git")
+        thresholds = _require(data, "thresholds", (dict,), "thresholds")
+        _require(thresholds, "relative_regression", (int, float),
+                  "thresholds.relative_regression")
+        slo = _require(thresholds, "slo", (dict,), "thresholds.slo")
+        metrics = _require(data, "metrics", (dict,), "metrics")
+        for name in BASELINE_METRICS:
+            _require(metrics, name, (int, float), "metrics." + name)
+        for name in slo:
+            if name not in BASELINE_METRICS:
+                raise BenchScenarioError("thresholds.slo.{}: unknown metric".format(name))
+            _require(slo, name, (int, float), "thresholds.slo." + name)
+    except BenchScenarioError as exc:
+        raise BenchBaselineError("{}: {}".format(source, exc))
+
+
+def load_baseline(suite: str, root: Optional[Path] = None) -> Dict[str, Any]:
+    path = _baseline_path(suite, root)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise BenchBaselineError("{}: cannot read baseline: {}".format(path.name, exc))
+    except ValueError as exc:
+        raise BenchBaselineError("{}: invalid JSON: {}".format(path.name, exc))
+    _validate_baseline(data, path.name)
+    return data
+
+
+def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
+    """Relative regression > threshold fails; an absolute SLO breach fails regardless."""
+    measured = summary.get("suite_metrics") or {}
+    thresholds = baseline["thresholds"]
+    relative = float(thresholds.get("relative_regression", RELATIVE_REGRESSION))
+    slo = thresholds.get("slo") or {}
+    checks = []
+    for name in BASELINE_METRICS:
+        base = float(baseline["metrics"][name])
+        actual = float(measured.get(name, 0.0))
+        delta = (actual - base) / base if base else (0.0 if actual <= 0.0 else float("inf"))
+        if name in slo and actual > float(slo[name]):
+            verdict = "slo_breach"
+        elif delta > relative:
+            verdict = "relative_regression"
+        else:
+            verdict = "pass"
+        checks.append({"metric": name, "baseline": base, "actual": actual,
+                       "delta": round(delta, 6), "verdict": verdict})
+    return {"pass": all(item["verdict"] == "pass" for item in checks), "checks": checks}
+
+
+def _git_output(root: Path, *argv: str) -> Tuple[int, str]:
+    try:
+        proc = subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True,
+                              timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return proc.returncode, (proc.stdout or "").strip()
+
+
+def tree_is_clean(root: Path) -> bool:
+    code, output = _git_output(Path(root), "status", "--porcelain")
+    return code == 0 and not output
+
+
+def require_update_allowed(explicit: bool, root: Path) -> None:
+    if not explicit:
+        raise BenchBaselineError(
+            "baseline update refused: pass --update-baseline explicitly")
+    if not tree_is_clean(Path(root)):
+        raise BenchBaselineError(
+            "baseline update refused: working tree is not clean (commit or stash first)")
+
+
+def update_baseline(suite: str, summary: Dict[str, Any], root: Optional[Path] = None,
+                    explicit: bool = False) -> Dict[str, Any]:
+    """Rewrite only the metrics block; refuse without the flag or with a dirty tree."""
+    repo_root = Path(root) if root is not None else BASELINE_ROOT.parent.parent
+    require_update_allowed(explicit, repo_root)
+    path = _baseline_path(suite, root)
+    baseline = load_baseline(suite, root)
+    measured = summary.get("suite_metrics") or {}
+    baseline["metrics"] = {name: round(float(measured.get(name, 0.0)), 6)
+                           for name in BASELINE_METRICS}
+    path.write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return baseline
+
+
+def baseline_missing_decision(root: Optional[Path] = None) -> Dict[str, Any]:
+    """Fail closed on a release branch, warn and continue on a feature branch."""
+    repo_root = Path(root) if root is not None else BASELINE_ROOT.parent.parent
+    code, branch = _git_output(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    name = branch if code == 0 else ""
+    release = not name or name in RELEASE_BRANCHES or name.startswith("release/")
+    return {
+        "missing": True,
+        "branch": name or "<unknown>",
+        "release": release,
+        "exit_code": 1 if release else 0,
+        "message": "missing baseline on {} branch {}: {}".format(
+            "release" if release else "feature", name or "<unknown>",
+            "fail closed" if release else "warn and continue"),
+    }
