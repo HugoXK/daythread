@@ -320,3 +320,63 @@ class TransportTest(unittest.TestCase):
                 net.fetch(server.url + "/missing", policy=local_policy())
             self.assertEqual(raised.exception.code, 404)
             self.assertEqual(json.loads(raised.exception.read()), {})
+
+class TransportCleanupTest(unittest.TestCase):
+    """A denied hop must not leave its socket open.
+
+    CPython's refcounting hides the leak when a caller drops the exception, so the
+    close path is observed on fakes rather than inferred from fd counts: it must not
+    depend on how the caller handles what was raised.
+    """
+
+    class _Fake:
+        def __init__(self, response=None):
+            self._response = response
+            self.status = 200
+            self.headers = []
+            self.closed = False
+
+        def read(self, amount=-1):
+            return b""
+
+        def putrequest(self, *args, **kwargs):
+            return None
+
+        def putheader(self, *args, **kwargs):
+            return None
+
+        def endheaders(self, body=None):
+            return None
+
+        def getresponse(self):
+            return self._response
+
+        def close(self):
+            self.closed = True
+
+    def _hop(self, response, connection, stream=False):
+        policy = net.EgressPolicy(allow_private=True, timeout=5.0)
+        target = net.parse_url("http://127.0.0.1/", policy)
+        with mock.patch.object(net, "_resolve", return_value=["127.0.0.1"]), \
+                mock.patch.object(net, "vet_addresses", return_value=["127.0.0.1"]), \
+                mock.patch.object(net, "_PinnedHTTPConnection", return_value=connection):
+            return net._single_hop("GET", target, {}, None, policy, stream=stream)
+
+    def test_denied_headers_close_the_socket(self):
+        response = self._Fake()
+        connection = self._Fake(response)
+        denied = EgressDenied("too many header bytes", reason="headers_too_large")
+        with mock.patch.object(net, "_headers_from", side_effect=denied):
+            with self.assertRaises(EgressDenied):
+                self._hop(response, connection)
+        self.assertTrue(response.closed, "response left open after headers_too_large")
+        self.assertTrue(connection.closed, "connection left open after headers_too_large")
+
+    def test_streaming_response_keeps_the_socket_until_closed(self):
+        response = self._Fake()
+        connection = self._Fake(response)
+        with mock.patch.object(net, "_headers_from", return_value={}):
+            result, _headers, _status, _location = self._hop(response, connection, stream=True)
+        self.assertFalse(connection.closed, "the streaming response did not take ownership")
+        result.close()
+        self.assertTrue(connection.closed)

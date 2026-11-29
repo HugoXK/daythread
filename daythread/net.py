@@ -1,8 +1,11 @@
-"""Central network egress guard: URL validation and address policy.
+"""Central network egress guard: the policy question and the socket half.
 
-Every outbound HTTP(S) request in Daythread goes through this module. This half
-answers one question before a socket is opened: *may this request be made?*
-Policy is deny-by-default:
+Every outbound HTTP(S) request in Daythread goes through this module. It answers
+two questions, not one: *may this request be made?* (below), and *does the socket
+carry exactly what policy approved?* — the connection is dialled to the vetted IP
+with the original hostname kept for SNI, every hop is re-resolved and re-vetted,
+and per-hop limits bound the body, the headers and the redirect chain, with
+``status >= 400`` mapped to ``urllib.error.HTTPError``. Policy is deny-by-default:
 
 * only ``http``/``https``, no URL credentials, bounded URL length;
 * the hostname is resolved once per hop and **every** returned address must be
@@ -475,24 +478,28 @@ def _single_hop(method, target, headers, body, policy, *, stream):
         raise _deny(
             "connect_failed", "request to {} failed: {}".format(target.host, exc), host=target.host
         )
-    response_headers = _headers_from(response, policy)
-    location = response_headers.get("Location") or response_headers.get("location") or ""
-    if stream:
-        return (
-            StreamResponse(
-                connection, response, response_headers, target.url, policy.max_bytes, policy.timeout
-            ),
-            response_headers,
-            response.status,
-            location,
-        )
-    deadline = time.monotonic() + policy.timeout
+    handed_off = False
     try:
+        response_headers = _headers_from(response, policy)
+        location = response_headers.get("Location") or response_headers.get("location") or ""
+        if stream:
+            handed_off = True
+            return (
+                StreamResponse(connection, response, response_headers, target.url,
+                               policy.max_bytes, policy.timeout),
+                response_headers, response.status, location,
+            )
+        deadline = time.monotonic() + policy.timeout
         payload = _read_body(response, policy, deadline)
     finally:
-        response.close()
-        connection.close()
-    return Response(response.status, response_headers, payload, target.url), response_headers, response.status, location
+        # Header parsing sits inside the close path on purpose: a denied header set
+        # raises before the body is read, and the socket must not outlive it. A
+        # streaming response takes ownership, so that is the one case left open.
+        if not handed_off:
+            response.close()
+            connection.close()
+    return (Response(response.status, response_headers, payload, target.url),
+            response_headers, response.status, location)
 
 
 def open(request, *, timeout=None, policy=None, stream=False):
