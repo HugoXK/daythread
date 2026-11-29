@@ -36,5 +36,144 @@ class PolicyTest(unittest.TestCase):
             policy.set_policy(self.conn, "write", "maybe")
 
 
+class PolicyRuleTest(unittest.TestCase):
+    def _request(self, **overrides):
+        values = {"principal": "alice", "capability": "mail.send", "risk": "external"}
+        values.update(overrides)
+        return policy.Request(**values)
+
+    def _rules(self, *specs):
+        return [policy.Rule.from_mapping(spec) for spec in specs]
+
+    def test_deny_wins_over_higher_priority_allow(self):
+        rules = self._rules(
+            {"id": "allow.all", "decision": "allow", "priority": 100},
+            {"id": "deny.mail", "decision": "deny", "priority": 0,
+             "match": {"capability": "mail.send"}},
+        )
+        self.assertEqual(policy.evaluate(rules, self._request()).decision, "deny")
+
+    def test_specificity_beats_priority(self):
+        rules = self._rules(
+            {"id": "broad.allow", "decision": "allow", "priority": 99,
+             "match": {"capability": "*"}},
+            {"id": "narrow.ask", "decision": "ask", "priority": 1,
+             "match": {"capability": "mail.*", "risk": "external"}},
+        )
+        result = policy.evaluate(rules, self._request())
+        self.assertEqual(result.decision, "ask")
+        self.assertEqual(result.rule_id, "narrow.ask")
+        self.assertEqual(result.specificity, 2)
+
+    def test_priority_breaks_specificity_ties(self):
+        rules = self._rules(
+            {"id": "low.allow", "decision": "allow", "priority": 1,
+             "match": {"capability": "mail.*"}},
+            {"id": "high.deny", "decision": "deny", "priority": 50,
+             "match": {"capability": "mail.*"}},
+        )
+        self.assertEqual(policy.evaluate(rules, self._request()).decision, "deny")
+        allows = self._rules(
+            {"id": "low.allow", "decision": "allow", "priority": 1,
+             "match": {"capability": "mail.*"}},
+            {"id": "high.ask", "decision": "ask", "priority": 50,
+             "match": {"capability": "mail.*"}},
+        )
+        self.assertEqual(policy.evaluate(allows, self._request()).rule_id, "high.ask")
+
+    def test_rule_id_breaks_full_ties(self):
+        rules = self._rules(
+            {"id": "b.rule", "decision": "allow", "priority": 5, "match": {"risk": "external"}},
+            {"id": "a.rule", "decision": "allow", "priority": 5, "match": {"risk": "external"}},
+        )
+        self.assertEqual(policy.evaluate(rules, self._request()).rule_id, "a.rule")
+
+    def test_shadow_deny_survives_broad_allow(self):
+        rules = self._rules(
+            {"id": "allow.everything", "decision": "allow", "priority": 999},
+            {"id": "deny.mail", "decision": "deny", "priority": -5,
+             "match": {"capability": "mail.send"}},
+        )
+        self.assertEqual(policy.evaluate(rules, self._request()).decision, "deny")
+
+    def test_context_dimensions_match(self):
+        rules = self._rules(
+            {"id": "deny.untrusted.budget", "decision": "deny",
+             "match": {"taint": "untrusted", "budget_state": "exhausted"}},
+        )
+        request = self._request(context={"taint": "untrusted", "budget_state": "exhausted"})
+        self.assertEqual(policy.evaluate(rules, request).decision, "deny")
+
+    def test_validation_reports_field_path_for_unknown_dimension(self):
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.Rule.from_mapping(
+                {"id": "bad", "decision": "allow", "match": {"nope": "*"}}, "rules[0]"
+            )
+        self.assertIn("rules[0].match.nope", str(raised.exception))
+
+    def test_validation_reports_field_path_for_malformed_glob(self):
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.Rule.from_mapping(
+                {"id": "bad", "decision": "allow", "match": {"risk": "["}}, "rules[1]"
+            )
+        self.assertIn("rules[1].match.risk", str(raised.exception))
+
+    def test_evaluate_rejects_duplicate_rule_ids(self):
+        rules = self._rules(
+            {"id": "dup", "decision": "allow"},
+            {"id": "dup", "decision": "deny"},
+        )
+        with self.assertRaises(policy.PolicyRuleError):
+            policy.evaluate(rules, self._request())
+
+    def test_destructive_cannot_be_allowed_by_a_broad_rule(self):
+        broad = self._rules({"id": "allow.all", "decision": "allow", "priority": 999})
+        self.assertNotEqual(
+            policy.evaluate(broad, self._request(risk="destructive")).decision, "allow"
+        )
+        explicit = self._rules(
+            {"id": "allow.destructive", "decision": "allow",
+             "match": {"risk": "destructive"}}
+        )
+        self.assertEqual(
+            policy.evaluate(explicit, self._request(risk="destructive")).decision, "allow"
+        )
+
+    def test_risk_typos_are_rejected_not_evaluated(self):
+        for typo in ("Destructive", " destructive", "bogus"):
+            with self.assertRaises(policy.PolicyRuleError):
+                policy.Request(risk=typo)
+    def test_direct_rule_construction_cannot_bypass_validation(self):
+        for kwargs in ({"decision": "Deni"}, {"decision": "allow", "priority": True}):
+            with self.assertRaises(policy.PolicyRuleError):
+                policy.Rule(id="bad", **kwargs)
+
+    def test_legacy_invalid_decision_is_rejected(self):
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.compile_legacy({"external": "deny "})
+        self.assertIn("legacy.external", str(raised.exception))
+
+    def test_double_star_does_not_outrank_a_concrete_pattern(self):
+        star = policy.Rule(id="a.dstar", decision="ask", match={"capability": "**"})
+        concrete = policy.Rule(id="b.concrete", decision="ask", match={"capability": "mail.send"})
+        self.assertEqual((policy.rule_specificity(star), policy.rule_specificity(concrete)), (0, 1))
+        self.assertEqual(policy.evaluate([star, concrete], self._request()).rule_id, "b.concrete")
+
+    def test_legacy_policy_matches_decide_for_each_risk(self):
+        maps = [
+            dict(policy.DEFAULTS),
+            {"read": "deny", "write": "ask", "external": "allow", "destructive": "deny"},
+            {"destructive": "allow"},
+        ]
+        for values in maps:
+            for risk in policy.RISKS:
+                legacy = dict(policy.DEFAULTS)
+                legacy.update(values)
+                result = policy.evaluate(
+                    [], self._request(risk=risk), legacy=legacy
+                )
+                self.assertEqual(result.decision, legacy[risk], (risk, values))
+
+
 if __name__ == "__main__":
     unittest.main()
