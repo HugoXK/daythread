@@ -316,8 +316,26 @@ def latest_check(head: str) -> dict[str, Any] | None:
     return runs[0] if runs else None
 
 
+def default_branch_sha() -> str:
+    """Head sha of the repository default branch, or "" when unknown."""
+    branch = str(event().get("repository", {}).get("default_branch") or "")
+    if not branch:
+        return ""
+    try:
+        return str(api(f"/commits/{branch}").get("sha") or "")
+    except RuntimeError:
+        return ""
+
+
 def publish_check(pull: dict[str, Any], ok: bool, detail: str) -> None:
     head = str(pull["head"]["sha"])
+    # The required `review-gate` context must describe a pull request head, not
+    # `main`: a comment-triggered run resolves to the default branch, and a
+    # merged fast-forward pull request can share its sha. Refuse to repaint the
+    # required name there; the comment job carries `review-gate-comment`.
+    if head and head == default_branch_sha():
+        print(f"review-gate: {head[:7]} is the default branch; not publishing {CHECK_NAME}")
+        return
     conclusion = "success" if ok else "failure"
     current = latest_check(head)
     if (

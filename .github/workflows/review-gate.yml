@@ -27,9 +27,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Pull-request surface: this job owns the required `review-gate` context.
   review-gate-runner:
     name: review-gate-runner
-    if: github.event_name != 'issue_comment' || github.event.issue.pull_request != null
+    if: github.event_name != 'issue_comment'
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -44,6 +45,35 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           REVIEWER_LOGIN: HugoXK-bot
           PR: ${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr || '' }}
+        run: |
+          if [ ! -f .github/scripts/review_gate.py ]; then
+            echo "review-gate: bootstrap (script is not on the base branch yet)"
+            exit 0
+          fi
+          python3 .github/scripts/review_gate.py
+
+  # Comment surface: a PR comment repaints the verdict on the PR head. This job
+  # runs from the default branch, so its own workflow context lands on `main`.
+  # That context is deliberately named `review-gate-comment` and is NOT a
+  # required status check; the only required name stays `review-gate`, which the
+  # script binds to the pull request head sha, never to `main`.
+  review-gate-comment:
+    name: review-gate-comment
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request != null
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Require the reviewer PASS at the tip (comment repaint, non-required context)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REVIEWER_LOGIN: HugoXK-bot
+          PR: ${{ github.event.issue.number }}
         run: |
           if [ ! -f .github/scripts/review_gate.py ]; then
             echo "review-gate: bootstrap (script is not on the base branch yet)"
