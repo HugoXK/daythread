@@ -55,6 +55,20 @@ class AddressPolicyTest(unittest.TestCase):
             net.vet_addresses("127.0.0.1", ["127.0.0.1"], policy), ("127.0.0.1",)
         )
 
+    def test_cgnat_is_blocked_even_when_private_is_allowed(self):
+        policy = net.EgressPolicy(allow_private=True)
+        for address in ("100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1"):
+            with self.assertRaises(EgressDenied) as raised:
+                net.vet_addresses("example.com", [address], policy)
+            self.assertEqual(raised.exception.reason, "blocked_address", address)
+
+    def test_allow_private_still_admits_lan_addresses(self):
+        policy = net.EgressPolicy(allow_private=True)
+        self.assertEqual(net.vet_addresses("lan.example", ["10.0.0.5"], policy), ("10.0.0.5",))
+        self.assertEqual(
+            net.vet_addresses("lan.example", ["192.168.1.10"], policy), ("192.168.1.10",)
+        )
+
     def test_mixed_answers_are_rejected(self):
         with self.assertRaises(EgressDenied) as raised:
             net.vet_addresses("rebind.example", ["93.184.216.34", "10.0.0.1"], net.EgressPolicy())

@@ -39,6 +39,10 @@ _ALLOWED_TOTAL = 0
 
 _POLICY: ContextVar[Optional["EgressPolicy"]] = ContextVar("daythread_egress_policy", default=None)
 
+# Carrier-grade NAT space is not a home LAN: it stays blocked even when
+# ``net.allow_private=1`` opts in to private addresses for local connectors.
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
 
 @dataclass(frozen=True)
 class EgressPolicy:
@@ -251,6 +255,7 @@ def _always_blocked(address) -> bool:
         or address.is_link_local
         or address.is_unspecified
         or address.is_reserved
+        or (address.version == 4 and address in _CGNAT)
     )
 
 
