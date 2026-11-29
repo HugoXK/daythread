@@ -22,6 +22,9 @@ hosted multi-tenant isolation.
 - Local use is under the operator's control; no telemetry is sent.
 - OAuth connectors require explicit per-connector authorization with
   least-privilege scopes; revoke with `dt connector revoke <id>`.
+- Outbound HTTP(S) is deny-by-default: private, loopback and link-local targets need
+  `net.allow_private=1` or a `net.allow_hosts` entry. Carrier-grade NAT
+  (`100.64.0.0/10`) and the cloud metadata address stay denied regardless of that flag.
 - Model egress can be disabled with `dt config set model.egress local_only`.
 - Webhooks require per-source HMAC secrets and a timestamp replay window.
 
