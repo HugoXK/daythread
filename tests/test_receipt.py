@@ -551,6 +551,19 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("verified: true", out)
 
+    def test_cli_verify_markdown_input_hints_json_export(self):
+        data = self._write_receipt()
+        md_path = self.home / "receipt.md"
+        md_path.write_text(receipt.to_markdown(data), encoding="utf-8")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "receipt", "--input", str(md_path), "--verify"]
+        )
+        self.assertEqual(code, 1)
+        message = out + err
+        self.assertIn("dt --json receipt", message)
+        self.assertIn("--out", message)
+        self.assertNotIn("Traceback", err)
+
     def test_cli_verify_input_file(self):
         self._write_receipt()
         code, out, err = run_cli(

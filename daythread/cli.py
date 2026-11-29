@@ -189,7 +189,8 @@ def build_parser() -> argparse.ArgumentParser:
     receipt_p.add_argument("--verify", action="store_true",
                            help="recompute the receipt chain and exit non-zero on tampering")
     receipt_p.add_argument("--input", default=None, metavar="PATH",
-                           help="verify an exported receipt file instead of a local run")
+                           help="verify a JSON receipt exported with `dt --json receipt "
+                                "<run_id> --out <path>` instead of a local run")
 
     pol = sub.add_parser("policy", help="show or change risk policy")
     pol_sub = pol.add_subparsers(dest="policy_cmd", required=True)
@@ -1013,6 +1014,11 @@ def _verify_receipt(args: argparse.Namespace, conn) -> None:
         try:
             data = json.loads(text)
         except ValueError as exc:
+            if text.lstrip().startswith("# Receipt"):
+                raise ValueError(
+                    "input is a Markdown receipt; verify the JSON export instead: "
+                    "dt --json receipt <run_id> --out <path>"
+                )
             raise ValueError("receipt is not valid JSON: {}".format(exc))
         result = receipt.verify_receipt(data)
     else:
