@@ -360,9 +360,13 @@ def build_parser() -> argparse.ArgumentParser:
     backup_p.add_argument("--passphrase", default=None)
     backup_p.add_argument("--passphrase-env", default="DAYTHREAD_BACKUP_PASSPHRASE")
 
-    bench_p = sub.add_parser("bench", help="run Daythread Bench v0 in a temp home")
+    bench_p = sub.add_parser("bench", help="run Daythread Bench in a temp home")
     bench_p.add_argument("--facts", type=int, default=300)
     bench_p.add_argument("--runs", type=int, default=20)
+    bench_p.add_argument("--suite", default=None, help="run the scenario suite instead of v0")
+    bench_p.add_argument("--seed", type=int, default=0)
+    bench_p.add_argument("--repeat", type=int, default=1)
+    bench_p.add_argument("--warmup", type=int, default=0)
 
     restore = sub.add_parser("restore", help="restore or verify a backup")
     restore.add_argument("path")
@@ -1404,6 +1408,24 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
 
 
 def _bench(args: argparse.Namespace) -> None:
+    if args.suite:
+        summary = bench.run_bench(args.suite, seed=args.seed, repeat=args.repeat,
+                                  warmup=args.warmup)
+        if args.as_json:
+            _print_json(summary)
+        else:
+            print("Daythread Bench {}".format(summary["format"]))
+            for item in summary["scenarios"]:
+                print("  {:<24} p50={:<8} p95={:<8} p99={:<8} errors={}".format(
+                    item["name"], item["p50_ms"], item["p95_ms"], item["p99_ms"], item["errors"]))
+            metrics = summary["suite_metrics"]
+            print("  suite p50={} p95={} p99={} runs={} errors={}".format(
+                metrics["p50_ms"], metrics["p95_ms"], metrics["p99_ms"], metrics["runs"],
+                metrics["errors"]))
+        if not summary["pass"]:
+            failed = [item["name"] for item in summary["scenarios"] if not item["pass"]]
+            raise BenchError("bench suite failed: {}".format(", ".join(failed) or "unknown"))
+        return
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
         conn = connect(home / "db.sqlite")
