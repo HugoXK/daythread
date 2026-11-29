@@ -139,6 +139,26 @@ class PolicyRuleTest(unittest.TestCase):
             policy.evaluate(explicit, self._request(risk="destructive")).decision, "allow"
         )
 
+    def test_risk_typos_are_rejected_not_evaluated(self):
+        for typo in ("Destructive", " destructive", "bogus"):
+            with self.assertRaises(policy.PolicyRuleError):
+                policy.Request(risk=typo)
+    def test_direct_rule_construction_cannot_bypass_validation(self):
+        for kwargs in ({"decision": "Deni"}, {"decision": "allow", "priority": True}):
+            with self.assertRaises(policy.PolicyRuleError):
+                policy.Rule(id="bad", **kwargs)
+
+    def test_legacy_invalid_decision_is_rejected(self):
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.compile_legacy({"external": "deny "})
+        self.assertIn("legacy.external", str(raised.exception))
+
+    def test_double_star_does_not_outrank_a_concrete_pattern(self):
+        star = policy.Rule(id="a.dstar", decision="ask", match={"capability": "**"})
+        concrete = policy.Rule(id="b.concrete", decision="ask", match={"capability": "mail.send"})
+        self.assertEqual((policy.rule_specificity(star), policy.rule_specificity(concrete)), (0, 1))
+        self.assertEqual(policy.evaluate([star, concrete], self._request()).rule_id, "b.concrete")
+
     def test_legacy_policy_matches_decide_for_each_risk(self):
         maps = [
             dict(policy.DEFAULTS),

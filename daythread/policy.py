@@ -52,22 +52,15 @@ def decide(conn: sqlite3.Connection, risk: str) -> str:
 
 # --- Capability policy rules (slice a of #50) -------------------------------
 #
-# Precedence contract, in this exact order:
-#   1. collect every enabled rule whose match dimensions all glob-match the request;
-#   2. deny wins: if any matching rule says `deny`, the result is `deny` even when a
-#      broader `allow` has a higher priority;
-#   3. among the winning decision's rules, the highest specificity wins, where
-#      specificity is the number of match dimensions constrained to something other
-#      than `*`;
-#   4. then the highest numeric priority;
-#   5. then the lexicographically smallest rule id.
+# Precedence contract, in this exact order: collect enabled matching rules -> deny
+# wins -> highest specificity (dimensions constrained to something other than `*`) ->
+# highest priority -> lexicographically smallest rule id.
 #
-# Rules are glob-only (`fnmatch` style, no regex). Legacy `policy.<risk>` settings
-# compile to `legacy.<risk>` rules at priority -1000 with `match={"risk": risk}`,
-# so a legacy-only install keeps today's decisions while explicit rules outrank it.
+# Rules are glob-only (`fnmatch`, no regex). Legacy `policy.<risk>` settings compile
+# to `legacy.<risk>` at priority -1000 with `match={"risk": risk}`, so a legacy-only
+# install keeps today's decisions while explicit rules outrank it.
 #
-# This module does not persist rules, call the runtime, or evaluate by itself:
-# the slice is inert until the runtime passes a Request in.
+# This slice is inert until the runtime passes a Request in.
 
 MATCH_DIMENSIONS = (
     "principal",
@@ -102,22 +95,15 @@ class PolicyRuleError(ValueError):
     """A rule was malformed; ``str(error)`` starts with the failing field path."""
 
 
-def _glob_is_valid(pattern: str) -> bool:
-    depth = 0
-    for character in pattern:
-        if character == "[":
-            depth += 1
-        elif character == "]":
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0
-
-
 def _validate_glob(value: object, path: str) -> str:
     if not isinstance(value, str) or not value:
         raise PolicyRuleError("{}: expected a non-empty glob string".format(path))
-    if not _glob_is_valid(value):
+    depth = 0
+    for character in value:
+        depth += {"[": 1, "]": -1}.get(character, 0)
+        if depth < 0:
+            raise PolicyRuleError("{}: malformed glob {!r}".format(path, value))
+    if depth:
         raise PolicyRuleError("{}: malformed glob {!r}".format(path, value))
     return value
 
@@ -130,12 +116,28 @@ def _validate_match(match: object, path: str) -> Dict[str, str]:
         dimension_path = "{}.{}".format(path, dimension)
         if dimension not in MATCH_DIMENSIONS:
             raise PolicyRuleError(
-                "{}: unknown match dimension (expected one of {})".format(
-                    dimension_path, ", ".join(MATCH_DIMENSIONS)
-                )
+                "{}: unknown match dimension (expected one of {})".format(dimension_path, ", ".join(MATCH_DIMENSIONS))
             )
         cleaned[dimension] = _validate_glob(pattern, dimension_path)
     return cleaned
+
+
+def _validate_rule_fields(rule_id, decision, version, priority, enabled, reason, match, path) -> Dict[str, str]:
+    if not isinstance(rule_id, str) or not rule_id.strip():
+        raise PolicyRuleError("{}.id: expected a non-empty string".format(path))
+    if decision not in DECISIONS:
+        raise PolicyRuleError(
+            "{}.decision: expected one of {}".format(path, ", ".join(DECISIONS))
+        )
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise PolicyRuleError("{}.version: expected a positive integer".format(path))
+    if not isinstance(priority, int) or isinstance(priority, bool):
+        raise PolicyRuleError("{}.priority: expected an integer".format(path))
+    if not isinstance(enabled, bool):
+        raise PolicyRuleError("{}.enabled: expected a boolean".format(path))
+    if not isinstance(reason, str):
+        raise PolicyRuleError("{}.reason: expected a string".format(path))
+    return _validate_match(match, "{}.match".format(path))
 
 
 @dataclass(frozen=True)
@@ -156,34 +158,26 @@ class Rule:
         for key in data:
             if key not in allowed:
                 raise PolicyRuleError("{}.{}: unknown rule field".format(path, key))
-        rule_id = data.get("id")
-        if not isinstance(rule_id, str) or not rule_id.strip():
-            raise PolicyRuleError("{}.id: expected a non-empty string".format(path))
-        decision = data.get("decision")
-        if decision not in DECISIONS:
-            raise PolicyRuleError(
-                "{}.decision: expected one of {}".format(path, ", ".join(DECISIONS))
-            )
-        version = data.get("version", 1)
-        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
-            raise PolicyRuleError("{}.version: expected a positive integer".format(path))
-        priority = data.get("priority", 0)
-        if not isinstance(priority, int) or isinstance(priority, bool):
-            raise PolicyRuleError("{}.priority: expected an integer".format(path))
-        enabled = data.get("enabled", True)
-        if not isinstance(enabled, bool):
-            raise PolicyRuleError("{}.enabled: expected a boolean".format(path))
-        reason = data.get("reason", "")
-        if not isinstance(reason, str):
-            raise PolicyRuleError("{}.reason: expected a string".format(path))
+        fields = [data.get(key, default) for key, default in (
+            ("id", None), ("decision", None), ("version", 1), ("priority", 0),
+            ("enabled", True), ("reason", ""), ("match", {}),
+        )]
+        match = _validate_rule_fields(*fields, path)
         return cls(
-            id=rule_id,
-            decision=decision,
-            match=_validate_match(data.get("match", {}), "{}.match".format(path)),
-            version=version,
-            priority=priority,
-            enabled=enabled,
-            reason=reason,
+            id=fields[0], decision=fields[1], version=fields[2], priority=fields[3],
+            enabled=fields[4], reason=fields[5], match=match,
+        )
+
+    def __post_init__(self) -> None:
+        _validate_rule_fields(self.id, self.decision, self.version, self.priority, self.enabled, self.reason, self.match, "rule")
+
+
+def _validate_risk_value(value: Optional[str], path: str) -> None:
+    if value is not None and value not in RISKS:
+        raise PolicyRuleError(
+            "{}: unknown risk tier {!r} (expected one of {})".format(
+                path, value, ", ".join(RISKS)
+            )
         )
 
 
@@ -195,6 +189,9 @@ class Request:
     risk: Optional[str] = None
     resource: Optional[str] = None
     context: Dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _validate_risk_value(self.risk, "request.risk")
 
 
 @dataclass(frozen=True)
@@ -221,7 +218,8 @@ def _matches(rule: Rule, request: Request) -> bool:
 
 
 def rule_specificity(rule: Rule) -> int:
-    return sum(1 for pattern in rule.match.values() if pattern != "*")
+    # `*`, `**`, `***` all match every value; they must not score specificity.
+    return sum(1 for pattern in rule.match.values() if set(pattern) != {"*"})
 
 
 def _order_key(rule: Rule) -> Tuple[int, int, str]:
@@ -232,9 +230,16 @@ def _order_key(rule: Rule) -> Tuple[int, int, str]:
 def compile_legacy(values: Mapping[str, str]) -> Tuple[Rule, ...]:
     rules: List[Rule] = []
     for risk in RISKS:
-        decision = values.get(risk, DEFAULTS[risk])
-        if decision not in DECISIONS:
-            continue
+        if risk in values:
+            decision = values[risk]
+            if decision not in DECISIONS:
+                raise PolicyRuleError(
+                    "legacy.{}: unknown decision {!r} (expected one of {})".format(
+                        risk, decision, ", ".join(DECISIONS)
+                    )
+                )
+        else:
+            decision = DEFAULTS[risk]
         rules.append(
             Rule(
                 id="legacy.{}".format(risk),
@@ -260,6 +265,7 @@ def evaluate(
     *,
     legacy: Optional[Mapping[str, str]] = None,
 ) -> Evaluation:
+    _validate_risk_value(request.risk, "request.risk")
     compiled = list(rules)
     if legacy is not None:
         compiled.extend(compile_legacy(legacy))
