@@ -64,7 +64,8 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(summary["format"], "daythread.bench.summary.v1")
         self.assertEqual(summary["version"], 1)
         self.assertEqual((summary["seed"], summary["repeat"], summary["warmup"]), (3, 2, 1))
-        self.assertEqual(sorted(summary["environment"]), ["cpu_count", "platform", "python"])
+        self.assertEqual(sorted(summary["environment"]),
+                         ["cpu_count", "cpu_model", "platform", "python"])
         self.assertRegex(summary["environment"]["python"], r"^\d+\.\d+\.\d+$")
         self.assertEqual(len(summary["scenarios"]), 1)
         self.assertIn("error_rate", summary["scenarios"][0])

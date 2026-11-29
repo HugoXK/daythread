@@ -1,24 +1,26 @@
 {
   "environment": {
     "cpu_count": 16,
+    "cpu_model": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
     "platform": "linux-x86_64",
     "python": "3.12.3"
   },
   "format": "daythread.bench.baseline.v1",
-  "git": {
-    "sha": "6794f72abab656e152f07498738a267fd7f2e879"
-  },
   "metrics": {
     "error_rate": 0.0,
-    "p50_ms": 81.2,
-    "p95_ms": 110.1,
-    "p99_ms": 110.1
+    "p50_ms": 24.4,
+    "p95_ms": 26.2,
+    "p99_ms": 26.2
   },
   "repeat": 7,
   "seed": 0,
   "suite": "memory",
   "thresholds": {
-    "relative_regression": 0.1,
+    "relative_regression": {
+      "p50_ms": 0.1,
+      "p95_ms": 0.25,
+      "p99_ms": 0.25
+    },
     "slo": {
       "error_rate": 0.0,
       "p95_ms": 2000.0

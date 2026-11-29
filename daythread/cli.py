@@ -1444,15 +1444,28 @@ def _bench(args: argparse.Namespace) -> None:
                     raise BenchError(decision["message"])
                 print("warning: {}".format(decision["message"]), file=sys.stderr)
                 return
-            verdict = bench.evaluate_baseline(summary, bench.load_baseline(args.suite))
+            baseline = bench.load_baseline(args.suite)
+            verdict = bench.evaluate_baseline(summary, baseline)
             if verdict["mismatches"]:
                 raise BenchError(
                     "baseline provenance mismatch: {}".format(", ".join(verdict["mismatches"])))
-            if verdict["blocking"]:
+            relative = bench.relative_metrics(verdict)
+            breached = [item["metric"] for item in verdict["checks"]
+                        if item["verdict"] == "slo_breach"]
+            if relative and not breached:
+                print("baseline: relative regression in {}; confirming with one re-run".format(
+                    ", ".join(relative)), file=sys.stderr)
+                second = bench.run_bench(args.suite, seed=args.seed, repeat=args.repeat,
+                                         warmup=args.warmup)
+                again = bench.evaluate_baseline(second, baseline)
+                numbers = bench.confirmation_numbers(verdict, again, relative)
+                if again["mismatches"] or again["blocking"]:
+                    raise BenchError(
+                        "baseline regression confirmed on two runs: {}".format(numbers))
+                print("baseline warning: relative regression not reproducible, second run "
+                      "passed: {}".format(numbers), file=sys.stderr)
+            elif verdict["blocking"]:
                 raise BenchError("baseline regression: {}".format(", ".join(verdict["blocking"])))
-            if verdict["warnings"]:
-                print("baseline warning: relative regression in {}".format(
-                    ", ".join(verdict["warnings"])), file=human)
             print("baseline: OK", file=human)
         return
     with tempfile.TemporaryDirectory() as tmp:

@@ -449,11 +449,23 @@ def _percentile(samples: List[float], q: float) -> float:
     return round(float(ordered[rank - 1]), 3)
 
 
+def _cpu_model() -> str:
+    """CPU model name, so two hosts with the same core count are not one fingerprint."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine() or "unknown"
+
+
 def environment_fingerprint() -> Dict[str, Any]:
     return {
         "python": "{}.{}.{}".format(*sys.version_info[:3]),
         "platform": "{}-{}".format(sys.platform, platform.machine()),
         "cpu_count": os.cpu_count() or 0,
+        "cpu_model": _cpu_model(),
     }
 
 
@@ -533,9 +545,10 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
 BASELINE_FORMAT = "daythread.bench.baseline.v1"
 BASELINE_ROOT = Path(__file__).resolve().parent.parent / "bench" / "baselines"
 BASELINE_METRICS = ("p50_ms", "p95_ms", "p99_ms", "error_rate")
-RELATIVE_REGRESSION = 0.10
+RELATIVE_METRICS = ("p50_ms", "p95_ms", "p99_ms")
 RELEASE_BRANCHES = ("main", "master")
 PROVENANCE_FIELDS = ("seed", "repeat", "warmup")
+ENVIRONMENT_FIELDS = ("python", "platform", "cpu_count", "cpu_model")
 
 
 class BenchBaselineError(BenchScenarioError):
@@ -558,10 +571,15 @@ def _validate_baseline(data: Any, source: str) -> None:
                             ("repeat", int), ("warmup", int)):
             _require(data, field, (kind,), field)
         _require(data, "environment", (dict,), "environment")
-        _require(data, "git", (dict,), "git")
         thresholds = _require(data, "thresholds", (dict,), "thresholds")
-        _require(thresholds, "relative_regression", (int, float),
-                  "thresholds.relative_regression")
+        relative = _require(thresholds, "relative_regression", (dict,),
+                            "thresholds.relative_regression")
+        for name in RELATIVE_METRICS:
+            _require(relative, name, (int, float), "thresholds.relative_regression." + name)
+        for name in relative:
+            if name not in RELATIVE_METRICS:
+                raise BenchScenarioError(
+                    "thresholds.relative_regression.{}: unknown metric".format(name))
         slo = _require(thresholds, "slo", (dict,), "thresholds.slo")
         metrics = _require(data, "metrics", (dict,), "metrics")
         for name in BASELINE_METRICS:
@@ -591,20 +609,31 @@ def provenance_mismatches(summary: Dict[str, Any], baseline: Dict[str, Any]) -> 
     run_env, recorded_env = summary.get("environment") or {}, baseline.get("environment") or {}
     pairs = [(field, summary.get(field), baseline.get(field)) for field in PROVENANCE_FIELDS]
     pairs += [("environment." + field, run_env.get(field), recorded_env.get(field))
-              for field in ("python", "platform", "cpu_count")]
+              for field in ENVIRONMENT_FIELDS]
     return ["{} (run {}, baseline {})".format(*pair) for pair in pairs if pair[1] != pair[2]]
 
 
-def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
-    """An absolute SLO breach blocks; a relative regression is a warning in this slice.
+def relative_metrics(verdict: Dict[str, Any]) -> List[str]:
+    """Metrics that tripped their band on this run, in verdict order."""
+    return [item["metric"] for item in verdict["checks"] if item["verdict"] == "relative_regression"]
 
-    A shared host's spread is wider than the band, so blocking would gate the scheduler;
-    #141 owns the variance machinery that turns the relative band into a blocker.
-    """
+
+def confirmation_numbers(first: Dict[str, Any], second: Dict[str, Any],
+                         metrics: List[str]) -> str:
+    """baseline -> first run -> second run, so a reader sees all three numbers."""
+    base = {item["metric"]: item["baseline"] for item in first["checks"]}
+    one = {item["metric"]: item["actual"] for item in first["checks"]}
+    two = {item["metric"]: item["actual"] for item in second["checks"]}
+    return ", ".join("{} {} -> {} -> {}".format(metric, base[metric], one[metric], two[metric])
+                     for metric in metrics)
+
+
+def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
+    """Every metric has its own relative band, and an absolute SLO breach also blocks."""
     mismatches = provenance_mismatches(summary, baseline)
     measured = summary.get("suite_metrics") or {}
     thresholds = baseline["thresholds"]
-    relative = float(thresholds.get("relative_regression", RELATIVE_REGRESSION))
+    relative = thresholds["relative_regression"]
     slo = thresholds.get("slo") or {}
     checks = []
     for name in BASELINE_METRICS:
@@ -613,16 +642,15 @@ def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict
         delta = (actual - base) / base if base else (0.0 if actual <= 0.0 else float("inf"))
         if name in slo and actual > float(slo[name]):
             verdict = "slo_breach"
-        elif delta > relative:
+        elif name in relative and delta > float(relative[name]):
             verdict = "relative_regression"
         else:
             verdict = "pass"
         checks.append({"metric": name, "baseline": base, "actual": actual,
                        "delta": round(delta, 6), "verdict": verdict})
-    blocking = [item["metric"] for item in checks if item["verdict"] == "slo_breach"]
-    warnings = [item["metric"] for item in checks if item["verdict"] == "relative_regression"]
+    blocking = [item["metric"] for item in checks if item["verdict"] != "pass"]
     return {"pass": not mismatches and not blocking, "mismatches": mismatches,
-            "blocking": blocking, "warnings": warnings, "checks": checks}
+            "blocking": blocking, "checks": checks}
 
 
 def _git_output(root: Path, *argv: str) -> Tuple[int, str]:

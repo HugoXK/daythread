@@ -13,6 +13,29 @@
 | `dt ask <text> [--stream]` | model gateway (local echo by default) |
 | `dt model list|usage` | model config and usage |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
+| `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
+
+## Bench suites and baselines
+
+```bash
+dt bench --suite memory --repeat 7 --warmup 2 --seed 0                     # measure
+dt bench --suite memory --repeat 7 --warmup 2 --seed 0 --baseline          # gate the run
+dt bench --suite memory --repeat 7 --warmup 2 --seed 0 --update-baseline   # rewrite metrics
+```
+
+`bench/baselines/<suite>.json` records the metrics, the per-metric relative bands
+(`thresholds.relative_regression`), and the parameters and environment fingerprint the
+numbers were measured under. The gate refuses a run whose `seed`, `repeat`, `warmup` or
+environment fingerprint differs, naming the field, so it never compares across regimes:
+
+```
+error: baseline provenance mismatch: repeat (run 1, baseline 7), warmup (run 0, baseline 2)
+```
+
+Every metric has its own relative band except `error_rate`, which is judged by the SLO
+only. `--update-baseline` requires the explicit flag and a clean work tree, and refuses a
+run whose provenance does not match the document. A missing baseline fails closed on a
+release branch and warns with exit 0 on a feature branch.
 
 ## Memory and privacy
 
