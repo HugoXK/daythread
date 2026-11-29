@@ -92,6 +92,311 @@ class ReviewGateTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("commit comment", detail)
 
+    def _evaluate_issue_comment(self, body):
+        fake = FakeApi(
+            issue_comments=[
+                {
+                    "user": {"login": "HugoXK-bot"},
+                    "body": body,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        )
+        with patch.object(review_gate, "api", fake):
+            return review_gate.evaluate(pull(), "HugoXK-bot", False)
+
+    def _evaluate_review(self, body):
+        review = {
+            "user": {"login": "HugoXK-bot"},
+            "commit_id": HEAD,
+            "state": "COMMENTED",
+            "body": body,
+            "submitted_at": "2026-01-01T00:00:00Z",
+        }
+        fake = FakeApi(reviews=[review])
+        with patch.object(review_gate, "api", fake):
+            return review_gate.evaluate(pull(), "HugoXK-bot", False)
+
+    def test_issue_comment_markdown_wrapped_sha_binds(self):
+        ok, detail = self._evaluate_issue_comment(
+            "Verdict: PASS at **{}**".format(HEAD)
+        )
+        self.assertTrue(ok, detail)
+        ok, detail = self._evaluate_issue_comment(
+            "Verdict: PASS at **{}**".format("b" * 40)
+        )
+        self.assertFalse(ok, detail)
+
+    def test_commented_review_wrapped_sha_forms_bind(self):
+        old = "b" * 40
+        for template in (
+            "Verdict: PASS at {}",
+            "Verdict: PASS at **{}**",
+            "Verdict: PASS at ({})",
+            "Verdict: PASS at `{}`",
+            "Verdict: PASS at — {}",
+            "Verdict: PASS sha {}",
+            "Verdict: PASS at sha {}",
+        ):
+            ok, detail = self._evaluate_review(template.format(old))
+            self.assertFalse(ok, detail)
+            ok, detail = self._evaluate_review(template.format(HEAD))
+            self.assertTrue(ok, detail)
+
+    def test_commit_comment_markdown_wrapped_old_sha_is_red(self):
+        fake = FakeApi(
+            commit_comments=[
+                {
+                    "user": {"login": "HugoXK-bot"},
+                    "body": "Verdict: PASS at **{}**".format("b" * 40),
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        )
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_issue_comment_old_sha_with_new_head_in_prose_is_red(self):
+        old = "b" * 40
+        body = "head moved to {head}; my earlier verdict is superseded:\n\nVerdict: PASS at {old}".format(
+            head=HEAD, old=old
+        )
+        ok, detail = self._evaluate_issue_comment(body)
+        self.assertFalse(ok, detail)
+
+    def test_issue_comment_genuine_head_verdict_is_green(self):
+        body = "Verdict: PASS at {head}\n\nhead is {head}".format(head=HEAD)
+        ok, detail = self._evaluate_issue_comment(body)
+        self.assertTrue(ok, detail)
+
+    def test_issue_comment_fenced_old_verdict_is_red(self):
+        old = "b" * 40
+        body = "head moved to {head}\n```\nVerdict: PASS at {old}\n```".format(
+            head=HEAD, old=old
+        )
+        ok, detail = self._evaluate_issue_comment(body)
+        self.assertFalse(ok, detail)
+
+    def test_issue_comment_seven_char_prefix_is_rejected(self):
+        body = "Verdict: PASS at {short}\nhead is {head}".format(
+            short=HEAD[:7], head=HEAD
+        )
+        ok, detail = self._evaluate_issue_comment(body)
+        self.assertFalse(ok, detail)
+
+    def test_issue_comment_requires_adjacent_sha_token(self):
+        old = "b" * 40
+        for label, body in (
+            ("no-at", "Verdict: PASS head {}".format(HEAD)),
+            ("sha-old", "Verdict: PASS sha {}".format(old)),
+            ("short-then-head", "Verdict: PASS at {} head {}".format(HEAD[:7], HEAD)),
+            ("39-then-head", "Verdict: PASS at {} head {}".format(HEAD[:39], HEAD)),
+            ("old-then-head", "Verdict: PASS at {} head {}".format(old, HEAD)),
+        ):
+            ok, detail = self._evaluate_issue_comment(body)
+            self.assertFalse(ok, "{}: {}".format(label, detail))
+
+    def test_issue_comment_adjacent_wrapper_forms_bind(self):
+        old = "b" * 40
+        for template in (
+            "Verdict: PASS at {}",
+            "Verdict: PASS at **{}**",
+            "Verdict: PASS at ({})",
+            "Verdict: PASS at `{}`",
+            "Verdict: PASS at — {}",
+            "Verdict: PASS at sha {}",
+            "Verdict: PASS sha {}",
+            "Verdict: PASS @{}",
+        ):
+            ok, detail = self._evaluate_issue_comment(template.format(HEAD))
+            self.assertTrue(ok, "{}: {}".format(template, detail))
+            ok, detail = self._evaluate_issue_comment(template.format(old))
+            self.assertFalse(ok, "{}: {}".format(template, detail))
+
+    def test_commented_review_short_adjacent_token_blocks(self):
+        old = "b" * 40
+        for body in (
+            "Verdict: PASS at {} head {}".format(HEAD[:7], HEAD),
+            "Verdict: PASS at {} head {}".format(HEAD[:39], HEAD),
+            "Verdict: PASS at {} head {}".format(old, HEAD),
+            "Verdict: PASS head {}".format(HEAD),
+        ):
+            ok, detail = self._evaluate_review(body)
+            self.assertFalse(ok, "{}: {}".format(body, detail))
+
+    def test_issue_comment_without_sha_is_red(self):
+        ok, detail = self._evaluate_issue_comment("Verdict: PASS\nhead is " + HEAD)
+        self.assertFalse(ok, detail)
+
+    def test_issue_comment_first_verdict_decides(self):
+        old = "b" * 40
+        first_old = "Verdict: PASS at {old}\n\nhead moved to {head}".format(
+            old=old, head=HEAD
+        )
+        ok, detail = self._evaluate_issue_comment(first_old)
+        self.assertFalse(ok, detail)
+
+        first_head = "Verdict: PASS at {head}\n\nReplaces: earlier Verdict: PASS at {old}".format(
+            head=HEAD, old=old
+        )
+        ok, detail = self._evaluate_issue_comment(first_head)
+        self.assertTrue(ok, detail)
+
+    def test_commented_review_unfenced_old_sha_is_red(self):
+        old = "b" * 40
+        review = {
+            "user": {"login": "HugoXK-bot"},
+            "commit_id": HEAD,
+            "state": "COMMENTED",
+            "body": "Verdict: PASS at {}\nhead is {}".format(old, HEAD),
+            "submitted_at": "2026-01-01T00:00:00Z",
+        }
+        fake = FakeApi(reviews=[review])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commented_review_earlier_old_sha_quote_blocks(self):
+        old = "b" * 40
+        review = {
+            "user": {"login": "HugoXK-bot"},
+            "commit_id": HEAD,
+            "state": "COMMENTED",
+            "body": "Earlier:\nVerdict: PASS at {}".format(old),
+            "submitted_at": "2026-01-01T00:00:00Z",
+        }
+        fake = FakeApi(reviews=[review])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commit_comment_earlier_old_sha_quote_blocks(self):
+        old = "b" * 40
+        fake = FakeApi(
+            commit_comments=[
+                {
+                    "user": {"login": "HugoXK-bot"},
+                    "body": "Earlier:\nVerdict: PASS at {}".format(old),
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        )
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commented_review_no_sha_verdict_first_line_only(self):
+        def review(body):
+            return {
+                "user": {"login": "HugoXK-bot"},
+                "commit_id": HEAD,
+                "state": "COMMENTED",
+                "body": body,
+                "submitted_at": "2026-01-01T00:00:00Z",
+            }
+
+        fake = FakeApi(reviews=[review("Verdict: PASS\nhead is " + HEAD)])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertTrue(ok, detail)
+
+        fake = FakeApi(reviews=[review("head is {}\nVerdict: PASS".format(HEAD))])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commented_review_fenced_old_verdict_is_red(self):
+        old = "b" * 40
+        review = {
+            "user": {"login": "HugoXK-bot"},
+            "commit_id": HEAD,
+            "state": "COMMENTED",
+            "body": "```\nVerdict: PASS at {}\n```\nhead is {}".format(old, HEAD),
+            "submitted_at": "2026-01-01T00:00:00Z",
+        }
+        fake = FakeApi(reviews=[review])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commit_comment_fenced_old_verdict_is_red(self):
+        old = "b" * 40
+        fake = FakeApi(
+            commit_comments=[
+                {
+                    "user": {"login": "HugoXK-bot"},
+                    "body": "```\nVerdict: PASS at {}\n```\nhead is {}".format(
+                        old, HEAD
+                    ),
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        )
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commit_comment_old_sha_is_red(self):
+        old = "b" * 40
+        fake = FakeApi(
+            commit_comments=[
+                {
+                    "user": {"login": "HugoXK-bot"},
+                    "body": "Verdict: PASS at {}\nhead is {}".format(old, HEAD),
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        )
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commit_comment_no_sha_verdict_first_line_only(self):
+        def comment(body):
+            return {
+                "user": {"login": "HugoXK-bot"},
+                "body": body,
+                "created_at": "2026-01-01T00:00:00Z",
+            }
+
+        fake = FakeApi(commit_comments=[comment("Verdict: PASS\nhead is " + HEAD)])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertTrue(ok, detail)
+
+        fake = FakeApi(commit_comments=[comment("looks fine\n\nVerdict: PASS")])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_commented_review_no_sha_after_blank_line_is_red(self):
+        review = {
+            "user": {"login": "HugoXK-bot"},
+            "commit_id": HEAD,
+            "state": "COMMENTED",
+            "body": "looks fine\n\nVerdict: PASS",
+            "submitted_at": "2026-01-01T00:00:00Z",
+        }
+        fake = FakeApi(reviews=[review])
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+
+    def test_parse_verdict_ignores_fences_and_quotes(self):
+        self.assertIsNone(
+            review_gate.parse_verdict("```\nVerdict: PASS at {}\n```".format(HEAD))
+        )
+        self.assertIsNone(
+            review_gate.parse_verdict("> Verdict: PASS at {}".format(HEAD))
+        )
+        self.assertEqual(review_gate.parse_verdict("Verdict: PASS"), "PASS")
+
+    def test_inline_and_quoted_verdict_forms_are_already_non_parsing(self):
+        old = "b" * 40
+        self.assertIsNone(review_gate.parse_verdict("Earlier: Verdict: PASS at " + old))
+        self.assertIsNone(review_gate.parse_verdict("> Verdict: PASS at " + old))
+
 
 if __name__ == "__main__":
     unittest.main()
