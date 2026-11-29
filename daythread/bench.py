@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import statistics
+import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import memory, proactivity, receipt, runtime
+from .db import connect, init_db
 
 
 def _receipt_tamper_case(conn, home: Path) -> bool:
@@ -145,3 +150,275 @@ def run(
         and undo_ok
     )
     return results
+
+# Bench v1 scenario fixtures (slice a of #49): schema, isolation, guards.
+SCENARIO_FORMAT = "daythread.bench.scenario.v1"
+SCENARIO_ROOT = Path(__file__).resolve().parent.parent / "bench" / "scenarios"
+DEFAULT_SCENARIO_TIMEOUT_MS = 5000
+_RESULT_PREFIX = "BENCH_RESULT "
+
+
+class BenchScenarioError(ValueError):
+    """Malformed scenario fixture; the message names the failing field path."""
+
+
+class BenchGuardError(RuntimeError):
+    """A scenario touched the network or a path outside its temp home."""
+
+
+def _require(mapping: Dict[str, Any], key: str, types: Tuple[type, ...], path: str) -> Any:
+    if key not in mapping:
+        raise BenchScenarioError("{}: missing required field".format(path))
+    value = mapping[key]
+    if not isinstance(value, types):
+        raise BenchScenarioError("{}: expected {}, got {}".format(
+            path, "/".join(t.__name__ for t in types), type(value).__name__))
+    return value
+
+
+_SEED_FIELDS = {
+    "facts": ("subject_type", "subject_id", "predicate", "value"),
+    "tasks": ("title",),
+    "calendar": ("title", "start"),
+    "signals": ("source", "kind", "payload"),
+    "webhooks": ("source", "payload"),
+    "connector_items": ("connector", "kind", "external_id", "payload"),
+}
+_SEED_TYPES = {"value": (str, int, float, bool), "payload": (dict,)}
+
+
+def _validate_fields(data: Dict[str, Any]) -> None:
+    if _require(data, "format", (str,), "format") != SCENARIO_FORMAT:
+        raise BenchScenarioError("format: unknown format {!r}".format(data["format"]))
+    for key in ("name", "suite"):
+        if not _require(data, key, (str,), key).strip():
+            raise BenchScenarioError("{}: must not be empty".format(key))
+    seed = _require(data, "seed", (dict,), "seed")
+    states = _require(_require(data, "expect", (dict,), "expect"), "run_states", (list,),
+                      "expect.run_states")
+    timeout = data.get("timeout_ms")
+    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int)
+                                or timeout <= 0):
+        raise BenchScenarioError("timeout_ms: expected positive integer")
+    for key, names in _SEED_FIELDS.items():
+        for index, item in enumerate(_require(seed, key, (list,), "seed." + key)):
+            path = "seed.{}[{}]".format(key, index)
+            if not isinstance(item, dict):
+                raise BenchScenarioError("{}: expected object, got {}".format(
+                    path, type(item).__name__))
+            for name in names:
+                _require(item, name, _SEED_TYPES.get(name, (str,)), path + "." + name)
+            for name in ("due", "end"):
+                if name in item and not isinstance(item[name], str):
+                    raise BenchScenarioError("{}: expected str, got {}".format(
+                        path + "." + name, type(item[name]).__name__))
+    for index, step in enumerate(_require(data, "steps", (list,), "steps")):
+        path = "steps[{}]".format(index)
+        if not _require(step, "tool", (str,), path + ".tool").strip():
+            raise BenchScenarioError("{}.tool: must not be empty".format(path))
+        _require(step, "args", (dict,), path + ".args")
+    for index, state in enumerate(states):
+        if not isinstance(state, str):
+            raise BenchScenarioError("expect.run_states[{}]: expected str, got {}".format(
+                index, type(state).__name__))
+
+
+def _validate_scenario(data: Any, source: str) -> None:
+    if not isinstance(data, dict):
+        raise BenchScenarioError("{}: expected object, got {}".format(source, type(data).__name__))
+    try:
+        _validate_fields(data)
+    except BenchScenarioError as exc:
+        raise BenchScenarioError("{}: {}".format(source, exc))
+
+
+def _load_one(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BenchScenarioError("{}: cannot load scenario: {}".format(path.name, exc))
+    _validate_scenario(data, path.name)
+    data["_source"] = path.name
+    return data
+
+
+def load_scenarios(suite: str, root: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Load and fully validate the whole suite before anything runs."""
+    directory = (Path(root) if root is not None else SCENARIO_ROOT) / suite
+    paths = sorted(directory.glob("*.json"))
+    if not directory.is_dir():
+        raise BenchScenarioError("suite {}: directory not found: {}".format(suite, directory))
+    if not paths:
+        raise BenchScenarioError("suite {}: no scenarios under {}".format(suite, directory))
+    return [_load_one(path) for path in paths]
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _guard_roots() -> Tuple[Path, ...]:
+    roots: List[Path] = [Path(__file__).resolve().parents[1]]
+    for prefix in (sys.prefix, sys.base_prefix):
+        resolved = Path(prefix).resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _install_scenario_guards(home: Path) -> None:
+    """Deny socket use and path I/O outside ``home`` for this process."""
+    home = Path(home).resolve()
+    roots = _guard_roots()
+
+    def _hook(event: str, args: Tuple[Any, ...]) -> None:
+        if event.startswith("socket.") and event != "socket.gethostname":
+            raise BenchGuardError("socket access is not allowed in a bench scenario")
+        if event != "open" or isinstance(args[0], int):
+            return
+        try:
+            path = Path(os.fspath(args[0])).resolve()
+        except (TypeError, ValueError):
+            return
+        if _within(path, home):
+            return
+        mode = args[1]
+        write_bits = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        writing = any(char in mode for char in "wax+") if isinstance(mode, str) else bool(
+            int(mode) & write_bits) if isinstance(mode, int) else False
+        if writing:
+            raise BenchGuardError("write outside temp home: {}".format(path))
+        if not any(_within(path, root) for root in roots):
+            raise BenchGuardError("read outside temp home: {}".format(path))
+
+    sys.addaudithook(_hook)
+
+
+def _seed_scenario(conn, home: Path, seed: Dict[str, Any], source: str) -> None:
+    now = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    for fact in seed.get("facts", []):
+        memory.add_fact(conn, fact["subject_type"], fact["subject_id"], fact["predicate"], fact["value"], source="bench:" + source)
+    conn.executemany(
+        "INSERT OR IGNORE INTO tasks(id, title, status, due, source_run, created_at, updated_at)"
+        " VALUES (?, ?, 'open', ?, NULL, ?, ?)",
+        [("bench-{}-task-{}".format(source, i), t["title"], t.get("due"), now, now)
+         for i, t in enumerate(seed.get("tasks", []))])
+    conn.executemany(
+        "INSERT OR IGNORE INTO calendar_events(id, title, start, end, source_run, created_at)"
+        " VALUES (?, ?, ?, ?, NULL, ?)",
+        [("bench-{}-event-{}".format(source, i), e["title"], e["start"], e.get("end"), now)
+         for i, e in enumerate(seed.get("calendar", []))])
+    for signal in seed.get("signals", []):
+        proactivity.ingest_signal(conn, signal["source"], signal["kind"], signal["payload"])
+    for webhook in seed.get("webhooks", []):
+        proactivity.ingest_signal(conn, webhook["source"], "webhook", webhook["payload"])
+    conn.executemany(
+        "INSERT OR IGNORE INTO connector_items(id, connector, kind, external_id, payload, ts)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        [("bench-{}-item-{}".format(source, i), it["connector"], it["kind"], it["external_id"],
+          json.dumps(it["payload"], sort_keys=True), now)
+         for i, it in enumerate(seed.get("connector_items", []))])
+    conn.commit()
+
+
+def _scenario_child(scenario_path: str, home: str, probe: str = "") -> int:
+    """Subprocess entry point: guard, seed, execute, assert; never a traceback."""
+    home_path = Path(home).resolve()
+    record: Dict[str, Any] = {"name": None, "pass": False, "error": None, "ms": None, "home": str(home_path)}
+    started = time.perf_counter()
+    try:
+        _install_scenario_guards(home_path)
+        if probe == "path":
+            Path("/etc/passwd").read_text(encoding="utf-8", errors="ignore")
+        elif probe == "socket":
+            import socket  # noqa: PLC0415 - only the test-only probe needs it
+
+            with socket.create_connection(("127.0.0.1", 9), timeout=0.2):
+                pass
+        elif probe == "write":
+            (Path(__file__).resolve().parents[1] / "bench-guard-probe.txt").write_text(
+                "x", encoding="utf-8")
+        elif probe == "sleep":
+            time.sleep(5.0)
+        data = _load_one(Path(scenario_path))
+        record["name"] = data["name"]
+        conn = connect(home_path / "daythread.db")
+        try:
+            init_db(conn)
+            _seed_scenario(conn, home_path, data["seed"],
+                           str(data.get("_source") or data["name"]))
+            states = [str(runtime.propose(conn, home_path, step["tool"], step["args"],
+                                          intent="bench scenario {} step {}".format(
+                                              data["name"], index)).get("state"))
+                      for index, step in enumerate(data["steps"])]
+        finally:
+            conn.close()
+        expected = list(data["expect"]["run_states"])
+        if states != expected:
+            raise AssertionError("run_states: expected {}, got {}".format(expected, states))
+        record["pass"] = True
+    except BenchGuardError as exc:
+        record["error"] = "BenchGuardError: {}".format(exc)
+    except Exception as exc:  # noqa: BLE001 - the child reports, the parent records
+        record["error"] = "{}: {}".format(type(exc).__name__, exc)
+    finally:
+        record["ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+    print(_RESULT_PREFIX + json.dumps(record, sort_keys=True))
+    return 0 if record["pass"] else 3
+
+
+def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optional[int] = None,
+                 python: Optional[str] = None) -> Dict[str, Any]:
+    """Run one scenario in its own process and temp home. Never raises."""
+    if isinstance(scenario, dict):
+        _validate_scenario(scenario, str(scenario.get("_source") or "scenario"))
+        data = dict(scenario)
+    else:
+        data = _load_one(Path(scenario))
+    limit = timeout_ms or data.get("timeout_ms") or DEFAULT_SCENARIO_TIMEOUT_MS
+    home_dir = Path(tempfile.mkdtemp(prefix="daythread-bench-"))
+    scenario_file = home_dir / "scenario.json"
+    payload = {k: v for k, v in data.items() if k != "_source"}
+    scenario_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    env = dict(os.environ)
+    env["DAYTHREAD_HOME"] = str(home_dir)
+    root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = root + ((os.pathsep + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
+    entry = "import sys; from daythread.bench import _scenario_child; sys.exit(_scenario_child(*sys.argv[1:]))"
+    command = [python or sys.executable, "-c", entry, str(scenario_file), str(home_dir), probe or ""]
+    record = {"name": data["name"], "pass": False, "error": None, "ms": None, "returncode": None,
+              "stderr": "", "home": str(home_dir)}
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(command, cwd=str(home_dir), env=env, capture_output=True,
+                              text=True, timeout=limit / 1000.0)
+    except subprocess.TimeoutExpired:
+        record["error"] = "timeout after {} ms".format(limit)
+        record["ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        return record
+    record["ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+    record["returncode"] = proc.returncode
+    record["stderr"] = (proc.stderr or "")[-2000:]
+    for line in proc.stdout.splitlines():
+        if not line.startswith(_RESULT_PREFIX):
+            continue
+        try:
+            child = json.loads(line[len(_RESULT_PREFIX):])
+        except ValueError:
+            break
+        if isinstance(child, dict):
+            for key in ("name", "pass", "error", "ms", "home"):
+                if child.get(key) is not None:
+                    record[key] = child[key]
+        break
+    if proc.returncode == 0 and record.get("pass"):
+        return record
+    record["error"] = record["error"] or "runner exited {}".format(proc.returncode)
+    return record
+
+
+def run_suite(suite: str, root: Optional[Path] = None, probe: Optional[str] = None,
+              python: Optional[str] = None) -> Dict[str, Any]:
+    scenarios = load_scenarios(suite, root=root)
+    results = [run_scenario(item, probe=probe, python=python) for item in scenarios]
+    return {"suite": suite, "scenarios": results, "pass": all(item["pass"] for item in results)}
