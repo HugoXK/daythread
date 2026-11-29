@@ -26,6 +26,7 @@ from . import (
     memory,
     migrations,
     models,
+    net,
     obs,
     proactivity,
     receipt,
@@ -209,6 +210,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
             path = parsed.path.rstrip("/") or "/"
             query = parse_qs(parsed.query)
             conn = connect(db_path)
+            net_tokens = net.push_bind(conn)
             try:
                 if not is_initialized(conn):
                     init_db(conn)
@@ -273,6 +275,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     request_id,
                 )
             finally:
+                net.pop_bind(net_tokens)
                 conn.close()
 
         def _route(
@@ -651,6 +654,14 @@ def _prometheus(conn: sqlite3.Connection) -> str:
     for name, value in obs.snapshot(conn).items():
         safe = re.sub(r"[^a-zA-Z0-9_]", "_", name)
         lines.append("daythread_{} {}".format(safe, value))
+    egress = net.stats()
+    lines.append("# TYPE daythread_net_denied_total counter")
+    lines.append("daythread_net_denied_total {}".format(egress["denied_total"]))
+    lines.append("daythread_net_allowed_total {}".format(egress["allowed_total"]))
+    for reason, count in sorted(egress["denied_by_reason"].items()):
+        lines.append(
+            'daythread_net_denied_total{{reason="{}"}} {}'.format(reason, count)
+        )
     return "\n".join(lines) + "\n"
 
 

@@ -13,6 +13,7 @@ class ContractTest(unittest.TestCase):
         for command in (
             "init",
             "migrate",
+            "net",
             "doctor",
             "fact",
             "plan",

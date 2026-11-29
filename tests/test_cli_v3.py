@@ -244,6 +244,9 @@ class CliV3Test(unittest.TestCase):
     def test_sync_push_pull_cli(self):
         server = relay.RelayServer(Path(self.home) / "relay", token="t", port=0).start()
         try:
+            for home in (self.home, str(Path(self.home) / "other")):
+                run_cli(["--home", home, "config", "set", "net.allow_private", "1"])
+                run_cli(["--home", home, "config", "set", "net.allow_http", "1"])
             run_cli(
                 [
                     "--home",

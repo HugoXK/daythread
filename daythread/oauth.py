@@ -24,6 +24,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
+from . import net
 from .crypto import SecretVault
 from .db import get_setting
 from .errors import DaythreadError, ProviderError, ValidationError
@@ -359,8 +360,7 @@ def _token_request(
         if opener is not None:
             raw = opener(request)
         else:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                raw = response.read()
+            raw = net.fetch(request, timeout=30)
         if hasattr(raw, "read"):
             raw = raw.read()
         payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)

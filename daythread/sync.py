@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import quote
 from uuid import uuid4
 
-from . import backup, crypto, migrations, obs
+from . import backup, crypto, migrations, net, obs
 from .db import canonical, get_setting, set_setting, utc_now
 from .errors import BackupError, DaythreadError, ProviderError
 
@@ -139,9 +139,10 @@ def push(
     url = "{}/v1/bundles/{}".format(relay_url.rstrip("/"), quote(target, safe=""))
     headers = {"If-Match": if_match} if if_match else None
     try:
-        result = _relay_request(
-            "PUT", url, relay_token, payload=bundle, headers=headers
-        )
+        with net.bind(conn):
+            result = _relay_request(
+                "PUT", url, relay_token, payload=bundle, headers=headers
+            )
     except ProviderError as exc:
         if on_conflict != "pull" or "409" not in str(exc):
             raise
@@ -155,9 +156,10 @@ def push(
             replace=False,
         )
         bundle = build_bundle(conn, passphrase)
-        result = _relay_request(
-            "PUT", url, relay_token, payload=bundle, headers=None
-        )
+        with net.bind(conn):
+            result = _relay_request(
+                "PUT", url, relay_token, payload=bundle, headers=None
+            )
     obs.audit(conn, "sync.pushed", actor="user", target=target)
     return result
 
@@ -172,20 +174,27 @@ def pull(
     replace: bool = False,
 ) -> Dict[str, int]:
     target = remote_device or device_id(conn)
-    bundle = _relay_request(
-        "GET",
-        "{}/v1/bundles/{}".format(relay_url.rstrip("/"), quote(target, safe="")),
-        relay_token,
-    )
+    with net.bind(conn):
+        bundle = _relay_request(
+            "GET",
+            "{}/v1/bundles/{}".format(relay_url.rstrip("/"), quote(target, safe="")),
+            relay_token,
+        )
     counts = import_bundle(conn, bundle, passphrase, replace=replace)
     obs.audit(conn, "sync.pulled", actor="user", target=target, detail=counts)
     return counts
 
 
-def list_remote(relay_url: str, relay_token: str) -> Any:
-    return _relay_request(
-        "GET", "{}/v1/bundles".format(relay_url.rstrip("/")), relay_token
+def list_remote(relay_url: str, relay_token: str, conn=None) -> Any:
+    request = (
+        "GET",
+        "{}/v1/bundles".format(relay_url.rstrip("/")),
+        relay_token,
     )
+    if conn is not None:
+        with net.bind(conn):
+            return _relay_request(*request)
+    return _relay_request(*request)
 
 
 def _relay_request(
@@ -212,8 +221,7 @@ def _relay_request(
         if opener is not None:
             raw = opener(request)
         else:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                raw = response.read()
+            raw = net.fetch(request, timeout=30)
         if hasattr(raw, "read"):
             raw = raw.read()
         return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)

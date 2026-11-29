@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- All outbound HTTP(S) now goes through a central egress guard
+  (`daythread/net.py`): deny-by-default private/loopback/link-local/metadata
+  targets, DNS answers vetted as a set, IP pinning with hostname TLS
+  validation, per-hop redirect re-validation with credential stripping, and
+  body/header/timeout/redirect caps. Connectors, model providers, OAuth, and
+  relay sync use it; a test fails on new direct `urlopen`.
+- New `dt net check` and `dt net allowlist ls|add|rm`; settings
+  `net.allow_hosts`, `net.allow_private`, `net.allow_http`, `net.max_bytes`,
+  `net.max_header_bytes`, `net.max_redirects`, `net.timeout_seconds`.
+  Denials are audited as `net.denied` and exported as
+  `daythread_net_denied_total{reason=...}` on `/metrics`.
+
 ## 0.24.0 — brand and UI redesign
 
 - New Daythread / 朝夕 identity: dawn-to-dusk thread mark, warm/cool gradient,
