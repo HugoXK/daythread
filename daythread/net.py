@@ -257,7 +257,10 @@ def _always_blocked(address) -> bool:
 def _private_blocked(address) -> bool:
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
-    return address.is_private or address.is_loopback
+    # ``is_global`` is the right test, not ``is_private``: CGNAT (100.64/10)
+    # and other non-public blocks are neither private nor reserved, and a
+    # deny-by-default policy must not treat them as reachable.
+    return not address.is_global
 
 
 def vet_addresses(host: str, addresses: Iterable[str], policy: EgressPolicy) -> Tuple[str, ...]:
@@ -282,7 +285,7 @@ def vet_addresses(host: str, addresses: Iterable[str], policy: EgressPolicy) -> 
         if not allow_private and _private_blocked(parsed):
             raise _deny(
                 "private_address",
-                "refusing to connect to private or loopback address {} for {}; "
+                "refusing to connect to non-public address {} for {}; "
                 "set net.allow_private=1 or allowlist the host".format(parsed, host),
                 host=host,
             )
