@@ -257,9 +257,7 @@ def _always_blocked(address) -> bool:
 def _private_blocked(address) -> bool:
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
-    # ``is_global`` is the right test, not ``is_private``: CGNAT (100.64/10)
-    # and other non-public blocks are neither private nor reserved, and a
-    # deny-by-default policy must not treat them as reachable.
+    # is_global, not is_private: CGNAT (100.64/10) is neither private nor reserved.
     return not address.is_global
 
 

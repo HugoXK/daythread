@@ -41,16 +41,8 @@ class AddressPolicyTest(unittest.TestCase):
         )
 
     def test_private_loopback_and_link_local_are_denied(self):
-        for address in (
-            "127.0.0.1",
-            "10.0.0.5",
-            "192.168.1.10",
-            "::1",
-            "fe80::1",
-            "100.64.0.1",
-            "100.127.255.254",
-            "::ffff:100.64.0.1",
-        ):
+        cgnat = ("100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1")
+        for address in ("127.0.0.1", "10.0.0.5", "192.168.1.10", "::1", "fe80::1", *cgnat):
             with self.assertRaises(EgressDenied):
                 net.vet_addresses("example.com", [address], net.EgressPolicy())
 
