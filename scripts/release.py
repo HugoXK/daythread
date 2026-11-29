@@ -139,6 +139,22 @@ def generate_signing_key(path: Path) -> Path:
     return path
 
 
+def export_public_key(signing_key: Path, out: Path) -> Path:
+    if not HAVE_ED25519:
+        raise RuntimeError("cryptography is required for Ed25519 signing")
+    private = serialization.load_pem_private_key(
+        Path(signing_key).read_bytes(), password=None
+    )
+    data = private.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    return out
+
+
 def sign_manifest_ed25519(manifest: Dict[str, Any], signing_key: Path) -> Dict[str, Any]:
     if not HAVE_ED25519:
         raise RuntimeError("cryptography is required for Ed25519 signing")
@@ -258,10 +274,15 @@ def main(argv=None) -> int:
     parser.add_argument("--key-env", default="DAYTHREAD_RELEASE_KEY")
     parser.add_argument("--signing-key", default=None)
     parser.add_argument("--generate-key", default=None)
+    parser.add_argument("--export-public-key", default=None)
     args = parser.parse_args(argv)
     if args.generate_key:
         path = generate_signing_key(Path(args.generate_key))
         print(json.dumps({"signing_key": str(path)}, sort_keys=True))
+        return 0
+    if args.export_public_key:
+        path = export_public_key(Path(args.export_public_key), Path(args.out))
+        print(json.dumps({"public_key": str(path)}, sort_keys=True))
         return 0
     out = Path(args.out)
     if args.build:
