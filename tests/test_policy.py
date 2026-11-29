@@ -58,7 +58,7 @@ class PolicyRuleTest(unittest.TestCase):
             {"id": "broad.allow", "decision": "allow", "priority": 99,
              "match": {"capability": "*"}},
             {"id": "narrow.ask", "decision": "ask", "priority": 1,
-             "match": {"capability": "mail.*", "risk": "external"}},
+             "match": {"capability": "mail.send", "risk": "external"}},
         )
         result = policy.evaluate(rules, self._request())
         self.assertEqual(result.decision, "ask")
@@ -207,6 +207,34 @@ class PolicyRuleTest(unittest.TestCase):
         self.assertEqual(made.match["risk"], "read")
         with self.assertRaises(TypeError):
             made.match["risk"] = "destructive"
+
+    def test_bracketed_class_patterns_do_not_outrank_concrete_rules(self):
+        for pattern in ("[a-z]*", "[!x]*"):
+            broad = policy.Rule(id="a.broad", decision="allow", priority=999,
+                                match={"capability": pattern})
+            concrete = policy.Rule(id="b.concrete", decision="ask",
+                                   match={"capability": "mail.send"})
+            self.assertEqual(
+                policy.evaluate([broad, concrete], self._request()).rule_id,
+                "b.concrete",
+            )
+        broad = policy.Rule(id="a.broad", decision="allow", priority=999,
+                            match={"risk": "[a-z]*"})
+        concrete = policy.Rule(id="b.concrete", decision="ask", match={"risk": "external"})
+        self.assertEqual(
+            policy.evaluate([broad, concrete], self._request(risk="external")).rule_id,
+            "b.concrete",
+        )
+
+    def test_specificity_classifier_table(self):
+        broad = ("*", "**", "***", "?*", "**?", "*?", "*e", "[a-z]*", "[!x]*", "d*")
+        specific = ("[*]", "[.]", "[a-z]", "mail.send")
+        for pattern in broad:
+            rule = policy.Rule(id="p", decision="ask", match={"capability": pattern})
+            self.assertEqual(policy.rule_specificity(rule), 0, pattern)
+        for pattern in specific:
+            rule = policy.Rule(id="p", decision="ask", match={"capability": pattern})
+            self.assertEqual(policy.rule_specificity(rule), 1, pattern)
 
     def test_question_star_does_not_score_specificity(self):
         star = policy.Rule(id="a.qstar", decision="allow", priority=10,

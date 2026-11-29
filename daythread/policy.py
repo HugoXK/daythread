@@ -241,9 +241,35 @@ def _matches(rule: Rule, request: Request) -> bool:
     return True
 
 
+def _is_broad_pattern(pattern: str) -> bool:
+    """True when an unescaped * or ? appears outside a bracketed class.
+
+    A bracket class consumes exactly one character, so `[a-z]*` is broad while
+    `[*]`, `[.]` and `[a-z]` are not. This is a classifier, not a second glob
+    parser: malformed classes are still rejected by validation.
+    """
+    in_class = False
+    escaped = False
+    for character in pattern:
+        if escaped:
+            escaped = False
+            continue
+        if character == "\\":
+            escaped = True
+            continue
+        if in_class:
+            if character == "]":
+                in_class = False
+            continue
+        if character == "[":
+            in_class = True
+        elif character in "*?":
+            return True
+    return False
+
+
 def rule_specificity(rule: Rule) -> int:
-    # `*`, `**`, `?*`, `**?` all match every value; no specificity for those.
-    return sum(1 for pattern in rule.match.values() if pattern.strip("*?"))
+    return sum(1 for pattern in rule.match.values() if not _is_broad_pattern(pattern))
 
 
 def _order_key(rule: Rule) -> Tuple[int, int, str]:
