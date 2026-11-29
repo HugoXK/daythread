@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import sqlite3
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 RISKS = ("read", "write", "external", "destructive")
@@ -144,7 +145,7 @@ def _validate_rule_fields(rule_id, decision, version, priority, enabled, reason,
 class Rule:
     id: str
     decision: str
-    match: Dict[str, str] = field(default_factory=dict)
+    match: Mapping[str, str] = field(default_factory=dict)
     version: int = 1
     priority: int = 0
     enabled: bool = True
@@ -170,6 +171,8 @@ class Rule:
 
     def __post_init__(self) -> None:
         _validate_rule_fields(self.id, self.decision, self.version, self.priority, self.enabled, self.reason, self.match, "rule")
+        # Freeze the mapping: a frozen Rule must not be re-tiered by mutating match.
+        object.__setattr__(self, "match", MappingProxyType(dict(self.match)))
 
 
 def _validate_risk_value(value: Optional[str], path: str) -> None:
@@ -218,8 +221,8 @@ def _matches(rule: Rule, request: Request) -> bool:
 
 
 def rule_specificity(rule: Rule) -> int:
-    # `*`, `**`, `***` all match every value; they must not score specificity.
-    return sum(1 for pattern in rule.match.values() if set(pattern) != {"*"})
+    # `*`, `**`, `?*`, `**?` all match every value; no specificity for those.
+    return sum(1 for pattern in rule.match.values() if pattern.strip("*?"))
 
 
 def _order_key(rule: Rule) -> Tuple[int, int, str]:
@@ -254,8 +257,11 @@ def compile_legacy(values: Mapping[str, str]) -> Tuple[Rule, ...]:
 
 def _explicit_destructive(rule: Rule) -> bool:
     pattern = rule.match.get("risk")
-    return pattern is not None and pattern != "*" and fnmatch.fnmatchcase(
-        "destructive", pattern
+    if pattern is None or not fnmatch.fnmatchcase("destructive", pattern):
+        return False
+    # An explicit destructive rule must not also select another risk tier.
+    return not any(
+        fnmatch.fnmatchcase(risk, pattern) for risk in RISKS if risk != "destructive"
     )
 
 
@@ -290,8 +296,16 @@ def evaluate(
             reason="no matching rule",
         )
     winner = min(matched, key=_order_key)
-    if winner.decision == "allow" and request.risk == "destructive":
-        if not _explicit_destructive(winner):
+    if winner.decision == "allow":
+        if request.risk is None:
+            return Evaluation(
+                decision=DEFAULT_DECISION,
+                rule_id=winner.id,
+                reason="risk is required to allow",
+                specificity=rule_specificity(winner),
+                priority=winner.priority,
+            )
+        if request.risk == "destructive" and not _explicit_destructive(winner):
             return Evaluation(
                 decision=DEFAULT_DECISION,
                 rule_id=winner.id,

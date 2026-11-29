@@ -159,6 +159,54 @@ class PolicyRuleTest(unittest.TestCase):
         self.assertEqual((policy.rule_specificity(star), policy.rule_specificity(concrete)), (0, 1))
         self.assertEqual(policy.evaluate([star, concrete], self._request()).rule_id, "b.concrete")
 
+    def test_patterns_matching_other_tiers_are_not_explicit_destructive(self):
+        for pattern in ("**", "***", "?*", "*e", "[a-z]*"):
+            rules = self._rules(
+                {"id": "allow.all", "decision": "allow", "priority": 999,
+                 "match": {"risk": pattern}}
+            )
+            self.assertNotEqual(
+                policy.evaluate(rules, self._request(risk="destructive")).decision,
+                "allow",
+                pattern,
+            )
+        for pattern in ("destructive", "d*", "destruc*"):
+            rules = self._rules(
+                {"id": "allow.destructive", "decision": "allow",
+                 "match": {"risk": pattern}}
+            )
+            self.assertEqual(
+                policy.evaluate(rules, self._request(risk="destructive")).decision,
+                "allow",
+                pattern,
+            )
+
+    def test_question_star_does_not_score_specificity(self):
+        star = policy.Rule(id="a.qstar", decision="allow", priority=10,
+                           match={"capability": "?*"})
+        concrete = policy.Rule(id="b.concrete", decision="ask",
+                               match={"capability": "mail.send"})
+        self.assertEqual(policy.rule_specificity(star), 0)
+        self.assertEqual(
+            policy.evaluate([star, concrete], self._request()).rule_id, "b.concrete"
+        )
+
+    def test_rule_match_mapping_cannot_be_mutated(self):
+        source = {"tool": "mail.send"}
+        rule = policy.Rule(id="frozen", decision="ask", match=source)
+        source["risk"] = "destructive"
+        self.assertNotIn("risk", rule.match)
+        with self.assertRaises(TypeError):
+            rule.match["risk"] = "destructive"
+
+    def test_allow_with_no_risk_fails_closed(self):
+        rules = self._rules(
+            {"id": "allow.all", "decision": "allow", "priority": 999}
+        )
+        self.assertEqual(
+            policy.evaluate(rules, policy.Request()).decision, "ask"
+        )
+
     def test_legacy_policy_matches_decide_for_each_risk(self):
         maps = [
             dict(policy.DEFAULTS),
