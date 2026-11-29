@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
-from . import obs
+from . import net, obs
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import ProviderError, ValidationError
 
@@ -277,8 +277,7 @@ def _http_json(
             elif HTTP_OPENER is not None:
                 raw = HTTP_OPENER(request)
             else:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    raw = response.read()
+                raw = net.fetch(request, timeout=30)
             if hasattr(raw, "read"):
                 raw = raw.read()
             text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)

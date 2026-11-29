@@ -28,6 +28,7 @@ from . import (
     memory,
     migrations,
     models,
+    net,
     oauth,
     obs,
     planner,
@@ -505,7 +506,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     conn = connect(db_path)
     try:
         init_db(conn)
-        _dispatch(args, conn, home, db_path)
+        with net.bind(conn):
+            _dispatch(args, conn, home, db_path)
     except (DaythreadError, KeyError, ValueError) as exc:
         message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
         print("error: {}".format(message), file=sys.stderr)
@@ -1485,6 +1487,12 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     print("api_token:   {}".format((home / "api_token").exists()))
     print("sandbox:     {}".format(get_setting(conn, "sandbox.backend", "none")))
     print("model_egress:{}".format(get_setting(conn, "model.egress", "allow")))
+    egress = net.policy_from(conn)
+    print("net:         private={} http={} allow_hosts={}".format(
+        "allow" if egress.allow_private else "deny",
+        "allow" if egress.allow_http else "deny",
+        ",".join(sorted(egress.allow_hosts)) or "-",
+    ))
     print("ui:          {}".format(get_setting(conn, "api.ui_enabled", "1")))
     print("policy:      {}".format(json.dumps(policy.load_policy(conn), sort_keys=True)))
     print("counts:      {}".format(json.dumps(counts, sort_keys=True)))
@@ -1624,7 +1632,7 @@ def _passphrase(args: argparse.Namespace) -> str:
 
 def _sync(args: argparse.Namespace, conn, home: Path) -> None:
     if args.sync_cmd == "devices":
-        data = sync.list_remote(args.relay, _relay_token(args))
+        data = sync.list_remote(args.relay, _relay_token(args), conn)
         _print_json(data) if args.as_json else print(
             json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
         )

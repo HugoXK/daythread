@@ -52,6 +52,7 @@ _ALLOWED_TOTAL = 0
 _ALLOWED_BYTES_TOTAL = 0
 
 _POLICY: ContextVar[Optional["EgressPolicy"]] = ContextVar("daythread_egress_policy", default=None)
+_AUDITOR: ContextVar[Optional[sqlite3.Connection]] = ContextVar("daythread_egress_auditor", default=None)
 
 # Carrier-grade NAT space is not a home LAN: it stays blocked even when
 # ``net.allow_private=1`` opts in to private addresses for local connectors.
@@ -137,22 +138,24 @@ def current_policy() -> EgressPolicy:
     return _POLICY.get() or EgressPolicy()
 
 
-def push_bind(conn: sqlite3.Connection) -> Any:
-    """Bind the connection's settings as policy for this scope."""
-    return _POLICY.set(policy_from(conn))
+def push_bind(conn: sqlite3.Connection) -> Tuple[Any, Any]:
+    """Bind the connection's settings as policy and audit target for this scope."""
+    return (_POLICY.set(policy_from(conn)), _AUDITOR.set(conn))
 
 
-def pop_bind(token: Any) -> None:
-    _POLICY.reset(token)
+def pop_bind(tokens: Tuple[Any, Any]) -> None:
+    policy_token, audit_token = tokens
+    _AUDITOR.reset(audit_token)
+    _POLICY.reset(policy_token)
 
 
 @contextlib.contextmanager
 def bind(conn: sqlite3.Connection) -> Iterator[None]:
-    token = push_bind(conn)
+    tokens = push_bind(conn)
     try:
         yield
     finally:
-        pop_bind(token)
+        pop_bind(tokens)
 
 
 def stats() -> Dict[str, Any]:
@@ -177,11 +180,36 @@ def reset_stats() -> None:
     _ALLOWED_BYTES_TOTAL = 0
 
 
-def _deny(reason: str, message: str, *, host: str = "") -> EgressDenied:
+def _deny(reason: str, message: str, *, host: str = "", url: str = "") -> EgressDenied:
     global _DENIED_TOTAL
     _DENIED_TOTAL += 1
     _DENIED[reason] = _DENIED.get(reason, 0) + 1
+    conn = _AUDITOR.get()
+    if conn is not None:
+        try:
+            from . import obs
+
+            obs.audit(
+                conn,
+                "net.denied",
+                actor="net",
+                target=host or _redact_url(url),
+                detail={"reason": reason, "url": _redact_url(url)},
+            )
+        except Exception:  # noqa: BLE001 - audit must never mask the denial
+            pass
     return EgressDenied(message, reason=reason, host=host)
+
+
+def _redact_url(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return ""
+    netloc = parts.hostname or ""
+    if parts.port:
+        netloc = "{}:{}".format(netloc, parts.port)
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 def _host_matches(host: str, pattern: str) -> bool:
@@ -247,6 +275,7 @@ def parse_url(url: str, policy: EgressPolicy) -> Target:
             "plaintext_http",
             "plaintext HTTP is disabled for public hosts; use https or set net.allow_http=1",
             host=host,
+            url=url,
         )
     path = parts.path or "/"
     if parts.query:
@@ -402,6 +431,7 @@ class StreamResponse:
                 raise _deny(
                     "timeout",
                     "response exceeded the {}s egress timeout".format(self._timeout),
+                    url=self.url,
                 )
             line = self._response.readline()
             if not line:
@@ -463,7 +493,7 @@ class _CallBudget:
         self.body = policy.max_bytes
         self.headers = policy.max_header_bytes
 
-    def charge_body(self, count: int) -> None:
+    def charge_body(self, count: int, url: str = "") -> None:
         global _ALLOWED_BYTES_TOTAL
         self.body -= count
         _ALLOWED_BYTES_TOTAL += count
@@ -471,9 +501,10 @@ class _CallBudget:
             raise _deny(
                 "response_too_large",
                 "response exceeded the {} byte budget for this call".format(self.max_bytes),
+                url=url,
             )
 
-    def charge_headers(self, count: int) -> None:
+    def charge_headers(self, count: int, url: str = "") -> None:
         self.headers -= count
         if self.headers < 0:
             raise _deny(
@@ -481,16 +512,17 @@ class _CallBudget:
                 "response headers exceeded the {} byte budget for this call".format(
                     self.max_header_bytes
                 ),
+                url=url,
             )
 
 
 def _headers_from(
-    response, policy: EgressPolicy, budget: Optional["_CallBudget"] = None
+    response, policy: EgressPolicy, budget: Optional["_CallBudget"] = None, url: str = ""
 ) -> "Headers":
     budget = budget if budget is not None else _CallBudget(policy)
     pairs: List[Tuple[str, str]] = []
     for key, value in response.getheaders():
-        budget.charge_headers(len(key) + len(value) + 4)
+        budget.charge_headers(len(key) + len(value) + 4, url=url)
         pairs.append((key, value))
     return Headers(pairs)
 
@@ -514,6 +546,7 @@ def _read_body(
     *,
     method: str = "GET",
     status: int = 200,
+    url: str = "",
 ) -> bytes:
     declared = response.getheader("Content-Length")
     length: Optional[int] = None
@@ -528,18 +561,21 @@ def _read_body(
             "response Content-Length {} exceeds the {} byte budget for this call".format(
                 length, budget.max_bytes
             ),
+            url=url,
         )
     chunks: List[bytes] = []
     total = 0
     while True:
         if time.monotonic() > deadline:
             raise _deny(
-                "timeout", "response exceeded the {}s egress timeout".format(policy.timeout)
+                "timeout",
+                "response exceeded the {}s egress timeout".format(policy.timeout),
+                url=url,
             )
         chunk = response.read(65536)
         if not chunk:
             break
-        budget.charge_body(len(chunk))
+        budget.charge_body(len(chunk), url=url)
         total += len(chunk)
         chunks.append(chunk)
     bodiless = method == "HEAD" or status in (204, 304)
@@ -552,6 +588,7 @@ def _read_body(
             "response body incomplete: Content-Length declared {} bytes, received {}".format(
                 length, total
             ),
+            url=url,
         )
     return b"".join(chunks)
 
@@ -617,10 +654,11 @@ def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
             "connect_failed",
             "request to {} failed on every vetted address: {}".format(target.host, last_error),
             host=target.host,
+            url=target.url,
         )
     handed_off = False
     try:
-        response_headers = _headers_from(response, policy, budget)
+        response_headers = _headers_from(response, policy, budget, target.url)
         location = response_headers.get("Location") or response_headers.get("location") or ""
         if stream:
             handed = StreamResponse(connection, response, response_headers, target.url,
@@ -629,7 +667,8 @@ def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
             return handed, response_headers, response.status, location
         deadline = time.monotonic() + policy.timeout
         payload = _read_body(
-            response, policy, budget, deadline, method=method, status=response.status
+            response, policy, budget, deadline, method=method, status=response.status,
+            url=target.url,
         )
     except EgressDenied:
         raise
@@ -640,6 +679,7 @@ def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
             "read_failed",
             "reading the response from {} failed: {}".format(target.host, exc),
             host=target.host,
+            url=target.url,
         )
     finally:
         # Header parsing and the body read sit inside the close path on purpose: a denial
@@ -681,7 +721,12 @@ def open(request, *, timeout=None, policy=None, stream=False):
             return response
         if hops >= active.max_redirects:
             response.close()
-            raise _deny("too_many_redirects", "more than {} redirects".format(active.max_redirects))
+            raise _deny(
+                "too_many_redirects",
+                "more than {} redirects".format(active.max_redirects),
+                host=target.host,
+                url=target.url,
+            )
         response.close()
         hops += 1
         next_url = urllib.parse.urljoin(target.url, location)
