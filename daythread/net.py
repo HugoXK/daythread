@@ -16,12 +16,16 @@ Policy is deny-by-default:
 from __future__ import annotations
 
 import contextlib
+import http.client
 import ipaddress
+import json
 import socket
 import sqlite3
+import ssl
 import urllib.parse
+import urllib.request
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .db import get_setting
@@ -32,6 +36,8 @@ DEFAULT_MAX_HEADER_BYTES = 64 * 1024
 DEFAULT_MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT = 30.0
 MAX_URL_LENGTH = 8192
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+SENSITIVE_HEADERS = ("authorization", "cookie", "proxy-authorization")
 
 _DENIED: Dict[str, int] = {}
 _DENIED_TOTAL = 0
@@ -272,6 +278,9 @@ def vet_addresses(host: str, addresses: Iterable[str], policy: EgressPolicy) -> 
     allow_private = policy.permits_private(host)
     for address in addresses:
         parsed = _address_object(address)
+        # Order is load-bearing: multicast/link-local/reserved are rejected
+        # before the policy opt-in. That ordering is what keeps NAT64
+        # (64:ff9b::/96, is_global=True) closed. Do not reorder these checks.
         if _always_blocked(parsed):
             if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
                 parsed = parsed.ipv4_mapped
@@ -289,3 +298,147 @@ def vet_addresses(host: str, addresses: Iterable[str], policy: EgressPolicy) -> 
             )
         vetted.append(str(parsed))
     return tuple(vetted)
+
+
+@dataclass
+class Response:
+    status: int
+    headers: Dict[str, str]
+    body: bytes
+    url: str
+
+    def read(self) -> bytes:
+        return self.body
+
+    def json(self) -> Any:
+        return json.loads(self.body.decode("utf-8"))
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port, ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = ip
+
+    def connect(self) -> None:  # pragma: no cover - exercised by local servers
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout, self.source_address
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port, ip, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._pinned_ip = ip
+
+    def connect(self) -> None:  # pragma: no cover - exercised by local TLS servers
+        sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout, self.source_address
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _headers_from(response) -> Dict[str, str]:
+    return {key: value for key, value in response.getheaders()}
+
+
+def _request_parts(request: Any) -> Tuple[str, str, Optional[bytes], Dict[str, str]]:
+    if isinstance(request, urllib.request.Request):
+        headers = {key: value for key, value in request.header_items()}
+        return request.get_method(), request.full_url, request.data, headers
+    return "GET", str(request), None, {}
+
+
+def _origin(target: Target) -> Tuple[str, str, int]:
+    return target.scheme, target.host, target.port
+
+
+def _read_body(response) -> bytes:
+    chunks: List[bytes] = []
+    while True:
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _single_hop(method, target, headers, body, policy):
+    vetted = vet_addresses(target.host, _resolve(target.host, target.port), policy)
+    if target.scheme == "https":
+        connection: http.client.HTTPConnection = _PinnedHTTPSConnection(
+            target.host, target.port, vetted[0], policy.timeout, ssl.create_default_context()
+        )
+    else:
+        connection = _PinnedHTTPConnection(target.host, target.port, vetted[0], policy.timeout)
+    try:
+        connection.putrequest(method, target.path, skip_accept_encoding=True)
+        connection.putheader("Accept-Encoding", "identity")
+        for key, value in headers.items():
+            if key.lower() in ("host", "content-length", "accept-encoding"):
+                continue
+            connection.putheader(key, value)
+        if body is not None:
+            connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders(body)
+        response = connection.getresponse()
+    except (OSError, http.client.HTTPException) as exc:
+        connection.close()
+        raise _deny(
+            "connect_failed",
+            "request to {} failed: {}".format(target.host, exc),
+            host=target.host,
+        )
+    response_headers = _headers_from(response)
+    location = response_headers.get("Location") or response_headers.get("location") or ""
+    try:
+        payload = _read_body(response)
+    finally:
+        response.close()
+        connection.close()
+    return (
+        Response(response.status, response_headers, payload, target.url),
+        response_headers,
+        response.status,
+        location,
+    )
+
+
+def open(request, *, timeout=None, policy=None):
+    """Fetch a URL or ``urllib.request.Request`` through the egress guard."""
+    global _ALLOWED_TOTAL
+    active = policy or current_policy()
+    if timeout is not None:
+        active = replace(active, timeout=timeout)
+    method, url, body, headers = _request_parts(request)
+    target = parse_url(url, active)
+    origin = _origin(target)
+    hops = 0
+    while True:
+        response, response_headers, status, location = _single_hop(
+            method, target, headers, body, active
+        )
+        _ALLOWED_TOTAL += 1
+        if status not in REDIRECT_STATUSES or not location:
+            return response
+        if hops >= active.max_redirects:
+            raise _deny(
+                "too_many_redirects",
+                "more than {} redirects".format(active.max_redirects),
+                host=target.host,
+            )
+        hops += 1
+        next_url = urllib.parse.urljoin(target.url, location)
+        next_target = parse_url(next_url, active)
+        if _origin(next_target) != origin:
+            headers = {
+                k: v for k, v in headers.items() if k.lower() not in SENSITIVE_HEADERS
+            }
+            origin = _origin(next_target)
+        if status == 303 or (status in (301, 302) and method not in ("GET", "HEAD")):
+            method, body = "GET", None
+            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+        target = next_target
+
+
+def fetch(request, *, timeout=None, policy=None) -> Response:
+    return open(request, timeout=timeout, policy=policy)
