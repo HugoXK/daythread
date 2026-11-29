@@ -439,63 +439,174 @@ def _unix_from_value(value) -> str:
         return str(int(datetime.now(timezone.utc).timestamp()))
 
 
-def _feishu_calendar_sync(base: str):
-    def sync(now, token, opener=None, state=None):
-        primary = _http_json(
-            "{}/open-apis/calendar/v4/calendars/primary".format(base), token, opener
+def _feishu_primary_calendar(
+    base: str,
+    token: Optional[Dict[str, Any]],
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+) -> str:
+    primary = _http_json(
+        "{}/open-apis/calendar/v4/calendars/primary".format(base), token, opener
+    )
+    data = primary.get("data") or {}
+    calendar = data.get("calendar") or data
+    return str(calendar.get("calendar_id") or data.get("calendar_id") or "primary")
+
+
+def _feishu_calendar_item(event: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "kind": "calendar",
+        "external_id": str(event.get("event_id", "")),
+        "payload": {
+            "title": event.get("summary") or "(untitled)",
+            "start": _iso_from_feishu(event.get("start_time")),
+            "end": _iso_from_feishu(event.get("end_time")),
+        },
+    }
+
+
+def _feishu_cursor_expired(exc: ProviderError) -> bool:
+    message = str(exc).lower()
+    return (
+        "410" in message
+        or "resync" in message
+        or "invalid sync" in message
+        or "expired sync" in message
+    )
+
+
+def _feishu_calendar_changelog(
+    base: str,
+    calendar_id: str,
+    token: Optional[Dict[str, Any]],
+    opener: Optional[Callable[[urllib.request.Request], Any]],
+    sync_token: str,
+    state: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    items = []
+    page_token = ""
+    token_value = str(sync_token or "")
+    for _ in range(MAX_PAGES):
+        url = (
+            "{}/open-apis/calendar/v4/calendars/{}/events/changelog"
+            "?page_size=50".format(base, quote(str(calendar_id), safe=""))
         )
-        data = primary.get("data") or {}
-        calendar = data.get("calendar") or data
-        calendar_id = (
-            calendar.get("calendar_id")
-            or data.get("calendar_id")
-            or "primary"
-        )
-        start = int((now - timedelta(days=1)).timestamp())
-        end = int((now + timedelta(days=7)).timestamp())
+        if token_value:
+            url += "&sync_token={}".format(quote(token_value))
+        if page_token:
+            url += "&page_token={}".format(quote(page_token))
+        payload = _http_json(url, token, opener)
+        data = payload.get("data") or {}
+        for record in data.get("items") or []:
+            if not isinstance(record, dict):
+                continue
+            if str(record.get("status", "")).lower() == "deleted":
+                continue
+            event = record.get("event") if isinstance(record.get("event"), dict) else record
+            items.append(_feishu_calendar_item(event))
+        token_value = str(data.get("sync_token") or token_value)
+        if token_value:
+            state["calendar_sync_token"] = token_value
+        if not data.get("has_more"):
+            break
+        page_token = str(data.get("page_token") or "")
+        if not page_token:
+            break
+    return items
+
+
+def _feishu_calendar_full(
+    base: str,
+    calendar_id: str,
+    now: datetime,
+    token: Optional[Dict[str, Any]],
+    opener: Optional[Callable[[urllib.request.Request], Any]],
+    state: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    start = int((now - timedelta(days=1)).timestamp())
+    end = int((now + timedelta(days=7)).timestamp())
+    events = []
+    page_token = ""
+    for _ in range(MAX_PAGES):
         url = (
             "{}/open-apis/calendar/v4/calendars/{}/events"
             "?start_time={}&end_time={}&page_size=50".format(
                 base, quote(str(calendar_id), safe=""), start, end
             )
         )
+        if page_token:
+            url += "&page_token={}".format(quote(page_token))
         payload = _http_json(url, token, opener)
-        items = (payload.get("data") or {}).get("items") or []
-        result = []
-        for event in items:
-            result.append(
-                {
-                    "kind": "calendar",
-                    "external_id": str(event.get("event_id", "")),
-                    "payload": {
-                        "title": event.get("summary") or "(untitled)",
-                        "start": _iso_from_feishu(event.get("start_time")),
-                        "end": _iso_from_feishu(event.get("end_time")),
-                    },
-                }
+        data = payload.get("data") or {}
+        events.extend(data.get("items") or [])
+        if not data.get("has_more"):
+            break
+        page_token = str(data.get("page_token") or "")
+        if not page_token:
+            break
+    result = [_feishu_calendar_item(event) for event in events]
+    if not state.get("calendar_sync_token"):
+        try:
+            incremental = _feishu_calendar_changelog(
+                base, calendar_id, token, opener, "", state
             )
-        return result
+        except ProviderError:
+            incremental = []
+        seen = {item["external_id"] for item in result}
+        for item in incremental:
+            if item["external_id"] not in seen:
+                result.append(item)
+    return result
+
+
+def _feishu_calendar_sync(base: str):
+    def sync(now, token, opener=None, state=None):
+        state = state if state is not None else {}
+        calendar_id = _feishu_primary_calendar(base, token, opener)
+        sync_token = state.get("calendar_sync_token")
+        if sync_token:
+            try:
+                return _feishu_calendar_changelog(
+                    base, calendar_id, token, opener, sync_token, state
+                )
+            except ProviderError as exc:
+                if not _feishu_cursor_expired(exc):
+                    raise
+                state.pop("calendar_sync_token", None)
+        return _feishu_calendar_full(base, calendar_id, now, token, opener, state)
 
     return sync
 
 
 def _feishu_task_sync(base: str):
     def sync(now, token, opener=None, state=None):
-        payload = _http_json(
-            "{}/open-apis/task/v2/tasks?page_size=50".format(base), token, opener
-        )
-        items = (payload.get("data") or {}).get("items") or []
+        tasks = []
+        page_token = ""
+        for _ in range(MAX_PAGES):
+            url = "{}/open-apis/task/v2/tasks?page_size=100".format(base)
+            if page_token:
+                url += "&page_token={}".format(quote(page_token))
+            payload = _http_json(url, token, opener)
+            data = payload.get("data") or {}
+            tasks.extend(data.get("items") or [])
+            if not data.get("has_more"):
+                break
+            page_token = str(data.get("page_token") or "")
+            if not page_token:
+                break
         result = []
-        for task in items:
+        for task in tasks:
             due = task.get("due") or {}
             due_ts = due.get("timestamp") if isinstance(due, dict) else None
+            status = str(task.get("status", "")).lower()
+            if status not in ("todo", "done"):
+                status = "done" if task.get("completed_at") else "todo"
             result.append(
                 {
                     "kind": "task",
                     "external_id": str(task.get("guid", "")),
                     "payload": {
                         "title": task.get("summary") or "(untitled)",
-                        "status": "done" if task.get("completed_at") else "open",
+                        "status": "done" if status == "done" else "open",
                         "due": _iso_from_feishu(due_ts),
                     },
                 }
