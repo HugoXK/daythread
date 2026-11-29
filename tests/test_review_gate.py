@@ -392,20 +392,20 @@ class ReviewGateTest(unittest.TestCase):
         )
         self.assertEqual(review_gate.parse_verdict("Verdict: PASS"), "PASS")
 
-    def test_workflow_splits_comment_context_from_required_name(self):
-        workflow = (
-            Path(__file__).resolve().parents[1]
-            / ".github"
-            / "workflows"
-            / "review-gate.yml"
-        ).read_text()
-        # The issue_comment run is attached to the default branch; its workflow
-        # context must be a distinct, explicitly non-required name.
-        self.assertIn("review-gate-comment:", workflow)
-        self.assertIn("name: review-gate-comment", workflow)
-        self.assertIn("github.event_name != 'issue_comment'", workflow)
-        self.assertIn("github.event_name == 'issue_comment'", workflow)
-        self.assertIn("github.event.issue.pull_request != null", workflow)
+    def test_comment_path_is_a_separate_workflow(self):
+        root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        comment = root / "review-gate-comment.yml"
+        # The issue_comment run is attached to the default branch, so it needs
+        # its own workflow name; `main` must never show a `review-gate` run that
+        # did not gate `main`.
+        self.assertTrue(comment.exists(), "review-gate-comment.yml must exist")
+        text = comment.read_text()
+        self.assertIn("name: review-gate-comment", text)
+        self.assertIn("issue_comment:", text)
+        self.assertIn("types: [created, edited]", text)
+        self.assertIn("github.event.issue.pull_request != null", text)
+        main_workflow = (root / "review-gate.yml").read_text()
+        self.assertNotIn("issue_comment:", main_workflow)
 
     def test_publish_check_refuses_default_branch(self):
         posts = []
