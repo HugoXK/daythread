@@ -109,6 +109,8 @@ def verify_attestation(dist: Path, allow_unsigned: bool) -> List[str]:
     except (ValueError, UnicodeDecodeError):
         return ["attestation: statement is not valid JSON"]
     problems = []
+    # An empty subject list is accepted: the DSSE signature still covers the
+    # statement, so there is simply no artifact digest to compare here.
     for subject in statement.get("subject") or []:
         name = str(subject.get("name") or "")
         digest = ((subject.get("digest") or {}).get("sha256")) or ""
@@ -147,12 +149,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         for problem in problems:
             print("FAIL {}".format(problem))
         return 1
-    print(
-        "verified {}: checksums, {} manifest file entries, manifest signature, "
-        "attestation signature and subjects".format(
-            dist, len(manifest.get("files") or [])
-        )
-    )
+
+    parts = ["checksums", "{} manifest file entries".format(len(manifest.get("files") or []))]
+    manifest_signed = manifest.get("signature_alg") == "ed25519"
+    attestation_present = (dist / "attestation.json").exists()
+    if manifest_signed:
+        parts.append("manifest signature")
+    else:
+        parts.append("manifest signature NOT verified (unsigned, waived by --allow-unsigned)")
+    if attestation_present:
+        parts.append("attestation signature and subjects")
+    else:
+        parts.append("attestation NOT verified (missing, waived by --allow-unsigned)")
+    print("verified {}: {}".format(dist, ", ".join(parts)))
     return 0
 
 

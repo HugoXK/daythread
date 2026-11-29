@@ -28,8 +28,9 @@ Ed25519 signature, DSSE attestation signature and subject digests):
 python3 scripts/verify_release.py --dist dist
 ```
 
-Exit code is `0` only when every layer verifies. `--allow-unsigned` permits
-unsigned or HMAC manifests and missing attestations (for CI dry runs).
+Exit code is `0` only when every required layer verifies. `--allow-unsigned` is
+the only exception (unsigned or HMAC manifests and missing attestations, for
+CI dry runs); the success line names every layer it waived.
 
 Export the Ed25519 public key as a PEM SubjectPublicKeyInfo for
 interoperable tooling (Sigstore/cosign key handling, JOSE libraries):
@@ -44,17 +45,21 @@ the exported public key.
 
 ## Tauri sidecar
 
-Build a standalone `dt` binary (PyInstaller) and place it where Tauri expects
-it. `externalBin` is already enabled in `tauri.conf.json`, so bundling builds
-the sidecar first automatically:
+Build a standalone `dt` binary and place it where Tauri expects it:
 
 ```bash
-python3 -m pip install -e ".[sidecar]"
-make tauri-bundle
+python3 -m pip install -e ".[crypto,sidecar]"
+make sidecar
 ```
 
-Build the sidecar with an interpreter whose architecture matches the Rust
-target triple. The app still honors `DAYTHREAD_BIN` for development.
+Then add this to `desktop-tauri/src-tauri/tauri.conf.json` under `bundle`:
+
+```json
+"externalBin": ["binaries/dt"]
+```
+
+and bundle with `make tauri-bundle`. The app still honors `DAYTHREAD_BIN` for
+development.
 
 ## CI
 

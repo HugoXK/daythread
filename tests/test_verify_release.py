@@ -1,6 +1,8 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from scripts.attest import HAVE_ED25519, write_attestation
@@ -82,6 +84,33 @@ class VerifyReleaseTest(unittest.TestCase):
             self.assertEqual(
                 verify(["--dist", str(dist), "--allow-unsigned"]), 0
             )
+
+    def test_missing_sums_alone_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _make_dist(tmp)
+            (dist / "SHA256SUMS").unlink()
+            self.assertEqual(verify(["--dist", str(dist)]), 1)
+
+    def test_malformed_attestation_envelope_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _make_dist(tmp)
+            (dist / "attestation.json").write_text("{not json", encoding="utf-8")
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                rc = verify(["--dist", str(dist)])
+            self.assertEqual(rc, 1)
+            self.assertIn("attestation: invalid JSON", buffer.getvalue())
+
+    def test_allow_unsigned_names_waived_layers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _make_dist(tmp, sign=False)
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                rc = verify(["--dist", str(dist), "--allow-unsigned"])
+            out = buffer.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("manifest signature NOT verified", out)
+            self.assertIn("attestation NOT verified", out)
 
     def test_missing_manifest_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
