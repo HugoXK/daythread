@@ -19,23 +19,42 @@ python3 scripts/attest.py --dist dist --signing-key release.pem
 `release.pem` is git-ignored and must stay offline. The manifest embeds the
 public key; the attestation covers every artifact digest plus the SBOM hash.
 
-## Tauri sidecar
+## Verifying artifacts
 
-Build a standalone `dt` binary and place it where Tauri expects it:
+Verify a complete signed `dist/` (checksums, manifest file entries and
+Ed25519 signature, DSSE attestation signature and subject digests):
 
 ```bash
-python3 -m pip install -e ".[crypto,sidecar]"
-make sidecar
+python3 scripts/verify_release.py --dist dist
 ```
 
-Then add this to `desktop-tauri/src-tauri/tauri.conf.json` under `bundle`:
+Exit code is `0` only when every layer verifies. `--allow-unsigned` permits
+unsigned or HMAC manifests and missing attestations (for CI dry runs).
 
-```json
-"externalBin": ["binaries/dt"]
+Export the Ed25519 public key as a PEM SubjectPublicKeyInfo for
+interoperable tooling (Sigstore/cosign key handling, JOSE libraries):
+
+```bash
+python3 scripts/release.py --export-public-key release.pem --out release-public.pem
 ```
 
-and bundle with `make tauri-bundle`. The app still honors `DAYTHREAD_BIN` for
-development.
+The attestation is a standard DSSE envelope over an in-toto/SLSA statement
+signed with the same Ed25519 key, so any DSSE verifier can check it against
+the exported public key.
+
+## Tauri sidecar
+
+Build a standalone `dt` binary (PyInstaller) and place it where Tauri expects
+it. `externalBin` is already enabled in `tauri.conf.json`, so bundling builds
+the sidecar first automatically:
+
+```bash
+python3 -m pip install -e ".[sidecar]"
+make tauri-bundle
+```
+
+Build the sidecar with an interpreter whose architecture matches the Rust
+target triple. The app still honors `DAYTHREAD_BIN` for development.
 
 ## CI
 

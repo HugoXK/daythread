@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +7,7 @@ from scripts.release import (
     HAVE_ED25519,
     build_manifest,
     build_sbom,
+    export_public_key,
     generate_signing_key,
     sign_manifest_ed25519,
     verify_manifest,
@@ -49,7 +51,6 @@ class ReleaseTest(unittest.TestCase):
             (dist / "daythread-1.2.3.whl").write_bytes(b"wheel")
             summary = write_release(dist, "1.2.3", key="release-key")
             self.assertEqual(summary["signed"], "true")
-            import json
 
             manifest = json.loads(
                 (dist / "release-manifest.json").read_text(encoding="utf-8")
@@ -58,6 +59,37 @@ class ReleaseTest(unittest.TestCase):
             self.assertTrue((dist / "sbom.json").exists())
             self.assertTrue((dist / "release-manifest.json").exists())
             self.assertTrue((dist / "SHA256SUMS").exists())
+
+    @unittest.skipUnless(HAVE_ED25519, "cryptography is not installed")
+    def test_export_public_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            key_path = generate_signing_key(base / "release.pem")
+            public_path = export_public_key(key_path, base / "release-public.pem")
+            data = public_path.read_bytes()
+            self.assertIn(b"BEGIN PUBLIC KEY", data)
+            self.assertNotIn(b"PRIVATE", data)
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PublicKey,
+            )
+
+            loaded = serialization.load_pem_public_key(data)
+            self.assertIsInstance(loaded, Ed25519PublicKey)
+            raw = loaded.public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+            envelope_key = None
+            dist = base / "dist"
+            dist.mkdir()
+            (dist / "daythread.whl").write_bytes(b"wheel")
+            from scripts.attest import build_statement, sign_statement
+
+            envelope = sign_statement(build_statement(dist, "abc"), key_path)
+            import base64
+
+            envelope_key = base64.b64decode(envelope["signatures"][0]["keyid"])
+            self.assertEqual(raw, envelope_key)
 
 
 if __name__ == "__main__":
