@@ -130,10 +130,13 @@ class ReviewGateTest(unittest.TestCase):
     def test_commented_review_wrapped_sha_forms_bind(self):
         old = "b" * 40
         for template in (
+            "Verdict: PASS at {}",
             "Verdict: PASS at **{}**",
             "Verdict: PASS at ({})",
-            "Verdict: PASS — {}",
+            "Verdict: PASS at `{}`",
+            "Verdict: PASS at — {}",
             "Verdict: PASS sha {}",
+            "Verdict: PASS at sha {}",
         ):
             ok, detail = self._evaluate_review(template.format(old))
             self.assertFalse(ok, detail)
@@ -181,6 +184,46 @@ class ReviewGateTest(unittest.TestCase):
         )
         ok, detail = self._evaluate_issue_comment(body)
         self.assertFalse(ok, detail)
+
+    def test_issue_comment_requires_adjacent_sha_token(self):
+        old = "b" * 40
+        for label, body in (
+            ("no-at", "Verdict: PASS head {}".format(HEAD)),
+            ("sha-old", "Verdict: PASS sha {}".format(old)),
+            ("short-then-head", "Verdict: PASS at {} head {}".format(HEAD[:7], HEAD)),
+            ("39-then-head", "Verdict: PASS at {} head {}".format(HEAD[:39], HEAD)),
+            ("old-then-head", "Verdict: PASS at {} head {}".format(old, HEAD)),
+        ):
+            ok, detail = self._evaluate_issue_comment(body)
+            self.assertFalse(ok, "{}: {}".format(label, detail))
+
+    def test_issue_comment_adjacent_wrapper_forms_bind(self):
+        old = "b" * 40
+        for template in (
+            "Verdict: PASS at {}",
+            "Verdict: PASS at **{}**",
+            "Verdict: PASS at ({})",
+            "Verdict: PASS at `{}`",
+            "Verdict: PASS at — {}",
+            "Verdict: PASS at sha {}",
+            "Verdict: PASS sha {}",
+            "Verdict: PASS @{}",
+        ):
+            ok, detail = self._evaluate_issue_comment(template.format(HEAD))
+            self.assertTrue(ok, "{}: {}".format(template, detail))
+            ok, detail = self._evaluate_issue_comment(template.format(old))
+            self.assertFalse(ok, "{}: {}".format(template, detail))
+
+    def test_commented_review_short_adjacent_token_blocks(self):
+        old = "b" * 40
+        for body in (
+            "Verdict: PASS at {} head {}".format(HEAD[:7], HEAD),
+            "Verdict: PASS at {} head {}".format(HEAD[:39], HEAD),
+            "Verdict: PASS at {} head {}".format(old, HEAD),
+            "Verdict: PASS head {}".format(HEAD),
+        ):
+            ok, detail = self._evaluate_review(body)
+            self.assertFalse(ok, "{}: {}".format(body, detail))
 
     def test_issue_comment_without_sha_is_red(self):
         ok, detail = self._evaluate_issue_comment("Verdict: PASS\nhead is " + HEAD)

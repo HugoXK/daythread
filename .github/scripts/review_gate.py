@@ -12,9 +12,9 @@ head, so an older PASS no longer applies. A REQUEST_CHANGES is a blocking
 verdict even if a PASS was posted earlier. A verdict in a pull request issue
 comment only counts when the SHA immediately after the verdict phrase is the
 full 40-character head SHA (a short prefix or a missing SHA does not count).
-A `COMMENTED` review or commit comment binds the SHA after the phrase the same
-way when one is present; a verdict with no SHA counts only on its first
-non-empty line.
+A `COMMENTED` review or commit comment binds the adjacent SHA token after the
+phrase the same way when one is present; a verdict with no SHA counts only on
+its first non-empty line.
 Fenced code blocks and `>`-quoted lines are stripped before any path parses a
 verdict.
 
@@ -48,7 +48,11 @@ VERDICT_RE = re.compile(
     re.IGNORECASE,
 )
 SHA_AFTER_VERDICT_RE = re.compile(
-    r"^\s*(?:at\s+)?`?([0-9a-fA-F]{7,})`?", re.IGNORECASE
+    r"^[ \t]*(?:[-\u2013\u2014:;,]+[ \t]*)?"
+    r"(?:(?:at|sha)[ \t]+|@[ \t]*)*"
+    r"(?:[-\u2013\u2014:;,]+[ \t]*)?"
+    r"[`*_(\[<]*[ \t]*([0-9a-fA-F]{7,})",
+    re.IGNORECASE,
 )
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 
@@ -153,17 +157,14 @@ def _first_non_empty_line(stripped: str) -> str:
     return ""
 
 
-def _verdict_line_sha(line: str) -> str | None:
-    match = re.search(r"[0-9a-fA-F]{40}", line)
-    return match.group(0) if match else None
-
-
 def bound_verdict(body: str, head: str, *, require_sha: bool) -> str | None:
     """First verdict with an optional full-head SHA binding.
 
-    The first 40-hex run anywhere on the verdict line is the binding SHA; it
-    must equal ``head``. Only when the line has no 40-hex run does the adjacent
-    token (7-39 chars, invalid) or the path-specific no-SHA rule apply.
+    Only the token adjacent to the verdict phrase binds. When one is present it
+    must be exactly 40 hex characters equal to ``head``; a short token or a
+    different full SHA yields no verdict. A later full head elsewhere on the
+    same line never rescues a non-adjacent or short token. Only when the
+    adjacent token is absent does the path-specific no-SHA rule apply.
     """
     stripped = strip_noise(body)
     match = VERDICT_RE.search(stripped)
@@ -171,10 +172,12 @@ def bound_verdict(body: str, head: str, *, require_sha: bool) -> str | None:
         return None
     verdict = match.group(1).upper()
     line, after = _verdict_context(stripped, match)
-    line_sha = _verdict_line_sha(line)
-    if line_sha is not None:
-        return verdict if line_sha.lower() == head.lower() else None
-    if _sha_after(after) is not None:
+    sha = _sha_after(after)
+    if sha is not None:
+        return verdict if len(sha) == 40 and sha.lower() == head.lower() else None
+    # A full SHA elsewhere on the verdict line is not adjacent, so it must not
+    # rescue the verdict through the path-specific no-SHA allowance.
+    if re.search(r"[0-9a-fA-F]{40}", line):
         return None
     if require_sha:
         return None
