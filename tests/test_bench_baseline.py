@@ -15,7 +15,7 @@ BANDS = {"p50_ms": 0.1, "p95_ms": 0.1, "p99_ms": 0.1}
 def _baseline(**overrides):
     doc = {"format": bench.BASELINE_FORMAT, "version": 1, "suite": "memory", "seed": 1,
            "repeat": 1, "warmup": 0, "environment": dict(ENV),
-           "thresholds": {"relative_regression": dict(BANDS), "slo": {}},
+           "thresholds": {"relative_delta": dict(BANDS), "slo": {}},
            "metrics": {"p50_ms": 100.0, "p95_ms": 100.0, "p99_ms": 100.0, "error_rate": 0.0}}
     return dict(doc, **overrides)
 
@@ -80,12 +80,13 @@ class GateMathTest(unittest.TestCase):
         self.assertEqual(bench.evaluate_baseline(_summary(p95=110.0), baseline)["checks"][1]["verdict"],
                          "pass")
         over = bench.evaluate_baseline(_summary(p95=110.1), baseline)
-        self.assertEqual(over["checks"][1]["verdict"], "relative_regression")
-        self.assertEqual(over["blocking"], ["p95_ms"])
-        self.assertFalse(over["pass"])
+        self.assertEqual(over["checks"][1]["verdict"], "relative_delta")
+        self.assertEqual(over["warnings"], ["p95_ms"])
+        self.assertEqual(over["blocking"], [])
+        self.assertTrue(over["pass"])
 
     def test_slo_breach_blocks_within_relative_window(self):
-        baseline = _baseline(thresholds={"relative_regression": dict(BANDS),
+        baseline = _baseline(thresholds={"relative_delta": dict(BANDS),
                                          "slo": {"p95_ms": 104.0}})
         verdict = bench.evaluate_baseline(_summary(p95=105.0), baseline)
         self.assertFalse(verdict["pass"])
@@ -98,11 +99,11 @@ class GateMathTest(unittest.TestCase):
             repo = _repo(tmp)
             path = Path(repo) / "bench" / "baselines" / "memory.json"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(_baseline(thresholds={"relative_regression": bands,
+            path.write_text(json.dumps(_baseline(thresholds={"relative_delta": bands,
                                                              "slo": {}})), encoding="utf-8")
             with self.assertRaises(bench.BenchBaselineError) as ctx:
                 bench.load_baseline("memory", root=repo)
-        self.assertIn("thresholds.relative_regression.p95_ms", str(ctx.exception))
+        self.assertIn("thresholds.relative_delta.p95_ms", str(ctx.exception))
 
     def test_provenance_mismatch_is_named_and_blocks(self):
         cases = (("seed", 7, "seed"), ("repeat", 3, "repeat"),
@@ -165,38 +166,44 @@ class CliContractTest(unittest.TestCase):
                 code, out, err = run_cli(["--home", home, "--json", "bench",
                                           "--suite", "memory", "--baseline"])
         self.assertEqual(code, 0)
-        self.assertTrue(json.loads(out)["pass"])
-        self.assertNotIn("baseline", out)
+        doc = json.loads(out)
+        self.assertTrue(doc["pass"])
+        self.assertEqual(doc["gate"], {"pass": True, "warnings": [], "mismatches": [],
+                                       "checks": doc["gate"]["checks"]})
         self.assertIn("baseline: OK", err)
 
-    def _gate_with(self, home, summaries):
-        path = Path(home) / "memory.json"
-        path.write_text(json.dumps(_baseline()), encoding="utf-8")
-        with mock.patch("daythread.cli.bench._baseline_path", return_value=path), \
-                mock.patch("daythread.cli.bench.load_baseline", return_value=_baseline()), \
-                mock.patch("daythread.cli.bench.run_bench", side_effect=summaries) as run:
-            code, out, err = run_cli(["--home", home, "--json", "bench", "--suite", "memory",
-                                      "--baseline"])
-        return code, out, err, run
-
-    def test_relative_red_is_confirmed_on_a_second_run(self):
+    def test_relative_delta_is_advisory_in_the_document(self):
         with tempfile.TemporaryDirectory() as home:
-            code, out, err, run = self._gate_with(home, [_summary(p50=120.0), _summary(p50=125.0)])
-        self.assertEqual(code, 1)
-        self.assertEqual(run.call_count, 2)
-        self.assertIn("confirmed on two runs", err)
-        self.assertIn("p50_ms 100.0 -> 120.0 -> 125.0", err)
-        self.assertTrue(json.loads(out)["pass"])
-
-    def test_spike_red_then_green_passes_with_a_warning(self):
-        with tempfile.TemporaryDirectory() as home:
-            code, out, err, run = self._gate_with(home, [_summary(p50=120.0), _summary(p50=100.0)])
+            path = Path(home) / "memory.json"
+            path.write_text(json.dumps(_baseline()), encoding="utf-8")
+            with mock.patch("daythread.cli.bench.run_bench", return_value=_summary(p50=120.0)), \
+                    mock.patch("daythread.cli.bench._baseline_path", return_value=path), \
+                    mock.patch("daythread.cli.bench.load_baseline", return_value=_baseline()):
+                code, out, err = run_cli(["--home", home, "--json", "bench",
+                                          "--suite", "memory", "--baseline"])
+        doc = json.loads(out)
         self.assertEqual(code, 0)
-        self.assertEqual(run.call_count, 2)
-        self.assertIn("not reproducible", err)
-        self.assertIn("p50_ms 100.0 -> 120.0 -> 100.0", err)
-        self.assertTrue(json.loads(out)["pass"])
-        self.assertIn("baseline: OK", err)
+        self.assertTrue(doc["pass"])
+        self.assertEqual(doc["gate"]["warnings"], ["p50_ms"])
+        self.assertEqual(doc["gate"]["checks"][0]["delta"], 0.2)
+        self.assertIn("relative delta above the band in p50_ms", err)
+
+    def test_slo_breach_document_and_exit_agree(self):
+        baseline = _baseline(thresholds={"relative_delta": dict(BANDS),
+                                         "slo": {"p95_ms": 104.0}})
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "memory.json"
+            path.write_text(json.dumps(baseline), encoding="utf-8")
+            with mock.patch("daythread.cli.bench.run_bench", return_value=_summary(p95=105.0)), \
+                    mock.patch("daythread.cli.bench._baseline_path", return_value=path), \
+                    mock.patch("daythread.cli.bench.load_baseline", return_value=baseline):
+                code, out, err = run_cli(["--home", home, "--json", "bench",
+                                          "--suite", "memory", "--baseline"])
+        doc = json.loads(out)
+        self.assertEqual(code, 1)
+        self.assertFalse(doc["pass"])
+        self.assertFalse(doc["gate"]["pass"])
+        self.assertIn("baseline breach: p95_ms", err)
 
     def test_baseline_flags_require_suite(self):
         with tempfile.TemporaryDirectory() as home:

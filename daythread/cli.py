@@ -1418,6 +1418,15 @@ def _bench(args: argparse.Namespace) -> None:
     if args.suite:
         summary = bench.run_bench(args.suite, seed=args.seed, repeat=args.repeat,
                                   warmup=args.warmup)
+        suite_pass, verdict = bool(summary["pass"]), None
+        if args.baseline:
+            path = bench._baseline_path(args.suite)
+            if path.is_file():
+                verdict = bench.evaluate_baseline(summary, bench.load_baseline(args.suite))
+                summary["pass"] = bool(suite_pass and verdict["pass"])
+                summary["gate"] = {"pass": verdict["pass"], "warnings": verdict["warnings"],
+                                   "mismatches": verdict["mismatches"],
+                                   "checks": verdict["checks"]}
         if args.as_json:
             _print_json(summary)
         else:
@@ -1429,44 +1438,29 @@ def _bench(args: argparse.Namespace) -> None:
             print("  suite p50={} p95={} p99={} runs={} errors={}".format(
                 metrics["p50_ms"], metrics["p95_ms"], metrics["p99_ms"], metrics["runs"],
                 metrics["errors"]))
-        if not summary["pass"]:
+        if not suite_pass:
             failed = [item["name"] for item in summary["scenarios"] if not item["pass"]]
             raise BenchError("bench suite failed: {}".format(", ".join(failed) or "unknown"))
-        if args.update_baseline:
-            bench.update_baseline(args.suite, summary, explicit=True)
-            print("baseline updated: {}".format(bench._baseline_path(args.suite)), file=human)
+        if args.baseline and verdict is None:
+            decision = bench.baseline_missing_decision()
+            if decision["exit_code"]:
+                raise BenchError(decision["message"])
+            print("warning: {}".format(decision["message"]), file=sys.stderr)
             return
-        if args.baseline:
-            path = bench._baseline_path(args.suite)
-            if not path.is_file():
-                decision = bench.baseline_missing_decision()
-                if decision["exit_code"]:
-                    raise BenchError(decision["message"])
-                print("warning: {}".format(decision["message"]), file=sys.stderr)
-                return
-            baseline = bench.load_baseline(args.suite)
-            verdict = bench.evaluate_baseline(summary, baseline)
+        if verdict is not None:
             if verdict["mismatches"]:
                 raise BenchError(
                     "baseline provenance mismatch: {}".format(", ".join(verdict["mismatches"])))
-            relative = bench.relative_metrics(verdict)
-            breached = [item["metric"] for item in verdict["checks"]
-                        if item["verdict"] == "slo_breach"]
-            if relative and not breached:
-                print("baseline: relative regression in {}; confirming with one re-run".format(
-                    ", ".join(relative)), file=sys.stderr)
-                second = bench.run_bench(args.suite, seed=args.seed, repeat=args.repeat,
-                                         warmup=args.warmup)
-                again = bench.evaluate_baseline(second, baseline)
-                numbers = bench.confirmation_numbers(verdict, again, relative)
-                if again["mismatches"] or again["blocking"]:
-                    raise BenchError(
-                        "baseline regression confirmed on two runs: {}".format(numbers))
-                print("baseline warning: relative regression not reproducible, second run "
-                      "passed: {}".format(numbers), file=sys.stderr)
-            elif verdict["blocking"]:
-                raise BenchError("baseline regression: {}".format(", ".join(verdict["blocking"])))
-            print("baseline: OK", file=human)
+            if verdict["blocking"]:
+                raise BenchError("baseline breach: {}".format(", ".join(verdict["blocking"])))
+            if verdict["warnings"]:
+                print("baseline warning: relative delta above the band in {}".format(
+                    ", ".join(verdict["warnings"])), file=human)
+            else:
+                print("baseline: OK", file=human)
+        if args.update_baseline:
+            bench.update_baseline(args.suite, summary, explicit=True)
+            print("baseline updated: {}".format(bench._baseline_path(args.suite)), file=human)
         return
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)

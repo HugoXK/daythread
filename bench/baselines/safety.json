@@ -16,7 +16,7 @@
   "seed": 0,
   "suite": "safety",
   "thresholds": {
-    "relative_regression": {
+    "relative_delta": {
       "p50_ms": 0.1,
       "p95_ms": 0.25,
       "p99_ms": 0.25

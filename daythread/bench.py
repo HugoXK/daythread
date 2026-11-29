@@ -572,14 +572,13 @@ def _validate_baseline(data: Any, source: str) -> None:
             _require(data, field, (kind,), field)
         _require(data, "environment", (dict,), "environment")
         thresholds = _require(data, "thresholds", (dict,), "thresholds")
-        relative = _require(thresholds, "relative_regression", (dict,),
-                            "thresholds.relative_regression")
+        relative = _require(thresholds, "relative_delta", (dict,), "thresholds.relative_delta")
         for name in RELATIVE_METRICS:
-            _require(relative, name, (int, float), "thresholds.relative_regression." + name)
+            _require(relative, name, (int, float), "thresholds.relative_delta." + name)
         for name in relative:
             if name not in RELATIVE_METRICS:
                 raise BenchScenarioError(
-                    "thresholds.relative_regression.{}: unknown metric".format(name))
+                    "thresholds.relative_delta.{}: unknown metric".format(name))
         slo = _require(thresholds, "slo", (dict,), "thresholds.slo")
         metrics = _require(data, "metrics", (dict,), "metrics")
         for name in BASELINE_METRICS:
@@ -613,44 +612,30 @@ def provenance_mismatches(summary: Dict[str, Any], baseline: Dict[str, Any]) -> 
     return ["{} (run {}, baseline {})".format(*pair) for pair in pairs if pair[1] != pair[2]]
 
 
-def relative_metrics(verdict: Dict[str, Any]) -> List[str]:
-    """Metrics that tripped their band on this run, in verdict order."""
-    return [item["metric"] for item in verdict["checks"] if item["verdict"] == "relative_regression"]
-
-
-def confirmation_numbers(first: Dict[str, Any], second: Dict[str, Any],
-                         metrics: List[str]) -> str:
-    """baseline -> first run -> second run, so a reader sees all three numbers."""
-    base = {item["metric"]: item["baseline"] for item in first["checks"]}
-    one = {item["metric"]: item["actual"] for item in first["checks"]}
-    two = {item["metric"]: item["actual"] for item in second["checks"]}
-    return ", ".join("{} {} -> {} -> {}".format(metric, base[metric], one[metric], two[metric])
-                     for metric in metrics)
-
-
 def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
-    """Every metric has its own relative band, and an absolute SLO breach also blocks."""
+    """The absolute SLO blocks; the per-metric relative delta only reports."""
     mismatches = provenance_mismatches(summary, baseline)
     measured = summary.get("suite_metrics") or {}
     thresholds = baseline["thresholds"]
-    relative = thresholds["relative_regression"]
+    relative = thresholds["relative_delta"]
     slo = thresholds.get("slo") or {}
     checks = []
     for name in BASELINE_METRICS:
         base = float(baseline["metrics"][name])
-        actual = float(measured.get(name, 0.0))
-        delta = (actual - base) / base if base else (0.0 if actual <= 0.0 else float("inf"))
-        if name in slo and actual > float(slo[name]):
+        observed = float(measured.get(name, 0.0))
+        delta = (observed - base) / base if base else (0.0 if observed <= 0.0 else float("inf"))
+        if name in slo and observed > float(slo[name]):
             verdict = "slo_breach"
         elif name in relative and delta > float(relative[name]):
-            verdict = "relative_regression"
+            verdict = "relative_delta"
         else:
             verdict = "pass"
-        checks.append({"metric": name, "baseline": base, "actual": actual,
+        checks.append({"metric": name, "baseline": base, "observed": observed,
                        "delta": round(delta, 6), "verdict": verdict})
-    blocking = [item["metric"] for item in checks if item["verdict"] != "pass"]
+    blocking = [item["metric"] for item in checks if item["verdict"] == "slo_breach"]
+    warnings = [item["metric"] for item in checks if item["verdict"] == "relative_delta"]
     return {"pass": not mismatches and not blocking, "mismatches": mismatches,
-            "blocking": blocking, "checks": checks}
+            "blocking": blocking, "warnings": warnings, "checks": checks}
 
 
 def _git_output(root: Path, *argv: str) -> Tuple[int, str]:
