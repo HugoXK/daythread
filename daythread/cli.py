@@ -1681,24 +1681,37 @@ def _net(args: argparse.Namespace, conn) -> None:
         try:
             host = net.normalize_allowlist_entry(raw_host)
         except UnicodeError as exc:
-            raise ValidationError(
-                "allowlist entry is not valid IDNA: {} ({!r})".format(exc, args.host)
-            )
+            if action == "add":
+                raise ValidationError(
+                    "allowlist entry is not valid IDNA: {} ({!r})".format(exc, args.host)
+                )
+            # `rm` must stay able to delete an entry that predates normalisation:
+            # it is the only in-band way to drop the row, so refusing it would
+            # strand the setting with no supported way to clean it up.
+            host = raw_host.lower()
+        removed = host
         changed = False
         if action == "add" and host not in hosts:
             hosts.append(host)
             changed = True
-        elif action == "rm" and host in hosts:
-            hosts.remove(host)
-            changed = True
+        elif action == "rm":
+            # Compare case-insensitively: a legacy entry that cannot be
+            # normalised is kept verbatim and may carry any case.
+            needle = host.lower()
+            for index, item in enumerate(hosts):
+                if item.lower() == needle:
+                    removed = item
+                    del hosts[index]
+                    changed = True
+                    break
         if changed:
             set_setting(conn, "net.allow_hosts", ",".join(hosts))
             obs.audit(
                 conn,
                 "net.allowlist_add" if action == "add" else "net.allowlist_rm",
                 actor="user",
-                target=host,
-                detail={"pattern": host, "allow_hosts": len(hosts)},
+                target=removed,
+                detail={"pattern": removed, "allow_hosts": len(hosts)},
             )
     if getattr(args, "as_json", False):
         _print_json(hosts)

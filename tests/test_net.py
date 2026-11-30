@@ -848,6 +848,35 @@ class CliNetTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), "no allowlisted hosts")
 
+    def test_legacy_invalid_entry_can_still_be_removed(self):
+        # An entry written before normalisation existed, and which cannot be
+        # normalised, must stay removable: `rm` is the only in-band way to drop
+        # it, so refusing it would strand the row in the setting.
+        code, _, err = self.run_cli(
+            "config", "set", "net.allow_hosts", "bücher..example"
+        )
+        self.assertEqual(code, 0, err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertEqual(code, 0)
+        self.assertIn("bücher..example", out)
+
+        code, _, err = self.run_cli("net", "allowlist", "rm", "bücher..example")
+        self.assertEqual(code, 0, err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertEqual(out.strip(), "no allowlisted hosts")
+
+        conn = db.connect(self.home / "daythread.db")
+        try:
+            rows = conn.execute(
+                "SELECT actor, target FROM audit WHERE action = 'net.allowlist_rm'"
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(
+            [(row["actor"], row["target"]) for row in rows],
+            [("user", "bücher..example")],
+        )
+
     def test_allowlist_edits_are_audited(self):
         code, _, err = self.run_cli("net", "allowlist", "add", "*.internal.example")
         self.assertEqual(code, 0, err)
