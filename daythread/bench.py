@@ -679,28 +679,34 @@ def require_idle_host(
             "so the host's state cannot be verified")
     try:
         first = values[0]
+        second = values[1]
+        values[2]  # a real getloadavg() reports three; a shorter reader is broken
     except (IndexError, KeyError, TypeError):
         raise BenchBaselineError(
             "baseline update refused: load average reading is empty, "
             "so the host's state cannot be verified")
-    if first is None:
+    if first is None or second is None:
         raise BenchBaselineError(
             "baseline update refused: load average reading is empty, "
             "so the host's state cannot be verified")
     try:
         one_minute = float(first)
+        five_minute = float(second)
     except (TypeError, ValueError):
         raise BenchBaselineError(
             "baseline update refused: load average reading is not a number, "
             "so the host's state cannot be verified")
-    if not math.isfinite(one_minute):
+    if not (math.isfinite(one_minute) and math.isfinite(five_minute)):
         raise BenchBaselineError(
             "baseline update refused: load average is not a finite number, "
             "so the host's state cannot be verified")
-    if one_minute > IDLE_LOAD_THRESHOLD:
+    # The 5-minute figure catches a host saturated for minutes with a quiet
+    # instant; the 15-minute figure is too stale and is deliberately not read.
+    if max(one_minute, five_minute) > IDLE_LOAD_THRESHOLD:
         raise BenchBaselineError(
-            "baseline update refused: host load average {:.2f} exceeds the idle threshold "
-            "{:.2f}".format(one_minute, IDLE_LOAD_THRESHOLD))
+            "baseline update refused: host load average {:.2f} (5-min {:.2f}) exceeds "
+            "the idle threshold {:.2f}".format(
+                one_minute, five_minute, IDLE_LOAD_THRESHOLD))
 
 
 def require_update_allowed(explicit: bool, root: Path, load_reader=None) -> None:

@@ -39,14 +39,21 @@ run whose provenance does not match the document. A missing baseline fails close
 release branch and warns with exit 0 on a feature branch.
 
 The update path also checks that the machine is a valid measuring instrument:
-`require_idle_host()` reads the 1-minute load average and refuses the write when it exceeds
-`IDLE_LOAD_THRESHOLD` (an absolute `2.0`, not a fraction of the core count: `3.2` on 16 cores
-is 12% of the machine but about 140% of the single thread a timing number is sensitive to),
-naming the reading and the threshold. A platform that cannot report a load average fails closed, and so does a
-reading that is not a finite number, because a number whose host state is unknown is the
-defect this check exists to prevent. The reading is host-wide while `cpu_count` may be a
-cgroup limit, so in a confined container the figure describes the neighbours as much as the
-workload. It is a guard on one write path, not a scheduling policy.
+`require_idle_host()` compares **both the 1-minute and 5-minute** load figures and refuses
+the write when the larger of the two exceeds `IDLE_LOAD_THRESHOLD` (an absolute `2.0`, not a
+fraction of the core count: `3.2` on 16 cores is 12% of the machine but about 140% of the
+single thread a timing number is sensitive to). The 5-minute window is included because a
+host saturated for the last five minutes can still show a quiet instant, and that is exactly
+the run whose timings the previous minutes shaped; the 15-minute figure is deliberately not
+read, because it describes a period the run is not part of and would refuse a host that has
+recovered. The refusal names both readings and the threshold
+(`host load average 1.90 (5-min 30.00) exceeds the idle threshold 2.00`), so an operator can
+tell which window stopped them. A platform that cannot report a load average fails closed,
+and so does a reading that is missing, non-numeric or not finite in **either** window,
+because a number whose host state is unknown is the defect this check exists to prevent. The
+reading is host-wide while `cpu_count` may be a cgroup limit, so in a confined container the
+figure describes the neighbours as much as the workload. It is a guard on one write path, not
+a scheduling policy.
 
 ## Memory and privacy
 

@@ -187,7 +187,7 @@ class IdleHostTest(unittest.TestCase):
             reloaded = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(
             str(ctx.exception),
-            "baseline update refused: host load average 3.20 exceeds the idle threshold 2.00")
+            "baseline update refused: host load average 3.20 (5-min 3.00) exceeds the idle threshold 2.00")
         self.assertEqual(sha_before, sha_after)
         self.assertEqual(files_before, files_after)
         self.assertEqual(reloaded["metrics"]["p50_ms"], 24.4)
@@ -202,7 +202,7 @@ class IdleHostTest(unittest.TestCase):
                                       load_reader=lambda: (8.5, 8.0, 7.5))
         self.assertEqual(
             str(ctx.exception),
-            "baseline update refused: host load average 8.50 exceeds the idle threshold 2.00")
+            "baseline update refused: host load average 8.50 (5-min 8.00) exceeds the idle threshold 2.00")
 
     def test_idle_host_writes_and_provenance_still_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -241,6 +241,78 @@ class IdleHostTest(unittest.TestCase):
                                       load_reader=lambda: (3.2, 3.0, 2.8))
         self.assertIn("idle threshold 2.00", str(ctx.exception))
 
+    def test_idle_host_refuses_the_five_minute_window(self):
+        """The blind spot: a quiet minute on a host saturated for five (#177)."""
+        message = ("baseline update refused: host load average 1.90 (5-min 30.00) "
+                   "exceeds the idle threshold 2.00")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(tmp)
+            path = _write_baseline(repo)
+            sha_before, files_before = self._snapshot(path)
+            with self.assertRaises(bench.BenchBaselineError) as ctx:
+                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                      load_reader=lambda: (1.9, 30.0, 30.0))
+            sha_after, files_after = self._snapshot(path)
+        self.assertEqual(str(ctx.exception), message)
+        self.assertEqual(sha_before, sha_after)
+        self.assertEqual(files_before, files_after)
+
+    def test_idle_host_motivating_measurement_names_both_readings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(tmp)
+            _write_baseline(repo)
+            with self.assertRaises(bench.BenchBaselineError) as ctx:
+                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                      load_reader=lambda: (2.05, 12.31, 26.92))
+        message = str(ctx.exception)
+        self.assertIn("2.05", message)
+        self.assertIn("12.31", message)
+        self.assertIn("idle threshold 2.00", message)
+
+    def test_idle_host_second_window_cannot_hide_an_unreadable_value(self):
+        non_finite = ("baseline update refused: load average is not a finite number, "
+                      "so the host's state cannot be verified")
+        not_a_number = ("baseline update refused: load average reading is not a number, "
+                        "so the host's state cannot be verified")
+        empty = ("baseline update refused: load average reading is empty, "
+                 "so the host's state cannot be verified")
+        cases = {
+            "nan in 5-min": (lambda: (0.1, float("nan"), 0.1), non_finite),
+            "inf in 5-min": (lambda: (0.1, float("inf"), 0.1), non_finite),
+            "non-numeric 5-min": (lambda: (0.1, "abc", 0.1), not_a_number),
+            "single figure": (lambda: (0.1,), empty),
+            "two figures": (lambda: (0.1, 0.1), empty),
+            "none in 5-min": (lambda: (0.1, None, 0.1), empty),
+        }
+        for label, (reader, message) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                repo = _repo(tmp)
+                path = _write_baseline(repo)
+                sha_before, files_before = self._snapshot(path)
+                with self.assertRaises(bench.BenchBaselineError) as ctx:
+                    bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                          load_reader=reader)
+                sha_after, files_after = self._snapshot(path)
+                self.assertEqual(str(ctx.exception), message, label)
+                self.assertEqual(sha_before, sha_after, label)
+                self.assertEqual(files_before, files_after, label)
+
+    def test_idle_host_floor_is_unchanged_by_the_second_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(tmp)
+            _write_baseline(repo)
+            bench.update_baseline("memory", _summary(p50=41.0), root=repo, explicit=True,
+                                  load_reader=lambda: (1.99, 1.99, 1.99))
+            written = bench.load_baseline("memory", root=repo)
+        self.assertEqual(written["metrics"]["p50_ms"], 41.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(tmp)
+            _write_baseline(repo)
+            with self.assertRaises(bench.BenchBaselineError) as ctx:
+                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                      load_reader=lambda: (2.01, 0.1, 0.1))
+        self.assertIn("2.01", str(ctx.exception))
+
     def test_idle_host_unreadable_load_names_the_cause(self):
         """#176: the three causes must not collapse into the platform message."""
         def refuses():
@@ -258,7 +330,7 @@ class IdleHostTest(unittest.TestCase):
             "OSError": (refuses, platform),
             "empty tuple": (lambda: (), empty),
             "None reading": (lambda: (None,), empty),
-            "non-numeric": (lambda: ("abc",), not_a_number),
+            "non-numeric": (lambda: ("abc", 0.1, 0.0), not_a_number),
             "NaN": (lambda: (float("nan"), 0.0, 0.0), non_finite),
             "inf": (lambda: (float("inf"), 0.0, 0.0), non_finite),
         }
