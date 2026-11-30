@@ -99,7 +99,7 @@ deny-by-default:
 
 ```bash
 dt net check https://api.example.com/          # resolve + classify, no request sent
-dt net check http://127.0.0.1:11434/           # denied unless allowlisted/private
+dt net check http://127.0.0.1:11434/           # plaintext to loopback: needs allow_private or an allowlist entry
 dt net allowlist ls                            # --json on ls, add and rm
 dt net allowlist add '*.internal.example'
 dt net allowlist add git.internal.example
@@ -127,13 +127,21 @@ separator you may type: `dt net allowlist add 'a,b.example'` is refused, because
 storing it would grant `a` and `b.example` at once and `rm 'a,b.example'` could
 then no longer remove the entry it added.
 
+Two independent gates apply to `http://` targets. The plaintext gate asks
+whether **any resolved answer** is public: if one is, `net.allow_http=1` is the
+only waiver, and neither `net.allow_hosts` nor `net.allow_private` turns it off
+— those are destination controls, not transport controls, and the request goes
+to whichever answer is dialled first. A private or loopback target (one with no
+public answer) instead needs `net.allow_private=1` or an allowlist entry that
+matches it, exactly as before.
+
 Settings:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `net.allow_hosts` | empty | comma-separated exact hosts or `*.suffix`; bypasses address-class denial |
-| `net.allow_private` | `0` | permit private/loopback targets (link-local metadata stays blocked) |
-| `net.allow_http` | `0` | permit plaintext HTTP to public hosts |
+| `net.allow_hosts` | empty | comma-separated exact hosts or `*.suffix`; bypasses address-class denial (private/loopback answers) — it does **not** waive the plaintext gate for public answers |
+| `net.allow_private` | `0` | permit private/loopback targets (link-local metadata stays blocked); does not waive the plaintext gate for public answers |
+| `net.allow_http` | `0` | permit plaintext HTTP to public hosts — the only plaintext waiver |
 | `net.max_bytes` | `8388608` | response body cap |
 | `net.max_header_bytes` | `65536` | response header cap |
 | `net.max_redirects` | `3` | redirect hops |

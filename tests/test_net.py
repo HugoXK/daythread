@@ -131,6 +131,107 @@ class GuardEntryTest(unittest.TestCase):
         self.assertEqual(raised.exception.reason, "private_address")
 
 
+class PlaintextGateTest(unittest.TestCase):
+    """An allowlist entry is a destination control; it must not waive transport.
+
+    ``parse_url`` used to ask ``permits_private(host)``, so allowlisting a
+    public host silently switched off the plaintext gate. The verdict needs the
+    resolved address class, which only exists after ``vet_addresses``: the
+    allowlist keeps governing destination and private-address blocking, and
+    ``net.allow_http`` stays the only plaintext waiver for public answers.
+    """
+
+    GLOBAL = ["93.184.216.34"]
+    MIXED = ["93.184.216.34", "127.0.0.1"]
+
+    def test_allowlisted_public_host_is_still_denied_plaintext(self):
+        policy = net.EgressPolicy(allow_hosts=frozenset({"example.com"}))
+        with mock.patch("daythread.net._resolve", return_value=self.GLOBAL):
+            with self.assertRaises(EgressDenied) as raised:
+                net.check_url("http://example.com/", policy)
+        self.assertEqual(raised.exception.reason, "plaintext_http")
+
+    def test_allowlisted_public_host_opens_with_allow_http(self):
+        policy = net.EgressPolicy(allow_hosts=frozenset({"example.com"}), allow_http=True)
+        with mock.patch("daythread.net._resolve", return_value=self.GLOBAL):
+            payload = net.check_url("http://example.com/", policy)
+        self.assertTrue(payload["allowlisted"])
+        self.assertEqual(payload["addresses"], self.GLOBAL)
+
+    def test_permitted_loopback_keeps_plaintext_allowed(self):
+        for policy in (
+            net.EgressPolicy(allow_private=True),
+            net.EgressPolicy(allow_hosts=frozenset({"127.0.0.1"})),
+        ):
+            with mock.patch("daythread.net._resolve", return_value=["127.0.0.1"]):
+                payload = net.check_url("http://127.0.0.1:8080/", policy)
+            self.assertEqual(payload["addresses"], ["127.0.0.1"])
+
+    def test_unpermitted_targets_are_denied_plaintext(self):
+        # The regression list: a naive "judge by address class" rewrite would
+        # turn these into implicit accepts.
+        for host in ("127.0.0.1", "10.1.2.3"):
+            with self.assertRaises(EgressDenied) as raised:
+                net.check_url("http://{}/".format(host), net.EgressPolicy())
+            self.assertEqual(raised.exception.reason, "plaintext_http", host)
+
+    def test_open_path_denies_allowlisted_public_plaintext_without_dialling(self):
+        policy = net.EgressPolicy(allow_hosts=frozenset({"example.com"}))
+        with mock.patch("daythread.net._resolve", return_value=self.GLOBAL), \
+                mock.patch("daythread.net._connect") as connect:
+            with self.assertRaises(EgressDenied) as raised:
+                net.open("http://example.com/", policy=policy)
+        self.assertEqual(raised.exception.reason, "plaintext_http")
+        connect.assert_not_called()
+
+    def test_mixed_answers_deny_plaintext_on_check_url(self):
+        # One private answer must not switch the gate off for the whole host:
+        # vet_addresses vets every answer, so the transport verdict must too.
+        for policy in (
+            net.EgressPolicy(allow_hosts=frozenset({"mixed.example"})),
+            net.EgressPolicy(allow_private=True),
+        ):
+            with mock.patch("daythread.net._resolve", return_value=self.MIXED):
+                with self.assertRaises(EgressDenied) as raised:
+                    net.check_url("http://mixed.example/", policy)
+            self.assertEqual(raised.exception.reason, "plaintext_http")
+            self.assertEqual(raised.exception.host, "mixed.example")
+
+    def test_mixed_answers_deny_plaintext_on_open_path_without_dialling(self):
+        policy = net.EgressPolicy(allow_private=True)
+        with mock.patch("daythread.net._resolve", return_value=self.MIXED), \
+                mock.patch("daythread.net._connect") as connect:
+            with self.assertRaises(EgressDenied) as raised:
+                net.open("http://mixed.example/", policy=policy)
+        self.assertEqual(raised.exception.reason, "plaintext_http")
+        connect.assert_not_called()
+
+    def test_private_only_answers_still_dial_under_allow_private(self):
+        # Non-regression for the tighten: a host with no global answer stays
+        # governed by the destination control, not the transport one.
+        policy = net.EgressPolicy(allow_private=True)
+        with mock.patch("daythread.net._resolve", return_value=["127.0.0.1"]), \
+                mock.patch("daythread.net._connect", side_effect=RuntimeError("vetted")):
+            with self.assertRaises(RuntimeError) as raised:
+                net.open("http://127.0.0.1:8080/", policy=policy)
+        self.assertEqual(str(raised.exception), "vetted")
+
+    def test_mixed_answers_still_open_with_allow_http(self):
+        # allow_http is the transport waiver, so it waives a mixed set too.
+        policy = net.EgressPolicy(allow_private=True, allow_http=True)
+        with mock.patch("daythread.net._resolve", return_value=self.MIXED):
+            payload = net.check_url("http://mixed.example/", policy)
+        self.assertEqual(payload["addresses"], self.MIXED)
+
+    def test_open_path_still_dials_with_allow_http(self):
+        policy = net.EgressPolicy(allow_hosts=frozenset({"example.com"}), allow_http=True)
+        with mock.patch("daythread.net._resolve", return_value=self.GLOBAL), \
+                mock.patch("daythread.net._connect", side_effect=RuntimeError("vetted")):
+            with self.assertRaises(RuntimeError) as raised:
+                net.open("http://example.com/", policy=policy)
+        self.assertEqual(str(raised.exception), "vetted")
+
+
 class TlsPinningTest(unittest.TestCase):
     """The socket connects to the vetted IP, TLS still names the original host.
 
@@ -728,11 +829,29 @@ class CliNetTest(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_check_reports_vetted_addresses(self):
-        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+        # `check_url` promises "without opening a connection"; pin it here, where
+        # a resolve happens, or a future helper could dial and still look green.
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver), \
+                mock.patch(
+                    "daythread.net.socket.create_connection",
+                    side_effect=AssertionError("net check opened a connection"),
+                ), \
+                mock.patch(
+                    "daythread.net.socket.socket",
+                    side_effect=AssertionError("net check opened a socket"),
+                ):
             code, out, _ = self.run_cli("net", "check", "https://example.com/")
         self.assertEqual(code, 0)
         self.assertIn("93.184.216.34", out)
         self.assertIn("allowlisted: False", out)
+
+    def test_allowlisted_public_host_is_denied_plaintext(self):
+        code, _, err = self.run_cli("config", "set", "net.allow_hosts", "example.com")
+        self.assertEqual(code, 0, err)
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, err = self.run_cli("net", "check", "http://example.com/")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("plaintext_http", out + err)
 
     def test_check_json_and_denial_exit(self):
         with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):

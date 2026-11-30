@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `dt net check` no longer lets `net.allow_hosts` or `net.allow_private` waive
+  the plaintext gate for a host whose resolved answers are public:
+  `net.allow_http=1` is the only plaintext waiver, and the allowlist keeps
+  governing destination and private-address blocking. Private/loopback
+  plaintext still needs `allow_private=1` or a matching allowlist entry.
 - Schema migrations are now a checksummed, transactional registry
   (`schema_migrations`): each step runs in its own `BEGIN IMMEDIATE`
   transaction, records a SHA-256 of its canonical source, and mirrors the
