@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Schema migrations are now a checksummed, transactional registry
+  (`schema_migrations`): each step runs in its own `BEGIN IMMEDIATE`
+  transaction, records a SHA-256 of its canonical source, and mirrors the
+  version into `meta.schema_version`. Startup fails closed on checksum drift,
+  missing rows, version gaps, or a database newer than the binary.
+- New `dt db status|verify|migrate` commands with `--dry-run`, forward-only
+  `--target N`, `--json`, `--no-snapshot`, and audited `--accept-drift`.
+  Destructive batches snapshot to `backups/pre-migrate-*.db` (mode `0600`).
+  Concurrent migrators serialize and apply each version once.
+
 ## 0.24.0 — brand and UI redesign
 
 - New Daythread / 朝夕 identity: dawn-to-dusk thread mark, warm/cool gradient,

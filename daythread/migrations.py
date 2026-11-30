@@ -1,10 +1,43 @@
-"""Forward-only schema migrations."""
+"""Forward-only, checksummed schema migrations.
+
+The registry in this module is the only supported way to change the SQLite
+schema. Each entry runs inside its own ``BEGIN IMMEDIATE`` transaction, records
+a checksum of its own source in ``schema_migrations``, and mirrors the version
+into ``meta.schema_version`` for backups, sync, and older readers.
+
+Policy: never edit, reorder, or reformat an already released migration. The
+stored checksum is compared on every startup; a mismatch means this database
+was migrated by different code, so the process fails closed instead of running
+against a half-known schema. Add a new migration instead.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import json
+import os
 import sqlite3
+import textwrap
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from uuid import uuid4
 
-LATEST_VERSION = 8
+from .errors import MigrationDriftError, MigrationError
+
+SCHEMA_MIGRATIONS = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    checksum   TEXT NOT NULL,
+    applied_at TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    legacy     INTEGER NOT NULL DEFAULT 0
+)
+"""
 
 
 def current_version(conn: sqlite3.Connection) -> int:
@@ -22,48 +55,488 @@ def current_version(conn: sqlite3.Connection) -> int:
         return 0
 
 
-def migrate(conn: sqlite3.Connection) -> int:
-    version = current_version(conn)
-    if version < 1:
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1')")
+def split_statements(script: str) -> List[str]:
+    """Split a SQL script without breaking ``CREATE TRIGGER ... BEGIN ... END``.
+
+    ``Connection.executescript`` commits any open transaction first, so it
+    cannot be used inside the atomic migration transaction. ``executescript``
+    also cannot be replaced by ``str.split(';')`` because trigger bodies contain
+    semicolons. ``sqlite3.complete_statement`` is the supported heuristic.
+    """
+    statements: List[str] = []
+    buffer = ""
+    for line in script.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            statement = buffer.strip()
+            if statement:
+                statements.append(statement)
+            buffer = ""
+    tail = buffer.strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _exec_script(conn: sqlite3.Connection, script: str) -> None:
+    for statement in split_statements(script):
+        conn.execute(statement)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _canonical_source(function: Callable[[sqlite3.Connection], None]) -> str:
+    source = textwrap.dedent(inspect.getsource(function))
+    lines = [line.rstrip() for line in source.strip().splitlines()]
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]
+    destructive: bool = False
+
+    @property
+    def checksum(self) -> str:
+        return _checksum_for(self)
+
+
+_CHECKSUM_CACHE: Dict[Tuple[int, str, int], str] = {}
+
+
+def _checksum_for(migration: Migration) -> str:
+    key = (migration.version, migration.name, id(migration.apply))
+    cached = _CHECKSUM_CACHE.get(key)
+    if cached is None:
+        payload = "{}\n{}\n{}".format(
+            migration.version,
+            migration.name,
+            _canonical_source(migration.apply),
+        )
+        cached = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        _CHECKSUM_CACHE[key] = cached
+    return cached
+
+
+@dataclass(frozen=True)
+class MigrationPlan:
+    current: int
+    target: int
+    pending: Tuple[Migration, ...] = ()
+    drift: Tuple[Dict[str, Any], ...] = ()
+    applied: Tuple[Dict[str, Any], ...] = ()
+    needs_bootstrap: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return not self.drift
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "current": self.current,
+            "target": self.target,
+            "pending": [
+                {
+                    "version": item.version,
+                    "name": item.name,
+                    "destructive": item.destructive,
+                }
+                for item in self.pending
+            ],
+            "applied": list(self.applied),
+            "drift": list(self.drift),
+            "needs_bootstrap": self.needs_bootstrap,
+        }
+
+
+def registry() -> Tuple[Migration, ...]:
+    return MIGRATIONS
+
+
+def _registry(migrations: Optional[Iterable[Migration]]) -> Tuple[Migration, ...]:
+    items = tuple(MIGRATIONS if migrations is None else migrations)
+    versions = [item.version for item in items]
+    if versions != sorted(versions) or len(set(versions)) != len(versions):
+        raise MigrationError("migration registry must be ordered with unique versions")
+    if not items or items[0].version != 1:
+        raise MigrationError("migration registry must start at version 1")
+    return items
+
+
+def _ensure_registry_table(conn: sqlite3.Connection) -> None:
+    conn.execute(SCHEMA_MIGRATIONS)
+    conn.commit()
+
+
+def _read_applied(conn: sqlite3.Connection) -> Tuple[Dict[str, Any], ...]:
+    try:
+        rows = conn.execute(
+            "SELECT version, name, checksum, applied_at, duration_ms, legacy "
+            "FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return ()
+    return tuple(
+        {
+            "version": int(row["version"]),
+            "name": row["name"],
+            "checksum": row["checksum"],
+            "applied_at": row["applied_at"],
+            "duration_ms": int(row["duration_ms"]),
+            "legacy": bool(row["legacy"]),
+        }
+        for row in rows
+    )
+
+
+def _drift(
+    current: int,
+    applied: Sequence[Dict[str, Any]],
+    migrations: Sequence[Migration],
+) -> Tuple[Dict[str, Any], ...]:
+    by_version = {item.version: item for item in migrations}
+    latest = max(item.version for item in migrations)
+    if current > latest:
+        return (
+            {
+                "kind": "newer_database",
+                "version": current,
+                "message": (
+                    "database schema v{} is newer than this build (v{}); "
+                    "upgrade Daythread instead of migrating down".format(current, latest)
+                ),
+            },
+        )
+    if not applied:
+        return ()
+    problems: List[Dict[str, Any]] = []
+    seen = {int(row["version"]) for row in applied}
+    for version in range(1, current + 1):
+        if version not in seen:
+            problems.append(
+                {
+                    "kind": "missing_registry_row",
+                    "version": version,
+                    "message": "schema_migrations has no row for applied version {}".format(version),
+                }
+            )
+    for row in applied:
+        version = int(row["version"])
+        migration = by_version.get(version)
+        if migration is None:
+            problems.append(
+                {
+                    "kind": "unknown_version",
+                    "version": version,
+                    "message": "schema version {} is not in this build".format(version),
+                }
+            )
+            continue
+        if row["checksum"] != migration.checksum:
+            problems.append(
+                {
+                    "kind": "checksum",
+                    "version": version,
+                    "name": migration.name,
+                    "expected": migration.checksum,
+                    "actual": row["checksum"],
+                    "message": (
+                        "migration v{} ({}) changed after it was applied; "
+                        "restore the pre-migration snapshot or re-baseline with "
+                        "`dt db migrate --accept-drift` after review".format(
+                            version, migration.name
+                        )
+                    ),
+                }
+            )
+    max_applied = max(int(row["version"]) for row in applied)
+    if max_applied != current:
+        problems.append(
+            {
+                "kind": "version_mismatch",
+                "version": current,
+                "message": (
+                    "meta.schema_version is v{} but schema_migrations ends at v{}".format(
+                        current, max_applied
+                    )
+                ),
+            }
+        )
+    return tuple(problems)
+
+
+def plan(
+    conn: sqlite3.Connection,
+    target: Optional[int] = None,
+    *,
+    migrations: Optional[Iterable[Migration]] = None,
+) -> MigrationPlan:
+    entries = _registry(migrations)
+    latest = max(item.version for item in entries)
+    current = current_version(conn)
+    applied = _read_applied(conn)
+    drift = _drift(current, applied, entries)
+    if target is not None:
+        if target < current:
+            raise MigrationError(
+                "migrations are forward-only: database is v{}, refusing target v{}".format(
+                    current, target
+                )
+            )
+        if target > latest:
+            raise MigrationError(
+                "target v{} is newer than this build (v{})".format(target, latest)
+            )
+    destination = latest if target is None else target
+    pending = tuple(item for item in entries if current < item.version <= destination)
+    return MigrationPlan(
+        current=current,
+        target=destination,
+        pending=pending,
+        drift=drift,
+        applied=applied,
+        needs_bootstrap=not applied and current > 0,
+    )
+
+
+def _insert_registry_row(
+    conn: sqlite3.Connection,
+    migration: Migration,
+    duration_ms: int,
+    *,
+    legacy: bool = False,
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_migrations"
+        "(version, name, checksum, applied_at, duration_ms, legacy) "
+        "VALUES(?,?,?,?,?,?)",
+        (
+            migration.version,
+            migration.name,
+            migration.checksum,
+            _utc_now(),
+            duration_ms,
+            1 if legacy else 0,
+        ),
+    )
+
+
+def _bootstrap_registry(
+    conn: sqlite3.Connection, current: int, entries: Sequence[Migration]
+) -> None:
+    """Record checksums for a database migrated before this registry existed."""
+    by_version = {item.version: item for item in entries}
+    missing = [version for version in range(1, current + 1) if version not in by_version]
+    if missing:
+        raise MigrationDriftError(
+            "database is at v{} but this build has no migration for {}".format(
+                current, ", ".join("v{}".format(item) for item in missing)
+            )
+        )
+    _ensure_registry_table(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for version in range(1, current + 1):
+            _insert_registry_row(conn, by_version[version], 0, legacy=True)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    _audit(conn, "schema.bootstrap", {"version": current})
+
+
+def _audit(conn: sqlite3.Connection, action: str, detail: Dict[str, Any]) -> None:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit'"
+    ).fetchone()
+    if exists is None:
+        return
+    conn.execute(
+        "INSERT INTO audit(id, ts, actor, action, target, detail, trace_id) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (
+            uuid4().hex,
+            _utc_now(),
+            "migration",
+            action,
+            None,
+            json.dumps(detail, sort_keys=True, default=str),
+            None,
+        ),
+    )
+
+
+def _snapshot(
+    conn: sqlite3.Connection, plan_: MigrationPlan, snapshot_dir: Optional[Path]
+) -> Optional[str]:
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_path = Path(row[2]) if row is not None and row[2] else None
+    if snapshot_dir is not None:
+        base = Path(snapshot_dir)
+    elif db_path is not None and str(db_path) not in ("", ":memory:"):
+        base = db_path.parent / "backups"
+    else:
+        return None
+    base.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = base / "pre-migrate-v{}-to-v{}-{}-{}.db".format(
+        plan_.current, plan_.target, stamp, os.getpid()
+    )
+    destination = sqlite3.connect(str(path))
+    try:
+        conn.backup(destination)
+    finally:
+        destination.close()
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+    return str(path)
+
+
+def _rebaseline(conn: sqlite3.Connection, applied: Sequence[Dict[str, Any]], entries: Sequence[Migration]) -> None:
+    by_version = {item.version: item for item in entries}
+    replaced: List[int] = []
+    for row in applied:
+        migration = by_version.get(int(row["version"]))
+        if migration is None or row["checksum"] == migration.checksum:
+            continue
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = ?, legacy = 1 WHERE version = ?",
+            (migration.checksum, migration.version),
+        )
+        replaced.append(migration.version)
+    conn.commit()
+    if replaced:
+        _audit(conn, "schema.drift_accepted", {"versions": replaced})
         conn.commit()
-        version = 1
-    if version < 2:
-        _migrate_v2(conn)
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2')")
-        conn.commit()
-        version = 2
-    if version < 3:
-        _migrate_v3(conn)
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '3')")
-        conn.commit()
-        version = 3
-    if version < 4:
-        _migrate_v4(conn)
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '4')")
-        conn.commit()
-        version = 4
-    if version < 5:
-        _migrate_v5(conn)
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '5')")
-        conn.commit()
-        version = 5
-    if version < 6:
-        _migrate_v6(conn)
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '6')")
-        conn.commit()
-        version = 6
-    if version < 7:
-        _migrate_v7(conn)
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '7')")
-        conn.commit()
-        version = 7
-    if version < 8:
-        _migrate_v8(conn)
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '8')")
-        conn.commit()
-        version = 8
-    return version
+
+
+def apply(
+    conn: sqlite3.Connection,
+    plan_: MigrationPlan,
+    *,
+    accept_drift: bool = False,
+    snapshot: Optional[bool] = None,
+    snapshot_dir: Optional[Path] = None,
+) -> int:
+    entries = registry()
+    if plan_.drift:
+        structural = [item for item in plan_.drift if item["kind"] != "checksum"]
+        if structural or not accept_drift:
+            raise MigrationDriftError(
+                "refusing to migrate: {}".format(
+                    "; ".join(str(item["message"]) for item in plan_.drift)
+                )
+            )
+        _ensure_registry_table(conn)
+        _rebaseline(conn, plan_.applied, entries)
+    if plan_.needs_bootstrap:
+        _bootstrap_registry(conn, plan_.current, entries)
+        plan_ = plan(conn, plan_.target, migrations=entries)
+        if plan_.drift and not accept_drift:
+            raise MigrationDriftError(
+                "refusing to migrate: {}".format(
+                    "; ".join(str(item["message"]) for item in plan_.drift)
+                )
+            )
+    if not plan_.pending:
+        return current_version(conn)
+    _ensure_registry_table(conn)
+    want_snapshot = snapshot
+    if want_snapshot is None:
+        want_snapshot = plan_.current > 0 and any(
+            item.destructive for item in plan_.pending
+        )
+    snapshot_path = _snapshot(conn, plan_, snapshot_dir) if want_snapshot else None
+    foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+    previous_isolation = conn.isolation_level
+    conn.isolation_level = None
+    try:
+        if foreign_keys:
+            conn.execute("PRAGMA foreign_keys = OFF")
+        for migration in plan_.pending:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                already = conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?",
+                    (migration.version,),
+                ).fetchone()
+                if already is not None:
+                    conn.execute("COMMIT")
+                    continue
+                started = time.perf_counter()
+                migration.apply(conn)
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                _insert_registry_row(conn, migration, duration_ms)
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                    (str(migration.version),),
+                )
+                _audit(
+                    conn,
+                    "schema.migrate",
+                    {
+                        "version": migration.version,
+                        "name": migration.name,
+                        "duration_ms": duration_ms,
+                        "snapshot": snapshot_path,
+                    },
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise MigrationError(
+                "integrity check failed after migration: {}".format(integrity)
+            )
+    finally:
+        if foreign_keys:
+            conn.execute("PRAGMA foreign_keys = ON")
+        conn.isolation_level = previous_isolation
+    return current_version(conn)
+
+
+def migrate(
+    conn: sqlite3.Connection,
+    target: Optional[int] = None,
+    *,
+    migrations: Optional[Iterable[Migration]] = None,
+    accept_drift: bool = False,
+    snapshot: Optional[bool] = None,
+    snapshot_dir: Optional[Path] = None,
+) -> int:
+    plan_ = plan(conn, target, migrations=migrations)
+    return apply(
+        conn,
+        plan_,
+        accept_drift=accept_drift,
+        snapshot=snapshot,
+        snapshot_dir=snapshot_dir,
+    )
+
+
+def status(
+    conn: sqlite3.Connection, *, migrations: Optional[Iterable[Migration]] = None
+) -> Dict[str, Any]:
+    entries = _registry(migrations)
+    plan_ = plan(conn, migrations=entries)
+    latest = max(item.version for item in entries)
+    return {
+        "current": plan_.current,
+        "latest": latest,
+        "applied": list(plan_.applied),
+        "pending": list(plan_.to_dict()["pending"]),
+        "drift": list(plan_.drift),
+        "needs_bootstrap": plan_.needs_bootstrap,
+    }
+
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set:
@@ -102,7 +575,7 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
     _add_column(conn, "tasks", "external_id", "TEXT")
     _add_column(conn, "tasks", "connector", "TEXT")
 
-    conn.executescript(
+    _exec_script(conn,
         """
         CREATE TABLE IF NOT EXISTS fact_history (
             id       TEXT PRIMARY KEY,
@@ -242,7 +715,7 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v3(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    _exec_script(conn,
         """
         CREATE TABLE IF NOT EXISTS model_usage (
             id                TEXT PRIMARY KEY,
@@ -314,7 +787,7 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v4(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    _exec_script(conn,
         """
         CREATE TABLE IF NOT EXISTS secrets (
             name       TEXT PRIMARY KEY,
@@ -325,8 +798,9 @@ def _migrate_v4(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    conn.execute("SAVEPOINT facts_fts_v4")
     try:
-        conn.executescript(
+        _exec_script(conn,
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
                 subject_id, predicate, object, tags,
@@ -349,15 +823,16 @@ def _migrate_v4(conn: sqlite3.Connection) -> None:
             INSERT INTO facts_fts(facts_fts) VALUES('rebuild');
             """
         )
-        conn.commit()
     except sqlite3.OperationalError:
-        conn.rollback()
+        conn.execute("ROLLBACK TO facts_fts_v4")
+    finally:
+        conn.execute("RELEASE facts_fts_v4")
 
 
 def _migrate_v5(conn: sqlite3.Connection) -> None:
     _add_column(conn, "runs", "lease_owner", "TEXT")
     _add_column(conn, "runs", "lease_until", "TEXT")
-    conn.executescript(
+    _exec_script(conn,
         """
         CREATE TABLE IF NOT EXISTS api_rate (
             key          TEXT NOT NULL,
@@ -375,7 +850,7 @@ def _migrate_v5(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v6(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    _exec_script(conn,
         """
         CREATE TABLE IF NOT EXISTS webhook_events (
             id         TEXT PRIMARY KEY,
@@ -394,7 +869,7 @@ def _migrate_v6(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v7(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    _exec_script(conn,
         """
         CREATE TABLE IF NOT EXISTS connector_state (
             connector  TEXT NOT NULL,
@@ -409,3 +884,47 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
 
 def _migrate_v8(conn: sqlite3.Connection) -> None:
     _add_column(conn, "runs", "taint", "TEXT NOT NULL DEFAULT 'trusted'")
+
+
+def _migrate_v9(conn: sqlite3.Connection) -> None:
+    _exec_script(conn,
+        """
+        CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+            id           TEXT PRIMARY KEY,
+            source       TEXT NOT NULL UNIQUE,
+            provider     TEXT NOT NULL DEFAULT 'generic',
+            events       TEXT NOT NULL DEFAULT '[]',
+            status       TEXT NOT NULL DEFAULT 'active',
+            expires_at   TEXT,
+            last_used_at TEXT,
+            created_at   TEXT NOT NULL,
+            updated_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_status
+            ON webhook_subscriptions(status, source);
+        """
+    )
+
+
+def _migrate_v1(conn: sqlite3.Connection) -> None:
+    # Local import: db imports this module lazily inside init_db().
+    from .db import SCHEMA
+
+    _exec_script(conn, SCHEMA)
+
+
+# The registry is append-only. Never edit, reorder, or reformat a released
+# entry: its source is hashed and stored in schema_migrations on first apply.
+MIGRATIONS: Tuple[Migration, ...] = (
+    Migration(1, "base schema", _migrate_v1),
+    Migration(2, "fact/run columns and core tables", _migrate_v2),
+    Migration(3, "model, MCP, notification, and scheduler tables", _migrate_v3),
+    Migration(4, "secrets and FTS5 index", _migrate_v4),
+    Migration(5, "rate limits, indexes, and cache purge", _migrate_v5, destructive=True),
+    Migration(6, "webhook events", _migrate_v6),
+    Migration(7, "connector state", _migrate_v7),
+    Migration(8, "run taint", _migrate_v8),
+    Migration(9, "webhook subscriptions", _migrate_v9),
+)
+
+LATEST_VERSION = MIGRATIONS[-1].version

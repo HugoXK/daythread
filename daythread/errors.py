@@ -55,6 +55,20 @@ class BackupError(DaythreadError):
     status = 400
 
 
+class MigrationError(DaythreadError):
+    """A schema migration could not be planned, verified, or applied."""
+
+    code = "migration_error"
+    status = 500
+
+
+class MigrationDriftError(MigrationError):
+    """Applied migrations no longer match this build; refuse to continue."""
+
+    code = "migration_drift"
+    status = 409
+
+
 class McpError(DaythreadError):
     code = "mcp_error"
     status = 502

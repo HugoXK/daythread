@@ -8,6 +8,7 @@
 | Command | Purpose |
 |---|---|
 | `dt init` / `migrate` / `doctor` | initialize, migrate, inspect local state |
+| `dt db status|verify|migrate` | schema registry, drift checks, dry-run |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--evening]` | morning / evening brief |
 | `dt ask <text> [--stream]` | model gateway (local echo by default) |
@@ -54,6 +55,37 @@ because a number whose host state is unknown is the defect this check exists to 
 reading is host-wide while `cpu_count` may be a cgroup limit, so in a confined container the
 figure describes the neighbours as much as the workload. It is a guard on one write path, not
 a scheduling policy.
+
+## Schema migrations
+
+```bash
+dt db status [--json]                  # current version, applied rows, drift
+dt db verify [--json]                  # checksums + PRAGMA integrity_check
+dt db migrate [--dry-run] [--target N] [--json]
+               [--no-snapshot] [--accept-drift]
+```
+
+Every schema change is a registered, append-only migration in
+`daythread/migrations.py`. On first apply the engine stores a SHA-256 of the
+migration's canonical source in `schema_migrations` and mirrors the version into
+`meta.schema_version`. On every startup it compares the stored checksums with
+the running build and **fails closed** on a mismatch, a missing row, a version
+gap, or a database that is newer than the binary.
+
+- Each migration runs in its own `BEGIN IMMEDIATE` transaction; a failure rolls
+  back that migration only and leaves the previous version intact and resumable.
+- `--target N` is forward-only and bounded by the build's latest version.
+- `--dry-run` prints the plan without creating or migrating the database.
+- A batch containing a destructive migration snapshots the database to
+  `$HOME/backups/pre-migrate-v<from>-to-v<to>-<utc>-<pid>.db` (mode `0600`)
+  before applying. `--no-snapshot` is an explicit override.
+- `--accept-drift` re-baselines checksums after an intentional edit and writes a
+  `schema.drift_accepted` audit row. Structural drift (gaps, unknown versions,
+  newer database) cannot be waived.
+- Concurrent migrators serialize on the write lock; the loser re-checks the
+  registry and skips already-applied versions.
+
+Policy: never edit, reorder, or reformat a released migration. Add a new one.
 
 ## Memory and privacy
 
