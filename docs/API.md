@@ -38,7 +38,7 @@ written.
 | GET | `/v1/runs/{id}` | run + steps |
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |
 | GET | `/v1/runs/{id}/receipt` | JSON receipt (CLI `--json` source) + `verified` boolean |
-| POST | `/v1/runs/{id}/approve|reject|undo|resume|cancel` | run actions |
+| POST | `/v1/runs/{id}/approve\|reject\|undo\|resume\|cancel` | run actions |
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |
 | GET | `/v1/connectors` | connector status |

@@ -4,8 +4,39 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Every reference table in the repo is guarded, not only `docs/CLI.md`: the
+# splitting defect is a property of the Markdown, so a new table in any doc is
+# in scope from the day it is written.
+REFERENCE_TABLES = [
+    ROOT / "README.md",
+    ROOT / "CHANGELOG.md",
+    *sorted((ROOT / "docs").rglob("*.md")),
+]
 
-class CliReferenceTableTest(unittest.TestCase):
+
+def table_cell_offenders(lines):
+    """Rows whose cell count disagrees with their header's, given table lines.
+
+    GFM splits a row on every pipe that is not escaped as `\\|`, so an
+    unescaped pipe inside a code span renders as extra columns. Returned rows
+    carry the 1-based line number so a failure names the file position.
+    """
+
+    header_cells = None
+    offenders = []
+    for number, line in enumerate(lines, 1):
+        if not line.startswith("|"):
+            header_cells = None
+            continue
+        cells = re.split(r"(?<!\\)\|", line)[1:-1]
+        if header_cells is None:
+            header_cells = len(cells)
+        elif len(cells) != header_cells:
+            offenders.append((number, len(cells), header_cells, line.strip()))
+    return offenders
+
+
+class ReferenceTableTest(unittest.TestCase):
     def test_every_row_of_every_table_has_the_header_cell_count(self):
         """An unescaped pipe inside a cell splits it into extra cells.
 
@@ -13,19 +44,33 @@ class CliReferenceTableTest(unittest.TestCase):
         pipe was not escaped; GFM honours `\\|` inside code spans, so the
         reference may keep the pipes but must escape them.
         """
-        lines = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8").splitlines()
-        header_cells = None
-        offenders = []
-        for number, line in enumerate(lines, 1):
-            if not line.startswith("|"):
-                header_cells = None
-                continue
-            cells = re.split(r"(?<!\\)\|", line)[1:-1]
-            if header_cells is None:
-                header_cells = len(cells)
-            elif len(cells) != header_cells:
-                offenders.append((number, len(cells), header_cells, line.strip()))
-        self.assertEqual(offenders, [])
+        failures = []
+        for path in REFERENCE_TABLES:
+            offenders = table_cell_offenders(
+                path.read_text(encoding="utf-8").splitlines()
+            )
+            for number, cells, expected, line in offenders:
+                failures.append(
+                    "{}:{}: {} cells, header has {}: {}".format(
+                        path.relative_to(ROOT), number, cells, expected, line
+                    )
+                )
+        self.assertEqual(failures, [])
+
+    def test_the_guard_reports_an_unescaped_pipe_and_skips_the_escaped_form(self):
+        """The guard has teeth: a synthetic table pins both outcomes."""
+        unescaped = [
+            "| action | detail |",
+            "| --- | --- |",
+            "| `a|b` | one row |",
+        ]
+        escaped = [
+            "| action | detail |",
+            "| --- | --- |",
+            "| `a\\|b` | one row |",
+        ]
+        self.assertEqual(len(table_cell_offenders(unescaped)), 1)
+        self.assertEqual(table_cell_offenders(escaped), [])
 
 
 class ChangelogTest(unittest.TestCase):
