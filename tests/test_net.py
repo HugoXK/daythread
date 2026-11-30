@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from daythread import db, net
+from daythread import connectors, db, models, net, oauth, sync
 from daythread.errors import EgressDenied
 
 
@@ -647,6 +647,65 @@ class CloseFailureTest(unittest.TestCase):
         self.assertEqual(body, b"data: one\ndata: two\n")
         response.close.assert_called_once()
         connection.close.assert_called_once()
+
+
+class AuditTest(unittest.TestCase):
+    def test_denial_is_audited_and_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = db.connect(Path(tmp) / "db.sqlite")
+            db.init_db(conn)
+            try:
+                net.reset_stats()
+                with net.bind(conn):
+                    with self.assertRaises(EgressDenied):
+                        net.fetch("https://127.0.0.1:9/")
+                row = conn.execute(
+                    "SELECT action, target FROM audit WHERE action = 'net.denied'"
+                ).fetchone()
+                self.assertEqual((row["action"], row["target"]), ("net.denied", "127.0.0.1"))
+                self.assertEqual(net.stats()["denied_by_reason"]["private_address"], 1)
+            finally:
+                conn.close()
+
+
+class WiringTest(unittest.TestCase):
+    def test_no_direct_urlopen_outside_guard(self):
+        root = Path(__file__).resolve().parents[1] / "daythread"
+        offenders = [
+            path.name
+            for path in root.glob("*.py")
+            if path.name != "net.py" and "urlopen(" in path.read_text()
+        ]
+        self.assertEqual(offenders, [])
+
+    def test_call_sites_use_guard(self):
+        response = mock.Mock()
+        response.read.return_value = b'{"items": []}'
+        with mock.patch("daythread.connectors.net.fetch", return_value=response):
+            payload = connectors._http_json("https://api.example.com/items", {"access_token": "t"})
+        self.assertEqual(payload, {"items": []})
+
+        response.read.return_value = b'{"choices": [{"message": {"content": "hi"}}]}'
+        provider = models.OpenAICompatibleProvider("https://api.example.com/v1", "key")
+        with mock.patch("daythread.models.net.fetch", return_value=response):
+            result = provider.complete("m", [{"role": "user", "content": "hi"}], 0.2, 10)
+        self.assertEqual(result.text, "hi")
+
+        response.read.return_value = b'{"access_token": "a", "expires_in": 10}'
+        with mock.patch("daythread.oauth.net.fetch", return_value=response):
+            self.assertEqual(
+                oauth._token_request("https://oauth.example.com/token", {"code": "c"})[
+                    "access_token"
+                ],
+                "a",
+            )
+
+        response.read.return_value = b'{"ok": true}'
+        with mock.patch("daythread.sync.net.fetch", return_value=response):
+            self.assertEqual(
+                sync._relay_request("POST", "https://relay.example.com/push", token="t", payload={}),
+                {"ok": True},
+            )
 
 
 if __name__ == "__main__":

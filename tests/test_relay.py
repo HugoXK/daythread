@@ -8,7 +8,7 @@ import urllib.request
 from pathlib import Path
 
 from daythread import crypto, memory, relay, sync
-from daythread.db import connect, init_db
+from daythread.db import connect, init_db, set_setting
 from daythread.errors import ProviderError
 
 
@@ -23,6 +23,9 @@ class RelayTest(unittest.TestCase):
         init_db(self.conn_a)
         self.conn_b = connect(self.home_b / "db.sqlite")
         init_db(self.conn_b)
+        for conn in (self.conn_a, self.conn_b):
+            set_setting(conn, "net.allow_private", "1")
+            set_setting(conn, "net.allow_http", "1")
         memory.add_fact(self.conn_a, "person", "maya", "role", "co-founder")
         self.server = relay.RelayServer(
             self.root / "relay", token="relay-token", port=0
@@ -44,7 +47,7 @@ class RelayTest(unittest.TestCase):
             remote_device="device-a",
         )
         self.assertEqual(pushed["device_id"], "device-a")
-        remote = sync.list_remote(self.server.url, "relay-token")
+        remote = sync.list_remote(self.server.url, "relay-token", self.conn_a)
         self.assertEqual(remote["bundles"][0]["device_id"], "device-a")
 
         counts = sync.pull(

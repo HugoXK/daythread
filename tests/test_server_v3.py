@@ -145,6 +145,8 @@ class ServerV3Test(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertIn(b"daythread_", body)
+        self.assertIn(b"daythread_net_denied_total", body)
+        self.assertIn(b"daythread_net_allowed_total", body)
         self.assertIn("text/plain", headers.get("Content-Type", ""))
 
     def test_rate_limit_persists_across_servers(self):

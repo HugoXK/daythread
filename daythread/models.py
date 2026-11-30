@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
-from . import __version__, crypto, obs
+from . import __version__, crypto, net, obs
 from .db import canonical, get_setting, json_load, utc_now
 from .errors import BudgetExceededError, ProviderError, ValidationError
 
@@ -130,8 +130,7 @@ class OpenAICompatibleProvider:
             if self.opener is not None:
                 raw = self.opener(request)
             else:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    raw = response.read()
+                raw = net.fetch(request, timeout=self.timeout)
             if hasattr(raw, "read"):
                 raw = raw.read()
             data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
@@ -180,7 +179,7 @@ class OpenAICompatibleProvider:
                 for line in text.splitlines():
                     yield from _sse_chunks(line)
             else:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with net.stream(request, timeout=self.timeout) as response:
                     for line in response:
                         decoded = line.decode("utf-8", "replace").strip()
                         yield from _sse_chunks(decoded)
