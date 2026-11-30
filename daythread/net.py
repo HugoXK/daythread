@@ -212,9 +212,38 @@ def _redact_url(url: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
+def _canonical_host_part(text: str) -> str:
+    """Lower-case and IDNA-encode a host or a wildcard-pattern body.
+
+    Every host that reaches the guard has already been punycode-encoded by
+    :func:`_normalize_host`, so comparing a raw Unicode allowlist entry against
+    it can never match. Both sides go through this helper instead.
+    """
+    text = text.strip().lower().rstrip(".")
+    if not text or text.isascii():
+        return text
+    return text.encode("idna").decode("ascii").lower()
+
+
+def normalize_allowlist_entry(entry: str) -> str:
+    """Canonical form stored for an allowlist entry.
+
+    Non-ASCII entries are punycode-encoded, because that is the form every
+    request carries; storing the raw Unicode string accepts an entry that can
+    never match. Raises ``UnicodeError`` for an entry that is not valid IDNA.
+    """
+    entry = entry.strip().lower().rstrip(".")
+    if entry.startswith("*."):
+        return "*." + _canonical_host_part(entry[2:])
+    return _canonical_host_part(entry)
+
+
 def _host_matches(host: str, pattern: str) -> bool:
-    host = host.lower().rstrip(".")
-    pattern = pattern.lower().rstrip(".")
+    try:
+        host = _canonical_host_part(host)
+        pattern = _canonical_host_part(pattern)
+    except UnicodeError:
+        return False
     if pattern.startswith("*."):
         suffix = pattern[1:]  # keep the leading dot
         return host.endswith(suffix) and host != suffix.lstrip(".")
@@ -325,12 +354,18 @@ def _private_blocked(address) -> bool:
 
 
 def check_url(url: str, policy: Optional[EgressPolicy] = None) -> Dict[str, Any]:
-    """Resolve and classify a URL without opening a connection (CLI helper)."""
+    """Resolve and classify a URL without opening a connection (CLI helper).
+
+    ``allowed`` reports *policy* agreement for this URL: the target is not
+    denied by scheme, plaintext or address class. It is not a statement that a
+    request would succeed — the name is deliberate, ``ok`` read as "the URL is
+    fine".
+    """
     active = policy or current_policy()
     target = parse_url(url, active)
     vetted = vet_addresses(target.host, _resolve(target.host, target.port), active)
     return {
-        "ok": True,
+        "allowed": True,
         "url": _redact_url(url),
         "scheme": target.scheme,
         "host": target.host,
