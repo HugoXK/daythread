@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -170,72 +171,97 @@ class IdleHostTest(unittest.TestCase):
         return hashlib.sha256(path.read_bytes()).hexdigest(), sorted(
             item.name for item in path.parent.iterdir())
 
-    def test_idle_host_refuses_a_loaded_host_and_leaves_the_file_untouched(self):
+    def test_idle_host_refuses_the_evidence_case_on_the_real_host(self):
+        """The proof: real cpu_count, no patch, the card's own evidence numbers."""
+        env = bench.environment_fingerprint()
+        evidence_baseline = {"p50_ms": 24.4, "p95_ms": 26.2, "p99_ms": 26.2, "error_rate": 0.0}
         with tempfile.TemporaryDirectory() as tmp:
             repo = _repo(tmp)
-            path = _write_baseline(repo)
+            path = _write_baseline(repo, environment=env, metrics=evidence_baseline)
             sha_before, files_before = self._snapshot(path)
-            with mock.patch("daythread.bench.os.cpu_count", return_value=6), \
-                    self.assertRaises(bench.BenchBaselineError) as ctx:
-                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+            with self.assertRaises(bench.BenchBaselineError) as ctx:
+                bench.update_baseline("memory", _summary(p50=59.1, p95=64.0, p99=64.0),
+                                      root=repo, explicit=True,
                                       load_reader=lambda: (3.2, 3.0, 2.8))
             sha_after, files_after = self._snapshot(path)
             reloaded = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(
             str(ctx.exception),
-            "baseline update refused: host load average 3.20 exceeds the idle threshold "
-            "3.00 (6 cores)")
+            "baseline update refused: host load average 3.20 exceeds the idle threshold 2.00")
         self.assertEqual(sha_before, sha_after)
         self.assertEqual(files_before, files_after)
-        self.assertEqual(reloaded["metrics"]["p50_ms"], 100.0)
+        self.assertEqual(reloaded["metrics"]["p50_ms"], 24.4)
+        self.assertEqual(reloaded["environment"]["cpu_count"], os.cpu_count() or 1)
+
+    def test_idle_host_refuses_a_busy_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(tmp)
+            _write_baseline(repo)
+            with self.assertRaises(bench.BenchBaselineError) as ctx:
+                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                      load_reader=lambda: (8.5, 8.0, 7.5))
+        self.assertEqual(
+            str(ctx.exception),
+            "baseline update refused: host load average 8.50 exceeds the idle threshold 2.00")
 
     def test_idle_host_writes_and_provenance_still_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _repo(tmp)
             path = _write_baseline(repo)
             summary = _summary(p50=42.0)
-            with mock.patch("daythread.bench.os.cpu_count", return_value=6):
-                bench.update_baseline("memory", summary, root=repo, explicit=True,
-                                      load_reader=lambda: (0.1, 0.1, 0.1))
+            bench.update_baseline("memory", summary, root=repo, explicit=True,
+                                  load_reader=lambda: (0.1, 0.1, 0.1))
             reloaded = bench.load_baseline("memory", root=repo)
             written = json.loads(path.read_text(encoding="utf-8"))["metrics"]["p50_ms"]
         self.assertEqual(written, 42.0)
         self.assertEqual(bench.provenance_mismatches(summary, reloaded), [])
 
     def test_idle_host_threshold_boundary_is_pinned_at_the_constant(self):
-        cores = 8
-        threshold = bench.IDLE_LOAD_MULTIPLIER * cores
-        self.assertAlmostEqual(threshold, 4.0)
+        threshold = bench.IDLE_LOAD_THRESHOLD
+        self.assertAlmostEqual(threshold, 2.0)
         with tempfile.TemporaryDirectory() as tmp:
             repo = _repo(tmp)
             _write_baseline(repo)
-            with mock.patch("daythread.bench.os.cpu_count", return_value=cores):
-                with self.assertRaises(bench.BenchBaselineError):
-                    bench.update_baseline("memory", _summary(), root=repo, explicit=True,
-                                          load_reader=lambda: (threshold + 0.01, 0.0, 0.0))
-                bench.update_baseline("memory", _summary(p50=41.0), root=repo, explicit=True,
-                                      load_reader=lambda: (threshold - 0.01, 0.0, 0.0))
+            with self.assertRaises(bench.BenchBaselineError):
+                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                      load_reader=lambda: (threshold + 0.01, 0.0, 0.0))
+            bench.update_baseline("memory", _summary(p50=41.0), root=repo, explicit=True,
+                                  load_reader=lambda: (threshold - 0.01, 0.0, 0.0))
             written = bench.load_baseline("memory", root=repo)
         self.assertEqual(written["metrics"]["p50_ms"], 41.0)
+
+    def test_idle_host_unit_case_with_patched_core_count(self):
+        """Shape only, not the proof: the threshold is absolute, so the core count is inert."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _repo(tmp)
+            _write_baseline(repo)
+            with mock.patch("daythread.bench.os.cpu_count", return_value=6), \
+                    self.assertRaises(bench.BenchBaselineError) as ctx:
+                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                      load_reader=lambda: (3.2, 3.0, 2.8))
+        self.assertIn("idle threshold 2.00", str(ctx.exception))
 
     def test_idle_host_unreadable_load_fails_closed(self):
         def refuses():
             raise OSError("no load average here")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _repo(tmp)
-            path = _write_baseline(repo)
-            sha_before, files_before = self._snapshot(path)
-            with self.assertRaises(bench.BenchBaselineError) as ctx:
-                bench.update_baseline("memory", _summary(), root=repo, explicit=True,
-                                      load_reader=refuses)
-            sha_after, files_after = self._snapshot(path)
-        self.assertEqual(
-            str(ctx.exception),
-            "baseline update refused: cannot read load average on this platform, "
-            "so the host's state cannot be verified")
-        self.assertEqual(sha_before, sha_after)
-        self.assertEqual(files_before, files_after)
+        readers = {"OSError": refuses, "empty tuple": lambda: (),
+                   "NaN": lambda: (float("nan"), 0.0, 0.0),
+                   "None": lambda: (None,)}
+        message = ("baseline update refused: cannot read load average on this platform, "
+                   "so the host's state cannot be verified")
+        for label, reader in readers.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                repo = _repo(tmp)
+                path = _write_baseline(repo)
+                sha_before, files_before = self._snapshot(path)
+                with self.assertRaises(bench.BenchBaselineError) as ctx:
+                    bench.update_baseline("memory", _summary(), root=repo, explicit=True,
+                                          load_reader=reader)
+                sha_after, files_after = self._snapshot(path)
+                self.assertEqual(str(ctx.exception), message)
+                self.assertEqual(sha_before, sha_after)
+                self.assertEqual(files_before, files_after)
 
     def test_idle_host_guard_keeps_existing_refusals_first(self):
         busy = lambda: (99.0, 99.0, 99.0)  # noqa: E731

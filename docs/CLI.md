@@ -40,10 +40,13 @@ release branch and warns with exit 0 on a feature branch.
 
 The update path also checks that the machine is a valid measuring instrument:
 `require_idle_host()` reads the 1-minute load average and refuses the write when it exceeds
-`IDLE_LOAD_MULTIPLIER × cpu_count` (half the machine), naming the reading, the threshold and
-the core count. A platform that cannot report a load average fails closed, because a number
-whose host state is unknown is the defect this check exists to prevent. It is a guard on one
-write path, not a scheduling policy.
+`IDLE_LOAD_THRESHOLD` (an absolute `2.0`, not a fraction of the core count: `3.2` on 16 cores
+is 12% of the machine but about 140% of the single thread a timing number is sensitive to),
+naming the reading and the threshold. A platform that cannot report a load average fails closed, and so does a
+reading that is not a finite number, because a number whose host state is unknown is the
+defect this check exists to prevent. The reading is host-wide while `cpu_count` may be a
+cgroup limit, so in a confined container the figure describes the neighbours as much as the
+workload. It is a guard on one write path, not a scheduling policy.
 
 ## Memory and privacy
 

@@ -549,7 +549,7 @@ RELATIVE_METRICS = ("p50_ms", "p95_ms", "p99_ms")
 RELEASE_BRANCHES = ("main", "master")
 PROVENANCE_FIELDS = ("seed", "repeat", "warmup")
 ENVIRONMENT_FIELDS = ("python", "platform", "cpu_count", "cpu_model")
-IDLE_LOAD_MULTIPLIER = 0.5
+IDLE_LOAD_THRESHOLD = 2.0
 
 
 class BenchBaselineError(BenchScenarioError):
@@ -658,24 +658,24 @@ def require_idle_host(
     """Refuse to record a baseline while the host is already busy.
 
     A timing baseline is a property of (code, host state); the provenance block
-    records the host's identity, not its state. Half the machine already committed
-    is not an idle measuring instrument.
+    records the host's identity, not its state. The threshold is absolute rather
+    than proportional to the core count: 3.2 on 16 cores is 12% of the machine but
+    about 140% of the single thread a timing number is sensitive to.
     """
-    cores = os.cpu_count() or 1
-    threshold = IDLE_LOAD_MULTIPLIER * cores
     reader = load_reader if load_reader is not None else getattr(os, "getloadavg", None)
     try:
-        one_minute = reader()[0] if reader is not None else None
-    except (OSError, AttributeError, TypeError, ValueError):
+        values = reader() if reader is not None else None
+        one_minute = float(values[0]) if values else None
+    except (OSError, AttributeError, TypeError, ValueError, IndexError, KeyError):
         one_minute = None
-    if one_minute is None:
+    if one_minute is None or not math.isfinite(one_minute):
         raise BenchBaselineError(
             "baseline update refused: cannot read load average on this platform, "
             "so the host's state cannot be verified")
-    if float(one_minute) > threshold:
+    if one_minute > IDLE_LOAD_THRESHOLD:
         raise BenchBaselineError(
             "baseline update refused: host load average {:.2f} exceeds the idle threshold "
-            "{:.2f} ({} cores)".format(float(one_minute), threshold, cores))
+            "{:.2f}".format(one_minute, IDLE_LOAD_THRESHOLD))
 
 
 def require_update_allowed(explicit: bool, root: Path, load_reader=None) -> None:
