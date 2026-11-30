@@ -24,7 +24,7 @@ dt bench --suite memory --repeat 7 --warmup 2 --seed 0 --update-baseline   # rew
 ```
 
 `bench/baselines/<suite>.json` records the metrics, the per-metric relative bands
-(`thresholds.relative_delta`, advisory until `#141`), and the parameters and environment fingerprint the
+(`thresholds.relative_delta`, advisory in the CI gate too — see [`docs/BENCH.md`](BENCH.md)), and the parameters and environment fingerprint the
 numbers were measured under. The gate refuses a run whose `seed`, `repeat`, `warmup` or
 environment fingerprint differs, naming the field, so it never compares across regimes:
 

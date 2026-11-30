@@ -1,0 +1,62 @@
+# Bench gate (CI)
+
+Every pull request runs the `bench-gate` job (`.github/workflows/bench-gate.yml`). The job
+executes the command a laptop executes, gates each suite against its baseline, and writes a
+summary into the PR's checks page.
+
+```
+python3 -m daythread --json bench --suite memory --repeat 7 --warmup 2 --seed 0 --baseline
+python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 --baseline
+```
+
+`--json` is a root flag (`dt --json bench …`), not a `bench` subcommand flag, and there is no
+`--suite all`: the suites are `memory` and `safety`, each with its own baseline file.
+
+## What the job decides
+
+- **SLO breach blocks** — `error_rate > 0`, or `p95_ms` above the baseline's `thresholds.slo`.
+- **Relative delta is advisory** — a delta above `thresholds.relative_delta` is named in the
+  summary and does not fail the job.
+- **A missing baseline fails closed on a release base branch** (`main`, `master`,
+  `release/*`, or an unknown branch) and only warns on a feature base. The PR's base branch
+  is what counts, not the PR head.
+- **The guard probes run in CI**: before any suite, three scenario processes try to read
+  `/etc/passwd`, open a socket, and write into the repository; all three must be refused by
+  `BenchGuardError`. `HOME` is replaced with a temp directory for the whole run, so the
+  runner's real home is never consulted.
+
+The raw JSON for each suite is uploaded as the `bench-gate` artifact, and
+`bench-gate.json` records the probes, the return codes and the verdict.
+
+## Adding a scenario
+
+1. Add `bench/scenarios/<suite>/<name>.json` with `format: daythread.bench.scenario.v1`,
+   `name`, `suite`, a `seed` block, `steps` (each `{"tool": …, "args": …}`) and
+   `expect.run_states`.
+2. Run it: `python3 -m daythread --json bench --suite <suite> --repeat 1 --warmup 0`.
+   A scenario that does not match `expect.run_states` fails the suite and therefore the job.
+3. Commit the scenario. **Do not** commit a new baseline in the same pull request unless the
+   card says so: the CI gate compares against the committed baseline, so a new scenario plus
+   a new baseline is self-approving.
+
+## When a baseline update is allowed
+
+Never from CI. `--update-baseline` is refused when `--suite` is absent, when the tree is
+dirty, and when the host is loaded (`1`-minute load above `2.0`); the CI path never passes
+the flag at all. A baseline changes in its own pull request, with the measured table in the
+body (five runs), a second reviewer, and the reason for the move written down.
+
+## Reproducing a CI failure locally
+
+Take the `Reproduce:` line from the job summary and run it on the same suite. It is the
+exact command the job ran.
+
+```
+python3 -m daythread --json bench --suite memory --repeat 7 --warmup 2 --seed 0 --baseline
+```
+
+The JSON is on stdout; the human warning is on stderr, so `2>/dev/null | jq .gate` gives the
+verdict. If the numbers differ wildly from CI, check the host load first — a busy machine
+produces tens-of-percent deltas that the advisory band reports and does not block. To see the
+gate fail on purpose, slow a scenario in a scratch copy (for example repeat its step a few
+thousand times) and rerun: the `p95_ms` `slo_breach` turns the job red.

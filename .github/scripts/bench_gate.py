@@ -1,0 +1,231 @@
+"""The CI bench gate (card #141).
+
+Runs the exact command a laptop runs (``python3 -m daythread --json bench --suite <suite>
+--repeat 7 --warmup 2 --seed 0 --baseline``), parses its JSON, renders the PR summary and
+decides the job's exit code: SLO breaches block, relative deltas stay advisory, a missing
+baseline fails closed on a release base branch. Three guard probes prove in the CI path
+that a scenario cannot reach the network, read outside its temp home, or write outside it,
+and ``HOME`` is replaced with a temp directory so the runner's real home is never read.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:  # run from a checkout without any install
+    sys.path.insert(0, str(REPO_ROOT))
+SUITES = ("memory", "safety")
+PROBES = ("path", "socket", "write")
+REPRODUCE = ("python3 -m daythread --json bench --suite {suite}"
+             " --repeat {repeat} --warmup {warmup} --seed {seed} --baseline")
+
+
+def is_release_branch(name: str) -> bool:
+    """Match the CLI's rule: an unknown branch is treated as release, so it fails closed."""
+    return not name or name in ("main", "master") or name.startswith("release/")
+
+
+def baseline_path(suite: str, root: Optional[Path] = None) -> Path:
+    return Path(root or REPO_ROOT) / "bench" / "baselines" / "{}.json".format(suite)
+
+
+def missing_baseline(suite: str, branch: str, exists: bool) -> Dict[str, Any]:
+    """Fail closed on a release branch, warn and continue on a feature branch."""
+    if exists:
+        return {"blocked": False, "message": ""}
+    release = is_release_branch(branch)
+    return {
+        "blocked": release,
+        "message": "missing baseline on {} branch {}: {}".format(
+            "release" if release else "feature", branch or "<unknown>",
+            "fail closed" if release else "warn and continue"),
+    }
+
+
+def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
+    return REPRODUCE.format(suite=suite, repeat=repeat, warmup=warmup, seed=seed)
+
+
+def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]]) -> bool:
+    return returncode == 0 and bool((verdict or {}).get("pass", True))
+
+
+def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
+    if not baseline:
+        return "no baseline: the gate could not run for this suite"
+    relative = baseline["thresholds"]["relative_delta"]
+    slo = baseline["thresholds"].get("slo") or {}
+    parts = ["relative_delta " + ", ".join(
+        "{} {:.0%}".format(name, float(value)) for name, value in sorted(relative.items()))]
+    if slo:
+        parts.append("slo (blocking) " + ", ".join(
+            "{} {}".format(name, value) for name, value in sorted(slo.items())))
+    return "; ".join(parts) + " (relative delta is advisory, SLO is blocking)"
+
+
+def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
+                 baseline: Optional[Dict[str, Any]], reproduce_command: str,
+                 stderr: str = "") -> str:
+    """Markdown for one suite: baseline, current, delta, threshold, verdict, command."""
+    lines = ["### bench · {}".format(suite), ""]
+    checks = (verdict or {}).get("checks") or []
+    if checks:
+        lines.append("| metric | baseline | current | delta | verdict |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for item in checks:
+            lines.append("| {} | {} | {} | {:+.1%} | {} |".format(
+                item["metric"], item["baseline"], item["observed"], item["delta"],
+                item["verdict"]))
+        lines.append("")
+    lines.append("Threshold: " + _threshold_text(baseline))
+    blocking = [item["metric"] for item in checks if item["verdict"] == "slo_breach"]
+    warnings = (verdict or {}).get("warnings") or []
+    mismatches = (verdict or {}).get("mismatches") or []
+    if suite_passed(returncode, verdict):
+        lines.append("Verdict: **PASS**" + (
+            " (advisory relative-delta in {})".format(", ".join(warnings)) if warnings else ""))
+    else:
+        reasons = []
+        if blocking:
+            reasons.append("slo breach in {}".format(", ".join(blocking)))
+        if mismatches:
+            reasons.append("provenance mismatch: {}".format("; ".join(mismatches)))
+        if not reasons:
+            reasons.append(stderr.strip().splitlines()[-1] if stderr.strip()
+                           else "gate exited {}".format(returncode))
+        lines.append("Verdict: **FAIL** ({})".format("; ".join(reasons)))
+    lines.append("")
+    lines.append("Reproduce: `{}`".format(reproduce_command))
+    return "\n".join(lines)
+
+
+def run_cli(suite: str, repeat: int, warmup: int, seed: int, cwd: Optional[Path] = None,
+            runner: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    """Run the same command a laptop runs; return its returncode, JSON and stderr."""
+    command = [sys.executable, "-m", "daythread", "--json", "bench", "--suite", suite,
+               "--repeat", str(repeat), "--warmup", str(warmup), "--seed", str(seed),
+               "--baseline"]
+    runner = runner or subprocess.run
+    proc = runner(command, cwd=str(cwd or REPO_ROOT), capture_output=True, text=True,
+                  timeout=1800)
+    summary: Any = None
+    if proc.stdout.strip():
+        try:
+            summary = json.loads(proc.stdout)
+        except ValueError:
+            summary = None
+    return {"command": command, "returncode": proc.returncode, "summary": summary,
+            "stderr": proc.stderr or ""}
+
+
+def guard_probes(runner: Callable[..., Dict[str, Any]], tmp_root: Path,
+                 suite: str = "safety") -> List[Dict[str, Any]]:
+    """Prove the scenario guard is live here: each probe must be refused by name."""
+    from daythread import bench  # noqa: PLC0415 - only main() and this helper run suites
+
+    scenario = bench.load_scenarios(suite)[0]
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    results: List[Dict[str, Any]] = []
+    for probe in PROBES:
+        record = runner(scenario, probe=probe)
+        error = str(record.get("error") or "")
+        home = Path(str(record.get("home") or ".")).resolve()
+        in_temp = (home == temp_root or temp_root in home.parents) and (
+            REPO_ROOT not in home.parents)
+        results.append({
+            "probe": probe,
+            "refused": bool(record.get("pass") is False and error.startswith("BenchGuardError")),
+            "error": error,
+            "in_temp_root": bool(in_temp),
+        })
+    return results
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def main(argv: Optional[List[str]] = None) -> int:
+    from daythread import bench  # noqa: PLC0415 - main() is what talks to the bench module
+
+    parser = argparse.ArgumentParser(description="Run and gate the Daythread bench suites")
+    parser.add_argument("--suite", action="append", choices=SUITES, help="repeatable; default all")
+    parser.add_argument("--repeat", type=int, default=7)
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--branch", default="", help="base branch, for the missing-baseline rule")
+    parser.add_argument("--out", default="bench-artifacts")
+    parser.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY", ""))
+    args = parser.parse_args(argv)
+
+    suites = args.suite or list(SUITES)
+    branch = args.branch or os.environ.get("GITHUB_BASE_REF", "")
+    tmp_home = Path(tempfile.mkdtemp(prefix="bench-gate-home-"))
+    os.environ["HOME"] = str(tmp_home)
+
+    out = Path(args.out)
+    probes = guard_probes(bench.run_scenario, tmp_home)
+    sections: List[str] = ["## Bench gate", "",
+                           "HOME replaced with `{}` for the run.".format(tmp_home), ""]
+    payload: Dict[str, Any] = {"probes": probes, "suites": {}, "home": str(tmp_home),
+                               "branch": branch}
+    failed = False
+    blocked = False
+    for suite in suites:
+        path = baseline_path(suite)
+        exists = path.is_file()
+        decision = missing_baseline(suite, branch, exists)
+        if decision["blocked"]:
+            blocked = True
+            sections.extend(["### bench · {}".format(suite), "",
+                             "Verdict: **FAIL CLOSED** ({})".format(decision["message"]), ""])
+            payload["suites"][suite] = {"missing_baseline": decision, "pass": False}
+            continue
+        baseline = json.loads(path.read_text(encoding="utf-8")) if exists else None
+        result = run_cli(suite, args.repeat, args.warmup, args.seed)
+        summary = result["summary"] if isinstance(result["summary"], dict) else {}
+        verdict = summary.get("gate")
+        passed = suite_passed(result["returncode"], verdict)
+        failed = failed or not passed
+        command = reproduce(suite, args.repeat, args.warmup, args.seed)
+        sections.append(render_suite(suite, result["returncode"], verdict, baseline,
+                                     command, result["stderr"]))
+        if not exists:
+            sections.extend(["", "Note: {} — the gate could not run for this suite.".format(
+                decision["message"])])
+        sections.append("")
+        _write_json(out / "bench-{}.json".format(suite), summary)
+        payload["suites"][suite] = {"pass": passed, "command": result["command"],
+                                    "returncode": result["returncode"], "verdict": verdict,
+                                    "missing_baseline": decision, "reproduce": command,
+                                    "stderr": result["stderr"][-2000:]}
+
+    if not all(item["refused"] and item["in_temp_root"] for item in probes):
+        failed = True
+        sections.extend(["### guard probes", "",
+                         "Verdict: **FAIL** — the scenario guard did not refuse a probe", ""]
+                        + ["- `{}`: {}".format(item["probe"], item["error"] or "ALLOWED")
+                           for item in probes]
+                        + ["- `{}`: home `{}` is outside the temp root".format(
+                            item["probe"], item["error"]) for item in probes
+                            if not item["in_temp_root"]] + [""])
+    payload["pass"] = not failed and not blocked
+    _write_json(out / "bench-gate.json", payload)
+    text = "\n".join(sections)
+    print(text)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+    if blocked:
+        return 2
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
