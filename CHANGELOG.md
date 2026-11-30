@@ -16,8 +16,10 @@
   classify a URL against the egress policy without sending a request, and edit
   `net.allow_hosts`. `--json` works on `ls`, `add` and `rm`. Allowlist entries
   are stored in punycode form, so `bücher.example` is saved as
-  `xn--bcher-kva.example` and matches the host a request carries; invalid IDNA
-  entries are rejected. `add`/`rm` write `net.allowlist_add`/`net.allowlist_rm`
+  `xn--bcher-kva.example` and matches the host a request carries. Non-ASCII
+  entries are validated and punycoded, invalid non-ASCII IDNA is rejected, and
+  ASCII entries are stored verbatim. `add`/`rm` write
+  `net.allowlist_add`/`net.allowlist_rm`
   audit rows, and denials are audited as `net.denied`.
 - **Breaking (unreleased `dt net check --json`)**: the payload field `ok` is
   now `allowed`. It reports policy agreement, not "the URL is fine"; the

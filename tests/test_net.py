@@ -837,6 +837,17 @@ class CliNetTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(json.loads(out)["allowlisted"])
 
+    def test_non_ascii_invalid_allowlist_entry_is_rejected(self):
+        # The docs promise rejection for a non-ASCII entry that cannot be
+        # punycoded, and only for that: an entry that is rejected must not be
+        # left behind in the "accepted but never matches" state.
+        code, out, err = self.run_cli("net", "allowlist", "add", "bücher..example")
+        self.assertNotEqual(code, 0)
+        self.assertIn("not valid IDNA", out + err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "no allowlisted hosts")
+
     def test_allowlist_edits_are_audited(self):
         code, _, err = self.run_cli("net", "allowlist", "add", "*.internal.example")
         self.assertEqual(code, 0, err)

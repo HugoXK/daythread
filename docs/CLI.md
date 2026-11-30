@@ -115,8 +115,9 @@ written as `net.denied` audit rows even though nothing left the machine.
 
 Allowlist entries are stored in the punycode form a request carries, so a
 non-ASCII entry (`bücher.example`) is saved as `xn--bcher-kva.example` and
-matches the host the guard sees; an entry that is not valid IDNA is rejected
-rather than accepted and never matched. `net allowlist add` and `rm` write one
+matches the host the guard sees. A non-ASCII entry that is not valid IDNA is
+rejected; ASCII entries are stored verbatim, without IDNA validation.
+`net allowlist add` and `rm` write one
 `net.allowlist_add` / `net.allowlist_rm` audit row each, with the stored
 pattern, so an egress-policy change leaves a trace.
 
