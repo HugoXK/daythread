@@ -663,14 +663,39 @@ def require_idle_host(
     about 140% of the single thread a timing number is sensitive to.
     """
     reader = load_reader if load_reader is not None else getattr(os, "getloadavg", None)
-    try:
-        values = reader() if reader is not None else None
-        one_minute = float(values[0]) if values else None
-    except (OSError, AttributeError, TypeError, ValueError, IndexError, KeyError):
-        one_minute = None
-    if one_minute is None or not math.isfinite(one_minute):
+    if reader is None:
         raise BenchBaselineError(
             "baseline update refused: cannot read load average on this platform, "
+            "so the host's state cannot be verified")
+    try:
+        values = reader()
+    except (OSError, AttributeError, TypeError, ValueError):
+        raise BenchBaselineError(
+            "baseline update refused: cannot read load average on this platform, "
+            "so the host's state cannot be verified")
+    if values is None:
+        raise BenchBaselineError(
+            "baseline update refused: load average reading is empty, "
+            "so the host's state cannot be verified")
+    try:
+        first = values[0]
+    except (IndexError, KeyError, TypeError):
+        raise BenchBaselineError(
+            "baseline update refused: load average reading is empty, "
+            "so the host's state cannot be verified")
+    if first is None:
+        raise BenchBaselineError(
+            "baseline update refused: load average reading is empty, "
+            "so the host's state cannot be verified")
+    try:
+        one_minute = float(first)
+    except (TypeError, ValueError):
+        raise BenchBaselineError(
+            "baseline update refused: load average reading is not a number, "
+            "so the host's state cannot be verified")
+    if not math.isfinite(one_minute):
+        raise BenchBaselineError(
+            "baseline update refused: load average is not a finite number, "
             "so the host's state cannot be verified")
     if one_minute > IDLE_LOAD_THRESHOLD:
         raise BenchBaselineError(
