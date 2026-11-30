@@ -50,6 +50,13 @@ from .server import ApiServer, ensure_token
 
 SUBJECT_TYPES = memory.SUBJECT_TYPES
 
+POLICY_DOCUMENT_VERSION = 1
+POLICY_DOCUMENT_FIELDS = ("version", "rules")
+# Characters `fnmatch` gives no meaning to. A pattern carrying one is almost always a
+# regular expression copied from somewhere else, and the engine runs globs only, so
+# lint refuses it by name instead of letting it match literally and surprise its author.
+REGEX_ONLY_CHARACTERS = "^$()+{}|\\"
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -198,6 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
     pol_set = pol_sub.add_parser("set", help="set a policy decision")
     pol_set.add_argument("risk", choices=policy.RISKS)
     pol_set.add_argument("decision", choices=policy.DECISIONS)
+    pol_lint = pol_sub.add_parser("lint", help="validate a policy document")
+    pol_lint.add_argument("path", metavar="PATH", help="JSON policy document, or - for stdin")
 
     signal = sub.add_parser("signal", help="ingest and list proactivity signals")
     signal_sub = signal.add_subparsers(dest="signal_cmd", required=True)
@@ -1048,6 +1057,61 @@ def _verify_receipt(args: argparse.Namespace, conn) -> None:
     print("verified: true")
 
 
+def _lint_pattern(pattern: str, path: str) -> None:
+    offending = [character for character in REGEX_ONLY_CHARACTERS if character in pattern]
+    if offending:
+        raise policy.PolicyRuleError(
+            "{}: regex-looking pattern {!r}; policy patterns are globs (*, ?, [abc]) "
+            "and {} are matched literally".format(
+                path, pattern, ", ".join(repr(character) for character in offending)
+            )
+        )
+
+
+def _lint_policy_document(document: object) -> Dict[str, Any]:
+    """Validate one policy document, naming the offending field on every refusal.
+
+    Read-only: nothing here writes a file, a setting or a table, so a document that
+    lints clean still needs slice c's activation path to have any effect.
+    """
+    if not isinstance(document, dict):
+        raise policy.PolicyRuleError("document: expected an object")
+    for key in document:
+        if key not in POLICY_DOCUMENT_FIELDS:
+            raise policy.PolicyRuleError("document.{}: unknown field".format(key))
+    version = document.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise policy.PolicyRuleError("document.version: expected an integer")
+    if version != POLICY_DOCUMENT_VERSION:
+        raise policy.PolicyRuleError(
+            "document.version: unsupported version {} (expected {})".format(
+                version, POLICY_DOCUMENT_VERSION
+            )
+        )
+    rules = document.get("rules")
+    if not isinstance(rules, list):
+        raise policy.PolicyRuleError("document.rules: expected a list")
+    seen = set()
+    for index, entry in enumerate(rules):
+        path = "document.rules[{}]".format(index)
+        rule = policy.Rule.from_mapping(entry, path)
+        for dimension, pattern in rule.match.items():
+            _lint_pattern(pattern, "{}.match.{}".format(path, dimension))
+        if rule.id in seen:
+            raise policy.PolicyRuleError("{}.id: duplicate rule id {!r}".format(path, rule.id))
+        seen.add(rule.id)
+    return {"version": version, "rule_count": len(rules)}
+
+
+def _read_policy_document(path: str) -> str:
+    if path == "-":
+        return sys.stdin.read()
+    try:
+        return Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError("cannot read policy document {}: {}".format(path, exc))
+
+
 def _policy(args: argparse.Namespace, conn) -> None:
     if args.policy_cmd == "show":
         current = policy.load_policy(conn)
@@ -1059,6 +1123,21 @@ def _policy(args: argparse.Namespace, conn) -> None:
     elif args.policy_cmd == "set":
         policy.set_policy(conn, args.risk, args.decision)
         print("policy {} = {}".format(args.risk, args.decision))
+    elif args.policy_cmd == "lint":
+        text = _read_policy_document(args.path)
+        try:
+            document = json.loads(text)
+        except ValueError as exc:
+            raise ValueError("policy document is not valid JSON: {}".format(exc))
+        summary = _lint_policy_document(document)
+        if args.as_json:
+            _print_json({"ok": True, "rule_count": summary["rule_count"], "version": summary["version"]})
+        else:
+            print(
+                "policy document ok: version {}, {} rule(s)".format(
+                    summary["version"], summary["rule_count"]
+                )
+            )
 
 
 def _signal(args: argparse.Namespace, conn) -> None:
