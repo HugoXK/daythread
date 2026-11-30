@@ -45,7 +45,7 @@ from . import (
 )
 from .crypto import SecretVault
 from .db import connect, get_setting, init_db, set_setting
-from .errors import BenchError, DaythreadError
+from .errors import BenchError, DaythreadError, ValidationError
 from .ledger import get_steps, verify_run
 from .server import ApiServer, ensure_token
 
@@ -76,6 +76,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="initialize the local database")
     sub.add_parser("migrate", help="apply pending schema migrations")
+    net_p = sub.add_parser("net", help="check and manage outbound egress policy")
+    net_sub = net_p.add_subparsers(dest="net_cmd", required=True)
+    net_check = net_sub.add_parser("check", help="resolve and classify a URL")
+    net_check.add_argument("url")
+    net_check.add_argument("--json", action="store_true", dest="as_json")
+    net_allow = net_sub.add_parser("allowlist", help="show or edit net.allow_hosts")
+    net_allow_sub = net_allow.add_subparsers(dest="net_allow_cmd")
+    net_allow_ls = net_allow_sub.add_parser("ls", help="list allowlisted hosts")
+    net_allow_ls.add_argument("--json", action="store_true", dest="as_json")
+    net_allow_add = net_allow_sub.add_parser("add", help="allow a host or *.suffix")
+    net_allow_add.add_argument("host")
+    net_allow_rm = net_allow_sub.add_parser("rm", help="remove an allowlisted host")
+    net_allow_rm.add_argument("host")
     sub.add_parser("doctor", help="check local state and integrity")
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
 
@@ -510,6 +523,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             _dispatch(args, conn, home, db_path)
     except (DaythreadError, KeyError, ValueError) as exc:
         message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        reason = getattr(exc, "reason", None)
+        if reason:
+            message = "{} ({})".format(message, reason)
         print("error: {}".format(message), file=sys.stderr)
         return 1
     finally:
@@ -524,6 +540,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "migrate":
         version = migrations.migrate(conn)
         print("schema v{}".format(version))
+    elif cmd == "net":
+        _net(args, conn)
     elif cmd == "doctor":
         _doctor(conn, home, db_path)
     elif cmd == "config":
@@ -1460,6 +1478,47 @@ def _config(args: argparse.Namespace, conn) -> None:
     elif args.config_cmd == "set":
         set_setting(conn, args.key, args.value)
         print("{} = {}".format(args.key, args.value))
+
+
+def _net(args: argparse.Namespace, conn) -> None:
+    if args.net_cmd == "check":
+        result = net.check_url(args.url)
+        if args.as_json:
+            _print_json(result)
+        else:
+            print("ok:          {}://{}:{}".format(
+                result["scheme"], result["host"], result["port"]
+            ))
+            print("addresses:   {}".format(", ".join(result["addresses"])))
+            print("allowlisted: {}".format(result["allowlisted"]))
+        return
+    action = getattr(args, "net_allow_cmd", None) or "ls"
+    stored = get_setting(conn, "net.allow_hosts", "") or ""
+    hosts = [item.strip().lower() for item in stored.split(",") if item.strip()]
+    if action in ("add", "rm"):
+        host = args.host.strip().lower().rstrip(".")
+        candidate = host[2:] if host.startswith("*.") else host
+        if not candidate or candidate.startswith("*") or any(
+            item in host for item in (" ", "/", ":", "?")
+        ):
+            raise ValidationError(
+                "allowlist entries are hostnames or *.suffix patterns, got {!r}".format(
+                    args.host
+                )
+            )
+        if action == "add" and host not in hosts:
+            hosts.append(host)
+            set_setting(conn, "net.allow_hosts", ",".join(hosts))
+        elif action == "rm" and host in hosts:
+            hosts.remove(host)
+            set_setting(conn, "net.allow_hosts", ",".join(hosts))
+    if getattr(args, "as_json", False):
+        _print_json(hosts)
+    elif not hosts:
+        print("no allowlisted hosts")
+    else:
+        for host in hosts:
+            print(host)
 
 
 def _doctor(conn, home: Path, db_path: Path) -> None:

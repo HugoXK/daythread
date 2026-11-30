@@ -1,14 +1,17 @@
+import io
 import json
+import socket
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from daythread import connectors, db, models, net, oauth, sync
+from daythread import cli, connectors, db, models, net, oauth, sync
 from daythread.errors import EgressDenied
 
 
@@ -706,6 +709,55 @@ class WiringTest(unittest.TestCase):
                 sync._relay_request("POST", "https://relay.example.com/push", token="t", payload={}),
                 {"ok": True},
             )
+
+
+class CliNetTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.resolver = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--home", str(self.home), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_check_reports_vetted_addresses(self):
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, _ = self.run_cli("net", "check", "https://example.com/")
+        self.assertEqual(code, 0)
+        self.assertIn("93.184.216.34", out)
+        self.assertIn("allowlisted: False", out)
+
+    def test_check_json_and_denial_exit(self):
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, _ = self.run_cli("net", "check", "https://example.com/", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["addresses"], ["93.184.216.34"])
+        code, out, err = self.run_cli("net", "check", "http://10.0.0.1/")
+        self.assertEqual(code, 1)
+        self.assertIn("plaintext_http", err + out)
+
+    def test_allowlist_lifecycle(self):
+        code, out, _ = self.run_cli("net", "allowlist", "add", "*.internal.example")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertIn("*.internal.example", out)
+        code, _, _ = self.run_cli("net", "allowlist", "rm", "*.internal.example")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertIn("no allowlisted hosts", out)
+
+    def test_allowlist_rejects_urls(self):
+        code, out, err = self.run_cli("net", "allowlist", "add", "https://example.com/x")
+        self.assertEqual(code, 1)
+        self.assertIn("allowlist entries", out + err)
 
 
 if __name__ == "__main__":
