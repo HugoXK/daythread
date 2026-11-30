@@ -45,7 +45,7 @@ from . import (
 )
 from .crypto import SecretVault
 from .db import connect, get_setting, init_db, set_setting
-from .errors import BenchError, DaythreadError
+from .errors import BenchError, DaythreadError, MigrationDriftError
 from .ledger import get_steps, verify_run
 from .server import ApiServer, ensure_token
 
@@ -76,6 +76,27 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="initialize the local database")
     sub.add_parser("migrate", help="apply pending schema migrations")
+    db_p = sub.add_parser("db", help="inspect and apply schema migrations")
+    db_sub = db_p.add_subparsers(dest="db_cmd", required=True)
+    db_migrate = db_sub.add_parser("migrate", help="apply pending migrations")
+    db_migrate.add_argument("--dry-run", action="store_true", dest="db_dry_run")
+    db_migrate.add_argument("--target", type=int, default=None)
+    db_migrate.add_argument(
+        "--no-snapshot", action="store_true", dest="db_no_snapshot"
+    )
+    db_migrate.add_argument(
+        "--accept-drift",
+        action="store_true",
+        dest="db_accept_drift",
+        help="re-baseline checksums after reviewing an intentional edit",
+    )
+    db_status = db_sub.add_parser("status", help="show schema version, rows, and drift")
+    db_verify = db_sub.add_parser(
+        "verify", help="verify migration checksums and database integrity"
+    )
+    for db_command in (db_migrate, db_status, db_verify):
+        db_command.add_argument("--json", action="store_true", dest="as_json",
+                                default=argparse.SUPPRESS)
     sub.add_parser("doctor", help="check local state and integrity")
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
 
@@ -503,9 +524,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     home = Path(args.home).expanduser().resolve()
     home.mkdir(parents=True, exist_ok=True)
     db_path = Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
-    conn = connect(db_path)
+    ephemeral = (
+        args.cmd == "db"
+        and not db_path.exists()
+        and (
+            args.db_cmd in ("status", "verify")
+            or (args.db_cmd == "migrate" and args.db_dry_run)
+        )
+    )
+    conn = connect(Path(":memory:")) if ephemeral else connect(db_path)
     try:
-        init_db(conn)
+        # `dt db ...` reports on the database and must not create or migrate it.
+        if args.cmd != "db":
+            init_db(conn)
         with net.bind(conn):
             _dispatch(args, conn, home, db_path)
     except (DaythreadError, KeyError, ValueError) as exc:
@@ -524,6 +555,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "migrate":
         version = migrations.migrate(conn)
         print("schema v{}".format(version))
+    elif cmd == "db":
+        _db(args, conn)
     elif cmd == "doctor":
         _doctor(conn, home, db_path)
     elif cmd == "config":
@@ -1462,6 +1495,116 @@ def _config(args: argparse.Namespace, conn) -> None:
         print("{} = {}".format(args.key, args.value))
 
 
+def _db(args: argparse.Namespace, conn) -> None:
+    if args.db_cmd == "migrate":
+        plan = migrations.plan(conn, args.target)
+        if args.db_dry_run:
+            payload = plan.to_dict()
+            payload["dry_run"] = True
+            if args.as_json:
+                _print_json(payload)
+            else:
+                _render_migration_plan(payload)
+            if plan.drift and not args.db_accept_drift:
+                raise MigrationDriftError(
+                    "refusing to migrate: {}".format(
+                        "; ".join(str(item["message"]) for item in plan.drift)
+                    )
+                )
+            return
+        result = migrations.apply(
+            conn,
+            plan,
+            accept_drift=args.db_accept_drift,
+            snapshot=False if args.db_no_snapshot else None,
+        )
+        payload = migrations.status(conn)
+        payload["from"] = plan.current
+        payload["to"] = result.version
+        # Report what this process actually wrote, not the pre-apply plan: a
+        # concurrent migrator skips versions another process already committed.
+        payload["pending_applied"] = list(result.applied)
+        if args.as_json:
+            _print_json(payload)
+        elif plan.pending:
+            applied = len(result.applied)
+            skipped = len(plan.pending) - applied
+            print(
+                "migrated v{} -> v{} ({} step{}{})".format(
+                    plan.current,
+                    result.version,
+                    applied,
+                    "" if applied == 1 else "s",
+                    ""
+                    if skipped <= 0
+                    else "; {} planned step{} already applied by another process".format(
+                        skipped, "" if skipped == 1 else "s"
+                    ),
+                )
+            )
+            _render_migration_plan(payload)
+        else:
+            print("schema v{} (up to date)".format(result.version))
+        return
+    if args.db_cmd == "status":
+        payload = migrations.status(conn)
+        if args.as_json:
+            _print_json(payload)
+        else:
+            _render_migration_plan(payload)
+        return
+    payload = migrations.status(conn)
+    payload["integrity"] = conn.execute("PRAGMA integrity_check").fetchone()[0]
+    payload["ok"] = (
+        payload["integrity"] == "ok"
+        and not payload["drift"]
+        and not payload["needs_bootstrap"]
+        and payload["current"] == payload["latest"]
+    )
+    if args.as_json:
+        _print_json(payload)
+    else:
+        _render_migration_plan(payload)
+        print("integrity:   {}".format(payload["integrity"]))
+        print("verdict:     {}".format("ok" if payload["ok"] else "FAILED"))
+    if not payload["ok"]:
+        reasons = [str(item["message"]) for item in payload["drift"]]
+        if payload["needs_bootstrap"]:
+            reasons.append("migration registry is missing; run `dt db migrate`")
+        if payload["integrity"] != "ok":
+            reasons.append("integrity check: {}".format(payload["integrity"]))
+        if not reasons:
+            reasons.append("pending migrations; run `dt db migrate`")
+        raise MigrationDriftError("schema verification failed: {}".format("; ".join(reasons)))
+
+
+def _render_migration_plan(payload: Dict[str, Any]) -> None:
+    current = payload.get("current", 0)
+    latest = payload.get("latest")
+    suffix = ""
+    if latest is not None:
+        suffix = " (latest)" if current == latest else " (latest v{})".format(latest)
+    print("schema:      v{}{}".format(current, suffix))
+    applied = payload.get("applied") or []
+    print("registry:    {} applied row{}".format(
+        len(applied), "" if len(applied) == 1 else "s"
+    ))
+    if payload.get("needs_bootstrap"):
+        print("             registry missing for an existing schema; migrate to bootstrap it")
+    pending = payload.get("pending") or []
+    if pending:
+        print("pending:     {}".format(", ".join(
+            "v{}{}".format(
+                item["version"], " (destructive)" if item.get("destructive") else ""
+            )
+            for item in pending
+        )))
+    else:
+        print("pending:     none")
+    for item in payload.get("drift") or []:
+        print("drift:       v{} {}".format(item.get("version", "?"), item["message"]))
+
+
 def _doctor(conn, home: Path, db_path: Path) -> None:
     version = migrations.current_version(conn)
     integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
@@ -1482,6 +1625,12 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     print("home:        {}".format(home))
     print("db:          {}".format(db_path))
     print("schema:      v{}{}".format(version, " (latest)" if version == latest else " (expected v{})".format(latest)))
+    registry = migrations.status(conn)
+    print("registry:    {} applied rows, {} drift{}".format(
+        len(registry["applied"]),
+        len(registry["drift"]),
+        " (run dt db verify)" if registry["drift"] else "",
+    ))
     print("integrity:   {}".format(integrity))
     print("writable:    {}".format(os.access(home, os.W_OK)))
     print("api_token:   {}".format((home / "api_token").exists()))
