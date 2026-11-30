@@ -1512,7 +1512,7 @@ def _db(args: argparse.Namespace, conn) -> None:
                     )
                 )
             return
-        version = migrations.apply(
+        result = migrations.apply(
             conn,
             plan,
             accept_drift=args.db_accept_drift,
@@ -1520,22 +1520,31 @@ def _db(args: argparse.Namespace, conn) -> None:
         )
         payload = migrations.status(conn)
         payload["from"] = plan.current
-        payload["to"] = version
-        payload["pending_applied"] = [item.version for item in plan.pending]
+        payload["to"] = result.version
+        # Report what this process actually wrote, not the pre-apply plan: a
+        # concurrent migrator skips versions another process already committed.
+        payload["pending_applied"] = list(result.applied)
         if args.as_json:
             _print_json(payload)
         elif plan.pending:
+            applied = len(result.applied)
+            skipped = len(plan.pending) - applied
             print(
-                "migrated v{} -> v{} ({} step{})".format(
+                "migrated v{} -> v{} ({} step{}{})".format(
                     plan.current,
-                    version,
-                    len(plan.pending),
-                    "" if len(plan.pending) == 1 else "s",
+                    result.version,
+                    applied,
+                    "" if applied == 1 else "s",
+                    ""
+                    if skipped <= 0
+                    else "; {} planned step{} already applied by another process".format(
+                        skipped, "" if skipped == 1 else "s"
+                    ),
                 )
             )
             _render_migration_plan(payload)
         else:
-            print("schema v{} (up to date)".format(version))
+            print("schema v{} (up to date)".format(result.version))
         return
     if args.db_cmd == "status":
         payload = migrations.status(conn)

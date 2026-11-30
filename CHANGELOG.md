@@ -9,8 +9,9 @@
   missing rows, version gaps, or a database newer than the binary.
 - New `dt db status|verify|migrate` commands with `--dry-run`, forward-only
   `--target N`, `--json`, `--no-snapshot`, and audited `--accept-drift`.
-  Destructive batches snapshot to `backups/pre-migrate-*.db` (mode `0600`).
-  Concurrent migrators serialize and apply each version once.
+  Destructive batches snapshot to `backups/pre-migrate-*.db` (created `0600`
+  before the copy). Concurrent migrators serialize, apply each version once,
+  and each process reports only the versions it wrote.
 
 ## 0.24.0 — brand and UI redesign
 

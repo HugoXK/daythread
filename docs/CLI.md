@@ -83,7 +83,10 @@ gap, or a database that is newer than the binary.
   `schema.drift_accepted` audit row. Structural drift (gaps, unknown versions,
   newer database) cannot be waived.
 - Concurrent migrators serialize on the write lock; the loser re-checks the
-  registry and skips already-applied versions.
+  registry, skips already-applied versions, and reports only the versions it
+  actually applied. A crash during the WAL switch (`PRAGMA journal_mode = WAL`,
+  `daythread/db.py`) can still surface as `database is locked` instead of that
+  message; that race is not retried here.
 
 Policy: never edit, reorder, or reformat a released migration. Add a new one.
 

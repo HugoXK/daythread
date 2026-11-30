@@ -20,6 +20,7 @@ import os
 import sqlite3
 import textwrap
 import time
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,6 +94,26 @@ def _canonical_source(function: Callable[[sqlite3.Connection], None]) -> str:
     return "\n".join(lines)
 
 
+def _canonical_text(text: str) -> str:
+    lines = [line.rstrip() for line in textwrap.dedent(text).strip().splitlines()]
+    return "\n".join(lines)
+
+
+def _payload_for(migration: "Migration") -> str:
+    source = _canonical_source(migration.apply)
+    if migration.version == 1:
+        # v1 executes ``db.SCHEMA`` verbatim. Hash the SQL text it applies, not
+        # just the five-line shim that imports it: otherwise editing db.SCHEMA
+        # (the largest migration, and the one every release touches) would be
+        # invisible to the drift guard this module exists to provide.
+        from .db import SCHEMA
+
+        source = "{}\n-- applies db.SCHEMA --\n{}".format(
+            source, _canonical_text(SCHEMA)
+        )
+    return "{}\n{}\n{}".format(migration.version, migration.name, source)
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -110,16 +131,28 @@ _CHECKSUM_CACHE: Dict[Tuple[int, str, int], str] = {}
 
 def _checksum_for(migration: Migration) -> str:
     key = (migration.version, migration.name, id(migration.apply))
-    cached = _CHECKSUM_CACHE.get(key)
-    if cached is None:
-        payload = "{}\n{}\n{}".format(
-            migration.version,
-            migration.name,
-            _canonical_source(migration.apply),
-        )
-        cached = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        _CHECKSUM_CACHE[key] = cached
-    return cached
+    # v1's payload reads db.SCHEMA at call time, so it is deliberately uncached:
+    # a cached value would hide exactly the edit this checksum must detect.
+    if migration.version != 1:
+        cached = _CHECKSUM_CACHE.get(key)
+        if cached is not None:
+            return cached
+    checksum = hashlib.sha256(_payload_for(migration).encode("utf-8")).hexdigest()
+    if migration.version != 1:
+        _CHECKSUM_CACHE[key] = checksum
+    return checksum
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    """What one ``apply()`` call actually did to the database.
+
+    ``applied`` holds only versions this process wrote; a concurrent migrator
+    that lost the race reports an empty tuple instead of claiming the plan.
+    """
+
+    version: int
+    applied: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -386,6 +419,10 @@ def _snapshot(
     path = base / "pre-migrate-v{}-to-v{}-{}-{}.db".format(
         plan_.current, plan_.target, stamp, os.getpid()
     )
+    # Create the file 0600 *before* the copy lands: the backup contains the
+    # secrets table, so a later chmod is too late if it fails or the process
+    # dies between the copy and the chmod.
+    os.close(os.open(str(path), os.O_CREAT | os.O_WRONLY, 0o600))
     destination = sqlite3.connect(str(path))
     try:
         conn.backup(destination)
@@ -393,8 +430,12 @@ def _snapshot(
         destination.close()
     try:
         os.chmod(str(path), 0o600)
-    except OSError:
-        pass
+    except OSError as exc:  # pragma: no cover - exercised by the N2 test
+        warnings.warn(
+            "could not restrict snapshot permissions to 0600 ({}): {}".format(path, exc),
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return str(path)
 
 
@@ -445,7 +486,7 @@ def apply(
                 )
             )
     if not plan_.pending:
-        return current_version(conn)
+        return ApplyResult(current_version(conn))
     _ensure_registry_table(conn)
     want_snapshot = snapshot
     if want_snapshot is None:
@@ -459,6 +500,7 @@ def apply(
     try:
         if foreign_keys:
             conn.execute("PRAGMA foreign_keys = OFF")
+        written: List[int] = []
         for migration in plan_.pending:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -487,6 +529,7 @@ def apply(
                         "snapshot": snapshot_path,
                     },
                 )
+                written.append(migration.version)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -500,7 +543,7 @@ def apply(
         if foreign_keys:
             conn.execute("PRAGMA foreign_keys = ON")
         conn.isolation_level = previous_isolation
-    return current_version(conn)
+    return ApplyResult(current_version(conn), tuple(written))
 
 
 def migrate(
@@ -519,7 +562,7 @@ def migrate(
         accept_drift=accept_drift,
         snapshot=snapshot,
         snapshot_dir=snapshot_dir,
-    )
+    ).version
 
 
 def status(
@@ -886,26 +929,6 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
     _add_column(conn, "runs", "taint", "TEXT NOT NULL DEFAULT 'trusted'")
 
 
-def _migrate_v9(conn: sqlite3.Connection) -> None:
-    _exec_script(conn,
-        """
-        CREATE TABLE IF NOT EXISTS webhook_subscriptions (
-            id           TEXT PRIMARY KEY,
-            source       TEXT NOT NULL UNIQUE,
-            provider     TEXT NOT NULL DEFAULT 'generic',
-            events       TEXT NOT NULL DEFAULT '[]',
-            status       TEXT NOT NULL DEFAULT 'active',
-            expires_at   TEXT,
-            last_used_at TEXT,
-            created_at   TEXT NOT NULL,
-            updated_at   TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_status
-            ON webhook_subscriptions(status, source);
-        """
-    )
-
-
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -924,7 +947,6 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(6, "webhook events", _migrate_v6),
     Migration(7, "connector state", _migrate_v7),
     Migration(8, "run taint", _migrate_v8),
-    Migration(9, "webhook subscriptions", _migrate_v9),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
