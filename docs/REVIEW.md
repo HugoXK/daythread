@@ -34,9 +34,11 @@ missing `Security:` line. The check is tip-only: a new commit re-arms it, and a
 line bound to an earlier SHA does not carry over.
 
 `Security-clear: <sha>`, a SHA that is not 40 hex characters, a SHA other than
-the tip, and relayed, proxied, quoted or fenced lines are void. A body that
-carries a void form is rejected even when a compliant line precedes it; the two
-never combine into an accept.
+the tip, and relayed, proxied, quoted, fenced or indented lines are void. An
+indented line cannot carry evidence: four or more leading spaces render it as a
+code block on GitHub, so the parser requires the first line to start at the
+margin. A body that carries a void form anywhere is rejected even when a
+compliant line precedes it; the two never combine into an accept.
 
 **Limit.** This check proves that a compliant line exists at the tip. It does
 not prove that the Security seat wrote it — the API attributes every seat to

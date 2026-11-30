@@ -330,22 +330,37 @@ SECURITY_LINE_RE = re.compile(r"Security: ([0-9a-fA-F]{40}) \u2014 (CLEAR|BLOCK)
 def parse_security_line(body: str, head: str) -> dict[str, Any]:
     """Parse one comment body as Security evidence for a `risk:T3` tip.
 
-    Only the first non-empty line counts, and it must be exactly
-    ``Security: <40-hex sha> — CLEAR|BLOCK`` with the pull request head SHA.
-    Quoted, fenced and relayed lines are void, and a body that carries any
-    further Security-shaped line is rejected even when the first line is
-    compliant: void forms never combine into an accept.
+    Only the first non-empty line of the raw body counts, with no leading
+    whitespace (four spaces render the line as a code block on GitHub), and it
+    must be exactly ``Security: <40-hex sha> — CLEAR|BLOCK`` with the pull
+    request head SHA. Quoted, fenced, relayed and indented lines are void, and
+    a body that carries any further Security-shaped line is rejected even when
+    the first line is compliant: void forms never combine into an accept.
     """
-    stripped = strip_noise(body)
-    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    raw = [line for line in (body or "").splitlines() if line.strip()]
     empty_reason = (
         "first line is not the required form "
         "`Security: <40-hex sha> — CLEAR|BLOCK`: (nothing left after quotes "
         "and fences are stripped)"
     )
-    if not lines:
+    if not raw:
         return {"accepted": False, "decision": None, "reason": empty_reason}
-    void = [line for line in lines[1:] if line.lower().startswith("security")]
+    first = raw[0]
+    match = SECURITY_LINE_RE.fullmatch(first.rstrip())
+    if not match or first != first.lstrip():
+        return {
+            "accepted": False,
+            "decision": None,
+            "reason": (
+                "first line is not the required form "
+                f"`Security: <40-hex sha> — CLEAR|BLOCK`: {first.strip()[:60]}"
+            ),
+        }
+    void = []
+    for line in raw[1:]:
+        normalised = re.sub(r"^(?:>\s*)+", "", line.strip()).lstrip("`~")
+        if normalised.lower().startswith("security"):
+            void.append(normalised)
     if void:
         return {
             "accepted": False,
@@ -354,16 +369,6 @@ def parse_security_line(body: str, head: str) -> dict[str, Any]:
                 "void Security form present beside the first line: "
                 f"{void[0][:60]} — relayed, proxied and Security-clear forms "
                 "never count"
-            ),
-        }
-    match = SECURITY_LINE_RE.fullmatch(lines[0])
-    if not match:
-        return {
-            "accepted": False,
-            "decision": None,
-            "reason": (
-                "first line is not the required form "
-                f"`Security: <40-hex sha> — CLEAR|BLOCK`: {lines[0][:60]}"
             ),
         }
     sha = match.group(1).lower()

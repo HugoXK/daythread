@@ -138,6 +138,41 @@ class SecurityLineParserTest(unittest.TestCase):
             None,
             "void",
         ),
+        (
+            "compliant-with-trailing-spaces",
+            "Security: {head} — CLEAR   ",
+            True,
+            "CLEAR",
+            "compliant",
+        ),
+        (
+            "indented-first-line",
+            "    Security: {head} — CLEAR",
+            False,
+            None,
+            "not the required form",
+        ),
+        (
+            "compliant-plus-quoted-void-below",
+            "Security: {head} — CLEAR\n> Security: {head} — BLOCK",
+            False,
+            None,
+            "void",
+        ),
+        (
+            "compliant-plus-fenced-void-below",
+            "Security: {head} — CLEAR\n```\nSecurity: {head} — BLOCK\n```",
+            False,
+            None,
+            "void",
+        ),
+        (
+            "nested-fence-four-open-three-close",
+            "Security: {head} — CLEAR\n````\nSecurity: {head} — BLOCK\n```",
+            False,
+            None,
+            "void",
+        ),
     )
 
     def test_table(self):
@@ -158,6 +193,27 @@ class SecurityLineParserTest(unittest.TestCase):
         )
         self.assertFalse(result["accepted"])
         self.assertIsNone(result["decision"])
+
+    def test_a_security_clear_comment_elsewhere_does_not_poison_another(self):
+        fake = FakeApi(
+            issue_comments=[
+                comment(
+                    "Security-clear: {}".format(HEAD),
+                    who="Daythread Security",
+                    created_at="2026-01-01T00:00:00Z",
+                ),
+                comment(
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="Daythread Security",
+                    created_at="2026-01-02T00:00:00Z",
+                ),
+                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+            ],
+            reviews=[],
+        )
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(pull(labels=["risk:T3"]), "HugoXK-bot", False)
+        self.assertTrue(ok, detail)
 
 
 class SecurityGateTest(unittest.TestCase):

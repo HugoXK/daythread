@@ -83,6 +83,12 @@ class ReviewDocTest(unittest.TestCase):
         self.assertIn("Security-clear:", section)
         self.assertIn("relayed", section)
         self.assertIn("proxied", section)
+        self.assertIn("fenced or indented lines are void", section)
+        self.assertIn("four or more leading spaces render it as a", section)
+        self.assertIn(
+            "A body that carries a void form anywhere is rejected even when a",
+            section,
+        )
         self.assertIn("does\nnot prove that the Security seat wrote it", section)
         self.assertIn("does not close the authorship half", section)
 
