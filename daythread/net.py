@@ -414,10 +414,10 @@ class StreamResponse:
             yield line
 
     def close(self) -> None:
-        try:
-            self._response.close()
-        finally:
-            self._connection.close()
+        # Best-effort cleanup, response first: a close failure must not replace the
+        # denial (or complete read) the caller is about to observe.
+        _close_quietly(self._response)
+        _close_quietly(self._connection)
 
     def __enter__(self) -> "StreamResponse":
         return self
@@ -564,6 +564,19 @@ def _connect(target: Target, address: str, policy: EgressPolicy) -> http.client.
     return _PinnedHTTPConnection(target.host, target.port, address, policy.timeout)
 
 
+def _close_quietly(holder) -> None:
+    """Best-effort close: a close failure must not replace an in-flight denial.
+
+    Once a denial (or a successful response) is decided, the socket close is
+    cleanup; letting its OSError escape would turn a named policy outcome into
+    an unmapped error for the caller.
+    """
+    try:
+        holder.close()
+    except (OSError, http.client.HTTPException):
+        pass
+
+
 def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
     budget = budget if budget is not None else _CallBudget(policy)
     addresses = _resolve(target.host, target.port)
@@ -593,10 +606,10 @@ def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
             response = connection.getresponse()
             break
         except EgressDenied:
-            connection.close()
+            _close_quietly(connection)
             raise
         except (OSError, http.client.HTTPException) as exc:
-            connection.close()
+            _close_quietly(connection)
             last_error = exc
             continue
     else:
@@ -632,8 +645,8 @@ def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
         # Header parsing and the body read sit inside the close path on purpose: a denial
         # or reset there must not outlive the socket. A streaming response takes ownership.
         if not handed_off:
-            response.close()
-            connection.close()
+            _close_quietly(response)
+            _close_quietly(connection)
     pairs = tuple(getattr(response_headers, "pairs", tuple(response_headers.items())))
     return (Response(response.status, response_headers, payload, target.url, pairs),
             response_headers, response.status, location)

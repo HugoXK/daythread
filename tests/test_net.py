@@ -573,3 +573,81 @@ class RedirectMethodTest(unittest.TestCase):
                 [("/303", "POST", b"payload"), ("/echo", "GET", b"")],
             )
             self.assertIsNone(server.httpd.requests[1]["content_length"])
+
+
+class CloseFailureTest(unittest.TestCase):
+    """A failing close() must not replace an in-flight denial or fail a success."""
+
+    def _failing_close(self):
+        return mock.patch(
+            "http.client.HTTPResponse.close", side_effect=OSError("close failed")
+        )
+
+    def test_body_denial_survives_a_failing_close(self):
+        with LocalServer() as server, self._failing_close() as mocked:
+            with self.assertRaises(EgressDenied) as raised:
+                net.fetch(server.url + "/big", policy=local_policy(max_bytes=100))
+        self.assertEqual(raised.exception.reason, "response_too_large")
+        self.assertTrue(mocked.called, "the close path was not exercised")
+
+    def test_header_denial_survives_a_failing_close(self):
+        with LocalServer() as server, self._failing_close() as mocked:
+            with self.assertRaises(EgressDenied) as raised:
+                net.fetch(server.url + "/huge-header", policy=local_policy(max_header_bytes=100))
+        self.assertEqual(raised.exception.reason, "headers_too_large")
+        self.assertTrue(mocked.called, "the close path was not exercised")
+
+    def test_read_failure_survives_a_failing_close(self):
+        with LocalServer() as server, self._failing_close() as mocked:
+            with mock.patch(
+                "daythread.net._read_body", side_effect=OSError("connection reset")
+            ):
+                with self.assertRaises(EgressDenied) as raised:
+                    net.fetch(server.url + "/json", policy=local_policy())
+        self.assertEqual(raised.exception.reason, "read_failed")
+        self.assertTrue(mocked.called, "the close path was not exercised")
+
+    def test_successful_call_survives_a_failing_close(self):
+        with LocalServer() as server, self._failing_close() as mocked:
+            response = net.fetch(server.url + "/json", policy=local_policy())
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.body, b'{"ok": true}')
+        self.assertTrue(mocked.called, "the close path was not exercised")
+
+    def _fake_stream(self, readline_results, close_effect=None):
+        response = mock.Mock()
+        response.status = 200
+        response.readline.side_effect = readline_results
+        response.close = mock.Mock(side_effect=close_effect)
+        connection = mock.Mock()
+        connection.close = mock.Mock(side_effect=close_effect)
+        budget = mock.Mock()
+        stream = net.StreamResponse(connection, response, {}, "http://127.0.0.1/x", budget, 5.0)
+        return stream, response, connection, budget
+
+    def test_streaming_denial_survives_a_failing_close(self):
+        stream, response, connection, budget = self._fake_stream(
+            [b"data: one\n"], close_effect=OSError("close failed")
+        )
+        budget.charge_body.side_effect = EgressDenied(
+            "too large", reason="response_too_large"
+        )
+        with self.assertRaises(EgressDenied) as raised:
+            list(stream)
+        self.assertEqual(raised.exception.reason, "response_too_large")
+        response.close.assert_called_once()
+        connection.close.assert_called_once()
+
+    def test_streaming_success_survives_a_failing_close(self):
+        stream, response, connection, budget = self._fake_stream(
+            [b"data: one\n", b"data: two\n", b""], close_effect=OSError("close failed")
+        )
+        with stream:
+            body = b"".join(stream)
+        self.assertEqual(body, b"data: one\ndata: two\n")
+        response.close.assert_called_once()
+        connection.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
