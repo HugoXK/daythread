@@ -241,16 +241,29 @@ class IdleHostTest(unittest.TestCase):
                                       load_reader=lambda: (3.2, 3.0, 2.8))
         self.assertIn("idle threshold 2.00", str(ctx.exception))
 
-    def test_idle_host_unreadable_load_fails_closed(self):
+    def test_idle_host_unreadable_load_names_the_cause(self):
+        """#176: the three causes must not collapse into the platform message."""
         def refuses():
             raise OSError("no load average here")
 
-        readers = {"OSError": refuses, "empty tuple": lambda: (),
-                   "NaN": lambda: (float("nan"), 0.0, 0.0),
-                   "None": lambda: (None,)}
-        message = ("baseline update refused: cannot read load average on this platform, "
-                   "so the host's state cannot be verified")
-        for label, reader in readers.items():
+        platform = ("baseline update refused: cannot read load average on this platform, "
+                    "so the host's state cannot be verified")
+        empty = ("baseline update refused: load average reading is empty, "
+                 "so the host's state cannot be verified")
+        not_a_number = ("baseline update refused: load average reading is not a number, "
+                        "so the host's state cannot be verified")
+        non_finite = ("baseline update refused: load average is not a finite number, "
+                      "so the host's state cannot be verified")
+        cases = {
+            "OSError": (refuses, platform),
+            "empty tuple": (lambda: (), empty),
+            "None reading": (lambda: (None,), empty),
+            "non-numeric": (lambda: ("abc",), not_a_number),
+            "NaN": (lambda: (float("nan"), 0.0, 0.0), non_finite),
+            "inf": (lambda: (float("inf"), 0.0, 0.0), non_finite),
+        }
+        self.assertEqual(len({text for _, text in cases.values()}), 4)
+        for label, (reader, message) in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
                 repo = _repo(tmp)
                 path = _write_baseline(repo)
@@ -259,9 +272,9 @@ class IdleHostTest(unittest.TestCase):
                     bench.update_baseline("memory", _summary(), root=repo, explicit=True,
                                           load_reader=reader)
                 sha_after, files_after = self._snapshot(path)
-                self.assertEqual(str(ctx.exception), message)
-                self.assertEqual(sha_before, sha_after)
-                self.assertEqual(files_before, files_after)
+                self.assertEqual(str(ctx.exception), message, label)
+                self.assertEqual(sha_before, sha_after, label)
+                self.assertEqual(files_before, files_after, label)
 
     def test_idle_host_guard_keeps_existing_refusals_first(self):
         busy = lambda: (99.0, 99.0, 99.0)  # noqa: E731
