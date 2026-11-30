@@ -380,9 +380,43 @@ class CliContractTest(unittest.TestCase):
         self.assertEqual(code, 0)
         doc = json.loads(out)
         self.assertTrue(doc["pass"])
-        self.assertEqual(doc["gate"], {"pass": True, "warnings": [], "mismatches": [],
-                                       "checks": doc["gate"]["checks"]})
+        self.assertEqual(doc["gate"], {"pass": True, "suite_failed": False, "warnings": [],
+                                       "mismatches": [], "checks": doc["gate"]["checks"]})
         self.assertIn("baseline: OK", err)
+
+    def test_a_failed_suite_sets_the_field_and_pins_the_abort_sentence(self):
+        # AC2: one test, two reds. Reword the CLI sentence without moving the field and the
+        # first assertion fails; move the field without rewording and the second one does.
+        failing = _summary(**{"pass": False}, scenarios=[
+            {"name": "broken", "pass": False, "errors": 1, "error_rate": 1.0}])
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "memory.json"
+            path.write_text(json.dumps(_baseline()), encoding="utf-8")
+            with mock.patch("daythread.cli.bench.run_bench", return_value=failing), \
+                    mock.patch("daythread.cli.bench._baseline_path", return_value=path), \
+                    mock.patch("daythread.cli.bench.load_baseline", return_value=_baseline()):
+                code, out, err = run_cli(["--home", home, "--json", "bench",
+                                          "--suite", "memory", "--baseline"])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip().splitlines()[-1], "error: bench suite failed: broken")
+        self.assertIs(json.loads(out)["gate"]["suite_failed"], True)
+
+    def test_a_provenance_abort_sets_the_field_false(self):
+        # The other abort exits 1 too; the field is what separates the two, so it must be
+        # False here even though the run failed.
+        baseline = _baseline(environment=dict(ENV, python="3.11.0"))
+        passing = _summary(scenarios=[{"name": "ok", "pass": True}])
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "memory.json"
+            path.write_text(json.dumps(baseline), encoding="utf-8")
+            with mock.patch("daythread.cli.bench.run_bench", return_value=passing), \
+                    mock.patch("daythread.cli.bench._baseline_path", return_value=path), \
+                    mock.patch("daythread.cli.bench.load_baseline", return_value=baseline):
+                code, out, err = run_cli(["--home", home, "--json", "bench",
+                                          "--suite", "memory", "--baseline"])
+        self.assertEqual(code, 1)
+        self.assertIn("baseline provenance mismatch", err)
+        self.assertIs(json.loads(out)["gate"]["suite_failed"], False)
 
     def test_relative_delta_is_advisory_in_the_document(self):
         with tempfile.TemporaryDirectory() as home:

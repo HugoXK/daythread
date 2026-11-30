@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:  # run from a checkout without any install
@@ -65,38 +65,56 @@ def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
     return REPRODUCE.format(suite=suite, repeat=repeat, warmup=warmup, seed=seed)
 
 
-def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
-                 stderr: str = "", summary: Optional[Dict[str, Any]] = None) -> bool:
-    """SLO breaches block everywhere; a provenance mismatch is advisory on a feature branch.
+DECIDED_BY = ("ok", "slo_breach", "suite_failed", "provenance_advisory",
+              "provenance_release", "missing_baseline", "malformed_baseline")
+
+
+def decide(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
+           summary: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+    """Return ``(passed, decided_by)`` for one suite; the single place the precedence lives.
 
     The CLI aborts with ``BenchError`` -- exit 1, message on stderr -- both for a provenance
     mismatch and for a failed suite, so neither the exit status nor the message separates the
     two. Its ``gate`` block carries ``checks`` but no ``blocking`` key, so an SLO breach is
     read from ``checks[].verdict`` as well; reading only ``blocking`` let a provenance warning
-    mask a blocking breach. The structured field that does is ``scenarios[].pass`` in the JSON the CLI printed
-    before it raised: a provenance abort leaves every scenario passing, a suite failure does
-    not. A verdict that carries an explicit boolean ``suite_failed`` wins over that reading,
-    so a future CLI can say so directly instead of relying on this inference. ``stderr`` is
-    kept in the signature for callers that log it; it is never matched against.
+    mask a blocking breach. An explicit boolean ``suite_failed`` in that block wins over the
+    structured inference (``scenarios[].pass`` in the JSON the CLI printed before it raised),
+    so the CLI states the reason instead of the gate guessing it. ``decided_by`` names the
+    signal that produced the verdict -- ``ok``, ``slo_breach``, ``suite_failed``,
+    ``provenance_advisory`` (green, but the baseline is another machine) or
+    ``provenance_release`` (the same mismatch on a run that fails closed) -- so the recorded
+    payload and the rendered summary can be read without re-deriving the rule. ``stderr`` is
+    not a parameter here on purpose: the wording can never decide anything.
     """
     verdict = verdict or {}
     if verdict.get("blocking") or any(
             item.get("verdict") == "slo_breach" for item in verdict.get("checks") or []):
-        return False
+        return False, "slo_breach"
     if verdict.get("mismatches"):
         if is_release_branch(branch):
-            return False
+            return False, "provenance_release"
         explicit = verdict.get("suite_failed")
         if isinstance(explicit, bool):
-            return not explicit
+            return (not explicit), ("suite_failed" if explicit else "provenance_advisory")
         if returncode == 0:
-            return True
+            return True, "provenance_advisory"
         scenarios = (summary or {}).get("scenarios")
         if not isinstance(scenarios, list) or not scenarios:
             # A non-zero exit with no measurable evidence must not read as success.
-            return False
-        return all(bool(scenario.get("pass")) for scenario in scenarios)
-    return returncode == 0 and bool(verdict.get("pass", True))
+            return False, "suite_failed"
+        failed = [scenario for scenario in scenarios if not bool(scenario.get("pass"))]
+        return (not failed), ("suite_failed" if failed else "provenance_advisory")
+    passed = returncode == 0 and bool(verdict.get("pass", True))
+    return passed, ("ok" if passed else "suite_failed")
+
+
+def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
+                 stderr: str = "", summary: Optional[Dict[str, Any]] = None) -> bool:
+    """The decision only; see :func:`decide` for the rule and the ``decided_by`` label.
+
+    ``stderr`` stays in the signature for callers that log it; it is never matched against.
+    """
+    return decide(returncode, verdict, branch, summary=summary)[0]
 
 
 def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
@@ -135,7 +153,8 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
     warnings = (verdict or {}).get("warnings") or []
     mismatches = (verdict or {}).get("mismatches") or []
     provenance_warns = bool(mismatches) and not is_release_branch(branch)
-    if suite_passed(returncode, verdict, branch, stderr, summary=summary):
+    passed, decided_by = decide(returncode, verdict, branch, summary=summary)
+    if passed:
         lines.append("Verdict: **PASS**" + (
             " (advisory relative-delta in {})".format(", ".join(warnings)) if warnings else ""))
     else:
@@ -152,6 +171,7 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
             reasons.append(stderr.strip().splitlines()[-1] if stderr.strip()
                            else "gate exited {}".format(returncode))
         lines.append("Verdict: **FAIL** ({})".format("; ".join(reasons)))
+    lines.append("Decided by: `{}`".format(decided_by))
     if provenance_warns:
         lines.extend([
             "",
@@ -253,10 +273,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                            "HOME replaced with `{}` for the run.".format(tmp_home), ""]
     payload: Dict[str, Any] = {"probes": probes, "suites": {}, "home": str(tmp_home),
                                "real_home": str(real_home), "branch": branch,
-                               "baseline_changes": baseline_changes}
+                               "baseline_changes": baseline_changes, "decided_by": "ok"}
     failed = bool(baseline_changes)
     blocked = False
     if baseline_changes:
+        payload["decided_by"] = "baseline_changes"
         sections.extend(["### bench · baselines", "",
                          "Verdict: **FAIL** ({})".format(
                              baseline_changes_failure(baseline_changes)), ""])
@@ -268,7 +289,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             blocked = True
             sections.extend(["### bench · {}".format(suite), "",
                              "Verdict: **FAIL CLOSED** ({})".format(decision["message"]), ""])
-            payload["suites"][suite] = {"missing_baseline": decision, "pass": False}
+            payload["suites"][suite] = {"missing_baseline": decision, "pass": False,
+                                        "decided_by": "missing_baseline"}
             continue
         baseline: Optional[Dict[str, Any]] = None
         if exists:
@@ -277,7 +299,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             except (OSError, ValueError) as exc:
                 sections.extend(["### bench · {}".format(suite), "",
                                  "Verdict: **FAIL** (malformed baseline: {})".format(exc), ""])
-                payload["suites"][suite] = {"malformed_baseline": str(exc), "pass": False}
+                payload["suites"][suite] = {"malformed_baseline": str(exc), "pass": False,
+                                            "decided_by": "malformed_baseline"}
                 failed = True
                 continue
             if not (baseline.get("thresholds") or {}).get("relative_delta"):
@@ -285,14 +308,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "### bench · {}".format(suite), "",
                     "Verdict: **FAIL** (malformed baseline: no `thresholds.relative_delta`)", ""])
                 payload["suites"][suite] = {"malformed_baseline": "missing thresholds.relative_delta",
-                                            "pass": False}
+                                            "pass": False, "decided_by": "malformed_baseline"}
                 failed = True
                 continue
         result = run_cli(suite, args.repeat, args.warmup, args.seed)
         summary = result["summary"] if isinstance(result["summary"], dict) else {}
         verdict = summary.get("gate")
-        passed = suite_passed(result["returncode"], verdict, branch, result["stderr"],
-                              summary=summary)
+        passed, decided_by = decide(result["returncode"], verdict, branch, summary=summary)
         failed = failed or not passed
         command = reproduce(suite, args.repeat, args.warmup, args.seed)
         sections.append(render_suite(suite, result["returncode"], verdict, baseline,
@@ -303,13 +325,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 decision["message"])])
         sections.append("")
         _write_json(out / "bench-{}.json".format(suite), summary)
-        payload["suites"][suite] = {"pass": passed, "command": result["command"],
+        payload["suites"][suite] = {"pass": passed, "decided_by": decided_by,
+                                    "command": result["command"],
                                     "returncode": result["returncode"], "verdict": verdict,
                                     "missing_baseline": decision, "reproduce": command,
                                     "stderr": result["stderr"][-2000:]}
 
     if not all(item["refused"] and item["in_temp_root"] for item in probes):
         failed = True
+        if payload["decided_by"] == "ok":
+            payload["decided_by"] = "guard_probe"
         sections.extend(["### guard probes", "",
                          "Verdict: **FAIL** — the scenario guard did not refuse a probe", ""]
                         + ["- `{}`: {}".format(item["probe"], item["error"] or "ALLOWED")
