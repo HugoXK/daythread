@@ -414,10 +414,10 @@ class StreamResponse:
             yield line
 
     def close(self) -> None:
-        try:
-            self._response.close()
-        finally:
-            self._connection.close()
+        # Best-effort cleanup, response first: a close failure must not replace the
+        # denial (or complete read) the caller is about to observe.
+        _close_quietly(self._response)
+        _close_quietly(self._connection)
 
     def __enter__(self) -> "StreamResponse":
         return self
