@@ -5,7 +5,8 @@ from __future__ import annotations
 import fnmatch
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from types import MappingProxyType
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 RISKS = ("read", "write", "external", "destructive")
 DECISIONS = ("allow", "ask", "deny")
@@ -53,8 +54,8 @@ def decide(conn: sqlite3.Connection, risk: str) -> str:
 # --- Capability policy rules (slice a of #50) -------------------------------
 #
 # Precedence contract, in this exact order: collect enabled matching rules -> deny
-# wins -> highest specificity (dimensions constrained to something other than `*`) ->
-# highest priority -> lexicographically smallest rule id.
+# wins -> highest specificity (pinned units: literal characters and narrow classes;
+# see `_pinned_units`) -> highest priority -> lexicographically smallest rule id.
 #
 # Rules are glob-only (`fnmatch`, no regex). Legacy `policy.<risk>` settings compile
 # to `legacy.<risk>` at priority -1000 with `match={"risk": risk}`, so a legacy-only
@@ -140,15 +141,40 @@ def _validate_rule_fields(rule_id, decision, version, priority, enabled, reason,
     return _validate_match(match, "{}.match".format(path))
 
 
-@dataclass(frozen=True)
-class Rule:
+class _RuleFields(NamedTuple):
     id: str
     decision: str
-    match: Dict[str, str] = field(default_factory=dict)
+    match: Mapping[str, str] = MappingProxyType({})
     version: int = 1
     priority: int = 0
     enabled: bool = True
     reason: str = ""
+
+
+class Rule(_RuleFields):
+    __slots__ = ()
+
+    def __new__(cls, id, decision="ask", match=None, version=1, priority=0, enabled=True, reason=""):
+        if match is None:
+            match = {}
+        elif not isinstance(match, Mapping):
+            raise PolicyRuleError("rule.match: expected an object")
+        cleaned = _validate_rule_fields(
+            id, decision, version, priority, enabled, reason, dict(match), "rule",
+        )
+        # Frozen at the tuple level: neither item assignment nor object.__setattr__
+        # can re-tier a rule after construction.
+        return tuple.__new__(
+            cls, (id, decision, MappingProxyType(dict(cleaned)), version, priority, enabled, reason)
+        )
+
+    @classmethod
+    def _make(cls, iterable):
+        # Route copy APIs through validation instead of tuple.__new__.
+        return cls(*iterable)
+
+    def _replace(self, **kw):
+        return Rule(**{**self._asdict(), **kw})
 
     @classmethod
     def from_mapping(cls, data: object, path: str = "rule") -> "Rule":
@@ -168,8 +194,6 @@ class Rule:
             enabled=fields[4], reason=fields[5], match=match,
         )
 
-    def __post_init__(self) -> None:
-        _validate_rule_fields(self.id, self.decision, self.version, self.priority, self.enabled, self.reason, self.match, "rule")
 
 
 def _validate_risk_value(value: Optional[str], path: str) -> None:
@@ -217,9 +241,89 @@ def _matches(rule: Rule, request: Request) -> bool:
     return True
 
 
+# A bracket class counts as one pinned unit only when it names at most this many
+# characters: such a class is nearly a literal, while a range or a negated set is a
+# search space. Two is the smallest width that keeps `[mn]` specific.
+NARROW_CLASS_WIDTH = 2
+
+
+def _class_end(pattern: str, start: int) -> int:
+    """Index of the `]` closing the class opened at `start`, or -1 when unclosed."""
+    index = start + 1
+    if index < len(pattern) and pattern[index] == "!":
+        index += 1
+    if index < len(pattern) and pattern[index] == "]":
+        index += 1
+    while index < len(pattern) and pattern[index] != "]":
+        index += 1
+    return index if index < len(pattern) else -1
+
+
+def _class_width(body: str) -> Optional[int]:
+    """Characters this class body can match, or None when negated or malformed."""
+    if body.startswith("!"):
+        return None
+    width = 0
+    index = 0
+    while index < len(body):
+        if index + 2 < len(body) and body[index + 1] == "-":
+            low, high = ord(body[index]), ord(body[index + 2])
+            if high < low:
+                return None
+            width += high - low + 1
+            index += 3
+        else:
+            width += 1
+            index += 1
+    return width
+
+
+def _pinned_units(pattern: str) -> Tuple[int, int]:
+    """(pinned units, pinned prefix length) for one glob pattern.
+
+    A unit is pinned when it narrows a match to one literal character or to a narrow
+    class; `*`, `?`, wide classes and negated classes pin nothing. Specificity is
+    graded, not classified: `mail.send` pins 9 units, `mail.*` pins 5, `*` pins 0,
+    and `[a-z]` pins nothing per position, so a run of wide classes pins nothing
+    even though it is long and contains no wildcard.
+    """
+    total = 0
+    prefix = 0
+    open_prefix = True
+    index = 0
+    while index < len(pattern):
+        character = pattern[index]
+        if character == "\\" and index + 1 < len(pattern):
+            index += 2
+            total += 1
+        elif character == "[":
+            end = _class_end(pattern, index)
+            if end < 0:
+                # Validation rejects unbalanced classes; count the bracket literally.
+                index += 1
+                total += 1
+            else:
+                width = _class_width(pattern[index + 1:end])
+                index = end + 1
+                if width is not None and width <= NARROW_CLASS_WIDTH:
+                    total += 1
+                else:
+                    open_prefix = False
+                    continue
+        elif character in "*?":
+            index += 1
+            open_prefix = False
+            continue
+        else:
+            index += 1
+            total += 1
+        if open_prefix:
+            prefix += 1
+    return total, prefix
+
+
 def rule_specificity(rule: Rule) -> int:
-    # `*`, `**`, `***` all match every value; they must not score specificity.
-    return sum(1 for pattern in rule.match.values() if set(pattern) != {"*"})
+    return sum(_pinned_units(pattern)[0] for pattern in rule.match.values())
 
 
 def _order_key(rule: Rule) -> Tuple[int, int, str]:
@@ -254,8 +358,17 @@ def compile_legacy(values: Mapping[str, str]) -> Tuple[Rule, ...]:
 
 def _explicit_destructive(rule: Rule) -> bool:
     pattern = rule.match.get("risk")
-    return pattern is not None and pattern != "*" and fnmatch.fnmatchcase(
-        "destructive", pattern
+    if pattern is None or not fnmatch.fnmatchcase("destructive", pattern):
+        return False
+    # Consent is decided by constraint, not by finite-domain coincidence: the pattern
+    # must pin a prefix. `d*` pins "d", `*e` pins nothing before its wildcard, and a
+    # run of wide classes pins nothing even though it matches only `destructive`
+    # among the tiers.
+    if not _pinned_units(pattern)[1]:
+        return False
+    # An explicit destructive rule must not also select another risk tier.
+    return not any(
+        fnmatch.fnmatchcase(risk, pattern) for risk in RISKS if risk != "destructive"
     )
 
 
@@ -290,8 +403,16 @@ def evaluate(
             reason="no matching rule",
         )
     winner = min(matched, key=_order_key)
-    if winner.decision == "allow" and request.risk == "destructive":
-        if not _explicit_destructive(winner):
+    if winner.decision == "allow":
+        if request.risk is None:
+            return Evaluation(
+                decision=DEFAULT_DECISION,
+                rule_id=winner.id,
+                reason="risk is required to allow",
+                specificity=rule_specificity(winner),
+                priority=winner.priority,
+            )
+        if request.risk == "destructive" and not _explicit_destructive(winner):
             return Evaluation(
                 decision=DEFAULT_DECISION,
                 rule_id=winner.id,
