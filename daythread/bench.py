@@ -375,8 +375,27 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = 
     return 0 if record["pass"] else 3
 
 
+# The scenario child's hash seed is pinned here and only here (#154): a child must
+# not inherit the caller's PYTHONHASHSEED, because hash order leaking into a
+# summary would make "deterministic" depend on how the suite was launched. Tests
+# may pass `hash_seed=` to override deliberately.
+PINNED_HASH_SEED = "0"
+
+
+def scenario_env(home_dir: Path, base: Optional[Dict[str, str]] = None,
+                 hash_seed: Optional[int] = None) -> Dict[str, str]:
+    """The scenario child environment; the PYTHONHASHSEED pin lives only here."""
+    env = dict(os.environ if base is None else base)
+    env["DAYTHREAD_HOME"] = str(home_dir)
+    root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = root + ((os.pathsep + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
+    env["PYTHONHASHSEED"] = PINNED_HASH_SEED if hash_seed is None else str(int(hash_seed))
+    return env
+
+
 def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optional[int] = None,
-                 python: Optional[str] = None, seed: int = 0) -> Dict[str, Any]:
+                 python: Optional[str] = None, seed: int = 0,
+                 hash_seed: Optional[int] = None) -> Dict[str, Any]:
     """Run one scenario in its own process and temp home. Never raises."""
     if isinstance(scenario, dict):
         _validate_scenario(scenario, str(scenario.get("_source") or "scenario"))
@@ -389,10 +408,7 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
     scenario_file = home_dir / "scenario.json"
     payload = {k: v for k, v in data.items() if k != "_source"}
     scenario_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    env = dict(os.environ)
-    env["DAYTHREAD_HOME"] = str(home_dir)
-    root = str(Path(__file__).resolve().parents[1])
-    env["PYTHONPATH"] = root + ((os.pathsep + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
+    env = scenario_env(home_dir, hash_seed=hash_seed)
     entry = "import sys; from daythread.bench import _scenario_child; sys.exit(_scenario_child(*sys.argv[1:]))"
     command = [python or sys.executable, "-c", entry, str(scenario_file), str(home_dir),
                probe or "", str(int(seed))]
@@ -495,7 +511,8 @@ def deterministic_projection(summary: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
-              root: Optional[Path] = None, python: Optional[str] = None) -> Dict[str, Any]:
+              root: Optional[Path] = None, python: Optional[str] = None,
+              hash_seed: Optional[int] = None) -> Dict[str, Any]:
     """Repeat each scenario after warmup and summarise durations and errors."""
     scenarios = load_scenarios(suite, root=root)
     seed, repeat, warmup = int(seed), max(int(repeat), 1), max(int(warmup), 0)
@@ -504,11 +521,11 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
     total_errors = 0
     for data in scenarios:
         for _ in range(warmup):
-            run_scenario(data, seed=seed, python=python)
+            run_scenario(data, seed=seed, python=python, hash_seed=hash_seed)
         durations: List[float] = []
         errors = 0
         for _ in range(repeat):
-            record = run_scenario(data, seed=seed, python=python)
+            record = run_scenario(data, seed=seed, python=python, hash_seed=hash_seed)
             durations.append(float(record.get("ms") or 0.0))
             errors += 0 if record.get("pass") else 1
             effective_timeout = record.get("timeout_ms")

@@ -1,7 +1,18 @@
+"""Bench metrics tests.
+
+The bench harness pins the scenario child's ``PYTHONHASHSEED`` to ``0`` in one
+place (`bench.scenario_env`, constant `bench.PINNED_HASH_SEED`). Keep that pin
+and the canonical key sort in `bench.deterministic_projection`: the
+cross-process test below is what turns removing either one into a red test
+instead of a suite that stays green by luck (#154).
+"""
+
 import io
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -58,6 +69,47 @@ class SummaryTest(unittest.TestCase):
         self.assertNotIn("generated_at", stripped)
         self.assertEqual(json.dumps(stripped, sort_keys=True),
                          json.dumps(bench.deterministic_projection(second), sort_keys=True))
+
+    def test_scenario_env_pins_the_hash_seed_in_one_place(self):
+        pinned = bench.scenario_env(Path("/tmp/bench-home"), base={"PYTHONHASHSEED": "12345"})
+        self.assertEqual(pinned["PYTHONHASHSEED"], bench.PINNED_HASH_SEED)
+        self.assertEqual(pinned["PYTHONHASHSEED"], "0")
+        self.assertEqual(bench.scenario_env(Path("/tmp/bench-home"), base={})["PYTHONHASHSEED"],
+                         "0")
+        overridden = bench.scenario_env(Path("/tmp/bench-home"), base={}, hash_seed=12345)
+        self.assertEqual(overridden["PYTHONHASHSEED"], "12345")
+
+    def test_deterministic_projection_normalises_key_order(self):
+        first = {"beta": 1, "alpha": {"y": 2, "x": 1}}
+        second = {}
+        second["alpha"] = {}
+        second["alpha"]["x"] = 1
+        second["alpha"]["y"] = 2
+        second["beta"] = 1
+        self.assertEqual(json.dumps(bench.deterministic_projection(first)),
+                         json.dumps(bench.deterministic_projection(second)))
+
+    def test_deterministic_projection_is_byte_identical_across_processes(self):
+        repo_root = Path(bench.__file__).resolve().parents[1]
+        script = (
+            "import json, sys\n"
+            "from daythread import bench\n"
+            "summary = bench.run_bench('memory', seed=7, repeat=2, warmup=0,\n"
+            "                          root=sys.argv[1], hash_seed=int(sys.argv[2]))\n"
+            "sys.stdout.write(json.dumps(bench.deterministic_projection(summary)))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(tmp, "a.json", _payload("a"))
+            outputs = []
+            for hash_seed in ("0", "12345"):
+                env = dict(os.environ)
+                env["PYTHONHASHSEED"] = hash_seed
+                proc = subprocess.run(
+                    [sys.executable, "-c", script, tmp, hash_seed], cwd=str(repo_root),
+                    env=env, capture_output=True, text=True, check=True)
+                outputs.append(proc.stdout)
+        self.assertIn('"scenarios"', outputs[0])
+        self.assertEqual(outputs[0], outputs[1])
 
     def test_summary_carries_contract_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
