@@ -573,3 +573,34 @@ class RedirectMethodTest(unittest.TestCase):
                 [("/303", "POST", b"payload"), ("/echo", "GET", b"")],
             )
             self.assertIsNone(server.httpd.requests[1]["content_length"])
+
+
+class CloseFailureTest(unittest.TestCase):
+    """A failing close() must not replace an in-flight denial or fail a success."""
+
+    def _failing_close(self):
+        return mock.patch(
+            "http.client.HTTPResponse.close", side_effect=OSError("close failed")
+        )
+
+    def test_body_denial_survives_a_failing_close(self):
+        with LocalServer() as server, self._failing_close():
+            with self.assertRaises(EgressDenied) as raised:
+                net.fetch(server.url + "/big", policy=local_policy(max_bytes=100))
+        self.assertEqual(raised.exception.reason, "response_too_large")
+
+    def test_header_denial_survives_a_failing_close(self):
+        with LocalServer() as server, self._failing_close():
+            with self.assertRaises(EgressDenied) as raised:
+                net.fetch(server.url + "/huge-header", policy=local_policy(max_header_bytes=100))
+        self.assertEqual(raised.exception.reason, "headers_too_large")
+
+    def test_successful_call_survives_a_failing_close(self):
+        with LocalServer() as server, self._failing_close():
+            response = net.fetch(server.url + "/json", policy=local_policy())
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.body, b'{"ok": true}')
+
+
+if __name__ == "__main__":
+    unittest.main()
