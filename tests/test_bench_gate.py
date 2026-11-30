@@ -114,6 +114,118 @@ class ProvenanceRuleTest(unittest.TestCase):
         self.assertNotIn("Verdict: **FAIL**", text)
 
 
+class DecidedByTest(unittest.TestCase):
+    """AC3: the artifact and the rendered summary name the signal that decided the run."""
+
+    def _mismatched(self):
+        verdict = _verdict(passed=False)
+        verdict["mismatches"] = ["environment.python (run 3.12.16, baseline 3.12.3)"]
+        return verdict
+
+    def test_decide_names_the_signal_for_every_rule(self):
+        feature = "daythread/194-bench-gate-field"
+        self.assertEqual(bench_gate.decide(0, _verdict(), feature, summary={}),
+                         (True, "ok"))
+        breach = _verdict()
+        breach["checks"][1]["verdict"] = "slo_breach"
+        self.assertEqual(bench_gate.decide(1, breach, feature), (False, "slo_breach"))
+        self.assertEqual(bench_gate.decide(
+            1, _verdict(passed=False), feature, summary={"scenarios": [{"pass": False}]}),
+            (False, "suite_failed"))
+        mismatched = self._mismatched()
+        self.assertEqual(bench_gate.decide(
+            1, mismatched, feature, summary={"scenarios": [{"pass": True}]}),
+            (True, "provenance_advisory"))
+        self.assertEqual(bench_gate.decide(
+            1, mismatched, "main", summary={"scenarios": [{"pass": True}]}),
+            (False, "provenance_release"))
+        explicit = self._mismatched()
+        explicit["suite_failed"] = True
+        self.assertEqual(bench_gate.decide(
+            1, explicit, feature, summary={"scenarios": [{"pass": True}]}),
+            (False, "suite_failed"))
+
+    def test_the_label_and_the_verdict_cannot_disagree(self):
+        feature = "daythread/194-bench-gate-field"
+        mismatched = self._mismatched()
+        for summary in ({"scenarios": [{"pass": True}]}, {"scenarios": [{"pass": False}]},
+                        {"scenarios": []}, None):
+            passed, _ = bench_gate.decide(1, mismatched, feature, summary=summary)
+            self.assertEqual(passed, bench_gate.suite_passed(
+                1, mismatched, feature, "error: bench suite failed: memory", summary=summary))
+
+    def test_the_decision_never_reads_the_wording(self):
+        verdict = self._mismatched()
+        summary = {"scenarios": [{"pass": True}, {"pass": False}]}
+        decisions = {bench_gate.suite_passed(1, verdict, "daythread/194-x", stderr,
+                                             summary=summary)
+                     for stderr in ("", "error: benchmark crashed unexpectedly",
+                                    "error: bench suite failed: memory")}
+        self.assertEqual(decisions, {False})
+
+    def test_the_rendered_summary_names_the_same_value(self):
+        text = bench_gate.render_suite("memory", 1, self._mismatched(), BASELINE, "repro", "",
+                                       branch="daythread/194-x",
+                                       summary={"scenarios": [{"pass": True}]})
+        self.assertIn("Decided by: `provenance_advisory`", text)
+        failed = _verdict(passed=False)
+        text = bench_gate.render_suite("memory", 1, failed, BASELINE, "repro", "",
+                                       summary={"scenarios": [{"name": "broken", "pass": False}]})
+        self.assertIn("Decided by: `suite_failed`", text)
+        self.assertIn("suite failed in broken", text)
+
+    def test_the_recorded_payload_names_it_per_suite_and_at_run_level(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline_file = root / "memory.json"
+            baseline_file.write_text(json.dumps(BASELINE), encoding="utf-8")
+            summary = {"pass": True, "scenarios": [{"name": "ok", "pass": True}]}
+            result = {"command": ["python3", "-m", "daythread"], "returncode": 0,
+                      "summary": summary, "stderr": ""}
+            probes = [{"probe": "path", "refused": True, "error": "BenchGuardError: x",
+                       "home": str(root / "home"), "in_temp_root": True}]
+            out = root / "out"
+            with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+                    mock.patch.object(bench_gate, "baseline_path", return_value=baseline_file), \
+                    mock.patch.object(bench_gate, "run_cli", return_value=result), \
+                    mock.patch.object(bench_gate, "guard_probes", return_value=probes):
+                code = bench_gate.main(["--suite", "memory", "--out", str(out)])
+            payload = json.loads((out / "bench-gate.json").read_text(encoding="utf-8"))
+            text = (out / "bench-gate.json").read_text(encoding="utf-8")
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["suites"]["memory"]["decided_by"], "ok")
+        self.assertEqual(payload["decided_by"], "ok")
+        self.assertIn('"decided_by": "ok"', text)
+
+    def test_run_level_decided_by_names_baseline_changes_and_guard_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline_file = root / "memory.json"
+            baseline_file.write_text(json.dumps(BASELINE), encoding="utf-8")
+            summary = {"pass": True, "scenarios": [{"name": "ok", "pass": True}]}
+            result = {"command": ["python3", "-m", "daythread"], "returncode": 0,
+                      "summary": summary, "stderr": ""}
+            good = [{"probe": "path", "refused": True, "error": "BenchGuardError: x",
+                     "home": str(root / "home"), "in_temp_root": True}]
+            bad = [dict(good[0], refused=False, error="")]
+            cases = (
+                (["--baseline-changes", "bench/baselines/memory.json"], good,
+                 "baseline_changes", 1),
+                (["--baseline-changes", ""], bad, "guard_probe", 1),
+            )
+            for extra, probes, expected, expected_code in cases:
+                out = root / ("out-" + expected)
+                with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+                        mock.patch.object(bench_gate, "baseline_path",
+                                          return_value=baseline_file), \
+                        mock.patch.object(bench_gate, "run_cli", return_value=result), \
+                        mock.patch.object(bench_gate, "guard_probes", return_value=probes):
+                    code = bench_gate.main(["--suite", "memory", "--out", str(out), *extra])
+                payload = json.loads((out / "bench-gate.json").read_text(encoding="utf-8"))
+                self.assertEqual(code, expected_code, expected)
+                self.assertEqual(payload["decided_by"], expected)
+
+
 class BranchRuleTest(unittest.TestCase):
     def test_release_branches_and_unknown_fail_closed(self):
         for name in ("main", "master", "release/0.25", ""):

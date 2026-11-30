@@ -1503,7 +1503,10 @@ def _bench(args: argparse.Namespace) -> None:
             if path.is_file():
                 verdict = bench.evaluate_baseline(summary, bench.load_baseline(args.suite))
                 summary["pass"] = bool(suite_pass and verdict["pass"])
-                summary["gate"] = {"pass": verdict["pass"], "warnings": verdict["warnings"],
+                # The gate decides from this boolean, never from the abort sentence: both
+                # aborts exit 1, so the field is the only structured difference.
+                summary["gate"] = {"pass": verdict["pass"], "suite_failed": not suite_pass,
+                                   "warnings": verdict["warnings"],
                                    "mismatches": verdict["mismatches"],
                                    "checks": verdict["checks"]}
         if args.as_json:

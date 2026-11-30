@@ -17,6 +17,10 @@ python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 
 - **SLO breach blocks** — `error_rate > 0`, or `p95_ms` above the baseline's `thresholds.slo`.
 - **Relative delta is advisory** — a delta above `thresholds.relative_delta` is named in the
   summary and does not fail the job.
+- **The job reads a field, never the abort sentence.** Both aborts exit `1`, so the CLI puts
+  `gate.suite_failed` on the JSON it prints before raising: `true` only for a failed suite,
+  `false` for a provenance mismatch and for a clean run. Rewording an `error: …` line cannot
+  move a verdict; `stderr` stays in `suite_passed()`'s signature for logging only.
 - **A missing baseline fails closed, on every run.** If the suite's baseline file is absent
   the job renders `Verdict: **FAIL CLOSED**` and exits 2 instead of comparing against
   nothing. There is no "warn and continue" branch for a missing baseline: the job measures the
@@ -45,7 +49,11 @@ python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 
   runner's real home is never consulted.
 
 The raw JSON for each suite is uploaded as the `bench-gate` artifact, and
-`bench-gate.json` records the probes, the return codes and the verdict.
+`bench-gate.json` records the probes, the return codes, the verdict and which signal decided
+it: a per-suite `decided_by` (`ok`, `slo_breach`, `suite_failed`, `provenance_advisory`,
+`provenance_release`, `missing_baseline`, `malformed_baseline`) and a run-level one for
+`baseline_changes` / `guard_probe` (`ok` when the per-suite values decided the run). The PR
+summary names the same value on its `Decided by:` line.
 
 The job's exit code is part of the contract: `0` when every suite passed, `1` when a suite
 failed (SLO breach, failing scenario, refused guard probe, malformed baseline, a baseline
