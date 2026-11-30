@@ -99,7 +99,7 @@ deny-by-default:
 
 ```bash
 dt net check https://api.example.com/          # resolve + classify, no request
-dt net check http://127.0.0.1:11434/           # denied unless allowlisted/private
+dt net check http://127.0.0.1:11434/           # plaintext to loopback: needs allow_private or an allowlist entry
 dt net allowlist ls
 dt net allowlist add '*.internal.example'
 dt net allowlist add git.internal.example
@@ -110,13 +110,20 @@ dt net allowlist rm '*.internal.example'
 target that redirects to a private address reports `ok` here and is refused at
 request time, where every hop is re-validated.
 
+Two independent gates apply to `http://` targets. The plaintext gate asks
+whether the **resolved answers** are public: if they are, `net.allow_http=1` is
+the only waiver, and neither `net.allow_hosts` nor `net.allow_private` turns it
+off — those are destination controls, not transport controls. A private or
+loopback target instead needs `net.allow_private=1` or an allowlist entry that
+matches it, exactly as before.
+
 Settings:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `net.allow_hosts` | empty | comma-separated exact hosts or `*.suffix`; bypasses address-class denial |
-| `net.allow_private` | `0` | permit private/loopback targets (link-local metadata stays blocked) |
-| `net.allow_http` | `0` | permit plaintext HTTP to public hosts |
+| `net.allow_hosts` | empty | comma-separated exact hosts or `*.suffix`; bypasses address-class denial (private/loopback answers) — it does **not** waive the plaintext gate for public answers |
+| `net.allow_private` | `0` | permit private/loopback targets (link-local metadata stays blocked); does not waive the plaintext gate for public answers |
+| `net.allow_http` | `0` | permit plaintext HTTP to public hosts — the only plaintext waiver |
 | `net.max_bytes` | `8388608` | response body cap |
 | `net.max_header_bytes` | `65536` | response header cap |
 | `net.max_redirects` | `3` | redirect hops |

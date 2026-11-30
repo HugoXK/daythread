@@ -324,11 +324,42 @@ def _private_blocked(address) -> bool:
     return not address.is_global
 
 
+def _refuse_public_plaintext(target: Target, vetted: Iterable[str],
+                             policy: EgressPolicy) -> None:
+    """Deny plaintext once the resolved answers are known to be global.
+
+    ``parse_url`` asks ``permits_private(host)`` as a fast path, and a hostname
+    has no address class at that point: the allowlist (and ``allow_private``)
+    is a destination control, so it must not be able to waive the transport
+    control for a host whose answers are public. The verdict therefore needs
+    the vetted set; ``net.allow_http`` stays the only plaintext waiver for
+    public answers, while private/loopback targets stay governed by
+    ``permits_private`` exactly as before.
+    """
+    if target.scheme != "http" or policy.allow_http:
+        return
+    if all(_is_global_address(address) for address in vetted):
+        raise _deny(
+            "plaintext_http",
+            "plaintext HTTP is disabled for public hosts; use https or set net.allow_http=1",
+            host=target.host,
+            url=target.url,
+        )
+
+
+def _is_global_address(address: str) -> bool:
+    parsed = _address_object(address)
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    return parsed.is_global
+
+
 def check_url(url: str, policy: Optional[EgressPolicy] = None) -> Dict[str, Any]:
     """Resolve and classify a URL without opening a connection (CLI helper)."""
     active = policy or current_policy()
     target = parse_url(url, active)
     vetted = vet_addresses(target.host, _resolve(target.host, target.port), active)
+    _refuse_public_plaintext(target, vetted, active)
     return {
         "ok": True,
         "url": _redact_url(url),
@@ -634,6 +665,7 @@ def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
     budget = budget if budget is not None else _CallBudget(policy)
     addresses = _resolve(target.host, target.port)
     vetted = vet_addresses(target.host, addresses, policy)
+    _refuse_public_plaintext(target, vetted, policy)
     # One unreachable address must not fail a reachable host, and the loop walks the
     # vetted tuple rather than the resolver answer: an address that failed vetting is
     # never dialled, whatever the addresses before it do.
