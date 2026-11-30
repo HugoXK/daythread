@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,17 +40,25 @@ def baseline_path(suite: str, root: Optional[Path] = None) -> Path:
     return Path(root or REPO_ROOT) / "bench" / "baselines" / "{}.json".format(suite)
 
 
-def missing_baseline(suite: str, branch: str, exists: bool) -> Dict[str, Any]:
-    """Fail closed on a release branch, warn and continue on a feature branch."""
+def missing_baseline(suite: str, exists: bool) -> Dict[str, Any]:
+    """A missing baseline always fails closed: the gate will not compare against nothing.
+
+    The earlier split (fail closed on a release branch, warn on a feature branch) was
+    reachable only through a base-branch argument, and once the job started measuring the PR
+    head it turned into "delete the baseline and the gate is green".
+    """
     if exists:
         return {"blocked": False, "message": ""}
-    release = is_release_branch(branch)
-    return {
-        "blocked": release,
-        "message": "missing baseline on {} branch {}: {}".format(
-            "release" if release else "feature", branch or "<unknown>",
-            "fail closed" if release else "warn and continue"),
-    }
+    return {"blocked": True,
+            "message": "missing baseline for {}: fail closed".format(suite)}
+
+
+def baseline_changes_failure(changed: List[str]) -> str:
+    """A pull request that edits its own baseline can approve itself, so that is a failure."""
+    if not changed:
+        return ""
+    return ("the pull request changes {}: a baseline cannot approve itself; land a "
+            "baseline change on its own".format(", ".join(sorted(changed))))
 
 
 def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
@@ -57,13 +66,18 @@ def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
 
 
 def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
-                 stderr: str = "") -> bool:
+                 stderr: str = "", summary: Optional[Dict[str, Any]] = None) -> bool:
     """SLO breaches block everywhere; a provenance mismatch is advisory on a feature branch.
 
-    The CLI aborts with the provenance error before it reaches the SLO check, and its ``gate``
-    block carries ``checks`` but no ``blocking`` key: reading only ``blocking`` lets a
-    provenance warning mask an SLO breach, so a breach is read from ``checks`` too. A scenario
-    failure aborts before the gate at all, which is why its message is checked separately.
+    The CLI aborts with ``BenchError`` -- exit 1, message on stderr -- both for a provenance
+    mismatch and for a failed suite, so neither the exit status nor the message separates the
+    two. Its ``gate`` block carries ``checks`` but no ``blocking`` key, so an SLO breach is
+    read from ``checks[].verdict`` as well; reading only ``blocking`` let a provenance warning
+    mask a blocking breach. The structured field that does is ``scenarios[].pass`` in the JSON the CLI printed
+    before it raised: a provenance abort leaves every scenario passing, a suite failure does
+    not. A verdict that carries an explicit boolean ``suite_failed`` wins over that reading,
+    so a future CLI can say so directly instead of relying on this inference. ``stderr`` is
+    kept in the signature for callers that log it; it is never matched against.
     """
     verdict = verdict or {}
     if verdict.get("blocking") or any(
@@ -72,7 +86,16 @@ def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]], branch: str
     if verdict.get("mismatches"):
         if is_release_branch(branch):
             return False
-        return "bench suite failed" not in stderr
+        explicit = verdict.get("suite_failed")
+        if isinstance(explicit, bool):
+            return not explicit
+        if returncode == 0:
+            return True
+        scenarios = (summary or {}).get("scenarios")
+        if not isinstance(scenarios, list) or not scenarios:
+            # A non-zero exit with no measurable evidence must not read as success.
+            return False
+        return all(bool(scenario.get("pass")) for scenario in scenarios)
     return returncode == 0 and bool(verdict.get("pass", True))
 
 
@@ -94,7 +117,8 @@ def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
 
 def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
                  baseline: Optional[Dict[str, Any]], reproduce_command: str,
-                 stderr: str = "", branch: str = "") -> str:
+                 stderr: str = "", branch: str = "",
+                 summary: Optional[Dict[str, Any]] = None) -> str:
     """Markdown for one suite: baseline, current, delta, threshold, verdict, command."""
     lines = ["### bench · {}".format(suite), ""]
     checks = (verdict or {}).get("checks") or []
@@ -111,13 +135,17 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
     warnings = (verdict or {}).get("warnings") or []
     mismatches = (verdict or {}).get("mismatches") or []
     provenance_warns = bool(mismatches) and not is_release_branch(branch)
-    if suite_passed(returncode, verdict, branch, stderr):
+    if suite_passed(returncode, verdict, branch, stderr, summary=summary):
         lines.append("Verdict: **PASS**" + (
             " (advisory relative-delta in {})".format(", ".join(warnings)) if warnings else ""))
     else:
         reasons = []
         if blocking:
             reasons.append("slo breach in {}".format(", ".join(blocking)))
+        failed_scenarios = [item.get("name") or "?" for item in
+                            (summary or {}).get("scenarios") or [] if not item.get("pass")]
+        if failed_scenarios:
+            reasons.append("suite failed in {}".format(", ".join(failed_scenarios)))
         if mismatches:
             reasons.append("provenance mismatch: {}".format("; ".join(mismatches)))
         if not reasons:
@@ -200,30 +228,42 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--repeat", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--branch", default="", help="base branch, for the missing-baseline rule")
+    parser.add_argument("--branch", default="",
+                        help="the ref being measured (PR head, or the branch a push landed on)")
+    parser.add_argument("--baseline-changes", default="",
+                        help="baseline paths this pull request adds or edits (space/comma "
+                             "separated); any path here fails the gate")
     parser.add_argument("--out", default="bench-artifacts")
     parser.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY", ""))
     args = parser.parse_args(argv)
 
     suites = args.suite or list(SUITES)
-    branch = args.branch or os.environ.get("GITHUB_BASE_REF", "")
+    branch = args.branch or os.environ.get("GITHUB_HEAD_REF") or os.environ.get(
+        "GITHUB_BASE_REF", "")
     real_home = Path(os.path.expanduser("~")).resolve()
     tmp_home = Path(tempfile.mkdtemp(prefix="bench-gate-home-"))
     os.environ["HOME"] = str(tmp_home)
 
+    baseline_changes = [item for item in
+                        (args.baseline_changes or "").replace(",", " ").split() if item]
     out = Path(args.out)
     probes = guard_probes(bench.run_scenario, Path(tempfile.gettempdir()).resolve(),
                           real_home=real_home)
     sections: List[str] = ["## Bench gate", "",
                            "HOME replaced with `{}` for the run.".format(tmp_home), ""]
     payload: Dict[str, Any] = {"probes": probes, "suites": {}, "home": str(tmp_home),
-                               "real_home": str(real_home), "branch": branch}
-    failed = False
+                               "real_home": str(real_home), "branch": branch,
+                               "baseline_changes": baseline_changes}
+    failed = bool(baseline_changes)
     blocked = False
+    if baseline_changes:
+        sections.extend(["### bench · baselines", "",
+                         "Verdict: **FAIL** ({})".format(
+                             baseline_changes_failure(baseline_changes)), ""])
     for suite in suites:
         path = baseline_path(suite)
         exists = path.is_file()
-        decision = missing_baseline(suite, branch, exists)
+        decision = missing_baseline(suite, exists)
         if decision["blocked"]:
             blocked = True
             sections.extend(["### bench · {}".format(suite), "",
@@ -251,11 +291,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         result = run_cli(suite, args.repeat, args.warmup, args.seed)
         summary = result["summary"] if isinstance(result["summary"], dict) else {}
         verdict = summary.get("gate")
-        passed = suite_passed(result["returncode"], verdict, branch, result["stderr"])
+        passed = suite_passed(result["returncode"], verdict, branch, result["stderr"],
+                              summary=summary)
         failed = failed or not passed
         command = reproduce(suite, args.repeat, args.warmup, args.seed)
         sections.append(render_suite(suite, result["returncode"], verdict, baseline,
-                                     command, result["stderr"], branch=branch))
+                                     command, result["stderr"], branch=branch,
+                                     summary=summary))
         if not exists:
             sections.extend(["", "Note: {} — the gate could not run for this suite.".format(
                 decision["message"])])
@@ -282,6 +324,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as handle:
             handle.write(text + "\n")
+    shutil.rmtree(tmp_home, ignore_errors=True)
     if blocked:
         return 2
     return 0 if not failed else 1

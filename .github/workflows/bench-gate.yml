@@ -2,7 +2,8 @@ name: bench-gate
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # `edited` is here because retargeting a PR changes which branch rule applies.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions:
   contents: read
@@ -20,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -28,15 +30,27 @@ jobs:
       - name: Install
         run: python -m pip install -e .
 
+      - name: Note baseline changes
+        # A pull request that adds or edits a baseline can approve itself, so the paths it
+        # touches under bench/baselines are handed to the gate as a named failure.
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$GITHUB_BASE_REF"
+          changed=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- bench/baselines \
+            | tr '\n' ' ')
+          echo "BASELINE_CHANGES=$changed" >> "$GITHUB_ENV"
+          echo "baseline changes: ${changed:-none}"
+
       - name: Gate the bench suites
         env:
-          # The ref being *measured*, not the ref it will merge into: a pull request
-          # measures its head branch (advisory provenance, missing baseline warns), a
-          # push run measures the branch itself (main/release/* fail closed). Reading
-          # github.base_ref here would make every PR into main look like a release run.
+          # The ref being *measured*, not the ref it will merge into. Reading
+          # github.base_ref here made every PR into main look like a release run, so the
+          # advisory provenance path never executed.
           GITHUB_HEAD_REF: ${{ github.head_ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
-        run: python3 .github/scripts/bench_gate.py --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+        run: python3 .github/scripts/bench_gate.py --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+            --baseline-changes "${BASELINE_CHANGES}"
 
       - name: Upload the raw result
         if: always()

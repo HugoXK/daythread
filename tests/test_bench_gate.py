@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
 
@@ -47,7 +49,8 @@ class ProvenanceRuleTest(unittest.TestCase):
 
     def test_provenance_mismatch_warns_on_a_feature_base(self):
         verdict = self._mismatched()
-        self.assertTrue(bench_gate.suite_passed(1, verdict, "daythread/141-bench-d", ""))
+        self.assertTrue(bench_gate.suite_passed(
+            1, verdict, "daythread/141-bench-d", "", summary={"scenarios": [{"pass": True}]}))
 
     def test_provenance_mismatch_still_fails_closed_on_a_release_base(self):
         verdict = self._mismatched()
@@ -56,23 +59,53 @@ class ProvenanceRuleTest(unittest.TestCase):
     def test_a_failing_suite_is_not_masked_by_a_provenance_warning(self):
         verdict = self._mismatched()
         self.assertFalse(bench_gate.suite_passed(
-            1, verdict, "daythread/141-bench-d", "error: bench suite failed: memory/load"))
+            1, verdict, "daythread/141-bench-d", "error: bench suite failed: memory/load",
+            summary={"scenarios": [{"pass": True}, {"pass": False}]}))
 
     def test_an_slo_breach_is_not_masked_by_a_provenance_warning(self):
         verdict = self._mismatched()
         verdict["checks"][1]["verdict"] = "slo_breach"
-        self.assertFalse(bench_gate.suite_passed(1, verdict, "daythread/141-bench-d", ""),
-                         "the gate block has no `blocking` key; checks must decide")
+        self.assertFalse(bench_gate.suite_passed(
+            1, verdict, "daythread/141-bench-d", "",
+            summary={"scenarios": [{"pass": True}]}),
+            "the gate block has no `blocking` key; checks must decide")
         text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "repro", "",
-                                       branch="daythread/141-bench-d")
-        self.assertIn("Verdict: **FAIL** (slo breach in p95_ms; provenance mismatch:", text)
+                                       branch="daythread/141-bench-d",
+                                       summary={"scenarios": [{"pass": True}]})
+        self.assertIn("Verdict: **FAIL** (slo breach in p95_ms", text)
+
+    def test_the_verdict_does_not_depend_on_the_cli_wording(self):
+        # The CLI may reword its abort; the scenario flags, not the prose, decide.
+        verdict = self._mismatched()
+        self.assertFalse(bench_gate.suite_passed(
+            1, verdict, "daythread/141-bench-d", "error: benchmark crashed unexpectedly",
+            summary={"scenarios": [{"pass": False}]}))
+
+    def test_a_provenance_abort_with_every_scenario_passing_still_passes(self):
+        verdict = self._mismatched()
+        self.assertTrue(bench_gate.suite_passed(
+            1, verdict, "daythread/141-bench-d", "error: baseline provenance mismatch: x",
+            summary={"scenarios": [{"pass": True}, {"pass": True}]}))
+
+    def test_a_nonzero_exit_with_no_summary_never_reads_as_success(self):
+        verdict = self._mismatched()
+        self.assertFalse(bench_gate.suite_passed(1, verdict, "daythread/141-bench-d", "boom"))
+        self.assertFalse(bench_gate.suite_passed(
+            1, verdict, "daythread/141-bench-d", "boom", summary={"scenarios": []}))
+
+    def test_an_explicit_suite_failed_field_wins_over_inference(self):
+        verdict = self._mismatched()
+        verdict["suite_failed"] = True
+        self.assertFalse(bench_gate.suite_passed(
+            1, verdict, "daythread/141-bench-d", "", summary={"scenarios": [{"pass": True}]}))
 
     def test_render_names_both_environments_and_says_green_is_not_same_host(self):
         verdict = self._mismatched(
             "environment.cpu_count (run 4, baseline 16)",
             "environment.python (run 3.12.16, baseline 3.12.3)")
         text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "repro", "",
-                                       branch="daythread/141-bench-d")
+                                       branch="daythread/141-bench-d",
+                                       summary={"scenarios": [{"pass": True}]})
         self.assertIn("PASS", text)
         self.assertIn("Provenance: **warning**", text)
         self.assertIn("run 4, baseline 16", text)
@@ -88,15 +121,21 @@ class BranchRuleTest(unittest.TestCase):
         for name in ("feat/x", "daythread/141-bench-d"):
             self.assertFalse(bench_gate.is_release_branch(name), name)
 
-    def test_missing_baseline_blocks_on_release_and_warns_on_feature(self):
-        release = bench_gate.missing_baseline("memory", "main", exists=False)
-        self.assertTrue(release["blocked"])
-        self.assertIn("fail closed", release["message"])
-        feature = bench_gate.missing_baseline("memory", "feat/x", exists=False)
-        self.assertFalse(feature["blocked"])
-        self.assertIn("warn and continue", feature["message"])
-        present = bench_gate.missing_baseline("memory", "main", exists=True)
+    def test_missing_baseline_fails_closed_on_every_run(self):
+        # The job measures the PR head, so a "release branch" never happens there; a split
+        # rule would mean "delete the baseline and the gate is green".
+        for suite in ("memory", "safety"):
+            missing = bench_gate.missing_baseline(suite, exists=False)
+            self.assertTrue(missing["blocked"])
+            self.assertIn("fail closed", missing["message"])
+        present = bench_gate.missing_baseline("memory", exists=True)
         self.assertEqual((present["blocked"], present["message"]), (False, ""))
+
+    def test_a_pull_request_that_touches_a_baseline_fails_the_gate(self):
+        self.assertEqual(bench_gate.baseline_changes_failure([]), "")
+        message = bench_gate.baseline_changes_failure(["bench/baselines/safety.json"])
+        self.assertIn("bench/baselines/safety.json", message)
+        self.assertIn("cannot approve itself", message)
 
 
 class GateDecisionTest(unittest.TestCase):
@@ -183,3 +222,38 @@ class WorkflowBranchTest(unittest.TestCase):
         self.assertIn('GITHUB_HEAD_REF: ${{ github.head_ref }}', workflow)
         self.assertIn('GITHUB_HEAD_REF:-$GITHUB_REF_NAME', workflow)
         self.assertNotIn('--branch "$GITHUB_BASE_REF"', workflow)
+
+    def test_the_workflow_hands_the_gate_its_baseline_changes(self):
+        workflow = (REPO / ".github" / "workflows" / "bench-gate.yml").read_text()
+        self.assertIn('git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- bench/baselines',
+                      workflow)
+        self.assertIn('--baseline-changes "${BASELINE_CHANGES}"', workflow)
+        self.assertIn("fetch-depth: 0", workflow)
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review, edited]",
+                      workflow)
+
+
+class MainExitCodeTest(unittest.TestCase):
+    """main() must turn the flags into exit codes, not only the helpers into messages."""
+
+    def _run(self, argv):
+        probes = [{"probe": name, "refused": True, "in_temp_root": True, "error": "x",
+                   "home": "/tmp/x"} for name in ("path", "socket", "write")]
+        summary = {"scenarios": [{"name": "s", "pass": True}],
+                   "gate": {"pass": True, "warnings": [], "mismatches": [], "checks": []}}
+        result = {"command": ["x"], "returncode": 0, "summary": summary, "stderr": ""}
+        with mock.patch.object(bench_gate, "guard_probes", return_value=probes), \
+                mock.patch.object(bench_gate, "run_cli", return_value=result):
+            return bench_gate.main(argv)
+
+    def test_a_touched_baseline_exits_1_and_a_clean_run_exits_0(self):
+        original = os.environ.get("HOME")
+        try:
+            with tempfile.TemporaryDirectory() as out:
+                self.assertEqual(self._run(["--branch", "feat/x", "--out", out]), 0)
+                self.assertEqual(self._run([
+                    "--branch", "feat/x", "--out", out,
+                    "--baseline-changes", "bench/baselines/safety.json"]), 1)
+        finally:
+            if original is not None:
+                os.environ["HOME"] = original
