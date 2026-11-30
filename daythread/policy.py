@@ -332,6 +332,15 @@ def _order_key(rule: Rule) -> Tuple[int, int, str]:
 
 
 def compile_legacy(values: Mapping[str, str]) -> Tuple[Rule, ...]:
+    unknown = sorted(key for key in values if key not in RISKS)
+    if unknown:
+        # A key that is not a risk tier would otherwise be dropped silently and
+        # fall back to DEFAULTS, so a typo'd `deny` would compile to `ask`.
+        raise PolicyRuleError(
+            "legacy.{}: unknown risk tier (expected one of {})".format(
+                unknown[0], ", ".join(RISKS)
+            )
+        )
     rules: List[Rule] = []
     for risk in RISKS:
         if risk in values:

@@ -154,6 +154,36 @@ class PolicyRuleTest(unittest.TestCase):
             policy.compile_legacy({"external": "deny "})
         self.assertIn("legacy.external", str(raised.exception))
 
+    def test_legacy_unknown_risk_tier_is_rejected(self):
+        # A typo'd key used to be dropped silently and fall back to DEFAULTS,
+        # so `deny` written against `destructve` compiled to `ask` (N4, #163).
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.compile_legacy({"destructve": "deny"})
+        message = str(raised.exception)
+        self.assertIn("legacy.destructve", message)
+        self.assertIn("unknown risk tier", message)
+
+    def test_legacy_unknown_risk_tier_names_the_first_bad_key(self):
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.compile_legacy({"write": "deny", "writ": "deny", "reaf": "allow"})
+        message = str(raised.exception)
+        self.assertIn("legacy.reaf", message)
+
+    def test_legacy_known_tiers_still_compile_to_the_table(self):
+        rules = policy.compile_legacy(
+            {"read": "allow", "write": "deny", "external": "ask", "destructive": "deny"}
+        )
+        self.assertEqual(
+            [(rule.id, rule.decision) for rule in rules],
+            [
+                ("legacy.read", "allow"),
+                ("legacy.write", "deny"),
+                ("legacy.external", "ask"),
+                ("legacy.destructive", "deny"),
+            ],
+        )
+        self.assertEqual({rule.priority for rule in rules}, {policy.LEGACY_PRIORITY})
+
     def test_double_star_does_not_outrank_a_concrete_pattern(self):
         star = policy.Rule(id="a.dstar", decision="ask", match={"capability": "**"})
         concrete = policy.Rule(id="b.concrete", decision="ask", match={"capability": "mail.send"})
