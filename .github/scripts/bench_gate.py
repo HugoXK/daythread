@@ -60,12 +60,14 @@ def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]], branch: str
                  stderr: str = "") -> bool:
     """SLO breaches block everywhere; a provenance mismatch is advisory on a feature branch.
 
-    The CLI aborts with the provenance error before it reaches the SLO check, so ``blocking``
-    in the verdict decides a breach, not the exit code. A scenario failure aborts before the
-    gate at all, which is why its message is checked separately.
+    The CLI aborts with the provenance error before it reaches the SLO check, and its ``gate``
+    block carries ``checks`` but no ``blocking`` key: reading only ``blocking`` lets a
+    provenance warning mask an SLO breach, so a breach is read from ``checks`` too. A scenario
+    failure aborts before the gate at all, which is why its message is checked separately.
     """
     verdict = verdict or {}
-    if verdict.get("blocking"):
+    if verdict.get("blocking") or any(
+            item.get("verdict") == "slo_breach" for item in verdict.get("checks") or []):
         return False
     if verdict.get("mismatches"):
         if is_release_branch(branch):

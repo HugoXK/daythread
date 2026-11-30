@@ -58,6 +58,15 @@ class ProvenanceRuleTest(unittest.TestCase):
         self.assertFalse(bench_gate.suite_passed(
             1, verdict, "daythread/141-bench-d", "error: bench suite failed: memory/load"))
 
+    def test_an_slo_breach_is_not_masked_by_a_provenance_warning(self):
+        verdict = self._mismatched()
+        verdict["checks"][1]["verdict"] = "slo_breach"
+        self.assertFalse(bench_gate.suite_passed(1, verdict, "daythread/141-bench-d", ""),
+                         "the gate block has no `blocking` key; checks must decide")
+        text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "repro", "",
+                                       branch="daythread/141-bench-d")
+        self.assertIn("Verdict: **FAIL** (slo breach in p95_ms; provenance mismatch:", text)
+
     def test_render_names_both_environments_and_says_green_is_not_same_host(self):
         verdict = self._mismatched(
             "environment.cpu_count (run 4, baseline 16)",
