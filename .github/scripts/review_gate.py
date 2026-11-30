@@ -324,6 +324,82 @@ def bound_verdict(body: str, head: str, *, require_sha: bool) -> str | None:
     return verdict if line == _first_non_empty_line(stripped) else None
 
 
+SECURITY_LINE_RE = re.compile(r"Security: ([0-9a-fA-F]{40}) \u2014 (CLEAR|BLOCK)")
+
+
+def parse_security_line(body: str, head: str) -> dict[str, Any]:
+    """Parse one comment body as Security evidence for a `risk:T3` tip.
+
+    Only the first non-empty line counts, and it must be exactly
+    ``Security: <40-hex sha> — CLEAR|BLOCK`` with the pull request head SHA.
+    Quoted, fenced and relayed lines are void, and a body that carries any
+    further Security-shaped line is rejected even when the first line is
+    compliant: void forms never combine into an accept.
+    """
+    stripped = strip_noise(body)
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    empty_reason = (
+        "first line is not the required form "
+        "`Security: <40-hex sha> — CLEAR|BLOCK`: (nothing left after quotes "
+        "and fences are stripped)"
+    )
+    if not lines:
+        return {"accepted": False, "decision": None, "reason": empty_reason}
+    void = [line for line in lines[1:] if line.lower().startswith("security")]
+    if void:
+        return {
+            "accepted": False,
+            "decision": None,
+            "reason": (
+                "void Security form present beside the first line: "
+                f"{void[0][:60]} — relayed, proxied and Security-clear forms "
+                "never count"
+            ),
+        }
+    match = SECURITY_LINE_RE.fullmatch(lines[0])
+    if not match:
+        return {
+            "accepted": False,
+            "decision": None,
+            "reason": (
+                "first line is not the required form "
+                f"`Security: <40-hex sha> — CLEAR|BLOCK`: {lines[0][:60]}"
+            ),
+        }
+    sha = match.group(1).lower()
+    if sha != head.lower():
+        return {
+            "accepted": False,
+            "decision": None,
+            "reason": f"SHA {sha} is not the tip {head}",
+        }
+    return {"accepted": True, "decision": match.group(2), "reason": "compliant"}
+
+
+def pull_security_line(number: int, head: str) -> tuple[str | None, str]:
+    """Newest accepted Security decision at the tip, or ``None`` and the gap.
+
+    Only pull request comments carry Security evidence. A line bound to another
+    SHA is void for this tip, and nothing is inherited from an earlier head:
+    a new commit re-arms the requirement.
+    """
+    accepted: list[tuple[str, str]] = []
+    for comment in api(f"/issues/{number}/comments?per_page=100"):
+        result = parse_security_line(str(comment.get("body") or ""), head)
+        if result["accepted"]:
+            accepted.append(
+                (str(comment.get("created_at") or ""), str(result["decision"]))
+            )
+    if not accepted:
+        return None, (
+            f"no Security: line at {head} — a risk:T3 pull request needs "
+            "`Security: <40-hex sha> — CLEAR|BLOCK` at its tip"
+        )
+    accepted.sort(key=lambda item: item[0])
+    decision = accepted[-1][1]
+    return decision, f"Security {decision} at {head}"
+
+
 def is_docs_only(paths: list[str]) -> bool:
     return bool(paths) and all(
         path in DOC_FILES or path.startswith(DOC_PREFIXES) for path in paths
@@ -438,6 +514,19 @@ def evaluate(
     pull: dict[str, Any], reviewer: str, auto_pass_t0_docs: bool
 ) -> tuple[bool, str]:
     head = str(pull["head"]["sha"])
+    labels = {
+        str(label.get("name", "")) for label in (pull.get("labels") or [])
+    }
+    if "risk:T3" in labels:
+        # Fail-closed and tip-only: a T3 tip needs an accepted Security line
+        # before any verdict is read, and a BLOCK is never reported as missing.
+        decision, security_detail = pull_security_line(int(pull["number"]), head)
+        if decision is None:
+            return False, security_detail
+        if decision == "BLOCK":
+            return False, (
+                f"Security BLOCK at {head} — the Security seat refused this tip"
+            )
     verdict, detail = newest_verdict(pull, reviewer)
     if verdict is not None:
         return verdict, detail
