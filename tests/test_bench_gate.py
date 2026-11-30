@@ -164,3 +164,13 @@ class GuardProbeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkflowBranchTest(unittest.TestCase):
+    """The gate must be told what it measures, not what the PR merges into."""
+
+    def test_the_workflow_passes_the_head_ref_not_the_base_ref(self):
+        workflow = (REPO / ".github" / "workflows" / "bench-gate.yml").read_text()
+        self.assertIn('GITHUB_HEAD_REF: ${{ github.head_ref }}', workflow)
+        self.assertIn('GITHUB_HEAD_REF:-$GITHUB_REF_NAME', workflow)
+        self.assertNotIn('--branch "$GITHUB_BASE_REF"', workflow)

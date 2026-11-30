@@ -3,8 +3,10 @@
 Runs the exact command a laptop runs (``python3 -m daythread --json bench --suite <suite>
 --repeat 7 --warmup 2 --seed 0 --baseline``), parses its JSON, renders the PR summary and
 decides the job's exit code: SLO breaches block, relative deltas stay advisory, a missing
-baseline fails closed on a release base branch, and a baseline recorded on another machine is
-a named warning on a feature base (a release base still fails closed). Three guard probes prove in the CI path
+baseline fails closed on a release-branch run, and a baseline recorded on another machine is
+a named warning on a feature-branch run (a run on main/release/* still fails closed). The
+``branch`` argument is the ref being measured -- a PR head, or the branch a push landed on --
+so the same argument drives the missing-baseline rule. Three guard probes prove in the CI path
 that a scenario cannot reach the network, read outside its temp home, or write outside it,
 and ``HOME`` is replaced with a temp directory so the runner's real home is never read.
 """
@@ -56,7 +58,7 @@ def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
 
 def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
                  stderr: str = "") -> bool:
-    """SLO breaches block everywhere; a provenance mismatch is advisory on a feature base.
+    """SLO breaches block everywhere; a provenance mismatch is advisory on a feature branch.
 
     The CLI aborts with the provenance error before it reaches the SLO check, so ``blocking``
     in the verdict decides a breach, not the exit code. A scenario failure aborts before the
@@ -124,8 +126,9 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
         lines.extend([
             "",
             "Provenance: **warning** — the baseline was recorded on another machine "
-            "({}); advisory on feature branch `{}`, while a release base still fails "
-            "closed. Green here does **not** mean same-host; see `docs/BENCH.md`.".format(
+            "({}); advisory on this feature-branch run `{}`, while a run on "
+            "`main`/`release/*` still fails closed. Green here does **not** mean same-host; "
+            "see `docs/BENCH.md`.".format(
                 "; ".join(mismatches), branch or "<unknown>"),
         ])
     lines.append("")

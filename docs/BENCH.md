@@ -17,17 +17,20 @@ python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 
 - **SLO breach blocks** — `error_rate > 0`, or `p95_ms` above the baseline's `thresholds.slo`.
 - **Relative delta is advisory** — a delta above `thresholds.relative_delta` is named in the
   summary and does not fail the job.
-- **A missing baseline fails closed on a release base branch** (`main`, `master`,
-  `release/*`, or an unknown branch) and only warns on a feature base. The PR's base branch
-  is what counts, not the PR head.
-- **A provenance mismatch is a warning on a feature base and fail-closed on a release base.**
+- **A missing baseline fails closed on a release-branch run** (`main`, `master`,
+  `release/*`, or an unknown ref) and only warns on a feature-branch run. What counts is the
+  ref the job measures, not the branch the pull request will merge into.
+- **A provenance mismatch is a warning on a pull-request run and fail-closed on a release-branch run.**
   The committed baselines were recorded on a laptop, so a CI runner differs in Python patch
-  version, CPU count and CPU model. On a feature base the job prints both environments, names
+  version, CPU count and CPU model. On a pull request the job prints both environments, names
   the mismatched fields and passes, because the alternative is a gate that is red on every PR
   the day it lands. **Green does not mean same-host**: the absolute SLO still blocks, and the
   relative delta is measured against a baseline from another machine, so read it as a smoke
-  signal, not as a like-for-like comparison. A release base keeps the old rule and fails
-  closed on any mismatch. Recording a CI baseline on `main` is a separate change; until it
+  signal, not as a like-for-like comparison. A run on `main`, `master`, `release/*` or an
+  unknown ref keeps the old rule and fails closed on any mismatch: the job measures the
+  branch in `github.head_ref` on a pull request and `github.ref_name` on a push, so a PR into
+  `main` is a feature run while a merge onto `main` is a release run. The same argument drives
+  the missing-baseline rule. Recording a CI baseline on `main` is a separate change; until it
   lands, treat a green bench-gate as "SLO held, not the same hardware".
 - **The guard probes run in CI**: before any suite, three scenario processes try to read
   `/etc/passwd`, open a socket, and write into the repository; all three must be refused by

@@ -30,10 +30,13 @@ jobs:
 
       - name: Gate the bench suites
         env:
-          # The PR's base branch, read by the missing-baseline rule: a release base
-          # fails closed, a feature base warns and continues.
-          GITHUB_BASE_REF: ${{ github.base_ref }}
-        run: python3 .github/scripts/bench_gate.py --branch "$GITHUB_BASE_REF"
+          # The ref being *measured*, not the ref it will merge into: a pull request
+          # measures its head branch (advisory provenance, missing baseline warns), a
+          # push run measures the branch itself (main/release/* fail closed). Reading
+          # github.base_ref here would make every PR into main look like a release run.
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: python3 .github/scripts/bench_gate.py --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
 
       - name: Upload the raw result
         if: always()
