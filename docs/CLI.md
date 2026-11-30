@@ -9,6 +9,7 @@
 |---|---|
 | `dt init` / `migrate` / `doctor` | initialize, migrate, inspect local state |
 | `dt db status|verify|migrate` | schema registry, drift checks, dry-run |
+| `dt net check <url>` / `net allowlist ls|add|rm` | egress policy check and allowlist |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--evening]` | morning / evening brief |
 | `dt ask <text> [--stream]` | model gateway (local echo by default) |
@@ -89,6 +90,43 @@ gap, or a database that is newer than the binary.
   message; that race is not retried here.
 
 Policy: never edit, reorder, or reformat a released migration. Add a new one.
+
+## Outbound network (egress guard)
+
+All HTTP(S) in Daythread goes through `daythread/net.py`; direct
+`urllib.request.urlopen` outside that module is a defect. The guard is
+deny-by-default:
+
+```bash
+dt net check https://api.example.com/          # resolve + classify, no request
+dt net check http://127.0.0.1:11434/           # denied unless allowlisted/private
+dt net allowlist ls
+dt net allowlist add '*.internal.example'
+dt net allowlist add git.internal.example
+dt net allowlist rm '*.internal.example'
+```
+
+`dt net check` classifies the URL as given: it does not follow redirects, so a
+target that redirects to a private address reports `ok` here and is refused at
+request time, where every hop is re-validated.
+
+Settings:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `net.allow_hosts` | empty | comma-separated exact hosts or `*.suffix`; bypasses address-class denial |
+| `net.allow_private` | `0` | permit private/loopback targets (link-local metadata stays blocked) |
+| `net.allow_http` | `0` | permit plaintext HTTP to public hosts |
+| `net.max_bytes` | `8388608` | response body cap |
+| `net.max_header_bytes` | `65536` | response header cap |
+| `net.max_redirects` | `3` | redirect hops |
+| `net.timeout_seconds` | `30` | connect/read budget |
+
+A hostname is resolved once per hop and **every** returned address must pass;
+the connection is pinned to the vetted IP while TLS validates the original
+hostname. Redirects are re-validated, `Authorization`/`Cookie` are stripped on
+origin change, and denials appear as `net.denied` audit rows plus
+`daythread_net_denied_total{reason=...}` in `/metrics`.
 
 ## Memory and privacy
 

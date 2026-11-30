@@ -324,6 +324,22 @@ def _private_blocked(address) -> bool:
     return not address.is_global
 
 
+def check_url(url: str, policy: Optional[EgressPolicy] = None) -> Dict[str, Any]:
+    """Resolve and classify a URL without opening a connection (CLI helper)."""
+    active = policy or current_policy()
+    target = parse_url(url, active)
+    vetted = vet_addresses(target.host, _resolve(target.host, target.port), active)
+    return {
+        "ok": True,
+        "url": _redact_url(url),
+        "scheme": target.scheme,
+        "host": target.host,
+        "port": target.port,
+        "addresses": list(vetted),
+        "allowlisted": any(_host_matches(target.host, item) for item in active.allow_hosts),
+    }
+
+
 def vet_addresses(host: str, addresses: Iterable[str], policy: EgressPolicy) -> Tuple[str, ...]:
     """Return vetted addresses; every answer must pass, not just the first.
 
