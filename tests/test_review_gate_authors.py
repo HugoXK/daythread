@@ -1,0 +1,188 @@
+"""The `authors` list as a consumer: decide who may be named as a PR author.
+
+`#179`/`#181` put the admitted-author names into the policy file as a
+declaration; this file pins the reader that gives it effect. The reader keys on
+the commit's email, not on its display name, because a name is freely typeable.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
+
+import review_gate
+
+ROOT = Path(__file__).resolve().parents[1]
+
+POLICY = {
+    "version": 2,
+    "requiredPass": "HugoXK-bot",
+    "authors": [
+        "HugoXK",
+        "Daythread Dev 1",
+        "Daythread Dev 2",
+        "Daythread Dev Lead",
+        "Daythread Test",
+        "Daythread Security",
+    ],
+}
+
+
+def attribute(raw, policy=None):
+    return review_gate.attribute_author(raw, dict(POLICY) if policy is None else policy)
+
+
+class AuthorAttributionTest(unittest.TestCase):
+    def test_listed_seat_is_admitted_and_named(self):
+        result = attribute("Daythread Dev 2 <dev-2@daythread.invalid>")
+        self.assertEqual(result["state"], "admitted")
+        self.assertEqual(result["seat"], "Daythread Dev 2")
+        self.assertIn("admitted", review_gate.attribution_line(result))
+        self.assertIn("Daythread Dev 2", review_gate.attribution_line(result))
+
+    def test_unlisted_name_is_unattributed_and_echoes_the_author(self):
+        result = attribute("Daythread Dev 9 <dev-9@daythread.invalid>")
+        self.assertEqual(result["state"], "unattributed")
+        self.assertNotEqual(result["state"], "admitted")
+        self.assertIn("Daythread Dev 9 <dev-9@daythread.invalid>", review_gate.attribution_line(result))
+
+    def test_spoofed_display_name_with_foreign_email_is_unattributed(self):
+        # A commit can carry any name; the email domain is what a lane constrains.
+        result = attribute("Daythread Dev 1 <someone@gmail.com>")
+        self.assertEqual(result["state"], "unattributed")
+
+    def test_seat_email_must_match_its_own_seat(self):
+        result = attribute("Daythread Dev 1 <dev-2@daythread.invalid>")
+        self.assertEqual(result["state"], "unattributed")
+
+    def test_wrong_lane_domain_is_unattributed(self):
+        result = attribute("Daythread Dev 2 <dev-2@fledge.invalid>")
+        self.assertEqual(result["state"], "unattributed")
+
+    def test_missing_policy_never_admits(self):
+        for policy in ({}, {"authors": None}, {"version": 2}):
+            with self.subTest(policy=policy):
+                self.assertEqual(attribute("Daythread Dev 2 <dev-2@daythread.invalid>", policy)["state"], "unattributed")
+
+    def test_unknown_policy_version_fails_closed(self):
+        policy = dict(POLICY)
+        policy["version"] = 99
+        self.assertEqual(attribute("Daythread Dev 2 <dev-2@daythread.invalid>", policy)["state"], "unattributed")
+        policy["version"] = "two"
+        self.assertEqual(attribute("Daythread Dev 2 <dev-2@daythread.invalid>", policy)["state"], "unattributed")
+
+    def test_malformed_policy_file_is_unattributed_not_an_exception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Path(tmp) / ".github" / "agent"
+            agent.mkdir(parents=True)
+            (agent / "review-policy.json").write_text("{ not json", encoding="utf-8")
+            previous = os.getcwd()
+            try:
+                os.chdir(tmp)
+                result = review_gate.attribute_author("Daythread Dev 2 <dev-2@daythread.invalid>")
+            finally:
+                os.chdir(previous)
+        self.assertEqual(result["state"], "unattributed")
+
+    def test_owner_login_is_not_a_lane_seat(self):
+        # `HugoXK` is admitted as a login, but it names no `<lane>.invalid` seat;
+        # the object must refuse rather than invent an address for it.
+        result = attribute("HugoXK <hugoxk@daythread.invalid>")
+        self.assertEqual(result["state"], "unattributed")
+
+    def test_unparseable_author_is_unattributed(self):
+        for raw in ("", "Daythread Dev 2", "<dev-2@daythread.invalid>", "Daythread Dev 2 <>", None):
+            with self.subTest(raw=raw):
+                self.assertEqual(attribute(raw or "")["state"], "unattributed")
+
+    def test_decided_list_is_stable_across_callers(self):
+        # No global caches: the same policy gives the same answer twice.
+        first = attribute("Daythread Test <test@daythread.invalid>")
+        second = attribute("Daythread Test <test@daythread.invalid>")
+        self.assertEqual(first, second)
+        self.assertEqual(first["seat"], "Daythread Test")
+
+
+class AttributionSurfaceTest(unittest.TestCase):
+    def test_cli_reports_the_decision_and_exit_code(self):
+        script = str(ROOT / ".github" / "scripts" / "review_gate.py")
+        admitted = subprocess.run(
+            [sys.executable, script, "--attribute", "Daythread Dev 2 <dev-2@daythread.invalid>"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.assertIn("admitted: Daythread Dev 2", admitted.stdout)
+
+        refused = subprocess.run(
+            [sys.executable, script, "--attribute", "Daythread Dev 9 <dev-9@daythread.invalid>"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("unattributed:", refused.stdout)
+
+    def test_gate_reads_the_tip_commit_author(self):
+        payload = {"sha": "a" * 40, "commit": {"author": {"name": "Daythread Dev 2", "email": "dev-2@daythread.invalid"}}}
+        previous = review_gate.api
+        review_gate.api = lambda path, method="GET", data=None: payload
+        try:
+            result = review_gate.pull_attribution({"number": 7, "head": {"sha": "a" * 40}}, dict(POLICY))
+        finally:
+            review_gate.api = previous
+        self.assertEqual(result["state"], "admitted")
+        self.assertEqual(result["seat"], "Daythread Dev 2")
+
+    def test_gate_survives_an_unreadable_commit(self):
+        def boom(path, method="GET", data=None):
+            raise RuntimeError("GitHub API 500")
+
+        previous = review_gate.api
+        review_gate.api = boom
+        try:
+            result = review_gate.pull_attribution({"number": 7, "head": {"sha": "a" * 40}}, dict(POLICY))
+        finally:
+            review_gate.api = previous
+        self.assertEqual(result["state"], "unattributed")
+        self.assertIn("attribution unavailable", review_gate.attribution_line(result))
+
+    def test_check_summary_carries_the_attribution_line(self):
+        captured = {}
+
+        class FakeApi:
+            def __call__(self, path, method="GET", data=None):
+                captured["data"] = data
+                return data or {}
+
+        previous_api = review_gate.api
+        previous_latest = review_gate.latest_check
+        review_gate.api = FakeApi()
+        review_gate.latest_check = lambda head: None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                review_gate.publish_check(
+                    {"number": 7, "head": {"sha": "a" * 40}},
+                    True,
+                    "HugoXK-bot PASS at aaaaaaa",
+                    attribution="admitted: Daythread Dev 2",
+                )
+        finally:
+            review_gate.api = previous_api
+            review_gate.latest_check = previous_latest
+        summary = captured["data"]["output"]["summary"]
+        self.assertIn("HugoXK-bot PASS", summary)
+        self.assertIn("tip author admitted: Daythread Dev 2", summary)
+
+
+if __name__ == "__main__":
+    unittest.main()
