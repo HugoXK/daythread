@@ -227,7 +227,11 @@ class WorkflowBranchTest(unittest.TestCase):
         workflow = (REPO / ".github" / "workflows" / "bench-gate.yml").read_text()
         self.assertIn('git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- bench/baselines',
                       workflow)
-        self.assertIn('--baseline-changes "${BASELINE_CHANGES}"', workflow)
+        # A trailing backslash inside `run:` reaches the shell literally; that shipped a
+        # "--baseline-changes: unrecognized arguments" failure, so the flags share one line.
+        self.assertIn(
+            '--branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" '
+            '--baseline-changes "${BASELINE_CHANGES}"', workflow)
         self.assertIn("fetch-depth: 0", workflow)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review, edited]",
                       workflow)

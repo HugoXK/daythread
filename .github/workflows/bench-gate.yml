@@ -49,8 +49,8 @@ jobs:
           # advisory provenance path never executed.
           GITHUB_HEAD_REF: ${{ github.head_ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
-        run: python3 .github/scripts/bench_gate.py --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
-            --baseline-changes "${BASELINE_CHANGES}"
+        # One line on purpose: a trailing backslash inside `run:` is not a shell continuation.
+        run: python3 .github/scripts/bench_gate.py --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" --baseline-changes "${BASELINE_CHANGES}"
 
       - name: Upload the raw result
         if: always()
