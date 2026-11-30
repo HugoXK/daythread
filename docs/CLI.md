@@ -38,6 +38,13 @@ does not fail the run; only the absolute SLO does. `--update-baseline` requires 
 run whose provenance does not match the document. A missing baseline fails closed on a
 release branch and warns with exit 0 on a feature branch.
 
+The update path also checks that the machine is a valid measuring instrument:
+`require_idle_host()` reads the 1-minute load average and refuses the write when it exceeds
+`IDLE_LOAD_MULTIPLIER × cpu_count` (half the machine), naming the reading, the threshold and
+the core count. A platform that cannot report a load average fails closed, because a number
+whose host state is unknown is the defect this check exists to prevent. It is a guard on one
+write path, not a scheduling policy.
+
 ## Memory and privacy
 
 | Command | Purpose |
