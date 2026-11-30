@@ -4,8 +4,9 @@ Every outbound HTTP(S) request in Daythread goes through this module. It answers
 two questions, not one: *may this request be made?* (below), and *does the socket
 carry exactly what policy approved?* — the connection is dialled to the vetted IP
 with the original hostname kept for SNI, every hop is re-resolved and re-vetted,
-and per-hop limits bound the body, the headers and the redirect chain, with
-``status >= 400`` mapped to ``urllib.error.HTTPError``. Policy is deny-by-default:
+and per-call limits bound the body and the headers across every hop of the
+redirect chain, with ``status >= 400`` mapped to ``urllib.error.HTTPError``.
+Policy is deny-by-default:
 
 * only ``http``/``https``, no URL credentials, bounded URL length;
 * the hostname is resolved once per hop and **every** returned address must be
@@ -48,6 +49,7 @@ SENSITIVE_HEADERS = ("authorization", "cookie", "proxy-authorization")
 _DENIED: Dict[str, int] = {}
 _DENIED_TOTAL = 0
 _ALLOWED_TOTAL = 0
+_ALLOWED_BYTES_TOTAL = 0
 
 _POLICY: ContextVar[Optional["EgressPolicy"]] = ContextVar("daythread_egress_policy", default=None)
 
@@ -58,6 +60,14 @@ _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
 @dataclass(frozen=True)
 class EgressPolicy:
+    """Egress limits.
+
+    ``max_bytes`` and ``max_header_bytes`` are budgets for **one call**, shared by
+    every hop of its redirect chain: a call with three redirects does not get four
+    allowances, so the effective ceiling is ``max_bytes`` (8 MiB by default)
+    however many hops it takes. ``max_redirects`` bounds the hop count itself.
+    """
+
     allow_hosts: frozenset = frozenset()
     allow_private: bool = False
     allow_http: bool = False
@@ -146,18 +156,25 @@ def bind(conn: sqlite3.Connection) -> Iterator[None]:
 
 
 def stats() -> Dict[str, Any]:
+    """Counters: ``allowed_total`` counts allowed **hops**, not calls.
+
+    ``allowed_bytes_total`` is the byte side that the hop counter cannot express;
+    both are needed to read ``max_bytes`` as the per-call budget it is.
+    """
     return {
         "denied_total": _DENIED_TOTAL,
         "allowed_total": _ALLOWED_TOTAL,
+        "allowed_bytes_total": _ALLOWED_BYTES_TOTAL,
         "denied_by_reason": dict(_DENIED),
     }
 
 
 def reset_stats() -> None:
-    global _DENIED_TOTAL, _ALLOWED_TOTAL
+    global _DENIED_TOTAL, _ALLOWED_TOTAL, _ALLOWED_BYTES_TOTAL
     _DENIED.clear()
     _DENIED_TOTAL = 0
     _ALLOWED_TOTAL = 0
+    _ALLOWED_BYTES_TOTAL = 0
 
 
 def _deny(reason: str, message: str, *, host: str = "") -> EgressDenied:
@@ -308,15 +325,53 @@ def vet_addresses(host: str, addresses: Iterable[str], policy: EgressPolicy) -> 
     return tuple(vetted)
 
 
+def _header_values(pairs: Iterable[Tuple[str, str]], name: str) -> List[str]:
+    """Every value for ``name`` in arrival order, case-insensitively."""
+    wanted = name.lower()
+    return [value for key, value in pairs if key.lower() == wanted]
+
+
+class Headers(dict):
+    """Case-insensitive, last-wins mapping that remembers every value.
+
+    ``headers[name]`` is last-wins so existing callers keep working;
+    ``header_values(name)`` is the view that does not lose a duplicate.
+    """
+
+    def __init__(self, pairs: Iterable[Tuple[str, str]] = ()) -> None:
+        super().__init__()
+        kept: List[Tuple[str, str]] = []
+        for key, value in pairs:
+            self[key] = value
+            kept.append((key, value))
+        self.pairs: Tuple[Tuple[str, str], ...] = tuple(kept)
+
+    def __setitem__(self, key: str, value: str) -> None:
+        super().__setitem__(key.lower(), value)
+
+    def __getitem__(self, key: str) -> str:
+        return super().__getitem__(key.lower())
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and super().__contains__(key.lower())
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return super().get(key.lower(), default)
+
+
 @dataclass
 class Response:
     status: int
     headers: Dict[str, str]
     body: bytes
     url: str
+    header_pairs: Tuple[Tuple[str, str], ...] = ()
 
     def read(self) -> bytes:
         return self.body
+
+    def header_values(self, name: str) -> List[str]:
+        return _header_values(self.header_pairs, name)
 
     def json(self) -> Any:
         return json.loads(self.body.decode("utf-8"))
@@ -326,15 +381,18 @@ class Response:
 
 
 class StreamResponse:
-    def __init__(self, connection, response, headers, url, max_bytes, timeout):
+    def __init__(self, connection, response, headers, url, budget, timeout):
         self._connection = connection
         self._response = response
         self.status = response.status
         self.headers = headers
         self.url = url
-        self._max_bytes = max_bytes
+        self._budget = budget
+        self._header_pairs = tuple(getattr(headers, "pairs", tuple(headers.items())))
         self._timeout = timeout
-        self._read = 0
+
+    def header_values(self, name: str) -> List[str]:
+        return _header_values(self._header_pairs, name)
 
     def __iter__(self) -> Iterator[bytes]:
         deadline = time.monotonic() + self._timeout
@@ -348,13 +406,11 @@ class StreamResponse:
             line = self._response.readline()
             if not line:
                 break
-            self._read += len(line)
-            if self._read > self._max_bytes:
+            try:
+                self._budget.charge_body(len(line))
+            except EgressDenied:
                 self.close()
-                raise _deny(
-                    "response_too_large",
-                    "response exceeded {} bytes".format(self._max_bytes),
-                )
+                raise
             yield line
 
     def close(self) -> None:
@@ -393,18 +449,50 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
-def _headers_from(response, policy: EgressPolicy) -> Dict[str, str]:
-    headers: Dict[str, str] = {}
-    total = 0
-    for key, value in response.getheaders():
-        total += len(key) + len(value) + 4
-        if total > policy.max_header_bytes:
+class _CallBudget:
+    """Bytes left for one call; redirect hops share it instead of each getting a cap.
+
+    ``max_bytes``/``max_header_bytes`` were enforced per response, which silently
+    multiplied the real ceiling by the number of hops. The budget is what makes the
+    documented number the enforced one.
+    """
+
+    def __init__(self, policy: EgressPolicy) -> None:
+        self.max_bytes = policy.max_bytes
+        self.max_header_bytes = policy.max_header_bytes
+        self.body = policy.max_bytes
+        self.headers = policy.max_header_bytes
+
+    def charge_body(self, count: int) -> None:
+        global _ALLOWED_BYTES_TOTAL
+        self.body -= count
+        _ALLOWED_BYTES_TOTAL += count
+        if self.body < 0:
+            raise _deny(
+                "response_too_large",
+                "response exceeded the {} byte budget for this call".format(self.max_bytes),
+            )
+
+    def charge_headers(self, count: int) -> None:
+        self.headers -= count
+        if self.headers < 0:
             raise _deny(
                 "headers_too_large",
-                "response headers exceeded {} bytes".format(policy.max_header_bytes),
+                "response headers exceeded the {} byte budget for this call".format(
+                    self.max_header_bytes
+                ),
             )
-        headers[key] = value
-    return headers
+
+
+def _headers_from(
+    response, policy: EgressPolicy, budget: Optional["_CallBudget"] = None
+) -> "Headers":
+    budget = budget if budget is not None else _CallBudget(policy)
+    pairs: List[Tuple[str, str]] = []
+    for key, value in response.getheaders():
+        budget.charge_headers(len(key) + len(value) + 4)
+        pairs.append((key, value))
+    return Headers(pairs)
 
 
 def _request_parts(request: Any) -> Tuple[str, str, Optional[bytes], Dict[str, str]]:
@@ -418,19 +506,29 @@ def _origin(target: Target) -> Tuple[str, str, int]:
     return target.scheme, target.host, target.port
 
 
-def _read_body(response, policy: EgressPolicy, deadline: float) -> bytes:
-    length = response.getheader("Content-Length")
-    if length is not None:
+def _read_body(
+    response,
+    policy: EgressPolicy,
+    budget: "_CallBudget",
+    deadline: float,
+    *,
+    method: str = "GET",
+    status: int = 200,
+) -> bytes:
+    declared = response.getheader("Content-Length")
+    length: Optional[int] = None
+    if declared is not None:
         try:
-            if int(length) > policy.max_bytes:
-                raise _deny(
-                    "response_too_large",
-                    "response Content-Length {} exceeds {} bytes".format(
-                        length, policy.max_bytes
-                    ),
-                )
+            length = int(declared)
         except ValueError:
-            pass
+            length = None
+    if length is not None and length > budget.body:
+        raise _deny(
+            "response_too_large",
+            "response Content-Length {} exceeds the {} byte budget for this call".format(
+                length, budget.max_bytes
+            ),
+        )
     chunks: List[bytes] = []
     total = 0
     while True:
@@ -441,54 +539,85 @@ def _read_body(response, policy: EgressPolicy, deadline: float) -> bytes:
         chunk = response.read(65536)
         if not chunk:
             break
+        budget.charge_body(len(chunk))
         total += len(chunk)
-        if total > policy.max_bytes:
-            raise _deny(
-                "response_too_large", "response exceeded {} bytes".format(policy.max_bytes)
-            )
         chunks.append(chunk)
+    bodiless = method == "HEAD" or status in (204, 304)
+    if length is not None and length >= 0 and total < length and not bodiless:
+        # Without this the declared length is decoration: a short read is
+        # indistinguishable from a complete body. No Content-Length (EOF-delimited
+        # or chunked) keeps the tolerant behaviour on purpose.
+        raise _deny(
+            "incomplete_body",
+            "response body incomplete: Content-Length declared {} bytes, received {}".format(
+                length, total
+            ),
+        )
     return b"".join(chunks)
 
 
-def _single_hop(method, target, headers, body, policy, *, stream):
+def _connect(target: Target, address: str, policy: EgressPolicy) -> http.client.HTTPConnection:
+    if target.scheme == "https":
+        return _PinnedHTTPSConnection(
+            target.host, target.port, address, policy.timeout, ssl.create_default_context()
+        )
+    return _PinnedHTTPConnection(target.host, target.port, address, policy.timeout)
+
+
+def _single_hop(method, target, headers, body, policy, *, stream, budget=None):
+    budget = budget if budget is not None else _CallBudget(policy)
     addresses = _resolve(target.host, target.port)
     vetted = vet_addresses(target.host, addresses, policy)
-    if target.scheme == "https":
-        connection: http.client.HTTPConnection = _PinnedHTTPSConnection(
-            target.host, target.port, vetted[0], policy.timeout, ssl.create_default_context()
-        )
+    # One unreachable address must not fail a reachable host, and the loop walks the
+    # vetted tuple rather than the resolver answer: an address that failed vetting is
+    # never dialled, whatever the addresses before it do.
+    last_error: Optional[BaseException] = None
+    connection: Optional[http.client.HTTPConnection] = None
+    response = None
+    for address in vetted:
+        connection = _connect(target, address, policy)
+        try:
+            connection.putrequest(method, target.path, skip_accept_encoding=True)
+            connection.putheader("Accept-Encoding", "identity")
+            for key, value in headers.items():
+                if key.lower() in ("host", "content-length", "accept-encoding"):
+                    continue
+                connection.putheader(key, value)
+            if body is not None:
+                connection.putheader("Content-Length", str(len(body)))
+            elif method in ("POST", "PUT", "PATCH"):
+                # An empty body still declares itself; servers that require the
+                # header answer 411 to a POST without it.
+                connection.putheader("Content-Length", "0")
+            connection.endheaders(body)
+            response = connection.getresponse()
+            break
+        except EgressDenied:
+            connection.close()
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            connection.close()
+            last_error = exc
+            continue
     else:
-        connection = _PinnedHTTPConnection(target.host, target.port, vetted[0], policy.timeout)
-    try:
-        connection.putrequest(method, target.path, skip_accept_encoding=True)
-        connection.putheader("Accept-Encoding", "identity")
-        for key, value in headers.items():
-            if key.lower() in ("host", "content-length", "accept-encoding"):
-                continue
-            connection.putheader(key, value)
-        if body is not None:
-            connection.putheader("Content-Length", str(len(body)))
-        connection.endheaders(body)
-        response = connection.getresponse()
-    except EgressDenied:
-        connection.close()
-        raise
-    except (OSError, http.client.HTTPException) as exc:
-        connection.close()
         raise _deny(
-            "connect_failed", "request to {} failed: {}".format(target.host, exc), host=target.host
+            "connect_failed",
+            "request to {} failed on every vetted address: {}".format(target.host, last_error),
+            host=target.host,
         )
     handed_off = False
     try:
-        response_headers = _headers_from(response, policy)
+        response_headers = _headers_from(response, policy, budget)
         location = response_headers.get("Location") or response_headers.get("location") or ""
         if stream:
             handed = StreamResponse(connection, response, response_headers, target.url,
-                                    policy.max_bytes, policy.timeout)
+                                    budget, policy.timeout)
             handed_off = True
             return handed, response_headers, response.status, location
         deadline = time.monotonic() + policy.timeout
-        payload = _read_body(response, policy, deadline)
+        payload = _read_body(
+            response, policy, budget, deadline, method=method, status=response.status
+        )
     except EgressDenied:
         raise
     except (OSError, http.client.HTTPException) as exc:
@@ -505,7 +634,8 @@ def _single_hop(method, target, headers, body, policy, *, stream):
         if not handed_off:
             response.close()
             connection.close()
-    return (Response(response.status, response_headers, payload, target.url),
+    pairs = tuple(getattr(response_headers, "pairs", tuple(response_headers.items())))
+    return (Response(response.status, response_headers, payload, target.url, pairs),
             response_headers, response.status, location)
 
 
@@ -518,10 +648,11 @@ def open(request, *, timeout=None, policy=None, stream=False):
     method, url, body, headers = _request_parts(request)
     target = parse_url(url, active)
     origin = _origin(target)
+    budget = _CallBudget(active)
     hops = 0
     while True:
         response, response_headers, status, location = _single_hop(
-            method, target, headers, body, active, stream=stream
+            method, target, headers, body, active, stream=stream, budget=budget
         )
         _ALLOWED_TOTAL += 1
         if status >= 400:

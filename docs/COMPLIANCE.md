@@ -26,8 +26,11 @@ hosted multi-tenant isolation.
   private and IPv4 loopback targets need `net.allow_private=1` or a
   `net.allow_hosts` entry, while link-local targets and `::1` are refused as
   `blocked_address` regardless of either. Carrier-grade NAT (`100.64.0.0/10`)
-  and the cloud metadata address stay denied regardless of that flag. Direct
-  `urlopen` call sites still to be migrated are tracked in `#142 (c)`.
+  and the cloud metadata address stay denied regardless of that flag. Body and
+  header caps are per call rather than per hop, so redirects cannot raise the
+  ceiling; a body shorter than its declared `Content-Length` is denied as
+  `incomplete_body` instead of being returned as if complete. Direct `urlopen`
+  call sites still to be migrated are tracked in `#142 (c)`.
 - Model egress can be disabled with `dt config set model.egress local_only`.
 - Webhooks require per-source HMAC secrets and a timestamp replay window.
 

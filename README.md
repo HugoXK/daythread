@@ -429,7 +429,11 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
 - **Network egress**: calls made through `daythread.net` use one guard whose address
   policy is deny-by-default; `net.allow_private=1` / `net.allow_hosts` are the explicit
   opt-in for LAN connectors, and link-local metadata (`169.254.169.254`) and
-  carrier-grade NAT (`100.64.0.0/10`) stay denied even then. The remaining direct
+  carrier-grade NAT (`100.64.0.0/10`) stay denied even then. `net.max_bytes` and
+  `net.max_header_bytes` are budgets for **one call**, shared by every redirect hop
+  (8 MiB and 64 KiB by default), so a call cannot multiply its allowance by
+  redirecting; `net.max_redirects` bounds the hops and both vetted addresses of a
+  host are tried in turn when one refuses the connection. The remaining direct
   `urlopen` call sites (`models.py`, `oauth.py`, `sync.py`, `connectors.py`) are
   migrated to the guard in `#142 (c)`; until that lands this bullet describes the
   guard, not every call in the tree.
