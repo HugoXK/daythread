@@ -121,6 +121,12 @@ rejected; ASCII entries are stored verbatim, without IDNA validation.
 `net.allowlist_add` / `net.allowlist_rm` audit row each, with the stored
 pattern, so an egress-policy change leaves a trace.
 
+Each entry is one hostname or `*.suffix` pattern. The setting is stored
+comma-joined, and every read splits on that comma, but the comma is not a
+separator you may type: `dt net allowlist add 'a,b.example'` is refused, because
+storing it would grant `a` and `b.example` at once and `rm 'a,b.example'` could
+then no longer remove the entry it added.
+
 Two independent gates apply to `http://` targets. The plaintext gate asks
 whether **any resolved answer** is public: if one is, `net.allow_http=1` is the
 only waiver, and neither `net.allow_hosts` nor `net.allow_private` turns it off

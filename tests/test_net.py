@@ -914,6 +914,32 @@ class CliNetTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("allowlist entries", out + err)
 
+    def test_allowlist_rejects_a_comma_in_one_entry(self):
+        # `net.allow_hosts` is comma-joined on write and split on every read,
+        # so a comma typed into one entry silently becomes two grants:
+        # `add 'a,b.example'` stored `a` and `b.example`, and `rm 'a,b.example'`
+        # then removed nothing while exiting 0. A comma is not legal in a
+        # hostname (RFC 1123), so it is refused on write with the same rc and
+        # message a space already produces.
+        code, out, err = self.run_cli("net", "allowlist", "add", "a,b.example")
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            err.strip(),
+            "error: allowlist entries are hostnames or *.suffix patterns, "
+            "got 'a,b.example'",
+        )
+        self.assertNotIn("Traceback (most recent call last)", out + err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertEqual(code, 0)
+        self.assertIn("no allowlisted hosts", out)
+
+    def test_allowlist_rm_rejects_a_comma_instead_of_silently_removing_nothing(self):
+        # The comma form is not an entry, so `rm` used to exit 0 having
+        # removed nothing. It now fails the same way `add` does.
+        code, _, err = self.run_cli("net", "allowlist", "rm", "a,b.example")
+        self.assertEqual(code, 1)
+        self.assertIn("allowlist entries are hostnames or *.suffix patterns", err)
+
     def test_allowlist_json_is_advertised_on_parent_add_and_rm(self):
         # Documented `--json` must work on the whole `allowlist` surface, not
         # only `ls`: the parent form lists, and add/rm report the new state.

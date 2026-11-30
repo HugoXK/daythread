@@ -1671,7 +1671,7 @@ def _net(args: argparse.Namespace, conn) -> None:
         raw_host = args.host.strip().rstrip(".")
         candidate = raw_host[2:] if raw_host.startswith("*.") else raw_host
         if not candidate or candidate.startswith("*") or any(
-            item in raw_host for item in (" ", "/", ":", "?")
+            item in raw_host for item in (" ", "/", ":", "?", ",")
         ):
             raise ValidationError(
                 "allowlist entries are hostnames or *.suffix patterns, got {!r}".format(
