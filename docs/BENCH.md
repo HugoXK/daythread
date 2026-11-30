@@ -20,6 +20,15 @@ python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 
 - **A missing baseline fails closed on a release base branch** (`main`, `master`,
   `release/*`, or an unknown branch) and only warns on a feature base. The PR's base branch
   is what counts, not the PR head.
+- **A provenance mismatch is a warning on a feature base and fail-closed on a release base.**
+  The committed baselines were recorded on a laptop, so a CI runner differs in Python patch
+  version, CPU count and CPU model. On a feature base the job prints both environments, names
+  the mismatched fields and passes, because the alternative is a gate that is red on every PR
+  the day it lands. **Green does not mean same-host**: the absolute SLO still blocks, and the
+  relative delta is measured against a baseline from another machine, so read it as a smoke
+  signal, not as a like-for-like comparison. A release base keeps the old rule and fails
+  closed on any mismatch. Recording a CI baseline on `main` is a separate change; until it
+  lands, treat a green bench-gate as "SLO held, not the same hardware".
 - **The guard probes run in CI**: before any suite, three scenario processes try to read
   `/etc/passwd`, open a socket, and write into the repository; all three must be refused by
   `BenchGuardError`. `HOME` is replaced with a temp directory for the whole run, so the
@@ -27,6 +36,10 @@ python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 
 
 The raw JSON for each suite is uploaded as the `bench-gate` artifact, and
 `bench-gate.json` records the probes, the return codes and the verdict.
+
+The job's exit code is part of the contract: `0` when every suite passed, `1` when a suite
+failed (SLO breach, failing scenario, refused guard probe, malformed baseline), `2` when a
+suite was **blocked** because its baseline is missing on a release base branch.
 
 ## Adding a scenario
 

@@ -3,7 +3,8 @@
 Runs the exact command a laptop runs (``python3 -m daythread --json bench --suite <suite>
 --repeat 7 --warmup 2 --seed 0 --baseline``), parses its JSON, renders the PR summary and
 decides the job's exit code: SLO breaches block, relative deltas stay advisory, a missing
-baseline fails closed on a release base branch. Three guard probes prove in the CI path
+baseline fails closed on a release base branch, and a baseline recorded on another machine is
+a named warning on a feature base (a release base still fails closed). Three guard probes prove in the CI path
 that a scenario cannot reach the network, read outside its temp home, or write outside it,
 and ``HOME`` is replaced with a temp directory so the runner's real home is never read.
 """
@@ -53,15 +54,32 @@ def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
     return REPRODUCE.format(suite=suite, repeat=repeat, warmup=warmup, seed=seed)
 
 
-def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]]) -> bool:
-    return returncode == 0 and bool((verdict or {}).get("pass", True))
+def suite_passed(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
+                 stderr: str = "") -> bool:
+    """SLO breaches block everywhere; a provenance mismatch is advisory on a feature base.
+
+    The CLI aborts with the provenance error before it reaches the SLO check, so ``blocking``
+    in the verdict decides a breach, not the exit code. A scenario failure aborts before the
+    gate at all, which is why its message is checked separately.
+    """
+    verdict = verdict or {}
+    if verdict.get("blocking"):
+        return False
+    if verdict.get("mismatches"):
+        if is_release_branch(branch):
+            return False
+        return "bench suite failed" not in stderr
+    return returncode == 0 and bool(verdict.get("pass", True))
 
 
 def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
     if not baseline:
         return "no baseline: the gate could not run for this suite"
-    relative = baseline["thresholds"]["relative_delta"]
-    slo = baseline["thresholds"].get("slo") or {}
+    thresholds = baseline.get("thresholds") or {}
+    relative = thresholds.get("relative_delta") or {}
+    if not isinstance(relative, dict) or not relative:
+        return "baseline has no `thresholds.relative_delta`: the gate cannot judge this suite"
+    slo = thresholds.get("slo") or {}
     parts = ["relative_delta " + ", ".join(
         "{} {:.0%}".format(name, float(value)) for name, value in sorted(relative.items()))]
     if slo:
@@ -72,7 +90,7 @@ def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
 
 def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
                  baseline: Optional[Dict[str, Any]], reproduce_command: str,
-                 stderr: str = "") -> str:
+                 stderr: str = "", branch: str = "") -> str:
     """Markdown for one suite: baseline, current, delta, threshold, verdict, command."""
     lines = ["### bench · {}".format(suite), ""]
     checks = (verdict or {}).get("checks") or []
@@ -88,7 +106,8 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
     blocking = [item["metric"] for item in checks if item["verdict"] == "slo_breach"]
     warnings = (verdict or {}).get("warnings") or []
     mismatches = (verdict or {}).get("mismatches") or []
-    if suite_passed(returncode, verdict):
+    provenance_warns = bool(mismatches) and not is_release_branch(branch)
+    if suite_passed(returncode, verdict, branch, stderr):
         lines.append("Verdict: **PASS**" + (
             " (advisory relative-delta in {})".format(", ".join(warnings)) if warnings else ""))
     else:
@@ -101,6 +120,14 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
             reasons.append(stderr.strip().splitlines()[-1] if stderr.strip()
                            else "gate exited {}".format(returncode))
         lines.append("Verdict: **FAIL** ({})".format("; ".join(reasons)))
+    if provenance_warns:
+        lines.extend([
+            "",
+            "Provenance: **warning** — the baseline was recorded on another machine "
+            "({}); advisory on feature branch `{}`, while a release base still fails "
+            "closed. Green here does **not** mean same-host; see `docs/BENCH.md`.".format(
+                "; ".join(mismatches), branch or "<unknown>"),
+        ])
     lines.append("")
     lines.append("Reproduce: `{}`".format(reproduce_command))
     return "\n".join(lines)
@@ -126,23 +153,32 @@ def run_cli(suite: str, repeat: int, warmup: int, seed: int, cwd: Optional[Path]
 
 
 def guard_probes(runner: Callable[..., Dict[str, Any]], tmp_root: Path,
-                 suite: str = "safety") -> List[Dict[str, Any]]:
-    """Prove the scenario guard is live here: each probe must be refused by name."""
+                 suite: str = "safety", real_home: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Prove the scenario guard is live here: each probe must be refused by name.
+
+    ``in_temp_root`` means the scenario's home is under ``tmp_root`` and is neither inside
+    the checkout nor inside the runner's real home — passing ``tmp_root`` and ``real_home``
+    is what makes that assertion able to fail for the reason it advertises.
+    """
     from daythread import bench  # noqa: PLC0415 - only main() and this helper run suites
 
     scenario = bench.load_scenarios(suite)[0]
-    temp_root = Path(tempfile.gettempdir()).resolve()
+    temp_root = Path(tmp_root).resolve()
+    real = Path(real_home).resolve() if real_home is not None else None
     results: List[Dict[str, Any]] = []
     for probe in PROBES:
         record = runner(scenario, probe=probe)
         error = str(record.get("error") or "")
         home = Path(str(record.get("home") or ".")).resolve()
+        outside_repo = home != REPO_ROOT and REPO_ROOT not in home.parents
+        outside_real_home = real is None or (home != real and real not in home.parents)
         in_temp = (home == temp_root or temp_root in home.parents) and (
-            REPO_ROOT not in home.parents)
+            outside_repo and outside_real_home)
         results.append({
             "probe": probe,
             "refused": bool(record.get("pass") is False and error.startswith("BenchGuardError")),
             "error": error,
+            "home": str(home),
             "in_temp_root": bool(in_temp),
         })
     return results
@@ -166,15 +202,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     suites = args.suite or list(SUITES)
     branch = args.branch or os.environ.get("GITHUB_BASE_REF", "")
+    real_home = Path(os.path.expanduser("~")).resolve()
     tmp_home = Path(tempfile.mkdtemp(prefix="bench-gate-home-"))
     os.environ["HOME"] = str(tmp_home)
 
     out = Path(args.out)
-    probes = guard_probes(bench.run_scenario, tmp_home)
+    probes = guard_probes(bench.run_scenario, Path(tempfile.gettempdir()).resolve(),
+                          real_home=real_home)
     sections: List[str] = ["## Bench gate", "",
                            "HOME replaced with `{}` for the run.".format(tmp_home), ""]
     payload: Dict[str, Any] = {"probes": probes, "suites": {}, "home": str(tmp_home),
-                               "branch": branch}
+                               "real_home": str(real_home), "branch": branch}
     failed = False
     blocked = False
     for suite in suites:
@@ -187,15 +225,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "Verdict: **FAIL CLOSED** ({})".format(decision["message"]), ""])
             payload["suites"][suite] = {"missing_baseline": decision, "pass": False}
             continue
-        baseline = json.loads(path.read_text(encoding="utf-8")) if exists else None
+        baseline: Optional[Dict[str, Any]] = None
+        if exists:
+            try:
+                baseline = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                sections.extend(["### bench · {}".format(suite), "",
+                                 "Verdict: **FAIL** (malformed baseline: {})".format(exc), ""])
+                payload["suites"][suite] = {"malformed_baseline": str(exc), "pass": False}
+                failed = True
+                continue
+            if not (baseline.get("thresholds") or {}).get("relative_delta"):
+                sections.extend([
+                    "### bench · {}".format(suite), "",
+                    "Verdict: **FAIL** (malformed baseline: no `thresholds.relative_delta`)", ""])
+                payload["suites"][suite] = {"malformed_baseline": "missing thresholds.relative_delta",
+                                            "pass": False}
+                failed = True
+                continue
         result = run_cli(suite, args.repeat, args.warmup, args.seed)
         summary = result["summary"] if isinstance(result["summary"], dict) else {}
         verdict = summary.get("gate")
-        passed = suite_passed(result["returncode"], verdict)
+        passed = suite_passed(result["returncode"], verdict, branch, result["stderr"])
         failed = failed or not passed
         command = reproduce(suite, args.repeat, args.warmup, args.seed)
         sections.append(render_suite(suite, result["returncode"], verdict, baseline,
-                                     command, result["stderr"]))
+                                     command, result["stderr"], branch=branch))
         if not exists:
             sections.extend(["", "Note: {} — the gate could not run for this suite.".format(
                 decision["message"])])
@@ -213,7 +268,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         + ["- `{}`: {}".format(item["probe"], item["error"] or "ALLOWED")
                            for item in probes]
                         + ["- `{}`: home `{}` is outside the temp root".format(
-                            item["probe"], item["error"]) for item in probes
+                            item["probe"], item.get("home") or "<unreported>") for item in probes
                             if not item["in_temp_root"]] + [""])
     payload["pass"] = not failed and not blocked
     _write_json(out / "bench-gate.json", payload)

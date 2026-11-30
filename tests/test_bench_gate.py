@@ -28,6 +28,50 @@ BASELINE = {"thresholds": {
     "slo": {"error_rate": 0.0, "p95_ms": 2000.0}}}
 
 
+class MalformedBaselineTest(unittest.TestCase):
+    def test_threshold_text_names_a_baseline_without_relative_delta(self):
+        text = bench_gate._threshold_text({"thresholds": {}})
+        self.assertIn("cannot judge", text)
+        self.assertIn("relative_delta", text)
+
+    def test_threshold_text_keeps_the_normal_case(self):
+        self.assertIn("relative_delta p50_ms 10%", bench_gate._threshold_text(BASELINE))
+
+
+class ProvenanceRuleTest(unittest.TestCase):
+    def _mismatched(self, *fields):
+        verdict = _verdict(passed=False)
+        verdict["mismatches"] = list(fields) or [
+            "environment.python (run 3.12.16, baseline 3.12.3)"]
+        return verdict
+
+    def test_provenance_mismatch_warns_on_a_feature_base(self):
+        verdict = self._mismatched()
+        self.assertTrue(bench_gate.suite_passed(1, verdict, "daythread/141-bench-d", ""))
+
+    def test_provenance_mismatch_still_fails_closed_on_a_release_base(self):
+        verdict = self._mismatched()
+        self.assertFalse(bench_gate.suite_passed(1, verdict, "main", ""))
+
+    def test_a_failing_suite_is_not_masked_by_a_provenance_warning(self):
+        verdict = self._mismatched()
+        self.assertFalse(bench_gate.suite_passed(
+            1, verdict, "daythread/141-bench-d", "error: bench suite failed: memory/load"))
+
+    def test_render_names_both_environments_and_says_green_is_not_same_host(self):
+        verdict = self._mismatched(
+            "environment.cpu_count (run 4, baseline 16)",
+            "environment.python (run 3.12.16, baseline 3.12.3)")
+        text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "repro", "",
+                                       branch="daythread/141-bench-d")
+        self.assertIn("PASS", text)
+        self.assertIn("Provenance: **warning**", text)
+        self.assertIn("run 4, baseline 16", text)
+        self.assertIn("run 3.12.16, baseline 3.12.3", text)
+        self.assertIn("does **not** mean same-host", text)
+        self.assertNotIn("Verdict: **FAIL**", text)
+
+
 class BranchRuleTest(unittest.TestCase):
     def test_release_branches_and_unknown_fail_closed(self):
         for name in ("main", "master", "release/0.25", ""):
@@ -107,8 +151,8 @@ class GuardProbeTest(unittest.TestCase):
     def test_every_probe_is_refused_by_the_scenario_guard(self):
         from daythread import bench
 
-        tmp = Path(tempfile.mkdtemp(prefix="bench-gate-test-"))
-        probes = bench_gate.guard_probes(bench.run_scenario, tmp)
+        probes = bench_gate.guard_probes(bench.run_scenario,
+                                         Path(tempfile.gettempdir()).resolve())
         self.assertEqual([item["probe"] for item in probes], list(bench_gate.PROBES))
         for item in probes:
             self.assertTrue(item["refused"], item)
