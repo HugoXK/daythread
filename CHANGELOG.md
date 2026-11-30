@@ -17,6 +17,19 @@
   Destructive batches snapshot to `backups/pre-migrate-*.db` (created `0600`
   before the copy). Concurrent migrators serialize, apply each version once,
   and each process reports only the versions it wrote.
+- New `dt net check <url>` and `dt net allowlist ls|add|rm`: resolve and
+  classify a URL against the egress policy without sending a request, and edit
+  `net.allow_hosts`. `--json` works on `ls`, `add` and `rm`. Allowlist entries
+  are stored in punycode form, so `bücher.example` is saved as
+  `xn--bcher-kva.example` and matches the host a request carries. Non-ASCII
+  entries are validated and punycoded, invalid non-ASCII IDNA is rejected, and
+  ASCII entries are stored verbatim. `add`/`rm` write
+  `net.allowlist_add`/`net.allowlist_rm`
+  audit rows, and denials are audited as `net.denied`.
+- **Breaking (unreleased `dt net check --json`)**: the payload field `ok` is
+  now `allowed`. It reports policy agreement, not "the URL is fine"; the
+  previous name was wrong and the command is unreleased, so no shipped script
+  is affected.
 
 ## 0.24.0 — brand and UI redesign
 

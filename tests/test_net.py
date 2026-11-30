@@ -142,6 +142,7 @@ class PlaintextGateTest(unittest.TestCase):
     """
 
     GLOBAL = ["93.184.216.34"]
+    MIXED = ["93.184.216.34", "127.0.0.1"]
 
     def test_allowlisted_public_host_is_still_denied_plaintext(self):
         policy = net.EgressPolicy(allow_hosts=frozenset({"example.com"}))
@@ -182,6 +183,45 @@ class PlaintextGateTest(unittest.TestCase):
                 net.open("http://example.com/", policy=policy)
         self.assertEqual(raised.exception.reason, "plaintext_http")
         connect.assert_not_called()
+
+    def test_mixed_answers_deny_plaintext_on_check_url(self):
+        # One private answer must not switch the gate off for the whole host:
+        # vet_addresses vets every answer, so the transport verdict must too.
+        for policy in (
+            net.EgressPolicy(allow_hosts=frozenset({"mixed.example"})),
+            net.EgressPolicy(allow_private=True),
+        ):
+            with mock.patch("daythread.net._resolve", return_value=self.MIXED):
+                with self.assertRaises(EgressDenied) as raised:
+                    net.check_url("http://mixed.example/", policy)
+            self.assertEqual(raised.exception.reason, "plaintext_http")
+            self.assertEqual(raised.exception.host, "mixed.example")
+
+    def test_mixed_answers_deny_plaintext_on_open_path_without_dialling(self):
+        policy = net.EgressPolicy(allow_private=True)
+        with mock.patch("daythread.net._resolve", return_value=self.MIXED), \
+                mock.patch("daythread.net._connect") as connect:
+            with self.assertRaises(EgressDenied) as raised:
+                net.open("http://mixed.example/", policy=policy)
+        self.assertEqual(raised.exception.reason, "plaintext_http")
+        connect.assert_not_called()
+
+    def test_private_only_answers_still_dial_under_allow_private(self):
+        # Non-regression for the tighten: a host with no global answer stays
+        # governed by the destination control, not the transport one.
+        policy = net.EgressPolicy(allow_private=True)
+        with mock.patch("daythread.net._resolve", return_value=["127.0.0.1"]), \
+                mock.patch("daythread.net._connect", side_effect=RuntimeError("vetted")):
+            with self.assertRaises(RuntimeError) as raised:
+                net.open("http://127.0.0.1:8080/", policy=policy)
+        self.assertEqual(str(raised.exception), "vetted")
+
+    def test_mixed_answers_still_open_with_allow_http(self):
+        # allow_http is the transport waiver, so it waives a mixed set too.
+        policy = net.EgressPolicy(allow_private=True, allow_http=True)
+        with mock.patch("daythread.net._resolve", return_value=self.MIXED):
+            payload = net.check_url("http://mixed.example/", policy)
+        self.assertEqual(payload["addresses"], self.MIXED)
 
     def test_open_path_still_dials_with_allow_http(self):
         policy = net.EgressPolicy(allow_hosts=frozenset({"example.com"}), allow_http=True)
@@ -873,6 +913,124 @@ class CliNetTest(unittest.TestCase):
         code, out, err = self.run_cli("net", "allowlist", "add", "https://example.com/x")
         self.assertEqual(code, 1)
         self.assertIn("allowlist entries", out + err)
+
+    def test_allowlist_json_is_advertised_on_parent_add_and_rm(self):
+        # Documented `--json` must work on the whole `allowlist` surface, not
+        # only `ls`: the parent form lists, and add/rm report the new state.
+        code, out, err = self.run_cli("net", "allowlist", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+
+        code, out, err = self.run_cli(
+            "net", "allowlist", "add", "*.internal.example", "--json"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("*.internal.example", json.loads(out))
+
+        code, out, err = self.run_cli(
+            "net", "allowlist", "rm", "*.internal.example", "--json"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+
+    def test_non_ascii_allowlist_entry_matches_the_punycode_host(self):
+        # `bücher.example` is decoded to `xn--bcher-kva.example` before the
+        # guard sees a request, so a raw-string allowlist entry never matches.
+        # Normalise the entry on the way in, and both sides of the comparison.
+        code, _, err = self.run_cli("net", "allowlist", "add", "bücher.example")
+        self.assertEqual(code, 0, err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertIn("xn--bcher-kva.example", out)
+
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, err = self.run_cli(
+                "net", "check", "https://bücher.example/", "--json"
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["allowlisted"])
+
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, err = self.run_cli(
+                "net", "check", "https://xn--bcher-kva.example/", "--json"
+            )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["allowlisted"])
+
+    def test_non_ascii_invalid_allowlist_entry_is_rejected(self):
+        # The docs promise rejection for a non-ASCII entry that cannot be
+        # punycoded, and only for that: an entry that is rejected must not be
+        # left behind in the "accepted but never matches" state.
+        code, out, err = self.run_cli("net", "allowlist", "add", "bücher..example")
+        self.assertNotEqual(code, 0)
+        self.assertIn("not valid IDNA", out + err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "no allowlisted hosts")
+
+    def test_legacy_invalid_entry_can_still_be_removed(self):
+        # An entry written before normalisation existed, and which cannot be
+        # normalised, must stay removable: `rm` is the only in-band way to drop
+        # it, so refusing it would strand the row in the setting.
+        code, _, err = self.run_cli(
+            "config", "set", "net.allow_hosts", "bücher..example"
+        )
+        self.assertEqual(code, 0, err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertEqual(code, 0)
+        self.assertIn("bücher..example", out)
+
+        code, _, err = self.run_cli("net", "allowlist", "rm", "bücher..example")
+        self.assertEqual(code, 0, err)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertEqual(out.strip(), "no allowlisted hosts")
+
+        conn = db.connect(self.home / "daythread.db")
+        try:
+            rows = conn.execute(
+                "SELECT actor, target FROM audit WHERE action = 'net.allowlist_rm'"
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(
+            [(row["actor"], row["target"]) for row in rows],
+            [("user", "bücher..example")],
+        )
+
+    def test_allowlist_edits_are_audited(self):
+        code, _, err = self.run_cli("net", "allowlist", "add", "*.internal.example")
+        self.assertEqual(code, 0, err)
+        code, _, err = self.run_cli("net", "allowlist", "rm", "*.internal.example")
+        self.assertEqual(code, 0, err)
+        conn = db.connect(self.home / "daythread.db")
+        try:
+            rows = conn.execute(
+                "SELECT actor, action, target FROM audit "
+                "WHERE action IN ('net.allowlist_add', 'net.allowlist_rm') "
+                "ORDER BY ts"
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(
+            [(row["action"], row["target"]) for row in rows],
+            [
+                ("net.allowlist_add", "*.internal.example"),
+                ("net.allowlist_rm", "*.internal.example"),
+            ],
+        )
+        self.assertTrue(all(row["actor"] for row in rows))
+
+    def test_check_json_names_policy_agreement_as_allowed(self):
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, _ = self.run_cli("net", "check", "https://example.com/", "--json")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["allowed"])
+        self.assertNotIn("ok", payload)
+
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, _ = self.run_cli("net", "check", "https://example.com/")
+        self.assertEqual(code, 0)
+        self.assertIn("allowed:", out)
 
 if __name__ == "__main__":
     unittest.main()

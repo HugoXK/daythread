@@ -8,12 +8,12 @@
 | Command | Purpose |
 |---|---|
 | `dt init` / `migrate` / `doctor` | initialize, migrate, inspect local state |
-| `dt db status|verify|migrate` | schema registry, drift checks, dry-run |
-| `dt net check <url>` / `net allowlist ls|add|rm` | egress policy check and allowlist |
+| `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
+| `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--evening]` | morning / evening brief |
 | `dt ask <text> [--stream]` | model gateway (local echo by default) |
-| `dt model list|usage` | model config and usage |
+| `dt model list\|usage` | model config and usage |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 
@@ -98,23 +98,35 @@ All HTTP(S) in Daythread goes through `daythread/net.py`; direct
 deny-by-default:
 
 ```bash
-dt net check https://api.example.com/          # resolve + classify, no request
+dt net check https://api.example.com/          # resolve + classify, no request sent
 dt net check http://127.0.0.1:11434/           # plaintext to loopback: needs allow_private or an allowlist entry
-dt net allowlist ls
+dt net allowlist ls                            # --json on ls, add and rm
 dt net allowlist add '*.internal.example'
 dt net allowlist add git.internal.example
+dt net allowlist add 'bücher.example'          # stored as xn--bcher-kva.example
 dt net allowlist rm '*.internal.example'
 ```
 
-`dt net check` classifies the URL as given: it does not follow redirects, so a
-target that redirects to a private address reports `ok` here and is refused at
-request time, where every hop is re-validated.
+`dt net check` classifies the URL as given: it sends no request and does not
+follow redirects, so a target that redirects to a private address reports
+`allowed: true` here and is refused at request time, where every hop is
+re-validated. A blocked check is not a request, but it is audited: denials are
+written as `net.denied` audit rows even though nothing left the machine.
+
+Allowlist entries are stored in the punycode form a request carries, so a
+non-ASCII entry (`bücher.example`) is saved as `xn--bcher-kva.example` and
+matches the host the guard sees. A non-ASCII entry that is not valid IDNA is
+rejected; ASCII entries are stored verbatim, without IDNA validation.
+`net allowlist add` and `rm` write one
+`net.allowlist_add` / `net.allowlist_rm` audit row each, with the stored
+pattern, so an egress-policy change leaves a trace.
 
 Two independent gates apply to `http://` targets. The plaintext gate asks
-whether the **resolved answers** are public: if they are, `net.allow_http=1` is
-the only waiver, and neither `net.allow_hosts` nor `net.allow_private` turns it
-off — those are destination controls, not transport controls. A private or
-loopback target instead needs `net.allow_private=1` or an allowlist entry that
+whether **any resolved answer** is public: if one is, `net.allow_http=1` is the
+only waiver, and neither `net.allow_hosts` nor `net.allow_private` turns it off
+— those are destination controls, not transport controls, and the request goes
+to whichever answer is dialled first. A private or loopback target (one with no
+public answer) instead needs `net.allow_private=1` or an allowlist entry that
 matches it, exactly as before.
 
 Settings:
@@ -139,7 +151,7 @@ origin change, and denials appear as `net.denied` audit rows plus
 
 | Command | Purpose |
 |---|---|
-| `dt fact add|list|show|edit|rm|search` | structured facts |
+| `dt fact add\|list\|show\|edit\|rm\|search` | structured facts |
 | `dt fact extract <text> [--apply]` | deterministic extraction |
 | `dt fact history <id>` / `conflicts` / `import <file>` | audit and import |
 | `dt privacy export --subject <id> [--out file]` | DSAR export |

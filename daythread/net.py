@@ -212,9 +212,38 @@ def _redact_url(url: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
+def _canonical_host_part(text: str) -> str:
+    """Lower-case and IDNA-encode a host or a wildcard-pattern body.
+
+    Every host that reaches the guard has already been punycode-encoded by
+    :func:`_normalize_host`, so comparing a raw Unicode allowlist entry against
+    it can never match. Both sides go through this helper instead.
+    """
+    text = text.strip().lower().rstrip(".")
+    if not text or text.isascii():
+        return text
+    return text.encode("idna").decode("ascii").lower()
+
+
+def normalize_allowlist_entry(entry: str) -> str:
+    """Canonical form stored for an allowlist entry.
+
+    Non-ASCII entries are punycode-encoded, because that is the form every
+    request carries; storing the raw Unicode string accepts an entry that can
+    never match. Raises ``UnicodeError`` for an entry that is not valid IDNA.
+    """
+    entry = entry.strip().lower().rstrip(".")
+    if entry.startswith("*."):
+        return "*." + _canonical_host_part(entry[2:])
+    return _canonical_host_part(entry)
+
+
 def _host_matches(host: str, pattern: str) -> bool:
-    host = host.lower().rstrip(".")
-    pattern = pattern.lower().rstrip(".")
+    try:
+        host = _canonical_host_part(host)
+        pattern = _canonical_host_part(pattern)
+    except UnicodeError:
+        return False
     if pattern.startswith("*."):
         suffix = pattern[1:]  # keep the leading dot
         return host.endswith(suffix) and host != suffix.lstrip(".")
@@ -326,19 +355,21 @@ def _private_blocked(address) -> bool:
 
 def _refuse_public_plaintext(target: Target, vetted: Iterable[str],
                              policy: EgressPolicy) -> None:
-    """Deny plaintext once the resolved answers are known to be global.
+    """Deny plaintext as soon as any resolved answer is global.
 
     ``parse_url`` asks ``permits_private(host)`` as a fast path, and a hostname
     has no address class at that point: the allowlist (and ``allow_private``)
     is a destination control, so it must not be able to waive the transport
     control for a host whose answers are public. The verdict therefore needs
-    the vetted set; ``net.allow_http`` stays the only plaintext waiver for
-    public answers, while private/loopback targets stay governed by
+    the vetted set and must test every answer: ``_single_hop`` dials the vetted
+    tuple in resolver order, so one global answer is enough to put a cleartext
+    request on the wire. ``net.allow_http`` stays the only plaintext waiver for
+    public answers, while a host with no global answer stays governed by
     ``permits_private`` exactly as before.
     """
     if target.scheme != "http" or policy.allow_http:
         return
-    if all(_is_global_address(address) for address in vetted):
+    if any(_is_global_address(address) for address in vetted):
         raise _deny(
             "plaintext_http",
             "plaintext HTTP is disabled for public hosts; use https or set net.allow_http=1",
@@ -355,13 +386,19 @@ def _is_global_address(address: str) -> bool:
 
 
 def check_url(url: str, policy: Optional[EgressPolicy] = None) -> Dict[str, Any]:
-    """Resolve and classify a URL without opening a connection (CLI helper)."""
+    """Resolve and classify a URL without opening a connection (CLI helper).
+
+    ``allowed`` reports *policy* agreement for this URL: the target is not
+    denied by scheme, plaintext or address class. It is not a statement that a
+    request would succeed — the name is deliberate, ``ok`` read as "the URL is
+    fine".
+    """
     active = policy or current_policy()
     target = parse_url(url, active)
     vetted = vet_addresses(target.host, _resolve(target.host, target.port), active)
     _refuse_public_plaintext(target, vetted, active)
     return {
-        "ok": True,
+        "allowed": True,
         "url": _redact_url(url),
         "scheme": target.scheme,
         "host": target.host,
