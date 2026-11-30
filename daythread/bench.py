@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import memory, proactivity, receipt, runtime
 from .db import connect, init_db
@@ -549,6 +549,7 @@ RELATIVE_METRICS = ("p50_ms", "p95_ms", "p99_ms")
 RELEASE_BRANCHES = ("main", "master")
 PROVENANCE_FIELDS = ("seed", "repeat", "warmup")
 ENVIRONMENT_FIELDS = ("python", "platform", "cpu_count", "cpu_model")
+IDLE_LOAD_THRESHOLD = 2.0
 
 
 class BenchBaselineError(BenchScenarioError):
@@ -652,20 +653,46 @@ def tree_is_clean(root: Path) -> bool:
     return code == 0 and not output
 
 
-def require_update_allowed(explicit: bool, root: Path) -> None:
+def require_idle_host(
+        load_reader: Optional[Callable[[], Tuple[float, float, float]]] = None) -> None:
+    """Refuse to record a baseline while the host is already busy.
+
+    A timing baseline is a property of (code, host state); the provenance block
+    records the host's identity, not its state. The threshold is absolute rather
+    than proportional to the core count: 3.2 on 16 cores is 12% of the machine but
+    about 140% of the single thread a timing number is sensitive to.
+    """
+    reader = load_reader if load_reader is not None else getattr(os, "getloadavg", None)
+    try:
+        values = reader() if reader is not None else None
+        one_minute = float(values[0]) if values else None
+    except (OSError, AttributeError, TypeError, ValueError, IndexError, KeyError):
+        one_minute = None
+    if one_minute is None or not math.isfinite(one_minute):
+        raise BenchBaselineError(
+            "baseline update refused: cannot read load average on this platform, "
+            "so the host's state cannot be verified")
+    if one_minute > IDLE_LOAD_THRESHOLD:
+        raise BenchBaselineError(
+            "baseline update refused: host load average {:.2f} exceeds the idle threshold "
+            "{:.2f}".format(one_minute, IDLE_LOAD_THRESHOLD))
+
+
+def require_update_allowed(explicit: bool, root: Path, load_reader=None) -> None:
     if not explicit:
         raise BenchBaselineError(
             "baseline update refused: pass --update-baseline explicitly")
     if not tree_is_clean(Path(root)):
         raise BenchBaselineError(
             "baseline update refused: working tree is not clean (commit or stash first)")
+    require_idle_host(load_reader)
 
 
 def update_baseline(suite: str, summary: Dict[str, Any], root: Optional[Path] = None,
-                    explicit: bool = False) -> Dict[str, Any]:
-    """Rewrite only the metrics block; refuse without the flag or with a dirty tree."""
+                    explicit: bool = False, load_reader=None) -> Dict[str, Any]:
+    """Rewrite only the metrics block; refuse without the flag, a dirty tree or a busy host."""
     repo_root = Path(root) if root is not None else BASELINE_ROOT.parent.parent
-    require_update_allowed(explicit, repo_root)
+    require_update_allowed(explicit, repo_root, load_reader)
     path = _baseline_path(suite, root)
     baseline = load_baseline(suite, root)
     mismatches = provenance_mismatches(summary, baseline)
