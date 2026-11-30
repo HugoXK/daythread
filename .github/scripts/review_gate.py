@@ -26,6 +26,14 @@ schema and vertical changes never qualify.
 This script is read-only with respect to the pull request; it executes no pull
 request code. It creates the required `review-gate` check run on the head SHA so
 the gate also works for commit comments, which do not trigger a workflow.
+
+The policy's `authors` list names the identities a pull request tip may be
+authored by. Membership alone cannot admit a commit: a display name is freely
+typeable, so the decision also requires the commit's email to be the seat's own
+`<seat>@<lane>.invalid` address. The decision is `admitted` with the seat named,
+or `unattributed` with the author string it saw; a missing, unparseable or
+unknown-version policy fails closed to `unattributed`, never to an admit. The
+decision is surfaced in the check summary and through `--attribute <author>`.
 """
 
 from __future__ import annotations
@@ -69,6 +77,18 @@ DOC_FILES = {
 }
 DOC_PREFIXES = ("docs/", "changelog.d/")
 
+# The lane this gate serves. A seat commits from `<seat>@<lane>.invalid`; the
+# display name only decides which seat, not whether the commit is admitted.
+LANE = "daythread"
+LANE_DOMAIN = "daythread.invalid"
+SEAT_PREFIX = "Daythread "
+SUPPORTED_POLICY_VERSION = 2
+GIT_AUTHOR_RE = re.compile(r"^\s*(?P<name>[^<>]*?)\s*<(?P<email>[^<>\s]*)>\s*$")
+
+# `attribution_line` uses this marker so a reader can tell "refused by policy"
+# from "could not be decided" in the check summary.
+UNAVAILABLE = "attribution unavailable"
+
 
 def api(path: str, method: str = "GET", data: dict[str, Any] | None = None) -> Any:
     if not TOKEN:
@@ -110,6 +130,126 @@ def reviewer_login(policy: dict[str, Any] | None = None) -> str:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return REVIEWER_FALLBACK
+
+
+def policy_version(policy: dict[str, Any]) -> int | None:
+    """The declared policy version, or None when it is absent or not an int."""
+    version = policy.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return None
+    return version
+
+
+def seat_email(name: str) -> str | None:
+    """The address this seat commits from, or None when the name is no seat.
+
+    `Daythread Dev 2` maps to `dev-2@daythread.invalid`: the lane constrains the
+    domain, and the seat constrains the local part. A name that carries no lane
+    prefix (for example the owner login) maps to nothing rather than to a guessed
+    address, so the decision stays explicit.
+    """
+    if not isinstance(name, str) or not name.startswith(SEAT_PREFIX):
+        return None
+    slug = "-".join(name[len(SEAT_PREFIX):].strip().lower().split())
+    if not slug:
+        return None
+    return f"{slug}@{LANE_DOMAIN}"
+
+
+def parse_git_author(raw: str) -> tuple[str, str] | None:
+    """Split a git author string (`Name <email>`) or return None."""
+    match = GIT_AUTHOR_RE.match(raw or "")
+    if not match:
+        return None
+    name = match.group("name").strip()
+    email = match.group("email").strip()
+    if not name or not email:
+        return None
+    return name, email
+
+
+def _decision(state: str, author: str, reason: str, seat: str = "") -> dict[str, str]:
+    return {"state": state, "seat": seat, "author": author, "reason": reason}
+
+
+def attribute(
+    name: str, email: str, policy: dict[str, Any] | None = None
+) -> dict[str, str]:
+    """Decide whether `name <email>` may be named as a pull request author.
+
+    Fail-closed: an unsupported policy version, a malformed `authors` list, a
+    name outside the list, or an address that is not that seat's own identity
+    all produce `unattributed`. Nothing here raises for bad policy input.
+    """
+    policy = load_policy() if policy is None else policy
+    display = f"{name} <{email}>" if email else str(name or "")
+    if not isinstance(policy, dict):
+        return _decision("unattributed", display, "policy is not an object")
+    version = policy_version(policy)
+    if version != SUPPORTED_POLICY_VERSION:
+        seen = "missing" if version is None else str(version)
+        return _decision(
+            "unattributed",
+            display,
+            f"policy version {seen} is not supported ({SUPPORTED_POLICY_VERSION})",
+        )
+    authors = policy.get("authors")
+    if not isinstance(authors, list) or not all(
+        isinstance(entry, str) for entry in authors
+    ):
+        return _decision("unattributed", display, "authors is not a list of names")
+    if not name or name not in authors:
+        return _decision("unattributed", display, f"{name or 'author'} is not in authors")
+    expected = seat_email(name)
+    if expected is None:
+        return _decision(
+            "unattributed", display, f"{name} names no {LANE}.invalid seat address"
+        )
+    if email.lower() != expected:
+        return _decision(
+            "unattributed", display, f"{email} is not the address of {name} ({expected})"
+        )
+    return _decision("admitted", display, f"{name} <{expected}>", seat=name)
+
+
+def attribute_author(raw: str, policy: dict[str, Any] | None = None) -> dict[str, str]:
+    """Decide from a git author string; an unparseable one is unattributed."""
+    parsed = parse_git_author(raw)
+    if parsed is None:
+        return _decision(
+            "unattributed",
+            str(raw or ""),
+            "author is not a `Name <email>` pair",
+        )
+    return attribute(parsed[0], parsed[1], policy)
+
+
+def attribution_line(result: dict[str, str]) -> str:
+    """The one-line decision a human reads in the check summary or the CLI."""
+    if result.get("state") == "admitted":
+        return f"admitted: {result.get('seat', '')}"
+    return f"unattributed: {result.get('author', '')} ({result.get('reason', '')})"
+
+
+def pull_attribution(
+    pull: dict[str, Any], policy: dict[str, Any] | None = None
+) -> dict[str, str]:
+    """Decide the tip commit's author; an unreadable commit is unattributed."""
+    head = str(pull.get("head", {}).get("sha", ""))
+    try:
+        commit = api(f"/commits/{head}")
+        author = (commit.get("commit") or {}).get("author") or {}
+        name = str(author.get("name") or "")
+        email = str(author.get("email") or "")
+    except (RuntimeError, AttributeError) as error:
+        return _decision(
+            "unattributed", head[:7] or "tip", f"{UNAVAILABLE}: {error}"
+        )
+    if not name:
+        return _decision(
+            "unattributed", head[:7] or "tip", f"{UNAVAILABLE}: commit has no author"
+        )
+    return attribute(name, email, policy)
 
 
 def strip_noise(body: str) -> str:
@@ -327,7 +467,9 @@ def default_branch_sha() -> str:
         return ""
 
 
-def publish_check(pull: dict[str, Any], ok: bool, detail: str) -> None:
+def publish_check(
+    pull: dict[str, Any], ok: bool, detail: str, attribution: str = ""
+) -> None:
     head = str(pull["head"]["sha"])
     # The required `review-gate` context must describe a pull request head, not
     # `main`: a comment-triggered run resolves to the default branch, and a
@@ -337,11 +479,16 @@ def publish_check(pull: dict[str, Any], ok: bool, detail: str) -> None:
         print(f"review-gate: {head[:7]} is the default branch; not publishing {CHECK_NAME}")
         return
     conclusion = "success" if ok else "failure"
+    summary = detail
+    if attribution:
+        summary = f"{detail}\n\ntip author {attribution}"
     current = latest_check(head)
+    current_summary = str((current or {}).get("output", {}).get("summary") or "")
     if (
         current
         and current.get("status") == "completed"
         and current.get("conclusion") == conclusion
+        and current_summary == summary
     ):
         print(f"review-gate: {head[:7]} already {conclusion}")
         return
@@ -355,11 +502,31 @@ def publish_check(pull: dict[str, Any], ok: bool, detail: str) -> None:
             "conclusion": conclusion,
             "output": {
                 "title": f"review-gate: {'PASS' if ok else 'BLOCKED'}",
-                "summary": detail,
+                "summary": summary,
             },
         },
     )
-    print(f"review-gate: {head[:7]} {conclusion} — {detail}")
+    print(f"review-gate: {head[:7]} {conclusion} — {summary}")
+
+
+def report_attribution(number: int, pull: dict[str, Any], policy: dict[str, Any]) -> str:
+    """The tip-author line for the check summary; never blocks the gate."""
+    try:
+        line = attribution_line(pull_attribution(pull, policy))
+    except (RuntimeError, AttributeError) as error:
+        line = f"{UNAVAILABLE}: {error}"
+    print(f"review-gate: #{number} tip author {line}")
+    return line
+
+
+def cli(argv: list[str]) -> int | None:
+    """`--attribute <author>` prints one decision; None means run the gate."""
+    if argv and argv[0] == "--attribute":
+        raw = argv[1] if len(argv) > 1 else ""
+        result = attribute_author(raw)
+        print(attribution_line(result))
+        return 0 if result["state"] == "admitted" else 1
+    return None
 
 
 def main() -> None:
@@ -379,7 +546,8 @@ def main() -> None:
                 print(f"review-gate: #{number} is a draft; skipped")
                 continue
             ok, detail = evaluate(pull, reviewer, auto_pass_t0_docs)
-            publish_check(pull, ok, detail)
+            attribution = report_attribution(number, pull, policy)
+            publish_check(pull, ok, detail, attribution=attribution)
         except RuntimeError as error:
             failures += 1
             print(f"review-gate: #{number} ERROR — {error}")
@@ -388,4 +556,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    decision = cli(sys.argv[1:])
+    if decision is None:
+        main()
+    else:
+        sys.exit(decision)
