@@ -190,15 +190,24 @@ if __name__ == "__main__":
     unittest.main()
 
 
+HOP_BODY = 12 * 1024 * 1024
+
+
 class _Handler(BaseHTTPRequestHandler):
+    def _record(self, body=b""):
+        entry = {
+            "path": self.path,
+            "method": self.command,
+            "body": body,
+            "content_length": self.headers.get("Content-Length"),
+            "authorization": self.headers.get("Authorization"),
+            "accept_encoding": self.headers.get("Accept-Encoding"),
+        }
+        self.server.requests.append(entry)
+        return entry
+
     def do_GET(self):  # noqa: N802 - http.server API
-        self.server.requests.append(
-            {
-                "path": self.path,
-                "authorization": self.headers.get("Authorization"),
-                "accept_encoding": self.headers.get("Accept-Encoding"),
-            }
-        )
+        self._record()
         if self.path == "/json":
             self._send(200, b'{"ok": true}')
         elif self.path == "/big":
@@ -217,7 +226,60 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/stream":
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b"data: one\n\ndata: two\n\n")
+            self._write(b"data: one\n\ndata: two\n\n")
+        elif self.path == "/dup-cookies":
+            self.send_response(200)
+            self.send_header("Set-Cookie", "a=1")
+            self.send_header("Set-Cookie", "b=2; HttpOnly")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/short":
+            # Declares a body it does not send, then closes: the transport must not
+            # call ten bytes a complete response.
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self._write(b"0123456789")
+            self.close_connection = True
+        elif self.path == "/eof-body":
+            # No Content-Length at all: the body ends at EOF, where a short read is
+            # not an error.
+            self.send_response(200)
+            self.end_headers()
+            self._write(b"0123456789")
+            self.close_connection = True
+        elif self.path == "/budget-single":
+            self.send_response(200)
+            self.send_header("Content-Length", str(HOP_BODY))
+            self.end_headers()
+            self._write(b"x" * HOP_BODY)
+        elif self.path.startswith("/budget-redirect/"):
+            hop = int(self.path.rsplit("/", 1)[1])
+            self.send_response(302)
+            self.send_header("Location", "/budget-redirect/{}".format(hop + 1))
+            self.send_header("Content-Length", str(HOP_BODY))
+            self.end_headers()
+            self._write(b"x" * HOP_BODY)
+        elif self.path == "/307":
+            self._redirect("/echo", status=307)
+        elif self.path == "/303":
+            self._redirect("/echo", status=303)
+        elif self.path == "/echo":
+            self._send(200, b"")
+        else:
+            self._send(404, b"{}")
+
+    def do_POST(self):  # noqa: N802 - http.server API
+        declared = self.headers.get("Content-Length")
+        length = int(declared) if declared else 0
+        body = self.rfile.read(length) if length else b""
+        self._record(body)
+        if self.path == "/307":
+            self._redirect("/echo", status=307)
+        elif self.path == "/303":
+            self._redirect("/echo", status=303)
+        elif self.path == "/echo":
+            self._send(200, b"")
         else:
             self._send(404, b"{}")
 
@@ -225,10 +287,19 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        self._write(body)
 
-    def _redirect(self, location):
-        self.send_response(302)
+    def _write(self, data):
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # The guard closed the socket early (a deliberate denial): that is the
+            # behaviour under test, not a server failure.
+            self.close_connection = True
+
+    def _redirect(self, location, status=302):
+        self.send_response(status)
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -394,3 +465,111 @@ class TransportCleanupTest(unittest.TestCase):
             self.assertEqual(raised.exception.reason, reason)
             self.assertTrue(response.closed, reason)
             self.assertTrue(connection.closed, reason)
+
+
+class TransportBudgetTest(unittest.TestCase):
+    def test_duplicate_headers_keep_every_value(self):
+        with LocalServer() as server:
+            response = net.fetch(server.url + "/dup-cookies", policy=local_policy())
+            self.assertEqual(
+                response.header_values("Set-Cookie"), ["a=1", "b=2; HttpOnly"]
+            )
+            self.assertEqual(
+                response.header_values("set-cookie"), ["a=1", "b=2; HttpOnly"]
+            )
+            # Compatibility rule pinned, not assumed: the mapping stays last-wins.
+            self.assertEqual(response.headers["set-cookie"], "b=2; HttpOnly")
+            self.assertEqual(response.headers["Set-Cookie"], "b=2; HttpOnly")
+
+    def test_truncated_body_denies_and_eof_body_does_not(self):
+        with LocalServer() as server:
+            with self.assertRaises(EgressDenied) as raised:
+                net.fetch(server.url + "/short", policy=local_policy())
+            self.assertEqual(raised.exception.reason, "incomplete_body")
+            message = str(raised.exception)
+            self.assertIn("100", message)
+            self.assertIn("10", message)
+            response = net.fetch(server.url + "/eof-body", policy=local_policy())
+            self.assertEqual(response.read(), b"0123456789")
+
+    def test_empty_post_declares_content_length_zero(self):
+        with LocalServer() as server:
+            net.fetch(
+                urllib.request.Request(server.url + "/echo", method="POST"),
+                policy=local_policy(),
+            )
+            net.fetch(server.url + "/echo", policy=local_policy())
+            self.assertEqual(
+                server.httpd.requests[0]["content_length"], "0"
+            )
+            self.assertEqual(server.httpd.requests[0]["method"], "POST")
+            self.assertIsNone(server.httpd.requests[1]["content_length"])
+            self.assertEqual(server.httpd.requests[1]["method"], "GET")
+
+    def test_redirect_budget_is_per_call_not_per_hop(self):
+        cap = HOP_BODY
+        policy = local_policy(max_bytes=cap, max_redirects=3, timeout=30.0)
+        with LocalServer() as server:
+            with self.assertRaises(EgressDenied) as raised:
+                net.fetch(server.url + "/budget-redirect/1", policy=policy)
+            self.assertEqual(raised.exception.reason, "response_too_large")
+            message = str(raised.exception)
+            self.assertIn(str(cap), message)
+            self.assertIn("call", message)
+            # The cap value did not move: one response of exactly `max_bytes` passes.
+            net.reset_stats()
+            response = net.fetch(server.url + "/budget-single", policy=policy)
+            self.assertEqual(len(response.read()), cap)
+            self.assertEqual(net.stats()["allowed_bytes_total"], cap)
+            self.assertEqual(net.stats()["allowed_total"], 1)
+
+
+class AddressFallbackTest(unittest.TestCase):
+    def test_address_fallback_skips_dead_and_never_dials_unvetted(self):
+        real_create = net.socket.create_connection
+        attempts = []
+
+        def dial(address, timeout=None, source_address=None):
+            attempts.append(address[0])
+            if address[0] == "127.0.0.2":
+                raise ConnectionRefusedError("connection refused")
+            return real_create(address, timeout, source_address)
+
+        with LocalServer() as server:
+            url = server.url + "/json"
+            with mock.patch("daythread.net._resolve", return_value=["127.0.0.2", "127.0.0.1"]), \
+                    mock.patch("daythread.net.socket.create_connection", side_effect=dial):
+                response = net.fetch(url, policy=local_policy())
+            self.assertEqual(response.json(), {"ok": True})
+            self.assertEqual(attempts, ["127.0.0.2", "127.0.0.1"])
+
+        attempts.clear()
+        with mock.patch("daythread.net._resolve", return_value=["10.0.0.5"]), \
+                mock.patch("daythread.net.socket.create_connection", side_effect=dial):
+            with self.assertRaises(EgressDenied) as raised:
+                net.fetch("http://127.0.0.1/", policy=local_policy(allow_private=False))
+        self.assertEqual(raised.exception.reason, "private_address")
+        self.assertEqual(attempts, [], "an address that fails vetting was dialled")
+
+
+class RedirectMethodTest(unittest.TestCase):
+    def test_redirect_methods_preserve_or_rewrite(self):
+        with LocalServer() as server:
+            request = urllib.request.Request(
+                server.url + "/307", data=b"payload", method="POST"
+            )
+            net.fetch(request, policy=local_policy())
+            self.assertEqual(
+                [(entry["path"], entry["method"], entry["body"]) for entry in server.httpd.requests],
+                [("/307", "POST", b"payload"), ("/echo", "POST", b"payload")],
+            )
+        with LocalServer() as server:
+            request = urllib.request.Request(
+                server.url + "/303", data=b"payload", method="POST"
+            )
+            net.fetch(request, policy=local_policy())
+            self.assertEqual(
+                [(entry["path"], entry["method"], entry["body"]) for entry in server.httpd.requests],
+                [("/303", "POST", b"payload"), ("/echo", "GET", b"")],
+            )
+            self.assertIsNone(server.httpd.requests[1]["content_length"])
