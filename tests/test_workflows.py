@@ -10,6 +10,11 @@ else raises :class:`UnresolvableAssigneeError`, naming the call site: a guard
 that returns "no violations" when it cannot tell what is assigned is worse
 than one that refuses. YAML shapes the parser does not understand raise
 `unsupported YAML line: ...` instead of being skipped.
+
+Boundary: this is a lexical guard. Aliasing the method
+(`const f = issues.addAssignees; f({...})`) is out of scope and must be caught
+by review, not by the scanner; the docstring says so instead of implying
+closure over it.
 """
 
 import re
@@ -140,26 +145,48 @@ def _strip_js_comments(script):
 
 
 def _call_arguments(script, name):
-    """Yield the raw argument text of every ``name(...)`` call in the script."""
-    for match in re.finditer(r"\b{}\s*\(".format(re.escape(name)), script):
+    """Yield the raw argument text of every ``name(...)`` call in the script.
+
+    Parentheses are counted with quote/escape awareness, so a ``)`` inside a
+    string argument cannot end the call early; the optional-chaining spelling
+    ``name?.()`` is the same call site.
+    """
+    pattern = r"\b{}\s*(?:\?\.\s*)?\(".format(re.escape(name))
+    for match in re.finditer(pattern, script):
         depth = 1
         position = match.end()
+        quote = ""
         while position < len(script) and depth:
-            if script[position] == "(":
+            char = script[position]
+            if quote:
+                if char == "\\" and position + 1 < len(script):
+                    position += 2
+                    continue
+                if char == quote:
+                    quote = ""
+                position += 1
+                continue
+            if char in "\"'`":
+                quote = char
+            elif char == "(":
                 depth += 1
-            elif script[position] == ")":
+            elif char == ")":
                 depth -= 1
             position += 1
-        if depth:
+        if depth or quote:
             raise UnresolvableAssigneeError(
-                "unbalanced parentheses in {} call at offset {}".format(name, match.start())
+                "unbalanced parentheses or string in {} call at offset {}".format(
+                    name, match.start()
+                )
             )
         yield script[match.end() : position - 1]
 
 
 def _argument_expression(arguments, key):
     """Return the raw expression assigned to ``key`` inside a call's arguments."""
-    match = re.search(r"\b{}\s*:\s*".format(re.escape(key)), arguments)
+    match = re.search(
+        r"(?:[\"']{0}[\"']|\b{0})\s*:\s*".format(re.escape(key)), arguments
+    )
     if match is None:
         return None
     start = match.end()
@@ -186,6 +213,8 @@ def _literal_list(expression, where):
                 where, expression
             )
         )
+    # Comma splitting is intentionally literal: a value containing a comma is
+    # rejected (fail-closed), not guessed apart.
     body = expression[1:-1]
     if not body.strip():
         return []
@@ -205,6 +234,10 @@ def resolve_assignees(script, arguments, where):
     """Resolve the ``assignees`` argument, or raise instead of guessing."""
     expression = _argument_expression(arguments, "assignees")
     if expression is None:
+        if re.search(r"(?<!\.)\.\.\.", arguments):
+            raise UnresolvableAssigneeError(
+                "cannot resolve assignees at {}: spread arguments hide the list".format(where)
+            )
         return None
     if expression.startswith("["):
         return _literal_list(expression, where)
@@ -260,6 +293,10 @@ def scan_workflow(text):
             if not uses.startswith(_SCRIPTS_USE):
                 continue
             with_block = step.get("with") or {}
+            if not isinstance(with_block, dict):
+                raise AssertionError(
+                    "job {} step {} has a non-mapping with".format(job_name, index)
+                )
             script = with_block.get("script")
             if not isinstance(script, str):
                 raise AssertionError(
@@ -358,6 +395,40 @@ class ReviewRequestWorkflowTest(unittest.TestCase):
         violations = scan_workflow(text)
         self.assertEqual(len(violations), 1)
         self.assertIn("jobs.other.steps[0]", violations[0])
+
+    def test_quoted_assignees_key_is_resolved(self):
+        text = _workflow_with_scripts(
+            ['await issues.addAssignees({ "assignees": ["HugoXK-bot"] });']
+        )
+        violations = scan_workflow(text)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("HugoXK-bot", violations[0])
+
+    def test_parentheses_inside_string_do_not_truncate_the_call(self):
+        for body in ('")"', '"))"', '"a(b)c)d"'):
+            script = "await issues.addAssignees({{ body: {}, assignees: [\"HugoXK-bot\"] }});".format(body)
+            violations = scan_workflow(_workflow_with_scripts([script]))
+            self.assertEqual(len(violations), 1, script)
+            self.assertIn("HugoXK-bot", violations[0])
+
+    def test_optional_chaining_call_is_scanned(self):
+        text = _workflow_with_scripts(
+            ['await issues.addAssignees?.({ assignees: ["HugoXK-bot"] });']
+        )
+        violations = scan_workflow(text)
+        self.assertEqual(len(violations), 1)
+        with self.assertRaises(UnresolvableAssigneeError):
+            scan_workflow(
+                _workflow_with_scripts(["await issues.addAssignees?.({ assignees: pick() });"])
+            )
+
+    def test_spread_arguments_are_refused(self):
+        script = "const o = { assignees: [\"HugoXK-bot\"] };\nawait issues.addAssignees({ ...o });"
+        with self.assertRaises(UnresolvableAssigneeError):
+            scan_workflow(_workflow_with_scripts([script]))
+        literal_spread = 'await issues.addAssignees({ ...{ assignees: ["HugoXK-bot"] } });'
+        violations = scan_workflow(_workflow_with_scripts([literal_spread]))
+        self.assertEqual(len(violations), 1)
 
     def test_comment_mention_is_not_a_violation(self):
         text = _workflow_with_scripts(
