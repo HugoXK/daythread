@@ -24,13 +24,6 @@ jobs:
               ? context.payload.pull_request.number
               : context.payload.issue.number;
             const kind = isPR ? "pull request" : "issue";
-            try {
-              await github.rest.issues.addAssignees({
-                owner, repo, issue_number: number, assignees: ["HugoXK-bot"],
-              });
-            } catch (error) {
-              core.warning(`could not assign HugoXK-bot: ${error.message}`);
-            }
             const comments = await github.rest.issues.listComments({
               owner, repo, issue_number: number, per_page: 100,
             });
