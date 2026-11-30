@@ -1,5 +1,7 @@
 import io
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -75,8 +77,33 @@ class SummaryTest(unittest.TestCase):
         self.assertTrue(summary["pass"])
 
     def test_shipped_suite_summary_carries_git_sha(self):
-        summary = bench.run_bench("memory", seed=1, repeat=1, warmup=0)
+        if shutil.which("git") is None:
+            self.skipTest("git executable is not installed; cannot build a checkout fixture")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "a.json", _payload("a"))
+            git = ["git", "-C", tmp, "-c", "user.name=Daythread Bench",
+                   "-c", "user.email=bench@daythread.invalid"]
+            subprocess.run(git + ["init", "-q"], check=True, capture_output=True)
+            (root / "seed.txt").write_text("bench fixture\n", encoding="utf-8")
+            subprocess.run(git + ["add", "seed.txt"], check=True, capture_output=True)
+            subprocess.run(git + ["commit", "-q", "-m", "bench fixture"],
+                           check=True, capture_output=True)
+            head = subprocess.run(git + ["rev-parse", "HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            summary = bench.run_bench("memory", seed=1, repeat=1, warmup=0, root=root)
         self.assertRegex(summary["git"].get("sha") or "", r"^[0-9a-f]{40}$")
+        self.assertEqual(summary["git"]["sha"], head)
+
+    def test_shipped_suite_summary_states_reason_without_a_git_checkout(self):
+        if shutil.which("git") is None:
+            self.skipTest("git executable is not installed; cannot distinguish exit 128")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "a.json", _payload("a"))
+            summary = bench.run_bench("memory", seed=1, repeat=1, warmup=0, root=root)
+        self.assertIsNone(summary["git"].get("sha"))
+        self.assertIn("not a git checkout", summary["git"].get("reason") or "")
 
     def test_missing_git_sha_states_the_reason(self):
         with tempfile.TemporaryDirectory() as tmp:
