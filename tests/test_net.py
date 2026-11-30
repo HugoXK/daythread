@@ -1,14 +1,17 @@
+import io
 import json
+import socket
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from daythread import connectors, db, models, net, oauth, sync
+from daythread import cli, connectors, db, models, net, oauth, sync
 from daythread.errors import EgressDenied
 
 
@@ -707,6 +710,90 @@ class WiringTest(unittest.TestCase):
                 {"ok": True},
             )
 
+class CliNetTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.resolver = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--home", str(self.home), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_check_reports_vetted_addresses(self):
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, _ = self.run_cli("net", "check", "https://example.com/")
+        self.assertEqual(code, 0)
+        self.assertIn("93.184.216.34", out)
+        self.assertIn("allowlisted: False", out)
+
+    def test_check_json_and_denial_exit(self):
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, _ = self.run_cli("net", "check", "https://example.com/", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["addresses"], ["93.184.216.34"])
+        code, out, err = self.run_cli("net", "check", "http://10.0.0.1/")
+        self.assertEqual(code, 1)
+        self.assertIn("plaintext_http", err + out)
+
+    def test_allowlist_lifecycle(self):
+        code, out, _ = self.run_cli("net", "allowlist", "add", "*.internal.example")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertIn("*.internal.example", out)
+        code, _, _ = self.run_cli("net", "allowlist", "rm", "*.internal.example")
+        self.assertEqual(code, 0)
+        code, out, _ = self.run_cli("net", "allowlist", "ls")
+        self.assertIn("no allowlisted hosts", out)
+
+    def test_check_uses_the_configured_policy(self):
+        for key, value in (("net.allow_private", "1"), ("net.allow_http", "1")):
+            code, _, err = self.run_cli("config", "set", key, value)
+            self.assertEqual(code, 0, err)
+        code, _, err = self.run_cli("net", "allowlist", "add", "127.0.0.1")
+        self.assertEqual(code, 0, err)
+
+        code, out, err = self.run_cli("net", "check", "http://127.0.0.1:8080/")
+        self.assertEqual(code, 0, err)
+        self.assertIn("allowlisted: True", out)
+
+        # the global --json must win over the subparser default, in both positions
+        for argv in (
+            ("net", "check", "http://127.0.0.1:8080/", "--json"),
+            ("--json", "net", "check", "http://127.0.0.1:8080/"),
+        ):
+            code, out, _ = self.run_cli(*argv)
+            self.assertEqual(code, 0, argv)
+            payload = json.loads(out)
+            self.assertTrue(payload["allowlisted"], argv)
+
+        # the command reads the configured policy, not ambient state: with a
+        # deny-all ambient policy the database configuration must still win.
+        with mock.patch("daythread.net.current_policy", return_value=net.EgressPolicy()):
+            code, out, err = self.run_cli("net", "check", "http://127.0.0.1:8080/")
+            self.assertEqual(code, 0, err)
+            self.assertIn("allowlisted: True", out)
+
+        # the reported url is redacted: a query string never survives
+        with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
+            code, out, _ = self.run_cli(
+                "net", "check", "https://example.com/hooks/T1?token=SECRET", "--json"
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["url"], "https://example.com/hooks/T1")
+        self.assertNotIn("SECRET", out)
+
+    def test_allowlist_rejects_urls(self):
+        code, out, err = self.run_cli("net", "allowlist", "add", "https://example.com/x")
+        self.assertEqual(code, 1)
+        self.assertIn("allowlist entries", out + err)
 
 if __name__ == "__main__":
     unittest.main()

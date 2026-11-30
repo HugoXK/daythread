@@ -14,6 +14,7 @@ class ContractTest(unittest.TestCase):
             "init",
             "migrate",
             "db",
+            "net",
             "doctor",
             "fact",
             "plan",
