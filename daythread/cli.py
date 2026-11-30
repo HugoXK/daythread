@@ -110,6 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
     net_allow = net_sub.add_parser("allowlist", help="show or edit net.allow_hosts")
+    net_allow.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     net_allow_sub = net_allow.add_subparsers(dest="net_allow_cmd")
     net_allow_ls = net_allow_sub.add_parser("ls", help="list allowlisted hosts")
     net_allow_ls.add_argument(
@@ -117,8 +120,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     net_allow_add = net_allow_sub.add_parser("add", help="allow a host or *.suffix")
     net_allow_add.add_argument("host")
+    net_allow_add.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     net_allow_rm = net_allow_sub.add_parser("rm", help="remove an allowlisted host")
     net_allow_rm.add_argument("host")
+    net_allow_rm.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     sub.add_parser("doctor", help="check local state and integrity")
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
 
@@ -1638,7 +1647,7 @@ def _net(args: argparse.Namespace, conn) -> None:
         if args.as_json:
             _print_json(result)
         else:
-            print("ok:          {}://{}:{}".format(
+            print("allowed:     {}://{}:{}".format(
                 result["scheme"], result["host"], result["port"]
             ))
             print("addresses:   {}".format(", ".join(result["addresses"])))
@@ -1646,24 +1655,51 @@ def _net(args: argparse.Namespace, conn) -> None:
         return
     action = getattr(args, "net_allow_cmd", None) or "ls"
     stored = get_setting(conn, "net.allow_hosts", "") or ""
-    hosts = [item.strip().lower() for item in stored.split(",") if item.strip()]
+    hosts: List[str] = []
+    for item in stored.split(","):
+        item = item.strip().rstrip(".")
+        if not item:
+            continue
+        try:
+            # entries written before IDNA normalisation are shown in the form
+            # the guard actually compares against
+            item = net.normalize_allowlist_entry(item)
+        except UnicodeError:
+            pass
+        hosts.append(item)
     if action in ("add", "rm"):
-        host = args.host.strip().lower().rstrip(".")
-        candidate = host[2:] if host.startswith("*.") else host
+        raw_host = args.host.strip().rstrip(".")
+        candidate = raw_host[2:] if raw_host.startswith("*.") else raw_host
         if not candidate or candidate.startswith("*") or any(
-            item in host for item in (" ", "/", ":", "?")
+            item in raw_host for item in (" ", "/", ":", "?")
         ):
             raise ValidationError(
                 "allowlist entries are hostnames or *.suffix patterns, got {!r}".format(
                     args.host
                 )
             )
+        try:
+            host = net.normalize_allowlist_entry(raw_host)
+        except UnicodeError as exc:
+            raise ValidationError(
+                "allowlist entry is not valid IDNA: {} ({!r})".format(exc, args.host)
+            )
+        changed = False
         if action == "add" and host not in hosts:
             hosts.append(host)
-            set_setting(conn, "net.allow_hosts", ",".join(hosts))
+            changed = True
         elif action == "rm" and host in hosts:
             hosts.remove(host)
+            changed = True
+        if changed:
             set_setting(conn, "net.allow_hosts", ",".join(hosts))
+            obs.audit(
+                conn,
+                "net.allowlist_add" if action == "add" else "net.allowlist_rm",
+                actor="user",
+                target=host,
+                detail={"pattern": host, "allow_hosts": len(hosts)},
+            )
     if getattr(args, "as_json", False):
         _print_json(hosts)
     elif not hosts:
