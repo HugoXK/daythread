@@ -77,7 +77,7 @@ dt runs | show <id> | ledger <id> --verify
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
 dt approve <id> | reject <id> | undo <id> | resume <id> | cancel <id>
-dt policy show | set <risk> <allow|ask|deny>
+dt policy show | set <risk> <allow|ask|deny> | lint <file>
 ```
 
 `taint=untrusted` forces approval for every non-read step.
@@ -159,6 +159,43 @@ call took effect, and start a new run instead of retrying in place.
 executed (its idempotency state is `started` or `failed`). Verify the external
 side effect first, inspect `dt show <id>` / `dt ledger <id> --verify`, and start
 a new run if a retry is needed; the failed run stays as an audit record.
+
+## Policy documents
+
+`dt policy` reads and writes the risk gate; the document face is a versioned JSON
+file that `lint` validates without applying it.
+
+```bash
+dt policy lint policy.json          # human-readable
+dt --json policy lint policy.json   # {"ok": true, "rule_count": 2, "version": 1}
+dt policy lint -                    # read the document from stdin
+```
+
+A document is `{"version": 1, "rules": [...]}`; each rule is `id`, `decision`
+(`allow` / `ask` / `deny`), `match` (dimension → glob), `priority`, `enabled`,
+`reason`, and `version`. Lint checks the shape and every rule, and names the
+offending field:
+
+```bash
+$ dt policy lint bad.json
+error: document.rules[1].match.undeclared: unknown match dimension (expected one of principal, capability, tool, risk, resource, taint, source, recipient_domain, url_host, repo, time_window, budget_state)
+```
+
+`match` dimensions are the closed set in `daythread/policy.py` (`MATCH_DIMENSIONS`).
+Patterns are **globs**, not regular expressions (`*`, `?`, `[abc]`, `[!abc]`), so a
+pattern carrying characters glob gives no meaning to is refused rather than matched
+literally, because the author of `^api\.example\.com$` means a regex:
+
+```bash
+$ dt policy lint regex.json
+error: document.rules[0].match.url_host: regex-looking pattern '^api\\.example\\.com$'; policy patterns are globs (*, ?, [abc]) and '^', '$', '\\' are matched literally
+```
+
+Duplicate rule ids are refused too (`document.rules[1].id: duplicate rule id ...`).
+Lint is read-only: it opens the database like every command, but writes no file,
+setting, table or run, and a document that lints clean is **not active** — loading
+and activating a policy document is slice c. Exit codes: `0` valid, `1` invalid
+(or unreadable).
 
 ## Connectors and skills
 

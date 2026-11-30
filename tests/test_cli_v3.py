@@ -388,5 +388,73 @@ class CliV3Test(unittest.TestCase):
         self.assertIn("daemon stopped", out)
 
 
+class PolicyLintTest(unittest.TestCase):
+    """`dt policy lint` — the document face of slice b of #50."""
+
+    VALID = {
+        "version": 1,
+        "rules": [
+            {
+                "id": "allow-mail",
+                "decision": "allow",
+                "match": {"tool": "mail.send", "url_host": "api.example.com"},
+                "priority": 10,
+                "reason": "mail to the approved host",
+            },
+            {
+                "id": "ask-writes",
+                "decision": "ask",
+                "match": {"risk": "write", "repo": "HugoXK/*"},
+            },
+        ],
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, document):
+        path = Path(self.home) / "policy.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return str(path)
+
+    def _lint(self, document):
+        return run_cli(
+            ["--json", "--home", self.home, "policy", "lint", self._write(document)]
+        )
+
+    def test_lint_accepts_a_versioned_document_and_reports_structured_output(self):
+        code, out, err = self._lint(self.VALID)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"ok": True, "rule_count": 2, "version": 1})
+
+    def test_lint_rejects_an_unknown_dimension_naming_the_field(self):
+        document = json.loads(json.dumps(self.VALID))
+        document["rules"][1]["match"]["nope"] = "x"
+        code, out, err = self._lint(document)
+        self.assertEqual(code, 1)
+        self.assertIn("document.rules[1].match.nope", err)
+        self.assertIn("unknown match dimension", err)
+
+    def test_lint_rejects_a_regex_looking_pattern_naming_the_field(self):
+        document = json.loads(json.dumps(self.VALID))
+        document["rules"][0]["match"]["url_host"] = r"^api\.example\.com$"
+        code, out, err = self._lint(document)
+        self.assertEqual(code, 1)
+        self.assertIn("document.rules[0].match.url_host", err)
+        self.assertIn("regex-looking", err)
+
+    def test_lint_rejects_duplicate_rule_ids(self):
+        document = json.loads(json.dumps(self.VALID))
+        document["rules"][1]["id"] = "allow-mail"
+        code, out, err = self._lint(document)
+        self.assertEqual(code, 1)
+        self.assertIn("document.rules[1].id", err)
+        self.assertIn("duplicate rule id", err)
+
+
 if __name__ == "__main__":
     unittest.main()
