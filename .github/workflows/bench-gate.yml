@@ -1,0 +1,62 @@
+name: bench-gate
+
+on:
+  pull_request:
+    # `edited` is here because retargeting a PR changes which branch rule applies.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  bench-gate:
+    name: bench-gate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: python -m pip install -e .
+
+      - name: Note baseline changes
+        # A pull request that adds or edits a baseline can approve itself, so the paths it
+        # touches under bench/baselines are handed to the gate as a named failure.
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$GITHUB_BASE_REF"
+          changed=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- bench/baselines \
+            | tr '\n' ' ')
+          echo "BASELINE_CHANGES=$changed" >> "$GITHUB_ENV"
+          echo "baseline changes: ${changed:-none}"
+
+      - name: Gate the bench suites
+        env:
+          # The ref being *measured*, not the ref it will merge into. Reading
+          # github.base_ref here made every PR into main look like a release run, so the
+          # advisory provenance path never executed.
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        # One line on purpose: a trailing backslash inside `run:` is not a shell continuation.
+        run: python3 .github/scripts/bench_gate.py --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" --baseline-changes "${BASELINE_CHANGES}"
+
+      - name: Upload the raw result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-gate
+          path: bench-artifacts/
+          if-no-files-found: warn
+          retention-days: 14
