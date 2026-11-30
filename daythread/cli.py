@@ -95,7 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
         "verify", help="verify migration checksums and database integrity"
     )
     for db_command in (db_migrate, db_status, db_verify):
-        db_command.add_argument("--json", action="store_true", dest="as_json")
+        db_command.add_argument("--json", action="store_true", dest="as_json",
+                                default=argparse.SUPPRESS)
     sub.add_parser("doctor", help="check local state and integrity")
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
 

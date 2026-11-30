@@ -228,6 +228,15 @@ class MigrationCliTest(unittest.TestCase):
         self.assertEqual(len(payload["pending"]), migrations.LATEST_VERSION)
         self.assertFalse(self.db_path.exists())
 
+    def test_global_json_flag_is_not_shadowed_by_the_subparser_default(self):
+        code, out, _ = run_cli(["--home", str(self.home), "--json", "db", "status"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["current"], 0)
+        code, out, _ = run_cli(["--home", str(self.home), "--json", "db", "migrate"])
+        self.assertEqual(code, 0)
+        versions = [row["version"] for row in json.loads(out)["applied"]]
+        self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
+
     def test_dry_run_does_not_create_or_migrate(self):
         code, out, _ = run_cli(
             ["--home", str(self.home), "db", "migrate", "--dry-run", "--json"]
