@@ -103,6 +103,37 @@ class WebhookSubscriptionTest(unittest.TestCase):
             webhook.get_secret(self.conn, self.home, "rot")
         self.assertEqual(webhook.list_subscriptions(self.conn), [])
 
+    def test_delete_clears_mode_setting(self):
+        webhook.create_subscription(self.conn, self.home, "legacy", provider="feishu")
+        self.assertEqual(get_setting(self.conn, "webhook.legacy.mode"), "feishu")
+        webhook.delete_subscription(self.conn, self.home, "legacy")
+        self.assertIsNone(get_setting(self.conn, "webhook.legacy.mode"))
+
+    def test_delete_then_generic_secret_accepts_generic_delivery(self):
+        webhook.create_subscription(self.conn, self.home, "legacy", provider="feishu")
+        webhook.delete_subscription(self.conn, self.home, "legacy")
+        webhook.set_secret(self.conn, self.home, "legacy", "shared-secret")
+
+        body = json.dumps({"id": "evt-generic", "title": "Deploy finished"}).encode("utf-8")
+        signed = webhook.sign("shared-secret", body)
+        server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            request = urllib.request.Request(
+                "http://127.0.0.1:{}/v1/webhooks/legacy".format(server.port),
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    webhook.TIMESTAMP_HEADER: signed["timestamp"],
+                    webhook.SIGNATURE_HEADER: signed["signature"],
+                },
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 202)
+                self.assertIn("signal_id", json.loads(response.read()))
+        finally:
+            server.stop()
+
     def test_create_rejects_reserved_source_prefix(self):
         for source in ("subscriptions", "subscriptions-live", "Subscriptions"):
             with self.assertRaises(ValidationError):

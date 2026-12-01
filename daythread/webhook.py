@@ -353,6 +353,9 @@ def set_subscription_status(conn, source: str, status: str) -> Dict[str, Any]:
 def delete_subscription(conn, home: Path, source: str) -> Dict[str, Any]:
     subscription = get_subscription(conn, source)
     conn.execute("DELETE FROM webhook_subscriptions WHERE source = ?", (source,))
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?", ("webhook.{}.mode".format(source),)
+    )
     conn.commit()
     delete_secret(conn, Path(home), source)
     obs.audit(conn, "webhook.unsubscribed", actor="user", target=source)
