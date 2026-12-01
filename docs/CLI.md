@@ -88,9 +88,7 @@ gap, or a database that is newer than the binary.
   newer database) cannot be waived.
 - Concurrent migrators serialize on the write lock; the loser re-checks the
   registry, skips already-applied versions, and reports only the versions it
-  actually applied. A crash during the WAL switch (`PRAGMA journal_mode = WAL`,
-  `daythread/db.py`) can still surface as `database is locked` instead of that
-  message; that race is not retried here.
+  actually applied.
 
 Policy: never edit, reorder, or reformat a released migration. Add a new one.
 

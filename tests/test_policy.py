@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import policy
+from daythread import cli, policy
 from daythread.db import connect, init_db
 
 
@@ -399,6 +399,26 @@ class PolicyRuleTest(unittest.TestCase):
                     [], self._request(risk=risk), legacy=legacy
                 )
                 self.assertEqual(result.decision, legacy[risk], (risk, values))
+
+
+    def test_untrusted_field_names_are_repr_escaped(self):
+        document = {"version": 1, "rules": [], "\x1b[31mPWN": 1}
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            cli._lint_policy_document(document)
+        message = str(raised.exception)
+        self.assertNotIn(chr(27), message)
+        self.assertIn(repr("\x1b[31mPWN"), message)
+
+        dimension = {"\x1b[32mX": "y"}
+        document = {
+            "version": 1,
+            "rules": [{"id": "a", "decision": "allow", "match": dimension}],
+        }
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            cli._lint_policy_document(document)
+        message = str(raised.exception)
+        self.assertNotIn(chr(27), message)
+        self.assertIn("document.rules[0].match.\\x1b[32mX", message)
 
 
 if __name__ == "__main__":

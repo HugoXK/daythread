@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
+from .errors import DaythreadError
+
 SCHEMA_VERSION = "2"
 
 SCHEMA = """
@@ -109,16 +111,39 @@ def canonical(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+CONNECT_ATTEMPTS = 3
+
+
 def connect(db_path: Path, timeout: float = 5.0) -> sqlite3.Connection:
+    """Open the database, retrying the WAL switch a bounded number of times.
+
+    The first open of a file that is not yet in WAL mode takes the write lock
+    for the journal-mode switch, so a concurrent writer can lose the race
+    before ``busy_timeout`` is ever consulted.  A retry with the same total
+    budget as before covers that narrow window; a terminal failure is a
+    :class:`DaythreadError`, never a bare ``sqlite3.OperationalError``.
+    """
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=timeout)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+    attempt_timeout = timeout / CONNECT_ATTEMPTS
+    last_error: Optional[sqlite3.OperationalError] = None
+    for _ in range(CONNECT_ATTEMPTS):
+        conn = sqlite3.connect(str(path), timeout=attempt_timeout)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+        except sqlite3.OperationalError as exc:
+            conn.close()
+            last_error = exc
+            continue
+        return conn
+    raise DaythreadError(
+        "cannot open {}: {} (the database is locked by another process; "
+        "retry when it exits)".format(path, last_error)
+    ) from last_error
 
 
 def init_db(conn: sqlite3.Connection) -> None:

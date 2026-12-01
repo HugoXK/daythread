@@ -1171,7 +1171,7 @@ def _lint_policy_document(document: object) -> Dict[str, Any]:
         raise policy.PolicyRuleError("document: expected an object")
     for key in document:
         if key not in POLICY_DOCUMENT_FIELDS:
-            raise policy.PolicyRuleError("document.{}: unknown field".format(key))
+            raise policy.PolicyRuleError("document.{!r}: unknown field".format(key))
     version = document.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
         raise policy.PolicyRuleError("document.version: expected an integer")

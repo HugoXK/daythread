@@ -117,7 +117,7 @@ def _validate_match(match: object, path: str) -> Dict[str, str]:
         dimension_path = "{}.{}".format(path, dimension)
         if dimension not in MATCH_DIMENSIONS:
             raise PolicyRuleError(
-                "{}: unknown match dimension (expected one of {})".format(dimension_path, ", ".join(MATCH_DIMENSIONS))
+                "{!r}: unknown match dimension (expected one of {})".format(dimension_path, ", ".join(MATCH_DIMENSIONS))
             )
         cleaned[dimension] = _validate_glob(pattern, dimension_path)
     return cleaned
