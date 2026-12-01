@@ -35,7 +35,9 @@ class ConnectLockRaceTest(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn("locked by another process", message)
         self.assertIn(str(self.path), message)
-        self.assertNotIsInstance(raised.exception, sqlite3.OperationalError)
+        # The type alone cannot prove the mapping ran: DaythreadError never
+        # derives from OperationalError, so the cause is what pins it.
+        self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)
 
         conn = connect(self.path, timeout=0.6)
         try:
@@ -43,3 +45,13 @@ class ConnectLockRaceTest(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(journal_mode, "wal")
+
+    def test_unopenable_path_is_a_daythread_error_not_a_retry(self):
+        directory = Path(self._tmp.name) / "not-a-database"
+        directory.mkdir()
+        with self.assertRaises(DaythreadError) as raised:
+            connect(directory, timeout=0.6)
+        message = str(raised.exception)
+        self.assertIn("cannot open", message)
+        self.assertIn(str(directory), message)
+        self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)

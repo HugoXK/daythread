@@ -200,9 +200,32 @@ def _registry(migrations: Optional[Iterable[Migration]]) -> Tuple[Migration, ...
     return items
 
 
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """Take the write lock, mapping a lost race to ``MigrationError``.
+
+    ``busy_timeout`` waits out a short overlap with another migrator; when it
+    expires, this process has lost to a longer-lived writer.  Translate that
+    ``sqlite3.OperationalError`` here so it cannot reach the terminal as a
+    traceback through ``cli.main`` (#205).
+    """
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        raise MigrationError(
+            "cannot start migration: {} (the database is locked by another "
+            "process; retry when it exits)".format(exc)
+        ) from exc
+
+
 def _ensure_registry_table(conn: sqlite3.Connection) -> None:
-    conn.execute(SCHEMA_MIGRATIONS)
-    conn.commit()
+    try:
+        conn.execute(SCHEMA_MIGRATIONS)
+        conn.commit()
+    except sqlite3.OperationalError as exc:
+        raise MigrationError(
+            "cannot prepare the migration registry: {} (the database is "
+            "locked by another process; retry when it exits)".format(exc)
+        ) from exc
 
 
 def _read_applied(conn: sqlite3.Connection) -> Tuple[Dict[str, Any], ...]:
@@ -371,13 +394,14 @@ def _bootstrap_registry(
             )
         )
     _ensure_registry_table(conn)
-    conn.execute("BEGIN IMMEDIATE")
+    _begin_immediate(conn)
     try:
         for version in range(1, current + 1):
             _insert_registry_row(conn, by_version[version], 0, legacy=True)
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
     _audit(conn, "schema.bootstrap", {"version": current})
 
@@ -622,7 +646,7 @@ def apply(
             conn.execute("PRAGMA foreign_keys = OFF")
         written: List[int] = []
         for migration in plan_.pending:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_immediate(conn)
             try:
                 already = conn.execute(
                     "SELECT 1 FROM schema_migrations WHERE version = ?",
@@ -652,7 +676,8 @@ def apply(
                 written.append(migration.version)
                 conn.execute("COMMIT")
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":

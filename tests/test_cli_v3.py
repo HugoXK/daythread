@@ -72,6 +72,18 @@ class CliV3Test(unittest.TestCase):
         self.assertIn("error: run lease lost for demo", err)
         self.assertNotIn("Traceback", err)
 
+    def test_cli_reports_unopenable_database_cleanly(self):
+        # #205 AC1/AC2: the connect call is inside the handler, so a path that
+        # cannot be opened is one `error:` line, not a Python traceback.
+        blocked = Path(self.home) / "blocked.db"
+        blocked.mkdir()
+        code, out, err = run_cli(
+            ["--home", self.home, "--db", str(blocked), "db", "status"]
+        )
+        self.assertEqual(code, 1, err)
+        self.assertTrue(err.startswith("error: cannot open "), err)
+        self.assertNotIn("Traceback", err)
+
     def test_cli_reports_uncertain_external_outcome_cleanly(self):
         from daythread import runtime
         from daythread.db import connect, init_db
