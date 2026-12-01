@@ -697,6 +697,135 @@ class SnapshotFileHardeningTest(unittest.TestCase):
         # second, unrelated exception replace the caller's one.
         self.assertEqual([p.name for p in self.snapdir.iterdir()], [self.name])
 
+    def test_an_inspect_error_before_the_copy_is_mapped_and_the_file_removed(self):
+        """#205 F3: a failing pre-connect ``lstat`` is not a traceback.
+
+        ``_assert_snapshot_inode`` runs before ``sqlite3.connect``, when the
+        only thing at the name is the empty file from the exclusive create. A
+        raw ``OSError`` there used to escape ``_snapshot`` as a traceback and
+        leave that file in ``snaps/`` looking like a usable backup.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.snapdir / self.name
+        denied = PermissionError(13, "Permission denied")
+        real_lstat = os.lstat
+        seen = []
+
+        def one_shot_lstat(path, *args, **kwargs):
+            seen.append(path)
+            if len(seen) == 1:
+                raise denied
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(migrations.os, "lstat", side_effect=one_shot_lstat):
+                with self.assertRaises(MigrationError) as caught:
+                    migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertEqual(
+            str(caught.exception),
+            "could not inspect the pre-migration snapshot at {}: {}".format(
+                target, denied
+            ),
+        )
+        self.assertIs(caught.exception.__cause__, denied)
+        # The empty file created a moment earlier is not left behind.
+        self.assertEqual(list(self.snapdir.iterdir()), [])
+
+    def test_an_inspect_error_after_the_connect_is_mapped_and_closes_the_handle(self):
+        """#205 F4: the second ``lstat`` is wrapped and its handle is closed.
+
+        ``_assert_snapshot_inode`` runs again after ``sqlite3.connect`` has
+        resolved the name, and an ``OSError`` from that call is neither a
+        ``MigrationError`` nor followed by a ``destination.close()``. The raw
+        error used to escape and the connection stayed open until GC.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.snapdir / self.name
+        denied = PermissionError(13, "Permission denied")
+        real_lstat = os.lstat
+        real_connect = sqlite3.connect
+        seen = []
+        opened = []
+
+        def failing_second_lstat(path, *args, **kwargs):
+            seen.append(path)
+            if len(seen) == 1:
+                return real_lstat(path, *args, **kwargs)
+            raise denied
+
+        def recording_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            opened.append(conn)
+            return conn
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(
+                migrations.os, "lstat", side_effect=failing_second_lstat
+            ):
+                with mock.patch.object(
+                    migrations.sqlite3, "connect", side_effect=recording_connect
+                ):
+                    with self.assertRaises(MigrationError) as caught:
+                        migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertEqual(
+            str(caught.exception),
+            "could not inspect the pre-migration snapshot at {}: {}".format(
+                target, denied
+            ),
+        )
+        self.assertIs(caught.exception.__cause__, denied)
+        self.assertEqual(len(opened), 1)
+        # The destination opened for the copy is closed, not left to the GC.
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        self.assertEqual(list(self.snapdir.iterdir()), [])
+
+    def test_a_failed_backup_discards_only_the_name_still_owned(self):
+        """#205 F5: the backup-failure cleanup re-proves identity before unlink.
+
+        The copy is the longest window in ``_snapshot``, so a writer with access
+        to ``snaps/`` can swap the name after the last ``_assert_snapshot_inode``
+        and before the failure is unwound. Discarding by name there would
+        ``unlink`` a file this process never created.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.snapdir / self.name
+        foreign = self.home / "foreign.db"
+        foreign.write_bytes(b"not ours")
+        ours = self.home / "moved-aside.db"
+
+        class _SwappingBrokenSource:
+            # sqlite3.Connection is immutable, so the failure is injected on
+            # the source object, the same shape as the #222 backup test.
+            def __init__(self, path):
+                self.db_path = path
+
+            def execute(self, *args, **kwargs):
+                return self
+
+            def fetchone(self):
+                return (0, "main", str(self.db_path))
+
+            def backup(self, destination):
+                os.rename(str(target), str(ours))
+                os.replace(str(foreign), str(target))
+                raise RuntimeError("boom")
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with self.assertRaises(RuntimeError):
+                migrations._snapshot(
+                    _SwappingBrokenSource(self.db_path), self.snap_plan, self.snapdir
+                )
+
+        # The foreign file keeps its bytes: the cleanup did not unlink a name
+        # that had stopped being ours, and our own file was moved aside by the
+        # swap rather than by this process.
+        self.assertEqual(target.read_bytes(), b"not ours")
+        self.assertTrue(ours.exists())
+        self.assertEqual([p.name for p in self.snapdir.iterdir()], [self.name])
+
 
 if __name__ == "__main__":
     unittest.main()

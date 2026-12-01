@@ -451,7 +451,18 @@ def _snapshot(
         # it. The descriptor from the exclusive create is still open, so the
         # path can be proven to name the file that was created before the copy
         # writes a single byte through it.
-        _assert_snapshot_inode(fd, path)
+        try:
+            _assert_snapshot_inode(fd, path)
+        except OSError as exc:
+            # Nothing has been copied yet: the only file here is the empty one
+            # created a moment ago. Drop it, or a failed migration leaves a
+            # 0-byte file in snaps/ that reads as a backup.
+            _discard_owned_snapshot(fd, path)
+            raise MigrationError(
+                "could not inspect the pre-migration snapshot at {}: {}".format(
+                    path, exc
+                )
+            ) from exc
         try:
             destination = sqlite3.connect(str(path))
         except sqlite3.Error as exc:
@@ -465,6 +476,18 @@ def _snapshot(
             # The name was resolved once more by sqlite3 above; check it again
             # now that the destination exists and before the copy writes.
             _assert_snapshot_inode(fd, path)
+        except OSError as exc:
+            # Same wrap as the pre-connect check: the name could not be read,
+            # so the snapshot is not written and the empty file is not kept.
+            # The destination opened a moment ago is closed here because this
+            # path is the only one that never reaches the copy.
+            destination.close()
+            _discard_owned_snapshot(fd, path)
+            raise MigrationError(
+                "could not inspect the pre-migration snapshot at {}: {}".format(
+                    path, exc
+                )
+            ) from exc
         except MigrationError:
             # The name is no longer ours, so the foreign file is not ours to
             # remove: close the handle and leave it exactly as it is.
@@ -474,7 +497,10 @@ def _snapshot(
             conn.backup(destination)
         except BaseException:
             destination.close()
-            _discard_snapshot(path)
+            # The copy is the longest window here, so the name may have been
+            # swapped since the last check. Only the name that still holds the
+            # descriptor of the create is removed; a foreign file is left.
+            _discard_owned_snapshot(fd, path)
             raise
         destination.close()
     finally:
@@ -581,6 +607,35 @@ def _discard_snapshot(path: Path) -> None:
         os.unlink(str(path))
     except OSError:
         pass
+
+
+def _discard_owned_snapshot(fd: int, path: Path) -> None:
+    """Unlink ``path`` only while it still names the inode held on ``fd``.
+
+    ``_discard_snapshot`` removes whatever the name happens to point at, which
+    is right only when the name is known to be ours. The name is resolved again
+    after the exclusive create -- by ``sqlite3.connect``, by the copy, and by
+    anything else running with access to the backups directory -- so the
+    identity is proved once more here, immediately before the unlink, and a
+    name that cannot be shown to belong to ``fd`` is left alone.
+
+    ``lstat`` is the probe everywhere else in this module: a symlink planted at
+    the name cannot be the regular file the create made. If the name cannot be
+    read that way, ``stat`` without following links answers the same question;
+    when both fail there is no name of ours left to remove.
+    """
+    try:
+        opened = os.fstat(fd)
+    except OSError:
+        return
+    for probe in (os.lstat, lambda item: os.stat(item, follow_symlinks=False)):
+        try:
+            current = probe(str(path))
+        except OSError:
+            continue
+        if (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino):
+            _discard_snapshot(path)
+        return
 
 
 def _rebaseline(conn: sqlite3.Connection, applied: Sequence[Dict[str, Any]], entries: Sequence[Migration]) -> None:
