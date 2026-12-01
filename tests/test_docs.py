@@ -93,6 +93,20 @@ class ReviewDocTest(unittest.TestCase):
         self.assertIn("does not close the authorship half", section)
 
 
+class CliMigrationDocTest(unittest.TestCase):
+    def test_the_migration_section_states_the_snapshot_collision_name(self):
+        """#222 AC4: `docs/CLI.md` names the `-N` collision form and its bound."""
+        text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+        self.assertIn("## Schema migrations", text)
+        section = text.split("## Schema migrations", 1)[1].split("\n## ", 1)[0]
+        section = " ".join(section.split())
+        self.assertIn("pre-migrate-v<from>-to-v<to>-<utc>-<pid>.db", section)
+        self.assertIn("-<pid>-<N>.db", section)
+        self.assertIn("`N` from 1 to 15", section)
+        self.assertIn("created exclusively at mode `0600`", section)
+        self.assertIn("never reusing the existing file", section)
+
+
 class ChangelogTest(unittest.TestCase):
     def test_unreleased_section_names_the_dt_net_surface(self):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

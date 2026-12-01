@@ -78,8 +78,11 @@ gap, or a database that is newer than the binary.
 - `--target N` is forward-only and bounded by the build's latest version.
 - `--dry-run` prints the plan without creating or migrating the database.
 - A batch containing a destructive migration snapshots the database to
-  `$HOME/backups/pre-migrate-v<from>-to-v<to>-<utc>-<pid>.db` (mode `0600`)
-  before applying. `--no-snapshot` is an explicit override.
+  `$HOME/backups/pre-migrate-v<from>-to-v<to>-<utc>-<pid>.db`, created
+  exclusively at mode `0600`. If that name is taken the snapshot goes to
+  `$HOME/backups/pre-migrate-v<from>-to-v<to>-<utc>-<pid>-<N>.db` with `N` from
+  1 to 15, never reusing the existing file, before applying. `--no-snapshot` is
+  an explicit override.
 - `--accept-drift` re-baselines checksums after an intentional edit and writes a
   `schema.drift_accepted` audit row. Structural drift (gaps, unknown versions,
   newer database) cannot be waived.

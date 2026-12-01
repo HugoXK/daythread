@@ -545,6 +545,122 @@ class SnapshotFileHardeningTest(unittest.TestCase):
 
         self.assertEqual(list(self.snapdir.glob("*.db")), [])
 
+    def test_a_name_swapped_before_the_copy_is_refused_and_the_foreign_file_kept(self):
+        """#222 AC1/AC2: the path must still name the inode ``O_EXCL`` created.
+
+        The swap is monkeypatched inside ``sqlite3.connect``: the exclusive
+        create has already happened and no byte of the copy is written yet, so
+        the window is exercised deterministically without a sleep or a racing
+        thread. On a mismatch nothing may be written through the swapped name
+        and the foreign file must be left exactly as it was.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.snapdir / self.name
+        foreign = self.home / "foreign.db"
+        foreign_conn = sqlite3.connect(str(foreign))
+        try:
+            foreign_conn.execute("CREATE TABLE marker(x INTEGER)")
+            foreign_conn.commit()
+        finally:
+            foreign_conn.close()
+        foreign_bytes = foreign.read_bytes()
+        os.chmod(str(foreign), 0o640)
+        ours = self.home / "moved-aside.db"
+        real_connect = sqlite3.connect
+
+        def swap_then_connect(*args, **kwargs):
+            if target.exists() and not ours.exists():
+                os.rename(str(target), str(ours))
+                os.replace(str(foreign), str(target))
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(
+                migrations.sqlite3, "connect", side_effect=swap_then_connect
+            ):
+                with self.assertRaises(MigrationError) as caught:
+                    migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertIn(str(target), str(caught.exception))
+        # (b) the foreign file keeps its bytes and its mode: it was neither
+        # copied into nor chmod-ed.
+        self.assertEqual(target.read_bytes(), foreign_bytes)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        # (c) snaps/ holds only the foreign file: nothing of ours was adopted
+        # into it, and our own half-made file was moved out of the directory.
+        self.assertEqual([p.name for p in self.snapdir.iterdir()], [self.name])
+
+    def test_a_create_error_other_than_a_collision_names_the_path(self):
+        """#222 AC3: a non-``FileExistsError`` from ``os.open`` is not retried."""
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        denied = PermissionError(13, "Permission denied")
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(migrations.os, "open", side_effect=denied):
+                with self.assertRaises(MigrationError) as caught:
+                    migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertEqual(
+            str(caught.exception),
+            "could not create the pre-migration snapshot at {}: {}".format(
+                self.snapdir / self.name, denied
+            ),
+        )
+        self.assertEqual(list(self.snapdir.iterdir()), [])
+
+    def test_sixteen_taken_names_exhaust_the_suffix_search(self):
+        """#222 AC3: sixteen attempts, and this test pins the bound.
+
+        The bare name plus ``-1``..``-15`` are all planted. If
+        ``_MAX_SNAPSHOT_ATTEMPTS`` grows, a ``-16`` file is created instead of
+        the raise; if it shrinks, the message names a different count. Either
+        way this test fails, which is what "pins the bound" means here.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        for attempt in range(16):
+            if attempt:
+                stale = self.snapdir / (
+                    "pre-migrate-v{}-to-v{}-20260102T030405Z-{}-{}.db".format(
+                        self.snap_plan.current, self.snap_plan.target, os.getpid(), attempt
+                    )
+                )
+            else:
+                stale = self.snapdir / self.name
+            stale.write_bytes(b"stale")
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with self.assertRaises(MigrationError) as caught:
+                migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertEqual(
+            str(caught.exception),
+            "could not create the pre-migration snapshot at {}: 16 names already "
+            "exist".format(self.snapdir / self.name),
+        )
+        # No seventeenth name was tried and no planted file was disturbed.
+        self.assertEqual(len(list(self.snapdir.iterdir())), 16)
+
+    def test_a_failing_unlink_in_discard_does_not_replace_the_original_error(self):
+        """#222 AC3: ``_discard_snapshot`` swallows the unlink error silently."""
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(
+                migrations.sqlite3,
+                "connect",
+                side_effect=sqlite3.OperationalError("cannot open"),
+            ):
+                with mock.patch.object(
+                    migrations.os, "unlink", side_effect=OSError("read-only")
+                ):
+                    with self.assertRaises(MigrationError) as caught:
+                        migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertIn("could not open the pre-migration snapshot", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
+        # The swallowed unlink left our snapshot behind rather than letting a
+        # second, unrelated exception replace the caller's one.
+        self.assertEqual([p.name for p in self.snapdir.iterdir()], [self.name])
 
 
 if __name__ == "__main__":

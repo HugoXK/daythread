@@ -416,28 +416,45 @@ def _snapshot(
         return None
     base.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = _create_snapshot_file(
+    path, fd = _create_snapshot_file(
         base
         / "pre-migrate-v{}-to-v{}-{}-{}.db".format(
             plan_.current, plan_.target, stamp, os.getpid()
         )
     )
     try:
-        destination = sqlite3.connect(str(path))
-    except sqlite3.Error as exc:
-        _discard_snapshot(path)
-        raise MigrationError(
-            "could not open the pre-migration snapshot {} for writing: {}".format(
-                path, exc
-            )
-        ) from exc
-    try:
-        conn.backup(destination)
-    except BaseException:
+        # sqlite3.connect resolves the name again, and so does every call below
+        # it. The descriptor from the exclusive create is still open, so the
+        # path can be proven to name the file that was created before the copy
+        # writes a single byte through it.
+        _assert_snapshot_inode(fd, path)
+        try:
+            destination = sqlite3.connect(str(path))
+        except sqlite3.Error as exc:
+            _discard_snapshot(path)
+            raise MigrationError(
+                "could not open the pre-migration snapshot {} for writing: {}".format(
+                    path, exc
+                )
+            ) from exc
+        try:
+            # The name was resolved once more by sqlite3 above; check it again
+            # now that the destination exists and before the copy writes.
+            _assert_snapshot_inode(fd, path)
+        except MigrationError:
+            # The name is no longer ours, so the foreign file is not ours to
+            # remove: close the handle and leave it exactly as it is.
+            destination.close()
+            raise
+        try:
+            conn.backup(destination)
+        except BaseException:
+            destination.close()
+            _discard_snapshot(path)
+            raise
         destination.close()
-        _discard_snapshot(path)
-        raise
-    destination.close()
+    finally:
+        os.close(fd)
     try:
         os.chmod(str(path), 0o600)
     except OSError as exc:  # pragma: no cover - exercised by the N2 test
@@ -469,7 +486,7 @@ def _snapshot(
 _MAX_SNAPSHOT_ATTEMPTS = 16
 
 
-def _create_snapshot_file(path: Path) -> Path:
+def _create_snapshot_file(path: Path) -> Tuple[Path, int]:
     """Create the snapshot file 0600 and never adopt a path that already exists.
 
     The name is predictable, so a stale or planted file (or a symlink) can sit
@@ -477,6 +494,11 @@ def _create_snapshot_file(path: Path) -> Path:
     through a link; a regular file is treated as a stale snapshot and the next
     free ``-N`` suffix is used, while a symlink is refused outright because
     nothing legitimate places one here.
+
+    The descriptor is returned still open: the caller compares its inode with
+    the name before writing anything, which is what makes the window between
+    this create and the copy provable rather than luck. The caller must close
+    it.
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     for attempt in range(_MAX_SNAPSHOT_ATTEMPTS):
@@ -502,12 +524,32 @@ def _create_snapshot_file(path: Path) -> Path:
                     candidate, exc
                 )
             ) from exc
-        os.close(fd)
-        return candidate
+        return candidate, fd
     raise MigrationError(
         "could not create the pre-migration snapshot at {}: {} names already "
         "exist".format(path, _MAX_SNAPSHOT_ATTEMPTS)
     )
+
+
+def _assert_snapshot_inode(fd: int, path: Path) -> None:
+    """Prove ``path`` still names the inode held open on ``fd``.
+
+    The exclusive create fixes the name for one instant only. ``sqlite3.connect``
+    and the calls after it resolve the name again, so a writer with access to the
+    backups directory could swap the name in between and have the copy written
+    into a file that is not ours. Keeping the descriptor open and comparing its
+    inode with the name closes that window by construction.
+
+    On a mismatch nothing is written and the foreign file is left alone: it is
+    not ours to remove.
+    """
+    opened = os.fstat(fd)
+    current = os.lstat(str(path))
+    if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+        raise MigrationError(
+            "refusing to copy into the pre-migration snapshot at {}: the name no "
+            "longer refers to the file that was created".format(path)
+        )
 
 
 def _discard_snapshot(path: Path) -> None:
