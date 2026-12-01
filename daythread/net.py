@@ -335,8 +335,15 @@ def _address_object(address: str):
 
 
 def _always_blocked(address) -> bool:
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        elif address.sixtofour is not None:
+            # 6to4 (2002::/16) carries an IPv4 address in bytes 2-5. Decode it
+            # the same way as a mapped address so the CGNAT and reserved
+            # clauses below judge the embedded target, not an opaque IPv6
+            # address that ``ipaddress`` classifies as non-global anyway.
+            address = address.sixtofour
     return (
         address.is_multicast
         or address.is_link_local
