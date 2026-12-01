@@ -732,6 +732,56 @@ class SnapshotFileHardeningTest(unittest.TestCase):
         # The empty file created a moment earlier is not left behind.
         self.assertEqual(list(self.snapdir.iterdir()), [])
 
+    def test_an_inspect_error_after_the_connect_is_mapped_and_closes_the_handle(self):
+        """#205 F4: the second ``lstat`` is wrapped and its handle is closed.
+
+        ``_assert_snapshot_inode`` runs again after ``sqlite3.connect`` has
+        resolved the name, and an ``OSError`` from that call is neither a
+        ``MigrationError`` nor followed by a ``destination.close()``. The raw
+        error used to escape and the connection stayed open until GC.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.snapdir / self.name
+        denied = PermissionError(13, "Permission denied")
+        real_lstat = os.lstat
+        real_connect = sqlite3.connect
+        seen = []
+        opened = []
+
+        def failing_second_lstat(path, *args, **kwargs):
+            seen.append(path)
+            if len(seen) == 1:
+                return real_lstat(path, *args, **kwargs)
+            raise denied
+
+        def recording_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            opened.append(conn)
+            return conn
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(
+                migrations.os, "lstat", side_effect=failing_second_lstat
+            ):
+                with mock.patch.object(
+                    migrations.sqlite3, "connect", side_effect=recording_connect
+                ):
+                    with self.assertRaises(MigrationError) as caught:
+                        migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertEqual(
+            str(caught.exception),
+            "could not inspect the pre-migration snapshot at {}: {}".format(
+                target, denied
+            ),
+        )
+        self.assertIs(caught.exception.__cause__, denied)
+        self.assertEqual(len(opened), 1)
+        # The destination opened for the copy is closed, not left to the GC.
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        self.assertEqual(list(self.snapdir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

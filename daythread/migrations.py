@@ -476,6 +476,18 @@ def _snapshot(
             # The name was resolved once more by sqlite3 above; check it again
             # now that the destination exists and before the copy writes.
             _assert_snapshot_inode(fd, path)
+        except OSError as exc:
+            # Same wrap as the pre-connect check: the name could not be read,
+            # so the snapshot is not written and the empty file is not kept.
+            # The destination opened a moment ago is closed here because this
+            # path is the only one that never reaches the copy.
+            destination.close()
+            _discard_owned_snapshot(fd, path)
+            raise MigrationError(
+                "could not inspect the pre-migration snapshot at {}: {}".format(
+                    path, exc
+                )
+            ) from exc
         except MigrationError:
             # The name is no longer ours, so the foreign file is not ours to
             # remove: close the handle and leave it exactly as it is.
