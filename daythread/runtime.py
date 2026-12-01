@@ -215,16 +215,50 @@ def _default_budget(conn: sqlite3.Connection, override: Optional[Dict[str, Any]]
     return budget
 
 
-def _decisions(conn: sqlite3.Connection, steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+# The gate has no authenticated user yet: the actor that proposes a run is `agent`,
+# the same label `obs.audit(..., actor="agent")` writes for the proposal below. Wiring
+# a real principal is slice c/d2; this slice only threads what the runtime knows today.
+POLICY_PRINCIPAL = "agent"
+
+
+def policy_request(step: Dict[str, Any], taint: str) -> policy.Request:
+    """Build the authorization request for one planned step.
+
+    `resource` stays `None` on purpose: extracting it from tool arguments belongs to
+    `#54` a/b, so this slice must not guess targets.
+    """
+    spec = get_tool(step["tool"])
+    return policy.Request(
+        principal=POLICY_PRINCIPAL,
+        capability=spec.capability,
+        tool=step["tool"],
+        risk=spec.risk,
+        context={"taint": taint},
+    )
+
+
+def _decisions(
+    conn: sqlite3.Connection,
+    steps: List[Dict[str, Any]],
+    taint: str = "trusted",
+) -> List[Dict[str, Any]]:
+    # Rules come from the legacy `policy.<risk>` settings only: persisted rule
+    # documents are slice c and stay inert until they land, so today's verdicts are
+    # exactly the ones `policy.decide()` produced before this slice.
+    rules = policy.compile_legacy(policy.load_policy(conn))
     items = []
     for step in steps:
-        spec = get_tool(step["tool"])
+        request = policy_request(step, taint)
+        verdict = policy.evaluate(rules, request)
         items.append(
             {
                 "id": step["id"],
                 "tool": step["tool"],
-                "risk": spec.risk,
-                "decision": policy.decide(conn, spec.risk),
+                "risk": request.risk,
+                "decision": verdict.decision,
+                "rule_id": verdict.rule_id,
+                "reason": verdict.reason,
+                "specificity": verdict.specificity,
             }
         )
     return items
@@ -244,6 +278,13 @@ def _max_risk(decisions: List[Dict[str, Any]]) -> str:
         if RISK_ORDER[item["risk"]] > RISK_ORDER[risk]:
             risk = item["risk"]
     return risk
+
+
+def _policy_summary(decisions: List[Dict[str, Any]], decision: str) -> str:
+    """One line `dt show` can print: the verdict and the rules that produced it."""
+    rule_ids = [item["rule_id"] for item in decisions if item.get("rule_id")]
+    ordered = list(dict.fromkeys(rule_ids))
+    return "{} ({})".format(decision, ", ".join(ordered) if ordered else "no rule")
 
 
 def propose_plan(
@@ -268,7 +309,7 @@ def propose_plan(
         if existing:
             return get_run(conn, existing["id"])
 
-    decisions = _decisions(conn, normalized)
+    decisions = _decisions(conn, normalized, taint)
     aggregate = _aggregate(decisions)
     if (force_approval or taint == "untrusted") and aggregate["state"] == "approved":
         if any(item["risk"] != "read" for item in decisions):
@@ -344,7 +385,14 @@ def propose_plan(
         conn,
         run_id,
         "policy",
-        {"risk": aggregate["risk"], "decision": aggregate["decision"], "decisions": decisions},
+        {
+            "risk": aggregate["risk"],
+            "decision": aggregate["decision"],
+            "decisions": decisions,
+            "principal": POLICY_PRINCIPAL,
+            "context": {"taint": taint},
+            "summary": _policy_summary(decisions, aggregate["decision"]),
+        },
     )
     obs.audit(
         conn,
