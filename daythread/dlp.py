@@ -53,15 +53,56 @@ _JWT_RE = re.compile(
     r"(?![A-Za-z0-9_-])"
 )
 _SLACK_RE = re.compile(r"(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])")
-_URL_CREDENTIALS_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@\S+")
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s\"'<>]+"
+)
 _ENTROPY_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{20,}(?![A-Za-z0-9+/_=-])")
 _PHONE_RE = re.compile(r"(?<![\d+])\+[1-9]\d{7,14}(?!\d)")
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+'-])[A-Za-z0-9._%+'-]+@"
-    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}"
-    r"(?![A-Za-z0-9.-])"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}\.?"
+    r"(?![A-Za-z0-9-]|\.[A-Za-z0-9])"
 )
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+
+
+_URL_TRAILING_PUNCTUATION = ".,;:!?\"'"
+_CLOSER_TO_OPENER = {")": "(", "]": "[", "}": "{"}
+
+
+def _trim_email_tail(text: str, start: int, end: int) -> Tuple[int, int]:
+    """Drop the sentence-final period the pattern is allowed to swallow.
+
+    The pattern has to accept a trailing `.`, or an address at the end of a
+    sentence is missed entirely. Trimming here, after the match, keeps the period
+    out of the span without letting the regex backtrack into a shorter bogus
+    address such as `bob@example`.
+    """
+    while end > start and text[end - 1] == ".":
+        end -= 1
+    return start, end
+
+
+def _trim_url_tail(text: str, start: int, end: int) -> Tuple[int, int]:
+    """Drop punctuation that brackets the URL rather than belongs to it.
+
+    A URL is followed by a quote, a sentence period or a closing bracket far more
+    often than it ends with one, and `redact` replaces exactly the span, so the
+    delimiter has to stay outside it. A closing bracket stays only when its
+    opener is inside the span, so `.../Foo_(bar)` keeps its `)`.
+    """
+    while end > start:
+        last = text[end - 1]
+        if last in _URL_TRAILING_PUNCTUATION:
+            end -= 1
+            continue
+        opener = _CLOSER_TO_OPENER.get(last)
+        if opener is not None and text[start:end].count(last) > text[start:end].count(opener):
+            end -= 1
+            continue
+        break
+    return start, end
+
 
 MIN_ENTROPY = 4.0
 MIN_ENTROPY_LENGTH = 20
@@ -120,19 +161,26 @@ class Detector:
 
     def __init__(self, kind: str, detector: str, severity: str,
                  pattern: Pattern[str],
-                 validator: Optional[Callable[[str], bool]] = None) -> None:
+                 validator: Optional[Callable[[str], bool]] = None,
+                 trim: Optional[Callable[[str, int, int], Tuple[int, int]]] = None) -> None:
         self.kind = kind
         self.detector = detector
         self.severity = severity
         self.pattern = pattern
         self.validator = validator
+        self.trim = trim
 
     def matches(self, text: str) -> List[Tuple[int, int]]:
         spans = []
         for match in self.pattern.finditer(text):
-            if self.validator is not None and not self.validator(match.group(0)):
+            start, end = match.start(), match.end()
+            if self.trim is not None:
+                start, end = self.trim(text, start, end)
+            if end <= start:
                 continue
-            spans.append((match.start(), match.end()))
+            if self.validator is not None and not self.validator(text[start:end]):
+                continue
+            spans.append((start, end))
         return spans
 
 
@@ -145,9 +193,10 @@ DETECTORS: Tuple[Detector, ...] = (
     Detector("private_key", "pem_private_key_block", SEVERITY_SECRET, _PEM_RE),
     Detector("jwt", "jwt_compact", SEVERITY_SECRET, _JWT_RE),
     Detector("slack_token", "slack_bot_token", SEVERITY_SECRET, _SLACK_RE),
-    Detector("url_credentials", "url_userinfo", SEVERITY_SECRET, _URL_CREDENTIALS_RE),
+    Detector("url_credentials", "url_userinfo", SEVERITY_SECRET, _URL_CREDENTIALS_RE,
+             trim=_trim_url_tail),
     Detector("phone", "e164_phone", SEVERITY_PII, _PHONE_RE),
-    Detector("email", "email_address", SEVERITY_PII, _EMAIL_RE),
+    Detector("email", "email_address", SEVERITY_PII, _EMAIL_RE, trim=_trim_email_tail),
     Detector("card_number", "luhn_card", SEVERITY_PII, _CARD_RE, _luhn_valid),
     Detector("high_entropy_string", "shannon_entropy", SEVERITY_SECRET, _ENTROPY_RE,
              _entropy_fires),

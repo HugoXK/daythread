@@ -169,6 +169,39 @@ class RedactionTest(unittest.TestCase):
         self.assertEqual(redacted, "see [REDACTED:url_credentials] now")
 
 
+class BoundaryTest(unittest.TestCase):
+    """A match stops at a sentence or token boundary; the boundary is not the match."""
+
+    def test_a_sentence_final_address_is_found_without_the_period(self):
+        text = "Contact bob@example.com. Thanks."
+        findings = dlp.scan(text)["findings"]
+        self.assertEqual([finding["kind"] for finding in findings], ["email"])
+        start, end = findings[0]["span"]
+        self.assertEqual((start, end), (8, 23))
+        self.assertEqual(text[start:end], "bob@example.com")
+
+    def test_an_address_followed_by_whitespace_keeps_its_span(self):
+        text = "Contact bob@example.com then."
+        findings = dlp.scan(text)["findings"]
+        self.assertEqual([finding["kind"] for finding in findings], ["email"])
+        self.assertEqual(findings[0]["span"], [8, 23])
+
+    def test_a_credential_inside_json_redacts_without_eating_its_quotes(self):
+        text = '{"u": "https://user:pw@example.com/x"}'
+        redacted = dlp.redact(text)
+        self.assertEqual(redacted, '{"u": "[REDACTED:url_credentials]"}')
+        self.assertEqual(json.loads(redacted), {"u": "[REDACTED:url_credentials]"})
+
+    def test_a_parenthesised_credential_keeps_the_closing_punctuation(self):
+        text = "(see https://user:pw@example.com/x)."
+        finding = dlp.scan(text)["findings"][0]
+        start, end = finding["span"]
+        self.assertEqual(finding["kind"], "url_credentials")
+        self.assertEqual((start, end), (5, 34))
+        self.assertEqual(text[start:end], "https://user:pw@example.com/x")
+        self.assertEqual(dlp.redact(text), "(see [REDACTED:url_credentials]).")
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
