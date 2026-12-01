@@ -39,7 +39,7 @@ class RegistryTest(unittest.TestCase):
     def test_registry_is_contiguous_and_ordered(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
-        self.assertEqual(migrations.LATEST_VERSION, 8)
+        self.assertEqual(migrations.LATEST_VERSION, 9)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)
@@ -261,14 +261,16 @@ class ReviewFixTest(unittest.TestCase):
         kinds = [item["kind"] for item in migrations.status(self.conn)["drift"]]
         self.assertIn("checksum", kinds)
 
-    def test_no_version_nine_before_its_consumer_exists(self):
-        self.assertEqual(migrations.LATEST_VERSION, 8)
-        self.assertNotIn(9, [item.version for item in migrations.MIGRATIONS])
+    def test_version_nine_ships_with_its_consumer(self):
+        # v9 was dropped while #129 was closed and nothing read the table; the
+        # version is born in the commit that adds a consumer (see c1bf684).
+        self.assertEqual(migrations.LATEST_VERSION, 9)
+        self.assertIn(9, [item.version for item in migrations.MIGRATIONS])
         migrations.migrate(self.conn, snapshot=False)
         row = self.conn.execute(
             "SELECT name FROM sqlite_master WHERE name = 'webhook_subscriptions'"
         ).fetchone()
-        self.assertIsNone(row)
+        self.assertIsNotNone(row)
 
     def test_apply_reports_only_the_versions_it_wrote(self):
         stale = migrations.plan(self.conn)
@@ -330,10 +332,10 @@ class MigrationCliTest(unittest.TestCase):
     def test_migrate_then_status_and_verify(self):
         code, out, _ = run_cli(["--home", str(self.home), "db", "migrate"])
         self.assertEqual(code, 0)
-        self.assertIn("migrated v0 -> v8", out)
+        self.assertIn("migrated v0 -> v{}".format(migrations.LATEST_VERSION), out)
         code, out, _ = run_cli(["--home", str(self.home), "db", "status"])
         self.assertEqual(code, 0)
-        self.assertIn("v8 (latest)", out)
+        self.assertIn("v{} (latest)".format(migrations.LATEST_VERSION), out)
         code, out, _ = run_cli(["--home", str(self.home), "db", "verify"])
         self.assertEqual(code, 0)
         self.assertIn("verdict:     ok", out)
@@ -415,7 +417,7 @@ class MigrationCliTest(unittest.TestCase):
             with mock.patch.object(migrations, "plan", side_effect=plan_then_lose):
                 code, out, _ = run_cli(["--home", str(home), "db", "migrate"])
         self.assertEqual(code, 0)
-        self.assertIn("migrated v0 -> v8 (0 steps", out)
+        self.assertIn("migrated v0 -> v{} (0 steps".format(migrations.LATEST_VERSION), out)
         self.assertNotIn("8 steps", out)
 
 

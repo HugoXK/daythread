@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from daythread import receipt
+from daythread import crypto, receipt
 from daythread.db import connect, init_db
 from daythread.server import ApiServer
 
@@ -197,6 +197,27 @@ class ServerTest(unittest.TestCase):
         status, body = self.request("GET", "/v1/runs/{}/receipt".format(run["id"]))
         self.assertEqual(status, 200)
         self.assertIs(body["verified"], False)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_prometheus_webhook_gauges(self):
+        conn = connect(self.db_path)
+        try:
+            from daythread import webhook as webhook_module
+
+            webhook_module.create_subscription(conn, self.home, "demo")
+            webhook_module.ingest(conn, "demo", {"id": "e1"}, dedupe_key="e1")
+        finally:
+            conn.close()
+        headers = {"Authorization": "Bearer {}".format(self.token)}
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}/metrics".format(self.server.port), headers=headers
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            text = response.read().decode("utf-8")
+        self.assertIn('daythread_webhook_subscriptions{status="active"} 1', text)
+        self.assertIn('daythread_webhook_subscriptions{status="paused"} 0', text)
+        self.assertIn("daythread_webhook_events_24h 1", text)
+
 
 
 if __name__ == "__main__":

@@ -1,0 +1,238 @@
+import json
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from daythread import crypto, webhook
+from daythread.db import connect, get_setting, init_db
+from daythread.errors import ValidationError
+from daythread.server import ApiServer
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class WebhookSubscriptionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_create_and_get(self):
+        subscription = webhook.create_subscription(
+            self.conn,
+            self.home,
+            "demo",
+            provider="feishu",
+            events=["calendar.updated", "task.created"],
+            expires_at="2099-01-01T00:00:00+00:00",
+        )
+        self.assertEqual(subscription["source"], "demo")
+        self.assertEqual(subscription["provider"], "feishu")
+        self.assertEqual(subscription["status"], "active")
+        self.assertTrue(subscription["secret"])
+        self.assertEqual(subscription["events"], ["calendar.updated", "task.created"])
+
+        stored = webhook.get_subscription(self.conn, "demo")
+        self.assertNotIn("secret", stored)
+        self.assertEqual(stored["events"], ["calendar.updated", "task.created"])
+        self.assertEqual(
+            webhook.get_secret(self.conn, self.home, "demo"), subscription["secret"]
+        )
+        self.assertEqual(get_setting(self.conn, "webhook.demo.mode"), "feishu")
+
+    def test_create_with_explicit_secret(self):
+        subscription = webhook.create_subscription(
+            self.conn, self.home, "explicit", secret="my-secret"
+        )
+        self.assertEqual(subscription["secret"], "my-secret")
+
+    def test_create_rejects_invalid_input(self):
+        with self.assertRaises(ValidationError):
+            webhook.create_subscription(self.conn, self.home, "bad source!")
+        with self.assertRaises(ValidationError):
+            webhook.create_subscription(self.conn, self.home, "slack", provider="slack")
+        with self.assertRaises(ValidationError):
+            webhook.create_subscription(
+                self.conn, self.home, "dated", expires_at="not-a-date"
+            )
+        webhook.create_subscription(self.conn, self.home, "dup")
+        with self.assertRaises(ValidationError):
+            webhook.create_subscription(self.conn, self.home, "dup")
+
+    def test_list_pause_resume_and_expiry_filter(self):
+        webhook.create_subscription(self.conn, self.home, "a")
+        webhook.create_subscription(self.conn, self.home, "b")
+        soon = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        webhook.create_subscription(self.conn, self.home, "c", expires_at=soon)
+
+        self.assertEqual(len(webhook.list_subscriptions(self.conn)), 3)
+        webhook.set_subscription_status(self.conn, "b", "paused")
+        self.assertEqual(
+            len(webhook.list_subscriptions(self.conn, include_inactive=False)), 2
+        )
+        self.assertEqual(
+            len(webhook.list_subscriptions(self.conn, expiring_days=7)), 1
+        )
+        self.assertEqual(
+            len(webhook.list_subscriptions(self.conn, expiring_days=1)), 0
+        )
+        resumed = webhook.set_subscription_status(self.conn, "b", "active")
+        self.assertEqual(resumed["status"], "active")
+
+    def test_rotate_and_delete(self):
+        created = webhook.create_subscription(self.conn, self.home, "rot")
+        rotated = webhook.rotate_secret(self.conn, self.home, "rot")
+        self.assertNotEqual(created["secret"], rotated["secret"])
+        self.assertEqual(
+            webhook.get_secret(self.conn, self.home, "rot"), rotated["secret"]
+        )
+
+        result = webhook.delete_subscription(self.conn, self.home, "rot")
+        self.assertTrue(result["deleted"])
+        with self.assertRaises(KeyError):
+            webhook.get_subscription(self.conn, "rot")
+        with self.assertRaises(KeyError):
+            webhook.get_secret(self.conn, self.home, "rot")
+        self.assertEqual(webhook.list_subscriptions(self.conn), [])
+
+    def test_ingest_updates_last_used(self):
+        webhook.create_subscription(self.conn, self.home, "live")
+        webhook.ingest(self.conn, "live", {"id": "evt-1"}, dedupe_key="evt-1")
+        stored = webhook.get_subscription(self.conn, "live")
+        self.assertIsNotNone(stored["last_used_at"])
+
+    def test_audit_trail(self):
+        webhook.create_subscription(self.conn, self.home, "audit")
+        webhook.set_subscription_status(self.conn, "audit", "paused")
+        webhook.set_subscription_status(self.conn, "audit", "active")
+        webhook.rotate_secret(self.conn, self.home, "audit")
+        webhook.delete_subscription(self.conn, self.home, "audit")
+        actions = {
+            row["action"]
+            for row in self.conn.execute("SELECT action FROM audit").fetchall()
+        }
+        self.assertIn("webhook.subscribed", actions)
+        self.assertIn("webhook.paused", actions)
+        self.assertIn("webhook.resumed", actions)
+        self.assertIn("webhook.secret.rotated", actions)
+        self.assertIn("webhook.unsubscribed", actions)
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class WebhookSubscriptionServerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.conn.close()
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        self.token = self.server.token
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    def _request(self, method, path, payload=None, auth=True):
+        headers = {}
+        if auth:
+            headers["Authorization"] = "Bearer {}".format(self.token)
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}{}".format(self.server.port, path),
+            data=data,
+            method=method,
+            headers=headers,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            body = exc.read()
+            try:
+                return exc.code, json.loads(body)
+            except ValueError:
+                return exc.code, {}
+
+    def test_subscription_crud_over_api(self):
+        status, created = self._request(
+            "POST",
+            "/v1/webhooks/subscriptions",
+            {"source": "ci", "provider": "microsoft", "events": ["deploy"]},
+        )
+        self.assertEqual(status, 201)
+        self.assertTrue(created["secret"])
+        original_secret = created["secret"]
+
+        status, listing = self._request("GET", "/v1/webhooks/subscriptions")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(listing), 1)
+        self.assertNotIn("secret", listing[0])
+
+        status, shown = self._request("GET", "/v1/webhooks/subscriptions/ci")
+        self.assertEqual(status, 200)
+        self.assertEqual(shown["source"], "ci")
+
+        status, rotated = self._request(
+            "POST", "/v1/webhooks/subscriptions/ci/rotate"
+        )
+        self.assertEqual(status, 200)
+        self.assertNotEqual(rotated["secret"], original_secret)
+
+        self.assertEqual(
+            self._request("POST", "/v1/webhooks/subscriptions/ci/pause")[1]["status"],
+            "paused",
+        )
+        body = json.dumps({"clientState": rotated["secret"]}).encode("utf-8")
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}/v1/webhooks/ci".format(self.server.port),
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        self.assertEqual(status, 403)
+
+        self.assertEqual(
+            self._request("POST", "/v1/webhooks/subscriptions/ci/resume")[1]["status"],
+            "active",
+        )
+        status, ingest = self._request(
+            "POST", "/v1/webhooks/ci", {"clientState": rotated["secret"], "id": "evt-9"}
+        )
+        self.assertEqual(status, 202)
+        self.assertFalse(ingest["duplicate"])
+
+        status, deleted = self._request(
+            "DELETE", "/v1/webhooks/subscriptions/ci"
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(deleted["deleted"])
+        status, _ = self._request("GET", "/v1/webhooks/subscriptions/ci")
+        self.assertEqual(status, 404)
+
+    def test_management_requires_auth(self):
+        status, _ = self._request(
+            "POST", "/v1/webhooks/subscriptions", {"source": "nope"}, auth=False
+        )
+        self.assertEqual(status, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1049,6 +1049,27 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
     _add_column(conn, "runs", "taint", "TEXT NOT NULL DEFAULT 'trusted'")
 
 
+def _migrate_v9(conn: sqlite3.Connection) -> None:
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+            id           TEXT PRIMARY KEY,
+            source       TEXT NOT NULL UNIQUE,
+            provider     TEXT NOT NULL DEFAULT 'generic',
+            events       TEXT NOT NULL DEFAULT '[]',
+            status       TEXT NOT NULL DEFAULT 'active',
+            expires_at   TEXT,
+            last_used_at TEXT,
+            created_at   TEXT NOT NULL,
+            updated_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_status
+            ON webhook_subscriptions(status, source);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1067,6 +1088,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(6, "webhook events", _migrate_v6),
     Migration(7, "connector state", _migrate_v7),
     Migration(8, "run taint", _migrate_v8),
+    Migration(9, "webhook subscriptions", _migrate_v9),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

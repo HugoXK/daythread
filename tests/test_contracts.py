@@ -28,6 +28,7 @@ class ContractTest(unittest.TestCase):
             "restore",
             "serve",
             "bench",
+            "webhook",
         ):
             self.assertIn(command, choices)
 
@@ -41,6 +42,12 @@ class ContractTest(unittest.TestCase):
             "/v1/runs/{id}/undo",
             "/v1/connectors",
             "/v1/connectors/{id}/sync",
+            "/v1/webhooks/{source}",
+            "/v1/webhooks/subscriptions",
+            "/v1/webhooks/subscriptions/{source}",
+            "/v1/webhooks/subscriptions/{source}/rotate",
+            "/v1/webhooks/subscriptions/{source}/pause",
+            "/v1/webhooks/subscriptions/{source}/resume",
             "/v1/models",
             "/v1/ask",
             "/v1/metrics",
