@@ -585,8 +585,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             or (args.db_cmd == "migrate" and args.db_dry_run)
         )
     )
-    conn = connect(Path(":memory:")) if ephemeral else connect(db_path)
+    conn = None
     try:
+        # Inside the handler on purpose: `connect()` maps its own failures to
+        # `DaythreadError`, and this is the only place that turns one into an
+        # `error:` line instead of a traceback (#205).
+        conn = connect(Path(":memory:")) if ephemeral else connect(db_path)
         # `dt db ...` reports on the database and must not create or migrate it.
         if args.cmd != "db":
             init_db(conn)
@@ -600,7 +604,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("error: {}".format(message), file=sys.stderr)
         return 1
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return 0
 
 
@@ -1171,7 +1176,9 @@ def _lint_policy_document(document: object) -> Dict[str, Any]:
         raise policy.PolicyRuleError("document: expected an object")
     for key in document:
         if key not in POLICY_DOCUMENT_FIELDS:
-            raise policy.PolicyRuleError("document.{}: unknown field".format(key))
+            raise policy.PolicyRuleError(
+                "document.{}: unknown field".format(policy.field_name(key))
+            )
     version = document.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
         raise policy.PolicyRuleError("document.version: expected an integer")

@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
+from .errors import DaythreadError
+
 SCHEMA_VERSION = "2"
 
 SCHEMA = """
@@ -109,16 +111,69 @@ def canonical(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+CONNECT_ATTEMPTS = 3
+
+# SQLite's wording when another connection holds the lock.  Anything else (the
+# path is a directory, the parent is read-only) will not fix itself on a retry,
+# so it fails at once instead of spending the caller's whole budget.
+_TRANSIENT_OPEN_FAILURES = (
+    "database is locked",
+    "database schema is locked",
+    "database table is locked",
+    "database is busy",
+)
+
+
+def _is_transient_open_failure(exc: sqlite3.OperationalError) -> bool:
+    message = str(exc).lower()
+    return any(fragment in message for fragment in _TRANSIENT_OPEN_FAILURES)
+
+
 def connect(db_path: Path, timeout: float = 5.0) -> sqlite3.Connection:
+    """Open the database, retrying the WAL switch a bounded number of times.
+
+    The first open of a file that is not yet in WAL mode takes the write lock
+    for the journal-mode switch, so a concurrent writer can lose the race
+    before ``busy_timeout`` is ever consulted.  A retry with the same total
+    budget as before covers that narrow window.  A non-transient failure (the
+    path is a directory, its parent is not writable) is not retried, because
+    waiting cannot fix it.  Either way the caller sees a
+    :class:`DaythreadError`, never a bare ``sqlite3.OperationalError``.
+    """
     path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=timeout)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DaythreadError(
+            "cannot open {}: {} (create the parent directory and make it "
+            "writable)".format(path, exc)
+        ) from exc
+    attempt_timeout = timeout / CONNECT_ATTEMPTS
+    last_error: Optional[sqlite3.OperationalError] = None
+    for _ in range(CONNECT_ATTEMPTS):
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(str(path), timeout=attempt_timeout)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+        except sqlite3.OperationalError as exc:
+            if conn is not None:
+                conn.close()
+            last_error = exc
+            if not _is_transient_open_failure(exc):
+                raise DaythreadError(
+                    "cannot open {}: {} (fix the path and its permissions; "
+                    "retrying cannot help)".format(path, exc)
+                ) from exc
+            continue
+        return conn
+    raise DaythreadError(
+        "cannot open {}: {} (the database is locked by another process; "
+        "retry when it exits)".format(path, last_error)
+    ) from last_error
 
 
 def init_db(conn: sqlite3.Connection) -> None:

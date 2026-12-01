@@ -293,6 +293,39 @@ class ReviewFixTest(unittest.TestCase):
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
+class MigrationLockTest(unittest.TestCase):
+    """A write lock that outlives ``busy_timeout`` is a domain error, not SQLite's."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "locked.db"
+        self.conn = db.connect(self.path)
+        migrations.migrate(self.conn, target=1, snapshot=False)
+        self.holder = sqlite3.connect(str(self.path), timeout=0.1)
+
+    def tearDown(self):
+        self.holder.close()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_locked_begin_immediate_becomes_migration_error(self):
+        self.holder.execute("BEGIN IMMEDIATE")
+        self.holder.execute("INSERT INTO meta(key, value) VALUES('held', '1')")
+        self.conn.execute("PRAGMA busy_timeout = 100")
+        with self.assertRaises(MigrationError) as raised:
+            migrations.migrate(self.conn, snapshot=False)
+        message = str(raised.exception)
+        self.assertIn("locked", message)
+        self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)
+
+        self.holder.rollback()
+        self.conn.execute("PRAGMA busy_timeout = 5000")
+        self.assertEqual(
+            migrations.migrate(self.conn, snapshot=False),
+            migrations.LATEST_VERSION,
+        )
+
+
 class MigrationCliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

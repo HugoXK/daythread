@@ -109,6 +109,24 @@ def _validate_glob(value: object, path: str) -> str:
     return value
 
 
+_FIELD_NAME_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-."
+)
+
+
+def field_name(name: object) -> str:
+    """Render an untrusted field name for an error line.
+
+    A plain field name is printed as-is, so non-hostile documents keep the
+    text main printed (and the examples in ``docs/CLI.md``).  Anything else —
+    control characters, ANSI escapes, whitespace, quotes — is ``repr``-escaped,
+    so a name can only ever reach the terminal as text.
+    """
+    if isinstance(name, str) and name and set(name) <= _FIELD_NAME_CHARS:
+        return name
+    return repr(name)
+
+
 def _validate_match(match: object, path: str) -> Dict[str, str]:
     if not isinstance(match, dict):
         raise PolicyRuleError("{}: expected an object".format(path))
@@ -117,7 +135,9 @@ def _validate_match(match: object, path: str) -> Dict[str, str]:
         dimension_path = "{}.{}".format(path, dimension)
         if dimension not in MATCH_DIMENSIONS:
             raise PolicyRuleError(
-                "{}: unknown match dimension (expected one of {})".format(dimension_path, ", ".join(MATCH_DIMENSIONS))
+                "{}.{}: unknown match dimension (expected one of {})".format(
+                    path, field_name(dimension), ", ".join(MATCH_DIMENSIONS)
+                )
             )
         cleaned[dimension] = _validate_glob(pattern, dimension_path)
     return cleaned

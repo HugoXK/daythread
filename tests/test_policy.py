@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import policy
+from daythread import cli, policy
 from daythread.db import connect, init_db
 
 
@@ -399,6 +399,46 @@ class PolicyRuleTest(unittest.TestCase):
                     [], self._request(risk=risk), legacy=legacy
                 )
                 self.assertEqual(result.decision, legacy[risk], (risk, values))
+
+
+    def test_untrusted_field_names_are_repr_escaped(self):
+        document = {"version": 1, "rules": [], "\x1b[31mPWN": 1}
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            cli._lint_policy_document(document)
+        message = str(raised.exception)
+        self.assertNotIn(chr(27), message)
+        self.assertIn(repr("\x1b[31mPWN"), message)
+
+        dimension = {"\x1b[32mX": "y"}
+        document = {
+            "version": 1,
+            "rules": [{"id": "a", "decision": "allow", "match": dimension}],
+        }
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            cli._lint_policy_document(document)
+        message = str(raised.exception)
+        self.assertNotIn(chr(27), message)
+        self.assertIn(
+            "document.rules[0].match." + repr("\x1b[32mX"), message
+        )
+
+    def test_plain_field_names_keep_the_text_main_printed(self):
+        # #192 AC4: escaping is conditional, so the golden lines in
+        # docs/CLI.md:274 and :282 stay byte-identical for non-hostile names.
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            cli._lint_policy_document({"version": 1, "rules": [], "surprise": 1})
+        self.assertIn("document.surprise: unknown field", str(raised.exception))
+
+        benign = {
+            "version": 1,
+            "rules": [{"id": "a", "decision": "allow", "match": {"undeclared": "x"}}],
+        }
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            cli._lint_policy_document(benign)
+        self.assertIn(
+            "document.rules[0].match.undeclared: unknown match dimension",
+            str(raised.exception),
+        )
 
 
 if __name__ == "__main__":
