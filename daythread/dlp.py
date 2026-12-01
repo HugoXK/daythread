@@ -1,0 +1,229 @@
+"""Deterministic secret and PII scanning (slice a of #54).
+
+The scanner reads strings only: no DNS, no sockets, no file-type guessing and no
+machine-dependent sampling. Entropy is Shannon entropy over character counts, so
+the same input yields the same findings, in the same order, on every host.
+
+A finding never carries the matched text. It carries the character span, a
+truncated SHA-256 of the match, and the detector that fired, so a caller can
+locate a leak without printing it. `redact()` is the only way to remove a match
+from a string, and it substitutes the issue-mandated marker.
+
+This module only reports. Wiring findings into `runtime._decisions()` is a later
+slice (#54 c); nothing here changes what the runtime executes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from typing import Any, Callable, Dict, List, Optional, Pattern, Tuple
+
+SEVERITY_SECRET = "secret"
+SEVERITY_PII = "pii"
+
+EXIT_CLEAN = 0
+EXIT_FINDINGS = 3
+EXIT_USAGE = 2
+
+FAIL_ON_CHOICES = ("secret", "any", "none")
+
+DIGEST_CHARS = 16
+
+# Our own marker must not be rescanned: `--redact` output is fed back through
+# `scan()` by the round-trip test, and a marker is not a leak. Replaced with NUL
+# characters of the same length, so spans still index the original text.
+MARKER_RE = re.compile(r"\[REDACTED:[a-z_]+\]")
+_MARKER_FILL = "\x00"
+
+_AWS_RE = re.compile(
+    r"(?<![A-Z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{16}(?![A-Z0-9])"
+)
+_GITHUB_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,255})"
+    r"(?![A-Za-z0-9_])"
+)
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"(?![A-Za-z0-9_-])"
+)
+_SLACK_RE = re.compile(r"(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])")
+_URL_CREDENTIALS_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@\S+")
+_ENTROPY_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{20,}(?![A-Za-z0-9+/_=-])")
+_PHONE_RE = re.compile(r"(?<![\d+])\+[1-9]\d{7,14}(?!\d)")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+'-])[A-Za-z0-9._%+'-]+@"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}"
+    r"(?![A-Za-z0-9.-])"
+)
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+
+MIN_ENTROPY = 4.0
+MIN_ENTROPY_LENGTH = 20
+
+
+def shannon_bits(text: str) -> float:
+    """Shannon entropy in bits per character, over the characters of `text`."""
+    if not text:
+        return 0.0
+    counts: Dict[str, int] = {}
+    for character in text:
+        counts[character] = counts.get(character, 0) + 1
+    total = float(len(text))
+    return -sum((count / total) * math.log2(count / total) for count in counts.values())
+
+
+def _character_classes(text: str) -> int:
+    classes = 0
+    for predicate in (str.islower, str.isupper, str.isdigit):
+        if any(predicate(character) for character in text):
+            classes += 1
+    if any(not character.isalnum() for character in text):
+        classes += 1
+    return classes
+
+
+def _entropy_fires(text: str) -> bool:
+    """A token, not a word: enough entropy *and* at least two character classes.
+
+    The class rule is what keeps a 20-character lowercase word out: its entropy
+    can exceed 4.0 bits per character while it is still a dictionary word.
+    """
+    if len(text) < MIN_ENTROPY_LENGTH:
+        return False
+    if _character_classes(text) < 2:
+        return False
+    return shannon_bits(text) >= MIN_ENTROPY
+
+
+def _luhn_valid(text: str) -> bool:
+    digits = [int(character) for character in text if character.isdigit()]
+    if not 13 <= len(digits) <= 19:
+        return False
+    total = 0
+    for index, digit in enumerate(reversed(digits)):
+        if index % 2:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
+
+
+class Detector:
+    """One named rule: a pattern, an optional validator, and a finding kind."""
+
+    def __init__(self, kind: str, detector: str, severity: str,
+                 pattern: Pattern[str],
+                 validator: Optional[Callable[[str], bool]] = None) -> None:
+        self.kind = kind
+        self.detector = detector
+        self.severity = severity
+        self.pattern = pattern
+        self.validator = validator
+
+    def matches(self, text: str) -> List[Tuple[int, int]]:
+        spans = []
+        for match in self.pattern.finditer(text):
+            if self.validator is not None and not self.validator(match.group(0)):
+                continue
+            spans.append((match.start(), match.end()))
+        return spans
+
+
+# Specific detectors are tried before the generic entropy rule, so a token that
+# both rules could claim is reported as its real kind. Order inside each group
+# is the deterministic tie-break for two matches with the same span.
+DETECTORS: Tuple[Detector, ...] = (
+    Detector("aws_access_key", "aws_access_key_id", SEVERITY_SECRET, _AWS_RE),
+    Detector("github_token", "github_token_prefix", SEVERITY_SECRET, _GITHUB_RE),
+    Detector("private_key", "pem_private_key_block", SEVERITY_SECRET, _PEM_RE),
+    Detector("jwt", "jwt_compact", SEVERITY_SECRET, _JWT_RE),
+    Detector("slack_token", "slack_bot_token", SEVERITY_SECRET, _SLACK_RE),
+    Detector("url_credentials", "url_userinfo", SEVERITY_SECRET, _URL_CREDENTIALS_RE),
+    Detector("phone", "e164_phone", SEVERITY_PII, _PHONE_RE),
+    Detector("email", "email_address", SEVERITY_PII, _EMAIL_RE),
+    Detector("card_number", "luhn_card", SEVERITY_PII, _CARD_RE, _luhn_valid),
+    Detector("high_entropy_string", "shannon_entropy", SEVERITY_SECRET, _ENTROPY_RE,
+             _entropy_fires),
+)
+
+ENTROPY_DETECTOR_INDEX = len(DETECTORS) - 1
+
+
+def _mask_markers(text: str) -> str:
+    return MARKER_RE.sub(lambda match: _MARKER_FILL * len(match.group(0)), text)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:DIGEST_CHARS]
+
+
+def _pick(spans: List[Tuple[int, int, int]],
+          claimed: List[Tuple[int, int]]) -> List[Tuple[int, int, int]]:
+    """Take non-overlapping spans, earliest start first, longest first."""
+    chosen = []
+    for start, end, order in sorted(spans, key=lambda span: (span[0], -span[1], span[2])):
+        if any(start < other_end and other_start < end for other_start, other_end in claimed):
+            continue
+        chosen.append((start, end, order))
+        claimed.append((start, end))
+    return chosen
+
+
+def scan(text: str) -> Dict[str, Any]:
+    """Scan `text` and return `{"count", "findings"}`; findings carry no match text."""
+    if not isinstance(text, str):
+        raise ValueError("dlp scan needs text, not {}".format(type(text).__name__))
+    masked = _mask_markers(text)
+    claimed: List[Tuple[int, int]] = []
+    picks: List[Tuple[int, int, Detector]] = []
+    for index, detector in enumerate(DETECTORS):
+        spans = [(start, end, index) for start, end in detector.matches(masked)]
+        for start, end, _ in _pick(spans, claimed):
+            picks.append((start, end, detector))
+    findings = [
+        {
+            "kind": detector.kind,
+            "severity": detector.severity,
+            "span": [start, end],
+            "sha256": _digest(text[start:end]),
+            "detector": detector.detector,
+        }
+        for start, end, detector in picks
+    ]
+    findings.sort(key=lambda finding: (finding["span"][0], finding["span"][1]))
+    return {"count": len(findings), "findings": findings}
+
+
+def redact(text: str, findings: Optional[List[Dict[str, Any]]] = None) -> str:
+    """Replace every finding with `[REDACTED:<kind>]`, leaving the rest untouched."""
+    if findings is None:
+        findings = scan(text)["findings"]
+    pieces = []
+    cursor = 0
+    for finding in sorted(findings, key=lambda item: item["span"][0]):
+        start, end = finding["span"]
+        pieces.append(text[cursor:start])
+        pieces.append("[REDACTED:{}]".format(finding["kind"]))
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def exit_code(result: Dict[str, Any], fail_on: str = "any") -> int:
+    """`0` clean, `3` findings at the selected threshold."""
+    if fail_on not in FAIL_ON_CHOICES:
+        raise ValueError("--fail-on must be one of {}".format(", ".join(FAIL_ON_CHOICES)))
+    findings = result["findings"]
+    if fail_on == "none":
+        return EXIT_CLEAN
+    if fail_on == "secret":
+        return EXIT_FINDINGS if any(
+            finding["severity"] == SEVERITY_SECRET for finding in findings
+        ) else EXIT_CLEAN
+    return EXIT_FINDINGS if findings else EXIT_CLEAN

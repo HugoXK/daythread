@@ -1,0 +1,254 @@
+"""Deterministic secret/PII scanning (slice a of #54)."""
+
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from daythread import cli, dlp
+
+ROOT = Path(__file__).resolve().parent.parent
+
+AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+GITHUB_TOKEN = "ghp_" + "a" * 36
+JWT = (
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0."
+    "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+)
+SLACK_TOKEN = "xoxb-1234567890-abcdefghij"
+PEM_BLOCK = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "MIIEowIBAAKCAQEA\n"
+    "-----END RSA PRIVATE KEY-----"
+)
+ENTROPY_TOKEN = "9fJ2kLm4Qp7Rs1Tu5Vw8Xy"
+
+# One positive fixture and one near-miss per detector, keyed by finding kind.
+DETECTOR_CASES = (
+    ("aws_access_key", AWS_KEY, "AKIAABCDEFGHIJKLMNO"),
+    ("github_token", GITHUB_TOKEN, "ghp_shorttoken"),
+    ("private_key", PEM_BLOCK, "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----"),
+    ("jwt", JWT, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0"),
+    ("slack_token", SLACK_TOKEN, "xoxz-1234567890-abcdefghij"),
+    ("url_credentials", "https://user:s3cret@example.com/x", "https://example.com/x"),
+    ("high_entropy_string", ENTROPY_TOKEN, "abcdefghijklmnopqrst"),
+    ("phone", "+14155552671", "+1415555"),
+    ("email", "bob@example.com", "bob@localhost"),
+    ("card_number", "4111 1111 1111 1111", "4111 1111 1111 1112"),
+)
+
+
+def kinds(text):
+    return {finding["kind"] for finding in dlp.scan(text)["findings"]}
+
+
+class DetectorTableTest(unittest.TestCase):
+    def test_each_detector_has_a_positive_fixture(self):
+        for kind, positive, _ in DETECTOR_CASES:
+            with self.subTest(kind=kind):
+                self.assertIn(kind, kinds("prefix {} suffix".format(positive)))
+
+    def test_each_detector_has_a_near_miss_negative(self):
+        for kind, _, near_miss in DETECTOR_CASES:
+            with self.subTest(kind=kind):
+                self.assertNotIn(kind, kinds("prefix {} suffix".format(near_miss)))
+
+    def test_entropy_needs_two_character_classes(self):
+        # 20 distinct lowercase characters reach 4.3 bits/char and are still a word.
+        word = "abcdefghijklmnopqrst"
+        self.assertGreaterEqual(dlp.shannon_bits(word), dlp.MIN_ENTROPY)
+        self.assertNotIn("high_entropy_string", kinds(word))
+
+    def test_luhn_checksum_is_enforced(self):
+        self.assertTrue(dlp._luhn_valid("4111 1111 1111 1111"))
+        self.assertFalse(dlp._luhn_valid("4111 1111 1111 1112"))
+
+
+FIXTURE = Path(__file__).parent / "fixtures" / "dlp_sample.txt"
+
+FIXTURE_KINDS = [
+    "aws_access_key",
+    "github_token",
+    "jwt",
+    "slack_token",
+    "private_key",
+    "url_credentials",
+    "high_entropy_string",
+    "phone",
+    "email",
+    "card_number",
+]
+
+
+class FixtureTest(unittest.TestCase):
+    def test_the_committed_fixture_yields_one_finding_per_detector(self):
+        result = dlp.scan(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual([finding["kind"] for finding in result["findings"]], FIXTURE_KINDS)
+
+    def test_the_fixture_near_misses_stay_silent(self):
+        text = FIXTURE.read_text(encoding="utf-8")
+        self.assertEqual(dlp.scan(text)["count"], len(FIXTURE_KINDS))
+
+
+class FindingShapeTest(unittest.TestCase):
+    def test_span_and_digest_describe_the_match_without_carrying_it(self):
+        text = "before {} after".format(GITHUB_TOKEN)
+        finding = dlp.scan(text)["findings"][0]
+        start, end = finding["span"]
+        self.assertEqual(text[start:end], GITHUB_TOKEN)
+        self.assertEqual(finding["sha256"], dlp._digest(GITHUB_TOKEN))
+        self.assertEqual(len(finding["sha256"]), dlp.DIGEST_CHARS)
+        self.assertNotIn(GITHUB_TOKEN, json.dumps(finding))
+        self.assertEqual(set(finding), {"kind", "severity", "span", "sha256", "detector"})
+
+    def test_findings_are_sorted_and_do_not_overlap(self):
+        text = "{} {} {}".format(AWS_KEY, "bob@example.com", SLACK_TOKEN)
+        findings = dlp.scan(text)["findings"]
+        self.assertEqual([finding["span"] for finding in findings],
+                         sorted(finding["span"] for finding in findings))
+        for earlier, later in zip(findings, findings[1:]):
+            self.assertLessEqual(earlier["span"][1], later["span"][0])
+
+    def test_the_same_input_scans_identically_twice(self):
+        text = "{} {} {}".format(GITHUB_TOKEN, "bob@example.com", ENTROPY_TOKEN)
+        self.assertEqual(dlp.scan(text), dlp.scan(text))
+        self.assertEqual(json.dumps(dlp.scan(text), sort_keys=True),
+                         json.dumps(dlp.scan(text), sort_keys=True))
+
+    def test_a_marker_is_not_scanned_again(self):
+        text = "{} and [REDACTED:github_token]".format(GITHUB_TOKEN)
+        self.assertEqual([finding["kind"] for finding in dlp.scan(text)["findings"]],
+                         ["github_token"])
+
+
+class RedactionTest(unittest.TestCase):
+    def test_redaction_round_trips_and_keeps_the_surrounding_text(self):
+        text = "leading {} middle {} trailing".format(GITHUB_TOKEN, "bob@example.com")
+        redacted = dlp.redact(text)
+        self.assertEqual(redacted,
+                         "leading [REDACTED:github_token] middle "
+                         "[REDACTED:email] trailing")
+        self.assertEqual(dlp.scan(redacted)["findings"], [])
+
+    def test_redaction_leaves_clean_text_alone(self):
+        self.assertEqual(dlp.redact("nothing to see"), "nothing to see")
+
+    def test_url_credentials_are_never_rendered(self):
+        text = "see https://user:s3cret@example.com/x now"
+        redacted = dlp.redact(text)
+        self.assertNotIn("s3cret", redacted)
+        self.assertNotIn("user:", redacted)
+        self.assertEqual(redacted, "see [REDACTED:url_credentials] now")
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+
+    def run_cli(self, *argv, stdin=None):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main([
+                "--home", str(self.home),
+                "--db", str(self.home / "db.sqlite"),
+            ] + list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_no_raw_secret_reaches_stdout_or_stderr_in_text_mode(self):
+        code, out, err = self.run_cli("dlp", "scan", "--text",
+                                      "token {} here".format(GITHUB_TOKEN))
+        self.assertEqual(code, dlp.EXIT_FINDINGS)
+        self.assertNotIn(GITHUB_TOKEN, out)
+        self.assertNotIn(GITHUB_TOKEN, err)
+        self.assertIn(dlp._digest(GITHUB_TOKEN), out)
+
+    def test_no_raw_secret_reaches_stdout_or_stderr_in_json_mode(self):
+        code, out, err = self.run_cli("dlp", "scan", "--json", "--text",
+                                      "token {} here".format(GITHUB_TOKEN))
+        self.assertEqual(code, dlp.EXIT_FINDINGS)
+        self.assertNotIn(GITHUB_TOKEN, out + err)
+        payload = json.loads(out)
+        self.assertEqual(set(payload), {"count", "findings"})
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["findings"][0]["kind"], "github_token")
+
+    def test_json_redact_mode_never_carries_the_match(self):
+        code, out, err = self.run_cli("dlp", "scan", "--json", "--redact", "--text",
+                                      "key {}".format(AWS_KEY))
+        self.assertEqual(code, dlp.EXIT_FINDINGS)
+        payload = json.loads(out)
+        self.assertEqual(payload["redacted"], "key [REDACTED:aws_access_key]")
+        self.assertNotIn(AWS_KEY, out + err)
+
+    def test_fail_on_threshold_and_clean_text(self):
+        code, out, _ = self.run_cli("dlp", "scan", "--text", "nothing here")
+        self.assertEqual((code, out), (dlp.EXIT_CLEAN, "findings: 0\n"))
+
+        pii_only = "mail bob@example.com"
+        self.assertEqual(self.run_cli("dlp", "scan", "--text", pii_only)[0],
+                         dlp.EXIT_FINDINGS)
+        self.assertEqual(self.run_cli("dlp", "scan", "--text", pii_only,
+                                      "--fail-on", "any")[0], dlp.EXIT_FINDINGS)
+        self.assertEqual(self.run_cli("dlp", "scan", "--text", pii_only,
+                                      "--fail-on", "secret")[0], dlp.EXIT_CLEAN)
+        self.assertEqual(self.run_cli("dlp", "scan", "--text", pii_only,
+                                      "--fail-on", "none")[0], dlp.EXIT_CLEAN)
+
+
+class EndToEndExitCodeTest(unittest.TestCase):
+    """The 0 / 3 / 2 codes through `python -m daythread`, not in-process calls."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+
+    def run_module(self, *argv, stdin=None):
+        command = [
+            sys.executable, "-m", "daythread",
+            "--home", str(self.home), "--db", str(self.home / "db.sqlite"),
+            "dlp", "scan",
+        ]
+        return subprocess.run(command + list(argv), cwd=ROOT, capture_output=True,
+                              text=True, input=stdin, timeout=120)
+
+    def test_clean_text_exits_0(self):
+        result = self.run_module("--text", "nothing here")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("findings: 0", result.stdout)
+
+    def test_findings_exit_3_and_stay_redacted(self):
+        result = self.run_module("--text", "token {}".format(GITHUB_TOKEN))
+        self.assertEqual(result.returncode, 3)
+        self.assertNotIn(GITHUB_TOKEN, result.stdout + result.stderr)
+        self.assertIn(dlp._digest(GITHUB_TOKEN), result.stdout)
+
+    def test_redacted_stdin_round_trips(self):
+        result = self.run_module("--file", "-", "--redact", stdin="key {}\n".format(AWS_KEY))
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stdout, "key [REDACTED:aws_access_key]\n")
+        self.assertNotIn(AWS_KEY, result.stdout + result.stderr)
+
+    def test_unreadable_file_exits_2(self):
+        result = self.run_module("--file", str(self.home / "missing.txt"))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("error:", result.stderr)
+
+    def test_no_source_is_a_usage_error(self):
+        result = self.run_module()
+        self.assertEqual(result.returncode, 2)
+
+    def test_fail_on_secret_ignores_pii_only_input(self):
+        result = self.run_module("--text", "mail bob@example.com", "--fail-on", "secret")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("findings: 1", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
