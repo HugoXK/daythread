@@ -128,7 +128,7 @@ def palette_items(
             {
                 "kind": "run",
                 "label": "{} · {}".format(run.get("tool", "run"), run.get("state", "")),
-                "href": "#run-{}".format(run.get("id", "")),
+                "href": "/ui/approvals",
             }
         )
     for fact in facts:
@@ -140,7 +140,7 @@ def palette_items(
                     fact.get("predicate", ""),
                     _compact(fact.get("object", "")),
                 ),
-                "href": "#fact-{}".format(fact.get("id", "")),
+                "href": "/ui#brief",
             }
         )
     for connector in connectors:
@@ -151,7 +151,7 @@ def palette_items(
                     connector.get("name") or connector.get("id") or "connector",
                     connector.get("status", ""),
                 ),
-                "href": "#connector-{}".format(connector.get("id", "")),
+                "href": "/ui#connectors",
             }
         )
     return items
@@ -202,21 +202,15 @@ def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, 
         actions.append(
             {
                 "label": item.get("title") or item.get("kind") or "candidate",
-                "href": "#candidate-{}".format(item.get("id", "")),
             }
         )
     if len(actions) < limit:
         for task in data.get("tasks") or []:
-            actions.append(
-                {"label": task.get("title", "task"), "href": "#task-{}".format(task.get("id", ""))}
-            )
+            actions.append({"label": task.get("title", "task")})
     if len(actions) < limit:
         for run in data.get("pending_approvals") or []:
             actions.append(
-                {
-                    "label": "approve · {}".format(run.get("intent", run.get("tool", ""))),
-                    "href": "/ui/approvals",
-                }
+                {"label": "approve · {}".format(run.get("intent", run.get("tool", "")))}
             )
     return actions[:limit]
 
@@ -234,6 +228,10 @@ def today_view(conn) -> Dict[str, Any]:
         "actions": _next_actions(conn, data),
         "approvals": data.get("pending_approvals") or [],
         "health": health_line(conn),
+        "connector_names": [
+            item.get("name") or item.get("id") or "connector"
+            for item in connectors_module.list_connectors(conn)
+        ],
         "palette": palette_items(
             runs=runtime.list_runs(conn, limit=20),
             facts=memory.recent_facts(conn, limit=20),
@@ -387,21 +385,19 @@ def today_page(conn, csrf: str, page_nonce: str) -> str:
         '<p class="muted">{} · health: <span class="health">{}</span></p>'.format(
             esc(view["date"]), esc(view["health"])
         ),
-        '<h2>Brief</h2><div class="card" data-brief><p>{}</p><ul class="plain">{}</ul></div>'.format(
+        '<h2 id="brief">Brief</h2><div class="card" data-brief><p>{}</p><ul class="plain">{}</ul></div>'.format(
             esc(view["headline"]),
             "".join("<li>{}</li>".format(esc(item)) for item in view["items"])
             or '<li class="muted">Nothing scheduled.</li>',
         ),
-        '<h2>Next actions</h2><ul class="plain">{}</ul>'.format(
+        '<h2 id="actions">Next actions</h2><ul class="plain">{}</ul>'.format(
             "".join(
-                '<li class="card" data-action><a href="{}">{}</a></li>'.format(
-                    esc(action["href"]), esc(action["label"])
-                )
+                '<li class="card" data-action>{}</li>'.format(esc(action["label"]))
                 for action in view["actions"]
             )
             or '<li class="muted">No suggested action.</li>'
         ),
-        '<h2>Pending approvals</h2><ul class="plain">{}</ul>'.format(
+        '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul>'.format(
             "".join(
                 '<li class="card" data-approval>{} · <a href="/ui/approvals">{}</a></li>'.format(
                     esc(run.get("risk", "risk")), esc(run.get("intent", run.get("tool", "run")))
@@ -409,6 +405,9 @@ def today_page(conn, csrf: str, page_nonce: str) -> str:
                 for run in view["approvals"]
             )
             or '<li class="muted">No pending approvals.</li>'
+        ),
+        '<h2 id="connectors">Connectors</h2><p class="muted">{}</p>'.format(
+            " · ".join(esc(name) for name in view["connector_names"]) or "No connectors."
         ),
         '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '
         "to open the command palette.</p>",

@@ -234,8 +234,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     self._json(200, {"ok": True, "version": __version__}, request_id)
                     return
                 if path == "/ui" and method == "GET":
-                    enabled = get_setting(conn, "api.ui_enabled", "1") or "1"
-                    if enabled not in ("1", "true", "yes"):
+                    if not _ui_enabled(conn):
                         self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
                         return
                     page_nonce = ui.nonce()
@@ -247,8 +246,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     )
                     return
                 if path == "/ui/approvals" and method == "GET":
-                    enabled = get_setting(conn, "api.ui_enabled", "1") or "1"
-                    if enabled not in ("1", "true", "yes"):
+                    if not _ui_enabled(conn):
                         self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
                         return
                     page_nonce = ui.nonce()
@@ -535,6 +533,9 @@ def _make_handler(home: Path, db_path: Path, token: str):
         def _handle_ui_approval(
             self, path: str, method: str, conn, request_id: str
         ) -> None:
+            if not _ui_enabled(conn):
+                self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                return
             if method != "POST":
                 self._json(
                     405,
@@ -713,6 +714,16 @@ def _make_handler(home: Path, db_path: Path, token: str):
             self.wfile.write(encoded)
 
     return Handler
+
+
+def _ui_enabled(conn) -> bool:
+    """Single switch for the whole ``/ui`` shell, writes included.
+
+    The mutating route used to check only CSRF, so ``api.ui_enabled=0`` closed
+    the two pages while ``POST /ui/approvals/<id>`` still approved a run.
+    """
+    value = get_setting(conn, "api.ui_enabled", "1") or "1"
+    return value in ("1", "true", "yes")
 
 
 def _hostname(header: str) -> str:

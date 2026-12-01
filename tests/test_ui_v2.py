@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from daythread import runtime, ui
-from daythread.db import connect, init_db
+from daythread.db import connect, init_db, set_setting
 from daythread.server import ApiServer
 
 
@@ -216,6 +216,33 @@ class Security(UiV2Test):
             "/ui/approvals/{}".format(run["id"]), {"csrf": "bogus", "decision": "approve"}
         )
         self.assertEqual(status, 403)
+        self.assertEqual(self.state(run["id"]), "pending_approval")
+
+    def test_token_never_embedded_and_nonce_per_response(self):
+        _, headers_a, body_a = self.get("/ui")
+        _, headers_b, body_b = self.get("/ui")
+        _, _, approvals = self.get("/ui/approvals")
+        self.assertNotEqual(self.server.token, "")
+        self.assertNotIn(self.server.token, body_a)
+        self.assertNotIn(self.server.token, body_b)
+        self.assertNotIn(self.server.token, approvals)
+        nonce_a = re.search(r"'nonce-([A-Za-z0-9_-]+)'", headers_a.get("Content-Security-Policy", ""))
+        nonce_b = re.search(r"'nonce-([A-Za-z0-9_-]+)'", headers_b.get("Content-Security-Policy", ""))
+        self.assertIsNotNone(nonce_a)
+        self.assertIsNotNone(nonce_b)
+        self.assertNotEqual(nonce_a.group(1), nonce_b.group(1))
+
+    def test_ui_disabled_closes_pages_and_writes(self):
+        run = self.pending()
+        csrf = self.csrf()
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get("/ui")[0], 404)
+        self.assertEqual(self.get("/ui/approvals")[0], 404)
+        status, _, _ = self.post(
+            "/ui/approvals/{}".format(run["id"]), {"csrf": csrf, "decision": "approve"}
+        )
+        self.assertEqual(status, 404)
         self.assertEqual(self.state(run["id"]), "pending_approval")
 
     def test_xss_corpus_escaped(self):
