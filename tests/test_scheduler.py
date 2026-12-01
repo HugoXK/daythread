@@ -83,6 +83,39 @@ class SchedulerTest(unittest.TestCase):
         }
         self.assertIn("webhook.expiry.warned", actions)
 
+    @unittest.skipUnless(HAVE_CRYPTO, "cryptography is not installed")
+    def test_maintenance_expiry_window_uses_tick_anchor(self):
+        anchor = datetime(2027, 1, 1, 3, 0, tzinfo=timezone.utc)
+        expires = datetime(2027, 1, 10, 3, 0, tzinfo=timezone.utc)
+        webhook.create_subscription(self.conn, self.home, "anchor", expires_at=expires.isoformat())
+        result = scheduler.tick(self.conn, self.home, "maintenance", now=anchor)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["detail"]["webhook_expiry_warnings"], 1)
+        notifications = scheduler.list_notifications(self.conn)
+        self.assertEqual(len(notifications), 1)
+        self.assertIn("anchor", notifications[0]["title"])
+
+    @unittest.skipUnless(HAVE_CRYPTO, "cryptography is not installed")
+    def test_maintenance_skips_paused_expiring_webhooks(self):
+        soon = (NIGHT + timedelta(days=3)).isoformat()
+        webhook.create_subscription(self.conn, self.home, "active-soon", expires_at=soon)
+        webhook.create_subscription(self.conn, self.home, "paused-soon", expires_at=soon)
+        webhook.set_subscription_status(self.conn, "paused-soon", "paused")
+        result = scheduler.tick(self.conn, self.home, "maintenance", now=NIGHT)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["detail"]["webhook_expiry_warnings"], 1)
+        notifications = scheduler.list_notifications(self.conn)
+        self.assertEqual(len(notifications), 1)
+        self.assertIn("active-soon", notifications[0]["title"])
+        self.assertNotIn("paused-soon", notifications[0]["title"])
+        targets = [
+            row["target"]
+            for row in self.conn.execute(
+                "SELECT target FROM audit WHERE action = 'webhook.expiry.warned'"
+            ).fetchall()
+        ]
+        self.assertEqual(targets, ["active-soon"])
+
     def test_run_due_windows(self):
         due = scheduler.run_due(self.conn, self.home, now=MORNING)
         self.assertEqual(len(due), 1)

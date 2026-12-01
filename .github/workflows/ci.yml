@@ -56,8 +56,16 @@ jobs:
         run: python -m pip install -e ".[crypto,dev]"
       - name: Install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Verify bubblewrap
+        run: bwrap --version
       - name: bwrap sandbox integration
-        run: python -m unittest -v tests.test_sandbox
+        run: |
+          set -o pipefail
+          python -m unittest -v tests.test_sandbox 2>&1 | tee /tmp/bwrap-tests.log
+          if grep -q 'test_bwrap_shell_runs_in_sandbox .*skipped' /tmp/bwrap-tests.log; then
+            echo "bwrap integration test was skipped; the job would pass vacuously" >&2
+            exit 1
+          fi
 
   sidecar:
     runs-on: ubuntu-22.04

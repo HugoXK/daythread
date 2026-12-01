@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import sys
@@ -88,10 +89,16 @@ def _docker(
     wrapped = list(command)
     if wrapped and wrapped[0] == sys.executable:
         wrapped[0] = container_python
+    user_args: List[str] = []
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        user_args = ["--user", "{}:{}".format(os.getuid(), os.getgid())]
     return [
         executable,
         "run",
         "--rm",
+    ] + user_args + [
+        "--security-opt",
+        "no-new-privileges",
         "--network",
         network,
         "--read-only",
@@ -111,6 +118,10 @@ def _docker(
         "PYTHONDONTWRITEBYTECODE=1",
         "-e",
         "PYTHONPATH={}".format(package_root),
+        "-e",
+        "HOME={}".format(home),
+        "-e",
+        "USER=daythread",
         image,
     ] + wrapped
 

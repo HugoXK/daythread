@@ -77,7 +77,6 @@
   handle the Windows `.exe` suffix correctly; new `desktop.yml` workflow builds
   Linux (deb/AppImage) and Windows bundles with sidecars on `main` pushes, tags,
   and manual dispatch, uploading artifacts.
-- 277 unit tests.
 
 ## 0.24.0 — brand and UI redesign
 

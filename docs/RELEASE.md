@@ -50,7 +50,7 @@ it. `externalBin` is already enabled in `tauri.conf.json`, so bundling builds
 the sidecar first automatically:
 
 ```bash
-python3 -m pip install -e ".[sidecar]"
+python3 -m pip install -e ".[crypto,sidecar]"
 make tauri-bundle
 ```
 

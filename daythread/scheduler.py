@@ -58,7 +58,12 @@ def tick(
                 keep_recent_runs=int(get_setting(conn, "maintenance.keep_runs", "200") or 200),
             )
             warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
-            expiring = webhook.list_subscriptions(conn, expiring_days=warn_days)
+            expiring = webhook.list_subscriptions(
+                conn,
+                include_inactive=False,
+                expiring_days=warn_days,
+                now=moment,
+            )
             for item in expiring:
                 _notify(
                     conn,
