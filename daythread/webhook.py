@@ -5,19 +5,27 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
+import secrets as _secrets
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from . import obs, proactivity
 from .crypto import SecretVault
-from .db import canonical, json_load, row_to_dict, utc_now
+from .db import canonical, json_load, row_to_dict, set_setting, utc_now
 from .errors import ValidationError
 
 SIGNATURE_HEADER = "X-Daythread-Signature"
 TIMESTAMP_HEADER = "X-Daythread-Timestamp"
 DEFAULT_MAX_AGE = 300
+SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# The management API lives at /v1/webhooks/subscriptions, so no source may
+# share that prefix (the routing test in test_webhook_subscriptions pins it).
+RESERVED_SOURCE_PREFIX = "subscriptions"
+SUBSCRIPTION_PROVIDERS = ("generic", "microsoft", "google", "feishu")
 
 
 def set_secret(conn, home: Path, source: str, secret: str) -> None:
@@ -131,6 +139,10 @@ def ingest(
         """,
         (event_id, source, dedupe_key, canonical(payload), utc_now()),
     )
+    conn.execute(
+        "UPDATE webhook_subscriptions SET last_used_at = ? WHERE source = ?",
+        (utc_now(), source),
+    )
     conn.commit()
     if cursor.rowcount == 0:
         row = conn.execute(
@@ -196,3 +208,155 @@ def list_events(conn, limit: int = 50) -> List[Dict[str, Any]]:
 
 def _secret_name(source: str) -> str:
     return "webhook.{}".format(source)
+
+
+def _subscription_row(row) -> Dict[str, Any]:
+    item = row_to_dict(row)
+    item["events"] = json_load(item["events"])
+    return item
+
+
+def create_subscription(
+    conn,
+    home: Path,
+    source: str,
+    provider: str = "generic",
+    secret: Optional[str] = None,
+    events: Optional[List[str]] = None,
+    expires_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not source or not SOURCE_PATTERN.match(source):
+        raise ValidationError("invalid webhook source")
+    if source.lower().startswith(RESERVED_SOURCE_PREFIX):
+        raise ValidationError(
+            "webhook source is reserved for the management API: {}".format(source)
+        )
+    if provider not in SUBSCRIPTION_PROVIDERS:
+        raise ValidationError(
+            "provider must be one of {}".format(", ".join(SUBSCRIPTION_PROVIDERS))
+        )
+    if expires_at:
+        try:
+            expires_at = datetime.fromisoformat(str(expires_at)).isoformat()
+        except ValueError:
+            raise ValidationError("expires_at must be an ISO date")
+    existing = conn.execute(
+        "SELECT id FROM webhook_subscriptions WHERE source = ?", (source,)
+    ).fetchone()
+    if existing:
+        raise ValidationError("subscription for source {} already exists".format(source))
+    value = str(secret or "").strip() or _secrets.token_urlsafe(32)
+    set_secret(conn, Path(home), source, value)
+    now = utc_now()
+    subscription_id = uuid4().hex
+    conn.execute(
+        """
+        INSERT INTO webhook_subscriptions(
+            id, source, provider, events, status, expires_at, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, 'active', ?, ?, ?)
+        """,
+        (
+            subscription_id,
+            source,
+            provider,
+            canonical(list(events or [])),
+            expires_at,
+            now,
+            now,
+        ),
+    )
+    conn.commit()
+    set_setting(conn, "webhook.{}.mode".format(source), provider)
+    obs.audit(
+        conn,
+        "webhook.subscribed",
+        actor="user",
+        target=source,
+        detail={"provider": provider},
+    )
+    return {
+        "id": subscription_id,
+        "source": source,
+        "provider": provider,
+        "events": list(events or []),
+        "status": "active",
+        "expires_at": expires_at,
+        "created_at": now,
+        "secret": value,
+    }
+
+
+def get_subscription(conn, source: str) -> Dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM webhook_subscriptions WHERE source = ?", (source,)
+    ).fetchone()
+    if row is None:
+        raise KeyError("subscription not found: {}".format(source))
+    return _subscription_row(row)
+
+
+def list_subscriptions(
+    conn,
+    include_inactive: bool = True,
+    expiring_days: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    query = "SELECT * FROM webhook_subscriptions"
+    if not include_inactive:
+        query += " WHERE status = 'active'"
+    query += " ORDER BY source"
+    items = [_subscription_row(row) for row in conn.execute(query).fetchall()]
+    if expiring_days is None:
+        return items
+    deadline = datetime.now(timezone.utc) + timedelta(days=expiring_days)
+    expiring = []
+    for item in items:
+        if not item.get("expires_at"):
+            continue
+        try:
+            moment = datetime.fromisoformat(str(item["expires_at"]))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        if moment <= deadline:
+            expiring.append(item)
+    return expiring
+
+
+def rotate_secret(conn, home: Path, source: str) -> Dict[str, Any]:
+    subscription = get_subscription(conn, source)
+    value = _secrets.token_urlsafe(32)
+    set_secret(conn, Path(home), source, value)
+    conn.execute(
+        "UPDATE webhook_subscriptions SET updated_at = ? WHERE source = ?",
+        (utc_now(), source),
+    )
+    conn.commit()
+    obs.audit(conn, "webhook.secret.rotated", actor="user", target=source)
+    return {**subscription, "secret": value}
+
+
+def set_subscription_status(conn, source: str, status: str) -> Dict[str, Any]:
+    if status not in ("active", "paused"):
+        raise ValidationError("status must be active or paused")
+    subscription = get_subscription(conn, source)
+    conn.execute(
+        "UPDATE webhook_subscriptions SET status = ?, updated_at = ? WHERE source = ?",
+        (status, utc_now(), source),
+    )
+    conn.commit()
+    action = "webhook.resumed" if status == "active" else "webhook.paused"
+    obs.audit(conn, action, actor="user", target=source)
+    return {**subscription, "status": status}
+
+
+def delete_subscription(conn, home: Path, source: str) -> Dict[str, Any]:
+    subscription = get_subscription(conn, source)
+    conn.execute("DELETE FROM webhook_subscriptions WHERE source = ?", (source,))
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?", ("webhook.{}.mode".format(source),)
+    )
+    conn.commit()
+    delete_secret(conn, Path(home), source)
+    obs.audit(conn, "webhook.unsubscribed", actor="user", target=source)
+    return {"source": subscription["source"], "deleted": True}

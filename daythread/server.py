@@ -13,6 +13,7 @@ import sqlite3
 import ssl
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -260,7 +261,11 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 if path.startswith("/ui/approvals/"):
                     self._handle_ui_approval(path, method, conn, request_id)
                     return
-                if method == "POST" and path.startswith("/v1/webhooks/"):
+                if (
+                    method == "POST"
+                    and path.startswith("/v1/webhooks/")
+                    and not _is_subscription_management_path(path)
+                ):
                     self._handle_webhook(path, conn, request_id)
                     return
                 if not self._authorized():
@@ -485,6 +490,44 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 return 200, response.to_dict()
             if method == "GET" and path == "/v1/metrics":
                 return 200, obs.snapshot(conn)
+            if path == "/v1/webhooks/subscriptions":
+                if method == "GET":
+                    expiring = query.get("expiring_days", [None])[0]
+                    days = int(expiring) if expiring else None
+                    return 200, webhook.list_subscriptions(
+                        conn,
+                        include_inactive=query.get("all", ["1"])[0]
+                        in ("1", "true", "yes"),
+                        expiring_days=days,
+                    )
+                if method == "POST":
+                    source = str(body.get("source", "")).strip()
+                    subscription = webhook.create_subscription(
+                        conn,
+                        home,
+                        source,
+                        provider=str(body.get("provider", "generic") or "generic"),
+                        secret=str(body.get("secret") or "") or None,
+                        events=body.get("events") or [],
+                        expires_at=body.get("expires_at"),
+                    )
+                    return 201, subscription
+            if path.startswith("/v1/webhooks/subscriptions/"):
+                parts = path.split("/")
+                source = parts[4]
+                if len(parts) == 5:
+                    if method == "GET":
+                        return 200, webhook.get_subscription(conn, source)
+                    if method == "DELETE":
+                        return 200, webhook.delete_subscription(conn, home, source)
+                if len(parts) == 6 and method == "POST":
+                    action = parts[5]
+                    if action == "rotate":
+                        return 200, webhook.rotate_secret(conn, home, source)
+                    if action == "pause":
+                        return 200, webhook.set_subscription_status(conn, source, "paused")
+                    if action == "resume":
+                        return 200, webhook.set_subscription_status(conn, source, "active")
             return 404, {"error": "not_found", "path": path}
 
         def _host_allowed(self, conn) -> bool:
@@ -615,6 +658,17 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 self._json(401, {"error": "unauthorized", "request_id": request_id}, request_id)
                 return
             try:
+                subscription = webhook.get_subscription(conn, source)
+            except KeyError:
+                subscription = None
+            if subscription and subscription.get("status") != "active":
+                self._json(
+                    403,
+                    {"error": "webhook_paused", "request_id": request_id},
+                    request_id,
+                )
+                return
+            try:
                 raw = self._read_raw()
             except ValueError as exc:
                 self._json(400, {"error": str(exc), "request_id": request_id}, request_id)
@@ -716,6 +770,18 @@ def _make_handler(home: Path, db_path: Path, token: str):
     return Handler
 
 
+def _is_subscription_management_path(path: str) -> bool:
+    """The management API owns exactly ``subscriptions`` and its children.
+
+    A prefix match here routed a legal source such as ``subscriptions-live``
+    to the authenticated branch, so a signed delivery to it could never be
+    answered.
+    """
+    return path == "/v1/webhooks/subscriptions" or path.startswith(
+        "/v1/webhooks/subscriptions/"
+    )
+
+
 def _ui_enabled(conn) -> bool:
     """Single switch for the whole ``/ui`` shell, writes included.
 
@@ -768,6 +834,22 @@ def _prometheus(conn: sqlite3.Connection) -> str:
         lines.append(
             'daythread_net_denied_total{{reason="{}"}} {}'.format(reason, count)
         )
+    lines.append("# TYPE daythread_webhook_subscriptions gauge")
+    for status in ("active", "paused"):
+        count = conn.execute(
+            "SELECT COUNT(*) FROM webhook_subscriptions WHERE status = ?", (status,)
+        ).fetchone()[0]
+        lines.append(
+            'daythread_webhook_subscriptions{{status="{}"}} {}'.format(status, count)
+        )
+    cutoff = (
+        datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
+    ).isoformat()
+    recent = conn.execute(
+        "SELECT COUNT(*) FROM webhook_events WHERE ts >= ?", (cutoff,)
+    ).fetchone()[0]
+    lines.append("# TYPE daythread_webhook_events_24h gauge")
+    lines.append("daythread_webhook_events_24h {}".format(recent))
     return "\n".join(lines) + "\n"
 
 
@@ -843,6 +925,23 @@ def _openapi() -> Dict[str, Any]:
             "/ui": {"get": {"summary": "Local dashboard", "security": []}},
             "/v1/webhooks/{source}": {
                 "post": {"summary": "Signed webhook ingestion", "security": []}
+            },
+            "/v1/webhooks/subscriptions": {
+                "get": {"summary": "List webhook subscriptions"},
+                "post": {"summary": "Create a webhook subscription"},
+            },
+            "/v1/webhooks/subscriptions/{source}": {
+                "get": {"summary": "Get a webhook subscription"},
+                "delete": {"summary": "Delete a webhook subscription"},
+            },
+            "/v1/webhooks/subscriptions/{source}/rotate": {
+                "post": {"summary": "Rotate a webhook secret"}
+            },
+            "/v1/webhooks/subscriptions/{source}/pause": {
+                "post": {"summary": "Pause ingestion for a source"}
+            },
+            "/v1/webhooks/subscriptions/{source}/resume": {
+                "post": {"summary": "Resume ingestion for a source"}
             },
         },
     }

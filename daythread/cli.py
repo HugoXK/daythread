@@ -494,6 +494,28 @@ def build_parser() -> argparse.ArgumentParser:
     webhook_sign.add_argument("--payload", required=True)
     webhook_events = webhook_sub.add_parser("events", help="list webhook events")
     webhook_events.add_argument("--limit", type=int, default=50)
+    webhook_sub_cmd = webhook_sub.add_parser("sub", help="manage webhook subscriptions")
+    webhook_sub_sub = webhook_sub_cmd.add_subparsers(dest="webhook_sub_cmd", required=True)
+    webhook_sub_add = webhook_sub_sub.add_parser("add", help="create a subscription")
+    webhook_sub_add.add_argument("source")
+    webhook_sub_add.add_argument("--provider", default="generic",
+                                 choices=list(webhook.SUBSCRIPTION_PROVIDERS))
+    webhook_sub_add.add_argument("--secret", default=None)
+    webhook_sub_add.add_argument("--events", default=None, help="comma separated event list stored for the provider (not enforced locally)")
+    webhook_sub_add.add_argument("--expires", default=None, help="ISO date kept as a renewal reminder (not enforced locally)")
+    webhook_sub_ls = webhook_sub_sub.add_parser("ls", help="list subscriptions")
+    webhook_sub_ls.add_argument("--active", action="store_true", dest="sub_active")
+    webhook_sub_ls.add_argument("--expiring-days", type=int, default=None)
+    webhook_sub_show = webhook_sub_sub.add_parser("show", help="show one subscription")
+    webhook_sub_show.add_argument("source")
+    webhook_sub_rotate = webhook_sub_sub.add_parser("rotate", help="rotate the source secret")
+    webhook_sub_rotate.add_argument("source")
+    webhook_sub_pause = webhook_sub_sub.add_parser("pause", help="pause ingestion")
+    webhook_sub_pause.add_argument("source")
+    webhook_sub_resume = webhook_sub_sub.add_parser("resume", help="resume ingestion")
+    webhook_sub_resume.add_argument("source")
+    webhook_sub_rm = webhook_sub_sub.add_parser("rm", help="delete a subscription")
+    webhook_sub_rm.add_argument("source")
 
     relay_p = sub.add_parser("relay", help="self-hosted E2EE sync relay")
     relay_sub = relay_p.add_subparsers(dest="relay_cmd", required=True)
@@ -1753,6 +1775,14 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     print("api_token:   {}".format((home / "api_token").exists()))
     print("sandbox:     {}".format(get_setting(conn, "sandbox.backend", "none")))
     print("model_egress:{}".format(get_setting(conn, "model.egress", "allow")))
+    subscriptions = webhook.list_subscriptions(conn)
+    active = [item for item in subscriptions if item.get("status") == "active"]
+    paused = [item for item in subscriptions if item.get("status") != "active"]
+    warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
+    expiring = webhook.list_subscriptions(conn, expiring_days=warn_days)
+    print("webhooks:    {} active, {} paused, {} renewal-due<={}d (advisory)".format(
+        len(active), len(paused), len(expiring), warn_days
+    ))
     egress = net.policy_from(conn)
     print("net:         private={} http={} allow_hosts={}".format(
         "allow" if egress.allow_private else "deny",
@@ -1988,6 +2018,82 @@ def _webhook(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             for item in items:
                 print("{}  {:<14} {}".format(item["ts"], item["source"], item["dedupe_key"] or "-"))
+    elif args.webhook_cmd == "sub":
+        _webhook_sub(args, conn, home)
+
+
+def _webhook_sub(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.webhook_sub_cmd == "add":
+        secret = args.secret
+        if secret is None:
+            if sys.stdin.isatty():
+                secret = getpass.getpass("webhook secret (empty to generate): ")
+            else:
+                secret = sys.stdin.read().strip()
+        events = [item.strip() for item in str(args.events or "").split(",") if item.strip()]
+        try:
+            subscription = webhook.create_subscription(
+                conn,
+                home,
+                args.source,
+                provider=args.provider,
+                secret=secret or None,
+                events=events,
+                expires_at=args.expires,
+            )
+        except ValidationError as exc:
+            raise ValueError(str(exc))
+        if args.as_json:
+            _print_json(subscription)
+        else:
+            print("subscription {} active (provider {})".format(
+                subscription["source"], subscription["provider"]
+            ))
+            print("endpoint: POST /v1/webhooks/{}".format(subscription["source"]))
+            print("secret: {}".format(subscription["secret"]))
+    elif args.webhook_sub_cmd == "ls":
+        items = webhook.list_subscriptions(
+            conn,
+            include_inactive=not bool(args.sub_active),
+            expiring_days=args.expiring_days,
+        )
+        if args.as_json:
+            _print_json(items)
+        else:
+            for item in items:
+                print(
+                    "{:<20} {:<8} {:<10} last_used={} expires={}".format(
+                        item["source"],
+                        item["status"],
+                        item["provider"],
+                        item.get("last_used_at") or "-",
+                        item.get("expires_at") or "-",
+                    )
+                )
+    elif args.webhook_sub_cmd == "show":
+        _print_json(webhook.get_subscription(conn, args.source))
+    elif args.webhook_sub_cmd == "rotate":
+        subscription = webhook.rotate_secret(conn, home, args.source)
+        if args.as_json:
+            _print_json(subscription)
+        else:
+            print("rotated secret for {}".format(subscription["source"]))
+            print("secret: {}".format(subscription["secret"]))
+    elif args.webhook_sub_cmd == "pause":
+        subscription = webhook.set_subscription_status(conn, args.source, "paused")
+        _print_json(subscription) if args.as_json else print(
+            "paused webhook source {}".format(subscription["source"])
+        )
+    elif args.webhook_sub_cmd == "resume":
+        subscription = webhook.set_subscription_status(conn, args.source, "active")
+        _print_json(subscription) if args.as_json else print(
+            "resumed webhook source {}".format(subscription["source"])
+        )
+    elif args.webhook_sub_cmd == "rm":
+        result = webhook.delete_subscription(conn, home, args.source)
+        _print_json(result) if args.as_json else print(
+            "deleted subscription {}".format(result["source"])
+        )
 
 
 def _privacy(args: argparse.Namespace, conn) -> None:

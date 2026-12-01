@@ -330,7 +330,17 @@ dt proactive [--deliver] | candidate list | feedback <id> accept|ignore|mute
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
 dt notifications | scheduler list
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
+dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D]
+dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>
 ```
+
+`dt webhook sub` manages the subscription records behind `POST /v1/webhooks/{source}`.
+`--events` takes a comma separated event list stored for the provider (not
+enforced locally); `--expires` takes an ISO date kept as a renewal reminder (not
+enforced locally), and `dt doctor` reports it as advisory (`renewal-due<=Nd`).
+Neither flag changes what the ingestion endpoint accepts. A `source` that starts
+with `subscriptions` (case-insensitive) is reserved for the management API and is
+rejected at create with a validation error.
 
 ## Sync, relay, backup
 
