@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
+import sys
 from pathlib import Path
 from typing import List
 
@@ -76,20 +78,34 @@ def _docker(
         raise ValidationError("docker is not installed")
     home = Path(home).resolve()
     image = str(get_setting(conn, "sandbox.docker_image", "daythread:latest"))
+    container_python = str(
+        get_setting(conn, "sandbox.docker_python", "python3") or "python3"
+    )
     default_network = "bridge" if allow_network else "none"
     network = str(
         get_setting(conn, "sandbox.docker_network", default_network) or default_network
     )
     package_root = Path(__file__).resolve().parent.parent
+    wrapped = list(command)
+    if wrapped and wrapped[0] == sys.executable:
+        wrapped[0] = container_python
+    user_args: List[str] = []
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        user_args = ["--user", "{}:{}".format(os.getuid(), os.getgid())]
     return [
         executable,
         "run",
         "--rm",
+    ] + user_args + [
+        "--security-opt",
+        "no-new-privileges",
         "--network",
         network,
         "--read-only",
         "--tmpfs",
         "/tmp",
+        "--entrypoint",
+        "",
         "-v",
         "{}:{}".format(home, home),
         "-v",
@@ -100,8 +116,14 @@ def _docker(
         "DAYTHREAD_HOME={}".format(home),
         "-e",
         "PYTHONDONTWRITEBYTECODE=1",
+        "-e",
+        "PYTHONPATH={}".format(package_root),
+        "-e",
+        "HOME={}".format(home),
+        "-e",
+        "USER=daythread",
         image,
-    ] + list(command)
+    ] + wrapped
 
 
 def _bwrap(

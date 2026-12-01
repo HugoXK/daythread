@@ -45,21 +45,17 @@ the exported public key.
 
 ## Tauri sidecar
 
-Build a standalone `dt` binary and place it where Tauri expects it:
+Build a standalone `dt` binary (PyInstaller) and place it where Tauri expects
+it. `externalBin` is already enabled in `tauri.conf.json`, so bundling builds
+the sidecar first automatically:
 
 ```bash
 python3 -m pip install -e ".[crypto,sidecar]"
-make sidecar
+make tauri-bundle
 ```
 
-Then add this to `desktop-tauri/src-tauri/tauri.conf.json` under `bundle`:
-
-```json
-"externalBin": ["binaries/dt"]
-```
-
-and bundle with `make tauri-bundle`. The app still honors `DAYTHREAD_BIN` for
-development.
+Build the sidecar with an interpreter whose architecture matches the Rust
+target triple. The app still honors `DAYTHREAD_BIN` for development.
 
 ## CI
 

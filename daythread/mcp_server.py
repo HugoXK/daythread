@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO
 
-from . import __version__, brief, connectors, memory, runtime
+from . import __version__, brief, connectors, memory, runtime, webhook
 from .errors import ValidationError
 
 READ_TOOLS = {
@@ -17,8 +17,14 @@ READ_TOOLS = {
     "daythread.calendar_list",
     "daythread.approvals",
     "daythread.connectors",
+    "daythread.webhooks",
 }
-WRITE_TOOLS = {"daythread.memory_remember", "daythread.propose_plan"}
+WRITE_TOOLS = {
+    "daythread.memory_remember",
+    "daythread.propose_plan",
+    "daythread.webhook_pause",
+    "daythread.webhook_resume",
+}
 
 
 def _schemas() -> List[Dict[str, Any]]:
@@ -72,6 +78,35 @@ def _schemas() -> List[Dict[str, Any]]:
             "name": "daythread.connectors",
             "description": "List connector status.",
             "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "daythread.webhooks",
+            "description": "List webhook subscriptions with status and expiry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "active_only": {"type": "boolean"},
+                    "expiring_days": {"type": "integer", "minimum": 1},
+                },
+            },
+        },
+        {
+            "name": "daythread.webhook_pause",
+            "description": "Pause inbound ingestion for a webhook source.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"source": {"type": "string"}},
+                "required": ["source"],
+            },
+        },
+        {
+            "name": "daythread.webhook_resume",
+            "description": "Resume inbound ingestion for a webhook source.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"source": {"type": "string"}},
+                "required": ["source"],
+            },
         },
         {
             "name": "daythread.memory_remember",
@@ -275,6 +310,14 @@ def _get_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _set_webhook_status(conn, arguments: Dict[str, Any], status: str) -> Any:
+    source = str(arguments.get("source", ""))
+    try:
+        return webhook.set_subscription_status(conn, source, status)
+    except KeyError:
+        raise ValidationError("unknown source: {}".format(source)) from None
+
+
 def _call(conn, home: Path, name: str, arguments: Dict[str, Any]) -> Any:
     if name == "daythread.today":
         return (
@@ -318,6 +361,17 @@ def _call(conn, home: Path, name: str, arguments: Dict[str, Any]) -> Any:
         return runtime.pending_runs(conn)
     if name == "daythread.connectors":
         return connectors.list_connectors(conn)
+    if name == "daythread.webhooks":
+        expiring = arguments.get("expiring_days")
+        return webhook.list_subscriptions(
+            conn,
+            include_inactive=not bool(arguments.get("active_only", False)),
+            expiring_days=int(expiring) if expiring else None,
+        )
+    if name == "daythread.webhook_pause":
+        return _set_webhook_status(conn, arguments, "paused")
+    if name == "daythread.webhook_resume":
+        return _set_webhook_status(conn, arguments, "active")
     if name == "daythread.memory_remember":
         return _remember(conn, arguments)
     if name == "daythread.propose_plan":

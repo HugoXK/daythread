@@ -1,5 +1,8 @@
+import os
 import platform
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +12,22 @@ from daythread import runtime, sandbox
 from daythread.db import connect, init_db, set_setting
 
 HAS_SANDBOX = platform.system() == "Darwin" and shutil.which("sandbox-exec")
+HAS_DOCKER = bool(shutil.which("docker"))
+HAS_BWRAP = bool(shutil.which("bwrap"))
+
+
+def _sandbox_image_available() -> bool:
+    if not HAS_DOCKER:
+        return False
+    try:
+        result = subprocess.run(
+            ["docker", "image", "inspect", "daythread:latest"],
+            capture_output=True,
+            timeout=30,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 class SandboxTest(unittest.TestCase):
@@ -58,6 +77,45 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(wrapped[wrapped.index("--network") + 1], "none")
         self.assertTrue(any(str(self.home.resolve()) in part for part in wrapped))
 
+    def test_docker_wrap_overrides_entrypoint_and_maps_python(self):
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/docker"):
+            set_setting(self.conn, "sandbox.backend", "docker")
+            wrapped = sandbox.wrap(
+                [sys.executable, "-m", "daythread.tool_runner"],
+                self.conn,
+                self.home,
+                allow_network=False,
+            )
+        self.assertEqual(wrapped[wrapped.index("--entrypoint") + 1], "")
+        self.assertEqual(wrapped[wrapped.index("--network") + 1], "none")
+        self.assertTrue(any(item.startswith("PYTHONPATH=") for item in wrapped))
+        image_index = wrapped.index("daythread:latest")
+        self.assertEqual(wrapped[image_index + 1], "python3")
+        self.assertEqual(wrapped[image_index + 2], "-m")
+
+    def test_docker_wrap_withholds_root_and_privilege_escalation(self):
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/docker"):
+            set_setting(self.conn, "sandbox.backend", "docker")
+            wrapped = sandbox.wrap(["echo", "hi"], self.conn, self.home)
+        self.assertEqual(
+            wrapped[wrapped.index("--security-opt") + 1], "no-new-privileges"
+        )
+        if hasattr(os, "getuid"):
+            self.assertEqual(
+                wrapped[wrapped.index("--user") + 1],
+                "{}:{}".format(os.getuid(), os.getgid()),
+            )
+        self.assertIn("HOME={}".format(self.home.resolve()), wrapped)
+        self.assertIn("USER=daythread", wrapped)
+
+    def test_docker_wrap_keeps_non_python_commands(self):
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/docker"):
+            set_setting(self.conn, "sandbox.backend", "docker")
+            wrapped = sandbox.wrap(["/bin/sh", "-c", "echo hi"], self.conn, self.home)
+        image_index = wrapped.index("daythread:latest")
+        self.assertEqual(wrapped[image_index + 1], "/bin/sh")
+        self.assertEqual(wrapped[image_index + 2], "-c")
+
     @unittest.skipUnless(HAS_SANDBOX, "sandbox-exec is not available")
     def test_shell_runs_in_sandbox(self):
         set_setting(self.conn, "sandbox.backend", "sandbox-exec")
@@ -67,6 +125,74 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(run["state"], "completed")
         executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
         self.assertIn("sandboxed", executed["payload"]["data"]["stdout"])
+
+    @unittest.skipUnless(HAS_BWRAP, "bwrap is not installed")
+    def test_bwrap_shell_runs_in_sandbox(self):
+        set_setting(self.conn, "sandbox.backend", "bwrap")
+        run = runtime.propose(
+            self.conn, self.home, "shell.run", {"command": "echo bwrap-sandboxed"}
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "completed")
+        executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
+        self.assertIn("bwrap-sandboxed", executed["payload"]["data"]["stdout"])
+
+    @unittest.skipUnless(_sandbox_image_available(), "daythread:latest image is not built")
+    def test_docker_shell_runs_in_sandbox(self):
+        set_setting(self.conn, "sandbox.backend", "docker")
+        run = runtime.propose(
+            self.conn, self.home, "shell.run", {"command": "echo docker-sandboxed"}
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "completed")
+        executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
+        self.assertIn("docker-sandboxed", executed["payload"]["data"]["stdout"])
+
+    @unittest.skipUnless(
+        _sandbox_image_available() and hasattr(os, "getuid"),
+        "docker or the daythread:latest image is not available",
+    )
+    def test_docker_runs_as_the_caller_user(self):
+        set_setting(self.conn, "sandbox.backend", "docker")
+        wrapped = sandbox.wrap(
+            ["sh", "-c", "id -u; id -g; echo $HOME; echo $USER"],
+            self.conn,
+            self.home,
+            allow_network=False,
+        )
+        self.assertEqual(
+            wrapped[wrapped.index("--user") + 1],
+            "{}:{}".format(os.getuid(), os.getgid()),
+        )
+        completed = subprocess.run(wrapped, capture_output=True, text=True, timeout=60)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            completed.stdout.strip().splitlines(),
+            [
+                str(os.getuid()),
+                str(os.getgid()),
+                str(self.home.resolve()),
+                "daythread",
+            ],
+        )
+
+    @unittest.skipUnless(
+        _sandbox_image_available() and hasattr(os, "getuid"),
+        "docker or the daythread:latest image is not available",
+    )
+    def test_docker_home_writes_are_owned_by_the_caller(self):
+        set_setting(self.conn, "sandbox.backend", "docker")
+        target = self.home.resolve() / "sandbox" / "sandbox-owned.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        wrapped = sandbox.wrap(
+            ["touch", str(target)], self.conn, self.home, allow_network=False
+        )
+        completed = subprocess.run(wrapped, capture_output=True, text=True, timeout=60)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        stat = target.stat()
+        self.assertEqual((stat.st_uid, stat.st_gid), (os.getuid(), os.getgid()))
 
 
 if __name__ == "__main__":

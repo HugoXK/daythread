@@ -45,8 +45,57 @@ class McpServerTest(unittest.TestCase):
             names = {tool["name"] for tool in client.list_tools()}
             self.assertIn("daythread.memory_search", names)
             self.assertNotIn("daythread.memory_remember", names)
+            self.assertIn("daythread.webhooks", names)
+            self.assertNotIn("daythread.webhook_pause", names)
             result = client.call_tool("daythread.memory_search", {"q": "co-founder"})
             self.assertIn("maya", result["content"][0]["text"])
+        finally:
+            client.close()
+
+    @unittest.skipUnless(
+        __import__("daythread.crypto", fromlist=["HAVE_CRYPTO"]).HAVE_CRYPTO,
+        "cryptography is not installed",
+    )
+    def test_webhook_tools_pause_and_resume(self):
+        from daythread import webhook
+
+        conn = connect(self.db_path)
+        try:
+            webhook.create_subscription(conn, self.home, "ci", provider="feishu")
+        finally:
+            conn.close()
+        client = self._client(allow_write=True)
+        try:
+            client.start()
+            client.initialize()
+            listing = client.call_tool("daythread.webhooks", {})
+            self.assertIn("ci", listing["content"][0]["text"])
+            paused = client.call_tool("daythread.webhook_pause", {"source": "ci"})
+            self.assertIn("paused", paused["content"][0]["text"])
+            resumed = client.call_tool("daythread.webhook_resume", {"source": "ci"})
+            self.assertIn("active", resumed["content"][0]["text"])
+            read_only = self._client()
+            read_only.start()
+            read_only.initialize()
+            with self.assertRaises(McpError):
+                read_only.call_tool("daythread.webhook_pause", {"source": "ci"})
+            read_only.close()
+        finally:
+            client.close()
+
+    @unittest.skipUnless(
+        __import__("daythread.crypto", fromlist=["HAVE_CRYPTO"]).HAVE_CRYPTO,
+        "cryptography is not installed",
+    )
+    def test_webhook_tools_reject_unknown_source_as_invalid_params(self):
+        client = self._client(allow_write=True)
+        try:
+            client.start()
+            client.initialize()
+            for tool in ("daythread.webhook_pause", "daythread.webhook_resume"):
+                with self.assertRaises(McpError) as caught:
+                    client.call_tool(tool, {"source": "missing"})
+                self.assertIn("-32602", str(caught.exception))
         finally:
             client.close()
 

@@ -68,6 +68,38 @@ class BackupTest(unittest.TestCase):
         )
         new_conn.close()
 
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_backup_covers_webhook_and_connector_state(self):
+        from daythread import webhook
+
+        webhook.create_subscription(
+            self.conn, self.home, "ci", provider="microsoft", expires_at="2099-01-01T00:00:00+00:00"
+        )
+        webhook.ingest(self.conn, "ci", {"id": "evt-1"}, dedupe_key="evt-1")
+        connectors.connect(self.conn, "mock.gcal", token_ref="secret-ref")
+        connectors.sync(self.conn, "mock.gcal", now=None, home=self.home)
+        connectors.save_state(self.conn, "mock.gcal", {"sync_token": "tok-9"})
+
+        path = backup.create_backup(self.conn, self.home)
+        new_home = Path(self.tmp.name) / "restored2"
+        new_conn = connect(new_home / "db.sqlite")
+        init_db(new_conn)
+        counts = backup.restore_backup(new_conn, path, home=self.home)
+        self.assertEqual(counts["webhook_subscriptions"], 1)
+        self.assertEqual(counts["webhook_events"], 1)
+        self.assertEqual(counts["connector_state"], 1)
+        self.assertEqual(counts["connector_items"], 2)
+
+        restored = webhook.get_subscription(new_conn, "ci")
+        self.assertEqual(restored["provider"], "microsoft")
+        self.assertEqual(restored["status"], "active")
+        self.assertNotIn("secret", restored)
+        with self.assertRaises(KeyError):
+            webhook.get_secret(new_conn, new_home, "ci")
+        state = connectors.get_state(new_conn, "mock.gcal")
+        self.assertEqual(state.get("sync_token"), "tok-9")
+        new_conn.close()
+
     def test_tamper_is_rejected(self):
         self._seed()
         path = backup.create_backup(self.conn, self.home)

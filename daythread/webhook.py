@@ -299,6 +299,7 @@ def list_subscriptions(
     conn,
     include_inactive: bool = True,
     expiring_days: Optional[int] = None,
+    now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     query = "SELECT * FROM webhook_subscriptions"
     if not include_inactive:
@@ -307,7 +308,10 @@ def list_subscriptions(
     items = [_subscription_row(row) for row in conn.execute(query).fetchall()]
     if expiring_days is None:
         return items
-    deadline = datetime.now(timezone.utc) + timedelta(days=expiring_days)
+    anchor = now or datetime.now(timezone.utc)
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    deadline = anchor + timedelta(days=expiring_days)
     expiring = []
     for item in items:
         if not item.get("expires_at"):

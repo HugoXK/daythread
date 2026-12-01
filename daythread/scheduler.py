@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import brief, maintenance, memory, obs, proactivity
+from . import brief, maintenance, memory, obs, proactivity, webhook
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import ValidationError
 
@@ -57,7 +57,41 @@ def tick(
                 older_than_days=int(get_setting(conn, "maintenance.retention_days", "90") or 90),
                 keep_recent_runs=int(get_setting(conn, "maintenance.keep_runs", "200") or 200),
             )
-            detail = {"decayed_facts": decayed, "pruned": pruned}
+            warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
+            expiring = webhook.list_subscriptions(
+                conn,
+                include_inactive=False,
+                expiring_days=warn_days,
+                now=moment,
+            )
+            for item in expiring:
+                title = "Webhook subscription expiring: {}".format(item["source"])
+                if _has_queued_notification(conn, "webhook_expiry", title):
+                    continue
+                _notify(
+                    conn,
+                    home,
+                    kind="webhook_expiry",
+                    title=title,
+                    body="source {} expires at {}".format(
+                        item["source"], item.get("expires_at") or "-"
+                    ),
+                    delivered=False,
+                    moment=moment,
+                )
+            if expiring:
+                obs.audit(
+                    conn,
+                    "webhook.expiry.warned",
+                    actor="scheduler",
+                    target=",".join(sorted(item["source"] for item in expiring)),
+                    detail={"days": warn_days, "count": len(expiring)},
+                )
+            detail = {
+                "decayed_facts": decayed,
+                "pruned": pruned,
+                "webhook_expiry_warnings": len(expiring),
+            }
             status = "ok"
         else:
             proactive = proactivity.proactive(conn, now=moment, deliver=True)
@@ -198,6 +232,18 @@ def list_scheduler_runs(conn: sqlite3.Connection, limit: int = 20) -> List[Dict[
         item["detail"] = json_load(item["detail"])
         items.append(item)
     return items
+
+
+def _has_queued_notification(conn: sqlite3.Connection, kind: str, title: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM notifications
+        WHERE kind = ? AND title = ? AND status = 'queued'
+        LIMIT 1
+        """,
+        (kind, title),
+    ).fetchone()
+    return row is not None
 
 
 def _notify(

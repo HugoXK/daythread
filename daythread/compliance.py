@@ -30,6 +30,7 @@ def evidence(conn: sqlite3.Connection, home: Path) -> Dict[str, Any]:
         "settings": settings,
         "stats": maintenance.stats(conn),
         "controls": _controls(),
+        "soc2": _soc2_mapping(),
         "gaps": _gaps(),
     }
 
@@ -56,6 +57,7 @@ def _controls() -> List[Dict[str, Any]]:
                 "Host allowlist",
                 "OAuth scopes + revoke",
                 "relay device tokens",
+                "webhook secret vault + rotation + pause",
             ],
         },
         {
@@ -67,6 +69,8 @@ def _controls() -> List[Dict[str, Any]]:
                 "CI lint + tests + coverage gate",
                 "contract and migration-matrix tests",
                 "release manifest + SBOM + attestation",
+                "scripts/verify_release.py end-to-end artifact verification",
+                "cosign-compatible Ed25519 public-key export",
             ],
         },
         {
@@ -90,6 +94,8 @@ def _controls() -> List[Dict[str, Any]]:
                 "audit log",
                 "Prometheus /metrics",
                 "Grafana starter dashboard",
+                "webhook subscription lifecycle audit",
+                "scheduler expiry warnings for webhook subscriptions",
             ],
         },
         {
@@ -101,6 +107,7 @@ def _controls() -> List[Dict[str, Any]]:
                 "checkpoints/resume/cancel",
                 "retention/prune",
                 "ETag conflict handling",
+                "container and bwrap sandbox execution verified in CI",
             ],
         },
         {
@@ -116,9 +123,51 @@ def _controls() -> List[Dict[str, Any]]:
     ]
 
 
+def _soc2_mapping() -> List[Dict[str, Any]]:
+    criteria = {
+        "access-control": {
+            "criteria": ["CC6.1", "CC6.2", "CC6.3"],
+            "note": "Logical access, registration, and credential lifecycle.",
+        },
+        "change-management": {
+            "criteria": ["CC8.1"],
+            "note": "Authorized, tested, and approved changes with CI gates.",
+        },
+        "data-protection": {
+            "criteria": ["CC6.7", "CC9.2"],
+            "note": "Encrypted transmission/storage and data retention.",
+        },
+        "monitoring": {
+            "criteria": ["CC7.1", "CC7.2", "CC7.3"],
+            "note": "Anomalous event detection, monitoring, and evaluation.",
+        },
+        "resilience": {
+            "criteria": ["A1.1", "A1.2", "A1.3"],
+            "note": "Capacity, availability, and recovery (backups, checkpoints).",
+        },
+        "privacy": {
+            "criteria": ["P3.1", "P3.2", "P5.1", "P6.1"],
+            "note": "Access, retention, and disclosure of personal information.",
+        },
+    }
+    mapping = []
+    for control in _controls():
+        entry = criteria.get(control["id"], {})
+        mapping.append(
+            {
+                "control": control["id"],
+                "criteria": entry.get("criteria", []),
+                "note": entry.get("note", ""),
+                "status": control["status"],
+            }
+        )
+    return mapping
+
+
 def _gaps() -> List[str]:
     return [
-        "No SOC 2 / ISO 27001 certificate.",
+        "No SOC 2 / ISO 27001 certificate. A readiness mapping of implemented "
+        "controls to SOC 2 Trust Services Criteria is included in this export.",
         "No HIPAA/BAA; health features are lifestyle support only.",
         "Single-user local model; no hosted multi-tenant isolation.",
         "Provider-side deletion and model-provider retention are out of scope.",
