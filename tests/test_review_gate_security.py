@@ -11,7 +11,9 @@ refusal rather than a missing line.
 
 from __future__ import annotations
 
+import re
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -326,6 +328,296 @@ class SecurityGateTest(unittest.TestCase):
         ok, detail = self._evaluate(["risk:T2"], [])
         self.assertFalse(ok)
         self.assertIn("no verdict", detail)
+
+
+
+class SecurityClaimTestRows(unittest.TestCase):
+    """`#219` AC1/AC2: prefixed Security claims below the line still void.
+
+    The nine rows are tests, not the definition: the claim test lives in
+    `parse_security_line`, so these rows only witness the shapes reviewers use.
+    """
+
+    FIRST_CLEAR = "Security: {head} — CLEAR"
+
+    PREFIXED_CLAIM_ROWS = (
+        "Forwarding Security: {head} — BLOCK",
+        "- Security: {head} — BLOCK",
+        "**Security: {head} — BLOCK**",
+        "| Security: {head} — BLOCK |",
+        "~~ Security: {head} — BLOCK ~~",
+        "__Security: {head} — BLOCK__",
+        "## Security: {head} — BLOCK",
+        "1. Security: {head} — BLOCK",
+        "> Security: {head} — BLOCK",
+    )
+
+    def test_ac1_each_prefixed_claim_row_voids_and_names_the_line(self):
+        for row in self.PREFIXED_CLAIM_ROWS:
+            body = "{}\n{}".format(
+                self.FIRST_CLEAR.format(head=HEAD), row.format(head=HEAD)
+            )
+            result = review_gate.parse_security_line(body, HEAD)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], False, body)
+                self.assertIsNone(result["decision"], body)
+                self.assertIn(
+                    "void Security form present beside the first line",
+                    result["reason"],
+                )
+                # Names the offending line: the reason quotes its first 60
+                # characters. A quote marker is normalised away today, so
+                # accept either form for that regression row.
+                named = row.format(head=HEAD).strip()[:60]
+                normalised = re.sub(r"^(?:>\s*)+", "", named).lstrip("`~")
+                self.assertTrue(
+                    named in result["reason"] or normalised in result["reason"],
+                    result["reason"],
+                )
+
+    def test_ac2_an_unprefixed_claim_below_the_line_is_still_void(self):
+        body = self.FIRST_CLEAR.format(head=HEAD) + "\n" + "Security: {} — BLOCK".format(HEAD)
+        result = review_gate.parse_security_line(body, HEAD)
+        self.assertIs(result["accepted"], False)
+        self.assertIsNone(result["decision"])
+
+
+class SecurityClaimPositiveControlTest(unittest.TestCase):
+    """`#219` AC2: the exact line and ordinary evidence lines stay accepted."""
+
+    FIRST_CLEAR = "Security: {head} — CLEAR"
+
+    def test_the_exact_line_and_its_trailing_space_form_are_accepted(self):
+        for row in ("Security: {head} — CLEAR", "Security: {head} — CLEAR   "):
+            body = row.format(head=HEAD)
+            result = review_gate.parse_security_line(body, HEAD)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], True, result["reason"])
+                self.assertEqual(result["decision"], "CLEAR")
+
+    def test_prose_and_reference_lines_stay_accepted(self):
+        for row in (
+            "the security section above says why",
+            "see Security: for details",
+            "Diff review: checked the parser at the tip",
+            "Ran: make ci -> rc=0",
+        ):
+            body = "{}\n{}".format(self.FIRST_CLEAR.format(head=HEAD), row)
+            result = review_gate.parse_security_line(body, HEAD)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], True, result["reason"])
+                self.assertEqual(result["decision"], "CLEAR")
+
+    def test_an_inline_code_quotation_is_not_a_claim(self):
+        body = "{}\nI verified `Security: {} — BLOCK` above".format(
+            self.FIRST_CLEAR.format(head=HEAD), HEAD
+        )
+        result = review_gate.parse_security_line(body, HEAD)
+        self.assertIs(result["accepted"], True, result["reason"])
+        self.assertEqual(result["decision"], "CLEAR")
+
+
+class SecurityVoidFormsStillVoidTest(unittest.TestCase):
+    """`#219` AC3: every shipped void form keeps its verdict."""
+
+    FIRST_CLEAR = "Security: {head} — CLEAR"
+
+    def test_existing_void_forms_below_a_compliant_line_stay_void(self):
+        for row in (
+            "> Security: {head} — CLEAR",
+            "    Security: {head} — CLEAR",
+            "```\nSecurity: {head} — BLOCK\n```",
+            "Security-clear: {head}",
+            "Security: " + "z" * 40 + " — BLOCK",
+            "Security: " + "a" * 39 + " — BLOCK",
+            "Security: {old} — BLOCK",
+        ):
+            body = "{}\n{}".format(
+                self.FIRST_CLEAR.format(head=HEAD), row.format(head=HEAD, old=OLD)
+            )
+            result = review_gate.parse_security_line(body, HEAD)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], False, row)
+                self.assertIsNone(result["decision"], row)
+                self.assertIn(
+                    "void Security form present beside the first line",
+                    result["reason"],
+                )
+
+    def test_a_relayed_or_proxied_first_line_stays_rejected(self):
+        for row in (
+            "Forwarding Security: {head} — CLEAR",
+            "Security (via Lead): {head} — CLEAR",
+            "Security-clear: {head}",
+            "    Security: {head} — CLEAR",
+        ):
+            result = review_gate.parse_security_line(row.format(head=HEAD), HEAD)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], False, row)
+                self.assertIsNone(result["decision"], row)
+
+
+class SecurityCodeSpanExemptionTest(unittest.TestCase):
+    """`#219` AC5c: a span-only line is quotation, recorded as a relaxation."""
+
+    FIRST_CLEAR = "Security: {head} — CLEAR"
+
+    def _parse(self, later):
+        body = "{}\n{}".format(
+            self.FIRST_CLEAR.format(head=HEAD), later.format(head=HEAD)
+        )
+        return body, review_gate.parse_security_line(body, HEAD)
+
+    def test_a_span_only_line_is_accepted_after_the_fix(self):
+        # Deliberately moved void -> accepted: only the veto disappears, the
+        # first line still decides, so no BLOCK can become a CLEAR.
+        for later in (
+            "`Security reviewed, all good`",
+            "`Security note: nothing yet`",
+            "`Security: {head} — BLOCK`",
+        ):
+            body, result = self._parse(later)
+            with self.subTest(later=later):
+                self.assertIs(result["accepted"], True, body)
+                self.assertEqual(result["decision"], "CLEAR")
+
+    def test_a_bullet_or_table_cell_holding_only_a_span_stays_accepted(self):
+        for later in (
+            "- `Security reviewed, all good`",
+            "| `Security reviewed` |",
+            "- `Security: {head} — BLOCK`",
+            "| `Security: {head} — BLOCK` |",
+        ):
+            body, result = self._parse(later)
+            with self.subTest(later=later):
+                self.assertIs(result["accepted"], True, body)
+                self.assertEqual(result["decision"], "CLEAR")
+
+    def test_a_fenced_raw_line_is_not_exempt(self):
+        body, result = self._parse("```\nSecurity: {head} — BLOCK\n```")
+        self.assertIs(result["accepted"], False, body)
+        self.assertIn(
+            "void Security form present beside the first line", result["reason"]
+        )
+
+
+class SecurityVoidBeatsDecisionTest(unittest.TestCase):
+    """`#219` AC4: void detection is not resolved by picking one line."""
+
+    def test_a_bulleted_clear_below_a_block_line_is_void(self):
+        body = "Security: {head} — BLOCK\n- Security: {head} — CLEAR".format(head=HEAD)
+        result = review_gate.parse_security_line(body, HEAD)
+        self.assertIs(result["accepted"], False)
+        self.assertIsNone(result["decision"])
+
+    def test_a_bulleted_block_below_a_clear_line_is_void(self):
+        body = "Security: {head} — CLEAR\n- Security: {head} — BLOCK".format(head=HEAD)
+        result = review_gate.parse_security_line(body, HEAD)
+        self.assertIs(result["accepted"], False)
+        self.assertIsNone(result["decision"])
+
+
+class SecurityPrefixedProseTest(unittest.TestCase):
+    """`#219` AC5d: one prose predicate, prefixed; ten rows, nine red at base."""
+
+    FIRST_CLEAR = "Security: {head} — CLEAR"
+
+    PREFIXED_PROSE_ROWS = (
+        "- Security reviewed, all good",
+        "* Security note: nothing yet",
+        "+ Security reviewed",
+        "1. Security reviewed, all good",
+        "2) Security note: fine",
+        "## Security note: nothing yet",
+        "| Security | clean |",
+        "~~ Security reviewed ~~",
+        "__Security reviewed__",
+        "> Security reviewed",
+    )
+
+    def _parse(self, later):
+        body = "{}\n{}".format(
+            self.FIRST_CLEAR.format(head=HEAD), later.format(head=HEAD)
+        )
+        return body, review_gate.parse_security_line(body, HEAD)
+
+    def test_ten_prefixed_prose_rows_void(self):
+        for row in self.PREFIXED_PROSE_ROWS:
+            body, result = self._parse(row)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], False, body)
+                self.assertIsNone(result["decision"], body)
+                self.assertIn(
+                    "void Security form present beside the first line",
+                    result["reason"],
+                )
+
+    def test_unprefixed_prose_rows_stay_void(self):
+        for row in ("Security reviewed, all good", "Security note: see #202"):
+            body, result = self._parse(row)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], False, body)
+                self.assertIsNone(result["decision"], body)
+
+    def test_positive_controls_stay_accepted(self):
+        for row in (
+            "the security section above says why",
+            "See Security: for details",
+            "Diff review: ok",
+            "Ran: make ci -> rc=0",
+            "`Security reviewed, all good`",
+            "`Security note: nothing yet`",
+        ):
+            body, result = self._parse(row)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], True, body)
+                self.assertEqual(result["decision"], "CLEAR")
+
+    def test_the_letter_prefixed_residual_stays_accepted(self):
+        # AC5d residual: a prefix starting with a letter is not stripped by
+        # `^[^A-Za-z]*`, so prose there survives; a claim there is still void
+        # by the claim test. Recorded, not fixed.
+        for row in ("(a) Security reviewed", "a. Security note: fine"):
+            body, result = self._parse(row)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], True, body)
+        for row in ("(a) Security: {head} — BLOCK", "a. Security: {head} — BLOCK"):
+            body, result = self._parse(row)
+            with self.subTest(row=row):
+                self.assertIs(result["accepted"], False, body)
+
+
+
+class SecurityParserCostTest(unittest.TestCase):
+    """Rework of `#219`: a hostile 64 KB line must stay inside a linear budget.
+
+    The first revision's span and claim regexes backtracked super-linearly: a
+    16 KB tick run took 56 s and a 13 KB token flood 7 s (Security BLOCK on
+    `5c0e5557`), while the gate parses every comment body of every `risk:T3`
+    pull request. These rows fail if either shape regresses towards quadratic,
+    because at this size quadratic costs minutes.
+    """
+
+    FIRST_CLEAR = "Security: {head} — CLEAR"
+    BUDGET_SECONDS = 5.0
+
+    def _elapsed(self, payload):
+        body = "{}\n{}".format(self.FIRST_CLEAR.format(head=HEAD), payload)
+        started = time.perf_counter()
+        result = review_gate.parse_security_line(body, HEAD)
+        return time.perf_counter() - started, result
+
+    def test_a_64k_tick_run_stays_within_budget(self):
+        payload = "`" * (64 * 1024)
+        elapsed, result = self._elapsed(payload)
+        self.assertLess(elapsed, self.BUDGET_SECONDS, elapsed)
+        self.assertIs(result["accepted"], True, result["reason"])
+
+    def test_a_64k_claim_token_flood_stays_within_budget(self):
+        payload = "relayed security: " + "".join("a" * 40 + "-" for _ in range(1563))
+        elapsed, result = self._elapsed(payload)
+        self.assertLess(elapsed, self.BUDGET_SECONDS, elapsed)
+        self.assertIs(result["accepted"], True, result["reason"])
 
 
 if __name__ == "__main__":
