@@ -192,6 +192,17 @@ class BoundaryTest(unittest.TestCase):
         self.assertEqual(redacted, '{"u": "[REDACTED:url_credentials]"}')
         self.assertEqual(json.loads(redacted), {"u": "[REDACTED:url_credentials]"})
 
+    def test_a_credential_whose_query_carries_a_marker_still_fires(self):
+        # A bracketed literal is not part of the credential; stopping before `[`
+        # keeps the span off the marker, so the overlap rule does not drop it.
+        text = "https://admin:hunter2!@gitlab.example.com/x?ref=[REDACTED:sec]"
+        findings = dlp.scan(text)["findings"]
+        self.assertEqual([finding["kind"] for finding in findings], ["url_credentials"])
+        self.assertEqual(findings[0]["span"], [0, 48])
+        redacted = dlp.redact(text)
+        self.assertEqual(redacted, "[REDACTED:url_credentials][REDACTED:sec]")
+        self.assertEqual(dlp.scan(redacted)["findings"], [])
+
     def test_a_parenthesised_credential_keeps_the_closing_punctuation(self):
         text = "(see https://user:pw@example.com/x)."
         finding = dlp.scan(text)["findings"][0]

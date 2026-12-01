@@ -54,7 +54,7 @@ _JWT_RE = re.compile(
 )
 _SLACK_RE = re.compile(r"(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])")
 _URL_CREDENTIALS_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s\"'<>]+"
+    r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@[^\s\"'<>\[\]{}\x00]+"
 )
 _ENTROPY_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{20,}(?![A-Za-z0-9+/_=-])")
 _PHONE_RE = re.compile(r"(?<![\d+])\+[1-9]\d{7,14}(?!\d)")
