@@ -83,6 +83,68 @@ class AddressPolicyTest(unittest.TestCase):
             net.vet_addresses("rebind.example", ["93.184.216.34", "10.0.0.1"], net.EgressPolicy())
         self.assertEqual(raised.exception.reason, "private_address")
 
+    def test_multicast_and_nat64_stay_blocked_with_private_access(self):
+        # `#150`: all three report is_global=True to ipaddress, so they pass
+        # the `not is_global` private check; only the always-blocked branch
+        # keeps them out when net.allow_private=1.
+        policy = net.EgressPolicy(allow_private=True)
+        for address in ("224.0.0.1", "ff02::1", "64:ff9b::a9fe:a9fe"):
+            with self.assertRaises(EgressDenied) as raised:
+                net.vet_addresses("example.com", [address], policy)
+            self.assertEqual(raised.exception.reason, "blocked_address", address)
+
+    def test_sixtofour_embedded_addresses_follow_the_plain_ipv4_verdict(self):
+        # 6to4 (2002::/16) embeds an IPv4 address in bytes 2-5. After
+        # decoding, the verdict must match the bare IPv4 address at this tip:
+        # CGNAT and link-local are always blocked, while loopback and RFC1918
+        # stay admitted under allow_private=1 exactly as 127.0.0.1 and
+        # 10.0.0.1 are. The decode must not turn 2002::/16 into a blanket deny.
+        def verdict(address):
+            try:
+                net.vet_addresses("example.com", [address], policy)
+                return ("allowed",)
+            except EgressDenied as denied:
+                return ("denied", denied.reason)
+
+        policy = net.EgressPolicy(allow_private=True)
+        for plain, embedded in (
+            ("100.64.1.1", "2002:6440:0101::"),   # CGNAT
+            ("169.254.169.254", "2002:a9fe:a9fe::"),  # link-local metadata
+            ("127.0.0.1", "2002:7f00:0001::"),   # loopback
+            ("10.0.0.1", "2002:0a00:0001::"),    # RFC1918
+        ):
+            self.assertEqual(verdict(embedded), verdict(plain), embedded)
+        for address in ("100.64.1.1", "2002:6440:0101::", "169.254.169.254", "2002:a9fe:a9fe::"):
+            self.assertEqual(verdict(address), ("denied", "blocked_address"), address)
+        # vet_addresses returns the compiled form of each vetted address.
+        self.assertEqual(
+            net.vet_addresses("example.com", ["2002:0808:0808::"], policy),
+            ("2002:808:808::",),
+        )
+
+    def test_sixtofour_decode_does_not_change_the_default_policy(self):
+        # 2002::/16 is non-global to ipaddress, so the default policy still
+        # denies 6to4 as private_address; the decode only feeds the
+        # always-blocked set. Where the embedded address is itself always
+        # blocked (CGNAT here), that stronger reason wins, as it already does
+        # for 169.254.169.254.
+        with self.assertRaises(EgressDenied) as raised:
+            net.vet_addresses("example.com", ["2002:0808:0808::"], net.EgressPolicy())
+        self.assertEqual(raised.exception.reason, "private_address")
+        with self.assertRaises(EgressDenied) as raised:
+            net.vet_addresses("example.com", ["2002:6440:0101::"], net.EgressPolicy())
+        self.assertEqual(raised.exception.reason, "blocked_address")
+
+    def test_allowlist_does_not_waive_an_always_blocked_sixtofour_answer(self):
+        policy = net.EgressPolicy(allow_hosts=frozenset({"internal.example"}))
+        self.assertEqual(
+            net.vet_addresses("internal.example", ["10.0.0.7"], policy),
+            ("10.0.0.7",),
+        )
+        with self.assertRaises(EgressDenied) as raised:
+            net.vet_addresses("internal.example", ["2002:6440:0101::"], policy)
+        self.assertEqual(raised.exception.reason, "blocked_address")
+
     def test_allowlist_permits_private_hosts(self):
         policy = net.EgressPolicy(allow_hosts=frozenset({"*.internal.example"}))
         self.assertEqual(
