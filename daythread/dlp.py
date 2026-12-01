@@ -15,6 +15,7 @@ slice (#54 c); nothing here changes what the runtime executes.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import math
 import re
@@ -176,15 +177,42 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:DIGEST_CHARS]
 
 
-def _pick(spans: List[Tuple[int, int, int]],
-          claimed: List[Tuple[int, int]]) -> List[Tuple[int, int, int]]:
-    """Take non-overlapping spans, earliest start first, longest first."""
-    chosen = []
-    for start, end, order in sorted(spans, key=lambda span: (span[0], -span[1], span[2])):
-        if any(start < other_end and other_start < end for other_start, other_end in claimed):
+def _span_priority(span: Tuple[int, int, int]) -> Tuple[bool, int, int, int]:
+    """Enclosing/longest span first, earliest start as tie-break, entropy last."""
+    start, end, order = span
+    return (order == ENTROPY_DETECTOR_INDEX, start - end, start, order)
+
+
+def _overlaps(start: int, end: int, spans: List[Tuple[int, int]]) -> bool:
+    return any(start < other_end and other_start < end
+               for other_start, other_end in spans)
+
+
+def _resolve(candidates: List[Tuple[int, int, int]],
+             blocked: List[Tuple[int, int]]) -> List[Tuple[int, int, int]]:
+    """Choose non-overlapping spans in one pass, independent of detector order.
+
+    Resolution must not depend on the order detectors are declared in. A PEM
+    block that happens to contain an AWS-shaped line has to be claimed whole, or
+    `redact` replaces only the line and leaves the rest of the key behind. So
+    every detector reports first, then one pass takes the longest enclosing span,
+    breaks a tie on the earliest start, and defers the generic entropy rule so a
+    token keeps its specific kind. `blocked` spans (our own markers) are never
+    claimed and anything touching them is dropped.
+    """
+    chosen: List[Tuple[int, int, int]] = []
+    starts: List[int] = []
+    for start, end, order in sorted(candidates, key=_span_priority):
+        if _overlaps(start, end, blocked):
             continue
-        chosen.append((start, end, order))
-        claimed.append((start, end))
+        # Chosen spans are disjoint and kept sorted: only the last start before
+        # `end` can reach into this candidate.
+        before = bisect.bisect_left(starts, end) - 1
+        if before >= 0 and chosen[before][1] > start:
+            continue
+        position = bisect.bisect_left(starts, start)
+        starts.insert(position, start)
+        chosen.insert(position, (start, end, order))
     return chosen
 
 
@@ -193,13 +221,12 @@ def scan(text: str) -> Dict[str, Any]:
     if not isinstance(text, str):
         raise ValueError("dlp scan needs text, not {}".format(type(text).__name__))
     masked, marker_spans = _mask_markers(text)
-    # Everything a marker covers is already redacted: no span may claim it.
-    claimed: List[Tuple[int, int]] = list(marker_spans)
-    picks: List[Tuple[int, int, Detector]] = []
+    candidates: List[Tuple[int, int, int]] = []
     for index, detector in enumerate(DETECTORS):
-        spans = [(start, end, index) for start, end in detector.matches(masked)]
-        for start, end, _ in _pick(spans, claimed):
-            picks.append((start, end, detector))
+        for start, end in detector.matches(masked):
+            candidates.append((start, end, index))
+    picks = [(start, end, DETECTORS[order])
+             for start, end, order in _resolve(candidates, marker_spans)]
     findings = [
         {
             "kind": detector.kind,
