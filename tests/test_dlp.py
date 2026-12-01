@@ -203,6 +203,24 @@ class BoundaryTest(unittest.TestCase):
         self.assertEqual(redacted, "[REDACTED:url_credentials][REDACTED:sec]")
         self.assertEqual(dlp.scan(redacted)["findings"], [])
 
+    def test_an_ipv6_literal_host_stays_inside_the_credential(self):
+        # The tail runs through `[` and `]` so an IPv6 literal stays whole; the
+        # masked-marker NUL is what keeps a bracketed marker out of the span.
+        text = "curl http://admin:s3cr3t@[::1]:8080/x"
+        findings = dlp.scan(text)["findings"]
+        self.assertEqual([finding["kind"] for finding in findings], ["url_credentials"])
+        self.assertEqual(findings[0]["span"], [5, 37])
+        self.assertEqual(dlp.redact(text), "curl [REDACTED:url_credentials]")
+        self.assertEqual(dlp.scan("curl [REDACTED:url_credentials]")["findings"], [])
+
+    def test_an_ipv6_host_in_a_database_url_redacts_whole(self):
+        text = "postgres://user:pw@[2001:db8::1]:5432/db"
+        findings = dlp.scan(text)["findings"]
+        self.assertEqual([finding["kind"] for finding in findings], ["url_credentials"])
+        self.assertEqual(findings[0]["span"], [0, 40])
+        self.assertEqual(dlp.redact(text), "[REDACTED:url_credentials]")
+        self.assertEqual(dlp.scan("[REDACTED:url_credentials]")["findings"], [])
+
     def test_a_parenthesised_credential_keeps_the_closing_punctuation(self):
         text = "(see https://user:pw@example.com/x)."
         finding = dlp.scan(text)["findings"][0]
