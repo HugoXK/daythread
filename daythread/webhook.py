@@ -22,6 +22,9 @@ SIGNATURE_HEADER = "X-Daythread-Signature"
 TIMESTAMP_HEADER = "X-Daythread-Timestamp"
 DEFAULT_MAX_AGE = 300
 SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# The management API lives at /v1/webhooks/subscriptions, so no source may
+# share that prefix (the routing test in test_webhook_subscriptions pins it).
+RESERVED_SOURCE_PREFIX = "subscriptions"
 SUBSCRIPTION_PROVIDERS = ("generic", "microsoft", "google", "feishu")
 
 
@@ -224,6 +227,10 @@ def create_subscription(
 ) -> Dict[str, Any]:
     if not source or not SOURCE_PATTERN.match(source):
         raise ValidationError("invalid webhook source")
+    if source.lower().startswith(RESERVED_SOURCE_PREFIX):
+        raise ValidationError(
+            "webhook source is reserved for the management API: {}".format(source)
+        )
     if provider not in SUBSCRIPTION_PROVIDERS:
         raise ValidationError(
             "provider must be one of {}".format(", ".join(SUBSCRIPTION_PROVIDERS))

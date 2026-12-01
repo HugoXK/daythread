@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from daythread import crypto, webhook
-from daythread.db import connect, get_setting, init_db
+from daythread.db import connect, get_setting, init_db, set_setting
 from daythread.errors import ValidationError
 from daythread.server import ApiServer
 
@@ -102,6 +102,11 @@ class WebhookSubscriptionTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             webhook.get_secret(self.conn, self.home, "rot")
         self.assertEqual(webhook.list_subscriptions(self.conn), [])
+
+    def test_create_rejects_reserved_source_prefix(self):
+        for source in ("subscriptions", "subscriptions-live", "Subscriptions"):
+            with self.assertRaises(ValidationError):
+                webhook.create_subscription(self.conn, self.home, source)
 
     def test_ingest_updates_last_used(self):
         webhook.create_subscription(self.conn, self.home, "live")
@@ -226,6 +231,33 @@ class WebhookSubscriptionServerTest(unittest.TestCase):
         self.assertTrue(deleted["deleted"])
         status, _ = self._request("GET", "/v1/webhooks/subscriptions/ci")
         self.assertEqual(status, 404)
+
+    def test_management_path_match_is_exact(self):
+        # A row written before the reserved-prefix check shipped must still
+        # receive deliveries: only /v1/webhooks/subscriptions and its children
+        # belong to the management API.
+        conn = connect(self.db_path)
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "INSERT INTO webhook_subscriptions"
+                "(id, source, provider, events, status, created_at, updated_at)"
+                " VALUES(?, ?, ?, ?, 'active', ?, ?)",
+                ("sub-legacy", "subscriptions-live", "microsoft", "[]", now, now),
+            )
+            webhook.set_secret(conn, self.home, "subscriptions-live", "s3cret")
+            set_setting(conn, "webhook.subscriptions-live.mode", "microsoft")
+            conn.commit()
+        finally:
+            conn.close()
+        status, ingest = self._request(
+            "POST",
+            "/v1/webhooks/subscriptions-live",
+            {"clientState": "s3cret", "id": "evt-exact-1"},
+            auth=False,
+        )
+        self.assertEqual(status, 202)
+        self.assertFalse(ingest["duplicate"])
 
     def test_management_requires_auth(self):
         status, _ = self._request(

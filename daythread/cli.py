@@ -501,8 +501,8 @@ def build_parser() -> argparse.ArgumentParser:
     webhook_sub_add.add_argument("--provider", default="generic",
                                  choices=list(webhook.SUBSCRIPTION_PROVIDERS))
     webhook_sub_add.add_argument("--secret", default=None)
-    webhook_sub_add.add_argument("--events", default=None, help="comma separated event filter")
-    webhook_sub_add.add_argument("--expires", default=None, help="ISO date when the subscription expires")
+    webhook_sub_add.add_argument("--events", default=None, help="comma separated event list stored for the provider (not enforced locally)")
+    webhook_sub_add.add_argument("--expires", default=None, help="ISO date kept as a renewal reminder (not enforced locally)")
     webhook_sub_ls = webhook_sub_sub.add_parser("ls", help="list subscriptions")
     webhook_sub_ls.add_argument("--active", action="store_true", dest="sub_active")
     webhook_sub_ls.add_argument("--expiring-days", type=int, default=None)
@@ -1780,7 +1780,7 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     paused = [item for item in subscriptions if item.get("status") != "active"]
     warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
     expiring = webhook.list_subscriptions(conn, expiring_days=warn_days)
-    print("webhooks:    {} active, {} paused, {} expiring<={}d".format(
+    print("webhooks:    {} active, {} paused, {} renewal-due<={}d (advisory)".format(
         len(active), len(paused), len(expiring), warn_days
     ))
     egress = net.policy_from(conn)

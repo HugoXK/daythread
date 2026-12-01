@@ -237,7 +237,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 if (
                     method == "POST"
                     and path.startswith("/v1/webhooks/")
-                    and not path.startswith("/v1/webhooks/subscriptions")
+                    and not _is_subscription_management_path(path)
                 ):
                     self._handle_webhook(path, conn, request_id)
                     return
@@ -672,6 +672,18 @@ def _make_handler(home: Path, db_path: Path, token: str):
             self.wfile.write(encoded)
 
     return Handler
+
+
+def _is_subscription_management_path(path: str) -> bool:
+    """The management API owns exactly ``subscriptions`` and its children.
+
+    A prefix match here routed a legal source such as ``subscriptions-live``
+    to the authenticated branch, so a signed delivery to it could never be
+    answered.
+    """
+    return path == "/v1/webhooks/subscriptions" or path.startswith(
+        "/v1/webhooks/subscriptions/"
+    )
 
 
 def _hostname(header: str) -> str:
