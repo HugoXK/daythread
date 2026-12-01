@@ -45,6 +45,7 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     build = ROOT / "build" / "sidecar"
     name = "dt-{}".format(target_triple())
+    binary_name = name + (".exe" if platform.system().lower() == "windows" else "")
     command = [
         sys.executable,
         "-m",
@@ -62,8 +63,8 @@ def main(argv=None) -> int:
         str(ROOT / "scripts" / "dt_entry.py"),
     ]
     subprocess.run(command, cwd=str(ROOT), check=True)
-    produced = build / name
-    target = out / name
+    produced = build / binary_name
+    target = out / binary_name
     shutil.copy2(produced, target)
     target.chmod(0o755)
     print(target)

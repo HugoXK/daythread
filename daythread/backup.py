@@ -26,6 +26,8 @@ TABLES = (
     "candidates",
     "signals",
     "connectors",
+    "connector_items",
+    "connector_state",
     "skills",
     "settings",
     "mcp_servers",
@@ -38,6 +40,8 @@ TABLES = (
     "audit",
     "model_usage",
     "idempotency",
+    "webhook_events",
+    "webhook_subscriptions",
 )
 SENSITIVE_SETTING_MARKERS = ("token", "secret", "password", "api_key", "cookie")
 

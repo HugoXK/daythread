@@ -59,6 +59,14 @@ class MaintenanceTest(unittest.TestCase):
             "INSERT INTO candidates(id, kind, title, score, urgency, actionability, novelty, created_at) VALUES('cand-old','t','t',1,1,1,1,?)",
             (OLD,),
         )
+        self.conn.execute(
+            "INSERT INTO webhook_events(id, source, dedupe_key, payload, ts, status) VALUES('wh-old','demo','k1','{}',?,'accepted')",
+            (OLD,),
+        )
+        self.conn.execute(
+            "INSERT INTO webhook_events(id, source, dedupe_key, payload, ts, status) VALUES('wh-new','demo','k2','{}',?,'accepted')",
+            (NOW,),
+        )
         self.conn.commit()
 
     def tearDown(self):
@@ -68,6 +76,7 @@ class MaintenanceTest(unittest.TestCase):
     def test_stats(self):
         data = maintenance.stats(self.conn)
         self.assertEqual(data["counts"]["runs"], 2)
+        self.assertEqual(data["counts"]["webhook_events"], 2)
         self.assertGreater(data["db_bytes"], 0)
 
     def test_prune_removes_old_operational_rows_but_keeps_pending(self):
@@ -92,6 +101,18 @@ class MaintenanceTest(unittest.TestCase):
         )
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM messages WHERE id='msg-old'").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM webhook_events WHERE id='wh-old'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM webhook_events WHERE id='wh-new'"
+            ).fetchone()[0],
+            1,
         )
 
     def test_prune_keep_recent_runs(self):

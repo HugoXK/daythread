@@ -1,5 +1,7 @@
 import platform
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,22 @@ from daythread import runtime, sandbox
 from daythread.db import connect, init_db, set_setting
 
 HAS_SANDBOX = platform.system() == "Darwin" and shutil.which("sandbox-exec")
+HAS_DOCKER = bool(shutil.which("docker"))
+HAS_BWRAP = bool(shutil.which("bwrap"))
+
+
+def _sandbox_image_available() -> bool:
+    if not HAS_DOCKER:
+        return False
+    try:
+        result = subprocess.run(
+            ["docker", "image", "inspect", "daythread:latest"],
+            capture_output=True,
+            timeout=30,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 class SandboxTest(unittest.TestCase):
@@ -58,6 +76,30 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(wrapped[wrapped.index("--network") + 1], "none")
         self.assertTrue(any(str(self.home.resolve()) in part for part in wrapped))
 
+    def test_docker_wrap_overrides_entrypoint_and_maps_python(self):
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/docker"):
+            set_setting(self.conn, "sandbox.backend", "docker")
+            wrapped = sandbox.wrap(
+                [sys.executable, "-m", "daythread.tool_runner"],
+                self.conn,
+                self.home,
+                allow_network=False,
+            )
+        self.assertEqual(wrapped[wrapped.index("--entrypoint") + 1], "")
+        self.assertEqual(wrapped[wrapped.index("--network") + 1], "none")
+        self.assertTrue(any(item.startswith("PYTHONPATH=") for item in wrapped))
+        image_index = wrapped.index("daythread:latest")
+        self.assertEqual(wrapped[image_index + 1], "python3")
+        self.assertEqual(wrapped[image_index + 2], "-m")
+
+    def test_docker_wrap_keeps_non_python_commands(self):
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/docker"):
+            set_setting(self.conn, "sandbox.backend", "docker")
+            wrapped = sandbox.wrap(["/bin/sh", "-c", "echo hi"], self.conn, self.home)
+        image_index = wrapped.index("daythread:latest")
+        self.assertEqual(wrapped[image_index + 1], "/bin/sh")
+        self.assertEqual(wrapped[image_index + 2], "-c")
+
     @unittest.skipUnless(HAS_SANDBOX, "sandbox-exec is not available")
     def test_shell_runs_in_sandbox(self):
         set_setting(self.conn, "sandbox.backend", "sandbox-exec")
@@ -67,6 +109,30 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(run["state"], "completed")
         executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
         self.assertIn("sandboxed", executed["payload"]["data"]["stdout"])
+
+    @unittest.skipUnless(HAS_BWRAP, "bwrap is not installed")
+    def test_bwrap_shell_runs_in_sandbox(self):
+        set_setting(self.conn, "sandbox.backend", "bwrap")
+        run = runtime.propose(
+            self.conn, self.home, "shell.run", {"command": "echo bwrap-sandboxed"}
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "completed")
+        executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
+        self.assertIn("bwrap-sandboxed", executed["payload"]["data"]["stdout"])
+
+    @unittest.skipUnless(_sandbox_image_available(), "daythread:latest image is not built")
+    def test_docker_shell_runs_in_sandbox(self):
+        set_setting(self.conn, "sandbox.backend", "docker")
+        run = runtime.propose(
+            self.conn, self.home, "shell.run", {"command": "echo docker-sandboxed"}
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "completed")
+        executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
+        self.assertIn("docker-sandboxed", executed["payload"]["data"]["stdout"])
 
 
 if __name__ == "__main__":

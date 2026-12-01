@@ -1,9 +1,10 @@
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from daythread import scheduler
+from daythread import scheduler, webhook
+from daythread.crypto import HAVE_CRYPTO
 from daythread.db import connect, init_db
 
 MORNING = datetime(2026, 11, 26, 8, 0, tzinfo=timezone.utc)
@@ -58,6 +59,29 @@ class SchedulerTest(unittest.TestCase):
         result = scheduler.tick(self.conn, self.home, "maintenance", now=NIGHT)
         self.assertEqual(result["status"], "ok")
         self.assertIn("decayed_facts", result["detail"])
+        self.assertEqual(result["detail"]["webhook_expiry_warnings"], 0)
+
+    @unittest.skipUnless(HAVE_CRYPTO, "cryptography is not installed")
+    def test_maintenance_warns_on_expiring_webhooks(self):
+        soon = (NIGHT + timedelta(days=3)).isoformat()
+        later = (NIGHT + timedelta(days=90)).isoformat()
+        webhook.create_subscription(self.conn, self.home, "soon", expires_at=soon)
+        webhook.create_subscription(self.conn, self.home, "later", expires_at=later)
+        result = scheduler.tick(self.conn, self.home, "maintenance", now=NIGHT)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["detail"]["webhook_expiry_warnings"], 1)
+        notifications = scheduler.list_notifications(self.conn)
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(notifications[0]["kind"], "webhook_expiry")
+        self.assertIn("soon", notifications[0]["title"])
+        self.assertEqual(
+            notifications[0]["status"], "queued"
+        )
+        actions = {
+            row["action"]
+            for row in self.conn.execute("SELECT action FROM audit").fetchall()
+        }
+        self.assertIn("webhook.expiry.warned", actions)
 
     def test_run_due_windows(self):
         due = scheduler.run_due(self.conn, self.home, now=MORNING)

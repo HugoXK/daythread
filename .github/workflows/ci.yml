@@ -29,9 +29,55 @@ jobs:
           python -m coverage combine
           python -m coverage report -m
 
+  docker-sandbox:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[crypto,dev]"
+      - name: Build sandbox image
+        run: docker build -t daythread:latest .
+      - name: Docker sandbox integration
+        run: python -m unittest -v tests.test_sandbox
+      - name: Sandbox image smoke
+        run: docker run --rm --entrypoint "" daythread:latest python3 --version
+
+  bwrap-sandbox:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[crypto,dev]"
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: bwrap sandbox integration
+        run: python -m unittest -v tests.test_sandbox
+
+  sidecar:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[crypto,sidecar]"
+      - name: Build sidecar
+        run: python scripts/build_sidecar.py
+      - name: Sidecar smoke
+        run: |
+          binary=$(ls desktop-tauri/src-tauri/binaries/dt-*)
+          "$binary" --version
+
   ci-ok:
     name: ci-ok
-    needs: test
+    needs: [test, docker-sandbox, bwrap-sandbox, sidecar]
     runs-on: ubuntu-22.04
     steps:
       - run: echo "all ci checks passed"

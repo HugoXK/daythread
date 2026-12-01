@@ -30,6 +30,54 @@
   now `allowed`. It reports policy agreement, not "the URL is fine"; the
   previous name was wrong and the command is unreleased, so no shipped script
   is affected.
+- Feishu/Lark connectors: calendar and task sync now follow `page_token`
+  pagination (previously only the first page was fetched); calendar sync adds
+  incremental change capture via the events changelog API with a persisted
+  `sync_token`, automatic fallback to a full windowed sync when the cursor
+  expires, and deletion filtering; task sync maps the provider `todo`/`done`
+  status directly.
+- Webhook subscription management: SQLite registry (schema v9) with per-source
+  provider mode, event filters, expiry tracking, pause/resume, secret
+  rotation, and last-used timestamps; `dt webhook sub add|ls|show|rotate|pause|resume|rm`
+  CLI and authenticated `/v1/webhooks/subscriptions` API; paused sources
+  reject inbound events with `403`.
+- Docker sandbox backend hardened for real execution: `--entrypoint ""`
+  override so wrapped commands run directly, host interpreter mapping to the
+  container python (`sandbox.docker_python`, default `python3`), and
+  `PYTHONPATH` injection for the mounted package root.
+- CI: new `docker-sandbox` job builds the sandbox image and runs a live
+  container-isolated `shell.run` round trip; new `bwrap-sandbox` job installs
+  bubblewrap on Ubuntu and runs a real isolated execution; new `sidecar` job
+  builds and smoke-tests the PyInstaller sidecar on every PR.
+- Supply chain: `scripts/verify_release.py` verifies SHA256SUMS, the Ed25519
+  manifest signature, and the DSSE attestation (signature + subject digests)
+  end to end; `scripts/release.py --export-public-key` emits the Ed25519 public
+  key as interoperable PEM for DSSE/cosign tooling.
+- Operations: the maintenance scheduler tick now warns about webhook
+  subscriptions expiring within `webhook.expiry_warn_days` (default 14) via
+  queued notifications and an audit entry; `dt doctor` reports active, paused,
+  and expiring webhook subscriptions.
+- Data lifecycle: backups, restore, and E2EE device sync now cover connector
+  items, connector sync state, webhook events, and webhook subscriptions
+  (secrets are never included — rotate after restore); the maintenance prune
+  retains `webhook_events` like other operational tables; maintenance stats
+  count the new tables.
+- Observability: `/metrics` exposes live `daythread_webhook_subscriptions`
+  (active/paused) and `daythread_webhook_events_24h` gauges.
+- Tauri shell: sidecar wiring enabled (`externalBin`), bundle-time `dt`
+  resolution from `binaries/dt-<triple>` next to the app executable, and
+  `make tauri-bundle` now builds the sidecar first.
+- Compliance: `dt compliance evidence` now includes a SOC 2 readiness mapping of
+  every implemented control to Trust Services Criteria (CC/A/P series); the
+  certificate gap wording reflects readiness instead of claiming certification.
+- MCP: `daythread.webhooks` (read), `daythread.webhook_pause`, and
+  `daythread.webhook_resume` tools; pause/resume are write-gated in read-only
+  MCP mode.
+- Cross-platform packaging: PyInstaller sidecar and Tauri sidecar resolution
+  handle the Windows `.exe` suffix correctly; new `desktop.yml` workflow builds
+  Linux (deb/AppImage) and Windows bundles with sidecars on `main` pushes, tags,
+  and manual dispatch, uploading artifacts.
+- 277 unit tests.
 
 ## 0.24.0 — brand and UI redesign
 

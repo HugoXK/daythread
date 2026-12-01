@@ -30,10 +30,10 @@ sidecar:
 app:
 	./scripts/build_app.sh
 
-tauri:
+tauri: sidecar
 	cd desktop-tauri/src-tauri && PATH="$$HOME/.cargo/bin:$$PATH" cargo build --release
 
-tauri-bundle:
+tauri-bundle: sidecar
 	cd desktop-tauri && PATH="$$HOME/.cargo/bin:$$PATH" npx --yes @tauri-apps/cli@2 build
 
 bench:
