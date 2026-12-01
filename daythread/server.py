@@ -41,10 +41,15 @@ from .errors import DaythreadError
 MAX_BODY = 1_048_576
 
 HTML_CONTENT_SECURITY_POLICY = (
-    "default-src 'self'; script-src 'unsafe-inline'; "
-    "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+    "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+    "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
+    "base-uri 'none'; frame-ancestors 'none'"
 )
 FRAME_CONTENT_SECURITY_POLICY = "frame-ancestors 'none'"
+
+
+def _html_csp(nonce: str) -> str:
+    return HTML_CONTENT_SECURITY_POLICY.format(nonce=nonce)
 SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
@@ -189,6 +194,8 @@ class ApiServer:
 
 
 def _make_handler(home: Path, db_path: Path, token: str):
+    csrf_secret = secrets.token_hex(32)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "daythread/{}".format(__version__)
 
@@ -226,12 +233,34 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 if path == "/v1/health":
                     self._json(200, {"ok": True, "version": __version__}, request_id)
                     return
-                if method == "GET" and path == "/ui":
+                if path == "/ui" and method == "GET":
                     enabled = get_setting(conn, "api.ui_enabled", "1") or "1"
                     if enabled not in ("1", "true", "yes"):
                         self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
                         return
-                    self._html(200, ui.html(token), request_id)
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.today_page(conn, ui.csrf_token(csrf_secret, token), page_nonce),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/approvals" and method == "GET":
+                    enabled = get_setting(conn, "api.ui_enabled", "1") or "1"
+                    if enabled not in ("1", "true", "yes"):
+                        self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.approvals_page(conn, ui.csrf_token(csrf_secret, token), page_nonce),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path.startswith("/ui/approvals/"):
+                    self._handle_ui_approval(path, method, conn, request_id)
                     return
                 if method == "POST" and path.startswith("/v1/webhooks/"):
                     self._handle_webhook(path, conn, request_id)
@@ -483,17 +512,83 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 json.dumps(headers, sort_keys=True),
             )
 
-        def _html(self, status: int, body: str, request_id: Optional[str] = None) -> None:
+        def _html(
+            self,
+            status: int,
+            body: str,
+            request_id: Optional[str] = None,
+            nonce: Optional[str] = None,
+        ) -> None:
             encoded = body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
-            self._send_security_headers(HTML_CONTENT_SECURITY_POLICY)
+            self._send_security_headers(
+                _html_csp(nonce) if nonce else FRAME_CONTENT_SECURITY_POLICY
+            )
             if request_id:
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
             self.wfile.write(encoded)
+
+        def _handle_ui_approval(
+            self, path: str, method: str, conn, request_id: str
+        ) -> None:
+            if method != "POST":
+                self._json(
+                    405,
+                    {"error": "method_not_allowed", "request_id": request_id},
+                    request_id,
+                    extra_headers={"Allow": "POST"},
+                )
+                return
+            run_id = path[len("/ui/approvals/"):]
+            form = self._read_form()
+            if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
+                self._json(
+                    403, {"error": "csrf_failed", "request_id": request_id}, request_id
+                )
+                return
+            decision = (form.get("decision") or [""])[-1]
+            try:
+                if decision == "approve":
+                    runtime.approve(conn, home, run_id)
+                elif decision == "reject":
+                    runtime.reject(conn, run_id)
+                else:
+                    self._json(
+                        400, {"error": "invalid_decision", "request_id": request_id}, request_id
+                    )
+                    return
+            except KeyError:
+                self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                return
+            except ValueError as exc:
+                self._json(
+                    409,
+                    {"error": "conflict", "detail": str(exc), "request_id": request_id},
+                    request_id,
+                )
+                return
+            self.send_response(303)
+            self.send_header("Location", "/ui/approvals")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
+            if request_id:
+                self.send_header("X-Request-Id", request_id)
+            self.end_headers()
+
+        def _read_form(self) -> Dict[str, list]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length > MAX_BODY:
+                raise ValueError("request body too large")
+            raw = self._read_raw() if length else b""
+            try:
+                return parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+            except UnicodeDecodeError:
+                raise ValueError("invalid form body")
 
         def _text(self, status: int, body: str, request_id: Optional[str] = None) -> None:
             encoded = body.encode("utf-8")

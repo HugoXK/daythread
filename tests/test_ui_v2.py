@@ -1,0 +1,249 @@
+"""U1a-1: Today-first shell, command palette, keyboard approvals, CSP/CSRF."""
+
+import html
+import json
+import re
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from daythread import runtime, ui
+from daythread.db import connect, init_db
+from daythread.server import ApiServer
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class UiV2Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        self.opener = urllib.request.build_opener(_NoRedirect)
+
+    def tearDown(self):
+        self.server.stop()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def get(self, path):
+        url = "http://127.0.0.1:{}{}".format(self.server.port, path)
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                return response.status, dict(response.headers), response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read().decode("utf-8")
+
+    def post(self, path, fields):
+        url = "http://127.0.0.1:{}{}".format(self.server.port, path)
+        data = urllib.parse.urlencode(fields).encode("utf-8")
+        request = urllib.request.Request(url, data=data, method="POST")
+        try:
+            with self.opener.open(request, timeout=5) as response:
+                return response.status, dict(response.headers), response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read().decode("utf-8")
+
+    def pending(self, intent="send deck"):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": "hi"},
+            intent=intent,
+        )
+        self.conn.commit()
+        return run
+
+    def csrf(self):
+        _, _, body = self.get("/ui/approvals")
+        match = re.search(r'name="csrf" value="([^"]+)"', body)
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def state(self, run_id):
+        row = self.conn.execute("SELECT state FROM runs WHERE id = ?", (run_id,)).fetchone()
+        return row["state"]
+
+    def fact(self, subject_id, payload):
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT INTO facts(id, subject_type, subject_id, predicate, object, confidence, "
+            "provenance, created_by, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "fact-" + subject_id,
+                "person",
+                subject_id,
+                "commitment",
+                json.dumps(payload),
+                0.9,
+                "test",
+                "test",
+                now,
+            ),
+        )
+        self.conn.commit()
+
+
+class TodayHome(UiV2Test):
+    def test_sections_and_health(self):
+        self.fact("maya", "send the deck")
+        self.conn.execute(
+            "INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES(?,?,?,?,?)",
+            ("t1", "review the deck", "open", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+        self.conn.commit()
+        self.pending()
+        status, _, body = self.get("/ui")
+        self.assertEqual(status, 200)
+        self.assertIn("Today", body)
+        self.assertIn('data-brief', body)
+        self.assertIn('data-action', body)
+        self.assertIn('data-approval', body)
+        self.assertIn("send the deck", body)
+        self.assertIn('health: <span class="health">ok · 1 runs · 1 pending</span>', body)
+
+    def test_empty_db_health_unknown(self):
+        _, _, body = self.get("/ui")
+        self.assertIn('health: <span class="health">unknown</span>', body)
+        self.assertIn("Nothing scheduled.", body)
+
+    def test_pending_approvals_section_links_to_approvals(self):
+        self.pending(intent="send the deck")
+        _, _, body = self.get("/ui")
+        self.assertIn('href="/ui/approvals"', body)
+        self.assertIn("send the deck", body)
+
+
+class Palette(UiV2Test):
+    def test_fuzzy_match_runs_facts_connectors(self):
+        items = ui.palette_items(
+            runs=[{"id": "r1", "tool": "message.send", "state": "pending_approval"}],
+            facts=[
+                {
+                    "id": "f1",
+                    "subject_id": "maya",
+                    "predicate": "commitment",
+                    "object": "send the deck",
+                }
+            ],
+            connectors=[{"id": "gmail", "name": "Gmail", "status": "available"}],
+        )
+        self.assertEqual(ui.fuzzy_match("gmail", items)[0]["kind"], "connector")
+        self.assertEqual(ui.fuzzy_match("commitment", items)[0]["kind"], "fact")
+        self.assertEqual(ui.fuzzy_match("message.send", items)[0]["kind"], "run")
+        self.assertEqual(ui.fuzzy_match("msgsnd", items)[0]["kind"], "run")
+        self.assertEqual(ui.fuzzy_match("zzzz", items), [])
+
+    def test_page_embeds_palette_data_and_cmdk(self):
+        self.fact("maya", "send the deck")
+        _, _, body = self.get("/ui")
+        self.assertIn('id="palette"', body)
+        self.assertIn("metaKey", body)
+        self.assertIn("'k'", body)
+        self.assertIn('"kind": "fact"', body)
+        self.assertIn('"kind": "connector"', body)
+
+
+class KeyboardApproval(UiV2Test):
+    def test_jk_ar_and_diff_preview_no_mouse(self):
+        run = self.pending()
+        status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run="{}"'.format(run["id"]), body)
+        for key in ("'j'", "'k'", "'a'", "'r'"):
+            self.assertIn("key === " + key, body)
+        self.assertIn('data-diff', body)
+        self.assertIn("+ message.send body=hi, subject=Deck, to=maya@example.com", body)
+        self.assertIn('<form method="post" action="/ui/approvals/{}"'.format(run["id"]), body)
+        source = Path(ui.__file__).read_text(encoding="utf-8")
+        for marker in ("onclick=", "onmousedown=", "onmouseover=", ".click("):
+            self.assertEqual(source.count(marker), 0)
+
+    def test_approve_by_post_changes_state(self):
+        run = self.pending()
+        status, headers, _ = self.post(
+            "/ui/approvals/{}".format(run["id"]),
+            {"csrf": self.csrf(), "decision": "approve"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/approvals")
+        self.assertEqual(self.state(run["id"]), "completed")
+
+    def test_reject_by_post_changes_state(self):
+        run = self.pending()
+        status, _, _ = self.post(
+            "/ui/approvals/{}".format(run["id"]),
+            {"csrf": self.csrf(), "decision": "reject"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(self.state(run["id"]), "rejected")
+
+    def test_get_on_approval_endpoint_is_405(self):
+        run = self.pending()
+        status, headers, _ = self.get("/ui/approvals/{}".format(run["id"]))
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("Allow"), "POST")
+
+
+class Security(UiV2Test):
+    def test_csp_nonce_and_no_unsafe_inline(self):
+        _, headers, body = self.get("/ui")
+        policy = headers.get("Content-Security-Policy", "")
+        match = re.search(r"'nonce-([A-Za-z0-9_-]+)'", policy)
+        self.assertIsNotNone(match)
+        self.assertIn('nonce="{}"'.format(match.group(1)), body)
+        self.assertNotIn("unsafe-inline", policy)
+        self.assertIn("frame-ancestors 'none'", policy)
+
+    def test_csrf_required_on_approve(self):
+        run = self.pending()
+        status, _, _ = self.post(
+            "/ui/approvals/{}".format(run["id"]), {"decision": "approve"}
+        )
+        self.assertEqual(status, 403)
+        status, _, _ = self.post(
+            "/ui/approvals/{}".format(run["id"]), {"csrf": "bogus", "decision": "approve"}
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.state(run["id"]), "pending_approval")
+
+    def test_xss_corpus_escaped(self):
+        for index, payload in enumerate(ui.XSS_PAYLOADS):
+            runtime.propose(
+                self.conn,
+                self.home,
+                "message.send",
+                {"to": "a@example.com", "body": payload},
+                intent=payload,
+            )
+        self.conn.commit()
+        _, _, today = self.get("/ui")
+        _, _, approvals = self.get("/ui/approvals")
+        self.assertEqual(today.count("<script"), 2)
+        self.assertEqual(approvals.count("<script"), 2)
+        self.fact("xss", "<script>alert(1)</script>")
+        _, _, today = self.get("/ui")
+        self.assertIn("\\u003c", today)
+        self.assertNotIn("onclick=", today)
+        self.assertNotIn("onclick=", approvals)
+        for payload in ui.XSS_PAYLOADS:
+            escaped = html.escape(payload, quote=True)
+            self.assertIn(escaped, approvals)
+            if "<" in payload:
+                self.assertNotIn(payload, approvals)
+                self.assertNotIn(payload, today)
+
+
+if __name__ == "__main__":
+    unittest.main()
