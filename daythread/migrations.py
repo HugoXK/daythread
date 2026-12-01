@@ -497,7 +497,10 @@ def _snapshot(
             conn.backup(destination)
         except BaseException:
             destination.close()
-            _discard_snapshot(path)
+            # The copy is the longest window here, so the name may have been
+            # swapped since the last check. Only the name that still holds the
+            # descriptor of the create is removed; a foreign file is left.
+            _discard_owned_snapshot(fd, path)
             raise
         destination.close()
     finally:

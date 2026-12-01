@@ -782,6 +782,50 @@ class SnapshotFileHardeningTest(unittest.TestCase):
             opened[0].execute("SELECT 1")
         self.assertEqual(list(self.snapdir.iterdir()), [])
 
+    def test_a_failed_backup_discards_only_the_name_still_owned(self):
+        """#205 F5: the backup-failure cleanup re-proves identity before unlink.
+
+        The copy is the longest window in ``_snapshot``, so a writer with access
+        to ``snaps/`` can swap the name after the last ``_assert_snapshot_inode``
+        and before the failure is unwound. Discarding by name there would
+        ``unlink`` a file this process never created.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.snapdir / self.name
+        foreign = self.home / "foreign.db"
+        foreign.write_bytes(b"not ours")
+        ours = self.home / "moved-aside.db"
+
+        class _SwappingBrokenSource:
+            # sqlite3.Connection is immutable, so the failure is injected on
+            # the source object, the same shape as the #222 backup test.
+            def __init__(self, path):
+                self.db_path = path
+
+            def execute(self, *args, **kwargs):
+                return self
+
+            def fetchone(self):
+                return (0, "main", str(self.db_path))
+
+            def backup(self, destination):
+                os.rename(str(target), str(ours))
+                os.replace(str(foreign), str(target))
+                raise RuntimeError("boom")
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with self.assertRaises(RuntimeError):
+                migrations._snapshot(
+                    _SwappingBrokenSource(self.db_path), self.snap_plan, self.snapdir
+                )
+
+        # The foreign file keeps its bytes: the cleanup did not unlink a name
+        # that had stopped being ours, and our own file was moved aside by the
+        # swap rather than by this process.
+        self.assertEqual(target.read_bytes(), b"not ours")
+        self.assertTrue(ours.exists())
+        self.assertEqual([p.name for p in self.snapdir.iterdir()], [self.name])
+
 
 if __name__ == "__main__":
     unittest.main()
