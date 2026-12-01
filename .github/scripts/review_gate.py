@@ -326,6 +326,19 @@ def bound_verdict(body: str, head: str, *, require_sha: bool) -> str | None:
 
 SECURITY_LINE_RE = re.compile(r"Security: ([0-9a-fA-F]{40}) \u2014 (CLEAR|BLOCK)")
 
+# `#219`: a later line is void when it opens with the word `Security` once any
+# leading non-letter prefix is ignored (prose included), or when it carries a
+# decision-shaped claim anywhere. Single-line inline code spans are dropped
+# first: a quotation is not a claim. The two clauses and the span drop are the
+# definition; the rows in the tests only witness shapes.
+SECURITY_INLINE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
+SECURITY_OPENS_WITH_RE = re.compile(r"^[^A-Za-z]*security", re.IGNORECASE)
+SECURITY_CLAIM_RE = re.compile(
+    r"security\s*[:(].*?(?<![0-9A-Za-z])[0-9A-Fa-f]{40}(?![0-9A-Za-z])"
+    r".*?[-\u2014].*?(?:CLEAR|BLOCK)",
+    re.IGNORECASE,
+)
+
 
 def parse_security_line(body: str, head: str) -> dict[str, Any]:
     """Parse one comment body as Security evidence for a `risk:T3` tip.
@@ -336,6 +349,14 @@ def parse_security_line(body: str, head: str) -> dict[str, Any]:
     request head SHA. Quoted, fenced, relayed and indented lines are void, and
     a body that carries any further Security-shaped line is rejected even when
     the first line is compliant: void forms never combine into an accept.
+
+    A later line is void when, after single-line inline code spans are dropped
+    (a quotation is not a claim), it opens with the word ``Security`` once any
+    leading non-letter prefix is ignored, or when it carries a decision-shaped
+    ``Security:`` claim anywhere in the line. The first is the fail-closed
+    prose rule; the second is prefix-agnostic by construction, so a relayed,
+    bulleted, emphasised, fenced-quoted, tabled, tilde-wrapped, underscored,
+    headed or numbered claim voids the body the same way.
     """
     raw = [line for line in (body or "").splitlines() if line.strip()]
     empty_reason = (
@@ -358,9 +379,14 @@ def parse_security_line(body: str, head: str) -> dict[str, Any]:
         }
     void = []
     for line in raw[1:]:
-        normalised = re.sub(r"^(?:>\s*)+", "", line.strip()).lstrip("`~")
-        if normalised.lower().startswith("security"):
-            void.append(normalised)
+        # Drop single-line inline code spans before either clause runs: a
+        # quotation is not a claim, and wrapping a claim in backticks gains an
+        # attacker nothing over leaving it out. There is no fence tracking —
+        # the drop is line by line — so a raw `Security:` line inside a fence
+        # is still void.
+        scanned = SECURITY_INLINE_SPAN_RE.sub("", line)
+        if SECURITY_OPENS_WITH_RE.match(scanned) or SECURITY_CLAIM_RE.search(scanned):
+            void.append(line.strip())
     if void:
         return {
             "accepted": False,

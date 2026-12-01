@@ -36,6 +36,13 @@ def table_cell_offenders(lines):
     return offenders
 
 
+def _review_security_section():
+    """The `risk:T3` Security section of `docs/REVIEW.md`, for the pins below."""
+    text = (ROOT / "docs" / "REVIEW.md").read_text(encoding="utf-8")
+    section = text.split("## Security evidence on `risk:T3` pull requests", 1)[1]
+    return " ".join(section.split("\n## ", 1)[0].split())
+
+
 class ReferenceTableTest(unittest.TestCase):
     def test_every_row_of_every_table_has_the_header_cell_count(self):
         """An unescaped pipe inside a cell splits it into extra cells.
@@ -91,6 +98,58 @@ class ReviewDocTest(unittest.TestCase):
         )
         self.assertIn("does\nnot prove that the Security seat wrote it", section)
         self.assertIn("does not close the authorship half", section)
+
+    def test_the_doc_states_the_opens_with_rule_after_any_leading_prefix(self):
+        """`#219` AC5a/5d: one prose predicate, prefixed; the general sentence."""
+        section = _review_security_section()
+        self.assertIn("once any leading non-letter characters are ignored", section)
+        self.assertIn("Plain prose counts", section)
+        self.assertIn("the same rule with nothing in front of the word", section)
+
+    def test_the_doc_states_the_carries_a_claim_rule_and_names_the_shapes(self):
+        """`#219` AC5b: claims void "anywhere", with the eight shapes named."""
+        section = _review_security_section()
+        self.assertIn(
+            "carries a decision-shaped `Security:` claim anywhere, whatever precedes it",
+            section,
+        )
+        for shape in (
+            "relayed",
+            "list item",
+            "emphasis",
+            "table row",
+            "tilde",
+            "underscore",
+            "heading",
+            "ordered list",
+        ):
+            with self.subTest(shape=shape):
+                self.assertIn(shape, section)
+
+    def test_the_doc_records_the_inline_code_span_exemption(self):
+        """`#219` AC5c: quotations are dropped before the two rules run."""
+        section = _review_security_section()
+        self.assertIn("Single-line inline code spans are dropped before", section)
+        self.assertIn("a quotation is not a claim", section)
+        self.assertIn("Fenced blocks get no exemption of their own", section)
+
+    def test_the_doc_tells_seats_not_to_paste_a_claim(self):
+        """`#219` AC5: the seat-facing line, so the exemption is usable."""
+        section = _review_security_section()
+        self.assertIn("do not paste a", section)
+        self.assertIn("put it in backticks", section)
+
+    def test_the_four_statements_appear_in_order(self):
+        section = _review_security_section()
+        anchors = (
+            "once any leading non-letter characters are ignored",
+            "carries a decision-shaped `Security:` claim anywhere",
+            "Single-line inline code spans are dropped before",
+            "do not paste a",
+        )
+        positions = [section.find(item) for item in anchors]
+        self.assertTrue(all(position >= 0 for position in positions), positions)
+        self.assertEqual(positions, sorted(positions), positions)
 
 
 class CliMigrationDocTest(unittest.TestCase):
