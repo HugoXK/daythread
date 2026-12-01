@@ -52,6 +52,11 @@ written.
 | GET | `/metrics` | Prometheus text |
 | GET | `/ui` | loopback dashboard |
 | POST | `/v1/webhooks/{source}` | signed webhook ingestion |
+| GET/POST | `/v1/webhooks/subscriptions` | list/create subscriptions |
+| GET/DELETE | `/v1/webhooks/subscriptions/{source}` | get/delete a subscription |
+| POST | `/v1/webhooks/subscriptions/{source}/rotate` | rotate the source secret |
+| POST | `/v1/webhooks/subscriptions/{source}/pause` | pause ingestion |
+| POST | `/v1/webhooks/subscriptions/{source}/resume` | resume ingestion |
 
 `GET /v1/runs/{id}/receipt` is read-only and loopback-only like every other
 `/v1` route: the bearer token and the Host allowlist are checked before routing.
@@ -91,3 +96,17 @@ unfinished runs `400`, and error bodies carry no home path or traceback.
   `X-Lark-Signature` = `sha256(timestamp + nonce + secret + body)`.
 
 Configure the mode with `dt config set webhook.<source>.mode <generic|microsoft|google|feishu>`.
+
+### Subscription management
+
+The five `/v1/webhooks/subscriptions*` routes are ordinary `/v1` routes: they
+require the bearer token above, and the unauthenticated `/v1/webhooks/{source}`
+exception does **not** cover them.
+
+A `source` starting with `subscriptions` (case-insensitive) is reserved for this
+management API and is rejected at create with a validation error. Management
+paths are matched exactly, not by prefix: only `/v1/webhooks/subscriptions` and
+children under `/v1/webhooks/subscriptions/` are management routes. A legacy
+source literally named `subscriptions-live`, inserted before the rule existed,
+keeps ingesting and returns `202` on `POST /v1/webhooks/subscriptions-live`.
+Tests pin that, so do not reintroduce prefix matching.

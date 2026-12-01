@@ -486,8 +486,8 @@ the HTTP API (auth, pagination, rate limits, request IDs, OpenAPI), and CLI.
 
 ## Roadmap
 
-1. Feishu sync tokens, provider-specific webhook verification, and webhook
-   subscriptions.
+1. Feishu sync tokens, provider-specific webhook verification, and enforcement
+   of webhook subscription `--events`/`--expires` (stored, not enforced locally).
 2. Rust daemon + Tauri desktop shell, ported from this reference.
 3. Expand Daythread Bench into a public, reproducible benchmark suite.
 4. Hosted deployment, observability backend, and compliance program.
