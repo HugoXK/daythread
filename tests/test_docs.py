@@ -73,6 +73,26 @@ class ReferenceTableTest(unittest.TestCase):
         self.assertEqual(table_cell_offenders(escaped), [])
 
 
+class ReviewDocTest(unittest.TestCase):
+    def test_the_t3_security_section_states_the_rule_and_its_limit(self):
+        text = (ROOT / "docs" / "REVIEW.md").read_text(encoding="utf-8")
+        self.assertIn("## Security evidence on `risk:T3` pull requests", text)
+        section = text.split("## Security evidence on `risk:T3` pull requests", 1)[1]
+        section = section.split("\n## ", 1)[0]
+        self.assertIn("Security: <40-hex sha> — CLEAR|BLOCK", section)
+        self.assertIn("Security-clear:", section)
+        self.assertIn("relayed", section)
+        self.assertIn("proxied", section)
+        self.assertIn("fenced or indented lines are void", section)
+        self.assertIn("four or more leading spaces render it as a", section)
+        self.assertIn(
+            "A body that carries a void form anywhere is rejected even when a",
+            section,
+        )
+        self.assertIn("does\nnot prove that the Security seat wrote it", section)
+        self.assertIn("does not close the authorship half", section)
+
+
 class ChangelogTest(unittest.TestCase):
     def test_unreleased_section_names_the_dt_net_surface(self):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
