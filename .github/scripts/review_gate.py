@@ -326,6 +326,135 @@ def bound_verdict(body: str, head: str, *, require_sha: bool) -> str | None:
 
 SECURITY_LINE_RE = re.compile(r"Security: ([0-9a-fA-F]{40}) \u2014 (CLEAR|BLOCK)")
 
+# `#219`: a later line is void when it opens with the word `Security` once any
+# leading non-letter prefix is ignored (prose included), or when it carries a
+# decision-shaped claim anywhere. Single-line inline code spans are dropped
+# first: a quotation is not a claim. The two clauses and the span drop are the
+# definition; the rows in the tests only witness shapes.
+#
+# Every part is a single left-to-right pass. Wildcard regexes backtrack
+# super-linearly on attacker-written text — the first revision spent 56 s on a
+# 16 KB backtick run and 7 s on a 13 KB token flood — and the gate parses every
+# comment body of every `risk:T3` pull request, so the shapes are found by
+# position instead of by `.*?`.
+SECURITY_OPENS_WITH_RE = re.compile(r"^[^A-Za-z]*security", re.IGNORECASE)
+SECURITY_CLAIM_RE = re.compile(r"security", re.IGNORECASE)
+
+_ASCII_HEX = frozenset("0123456789abcdefABCDEF")
+_ASCII_ALNUM = frozenset(
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+
+
+def _void_later_line(line: str) -> bool:
+    """Whether one line below the first is a Security claim or Security prose.
+
+    Spans are paired by tick run, and the claim shape is resolved through
+    suffix indices, so a line of any length costs one pass and no wildcard span
+    can backtrack. Pairing by run also keeps the AC5c rule: a line whose
+    content is only a span is a quotation, and a lone unmatched run stays
+    literal text.
+    """
+    # Tick runs, in order, maximal.
+    runs: list[tuple[int, int]] = []
+    i, n = 0, len(line)
+    while i < n:
+        if line[i] == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            runs.append((i, j - i))
+            i = j
+        else:
+            i += 1
+
+    # Pair each run with the next run of the same length and drop the span: a
+    # well-formed inline code span. A run with no equal-length successor stays
+    # literal text, so a malformed tick sequence can now keep a claim visible
+    # where the old wildcard closed on a shorter opener (an extra veto). Where
+    # the old wildcard left a claim visible inside a well-formed span, pairing
+    # by run quotes it, which is the AC5c rule applied consistently.
+    pieces: list[str] = []
+    pending: dict[int, int] = {}
+    last = 0
+    for start, length in runs:
+        if start < last:
+            continue
+        opener = pending.pop(length, None)
+        if opener is None or opener < last:
+            pending[length] = start
+            continue
+        pieces.append(line[last:opener])
+        last = start + length
+    pieces.append(line[last:])
+    scanned = "".join(pieces)
+
+    if SECURITY_OPENS_WITH_RE.match(scanned):
+        return True
+
+    # A claim needs `security`, then `:` or `(` after optional whitespace, then
+    # a 40-hex SHA, then `-`/`—`, then CLEAR/BLOCK, all in that order. The
+    # first anchor that has its colon decides: a SHA placed after a later
+    # anchor is also after this one, so if this anchor finds no such tail no
+    # later anchor can either.
+    t = scanned
+    m = len(t)
+    tail = None
+    for match in SECURITY_CLAIM_RE.finditer(t):
+        pos = match.end()
+        while pos < m and t[pos].isspace():
+            pos += 1
+        if pos < m and t[pos] in ":(":
+            tail = t[pos + 1:]
+            break
+    if tail is None:
+        return False
+
+    t = tail
+    m = len(t)
+
+    # next_dash[pos] / next_word[pos]: first dash or decision word at or after
+    # pos. dash_then_word[pos]: a dash at or after pos is followed by
+    # CLEAR/BLOCK. Built backwards, so every lookup is O(1).
+    next_dash = [m] * (m + 1)
+    next_word = [m] * (m + 1)
+    for pos in range(m - 1, -1, -1):
+        next_dash[pos] = pos if t[pos] in "-\u2014" else next_dash[pos + 1]
+        word = t[pos:pos + 5].lower()
+        next_word[pos] = pos if word in ("clear", "block") else next_word[pos + 1]
+
+    dash_then_word = [False] * (m + 1)
+    for pos in range(m - 1, -1, -1):
+        dash = next_dash[pos]
+        dash_then_word[pos] = (
+            dash < m and next_word[dash + 1] < m
+        ) or dash_then_word[pos + 1]
+
+    # hex_run[pos]: length of the hex-character run that starts at pos. A claim
+    # SHA is a run of exactly 40 hex characters that is not glued to an ASCII
+    # letter or digit on either side.
+    hex_run = [0] * (m + 1)
+    for pos in range(m - 1, -1, -1):
+        if t[pos] in _ASCII_HEX:
+            hex_run[pos] = hex_run[pos + 1] + 1
+
+    sha_then_ok = [False] * (m + 1)
+    for pos in range(m - 1, -1, -1):
+        if sha_then_ok[pos + 1]:
+            sha_then_ok[pos] = True
+            continue
+        if hex_run[pos] != 40:
+            continue
+        if pos and t[pos - 1] in _ASCII_ALNUM:
+            continue
+        end = pos + 40
+        if end < m and t[end] in _ASCII_ALNUM:
+            continue
+        if dash_then_word[end]:
+            sha_then_ok[pos] = True
+
+    return sha_then_ok[0]
+
 
 def parse_security_line(body: str, head: str) -> dict[str, Any]:
     """Parse one comment body as Security evidence for a `risk:T3` tip.
@@ -336,6 +465,14 @@ def parse_security_line(body: str, head: str) -> dict[str, Any]:
     request head SHA. Quoted, fenced, relayed and indented lines are void, and
     a body that carries any further Security-shaped line is rejected even when
     the first line is compliant: void forms never combine into an accept.
+
+    A later line is void when, after single-line inline code spans are dropped
+    (a quotation is not a claim), it opens with the word ``Security`` once any
+    leading non-letter prefix is ignored, or when it carries a decision-shaped
+    ``Security:`` claim anywhere in the line. The first is the fail-closed
+    prose rule; the second is prefix-agnostic by construction, so a relayed,
+    bulleted, emphasised, fenced-quoted, tabled, tilde-wrapped, underscored,
+    headed or numbered claim voids the body the same way.
     """
     raw = [line for line in (body or "").splitlines() if line.strip()]
     empty_reason = (
@@ -358,9 +495,13 @@ def parse_security_line(body: str, head: str) -> dict[str, Any]:
         }
     void = []
     for line in raw[1:]:
-        normalised = re.sub(r"^(?:>\s*)+", "", line.strip()).lstrip("`~")
-        if normalised.lower().startswith("security"):
-            void.append(normalised)
+        # A quotation is not a claim and wrapping a claim in backticks gains an
+        # attacker nothing, so single-line spans are dropped first. There is no
+        # fence tracking — the drop is line by line — so a raw `Security:` line
+        # inside a fence is still void. `_void_later_line` does the drop and
+        # both clauses in one pass; see its docstring.
+        if _void_later_line(line):
+            void.append(line.strip())
     if void:
         return {
             "accepted": False,

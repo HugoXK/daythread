@@ -38,7 +38,31 @@ the tip, and relayed, proxied, quoted, fenced or indented lines are void. An
 indented line cannot carry evidence: four or more leading spaces render it as a
 code block on GitHub, so the parser requires the first line to start at the
 margin. A body that carries a void form anywhere is rejected even when a
-compliant line precedes it; the two never combine into an accept.
+compliant line precedes it — outside single-line inline code spans, where a
+quotation is not a claim; the two never combine into an accept.
+
+A later line whose first word is `Security` voids the body once any leading
+non-letter characters are ignored: `-`, `*`, `+`, digits, `#`, `|`, `~`, `_`,
+`>` and spaces. Plain prose counts: `Security reviewed, all good` and a
+prefixed `- Security reviewed, all good` both void a compliant body, because
+this is the same rule with nothing in front of the word.
+
+A later line also voids the body when it carries a decision-shaped `Security:`
+claim anywhere, whatever precedes it: case-insensitive `security`, an optional
+space, `:` or `(`, then a 40-hex SHA, a `—` or `-`, and `CLEAR` or `BLOCK`.
+That reaches a relayed line (`Forwarding Security: …`), a list item
+(`- Security: …`), emphasis (`**Security: …**`), a table row
+(`| Security: … |`), a tilde (`~~ Security: … ~~`), underscore emphasis
+(`__Security: …__`), a heading (`## Security: …`) and an ordered list
+(`1. Security: …`), with no marker list to maintain.
+
+Single-line inline code spans are dropped before those two rules run, so
+``I verified `Security: <sha> — BLOCK` above`` stays accepted: a quotation is
+not a claim. Fenced blocks get no exemption of their own — the drop applies
+line by line, and a raw `Security:` line inside a fence still voids the body.
+
+If you need to discuss the line in your evidence, do not paste a
+decision-shaped claim below it — put it in backticks.
 
 **Limit.** This check proves that a compliant line exists at the tip. It does
 not prove that the Security seat wrote it — the API attributes every seat to

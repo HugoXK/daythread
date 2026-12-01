@@ -119,7 +119,9 @@ written as `net.denied` audit rows even though nothing left the machine.
 Allowlist entries are stored in the punycode form a request carries, so a
 non-ASCII entry (`bücher.example`) is saved as `xn--bcher-kva.example` and
 matches the host the guard sees. A non-ASCII entry that is not valid IDNA is
-rejected; ASCII entries are stored verbatim, without IDNA validation.
+rejected; an ASCII entry is not validated as a hostname, but its stored form is
+lowercased with a trailing dot stripped, so `dt net allowlist add 'EXAMPLE.COM.'`
+stores `example.com`.
 `net allowlist add` and `rm` write one
 `net.allowlist_add` / `net.allowlist_rm` audit row each, with the stored
 pattern, so an egress-policy change leaves a trace.
@@ -293,8 +295,9 @@ error: document.rules[0].match.url_host: regex-looking pattern '^api\\.example\\
 ```
 
 Duplicate rule ids are refused too (`document.rules[1].id: duplicate rule id ...`).
-Lint is read-only: it opens the database like every command, but writes no file,
-setting, table or run, and a document that lints clean is **not active** — loading
+Lint writes no policy state: no policy file, setting, table or run, but it still
+opens the database like every command, so a fresh `--home` gets the empty
+database every command creates, and a document that lints clean is **not active** — loading
 and activating a policy document is slice c. Exit codes: `0` valid, `1` invalid
 (or unreadable).
 
