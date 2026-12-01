@@ -125,6 +125,22 @@ class FindingShapeTest(unittest.TestCase):
                          ["github_token"])
 
 
+class ResolutionTest(unittest.TestCase):
+    """Overlapping detector spans resolve by containment, not declaration order."""
+
+    def test_a_pem_block_is_claimed_whole_when_a_key_line_is_inside(self):
+        block = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "AKIAIOSFODNN7EXAMPLE\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+        findings = dlp.scan(block)["findings"]
+        self.assertEqual([finding["kind"] for finding in findings], ["private_key"])
+        self.assertEqual(findings[0]["span"], [0, len(block)])
+        self.assertEqual(dlp.redact(block), "[REDACTED:private_key]")
+        self.assertEqual(dlp.scan(dlp.redact(block))["findings"], [])
+
+
 class RedactionTest(unittest.TestCase):
     def test_redaction_round_trips_and_keeps_the_surrounding_text(self):
         text = "leading {} middle {} trailing".format(GITHUB_TOKEN, "bob@example.com")
@@ -136,6 +152,14 @@ class RedactionTest(unittest.TestCase):
 
     def test_redaction_leaves_clean_text_alone(self):
         self.assertEqual(dlp.redact("nothing to see"), "nothing to see")
+
+    def test_a_redacted_credential_url_does_not_fire_again(self):
+        # `git remote` shape: https://oauth2:<token>@host/repo.git
+        url = "https://oauth2:{}@gitlab.example.com/g/r.git".format(GITHUB_TOKEN)
+        redacted = dlp.redact(url)
+        self.assertNotIn(GITHUB_TOKEN, redacted)
+        self.assertEqual(dlp.scan(redacted)["findings"], [])
+        self.assertEqual(dlp.redact(redacted), redacted)
 
     def test_url_credentials_are_never_rendered(self):
         text = "see https://user:s3cret@example.com/x now"

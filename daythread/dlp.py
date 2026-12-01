@@ -155,8 +155,21 @@ DETECTORS: Tuple[Detector, ...] = (
 ENTROPY_DETECTOR_INDEX = len(DETECTORS) - 1
 
 
-def _mask_markers(text: str) -> str:
-    return MARKER_RE.sub(lambda match: _MARKER_FILL * len(match.group(0)), text)
+def _mask_markers(text: str) -> Tuple[str, List[Tuple[int, int]]]:
+    """Blank our own markers and return the spans that were blanked.
+
+    The spans matter: a run of NULs is not whitespace, so a detector whose pattern
+    has a negated character class (the URL userinfo rule, for one) can match
+    straight through a marker. A match that touches a marker is therefore dropped
+    as a whole when resolving, which holds for every detector, not just today's.
+    """
+    spans: List[Tuple[int, int]] = []
+
+    def _blank(match: re.Match[str]) -> str:
+        spans.append((match.start(), match.end()))
+        return _MARKER_FILL * len(match.group(0))
+
+    return MARKER_RE.sub(_blank, text), spans
 
 
 def _digest(text: str) -> str:
@@ -179,8 +192,9 @@ def scan(text: str) -> Dict[str, Any]:
     """Scan `text` and return `{"count", "findings"}`; findings carry no match text."""
     if not isinstance(text, str):
         raise ValueError("dlp scan needs text, not {}".format(type(text).__name__))
-    masked = _mask_markers(text)
-    claimed: List[Tuple[int, int]] = []
+    masked, marker_spans = _mask_markers(text)
+    # Everything a marker covers is already redacted: no span may claim it.
+    claimed: List[Tuple[int, int]] = list(marker_spans)
     picks: List[Tuple[int, int, Detector]] = []
     for index, detector in enumerate(DETECTORS):
         spans = [(start, end, index) for start, end in detector.matches(masked)]
