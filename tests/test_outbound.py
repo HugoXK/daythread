@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from daythread import cli, outbound
+from daythread import cli, net, outbound
 from daythread.db import connect, init_db, set_setting
 
 
@@ -21,6 +21,11 @@ class OutboundTest(unittest.TestCase):
         init_db(self.conn)
         set_setting(self.conn, outbound.ALLOW_DOMAINS, "*.example.com")
         self.conn.commit()
+
+    def test_host_helpers_are_the_shared_ones_from_net(self):
+        # Aliases, not reimplementations: a copy would drift from the egress guard.
+        self.assertIs(outbound._host_matches, net._host_matches)
+        self.assertIs(outbound._normalize_host, net._normalize_host)
 
     def test_suffix_is_label_aligned_and_apex_is_separate(self):
         allowed = outbound.classify_recipient(self.conn, "bob@mail.example.com")
@@ -56,7 +61,15 @@ class OutboundTest(unittest.TestCase):
     def test_userinfo_is_judged_on_the_real_host(self):
         set_setting(self.conn, outbound.ALLOW_DOMAINS, "*.example.com,evil.com")
         masked = outbound.classify_url(self.conn, "https://allowed@evil.com/x")
-        self.assertIn(masked["decision"], ("allow", "ask"))
+        self.assertEqual(masked["decision"], "allow")
+        self.assertEqual(masked["matched"], "evil.com")
+
+        # The userinfo is not the host: matching "allowed" must not allow evil.com.
+        set_setting(self.conn, outbound.ALLOW_DOMAINS, "allowed")
+        userinfo_only = outbound.classify_url(self.conn, "https://allowed@evil.com/x")
+        self.assertEqual(userinfo_only["decision"], "ask")
+        self.assertIsNone(userinfo_only["matched"])
+
         set_setting(self.conn, outbound.ALLOW_DOMAINS, "*.example.com")
         masked = outbound.classify_url(self.conn, "https://allowed@evil.com/x")
         self.assertEqual(masked["decision"], "ask")
