@@ -53,7 +53,10 @@ The raw JSON for each suite is uploaded as the `bench-gate` artifact, and
 it: a per-suite `decided_by` (`ok`, `slo_breach`, `suite_failed`, `provenance_advisory`,
 `provenance_release`, `missing_baseline`, `malformed_baseline`) and a run-level one for
 `baseline_changes` / `guard_probe` (`ok` when the per-suite values decided the run). The PR
-summary names the same value on its `Decided by:` line.
+summary names the same value on its `Decided by:` line, including on the run-level sections: a
+provenance mismatch that is also reported as `suite_failed: true` is named `suite_failed` even
+on `main`, `master`, `release/*` or an unknown ref, because that is the stronger signal, while
+`provenance_release` is kept when the field is false or absent.
 
 The job's exit code is part of the contract: `0` when every suite passed, `1` when a suite
 failed (SLO breach, failing scenario, refused guard probe, malformed baseline, a baseline

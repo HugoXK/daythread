@@ -67,6 +67,31 @@ def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
 
 DECIDED_BY = ("ok", "slo_breach", "suite_failed", "provenance_advisory",
               "provenance_release", "missing_baseline", "malformed_baseline")
+# ``main()`` records a run-level label of its own; ``baseline_changes`` and ``guard_probe``
+# are never produced by ``decide()``, and both already reached the payload before this set
+# existed. Declaring them here is what makes the label set live instead of a written-once
+# tuple: no name can be recorded or rendered unless it is listed above.
+RUN_DECIDED_BY = ("ok", "baseline_changes", "guard_probe")
+
+
+def decided_by_label(value: str, run_level: bool = False) -> str:
+    """Return ``value`` if it is a declared signal name, raise ``ValueError`` otherwise.
+
+    Every site that records or renders a label comes through here, so a name typo'd at any
+    producing site is refused instead of reaching the payload or the summary, and a test
+    that typo's one name goes red. Suite-level names are :data:`DECIDED_BY`; ``main()``'s
+    run-level names are :data:`RUN_DECIDED_BY`.
+    """
+    allowed = RUN_DECIDED_BY if run_level else DECIDED_BY
+    if value not in allowed:
+        raise ValueError("unknown decided_by label {!r}; expected one of {}".format(
+            value, ", ".join(allowed)))
+    return value
+
+
+def decided_by_line(value: str, run_level: bool = False) -> str:
+    """The single rendering of a label, so a summary cannot spell it differently."""
+    return "Decided by: `{}`".format(decided_by_label(value, run_level))
 
 
 def decide(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
@@ -85,17 +110,36 @@ def decide(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
     ``provenance_release`` (the same mismatch on a run that fails closed) -- so the recorded
     payload and the rendered summary can be read without re-deriving the rule. ``stderr`` is
     not a parameter here on purpose: the wording can never decide anything.
+
+    The returned label is checked against :data:`DECIDED_BY` before it leaves this function,
+    so the set is read rather than merely declared: a name that is not in it cannot be
+    recorded, and the test that typo's one name goes red. Only the name can change -- every
+    branch below still yields the same ``passed`` value.
     """
+    passed, label = _suite_decision(returncode, verdict, branch, summary)
+    return passed, decided_by_label(label)
+
+
+def _suite_decision(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
+                    summary: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+    """The precedence itself; :func:`decide` is its only caller and validates the label."""
     verdict = verdict or {}
     if verdict.get("blocking") or any(
             item.get("verdict") == "slo_breach" for item in verdict.get("checks") or []):
         return False, "slo_breach"
     if verdict.get("mismatches"):
+        explicit = verdict.get("suite_failed")
+        # The explicit field is the stronger signal: a run that reports its own suite as
+        # failed must not be named after the release branch it happens to be on. ``passed``
+        # is False on all three release-branch branches below, so only the readable name
+        # moves.
+        if isinstance(explicit, bool) and explicit:
+            return False, "suite_failed"
         if is_release_branch(branch):
             return False, "provenance_release"
-        explicit = verdict.get("suite_failed")
         if isinstance(explicit, bool):
-            return (not explicit), ("suite_failed" if explicit else "provenance_advisory")
+            # An explicit False on a feature branch: the mismatch is advisory, suite is green.
+            return True, "provenance_advisory"
         if returncode == 0:
             return True, "provenance_advisory"
         scenarios = (summary or {}).get("scenarios")
@@ -171,7 +215,7 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
             reasons.append(stderr.strip().splitlines()[-1] if stderr.strip()
                            else "gate exited {}".format(returncode))
         lines.append("Verdict: **FAIL** ({})".format("; ".join(reasons)))
-    lines.append("Decided by: `{}`".format(decided_by))
+    lines.append(decided_by_line(decided_by))
     if provenance_warns:
         lines.extend([
             "",
@@ -273,14 +317,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                            "HOME replaced with `{}` for the run.".format(tmp_home), ""]
     payload: Dict[str, Any] = {"probes": probes, "suites": {}, "home": str(tmp_home),
                                "real_home": str(real_home), "branch": branch,
-                               "baseline_changes": baseline_changes, "decided_by": "ok"}
+                               "baseline_changes": baseline_changes,
+                               "decided_by": decided_by_label("ok", run_level=True)}
     failed = bool(baseline_changes)
     blocked = False
     if baseline_changes:
-        payload["decided_by"] = "baseline_changes"
+        payload["decided_by"] = decided_by_label("baseline_changes", run_level=True)
         sections.extend(["### bench · baselines", "",
                          "Verdict: **FAIL** ({})".format(
-                             baseline_changes_failure(baseline_changes)), ""])
+                             baseline_changes_failure(baseline_changes)),
+                         decided_by_line("baseline_changes", run_level=True), ""])
     for suite in suites:
         path = baseline_path(suite)
         exists = path.is_file()
@@ -288,9 +334,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if decision["blocked"]:
             blocked = True
             sections.extend(["### bench · {}".format(suite), "",
-                             "Verdict: **FAIL CLOSED** ({})".format(decision["message"]), ""])
+                             "Verdict: **FAIL CLOSED** ({})".format(decision["message"]),
+                             decided_by_line("missing_baseline"), ""])
             payload["suites"][suite] = {"missing_baseline": decision, "pass": False,
-                                        "decided_by": "missing_baseline"}
+                                        "decided_by": decided_by_label("missing_baseline")}
             continue
         baseline: Optional[Dict[str, Any]] = None
         if exists:
@@ -298,17 +345,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 baseline = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 sections.extend(["### bench · {}".format(suite), "",
-                                 "Verdict: **FAIL** (malformed baseline: {})".format(exc), ""])
+                                 "Verdict: **FAIL** (malformed baseline: {})".format(exc),
+                                 decided_by_line("malformed_baseline"), ""])
                 payload["suites"][suite] = {"malformed_baseline": str(exc), "pass": False,
-                                            "decided_by": "malformed_baseline"}
+                                            "decided_by": decided_by_label(
+                                                "malformed_baseline")}
                 failed = True
                 continue
             if not (baseline.get("thresholds") or {}).get("relative_delta"):
                 sections.extend([
                     "### bench · {}".format(suite), "",
-                    "Verdict: **FAIL** (malformed baseline: no `thresholds.relative_delta`)", ""])
+                    "Verdict: **FAIL** (malformed baseline: no `thresholds.relative_delta`)",
+                    decided_by_line("malformed_baseline")])
                 payload["suites"][suite] = {"malformed_baseline": "missing thresholds.relative_delta",
-                                            "pass": False, "decided_by": "malformed_baseline"}
+                                            "pass": False,
+                                            "decided_by": decided_by_label(
+                                                "malformed_baseline")}
                 failed = True
                 continue
         result = run_cli(suite, args.repeat, args.warmup, args.seed)
@@ -334,9 +386,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not all(item["refused"] and item["in_temp_root"] for item in probes):
         failed = True
         if payload["decided_by"] == "ok":
-            payload["decided_by"] = "guard_probe"
+            payload["decided_by"] = decided_by_label("guard_probe", run_level=True)
         sections.extend(["### guard probes", "",
-                         "Verdict: **FAIL** — the scenario guard did not refuse a probe", ""]
+                         "Verdict: **FAIL** — the scenario guard did not refuse a probe",
+                         decided_by_line(payload["decided_by"], run_level=True), ""]
                         + ["- `{}`: {}".format(item["probe"], item["error"] or "ALLOWED")
                            for item in probes]
                         + ["- `{}`: home `{}` is outside the temp root".format(

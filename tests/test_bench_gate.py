@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -373,3 +374,163 @@ class MainExitCodeTest(unittest.TestCase):
         finally:
             if original is not None:
                 os.environ["HOME"] = original
+
+
+class ReleasePrecedenceTest(unittest.TestCase):
+    """AC4: on a release branch the stronger signal is named, and ``passed`` stays False."""
+
+    def _mismatched(self, suite_failed=None):
+        verdict = _verdict(passed=False)
+        verdict["mismatches"] = ["environment.python (run 3.12.16, baseline 3.12.3)"]
+        if suite_failed is not None:
+            verdict["suite_failed"] = suite_failed
+        return verdict
+
+    def test_a_failed_suite_is_named_suite_failed_on_a_release_branch(self):
+        verdict = self._mismatched(suite_failed=True)
+        self.assertEqual(
+            bench_gate.decide(1, verdict, "main", summary={"scenarios": [{"pass": True}]}),
+            (False, "suite_failed"))
+        text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "cmd", branch="main",
+                                       summary={"scenarios": [{"pass": True}]})
+        self.assertIn("Decided by: `suite_failed`", text)
+        self.assertNotIn("provenance_release", text)
+
+    def test_a_suite_that_is_not_failing_keeps_provenance_release(self):
+        for verdict in (self._mismatched(suite_failed=False), self._mismatched()):
+            self.assertEqual(bench_gate.decide(1, verdict, "main"), (False, "provenance_release"))
+            self.assertEqual(bench_gate.decide(1, verdict, ""), (False, "provenance_release"))
+
+    def test_the_reorder_moves_only_the_name(self):
+        self.assertEqual(bench_gate.decide(1, self._mismatched(suite_failed=True),
+                                           "daythread/199-x"),
+                         (False, "suite_failed"))
+        self.assertEqual(bench_gate.decide(1, self._mismatched(suite_failed=False),
+                                           "daythread/199-x"),
+                         (True, "provenance_advisory"))
+
+
+class LabelSetIsLiveTest(unittest.TestCase):
+    """AC3: a name that is not declared cannot be recorded, and a typo goes red."""
+
+    def test_a_suite_label_typo_is_refused(self):
+        for typo in ("slo_breachh", "provenance_releas", "missing_baselin", ""):
+            with self.assertRaises(ValueError, msg=typo):
+                bench_gate.decided_by_label(typo)
+            with self.assertRaises(ValueError, msg=typo):
+                bench_gate.decided_by_line(typo)
+
+    def test_a_run_level_label_typo_is_refused(self):
+        for typo in ("guard_prob", "baseline_change", "slo_breach"):
+            with self.assertRaises(ValueError, msg=typo):
+                bench_gate.decided_by_label(typo, run_level=True)
+
+    def test_decide_refuses_a_label_outside_the_set(self):
+        # The precedence itself cannot hand back an undeclared name: decide() validates what
+        # _suite_decision() returns, so a typo at any of its return sites fails closed.
+        with mock.patch.object(bench_gate, "_suite_decision",
+                               return_value=(True, "slo_breachh")):
+            with self.assertRaises(ValueError):
+                bench_gate.decide(0, _verdict())
+
+
+class EverySignalRendersTest(unittest.TestCase):
+    """AC1/AC2: every signal a payload can carry renders its own ``Decided by:`` line.
+
+    The label set is derived from the declared sets, and the scenarios are keyed by label, so
+    a declared label with no rendering, or a rendering deleted from any one path, is red
+    here. The rendered labels must equal what the payload recorded, so the human half and
+    the machine half cannot drift.
+    """
+
+    def _probes(self, root, refused=True):
+        return [{"probe": name, "refused": refused, "in_temp_root": True,
+                 "error": "" if refused else "ALLOWED", "home": str(root / "home")}
+                for name in bench_gate.PROBES]
+
+    def _result(self, returncode=0, summary=None):
+        if summary is None:
+            summary = {"pass": True, "scenarios": [{"name": "ok", "pass": True}]}
+        return {"command": ["python3", "-m", "daythread"], "returncode": returncode,
+                "summary": summary, "stderr": ""}
+
+    def _run(self, root, branch="daythread/199-x", baseline="valid", result=None,
+             probes=None, extra=()):
+        baseline_file = root / "memory.json"
+        if baseline == "json":
+            baseline_file.write_text("{not json", encoding="utf-8")
+        elif baseline == "thresholds":
+            baseline_file.write_text(json.dumps({"thresholds": {}}), encoding="utf-8")
+        elif baseline == "valid":
+            baseline_file.write_text(json.dumps(BASELINE), encoding="utf-8")
+        out = root / "out"
+        summary_path = root / "summary.md"
+        with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+                mock.patch.object(bench_gate, "baseline_path", return_value=baseline_file), \
+                mock.patch.object(bench_gate, "run_cli", return_value=result
+                                  or self._result()), \
+                mock.patch.object(bench_gate, "guard_probes",
+                                  return_value=probes or self._probes(root)):
+            code = bench_gate.main(["--suite", "memory", "--branch", branch,
+                                    "--out", str(out), "--summary", str(summary_path),
+                                    *extra])
+        payload = json.loads((out / "bench-gate.json").read_text(encoding="utf-8"))
+        return code, payload, summary_path.read_text(encoding="utf-8")
+
+    def _cases(self):
+        mismatched = _verdict(passed=False)
+        mismatched["mismatches"] = ["environment.python (run 3.12.16, baseline 3.12.3)"]
+        green = {"scenarios": [{"name": "ok", "pass": True}]}
+        failing = {"pass": False, "scenarios": [{"name": "broken", "pass": False}]}
+        breach = _verdict()
+        breach["checks"][1]["verdict"] = "slo_breach"
+
+        def advisory(root):
+            return self._run(root, result=self._result(
+                1, {"pass": False, "gate": mismatched, **green}))
+
+        return {
+            "ok": [lambda root: self._run(root)],
+            "slo_breach": [lambda root: self._run(root, result=self._result(
+                1, {"pass": False, "gate": breach, **green}))],
+            "suite_failed": [lambda root: self._run(root, result=self._result(1, failing))],
+            "provenance_advisory": [advisory],
+            "provenance_release": [lambda root: self._run(
+                root, branch="main", result=self._result(
+                    1, {"pass": False, "gate": mismatched, **green}))],
+            "missing_baseline": [lambda root: self._run(root, baseline="absent")],
+            # Both malformed-baseline paths write the same label, so both are pinned: deleting
+            # either section's line leaves the other green and must still be caught here.
+            "malformed_baseline": [
+                lambda root: self._run(root, baseline="json"),
+                lambda root: self._run(root, baseline="thresholds"),
+            ],
+            "baseline_changes": [lambda root: self._run(
+                root, extra=("--baseline-changes", "bench/baselines/memory.json"))],
+            "guard_probe": [lambda root: self._run(
+                root, probes=self._probes(root, refused=False))],
+        }
+
+    def test_every_recorded_signal_renders_its_line(self):
+        declared = set(bench_gate.DECIDED_BY) | set(bench_gate.RUN_DECIDED_BY)
+        cases = self._cases()
+        self.assertEqual(set(cases), declared,
+                         "every declared label needs a scenario, or the pin stops covering it")
+        seen = set()
+        for label in sorted(cases):
+            for builder in cases[label]:
+                with tempfile.TemporaryDirectory() as tmp:
+                    code, payload, text = builder(Path(tmp))
+                self.assertEqual(code == 0, payload["pass"], label)
+                recorded = {item["decided_by"] for item in payload["suites"].values()}
+                if payload["decided_by"] != "ok":
+                    # ``ok`` at run level is the payload's "a per-suite value decided this
+                    # run" placeholder (docs/BENCH.md), so it has no run-level section; every
+                    # other run-level name must appear in the summary as well.
+                    recorded.add(payload["decided_by"])
+                rendered = set(re.findall(r"Decided by: `([^`]+)`", text))
+                self.assertEqual(rendered, recorded,
+                                 "{}: the summary and the payload disagree".format(label))
+                self.assertIn(label, rendered, label)
+                seen.add(label)
+        self.assertEqual(seen, declared)
