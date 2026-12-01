@@ -11,6 +11,7 @@
 | `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
 | `dt outbound check --to\|--url\|--repo\|--connector` | offline outbound-target classification |
+| `dt dlp scan --text\|--file\|-` | offline secret/PII scanning, hashes only |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--evening]` | morning / evening brief |
 | `dt ask <text> [--stream]` | model gateway (local echo by default) |
@@ -196,6 +197,42 @@ or `*.suffix`: `outbound.allow_domains`, `outbound.allow_recipients`,
 `outbound.allow_url_hosts`, `outbound.allow_repos`, `outbound.deny_domains`.
 Nothing executes differently yet: this slice is the classifier, and the runtime
 gate that consults it is `#54` slice c.
+
+## Secret and PII scanning (offline)
+
+`dt dlp scan` looks for credentials and personal data in a string, a file or
+stdin. It reads text only — no network, no DNS, no file-type guessing — and its
+output never contains the matched text: a finding carries the kind, the
+severity (`secret` or `pii`), the character span, a truncated SHA-256 of the
+match, and the detector that fired.
+
+```bash
+dt dlp scan --text "token ghp_…"                 # findings list, hashes only
+dt dlp scan --file notes.txt --json             # {"count", "findings"}
+cat notes.txt | dt dlp scan --file -            # "-" reads stdin
+dt dlp scan --file notes.txt --redact           # print the input, matches replaced
+dt dlp scan --file notes.txt --fail-on secret   # only secrets fail the run
+```
+
+A redacted run replaces every match with `[REDACTED:<kind>]`, so
+`https://user:pass@example.com/x` prints as `[REDACTED:url_credentials]` and the
+surrounding text is unchanged. Scanning redacted output again returns no
+findings: the marker itself is not a match.
+
+Exit status: `0` clean (or below the `--fail-on` threshold), `3` findings at the
+threshold, `2` usage or I/O error. `--fail-on` is `any` (default), `secret`
+(ignore `pii`-only findings) or `none` (report only, always `0`).
+
+Detectors are deterministic patterns, not a classifier: AWS access key ids,
+GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` and `github_pat_`), PEM private
+key blocks, JWTs, Slack `xox[baprs]-` tokens, URLs carrying userinfo, E.164 phone
+numbers, email addresses and Luhn-valid card numbers. A generic high-entropy
+rule catches anything else Shannon-random (at least 4.0 bits per character,
+20+ characters, and at least two character classes, so a long lowercase word
+does not trip it). Findings are reported in document order and never overlap.
+
+This slice only reports. Nothing consults these findings at runtime; the
+approval-flow wiring is `#54` slice c.
 
 ## Memory and privacy
 

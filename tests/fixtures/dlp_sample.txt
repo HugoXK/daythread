@@ -1,0 +1,19 @@
+# Daythread DLP fixture: every value below is a synthetic example, not a live
+# credential and not a real person's data.
+aws_key: AKIAIOSFODNN7EXAMPLE
+github_token: ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+jwt: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk
+slack_token: xoxb-1234567890-abcdefghij
+private_key:
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA
+-----END RSA PRIVATE KEY-----
+url_with_credentials: https://user:s3cret@example.com/x
+high_entropy: 9fJ2kLm4Qp7Rs1Tu5Vw8Xy
+phone: +14155552671
+email: bob@example.com
+card: 4111 1111 1111 1111
+# near misses: the next three lines must produce no finding of their own kind.
+aws_key_near_miss: AKIAABCDEFGHIJKLMNO
+url_without_credentials: https://example.com/x
+card_bad_checksum: 4111 1111 1111 1112

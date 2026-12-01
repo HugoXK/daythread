@@ -22,6 +22,7 @@ from . import (
     brief,
     compliance,
     connectors,
+    dlp,
     export,
     maintenance,
     mcp,
@@ -142,6 +143,24 @@ def build_parser() -> argparse.ArgumentParser:
     outbound_check.add_argument("--connector", help="connector id")
     outbound_check.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    dlp_p = sub.add_parser("dlp", help="scan text for secrets and PII (offline)")
+    dlp_sub = dlp_p.add_subparsers(dest="dlp_cmd", required=True)
+    dlp_scan = dlp_sub.add_parser(
+        "scan", help="scan --text, --file PATH or - (stdin); findings carry hashes only"
+    )
+    dlp_source = dlp_scan.add_mutually_exclusive_group(required=True)
+    dlp_source.add_argument("--text", help="text to scan")
+    dlp_source.add_argument("--file", help="file to scan, or - for stdin")
+    dlp_scan.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    dlp_scan.add_argument(
+        "--redact", action="store_true", help="print the input with matches replaced"
+    )
+    dlp_scan.add_argument(
+        "--fail-on", choices=dlp.FAIL_ON_CHOICES, default="any",
+        help="which findings exit 3 (default: any)",
     )
     sub.add_parser("doctor", help="check local state and integrity")
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
@@ -638,6 +657,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _net(args, conn)
     elif cmd == "outbound":
         args.exit_code = _outbound(args, conn)
+    elif cmd == "dlp":
+        args.exit_code = _dlp(args)
     elif cmd == "doctor":
         _doctor(conn, home, db_path)
     elif cmd == "config":
@@ -1705,6 +1726,46 @@ def _outbound(args: argparse.Namespace, conn) -> int:
         matched = result.get("matched")
         print("matched:  {}".format(matched if matched else "-"))
     return outbound.EXIT_CODES[result["decision"]]
+
+
+def _dlp_read(args: argparse.Namespace) -> str:
+    """Read the scan source. `-` means stdin, decoded as strict UTF-8."""
+    if args.text is not None:
+        return args.text
+    if args.file == "-":
+        return sys.stdin.buffer.read().decode("utf-8")
+    # `newline=""` keeps CRLF intact: the spans index the file as it is on disk.
+    with open(args.file, "r", encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _dlp(args: argparse.Namespace) -> int:
+    try:
+        text = _dlp_read(args)
+    except (OSError, UnicodeDecodeError) as exc:
+        print("error: {}".format(exc), file=sys.stderr)
+        return dlp.EXIT_USAGE
+    result = dlp.scan(text)
+    code = dlp.exit_code(result, args.fail_on)
+    if args.redact:
+        redacted = dlp.redact(text, result["findings"])
+        if args.as_json:
+            _print_json({"count": result["count"], "findings": result["findings"],
+                         "redacted": redacted})
+        else:
+            sys.stdout.write(redacted if redacted.endswith("\n") else redacted + "\n")
+        return code
+    if args.as_json:
+        _print_json(result)
+        return code
+    print("findings: {}".format(result["count"]))
+    for finding in result["findings"]:
+        start, end = finding["span"]
+        print("kind: {} severity: {} detector: {} span: {}-{} sha256: {}".format(
+            finding["kind"], finding["severity"], finding["detector"],
+            start, end, finding["sha256"],
+        ))
+    return code
 
 
 def _net(args: argparse.Namespace, conn) -> None:
