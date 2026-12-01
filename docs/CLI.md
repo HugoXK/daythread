@@ -10,6 +10,7 @@
 | `dt init` / `migrate` / `doctor` | initialize, migrate, inspect local state |
 | `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
+| `dt outbound check --to\|--url\|--repo\|--connector` | offline outbound-target classification |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--evening]` | morning / evening brief |
 | `dt ask <text> [--stream]` | model gateway (local echo by default) |
@@ -155,6 +156,46 @@ the connection is pinned to the vetted IP while TLS validates the original
 hostname. Redirects are re-validated, `Authorization`/`Cookie` are stripped on
 origin change, and denials appear as `net.denied` audit rows plus
 `daythread_net_denied_total{reason=...}` in `/metrics`.
+
+
+## Outbound target classification (offline)
+
+`dt outbound check` answers *where* a message, a connector call or an MCP call
+is going before anyone is asked to approve it. It reads only strings and local
+settings: no DNS lookup, no socket, no redirect. The classifier reuses the
+egress guard's `_host_matches` / `_normalize_host`, so a `*.suffix` rule and its
+IDNA rules mean exactly the same thing in both commands.
+
+```bash
+dt outbound check --to bob@mail.example.com     # recipient domain vs allow_domains
+dt outbound check --url https://api.example.com/x
+dt outbound check --repo HugoXK/daythread
+dt outbound check --connector mock.gmail
+dt outbound check --url https://x.test/ --json  # {"decision","target","reason","matched"}
+```
+
+Decisions: `allow` (exact or label-aligned `*.suffix` allowlist hit), `deny`
+(deny-list hit, non-http(s) scheme, malformed target), otherwise `ask`. Exit
+status is the decision: `0` allow, `3` ask, `4` deny, so a script can branch on
+it without parsing text.
+
+Rules worth knowing:
+
+- A `*.example.com` entry allows `mail.example.com` but **not** the apex
+  `example.com`, and never a lookalike such as `badexample.com` or
+  `example.com.evil.net` — the suffix has to be label-aligned.
+- A URL is judged on the host the request really uses, so
+  `https://allowed@evil.com/x` is judged on `evil.com`.
+- Only `http` and `https` are judged: `javascript:`, `file:` and every other
+  scheme are `deny`.
+- An IP-literal host is `ask` unless it is allowlisted; a Unicode host and its
+  `xn--` form are the same host, while a Cyrillic homograph is a different one.
+
+Settings live in the existing `settings` table, comma-joined, each entry exact
+or `*.suffix`: `outbound.allow_domains`, `outbound.allow_recipients`,
+`outbound.allow_url_hosts`, `outbound.allow_repos`, `outbound.deny_domains`.
+Nothing executes differently yet: this slice is the classifier, and the runtime
+gate that consults it is `#54` slice c.
 
 ## Memory and privacy
 

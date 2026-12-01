@@ -31,6 +31,7 @@ from . import (
     net,
     oauth,
     obs,
+    outbound,
     planner,
     policy,
     privacy,
@@ -126,6 +127,20 @@ def build_parser() -> argparse.ArgumentParser:
     net_allow_rm = net_allow_sub.add_parser("rm", help="remove an allowlisted host")
     net_allow_rm.add_argument("host")
     net_allow_rm.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    outbound_p = sub.add_parser(
+        "outbound", help="classify an outbound target against the outbound allowlists"
+    )
+    outbound_sub = outbound_p.add_subparsers(dest="outbound_cmd", required=True)
+    outbound_check = outbound_sub.add_parser(
+        "check", help="classify a recipient, URL, repo or connector (offline)"
+    )
+    outbound_check.add_argument("--to", help="recipient address")
+    outbound_check.add_argument("--url", help="URL")
+    outbound_check.add_argument("--repo", help="OWNER/NAME")
+    outbound_check.add_argument("--connector", help="connector id")
+    outbound_check.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
     sub.add_parser("doctor", help="check local state and integrity")
@@ -596,6 +611,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             init_db(conn)
         with net.bind(conn):
             _dispatch(args, conn, home, db_path)
+        exit_code = getattr(args, "exit_code", 0)
     except (DaythreadError, KeyError, ValueError) as exc:
         message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
         reason = getattr(exc, "reason", None)
@@ -606,7 +622,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         if conn is not None:
             conn.close()
-    return 0
+    return exit_code if "exit_code" in dir() else 0
 
 
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:
@@ -620,6 +636,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _db(args, conn)
     elif cmd == "net":
         _net(args, conn)
+    elif cmd == "outbound":
+        args.exit_code = _outbound(args, conn)
     elif cmd == "doctor":
         _doctor(conn, home, db_path)
     elif cmd == "config":
@@ -1668,6 +1686,25 @@ def _render_migration_plan(payload: Dict[str, Any]) -> None:
         print("pending:     none")
     for item in payload.get("drift") or []:
         print("drift:       v{} {}".format(item.get("version", "?"), item["message"]))
+
+
+def _outbound(args: argparse.Namespace, conn) -> int:
+    result = outbound.check(
+        conn,
+        to=args.to,
+        url=args.url,
+        repo=args.repo,
+        connector=args.connector,
+    )
+    if args.as_json:
+        _print_json(result)
+    else:
+        print("decision: {}".format(result["decision"]))
+        print("target:   {}".format(result["target"]))
+        print("reason:   {}".format(result["reason"]))
+        matched = result.get("matched")
+        print("matched:  {}".format(matched if matched else "-"))
+    return outbound.EXIT_CODES[result["decision"]]
 
 
 def _net(args: argparse.Namespace, conn) -> None:
