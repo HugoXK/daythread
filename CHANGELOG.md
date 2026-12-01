@@ -74,9 +74,10 @@
   `daythread.webhook_resume` tools; pause/resume are write-gated in read-only
   MCP mode.
 - Cross-platform packaging: PyInstaller sidecar and Tauri sidecar resolution
-  handle the Windows `.exe` suffix correctly; new `desktop.yml` workflow builds
-  Linux (deb/AppImage) and Windows bundles with sidecars on `main` pushes, tags,
-  and manual dispatch, uploading artifacts.
+  handle the Windows `.exe` suffix and the bundled beside-the-executable
+  layout; new `desktop.yml` workflow builds Linux (deb/AppImage) and Windows
+  bundles with sidecars on `main` pushes, tags, pull requests that touch the
+  desktop tree, and manual dispatch, uploading artifacts.
 
 ## 0.24.0 — brand and UI redesign
 

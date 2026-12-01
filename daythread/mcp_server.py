@@ -310,6 +310,14 @@ def _get_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _set_webhook_status(conn, arguments: Dict[str, Any], status: str) -> Any:
+    source = str(arguments.get("source", ""))
+    try:
+        return webhook.set_subscription_status(conn, source, status)
+    except KeyError:
+        raise ValidationError("unknown source: {}".format(source)) from None
+
+
 def _call(conn, home: Path, name: str, arguments: Dict[str, Any]) -> Any:
     if name == "daythread.today":
         return (
@@ -361,13 +369,9 @@ def _call(conn, home: Path, name: str, arguments: Dict[str, Any]) -> Any:
             expiring_days=int(expiring) if expiring else None,
         )
     if name == "daythread.webhook_pause":
-        return webhook.set_subscription_status(
-            conn, str(arguments.get("source", "")), "paused"
-        )
+        return _set_webhook_status(conn, arguments, "paused")
     if name == "daythread.webhook_resume":
-        return webhook.set_subscription_status(
-            conn, str(arguments.get("source", "")), "active"
-        )
+        return _set_webhook_status(conn, arguments, "active")
     if name == "daythread.memory_remember":
         return _remember(conn, arguments)
     if name == "daythread.propose_plan":

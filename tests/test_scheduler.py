@@ -116,6 +116,21 @@ class SchedulerTest(unittest.TestCase):
         ]
         self.assertEqual(targets, ["active-soon"])
 
+    @unittest.skipUnless(HAVE_CRYPTO, "cryptography is not installed")
+    def test_maintenance_queues_one_webhook_expiry_per_source(self):
+        soon = (NIGHT + timedelta(days=3)).isoformat()
+        webhook.create_subscription(self.conn, self.home, "soon", expires_at=soon)
+        first = scheduler.tick(self.conn, self.home, "maintenance", now=NIGHT)
+        second = scheduler.tick(
+            self.conn, self.home, "maintenance", now=NIGHT + timedelta(days=1)
+        )
+        self.assertEqual(first["detail"]["webhook_expiry_warnings"], 1)
+        self.assertEqual(second["detail"]["webhook_expiry_warnings"], 1)
+        queued = self.conn.execute(
+            "SELECT kind FROM notifications WHERE kind = 'webhook_expiry' AND status = 'queued'"
+        ).fetchall()
+        self.assertEqual([row["kind"] for row in queued], ["webhook_expiry"])
+
     def test_run_due_windows(self):
         due = scheduler.run_due(self.conn, self.home, now=MORNING)
         self.assertEqual(len(due), 1)

@@ -65,11 +65,14 @@ def tick(
                 now=moment,
             )
             for item in expiring:
+                title = "Webhook subscription expiring: {}".format(item["source"])
+                if _has_queued_notification(conn, "webhook_expiry", title):
+                    continue
                 _notify(
                     conn,
                     home,
                     kind="webhook_expiry",
-                    title="Webhook subscription expiring: {}".format(item["source"]),
+                    title=title,
                     body="source {} expires at {}".format(
                         item["source"], item.get("expires_at") or "-"
                     ),
@@ -229,6 +232,18 @@ def list_scheduler_runs(conn: sqlite3.Connection, limit: int = 20) -> List[Dict[
         item["detail"] = json_load(item["detail"])
         items.append(item)
     return items
+
+
+def _has_queued_notification(conn: sqlite3.Connection, kind: str, title: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM notifications
+        WHERE kind = ? AND title = ? AND status = 'queued'
+        LIMIT 1
+        """,
+        (kind, title),
+    ).fetchone()
+    return row is not None
 
 
 def _notify(

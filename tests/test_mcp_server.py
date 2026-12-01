@@ -83,6 +83,22 @@ class McpServerTest(unittest.TestCase):
         finally:
             client.close()
 
+    @unittest.skipUnless(
+        __import__("daythread.crypto", fromlist=["HAVE_CRYPTO"]).HAVE_CRYPTO,
+        "cryptography is not installed",
+    )
+    def test_webhook_tools_reject_unknown_source_as_invalid_params(self):
+        client = self._client(allow_write=True)
+        try:
+            client.start()
+            client.initialize()
+            for tool in ("daythread.webhook_pause", "daythread.webhook_resume"):
+                with self.assertRaises(McpError) as caught:
+                    client.call_tool(tool, {"source": "missing"})
+                self.assertIn("-32602", str(caught.exception))
+        finally:
+            client.close()
+
     def test_resources_and_prompts(self):
         client = self._client()
         try:
