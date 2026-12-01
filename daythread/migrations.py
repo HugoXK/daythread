@@ -416,18 +416,28 @@ def _snapshot(
         return None
     base.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = base / "pre-migrate-v{}-to-v{}-{}-{}.db".format(
-        plan_.current, plan_.target, stamp, os.getpid()
+    path = _create_snapshot_file(
+        base
+        / "pre-migrate-v{}-to-v{}-{}-{}.db".format(
+            plan_.current, plan_.target, stamp, os.getpid()
+        )
     )
-    # Create the file 0600 *before* the copy lands: the backup contains the
-    # secrets table, so a later chmod is too late if it fails or the process
-    # dies between the copy and the chmod.
-    os.close(os.open(str(path), os.O_CREAT | os.O_WRONLY, 0o600))
-    destination = sqlite3.connect(str(path))
+    try:
+        destination = sqlite3.connect(str(path))
+    except sqlite3.Error as exc:
+        _discard_snapshot(path)
+        raise MigrationError(
+            "could not open the pre-migration snapshot {} for writing: {}".format(
+                path, exc
+            )
+        ) from exc
     try:
         conn.backup(destination)
-    finally:
+    except BaseException:
         destination.close()
+        _discard_snapshot(path)
+        raise
+    destination.close()
     try:
         os.chmod(str(path), 0o600)
     except OSError as exc:  # pragma: no cover - exercised by the N2 test
@@ -436,7 +446,75 @@ def _snapshot(
             RuntimeWarning,
             stacklevel=2,
         )
+    # Re-check after the copy: a mode relaxed between creation and backup, or
+    # inherited through some path this function did not foresee, would leave the
+    # whole user database readable. The copy is worthless if it is not private,
+    # so drop it rather than hand back a world-readable snapshot.
+    try:
+        mode = os.stat(str(path)).st_mode & 0o777
+    except OSError as exc:  # pragma: no cover - the file was created just above
+        raise MigrationError(
+            "pre-migration snapshot {} disappeared after the copy: {}".format(path, exc)
+        ) from exc
+    if mode & 0o077:
+        _discard_snapshot(path)
+        raise MigrationError(
+            "removed pre-migration snapshot {}: mode {:04o} is not private".format(
+                path, mode
+            )
+        )
     return str(path)
+
+
+_MAX_SNAPSHOT_ATTEMPTS = 16
+
+
+def _create_snapshot_file(path: Path) -> Path:
+    """Create the snapshot file 0600 and never adopt a path that already exists.
+
+    The name is predictable, so a stale or planted file (or a symlink) can sit
+    at it. ``O_EXCL`` refuses to reuse it and ``O_NOFOLLOW`` refuses to write
+    through a link; a regular file is treated as a stale snapshot and the next
+    free ``-N`` suffix is used, while a symlink is refused outright because
+    nothing legitimate places one here.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for attempt in range(_MAX_SNAPSHOT_ATTEMPTS):
+        candidate = path
+        if attempt:
+            candidate = path.with_name(
+                "{}-{}{}".format(path.stem, attempt, path.suffix)
+            )
+        try:
+            fd = os.open(str(candidate), flags, 0o600)
+        except FileExistsError as exc:
+            if os.path.islink(str(candidate)):
+                raise MigrationError(
+                    "refusing to write the pre-migration snapshot through the "
+                    "symlink at {}: a backup must be a fresh private file".format(
+                        candidate
+                    )
+                ) from exc
+            continue
+        except OSError as exc:
+            raise MigrationError(
+                "could not create the pre-migration snapshot at {}: {}".format(
+                    candidate, exc
+                )
+            ) from exc
+        os.close(fd)
+        return candidate
+    raise MigrationError(
+        "could not create the pre-migration snapshot at {}: {} names already "
+        "exist".format(path, _MAX_SNAPSHOT_ATTEMPTS)
+    )
+
+
+def _discard_snapshot(path: Path) -> None:
+    try:
+        os.unlink(str(path))
+    except OSError:
+        pass
 
 
 def _rebaseline(conn: sqlite3.Connection, applied: Sequence[Dict[str, Any]], entries: Sequence[Migration]) -> None:
