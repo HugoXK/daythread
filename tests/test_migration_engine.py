@@ -697,6 +697,41 @@ class SnapshotFileHardeningTest(unittest.TestCase):
         # second, unrelated exception replace the caller's one.
         self.assertEqual([p.name for p in self.snapdir.iterdir()], [self.name])
 
+    def test_an_inspect_error_before_the_copy_is_mapped_and_the_file_removed(self):
+        """#205 F3: a failing pre-connect ``lstat`` is not a traceback.
+
+        ``_assert_snapshot_inode`` runs before ``sqlite3.connect``, when the
+        only thing at the name is the empty file from the exclusive create. A
+        raw ``OSError`` there used to escape ``_snapshot`` as a traceback and
+        leave that file in ``snaps/`` looking like a usable backup.
+        """
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.snapdir / self.name
+        denied = PermissionError(13, "Permission denied")
+        real_lstat = os.lstat
+        seen = []
+
+        def one_shot_lstat(path, *args, **kwargs):
+            seen.append(path)
+            if len(seen) == 1:
+                raise denied
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(migrations.os, "lstat", side_effect=one_shot_lstat):
+                with self.assertRaises(MigrationError) as caught:
+                    migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertEqual(
+            str(caught.exception),
+            "could not inspect the pre-migration snapshot at {}: {}".format(
+                target, denied
+            ),
+        )
+        self.assertIs(caught.exception.__cause__, denied)
+        # The empty file created a moment earlier is not left behind.
+        self.assertEqual(list(self.snapdir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
