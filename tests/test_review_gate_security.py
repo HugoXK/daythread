@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -584,6 +585,39 @@ class SecurityPrefixedProseTest(unittest.TestCase):
             body, result = self._parse(row)
             with self.subTest(row=row):
                 self.assertIs(result["accepted"], False, body)
+
+
+
+class SecurityParserCostTest(unittest.TestCase):
+    """Rework of `#219`: a hostile 64 KB line must stay inside a linear budget.
+
+    The first revision's span and claim regexes backtracked super-linearly: a
+    16 KB tick run took 56 s and a 13 KB token flood 7 s (Security BLOCK on
+    `5c0e5557`), while the gate parses every comment body of every `risk:T3`
+    pull request. These rows fail if either shape regresses towards quadratic,
+    because at this size quadratic costs minutes.
+    """
+
+    FIRST_CLEAR = "Security: {head} — CLEAR"
+    BUDGET_SECONDS = 5.0
+
+    def _elapsed(self, payload):
+        body = "{}\n{}".format(self.FIRST_CLEAR.format(head=HEAD), payload)
+        started = time.perf_counter()
+        result = review_gate.parse_security_line(body, HEAD)
+        return time.perf_counter() - started, result
+
+    def test_a_64k_tick_run_stays_within_budget(self):
+        payload = "`" * (64 * 1024)
+        elapsed, result = self._elapsed(payload)
+        self.assertLess(elapsed, self.BUDGET_SECONDS, elapsed)
+        self.assertIs(result["accepted"], True, result["reason"])
+
+    def test_a_64k_claim_token_flood_stays_within_budget(self):
+        payload = "relayed security: " + "".join("a" * 40 + "-" for _ in range(1563))
+        elapsed, result = self._elapsed(payload)
+        self.assertLess(elapsed, self.BUDGET_SECONDS, elapsed)
+        self.assertIs(result["accepted"], True, result["reason"])
 
 
 if __name__ == "__main__":
