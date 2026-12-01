@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -416,6 +417,133 @@ class MigrationCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("migrated v0 -> v8 (0 steps", out)
         self.assertNotIn("8 steps", out)
+
+
+
+class _FrozenDatetime(datetime):
+    """Freeze the snapshot timestamp so a test can plant a file at its name."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+
+class SnapshotFileHardeningTest(unittest.TestCase):
+    """#203: the pre-migration copy must never reuse an existing path."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "daythread.db"
+        self.conn = db.connect(self.db_path)
+        migrations.migrate(self.conn, target=4, snapshot=False)
+        self.snapdir = self.home / "snaps"
+        self.snap_plan = migrations.plan(self.conn, migrations.LATEST_VERSION)
+        self.name = "pre-migrate-v{}-to-v{}-20260102T030405Z-{}.db".format(
+            self.snap_plan.current, self.snap_plan.target, os.getpid()
+        )
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _snapshot(self):
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            return migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+    def test_a_planted_file_at_the_snapshot_name_is_never_copied_into(self):
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        planted = self.snapdir / self.name
+        planted_conn = sqlite3.connect(str(planted))
+        try:
+            planted_conn.execute("CREATE TABLE marker(x INTEGER)")
+            planted_conn.commit()
+        finally:
+            planted_conn.close()
+        os.chmod(str(planted), 0o644)
+
+        path = self._snapshot()
+
+        self.assertNotEqual(Path(path), planted)
+        # The original file keeps its bytes and its mode: it was neither
+        # truncated, replaced, nor used as the copy destination.
+        self.assertEqual(planted.stat().st_mode & 0o777, 0o644)
+        check = sqlite3.connect(str(planted))
+        try:
+            names = {
+                row[0]
+                for row in check.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+        finally:
+            check.close()
+        self.assertEqual(names, {"marker"})
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_a_symlink_at_the_snapshot_name_is_refused(self):
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        target = self.home / "elsewhere.bin"
+        target.write_bytes(b"not a database and never a snapshot")
+        link = self.snapdir / self.name
+        os.symlink(str(target), str(link))
+
+        with self.assertRaises(MigrationError):
+            self._snapshot()
+
+        self.assertEqual(target.read_bytes(), b"not a database and never a snapshot")
+        self.assertTrue(link.is_symlink())
+
+    def test_a_connect_failure_leaves_no_snapshot_file(self):
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with mock.patch.object(
+                migrations.sqlite3,
+                "connect",
+                side_effect=sqlite3.OperationalError("cannot open"),
+            ):
+                with self.assertRaises(MigrationError):
+                    migrations._snapshot(self.conn, self.snap_plan, self.snapdir)
+
+        self.assertEqual(list(self.snapdir.glob("*.db")), [])
+
+    def test_a_mode_relaxed_after_the_copy_removes_the_snapshot(self):
+        real_chmod = os.chmod
+        self.snapdir.mkdir(parents=True, exist_ok=True)
+        # Stand in for anything that widens the mode between creation and the
+        # verification: the file must not survive as a readable snapshot.
+        with mock.patch.object(
+            migrations.os,
+            "chmod",
+            side_effect=lambda p, mode: real_chmod(str(p), 0o644),
+        ):
+            with self.assertRaises(MigrationError):
+                self._snapshot()
+
+        self.assertEqual(list(self.snapdir.glob("*.db")), [])
+
+    def test_a_failed_backup_leaves_no_partial_snapshot(self):
+        class _BrokenSource:
+            # sqlite3.Connection is immutable, so the failure is injected on
+            # the source object instead of on the method.
+
+            def __init__(self, path):
+                self.db_path = path
+
+            def execute(self, *args, **kwargs):
+                return self
+
+            def fetchone(self):
+                return (0, "main", str(self.db_path))
+
+            def backup(self, destination):
+                raise RuntimeError("boom")
+
+        with mock.patch.object(migrations, "datetime", _FrozenDatetime):
+            with self.assertRaises(RuntimeError):
+                migrations._snapshot(_BrokenSource(self.db_path), self.snap_plan, self.snapdir)
+
+        self.assertEqual(list(self.snapdir.glob("*.db")), [])
 
 
 
