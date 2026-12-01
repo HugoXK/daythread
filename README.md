@@ -452,8 +452,9 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
   `sandbox.backend=docker` runs isolated tools in a read-only container with a
   home mount and configurable network; `sandbox.backend=bwrap` uses Linux
   namespaces with `--unshare-net` for shell tools.
-- **Dashboard**: loopback-only, CSP-protected, and embeds the bearer token only
-  in the local page. Disable with `api.ui_enabled=0`.
+- **Dashboard**: loopback-only and CSP-protected; the bearer token is never embedded
+  in the page — the approval form carries a CSRF token derived from it. Disable with
+  `api.ui_enabled=0`, which closes both pages and the approval route.
 - **Release**: SHA256SUMS + SBOM; the manifest includes the SBOM SHA256 and is
   HMAC- or Ed25519-signed. The DSSE/in-toto attestation is verifiable with
   `scripts/attest.py --verify`.
