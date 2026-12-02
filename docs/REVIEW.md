@@ -86,3 +86,47 @@ from the bot account.
 
 Required contexts: `ci-ok`, `review-gate`. Enforce admins, no direct pushes, no
 force pushes, no deletions, conversation resolution required.
+
+## Security review checklist (risk:T3 and security-path changes)
+
+Required for a PR labelled `risk:T3`, or whose diff touches a security-critical
+path (`.github/workflows/`, `daythread/policy.py`, `sandbox.py`, `crypto.py`,
+`server.py`, `api`, `oauth.py`, `sync.py`, `mcp_server.py`, `dlp.py`,
+`webhook.py`, `migrations.py`). Fill the section in the PR body; the checklist
+script fails the change when it is missing. Boundary definitions, assets and
+residual-risk ids live in `docs/THREAT-MODEL.md`.
+
+Each item is answerable from the diff, a command, or a test — not from intent:
+
+1. **Boundary.** Which boundary (B1–B8) does this diff cross, and what enforces
+   it at the crossing point? A new boundary must also update
+   `docs/THREAT-MODEL.md` §2/§4 in the same PR.
+2. **Taint.** Does any untrusted source (connector, webhook, MCP response,
+   imported file, model output) reach this code? If yes, where is the label
+   set, and can the value still be executed as trusted?
+3. **Policy and approval.** Does the change add or widen an allow path
+   (`force_approval`, a new default, a new rule source)? Show that an
+   untrusted/external step still cannot execute without approval.
+4. **Secrets.** Does the diff contain, log, or transmit a credential (token in
+   URL/argv, secret in an audit payload, password in an error)? `--redact` must
+   remove it from the same text the test asserts on.
+5. **File and path handling.** New file creation uses `O_EXCL` (+ `O_NOFOLLOW`
+   where available); paths resolve inside `DAYTHREAD_HOME` or the run workspace;
+   no symlink following at create time.
+6. **Failure mode.** On exception or missing backend, does the path fail closed?
+   A skipped test is not evidence of an allowed path; name the skipped test ids.
+7. **Logging and audit.** Every new security-relevant branch writes an audit
+   event; the event carries ids and config values, not secrets or personal data.
+   The ledger hash chain is unchanged.
+8. **Tests.** A security behaviour change has a red-first test at the base
+   commit; the assertion covers the failure mode, not just the happy path; no
+   existing security test is deleted or loosened.
+9. **Supply chain.** No new runtime dependency (the core is stdlib-only); new
+   workflow `uses:` are acceptable only as declared in `docs/THREAT-MODEL.md` §6
+   R1 (SHA pinning is a tracked gap); no secret can reach a log.
+10. **Residual risk and waiver.** Any accepted gap names an owner and an expiry:
+    `Waiver: owner=<name> expiry=YYYY-MM-DD`. A waiver without both fields is a
+    failure, not a waiver.
+
+Reviewer records the checklist result in the verdict; Security answers item 1–3
+on `risk:T3` PRs with a `Security:` line, which stays tip-bound.
