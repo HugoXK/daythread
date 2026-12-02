@@ -39,8 +39,13 @@ written.
 | GET | `/v1/version` | version |
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
-| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`) |
+| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`) |
 | GET/DELETE | `/v1/facts/{id}` | get/tombstone |
+| GET | `/v1/facts/{id}/score?half_life=N` | deterministic, content-free score breakdown |
+| POST | `/v1/facts/{id}/pin\|unpin\|archive\|restore\|importance` | lifecycle actions |
+| GET | `/v1/conflicts` | clusters, diffs, advisory suggestions (`include_sensitive`, `include_resolved`, `subject`, `predicate`) |
+| GET | `/v1/conflicts/{id}` | one cluster (`include_sensitive`) |
+| POST | `/v1/conflicts/{id}/resolve` | confirmed `mode` (`keep` + `fact_id`, `merge` + `value`, or `time_range`), optional `reason` |
 | GET/POST | `/v1/runs` | list/propose (`taint`, `force_approval`, `Idempotency-Key`); `stale=1` lists runs with an expired lease |
 | GET | `/v1/runs/{id}` | run + steps, including `lease_owner`, `lease_until`, `fencing_token`, `recovered` |
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |

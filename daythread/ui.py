@@ -271,6 +271,11 @@ ul.plain{list-style:none;margin:0;padding:0}
 li.row{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
 li.row:focus,li.row.sel{outline:2px solid var(--accent);outline-offset:2px}
 pre.diff{overflow:auto;background:#0a0e16;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px}
+table.variants{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0}
+table.variants th,table.variants td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+form.inline{display:inline-block;margin:4px 8px 0 0}
+input[type=text],input[type=number]{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#0b1220;color:var(--text)}
+input[type=number]{width:5.5em}
 button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:6px 10px;background:#1b2434;color:var(--text);cursor:pointer}
 button[value=approve]{border-color:var(--ok)}
 button[value=reject]{border-color:var(--bad)}
@@ -353,7 +358,9 @@ def _shell(
         '<header class="top"><span class="brand">Daythread</span><nav>'
         '<a href="/ui">Today</a><a href="/ui/approvals">Approvals</a>'
         '<a href="/ui/proactivity">Proactivity</a>'
-        '<a href="/ui/commitments">Commitments</a></nav></header>\n'
+        '<a href="/ui/commitments">Commitments</a>'
+        '<a href="/ui/conflicts">Conflicts</a><a href="/ui/facts">Memory</a>'
+        "</nav></header>\n"
         '<main id="main">\n{body}\n</main>\n'
         '<script type="application/json" id="dt-data" nonce="{nonce}">{payload}</script>\n'
         '<script nonce="{nonce}">{script}</script>\n</body>\n</html>\n'
@@ -532,6 +539,273 @@ document.querySelectorAll("[data-copy]").forEach(function (button) {
   });
 });
 """
+
+
+def conflicts_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    subject: str = "",
+    status: str = "open",
+    include_sensitive: bool = False,
+) -> str:
+    if status not in ("open", "resolved", "all"):
+        status = "open"
+    clusters = memory.list_conflict_clusters(
+        conn,
+        include_sensitive=include_sensitive,
+        include_resolved=status in ("resolved", "all"),
+    )
+    if subject:
+        needle = subject.casefold()
+        clusters = [
+            cluster
+            for cluster in clusters
+            if needle in cluster["subject_id"].casefold()
+        ]
+    if status == "resolved":
+        clusters = [cluster for cluster in clusters if cluster["status"] == "resolved"]
+    elif status == "open":
+        clusters = [cluster for cluster in clusters if cluster["status"] != "resolved"]
+    cards = []
+    for cluster in clusters:
+        variants = []
+        for variant in cluster["variants"]:
+            period = "{} → {}".format(
+                variant.get("valid_from") or "…", variant.get("valid_to") or "…"
+            )
+            variants.append(
+                "<tr><td><code>{fact}</code></td><td>{value}</td>"
+                "<td class=\"muted\">{period}</td><td>{taint}</td>"
+                "<td>{source}</td></tr>".format(
+                    fact=esc(variant.get("fact_id", "")[:12]),
+                    value=esc(variant.get("object", "")),
+                    period=esc(period),
+                    taint=esc(variant.get("taint") or "trusted"),
+                    source=esc(
+                        "{}:{}".format(
+                            variant.get("source_path") or "?",
+                            variant.get("line") or "?",
+                        )
+                    ),
+                )
+            )
+        diff = "\n".join(cluster.get("diff") or [])
+        sensitive_hidden = (
+            '<input type="hidden" name="include_sensitive" value="1">'
+            if include_sensitive
+            else ""
+        )
+        suggestions = []
+        if cluster["restricted"] and not include_sensitive:
+            suggestions.append(
+                '<p class="muted">Sensitive variants are hidden. '
+                '<a href="/ui/conflicts?include_sensitive=1">Review them with an '
+                "explicit opt-in</a> before resolving.</p>"
+            )
+        visible_suggestions = (
+            []
+            if cluster["status"] != "open"
+            or (cluster["restricted"] and not include_sensitive)
+            else cluster.get("suggestions") or []
+        )
+        for suggestion in visible_suggestions:
+            if suggestion["mode"] == "keep" and suggestion.get("fact_id"):
+                suggestions.append(
+                    '<form class="inline" method="post" action="/ui/conflicts/{id}">'
+                    '<input type="hidden" name="csrf" value="{csrf}">'
+                    '<input type="hidden" name="mode" value="keep">'
+                    '<input type="hidden" name="fact_id" value="{fact}">{sensitive}'
+                    '<button type="submit">Keep {short}</button></form>'.format(
+                        id=esc(cluster["id"]),
+                        csrf=esc(csrf),
+                        fact=esc(suggestion["fact_id"]),
+                        short=esc(suggestion["fact_id"][:8]),
+                        sensitive=sensitive_hidden,
+                    )
+                )
+            elif suggestion["mode"] == "time_range":
+                suggestions.append(
+                    '<form class="inline" method="post" action="/ui/conflicts/{id}">'
+                    '<input type="hidden" name="csrf" value="{csrf}">'
+                    '<input type="hidden" name="mode" value="time_range">{sensitive}'
+                    '<button type="submit">Split by time range</button></form>'.format(
+                        id=esc(cluster["id"]),
+                        csrf=esc(csrf),
+                        sensitive=sensitive_hidden,
+                    )
+                )
+            elif suggestion["mode"] == "merge" and suggestion.get("value"):
+                suggestions.append(
+                    '<form class="inline" method="post" action="/ui/conflicts/{id}">'
+                    '<input type="hidden" name="csrf" value="{csrf}">'
+                    '<input type="hidden" name="mode" value="merge">{sensitive}'
+                    '<input type="text" name="value" value="{value}" aria-label="merged value"> '
+                    '<button type="submit">Merge</button></form>'.format(
+                        id=esc(cluster["id"]),
+                        csrf=esc(csrf),
+                        value=esc(suggestion["value"]),
+                        sensitive=sensitive_hidden,
+                    )
+                )
+        if cluster["status"] != "open" and cluster.get("resolution"):
+            resolution = cluster["resolution"]
+            suggestions.append(
+                '<p class="muted">{} via <code>{}</code>.</p>'.format(
+                    "Stale; previous resolution" if cluster["status"] == "stale"
+                    else "Resolved",
+                    esc(str(resolution.get("mode") or "unknown")),
+                )
+            )
+        cards.append(
+            '<li class="card" data-cluster="{id}">'
+            '<p class="muted">{type} · {subject} · {predicate} · {status}{restricted}</p>'
+            '<table class="variants"><thead><tr><th>fact</th><th>value</th>'
+            "<th>valid</th><th>taint</th><th>source</th></tr></thead>"
+            "<tbody>{rows}</tbody></table>"
+            '<pre class="diff">{diff}</pre>'
+            '<p class="muted">Advisory only: nothing changes until you choose.</p>'
+            '<div>{suggestions}</div>'
+            "</li>".format(
+                id=esc(cluster["id"]),
+                type=esc(cluster["subject_type"]),
+                subject=esc(cluster["subject_id"]),
+                predicate=esc(cluster["predicate"]),
+                status=esc(cluster["status"]),
+                restricted=" · sensitive" if cluster["restricted"] else "",
+                rows="".join(variants),
+                diff=esc(diff),
+                suggestions="".join(suggestions),
+            )
+        )
+    selected = {
+        "open": ' selected' if status == "open" else "",
+        "resolved": ' selected' if status == "resolved" else "",
+        "all": ' selected' if status == "all" else "",
+    }
+    filters = (
+        '<form class="filters" method="get" action="/ui/conflicts">'
+        '<input type="text" name="subject" value="{subject}" '
+        'placeholder="subject" aria-label="subject"> '
+        '<select name="status" aria-label="status">'
+        '<option value="open"{open_selected}>open</option>'
+        '<option value="resolved"{resolved_selected}>resolved</option>'
+        '<option value="all"{all_selected}>all</option></select> '
+        '<button type="submit">Filter</button></form>'
+    ).format(
+        subject=esc(subject),
+        open_selected=selected["open"],
+        resolved_selected=selected["resolved"],
+        all_selected=selected["all"],
+    )
+    body = [
+        "<h1>Conflicts</h1>",
+        '<p class="muted">Same entity and predicate, different values. '
+        "Review the diff, then keep, merge, or split by time range."
+        + (
+            " Sensitive variants are shown because you opted in."
+            if include_sensitive
+            else ""
+        )
+        + "</p>",
+        filters,
+        '<ul class="plain">',
+        "".join(cards) or '<li class="muted">No open conflicts.</li>',
+        "</ul>",
+    ]
+    return _shell(
+        "Conflicts", page_nonce, "\n".join(body), {"count": len(clusters)}, ""
+    )
+
+
+
+
+def facts_page(conn, csrf: str, page_nonce: str) -> str:
+    facts = memory.list_facts(
+        conn,
+        include_sensitive=False,
+        include_archived=True,
+        limit=200,
+    )
+    rows = []
+    for fact in facts:
+        flags = []
+        if fact["archived_at"]:
+            flags.append("archived")
+        if fact["pinned"]:
+            flags.append("pinned")
+        if fact["decay_exempt"]:
+            flags.append("decay exempt")
+        actions = []
+        pin_action = "unpin" if fact["pinned"] else "pin"
+        pin_label = "Unpin" if fact["pinned"] else "Pin"
+        actions.append(
+            '<form class="inline" method="post" action="/ui/facts/{id}">'
+            '<input type="hidden" name="csrf" value="{csrf}">'
+            '<input type="hidden" name="action" value="{action}">'
+            '<button type="submit">{label}</button></form>'.format(
+                id=esc(fact["id"]),
+                csrf=esc(csrf),
+                action=pin_action,
+                label=pin_label,
+            )
+        )
+        if fact["archived_at"]:
+            actions.append(
+                '<form class="inline" method="post" action="/ui/facts/{id}">'
+                '<input type="hidden" name="csrf" value="{csrf}">'
+                '<input type="hidden" name="action" value="restore">'
+                '<button type="submit">Restore</button></form>'.format(
+                    id=esc(fact["id"]), csrf=esc(csrf)
+                )
+            )
+        else:
+            actions.append(
+                '<form class="inline" method="post" action="/ui/facts/{id}">'
+                '<input type="hidden" name="csrf" value="{csrf}">'
+                '<input type="hidden" name="action" value="archive">'
+                '<button type="submit">Archive</button></form>'.format(
+                    id=esc(fact["id"]), csrf=esc(csrf)
+                )
+            )
+        actions.append(
+            '<form class="inline" method="post" action="/ui/facts/{id}">'
+            '<input type="hidden" name="csrf" value="{csrf}">'
+            '<input type="hidden" name="action" value="importance">'
+            '<input type="number" name="importance" min="0" max="1" step="0.05" '
+            'value="{importance}" aria-label="importance"> '
+            '<button type="submit">Set importance</button></form>'.format(
+                id=esc(fact["id"]),
+                csrf=esc(csrf),
+                importance=esc(format(float(fact["importance"]), ".2f")),
+            )
+        )
+        rows.append(
+            '<li class="card" data-fact="{id}">'
+            '<p><strong>{subject}</strong> · {predicate} = {value}</p>'
+            '<p class="muted"><code>{id}</code> · score {score:.3f} · '
+            "importance {importance:.2f}{flags}</p>"
+            "<div>{actions}</div></li>".format(
+                id=esc(fact["id"]),
+                subject=esc(fact["subject_id"]),
+                predicate=esc(fact["predicate"]),
+                value=esc(fact["object"]),
+                score=float(fact["score"]),
+                importance=float(fact["importance"]),
+                flags=" · " + ", ".join(flags) if flags else "",
+                actions="".join(actions),
+            )
+        )
+    body = [
+        "<h1>Memory</h1>",
+        '<p class="muted">Pin facts that must not decay, archive them without '
+        "deleting, or tune importance. Archived facts stay searchable with "
+        "<code>dt fact list --include-archived</code>.</p>",
+        '<ul class="plain">',
+        "".join(rows) or '<li class="muted">No facts yet.</li>',
+        "</ul>",
+    ]
+    return _shell("Memory", page_nonce, "\n".join(body), {"count": len(facts)}, "")
 
 
 def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:

@@ -314,14 +314,59 @@ approval-flow wiring is `#54` slice c.
 
 | Command | Purpose |
 |---|---|
-| `dt fact add\|list\|show\|edit\|rm\|search` | structured facts |
+| `dt fact add\|list\|show\|edit\|rm\|search` | structured facts (`add --importance --pin --decay-exempt`; `list`/`search --include-archived`) |
+| `dt fact pin\|unpin <id>` | pin against decay, or release it |
+| `dt fact archive <id> [--reason]` / `restore <id>` | archive tier; never deletes |
+| `dt fact importance <id> <0..1>` | user importance, recomputes score |
+| `dt fact explain-score <id> [--half-life N]` | deterministic breakdown, no content |
+| `dt fact decay [--half-life N]` / `archive-stale [--threshold --min-age-days]` | maintenance passes |
+| `dt fact conflicts [--include-sensitive --include-resolved]` | clusters, diff, advisory suggestions |
+| `dt fact resolve <cluster> (--keep ID\|--merge VALUE\|--time-range)` | confirmed resolution |
 | `dt fact extract <text> [--apply]` | deterministic extraction |
-| `dt fact history <id>` / `conflicts` / `import <file>` | audit and import |
+| `dt fact history <id>` | audit and history |
+| `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import |
 | `dt privacy export --subject <id> [--out file]` | DSAR export |
 | `dt privacy forget --subject <id> [--hard]` | soft/hard forget |
 | `dt privacy purge --older-than N` | purge tombstones |
 
 Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
+
+`score = base * 0.5^(age_days / half_life) * importance`, anchored on the later
+of `updated_at` and the last explicit access. Pinned, `decay_exempt` and archived
+facts keep their score. `memory.half_life_days` defaults to 30;
+`memory.archive_threshold` (0.2) and `memory.archive_after_days` (90) bound
+`archive-stale`, and both are clamped to safe ranges. `explain-score` and the
+HTTP `GET /v1/facts/{id}/score` return the same content-free breakdown.
+
+Archive never deletes: archived facts stay exportable and are returned by
+`list`/`search --include-archived` (and `include_archived=1` over HTTP), but are
+excluded by default. DSAR export/forget still covers archived facts. Conflict
+clusters are derived from active facts; every suggestion is advisory and
+nothing changes until `resolve` is called. Resolution is transactional and
+records the ledger event, fact history, audit row and `resolution.member_ids`;
+a cluster resolved a second time keeps the earlier decision under
+`resolution.history`, so nothing is overwritten. Each variant's taint is
+printed on its own diff line in the text output (`taint untrusted`) and appears
+as a `taint` cell in `/ui/conflicts` and as a JSON field, and
+`archive-stale` never archives a row that belongs to an open conflict — the
+cluster stays reviewable instead of disappearing. `time_range` fills only a
+`valid_to` that is empty; an end that is already set is left alone.
+Imported Markdown is `untrusted` by default (pass `--trusted` to mark a vault
+trusted); re-import skips identical evidence and appends new evidence instead
+of creating a duplicate fact, keeps a deleted or superseded row dead rather
+than resurrecting it at a new id, and refuses to overwrite a value a person
+confirmed: it reports a conflict item and a warning and leaves the confirmed
+value in place. Taint only moves toward `untrusted`, so a re-import cannot wash
+a row clean. Bullets that look like credentials (for example `password: ...`,
+`api_key: ...`, inline `password = ...`, a private-key block, or a credential
+shape such as an AWS key id or secret, a GitHub, Slack, Google or Stripe token,
+or a JWT, even under a harmless predicate like `deploy:` or `aws:`) are never
+extracted: they are counted, reported by path and line without the value, and
+left in the note. An AWS secret is recognised by its shape too: exactly 40
+characters of the AWS base64 alphabet, with or without `/` or `+`, unless the
+value is a 40-character hex hash (a git or sha1 id, which a note may carry).
+`--strict` therefore still succeeds for a vault that merely contains such a
+bullet.
 
 ## Plans, runs, approvals
 

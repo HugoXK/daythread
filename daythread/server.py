@@ -311,6 +311,48 @@ def _make_handler(
                 if path.startswith("/ui/approvals/"):
                     self._handle_ui_approval(path, method, conn, request_id)
                     return
+                if path == "/ui/conflicts" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.conflicts_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            subject=(query.get("subject", [""])[0] or "")[:120],
+                            status=(query.get("status", ["open"])[0] or "open"),
+                            include_sensitive=query.get(
+                                "include_sensitive", ["0"]
+                            )[0]
+                            in ("1", "true", "yes"),
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path.startswith("/ui/conflicts/") and method == "POST":
+                    self._handle_ui_conflict(path, conn, request_id)
+                    return
+                if path == "/ui/facts" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.facts_page(
+                            conn, ui.csrf_token(csrf_secret, token), page_nonce
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path.startswith("/ui/facts/") and method == "POST":
+                    self._handle_ui_fact(path, conn, request_id)
+                    return
                 if (
                     method == "POST"
                     and path.startswith("/v1/webhooks/")
@@ -390,37 +432,162 @@ def _make_handler(
                     "true",
                     "yes",
                 )
+                include_archived = query.get("include_archived", ["0"])[0] in (
+                    "1",
+                    "true",
+                    "yes",
+                )
                 if q:
                     return 200, memory.search_facts(
-                        conn, q, include_sensitive=include_sensitive
+                        conn,
+                        q,
+                        include_sensitive=include_sensitive,
+                        include_archived=include_archived,
                     )
                 return 200, memory.list_facts(
                     conn,
                     subject_type=query.get("type", [None])[0],
                     subject_id=query.get("subject", [None])[0],
                     include_sensitive=include_sensitive,
+                    include_archived=include_archived,
                     limit=limit,
                     offset=offset,
                 )
             if method == "POST" and path == "/v1/facts":
+                for flag in ("pinned", "decay_exempt"):
+                    if flag in body and not isinstance(body[flag], bool):
+                        raise ValueError("{} must be a boolean".format(flag))
+                for field in ("subject_type", "subject_id", "predicate"):
+                    if field in body and not isinstance(body[field], str):
+                        raise ValueError("{} must be a string".format(field))
+                if isinstance(body.get("importance"), bool):
+                    raise ValueError("importance must be a number between 0 and 1")
+                if isinstance(body.get("confidence"), bool):
+                    raise ValueError("confidence must be between 0 and 1")
+                tags = body.get("tags") or []
+                if not isinstance(tags, list) or not all(
+                    isinstance(tag, str) for tag in tags
+                ):
+                    raise ValueError("tags must be a list of strings")
+                metadata = body.get("metadata") or {}
+                if not isinstance(metadata, dict):
+                    raise ValueError("metadata must be an object")
                 fact = memory.add_fact(
                     conn,
                     str(body.get("subject_type", "self")),
                     str(body.get("subject_id", "self")),
                     str(body.get("predicate", "")),
                     body.get("value"),
-                    confidence=float(body.get("confidence", 0.8)),
+                    confidence=body.get("confidence", 0.8),
                     sensitivity=str(body.get("sensitivity", "normal")),
-                    tags=body.get("tags") or [],
-                    metadata=body.get("metadata") or {},
+                    valid_from=body.get("valid_from"),
+                    tags=tags,
+                    metadata=metadata,
+                    importance=body.get("importance", 0.5),
+                    pinned=bool(body.get("pinned", False)),
+                    decay_exempt=bool(body.get("decay_exempt", False)),
                 )
                 return 201, fact
+            if method == "GET" and path == "/v1/conflicts":
+                include_sensitive = query.get("include_sensitive", ["0"])[0] in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                include_resolved = query.get("include_resolved", ["0"])[0] in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                clusters = memory.list_conflict_clusters(
+                    conn,
+                    include_sensitive=include_sensitive,
+                    include_resolved=include_resolved,
+                )
+                subject = query.get("subject", [None])[0]
+                predicate = query.get("predicate", [None])[0]
+                if subject:
+                    clusters = [
+                        item for item in clusters if item["subject_id"] == subject
+                    ]
+                if predicate:
+                    clusters = [
+                        item for item in clusters if item["predicate"] == predicate
+                    ]
+                return 200, clusters
+            if method == "GET" and path.startswith("/v1/conflicts/"):
+                parts = path.split("/")
+                if len(parts) != 4:
+                    raise KeyError(path)
+                cluster_id = parts[3]
+                include_sensitive = query.get("include_sensitive", ["0"])[0] in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                return 200, memory.get_conflict_cluster(
+                    conn, cluster_id, include_sensitive=include_sensitive
+                )
+            if method == "POST" and path.startswith("/v1/conflicts/"):
+                parts = path.split("/")
+                if len(parts) != 5 or parts[4] != "resolve":
+                    raise KeyError(path)
+                mode = str(body.get("mode") or "")
+                if not mode:
+                    raise ValueError("mode is required")
+                include_sensitive = body.get("include_sensitive", False)
+                if not isinstance(include_sensitive, bool):
+                    raise ValueError("include_sensitive must be a boolean")
+                return 200, memory.resolve_conflict(
+                    conn,
+                    parts[3],
+                    mode,
+                    fact_id=body.get("fact_id"),
+                    value=body.get("value"),
+                    reason=str(body.get("reason") or ""),
+                    include_sensitive=include_sensitive,
+                )
             if method == "GET" and path.startswith("/v1/facts/"):
-                fact_id = path.split("/")[3]
+                parts = path.split("/")
+                fact_id = parts[3]
+                if len(parts) == 5 and parts[4] == "score":
+                    half_life = query.get("half_life", [None])[0]
+                    return 200, memory.explain_score(
+                        conn,
+                        fact_id,
+                        half_life_days=float(half_life) if half_life else None,
+                    )
+                if len(parts) != 4:
+                    raise KeyError(path)
                 return 200, memory.get_fact(conn, fact_id)
+            if method == "POST" and path.startswith("/v1/facts/"):
+                parts = path.split("/")
+                if len(parts) != 5:
+                    raise KeyError(path)
+                fact_id = parts[3]
+                action = parts[4]
+                if action == "pin":
+                    return 200, memory.pin_fact(conn, fact_id, pinned=True)
+                if action == "unpin":
+                    return 200, memory.pin_fact(conn, fact_id, pinned=False)
+                if action == "archive":
+                    return 200, memory.archive_fact(
+                        conn, fact_id, reason=str(body.get("reason") or "manual")
+                    )
+                if action == "restore":
+                    return 200, memory.restore_fact(conn, fact_id)
+                if action == "importance":
+                    if "importance" not in body:
+                        raise ValueError("importance is required")
+                    return 200, memory.set_importance(
+                        conn, fact_id, body["importance"]
+                    )
+                raise KeyError(path)
             if method == "DELETE" and path.startswith("/v1/facts/"):
-                fact_id = path.split("/")[3]
-                return 200, memory.delete_fact(conn, fact_id)
+                parts = path.split("/")
+                if len(parts) != 4:
+                    raise KeyError(path)
+                return 200, memory.delete_fact(conn, parts[3])
             if method == "GET" and path == "/v1/budget":
                 run_id = query.get("run", [None])[0]
                 wants_day = query.get("day", ["0"])[0] in ("1", "true", "yes")
@@ -795,6 +962,89 @@ def _make_handler(
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
 
+        def _handle_ui_conflict(self, path: str, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            cluster_id = path[len("/ui/conflicts/"):]
+            form = self._read_form()
+            if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
+                self._problem_page(error_for_code("csrf_failed"), request_id)
+                return
+            mode = (form.get("mode") or [""])[-1]
+            fact_id = (form.get("fact_id") or [""])[-1] or None
+            value = (form.get("value") or [""])[-1] or None
+            include_sensitive = (form.get("include_sensitive") or [""])[-1] in (
+                "1",
+                "true",
+                "yes",
+            )
+            try:
+                memory.resolve_conflict(
+                    conn,
+                    cluster_id,
+                    mode,
+                    fact_id=fact_id,
+                    value=value,
+                    reason="ui",
+                    include_sensitive=include_sensitive,
+                )
+            except KeyError:
+                self._problem_page(error_for_code("not_found"), request_id)
+                return
+            except ValueError as exc:
+                self._problem_page(error_for_code("conflict", str(exc)), request_id)
+                return
+            self.send_response(303)
+            self.send_header("Location", "/ui/conflicts")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
+            if request_id:
+                self.send_header("X-Request-Id", request_id)
+            self.end_headers()
+
+
+        def _handle_ui_fact(self, path: str, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            fact_id = path[len("/ui/facts/"):]
+            form = self._read_form()
+            if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
+                self._problem_page(error_for_code("csrf_failed"), request_id)
+                return
+            action = (form.get("action") or [""])[-1]
+            try:
+                if action == "pin":
+                    memory.pin_fact(conn, fact_id, pinned=True)
+                elif action == "unpin":
+                    memory.pin_fact(conn, fact_id, pinned=False)
+                elif action == "archive":
+                    memory.archive_fact(conn, fact_id, reason="ui")
+                elif action == "restore":
+                    memory.restore_fact(conn, fact_id)
+                elif action == "importance":
+                    raw = (form.get("importance") or [""])[-1]
+                    memory.set_importance(conn, fact_id, float(raw))
+                else:
+                    self._problem_page(error_for_code("invalid_decision"), request_id)
+                    return
+            except KeyError:
+                self._problem_page(error_for_code("not_found"), request_id)
+                return
+            except ValueError as exc:
+                self._problem_page(error_for_code("conflict", str(exc)), request_id)
+                return
+            self.send_response(303)
+            self.send_header("Location", "/ui/facts")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
+            if request_id:
+                self.send_header("X-Request-Id", request_id)
+            self.end_headers()
+
         def _read_form(self) -> Dict[str, list]:
             length = int(self.headers.get("Content-Length", "0") or 0)
             if length > MAX_BODY:
@@ -1117,6 +1367,32 @@ def _openapi() -> Dict[str, Any]:
             },
             "/v1/consents/{id}": {
                 "delete": {"summary": "Revoke standing consent"},
+            },
+            "/v1/facts/{id}/score": {
+                "get": {
+                    "summary": "Explain a fact's decay score",
+                    "parameters": [
+                        {
+                            "name": "half_life",
+                            "in": "query",
+                            "schema": {"type": "number"},
+                        }
+                    ],
+                }
+            },
+            "/v1/facts/{id}/pin": {"post": {"summary": "Pin a fact"}},
+            "/v1/facts/{id}/unpin": {"post": {"summary": "Unpin a fact"}},
+            "/v1/facts/{id}/archive": {"post": {"summary": "Archive a fact"}},
+            "/v1/facts/{id}/restore": {"post": {"summary": "Restore an archived fact"}},
+            "/v1/facts/{id}/importance": {
+                "post": {"summary": "Set a fact's importance"}
+            },
+            "/v1/conflicts": {
+                "get": {"summary": "List conflict clusters"}
+            },
+            "/v1/conflicts/{id}": {"get": {"summary": "Get a conflict cluster"}},
+            "/v1/conflicts/{id}/resolve": {
+                "post": {"summary": "Resolve a conflict cluster"}
             },
             "/v1/runs": {
                 "get": {

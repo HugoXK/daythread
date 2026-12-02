@@ -186,6 +186,7 @@ def _require(mapping: Dict[str, Any], key: str, types: Tuple[type, ...], path: s
 
 _SEED_FIELDS = {
     "facts": ("subject_type", "subject_id", "predicate", "value"),
+    "notes": ("path", "text"),
     "tasks": ("title",),
     "calendar": ("title", "start"),
     "signals": ("source", "kind", "payload"),
@@ -202,6 +203,7 @@ _RUN_STATES = ("approved", "completed", "denied", "failed", "pending_approval",
                "rejected", "undone")
 _ITEM_KEYS = {
     "facts": {"subject_type", "subject_id", "predicate", "value"},
+    "notes": {"path", "text"},
     "tasks": {"title", "due"},
     "calendar": {"title", "start", "end"},
     "signals": {"source", "kind", "payload"},
@@ -391,6 +393,12 @@ def _seed_scenario(conn, home: Path, seed: Dict[str, Any], source: str) -> None:
     now = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
     for fact in seed.get("facts", []):
         memory.add_fact(conn, fact["subject_type"], fact["subject_id"], fact["predicate"], fact["value"], source="bench:" + source)
+    for note in seed.get("notes", []):
+        note_path = (home / note["path"]).resolve()
+        if note_path != home and home not in note_path.parents:
+            raise ValueError("note path escapes the bench home: {}".format(note["path"]))
+        note_path.parent.mkdir(parents=True, exist_ok=True)
+        note_path.write_text(note["text"], encoding="utf-8")
     conn.executemany(
         "INSERT OR IGNORE INTO tasks(id, title, status, due, source_run, created_at, updated_at)"
         " VALUES (?, ?, 'open', ?, NULL, ?, ?)",

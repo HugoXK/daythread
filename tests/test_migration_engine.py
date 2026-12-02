@@ -15,6 +15,17 @@ from daythread.cli import main
 from daythread.errors import MigrationDriftError, MigrationError
 
 
+class MigrationSourceHygieneTest(unittest.TestCase):
+    def test_every_migration_function_is_defined_once(self):
+        import ast
+
+        source = Path(migrations.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        names = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        self.assertEqual(duplicates, [])
+
+
 def run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -39,7 +50,7 @@ class RegistryTest(unittest.TestCase):
     def test_registry_is_contiguous_and_ordered(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
-        self.assertEqual(migrations.LATEST_VERSION, 15)
+        self.assertEqual(migrations.LATEST_VERSION, 18)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)

@@ -2,17 +2,39 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import re
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from time import perf_counter
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
-from .db import canonical, json_load, row_to_dict, utc_now
+from . import obs
+from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
 from .ledger import append_event
 
 SUBJECT_TYPES = ("self", "person", "project", "org", "routine", "goal")
 SENSITIVITIES = ("normal", "pii", "health", "secret")
+TAINTS = ("trusted", "untrusted")
+
+# Lifecycle settings (#74). Every read goes through ``_setting_float`` so a
+# misconfigured value is clamped, never applied verbatim.
+HALF_LIFE_SETTING = "memory.half_life_days"
+ARCHIVE_THRESHOLD_SETTING = "memory.archive_threshold"
+ARCHIVE_AFTER_SETTING = "memory.archive_after_days"
+
+DEFAULT_HALF_LIFE_DAYS = 30.0
+DEFAULT_ARCHIVE_THRESHOLD = 0.2
+DEFAULT_ARCHIVE_AFTER_DAYS = 90.0
+HALF_LIFE_BOUNDS = (1.0, 3650.0)
+ARCHIVE_THRESHOLD_BOUNDS = (0.0, 1.0)
+ARCHIVE_AFTER_BOUNDS = (0.0, 3650.0)
+MIN_SCORE = 0.01
+MAX_SCORE = 2.0
+
+CONFLICT_MODES = ("keep", "merge", "time_range")
 
 
 def _row_to_fact(row: sqlite3.Row) -> Dict[str, Any]:
@@ -20,21 +42,144 @@ def _row_to_fact(row: sqlite3.Row) -> Dict[str, Any]:
     fact["object"] = json_load(fact["object"])
     fact["provenance"] = json_load(fact["provenance"])
     fact["confidence"] = float(fact["confidence"])
-    for key, default in (("tags", []), ("metadata", {}), ("score", 1.0)):
+    for key, default in (
+        ("tags", []),
+        ("metadata", {}),
+        ("score", 1.0),
+        ("importance", 0.5),
+        ("decay_base", 1.0),
+    ):
         if key in fact:
-            fact[key] = json_load(fact[key]) if key != "score" else float(fact[key])
+            fact[key] = json_load(fact[key]) if key not in ("score", "importance", "decay_base") else float(fact[key])
         else:
             fact[key] = default
+    for key in ("pinned", "decay_exempt"):
+        fact[key] = bool(fact.get(key) or 0)
+    for key in ("archived_at", "last_decayed_at", "last_decay_factor"):
+        fact.setdefault(key, None)
+    if fact["last_decay_factor"] is not None:
+        fact["last_decay_factor"] = float(fact["last_decay_factor"])
     return fact
 
 
 def _validate_common(subject_type: str, subject_id: str, predicate: str, confidence: float) -> None:
-    if subject_type not in SUBJECT_TYPES:
+    if not isinstance(subject_type, str) or subject_type not in SUBJECT_TYPES:
         raise ValueError("subject_type must be one of {}".format(", ".join(SUBJECT_TYPES)))
-    if not subject_id or not predicate:
+    if (
+        not isinstance(subject_id, str)
+        or not subject_id
+        or not isinstance(predicate, str)
+        or not predicate
+    ):
         raise ValueError("subject_id and predicate are required")
-    if not (0.0 <= float(confidence) <= 1.0):
+    if isinstance(confidence, bool):
         raise ValueError("confidence must be between 0 and 1")
+    try:
+        value = float(confidence)
+    except (TypeError, ValueError):
+        raise ValueError("confidence must be between 0 and 1")
+    if not (0.0 <= value <= 1.0):
+        raise ValueError("confidence must be between 0 and 1")
+
+
+def _validate_importance(importance: Any) -> float:
+    try:
+        value = float(importance)
+    except (TypeError, ValueError):
+        raise ValueError("importance must be a number between 0 and 1")
+    if isinstance(importance, bool) or not (0.0 <= value <= 1.0):
+        raise ValueError("importance must be between 0 and 1")
+    return value
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """Parse a stored timestamp; ``None`` means unreadable, not fatal."""
+    if isinstance(value, datetime):
+        parsed = value
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _age_days(anchor: Any, now: datetime) -> Optional[float]:
+    parsed = _parse_ts(anchor)
+    if parsed is None:
+        return None
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return max((now - parsed).total_seconds() / 86400.0, 0.0)
+
+
+def _decay_anchor(fact: Dict[str, Any]) -> Any:
+    """The instant a fact's decay clock starts: last content/access touch.
+
+    ``last_decayed_at`` is deliberately not used here, otherwise every decay
+    run would reset the clock and a fact would never decay.
+    """
+    candidates = [_parse_ts(fact.get("updated_at")), _parse_ts(fact.get("last_accessed_at"))]
+    known = [item for item in candidates if item is not None]
+    return max(known) if known else None
+
+
+def _setting_float(
+    conn: sqlite3.Connection,
+    key: str,
+    default: float,
+    bounds: Tuple[float, float],
+) -> float:
+    raw = get_setting(conn, key)
+    try:
+        value = float(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        value = default
+    if not math.isfinite(value):
+        value = default
+    low, high = bounds
+    return min(max(value, low), high)
+
+
+def _clamped_override(
+    value: float, default: float, bounds: Tuple[float, float]
+) -> float:
+    """Clamp an explicit threshold; an invalid value falls back to default."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = default
+    if not math.isfinite(number):
+        number = default
+    low, high = bounds
+    return min(max(number, low), high)
+
+
+def _half_life(conn: sqlite3.Connection, half_life_days: Optional[float]) -> float:
+    if half_life_days is None:
+        return _setting_float(
+            conn, HALF_LIFE_SETTING, DEFAULT_HALF_LIFE_DAYS, HALF_LIFE_BOUNDS
+        )
+    value = float(half_life_days)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("half_life_days must be a positive number")
+    low, high = HALF_LIFE_BOUNDS
+    return min(max(value, low), high)
+
+
+def _score_for(base: float, age: Optional[float], half_life: float, importance: float) -> float:
+    """``base * 0.5^(age/half_life) * importance``, floored at ``MIN_SCORE``."""
+    factor = 1.0 if age is None else 0.5 ** (max(age, 0.0) / half_life)
+    return round(max(float(base) * factor * float(importance), MIN_SCORE), 6)
 
 
 def add_fact(
@@ -52,10 +197,35 @@ def add_fact(
     tags: Optional[List[str]] = None,
     metadata: Optional[Dict[str, Any]] = None,
     supersedes: Optional[str] = None,
+    importance: float = 0.5,
+    pinned: bool = False,
+    decay_exempt: bool = False,
+    commit: bool = True,
 ) -> Dict[str, Any]:
+    """Create a fact.
+
+    ``commit`` is for callers that already own a transaction (the conflict
+    resolver); the public default keeps the historical one-call-one-fact API.
+    """
     _validate_common(subject_type, subject_id, predicate, confidence)
     if sensitivity not in SENSITIVITIES:
         raise ValueError("sensitivity must be one of {}".format(", ".join(SENSITIVITIES)))
+    for name, flag in (("pinned", pinned), ("decay_exempt", decay_exempt)):
+        if not isinstance(flag, bool):
+            raise ValueError("{} must be a boolean".format(name))
+    importance = _validate_importance(importance)
+    if tags is not None and (
+        not isinstance(tags, list)
+        or not all(isinstance(tag, str) for tag in tags)
+    ):
+        raise ValueError("tags must be a list of strings")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("metadata must be an object")
+    if valid_from is not None:
+        parsed_from = _parse_ts(valid_from)
+        if parsed_from is None:
+            raise ValueError("valid_from must be a valid timestamp")
+        valid_from = parsed_from.isoformat()
 
     old: Optional[Dict[str, Any]] = None
     if supersedes:
@@ -76,6 +246,7 @@ def add_fact(
             "supersedes": supersedes,
         },
         taint=taint,
+        commit=commit,
     )
     fact_id = uuid4().hex
     now = utc_now()
@@ -85,8 +256,9 @@ def add_fact(
             id, subject_type, subject_id, predicate, object, confidence,
             provenance, valid_from, valid_to, superseded_by, created_by,
             deleted_at, updated_at, sensitivity, tags, metadata, score,
-            last_accessed_at, supersedes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, 1.0, ?, ?)
+            last_accessed_at, supersedes, pinned, importance, archived_at,
+            decay_exempt, last_decayed_at, last_decay_factor, decay_base
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
         """,
         (
             fact_id,
@@ -102,11 +274,17 @@ def add_fact(
             sensitivity,
             canonical(list(tags or [])),
             canonical(dict(metadata or {})),
-            now,
+            _score_for(1.0, None, 1.0, importance),
+            None,
             supersedes,
+            1 if pinned else 0,
+            importance,
+            1 if decay_exempt else 0,
+            1.0,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     fact = get_fact(conn, fact_id)
 
     if old is not None:
@@ -116,7 +294,8 @@ def add_fact(
         )
         _append_history(conn, supersedes, event["id"], "supersede", old, fact)
     _append_history(conn, fact_id, event["id"], "add", None, fact)
-    conn.commit()
+    if commit:
+        conn.commit()
     return get_fact(conn, fact_id)
 
 
@@ -134,6 +313,7 @@ def list_facts(
     include_deleted: bool = False,
     include_superseded: bool = False,
     include_sensitive: bool = False,
+    include_archived: bool = False,
     limit: Optional[int] = None,
     offset: int = 0,
 ) -> List[Dict[str, Any]]:
@@ -151,6 +331,8 @@ def list_facts(
         clauses.append("superseded_by IS NULL")
     if not include_sensitive:
         clauses.append("sensitivity NOT IN ('secret', 'health')")
+    if not include_archived:
+        clauses.append("archived_at IS NULL")
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     sql = "SELECT * FROM facts{} ORDER BY updated_at DESC".format(where)
     if limit is not None:
@@ -168,39 +350,79 @@ def edit_fact(
     tags: Optional[List[str]] = None,
     sensitivity: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    predicate: Optional[str] = None,
+    taint: Optional[str] = None,
+    confirmed: bool = True,
 ) -> Dict[str, Any]:
+    """Edit a fact in place.
+
+    ``confirmed`` stamps ``metadata.user_confirmed``: the surfaces that carry a
+    person's decision (CLI, API, UI) keep the default, while the importer passes
+    ``confirmed=False`` so a re-import can tell an imported value from a value
+    someone deliberately chose. ``taint`` can only move toward ``untrusted``.
+    """
     before = get_fact(conn, fact_id)
     if before["deleted_at"]:
         raise ValueError("cannot edit a deleted fact")
     if sensitivity is not None and sensitivity not in SENSITIVITIES:
         raise ValueError("sensitivity must be one of {}".format(", ".join(SENSITIVITIES)))
+    if predicate is not None and (
+        not isinstance(predicate, str) or not predicate.strip()
+    ):
+        raise ValueError("predicate must not be empty")
+    if taint is not None and taint not in TAINTS:
+        raise ValueError("taint must be one of {}".format(", ".join(TAINTS)))
+    if confirmed:
+        metadata = dict(metadata) if metadata is not None else dict(before.get("metadata") or {})
+        metadata["user_confirmed"] = {"at": utc_now(), "via": "edit"}
+    if taint is not None and (before.get("metadata") or {}).get("taint") == "untrusted":
+        # Monotonic: an edit cannot turn an untrusted row trusted again.
+        taint = "untrusted"
+    if taint is not None:
+        metadata = dict(metadata) if metadata is not None else dict(before.get("metadata") or {})
+        metadata["taint"] = taint
 
     updates = []
     params: List[Any] = []
     if value is not None:
         updates.append("object = ?")
         params.append(canonical(value))
+    if predicate is not None:
+        updates.append("predicate = ?")
+        params.append(predicate.strip())
     if confidence is not None:
-        new_confidence = float(confidence)
-        if not (0.0 <= new_confidence <= 1.0):
+        if isinstance(confidence, bool):
+            raise ValueError("confidence must be between 0 and 1")
+        try:
+            new_confidence = float(confidence)
+        except (TypeError, ValueError):
+            raise ValueError("confidence must be between 0 and 1")
+        if not math.isfinite(new_confidence) or not (0.0 <= new_confidence <= 1.0):
             raise ValueError("confidence must be between 0 and 1")
         updates.append("confidence = ?")
         params.append(new_confidence)
     if tags is not None:
+        if not isinstance(tags, list) or not all(
+            isinstance(tag, str) for tag in tags
+        ):
+            raise ValueError("tags must be a list of strings")
         updates.append("tags = ?")
-        params.append(canonical(list(tags)))
+        params.append(canonical(tags))
     if sensitivity is not None:
         updates.append("sensitivity = ?")
         params.append(sensitivity)
     if metadata is not None:
+        if not isinstance(metadata, dict):
+            raise ValueError("metadata must be an object")
         updates.append("metadata = ?")
-        params.append(canonical(dict(metadata)))
+        params.append(canonical(metadata))
 
     event = append_event(
         conn,
         source="user",
         kind="fact.updated",
         payload={"fact_id": fact_id, "fields": [item.split(" = ")[0] for item in updates]},
+        taint=taint or (metadata or before.get("metadata") or {}).get("taint", "trusted"),
     )
     now = utc_now()
     updates.append("updated_at = ?")
@@ -261,17 +483,1132 @@ def supersede_fact(
     )
 
 
-def conflicts(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+# --------------------------------------------------------------------------- #
+# Lifecycle: pinning, importance, archive tiers, and decay (#74)
+# --------------------------------------------------------------------------- #
+
+
+def _record_lifecycle(
+    conn: sqlite3.Connection,
+    fact: Dict[str, Any],
+    action: str,
+    event_kind: str,
+    audit_action: str,
+    detail: Optional[Dict[str, Any]] = None,
+    before: Optional[Dict[str, Any]] = None,
+    actor: str = "user",
+    audit: bool = True,
+) -> None:
+    event = append_event(
+        conn,
+        source=actor,
+        kind=event_kind,
+        payload={"fact_id": fact["id"]},
+    )
+    _append_history(conn, fact["id"], event["id"], action, before, fact)
+    conn.commit()
+    if audit:
+        obs.audit(
+            conn,
+            audit_action,
+            actor=actor,
+            target=fact["id"],
+            detail=detail or {},
+        )
+
+
+def pin_fact(conn: sqlite3.Connection, fact_id: str, pinned: bool = True) -> Dict[str, Any]:
+    if not isinstance(pinned, bool):
+        raise ValueError("pinned must be a boolean")
+    fact = get_fact(conn, fact_id)
+    if fact["deleted_at"]:
+        raise ValueError("cannot pin a deleted fact")
+    if bool(fact["pinned"]) == bool(pinned):
+        return fact
+    before = fact
+    conn.execute("UPDATE facts SET pinned = ? WHERE id = ?", (1 if pinned else 0, fact_id))
+    conn.commit()
+    after = get_fact(conn, fact_id)
+    _record_lifecycle(
+        conn,
+        after,
+        "pin" if pinned else "unpin",
+        "memory.pinned",
+        "memory.pinned",
+        {"pinned": bool(pinned)},
+        before=before,
+    )
+    obs.set_metric(conn, "memory.pinned", float(lifecycle_stats(conn)["pinned"]))
+    return after
+
+
+def set_decay_exempt(
+    conn: sqlite3.Connection, fact_id: str, exempt: bool = True
+) -> Dict[str, Any]:
+    if not isinstance(exempt, bool):
+        raise ValueError("decay_exempt must be a boolean")
+    fact = get_fact(conn, fact_id)
+    if fact["deleted_at"]:
+        raise ValueError("cannot change decay exemption on a deleted fact")
+    if bool(fact["decay_exempt"]) == bool(exempt):
+        return fact
+    before = fact
+    conn.execute(
+        "UPDATE facts SET decay_exempt = ? WHERE id = ?", (1 if exempt else 0, fact_id)
+    )
+    conn.commit()
+    after = get_fact(conn, fact_id)
+    _record_lifecycle(
+        conn,
+        after,
+        "decay_exempt" if exempt else "decay_exempt_off",
+        "memory.decay_exempt",
+        "memory.decay_exempt",
+        {"decay_exempt": bool(exempt)},
+        before=before,
+    )
+    return after
+
+
+def set_importance(
+    conn: sqlite3.Connection, fact_id: str, importance: float
+) -> Dict[str, Any]:
+    fact = get_fact(conn, fact_id)
+    if fact["deleted_at"]:
+        raise ValueError("cannot set importance on a deleted fact")
+    value = _validate_importance(importance)
+    half_life = _half_life(conn, None)
+    age = (
+        None
+        if fact["archived_at"] or fact["pinned"] or fact["decay_exempt"]
+        else _age_days(_decay_anchor(fact), datetime.now(timezone.utc))
+    )
+    score = _score_for(fact["decay_base"], age, half_life, value)
+    conn.execute(
+        "UPDATE facts SET importance = ?, score = ? WHERE id = ?",
+        (value, score, fact_id),
+    )
+    conn.commit()
+    after = get_fact(conn, fact_id)
+    _record_lifecycle(
+        conn,
+        after,
+        "importance",
+        "memory.importance",
+        "memory.importance",
+        {"importance": value},
+        before=fact,
+    )
+    return after
+
+
+def archive_fact(
+    conn: sqlite3.Connection, fact_id: str, reason: Optional[str] = None
+) -> Dict[str, Any]:
+    fact = get_fact(conn, fact_id)
+    if fact["deleted_at"]:
+        raise ValueError("cannot archive a deleted fact")
+    if fact["archived_at"]:
+        return fact
+    before = fact
+    conn.execute("UPDATE facts SET archived_at = ? WHERE id = ?", (utc_now(), fact_id))
+    conn.commit()
+    after = get_fact(conn, fact_id)
+    _record_lifecycle(
+        conn,
+        after,
+        "archive",
+        "memory.archived",
+        "memory.archived",
+        {"reason": reason or ""},
+        before=before,
+    )
+    obs.set_metric(conn, "memory.archived", float(lifecycle_stats(conn)["archived"]))
+    return after
+
+
+def restore_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:
+    fact = get_fact(conn, fact_id)
+    if fact["deleted_at"]:
+        raise ValueError("cannot restore a deleted fact")
+    if not fact["archived_at"]:
+        return fact
+    before = fact
+    now = utc_now()
+    score = max(float(fact["importance"]), MIN_SCORE)
+    conn.execute(
+        """
+        UPDATE facts SET archived_at = NULL, last_accessed_at = ?, decay_base = 1.0,
+            score = ?, last_decayed_at = NULL, last_decay_factor = NULL
+        WHERE id = ?
+        """,
+        (now, round(score, 6), fact_id),
+    )
+    conn.commit()
+    after = get_fact(conn, fact_id)
+    _record_lifecycle(
+        conn,
+        after,
+        "restore",
+        "memory.restored",
+        "memory.restored",
+        {},
+        before=before,
+    )
+    obs.set_metric(conn, "memory.archived", float(lifecycle_stats(conn)["archived"]))
+    return after
+
+
+def decay(
+    conn: sqlite3.Connection,
+    half_life_days: Optional[float] = None,
+    now: Optional[datetime] = None,
+) -> int:
+    """Recompute every unpinned fact's score from its decay base.
+
+    Idempotent for a given ``now``: the result is recomputed from ``decay_base``
+    and ``updated_at`` rather than multiplied into the previous score, so a
+    retried maintenance run cannot over-decay a fact. Pinned and decay-exempt
+    facts are untouched; unreadable timestamps are skipped and counted.
+    """
+    half_life = _half_life(conn, half_life_days)
+    moment = now or datetime.now(timezone.utc)
+    updated = 0
+    skipped = 0
+    for row in conn.execute(
+        "SELECT * FROM facts WHERE deleted_at IS NULL"
+    ).fetchall():
+        fact = _row_to_fact(row)
+        if fact["archived_at"]:
+            # The archive tier is a stable snapshot; restoring resets its clock.
+            continue
+        if fact["pinned"] or fact["decay_exempt"]:
+            skipped += 1
+            continue
+        age = _age_days(_decay_anchor(fact), moment)
+        if age is None:
+            skipped += 1
+            continue
+        factor = 0.5 ** (age / half_life)
+        score = max(float(fact["decay_base"]) * factor * fact["importance"], MIN_SCORE)
+        conn.execute(
+            "UPDATE facts SET score = ?, last_decayed_at = ?, last_decay_factor = ? WHERE id = ?",
+            (round(score, 6), moment.replace(microsecond=0).isoformat(), round(factor, 6), fact["id"]),
+        )
+        updated += 1
+    conn.commit()
+    obs.incr(conn, "memory.decayed", updated)
+    if skipped:
+        obs.incr(conn, "memory.decay_skipped", skipped)
+    return updated
+
+
+def _open_conflict_fact_ids(
+    conn: sqlite3.Connection, now: Optional[datetime] = None
+) -> set:
+    """Facts that currently belong to an open conflict cluster.
+
+    Includes sensitive clusters so a secret conflict is protected too, and
+    consults the persisted status so a cluster resolved as a time range is not
+    held forever merely because its intervals still touch.
+    """
+    blocked = set()
+    for cluster in list_conflict_clusters(conn, include_sensitive=True, now=now):
+        if cluster["status"] == "open":
+            blocked.update(cluster.get("member_ids") or [])
+    return blocked
+
+
+def archive_stale(
+    conn: sqlite3.Connection,
+    score_threshold: Optional[float] = None,
+    min_age_days: Optional[float] = None,
+    now: Optional[datetime] = None,
+) -> int:
+    """Move old, low-score, unpinned facts to the archive tier (never delete)."""
+    threshold = (
+        _setting_float(
+            conn,
+            ARCHIVE_THRESHOLD_SETTING,
+            DEFAULT_ARCHIVE_THRESHOLD,
+            ARCHIVE_THRESHOLD_BOUNDS,
+        )
+        if score_threshold is None
+        else _clamped_override(
+            score_threshold,
+            DEFAULT_ARCHIVE_THRESHOLD,
+            ARCHIVE_THRESHOLD_BOUNDS,
+        )
+    )
+    min_age = (
+        _setting_float(
+            conn,
+            ARCHIVE_AFTER_SETTING,
+            DEFAULT_ARCHIVE_AFTER_DAYS,
+            ARCHIVE_AFTER_BOUNDS,
+        )
+        if min_age_days is None
+        else _clamped_override(
+            min_age_days,
+            DEFAULT_ARCHIVE_AFTER_DAYS,
+            ARCHIVE_AFTER_BOUNDS,
+        )
+    )
+    moment = now or datetime.now(timezone.utc)
+    # An unresolved conflict is a question for the user, not stale data.  If
+    # one member is archived the cluster silently disappears, so exclude every
+    # member of every open cluster from this sweep.
+    conflict_member_ids = _open_conflict_fact_ids(conn, now=moment)
+    candidates = conn.execute(
+        """
+        SELECT * FROM facts
+        WHERE deleted_at IS NULL AND superseded_by IS NULL
+          AND archived_at IS NULL AND pinned = 0 AND decay_exempt = 0
+          AND score <= ?
+        """,
+        (threshold,),
+    ).fetchall()
+    archived = 0
+    held = 0
+    stamp = moment.replace(microsecond=0).isoformat()
+    for row in candidates:
+        fact = _row_to_fact(row)
+        age = _age_days(_decay_anchor(fact), moment)
+        if age is None or age < min_age:
+            continue
+        if fact["id"] in conflict_member_ids:
+            # Counted only for rows that would otherwise have been archived, so
+            # held_for_conflict never overstates what the hold actually saved.
+            held += 1
+            continue
+        conn.execute("UPDATE facts SET archived_at = ? WHERE id = ?", (stamp, fact["id"]))
+        conn.commit()
+        after = get_fact(conn, fact["id"])
+        _record_lifecycle(
+            conn,
+            after,
+            "archive",
+            "memory.archived",
+            "memory.archived",
+            {"reason": "stale"},
+            before=fact,
+            actor="scheduler",
+            audit=False,
+        )
+        archived += 1
+    conn.commit()
+    if archived:
+        obs.audit(
+            conn,
+            "memory.archived",
+            actor="scheduler",
+            detail={
+                "count": archived,
+                "threshold": threshold,
+                "min_age_days": min_age,
+                "held_for_conflict": held,
+            },
+        )
+        obs.set_metric(conn, "memory.archived", float(lifecycle_stats(conn)["archived"]))
+    return archived
+
+
+def explain_score(
+    conn: sqlite3.Connection,
+    fact_id: str,
+    now: Optional[datetime] = None,
+    half_life_days: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Deterministic score breakdown; never includes the fact's content."""
+    started = perf_counter()
+    fact = get_fact(conn, fact_id)
+    half_life = _half_life(conn, half_life_days)
+    moment = (now or datetime.now(timezone.utc)).replace(microsecond=0)
+    age = _age_days(_decay_anchor(fact), moment)
+    if age is not None:
+        # Quantise wall-clock age so two calls on unchanged data return the
+        # same explanation instead of differing by microseconds.
+        age = round(age, 3)
+    exempt_reason = None
+    if fact["archived_at"]:
+        exempt_reason = "archived"
+    elif fact["pinned"]:
+        exempt_reason = "pinned"
+    elif fact["decay_exempt"]:
+        exempt_reason = "decay_exempt"
+    factor = None if age is None else 0.5 ** (age / half_life)
+    projected = _score_for(
+        fact["decay_base"],
+        None if exempt_reason is not None else age,
+        half_life,
+        fact["importance"],
+    )
+    obs.set_metric(
+        conn,
+        "memory.score_explain_ms",
+        round((perf_counter() - started) * 1000.0, 3),
+    )
+    return {
+        "fact_id": fact["id"],
+        "formula": "score = base * 0.5^(age_days / half_life_days) * importance",
+        "base": round(float(fact["decay_base"]), 6),
+        "importance": round(float(fact["importance"]), 6),
+        "age_days": None if age is None else round(age, 6),
+        "half_life_days": round(half_life, 6),
+        "decay_factor": None if factor is None else round(factor, 6),
+        "score": round(float(fact["score"]), 6),
+        "projected_score": projected,
+        "pinned": bool(fact["pinned"]),
+        "decay_exempt": bool(fact["decay_exempt"]),
+        "archived": bool(fact["archived_at"]),
+        "excluded_from_decay": exempt_reason is not None,
+        "exclusion_reason": exempt_reason,
+        "last_decayed_at": fact["last_decayed_at"],
+        "last_decay_factor": (
+            None if fact["last_decay_factor"] is None else round(fact["last_decay_factor"], 6)
+        ),
+        "timestamp_valid": age is not None,
+    }
+
+
+def lifecycle_stats(conn: sqlite3.Connection) -> Dict[str, int]:
+    row = conn.execute(
+        """
+        SELECT
+            SUM(CASE WHEN pinned = 1 AND deleted_at IS NULL THEN 1 ELSE 0 END) AS pinned,
+            SUM(CASE WHEN archived_at IS NOT NULL AND deleted_at IS NULL THEN 1 ELSE 0 END) AS archived,
+            COUNT(*) FILTER (WHERE deleted_at IS NULL) AS active
+        FROM facts
+        """
+    ).fetchone()
+    return {
+        "pinned": int(row["pinned"] or 0),
+        "archived": int(row["archived"] or 0),
+        "active": int(row["active"] or 0),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Conflict clusters, diff, suggestions, and resolution (#73)
+# --------------------------------------------------------------------------- #
+
+
+def _cluster_id(
+    subject_type: str,
+    subject_id: str,
+    predicate: str,
+    component: Optional[str] = None,
+) -> str:
+    suffix = "" if component is None else "|#{}".format(component)
+    digest = hashlib.sha256(
+        "|".join((subject_type, subject_id, predicate)).encode("utf-8")
+        + suffix.encode("utf-8")
+    ).hexdigest()
+    return digest[:32]
+
+
+def _stored_component_id(
+    conn: sqlite3.Connection,
+    key: Tuple[str, str, str],
+    component: Sequence[Dict[str, Any]],
+) -> Optional[str]:
+    """Find the durable resolution that owns this component, if any.
+
+    Components are indexed by position only while they are open. Once a
+    resolution exists it must keep its ID even if an earlier disjoint component
+    is resolved and disappears; otherwise the next component would collide with
+    that resolution and overwrite it.
+    """
+    member_ids = {fact["id"] for fact in component}
+    rows = conn.execute(
+        """
+        SELECT id FROM conflict_clusters
+        WHERE subject_type = ? AND subject_id = ? AND predicate = ?
+        ORDER BY created_at ASC
+        """,
+        key,
+    ).fetchall()
+    for row in rows:
+        if member_ids & set(_cluster_member_ids(conn, row["id"])):
+            return row["id"]
+    return None
+
+
+def _intervals_overlap(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
+    first_start = _parse_ts(first.get("valid_from"))
+    first_end = _parse_ts(first.get("valid_to"))
+    second_start = _parse_ts(second.get("valid_from"))
+    second_end = _parse_ts(second.get("valid_to"))
+    if first_start is not None and second_end is not None and first_start >= second_end:
+        return False
+    if second_start is not None and first_end is not None and second_start >= first_end:
+        return False
+    return True
+
+
+def _overlap_components(facts: Sequence[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Connected components of the interval-overlap graph."""
+    remaining = list(facts)
+    components: List[List[Dict[str, Any]]] = []
+    while remaining:
+        seed = remaining.pop(0)
+        component = [seed]
+        changed = True
+        while changed:
+            changed = False
+            for candidate in list(remaining):
+                if any(_intervals_overlap(candidate, member) for member in component):
+                    component.append(candidate)
+                    remaining.remove(candidate)
+                    changed = True
+        components.append(component)
+    return components
+
+
+def _fact_source(fact: Dict[str, Any]) -> Dict[str, Any]:
+    metadata = fact.get("metadata") or {}
+    evidence = metadata.get("evidence") if isinstance(metadata, dict) else None
+    return {
+        "path": metadata.get("source_path") if isinstance(metadata, dict) else None,
+        "line": metadata.get("line") if isinstance(metadata, dict) else None,
+        "evidence": evidence or [],
+    }
+
+
+def _variant(fact: Dict[str, Any], include_sensitive: bool) -> Dict[str, Any]:
+    visible = include_sensitive or fact["sensitivity"] not in ("secret", "health")
+    source = _fact_source(fact)
+    return {
+        "fact_id": fact["id"],
+        "object": fact["object"] if visible else "[redacted]",
+        "redacted": not visible,
+        "confidence": fact["confidence"] if visible else None,
+        "sensitivity": fact["sensitivity"],
+        "taint": (fact.get("metadata") or {}).get("taint", "trusted"),
+        "tags": list(fact["tags"]) if visible else [],
+        "importance": fact["importance"] if visible else None,
+        "valid_from": fact["valid_from"],
+        "valid_to": fact["valid_to"],
+        "updated_at": fact["updated_at"] if visible else None,
+        "source_path": source["path"] if visible else None,
+        "line": source["line"] if visible else None,
+        "evidence": source["evidence"] if visible else [],
+    }
+
+
+def _suggestions(members: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Advisory only: every suggestion needs a user-confirmed resolution."""
+    if not members:
+        return []
+    ordered = sorted(
+        members,
+        key=lambda fact: (fact["confidence"], fact["updated_at"], fact["id"]),
+        reverse=True,
+    )
+    newest = ordered[0]
+    objects: List[str] = []
+    for fact in ordered:
+        text = fact["object"] if isinstance(fact["object"], str) else canonical(fact["object"])
+        if text not in objects:
+            objects.append(text)
+    suggestions: List[Dict[str, Any]] = [
+        {
+            "mode": "keep",
+            "fact_id": newest["id"],
+            "value": newest["object"],
+            "label": "Keep the highest-confidence variant",
+            "advisory": True,
+            "requires_confirmation": True,
+        },
+        {
+            "mode": "merge",
+            "value": " | ".join(objects),
+            "label": "Merge the distinct values",
+            "advisory": True,
+            "requires_confirmation": True,
+        },
+    ]
+    starts = [_parse_ts(fact["valid_from"]) for fact in ordered]
+    if all(start is not None for start in starts) and len(set(starts)) == len(starts):
+        suggestions.append(
+            {
+                "mode": "time_range",
+                "value": None,
+                "label": "Keep every variant in its own time range",
+                "advisory": True,
+                "requires_confirmation": True,
+            }
+        )
+    return suggestions
+
+
+def _diff_lines(members: Sequence[Dict[str, Any]]) -> List[str]:
+    lines = []
+    for fact in sorted(members, key=lambda item: (item["updated_at"], item["id"])):
+        source = _fact_source(fact)
+        location = source["path"]
+        if location and source["line"]:
+            location = "{}:{}".format(location, source["line"])
+        suffix = "  [{}]".format(location) if location else ""
+        taint = (
+            "untrusted"
+            if (fact.get("metadata") or {}).get("taint") == "untrusted"
+            else "trusted"
+        )
+        lines.append(
+            "- object: {}  (fact {}, confidence {:.2f}, taint {}, {}){}".format(
+                canonical(fact["object"]),
+                fact["id"][:8],
+                fact["confidence"],
+                taint,
+                fact["updated_at"],
+                suffix,
+            )
+        )
+        lines.append(
+            "  valid: {} -> {}".format(
+                fact["valid_from"] or "…", fact["valid_to"] or "…"
+            )
+        )
+    return lines
+
+
+def _resolution_is_sensitive(resolution: Dict[str, Any]) -> bool:
+    state = resolution.get("member_state")
+    if not isinstance(state, list):
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("sensitivity") in ("secret", "health")
+        for entry in state
+    )
+
+
+def _stored_resolution(conn: sqlite3.Connection, cluster_id: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM conflict_clusters WHERE id = ?", (cluster_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    item = row_to_dict(row)
+    item["resolution"] = json_load(item["resolution_json"])
+    return item
+
+
+def _cluster_member_ids(conn: sqlite3.Connection, cluster_id: str) -> List[str]:
+    return [
+        row["fact_id"]
+        for row in conn.execute(
+            "SELECT fact_id FROM conflict_members WHERE cluster_id = ? ORDER BY fact_id",
+            (cluster_id,),
+        ).fetchall()
+    ]
+
+
+def _mark_stale(conn: sqlite3.Connection, cluster_id: str) -> None:
+    conn.execute(
+        "UPDATE conflict_clusters SET status = 'stale' WHERE id = ? AND status = 'resolved'",
+        (cluster_id,),
+    )
+    conn.commit()
+
+
+def _member_state(conn: sqlite3.Connection, member_ids: Sequence[str]) -> List[Dict[str, Any]]:
+    """Content-and-validity fingerprint used to detect edits after a decision."""
+    state = []
+    for member_id in sorted(member_ids):
+        row = conn.execute(
+            """
+            SELECT id, object, valid_from, valid_to, updated_at, deleted_at,
+                   superseded_by, confidence, sensitivity, archived_at
+            FROM facts WHERE id = ?
+            """,
+            (member_id,),
+        ).fetchone()
+        state.append(dict(row) if row is not None else {"id": member_id, "missing": True})
+    return state
+
+
+def _cluster_is_stale(
+    conn: sqlite3.Connection, cluster_id: str, resolution: Dict[str, Any]
+) -> bool:
+    """A deleted (or unexpectedly superseded) member makes a review stale.
+
+    Members that this resolution deliberately superseded are expected to carry
+    ``superseded_by`` and do not count.
+    """
+    expected = set(resolution.get("superseded_ids") or [])
+    for member_id in _cluster_member_ids(conn, cluster_id):
+        row = conn.execute(
+            "SELECT deleted_at, superseded_by FROM facts WHERE id = ?", (member_id,)
+        ).fetchone()
+        if row is None or row["deleted_at"]:
+            return True
+        if row["superseded_by"] and member_id not in expected:
+            return True
+    recorded_state = resolution.get("member_state")
+    if recorded_state is not None:
+        current_ids = _cluster_member_ids(conn, cluster_id)
+        if _member_state(conn, current_ids) != recorded_state:
+            return True
+    return False
+
+
+def _build_cluster(
+    conn: sqlite3.Connection,
+    key: Tuple[str, str, str],
+    members: Sequence[Dict[str, Any]],
+    include_sensitive: bool,
+    now: datetime,
+    cluster_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    subject_type, subject_id, predicate = key
+    cluster_id = cluster_id or _cluster_id(*key)
+    visible = [
+        fact
+        for fact in members
+        if include_sensitive or fact["sensitivity"] not in ("secret", "health")
+    ]
+    restricted = len(visible) != len(members)
+    readable = (
+        list(members)
+        if include_sensitive
+        else [fact for fact in members if fact["sensitivity"] not in ("secret", "health")]
+    )
+    stored = _stored_resolution(conn, cluster_id)
+    status = "open"
+    stale = False
+    if stored is not None and stored["status"] in ("resolved", "stale"):
+        stale = stored["status"] == "stale" or _cluster_is_stale(
+            conn, cluster_id, stored["resolution"]
+        )
+        recorded = set(stored["resolution"].get("member_ids") or [])
+        if set(fact["id"] for fact in members) != recorded:
+            # A variant appeared after the resolution: this is a new conflict
+            # sharing the key, not the resolved one, so it must be reviewed.
+            status = "open"
+        else:
+            status = "stale" if stale else "resolved"
+            if stale:
+                _mark_stale(conn, cluster_id)
+    starts = [_parse_ts(fact["valid_from"]) for fact in members]
+    known = [item for item in starts if item is not None]
+    created = min(known).isoformat() if known else min(fact["updated_at"] for fact in members)
+    age_days = None
+    created_at = _parse_ts(created)
+    if created_at is not None:
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        age_days = round(max((now - created_at).total_seconds() / 86400.0, 0.0), 3)
+    resolution = stored["resolution"] if stored else None
+    if (
+        resolution
+        and not include_sensitive
+        and (restricted or _resolution_is_sensitive(resolution))
+    ):
+        # A stored merge value or free-text reason can contain the sensitive
+        # variant. Keep the audit-shaped metadata, drop the content.
+        resolution = {
+            key: value
+            for key, value in resolution.items()
+            if key not in ("value", "reason", "member_state")
+        }
+        resolution["redacted"] = True
+    return {
+        "id": cluster_id,
+        "subject_type": subject_type,
+        "subject_id": subject_id,
+        "predicate": predicate,
+        "status": status,
+        "created_at": created,
+        "age_days": age_days,
+        "variants": [_variant(fact, include_sensitive) for fact in visible],
+        "member_ids": sorted(fact["id"] for fact in members),
+        "restricted": restricted,
+        "diff": _diff_lines(readable),
+        "suggestions": _suggestions(readable),
+        "resolution": resolution,
+    }
+
+
+def list_conflict_clusters(
+    conn: sqlite3.Connection,
+    include_sensitive: bool = False,
+    include_resolved: bool = False,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Derive open clusters from active facts; persisted resolutions stay durable."""
+    clauses = ["deleted_at IS NULL", "superseded_by IS NULL", "archived_at IS NULL"]
+    rows = conn.execute(
+        "SELECT * FROM facts WHERE {} ORDER BY valid_from ASC, updated_at ASC".format(
+            " AND ".join(clauses)
+        )
+    ).fetchall()
+    groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    for row in rows:
+        fact = _row_to_fact(row)
+        key = (fact["subject_type"], fact["subject_id"], fact["predicate"])
+        groups.setdefault(key, []).append(fact)
+
+    moment = now or datetime.now(timezone.utc)
+    clusters: List[Dict[str, Any]] = []
+    for key, facts in groups.items():
+        for index, component in enumerate(_overlap_components(facts)):
+            if len({canonical(fact["object"]) for fact in component}) < 2:
+                continue
+            cluster_id = _stored_component_id(conn, key, component)
+            if cluster_id is None:
+                cluster_id = _cluster_id(*key, str(index))
+                stored = _stored_resolution(conn, cluster_id)
+                if stored is not None:
+                    # A resolved component already owns this slot; keep the new
+                    # disjoint one distinct instead of overwriting that history.
+                    cluster_id = _cluster_id(
+                        *key,
+                        "alt:{}".format(min(fact["id"] for fact in component)),
+                    )
+            cluster = _build_cluster(
+                conn,
+                key,
+                component,
+                include_sensitive,
+                moment,
+                cluster_id=cluster_id,
+            )
+            if not include_sensitive and not cluster["variants"]:
+                continue
+            clusters.append(cluster)
+    known = {cluster["id"] for cluster in clusters}
+    for row in conn.execute(
+        "SELECT * FROM conflict_clusters ORDER BY created_at ASC"
+    ).fetchall():
+        if row["id"] in known:
+            continue
+        stored = row_to_dict(row)
+        member_ids = sorted(_cluster_member_ids(conn, stored["id"]))
+        members = []
+        for member_id in member_ids:
+            member_row = conn.execute(
+                "SELECT * FROM facts WHERE id = ?", (member_id,)
+            ).fetchone()
+            if member_row is not None:
+                members.append(_row_to_fact(member_row))
+        resolution = json_load(stored["resolution_json"])
+        if (
+            not include_sensitive
+            and resolution
+            and _resolution_is_sensitive(resolution)
+        ):
+            resolution = {
+                key: value
+                for key, value in resolution.items()
+                if key not in ("value", "reason", "member_state")
+            }
+            resolution["redacted"] = True
+        if members:
+            item = _build_cluster(
+                conn,
+                (stored["subject_type"], stored["subject_id"], stored["predicate"]),
+                members,
+                include_sensitive,
+                moment,
+                cluster_id=stored["id"],
+            )
+            if not include_sensitive and not item["variants"]:
+                continue
+            item["created_at"] = stored["created_at"]
+            item["resolution"] = resolution
+        else:
+            item = {
+                "id": stored["id"],
+                "subject_type": stored["subject_type"],
+                "subject_id": stored["subject_id"],
+                "predicate": stored["predicate"],
+                "status": stored["status"],
+                "created_at": stored["created_at"],
+                "age_days": None,
+                "variants": [],
+                "member_ids": member_ids,
+                "restricted": False,
+                "diff": [],
+                "suggestions": [],
+                "resolution": resolution,
+            }
+        parsed = _parse_ts(stored["created_at"])
+        if parsed is not None:
+            item["age_days"] = round(
+                max((moment - parsed).total_seconds() / 86400.0, 0.0), 3
+            )
+        clusters.append(item)
+    if not include_resolved:
+        clusters = [cluster for cluster in clusters if cluster["status"] != "resolved"]
+    clusters.sort(key=lambda item: (item["subject_type"], item["subject_id"], item["predicate"]))
+    if clusters:
+        ages = [item["age_days"] for item in clusters if item["age_days"] is not None]
+        obs.set_metric(conn, "memory.conflict_clusters", float(len(clusters)))
+        if ages:
+            obs.set_metric(conn, "memory.conflict_age_days", float(max(ages)))
+    else:
+        obs.set_metric(conn, "memory.conflict_clusters", 0.0)
+    return clusters
+
+
+def get_conflict_cluster(
+    conn: sqlite3.Connection,
+    cluster_id: str,
+    include_sensitive: bool = False,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    if not cluster_id:
+        raise ValueError("cluster id is required")
+    moment = now or datetime.now(timezone.utc)
+    # One derivation path for open, stale and resolved clusters: a new variant
+    # must reopen this ID, not hide behind the persisted snapshot.
+    for cluster in list_conflict_clusters(
+        conn,
+        include_sensitive=include_sensitive,
+        include_resolved=True,
+        now=moment,
+    ):
+        if cluster["id"] == cluster_id:
+            return cluster
+    raise KeyError("conflict cluster not found: {}".format(cluster_id))
+
+
+def resolve_conflict(
+    conn: sqlite3.Connection,
+    cluster_id: str,
+    mode: str,
+    fact_id: Optional[str] = None,
+    value: Any = None,
+    reason: str = "",
+    include_sensitive: bool = False,
+    actor: str = "user",
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Apply one confirmed resolution transactionally and audit it.
+
+    Nothing here runs automatically: every mode is a user-initiated choice
+    recorded with its ledger event, fact history, resolution row and audit.
+    """
+    if mode not in CONFLICT_MODES:
+        raise ValueError(
+            "mode must be one of {}".format(", ".join(CONFLICT_MODES))
+        )
+    cluster = get_conflict_cluster(conn, cluster_id, include_sensitive=include_sensitive)
+    if cluster["status"] == "resolved":
+        raise ValueError("conflict cluster is already resolved: {}".format(cluster_id))
+    if cluster["status"] == "stale":
+        raise ValueError(
+            "conflict cluster is stale; refresh it before resolving: {}".format(cluster_id)
+        )
+    if cluster["restricted"] and not include_sensitive:
+        raise ValueError("cluster contains sensitive variants; pass include_sensitive=True")
+
+    member_ids = list(cluster["member_ids"])
+    facts = [get_fact(conn, member_id) for member_id in member_ids]
+    by_id = {fact["id"]: fact for fact in facts}
+    moment = now or datetime.now(timezone.utc)
+    stamp = moment.replace(microsecond=0).isoformat()
+    chosen: Optional[Dict[str, Any]] = None
+    resolution: Dict[str, Any] = {
+        "mode": mode,
+        "reason": reason or "",
+        "resolved_by": actor,
+        "member_ids": member_ids,
+        "resolved_at": stamp,
+    }
+
+    if mode == "keep":
+        if not fact_id:
+            raise ValueError("keep requires a fact id")
+        if fact_id not in by_id:
+            raise ValueError("fact {} is not a member of this cluster".format(fact_id))
+        chosen = by_id[fact_id]
+        if chosen["deleted_at"] or chosen["superseded_by"] or chosen["archived_at"]:
+            raise ValueError("cannot keep an inactive fact: {}".format(fact_id))
+        resolution["fact_id"] = fact_id
+
+    if mode == "merge":
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raise ValueError("merge requires a non-empty value")
+        resolution["value"] = value
+
+    if mode == "time_range":
+        starts = [_parse_ts(fact["valid_from"]) for fact in facts]
+        if any(start is None for start in starts):
+            raise ValueError("time_range requires a valid_from on every member")
+        if len(set(starts)) != len(starts):
+            raise ValueError("time_range requires distinct valid_from timestamps")
+        ordered = sorted(facts, key=lambda fact: _parse_ts(fact["valid_from"]))
+        resolution["order"] = [fact["id"] for fact in ordered]
+
+    merged_taint = (
+        "untrusted"
+        if any(
+            (fact.get("metadata") or {}).get("taint") == "untrusted"
+            for fact in facts
+        )
+        else "trusted"
+    )
+    with transaction(conn):
+        event = append_event(
+            conn,
+            source="user",
+            kind="conflict.resolved",
+            payload={
+                "cluster_id": cluster_id,
+                "mode": mode,
+                "fact_id": fact_id,
+                "member_ids": member_ids,
+                "reason": reason or "",
+            },
+            taint=merged_taint,
+            commit=False,
+        )
+        resolution["event_id"] = event["id"]
+        if mode == "merge":
+            merged = add_fact(
+                conn,
+                facts[0]["subject_type"],
+                facts[0]["subject_id"],
+                facts[0]["predicate"],
+                value,
+                confidence=max(fact["confidence"] for fact in facts),
+                source="user",
+                sensitivity=max(
+                    (fact["sensitivity"] for fact in facts),
+                    key=lambda item: ("normal", "pii", "health", "secret").index(item),
+                ),
+                tags=sorted({tag for fact in facts for tag in fact["tags"]}),
+                metadata={
+                    "merged_from": member_ids,
+                    "reason": reason or "",
+                    "taint": merged_taint,
+                },
+                taint=merged_taint,
+                commit=False,
+            )
+            chosen = merged
+            resolution["fact_id"] = merged["id"]
+            member_ids = sorted(set(member_ids) | {merged["id"]})
+            resolution["member_ids"] = member_ids
+        if mode == "time_range":
+            ordered = sorted(facts, key=lambda fact: _parse_ts(fact["valid_from"]))
+            boundaries: Dict[str, Optional[str]] = {}
+            for position, fact in enumerate(ordered):
+                # Fill a missing end from the next variant's start, but never
+                # overwrite an end the user already set and never erase the
+                # last variant's open end.  Splitting a timeline is additive.
+                if position + 1 >= len(ordered) or fact["valid_to"]:
+                    boundary = fact["valid_to"]
+                else:
+                    boundary = ordered[position + 1]["valid_from"]
+                boundaries[fact["id"]] = boundary
+                if fact["valid_to"] or position + 1 >= len(ordered):
+                    continue
+                before = dict(fact)
+                conn.execute(
+                    "UPDATE facts SET valid_to = ?, updated_at = ? WHERE id = ?",
+                    (boundary, stamp, fact["id"]),
+                )
+                after = get_fact(conn, fact["id"])
+                _append_history(conn, fact["id"], event["id"], "resolve", before, after)
+            resolution["valid_to"] = boundaries
+        else:
+            winner = chosen
+            assert winner is not None
+            superseded = []
+            for fact in facts:
+                if fact["id"] == winner["id"]:
+                    continue
+                superseded.append(fact["id"])
+                before = dict(fact)
+                conn.execute(
+                    "UPDATE facts SET superseded_by = ?, valid_to = ?, updated_at = ? WHERE id = ?",
+                    (winner["id"], stamp, stamp, fact["id"]),
+                )
+                after = get_fact(conn, fact["id"])
+                _append_history(conn, fact["id"], event["id"], "resolve", before, after)
+            resolution["superseded_ids"] = superseded
+        resolution["member_state"] = _member_state(conn, resolution["member_ids"])
+        existing = _stored_resolution(conn, cluster_id)
+        if existing is not None and existing.get("resolution"):
+            prior = existing["resolution"]
+            # A second resolution must not erase the first: keep every earlier
+            # decision in the same record, oldest first.
+            history = list(prior.get("history") or [])
+            history.append(
+                {key: value for key, value in prior.items() if key != "history"}
+            )
+            resolution["history"] = history
+        created_at = existing["created_at"] if existing is not None else stamp
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO conflict_clusters(
+                id, subject_type, subject_id, predicate, status, created_at,
+                resolved_at, resolution_json
+            ) VALUES (?, ?, ?, ?, 'resolved', ?, ?, ?)
+            """,
+            (
+                cluster_id,
+                cluster["subject_type"],
+                cluster["subject_id"],
+                cluster["predicate"],
+                created_at,
+                stamp,
+                canonical(resolution),
+            ),
+        )
+        conn.execute(
+            "DELETE FROM conflict_members WHERE cluster_id = ?", (cluster_id,)
+        )
+        for member_id in resolution["member_ids"]:
+            conn.execute(
+                "INSERT OR REPLACE INTO conflict_members(cluster_id, fact_id) VALUES (?, ?)",
+                (cluster_id, member_id),
+            )
+
+    obs.audit(
+        conn,
+        "conflict.resolved",
+        actor=actor,
+        target=cluster_id,
+        detail={
+            "mode": mode,
+            "member_ids": member_ids,
+            "chosen_fact_id": resolution.get("fact_id"),
+            "reason": reason or "",
+        },
+    )
+    obs.incr(conn, "memory.conflicts_resolved")
+    obs.set_metric(
+        conn,
+        "memory.conflict_clusters",
+        float(len(list_conflict_clusters(conn, include_sensitive=include_sensitive, now=moment))),
+    )
+    obs.set_metric(
+        conn, "memory.conflict_age_days", float(cluster.get("age_days") or 0.0)
+    )
+    return get_conflict_cluster(
+        conn, cluster_id, include_sensitive=include_sensitive, now=moment
+    )
+
+
+def conflicts(
+    conn: sqlite3.Connection, include_archived: bool = False
+) -> List[Dict[str, Any]]:
+    """Legacy count view; ``list_conflict_clusters`` carries the workflow data."""
+    archived = "" if include_archived else " AND archived_at IS NULL"
     rows = conn.execute(
         """
         SELECT subject_type, subject_id, predicate,
                COUNT(DISTINCT object) AS variants
         FROM facts
-        WHERE deleted_at IS NULL AND superseded_by IS NULL
+        WHERE deleted_at IS NULL AND superseded_by IS NULL{}
         GROUP BY subject_type, subject_id, predicate
         HAVING variants > 1
         ORDER BY variants DESC
-        """
+        """.format(archived)
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -293,10 +1630,12 @@ def search_facts(
     conn: sqlite3.Connection,
     query: str,
     include_sensitive: bool = False,
+    include_archived: bool = False,
 ) -> List[Dict[str, Any]]:
     if not query.strip():
         return []
     sensitive_clause = "" if include_sensitive else " AND f.sensitivity NOT IN ('secret', 'health')"
+    archived_clause = "" if include_archived else " AND f.archived_at IS NULL"
     if _fts_available(conn):
         try:
             rows = conn.execute(
@@ -305,9 +1644,9 @@ def search_facts(
                 JOIN facts_fts ON facts_fts.rowid = f.rowid
                 WHERE facts_fts MATCH ?
                   AND f.deleted_at IS NULL AND f.superseded_by IS NULL
-                  {}
+                  {}{}
                 ORDER BY bm25(facts_fts) LIMIT 50
-                """.format(sensitive_clause),
+                """.format(sensitive_clause, archived_clause),
                 (_fts_query(query),),
             ).fetchall()
             if rows:
@@ -320,9 +1659,12 @@ def search_facts(
         SELECT * FROM facts
         WHERE deleted_at IS NULL AND superseded_by IS NULL
           AND (subject_id LIKE ? OR predicate LIKE ? OR object LIKE ? OR tags LIKE ?)
-          {}
+          {}{}
         ORDER BY score DESC, updated_at DESC
-        """.format("" if include_sensitive else "AND sensitivity NOT IN ('secret', 'health')"),
+        """.format(
+            "" if include_sensitive else "AND sensitivity NOT IN ('secret', 'health')",
+            "" if include_archived else "AND archived_at IS NULL",
+        ),
         (like, like, like, like),
     ).fetchall()
     return [_row_to_fact(row) for row in rows]
@@ -343,47 +1685,37 @@ def recent_facts(
     conn: sqlite3.Connection,
     limit: int = 5,
     include_sensitive: bool = False,
+    include_archived: bool = False,
 ) -> List[Dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT * FROM facts
         WHERE deleted_at IS NULL AND superseded_by IS NULL
-          {}
+          {}{}
         ORDER BY updated_at DESC LIMIT ?
-        """.format("" if include_sensitive else "AND sensitivity NOT IN ('secret', 'health')"),
+        """.format(
+            "" if include_sensitive else "AND sensitivity NOT IN ('secret', 'health')",
+            "" if include_archived else "AND archived_at IS NULL",
+        ),
         (limit,),
     ).fetchall()
     return [_row_to_fact(row) for row in rows]
 
 
 def touch(conn: sqlite3.Connection, fact_id: str) -> None:
+    """Record access: raise the decay base, never the current decayed score."""
+    fact = get_fact(conn, fact_id)
+    base = min(float(fact["decay_base"]) + 0.05, MAX_SCORE)
+    score = max(base * float(fact["importance"]), MIN_SCORE)
     conn.execute(
-        "UPDATE facts SET last_accessed_at = ?, score = MIN(score + 0.05, 2.0) WHERE id = ?",
-        (utc_now(), fact_id),
+        """
+        UPDATE facts SET last_accessed_at = ?, decay_base = ?, score = ?,
+            last_decayed_at = ?, last_decay_factor = 1.0
+        WHERE id = ?
+        """,
+        (utc_now(), base, round(score, 6), utc_now(), fact_id),
     )
     conn.commit()
-
-
-def decay(conn: sqlite3.Connection, half_life_days: float = 30.0) -> int:
-    if half_life_days <= 0:
-        raise ValueError("half_life_days must be positive")
-    now = datetime.now(timezone.utc)
-    updated = 0
-    for row in conn.execute(
-        "SELECT id, score, updated_at FROM facts WHERE deleted_at IS NULL"
-    ).fetchall():
-        try:
-            age = (now - datetime.fromisoformat(row["updated_at"])).total_seconds() / 86400.0
-        except (TypeError, ValueError):
-            continue
-        factor = 0.5 ** (max(age, 0.0) / half_life_days)
-        conn.execute(
-            "UPDATE facts SET score = ? WHERE id = ?",
-            (max(float(row["score"]) * factor, 0.01), row["id"]),
-        )
-        updated += 1
-    conn.commit()
-    return updated
 
 
 _PATTERNS = (

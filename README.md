@@ -28,7 +28,10 @@ coverage, 75% gate), not feature breadth.
 - **Living memory**: structured facts with provenance, confidence, tags,
   sensitivity, score, edit history, supersede, conflict detection, tombstones,
   deterministic text extraction, JSON import/export, and FTS5-ranked search
-  with a LIKE fallback.
+  with a LIKE fallback. Lifecycle controls add pinning, importance, decay
+  exemption, an archive tier (never deletion), deterministic score
+  explanations, and Markdown/Obsidian import with line-level provenance and
+  idempotent re-import.
 - **Plan runtime**: validated DAGs, policy aggregation, approval gate,
   idempotency keys, per-step retries, checkpoints, resume, cancel, multi-step
   undo, and execution budgets.
@@ -132,7 +135,9 @@ dt init
 ```text
 dt init | migrate | doctor | demo
 
-dt fact add|list|show|edit|rm|search|extract|history|conflicts|import
+dt fact add|list|show|edit|rm|search|extract|history
+dt fact pin|unpin|archive|restore|importance|explain-score|decay|archive-stale
+dt fact conflicts|resolve|import
 dt task list|create|done|update
 dt brief [--evening]
 dt plan "<intent>" [--execute] [--file plan.json] [--idempotency-key K] [--taint untrusted]
@@ -337,7 +342,8 @@ CLI (dt) / HTTP API
        ├─ tool_runner.py subprocess entry point for isolated tools
        ├─ sandbox.py    macOS sandbox-exec profile for isolated tools
        ├─ ui.py         loopback dashboard HTML
-       ├─ memory.py      facts, provenance, history, supersede, conflicts, extract
+       ├─ memory.py      facts, provenance, history, lifecycle, conflicts, extract
+       ├─ memory_import.py Markdown/Obsidian vault import with provenance
        ├─ ledger.py      append-only events + hash-chained steps
        ├─ proactivity.py signals, candidates, interrupt budget, feedback
        ├─ connectors.py  manifests, mock + Google providers, idempotent sync
@@ -383,6 +389,8 @@ Then:
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/v1/today
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8765/v1/facts?limit=20&offset=0"
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8765/v1/facts/$ID/score"
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8765/v1/conflicts"
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"text":"hello"}' http://127.0.0.1:8765/v1/ask
 curl http://127.0.0.1:8765/v1/openapi.json

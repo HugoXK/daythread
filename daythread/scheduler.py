@@ -51,7 +51,11 @@ def tick(
 
     try:
         if selected_job == "maintenance":
-            decayed = memory.decay(conn)
+            decayed = memory.decay(conn, now=moment)
+            archived = memory.archive_stale(conn, now=moment)
+            lifecycle = memory.lifecycle_stats(conn)
+            obs.set_metric(conn, "memory.pinned", float(lifecycle["pinned"]))
+            obs.set_metric(conn, "memory.archived", float(lifecycle["archived"]))
             pruned = maintenance.prune(
                 conn,
                 older_than_days=int(get_setting(conn, "maintenance.retention_days", "90") or 90),
@@ -89,6 +93,8 @@ def tick(
                 )
             detail = {
                 "decayed_facts": decayed,
+                "archived_facts": archived,
+                "pinned_facts": lifecycle["pinned"],
                 "pruned": pruned,
                 "webhook_expiry_warnings": len(expiring),
             }

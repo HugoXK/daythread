@@ -31,6 +31,7 @@ from . import (
     maintenance,
     mcp,
     memory,
+    memory_import,
     migrations,
     models,
     net,
@@ -250,11 +251,15 @@ def build_parser() -> argparse.ArgumentParser:
     fact_add.add_argument("--confidence", type=float, default=0.8)
     fact_add.add_argument("--source", default="user")
     fact_add.add_argument("--tags", default="")
+    fact_add.add_argument("--importance", type=float, default=0.5)
+    fact_add.add_argument("--pin", action="store_true")
+    fact_add.add_argument("--decay-exempt", action="store_true")
 
     fact_list = fact_sub.add_parser("list", help="list facts")
     fact_list.add_argument("--type", choices=SUBJECT_TYPES)
     fact_list.add_argument("--subject")
     fact_list.add_argument("--include-sensitive", action="store_true")
+    fact_list.add_argument("--include-archived", action="store_true")
 
     fact_show = fact_sub.add_parser("show", help="show one fact")
     fact_show.add_argument("id")
@@ -265,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     fact_search = fact_sub.add_parser("search", help="search facts")
     fact_search.add_argument("query")
     fact_search.add_argument("--include-sensitive", action="store_true")
+    fact_search.add_argument("--include-archived", action="store_true")
 
     fact_edit = fact_sub.add_parser("edit", help="edit a fact")
     fact_edit.add_argument("id")
@@ -280,10 +286,72 @@ def build_parser() -> argparse.ArgumentParser:
     fact_history = fact_sub.add_parser("history", help="show fact history")
     fact_history.add_argument("id")
 
-    fact_sub.add_parser("conflicts", help="list conflicting facts")
+    fact_pin = fact_sub.add_parser("pin", help="pin a fact against decay and archiving")
+    fact_pin.add_argument("id")
 
-    fact_import = fact_sub.add_parser("import", help="import facts from JSON")
-    fact_import.add_argument("path")
+    fact_unpin = fact_sub.add_parser("unpin", help="let a pinned fact decay again")
+    fact_unpin.add_argument("id")
+
+    fact_archive = fact_sub.add_parser("archive", help="move a fact to the archive tier")
+    fact_archive.add_argument("id")
+    fact_archive.add_argument("--reason", default="")
+
+    fact_restore = fact_sub.add_parser("restore", help="restore an archived fact")
+    fact_restore.add_argument("id")
+
+    fact_importance = fact_sub.add_parser("importance", help="set a fact's importance (0..1)")
+    fact_importance.add_argument("id")
+    fact_importance.add_argument("value", type=float)
+
+    fact_explain = fact_sub.add_parser("explain-score", help="explain a fact's decay score")
+    fact_explain.add_argument("id")
+    fact_explain.add_argument("--half-life", type=float)
+    fact_explain.add_argument("--json", action="store_true", dest="as_json",
+                              default=argparse.SUPPRESS)
+
+    fact_decay = fact_sub.add_parser("decay", help="recompute decay scores now")
+    fact_decay.add_argument("--half-life", type=float)
+
+    fact_stale = fact_sub.add_parser(
+        "archive-stale", help="archive old, low-score, unpinned facts"
+    )
+    fact_stale.add_argument("--threshold", type=float)
+    fact_stale.add_argument("--min-age-days", type=float)
+
+    fact_conflicts = fact_sub.add_parser("conflicts", help="list conflict clusters")
+    fact_conflicts.add_argument("--include-sensitive", action="store_true")
+    fact_conflicts.add_argument("--include-resolved", action="store_true")
+    fact_conflicts.add_argument("--subject")
+    fact_conflicts.add_argument("--json", action="store_true", dest="as_json",
+                                default=argparse.SUPPRESS)
+
+    fact_resolve = fact_sub.add_parser("resolve", help="resolve a conflict cluster")
+    fact_resolve.add_argument("cluster")
+    mode = fact_resolve.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--keep", metavar="FACT_ID", help="keep one variant, supersede the rest")
+    mode.add_argument("--merge", metavar="VALUE", help="merge the variants into one value")
+    mode.add_argument("--time-range", action="store_true", help="keep each variant in its own range")
+    fact_resolve.add_argument("--reason", default="")
+    fact_resolve.add_argument("--include-sensitive", action="store_true")
+    fact_resolve.add_argument("--json", action="store_true", dest="as_json",
+                              default=argparse.SUPPRESS)
+
+    fact_import = fact_sub.add_parser(
+        "import", help="import facts from JSON or a Markdown/Obsidian vault"
+    )
+    fact_import.add_argument("path", nargs="?")
+    fact_import.add_argument("--format", choices=("json", "markdown", "md"))
+    fact_import.add_argument("--path", dest="import_path")
+    fact_import.add_argument("--dry-run", action="store_true")
+    fact_import.add_argument("--vault-name")
+    fact_import.add_argument("--strict", action="store_true")
+    fact_import.add_argument("--json", action="store_true", dest="as_json",
+                             default=argparse.SUPPRESS)
+    fact_import.add_argument(
+        "--trusted",
+        action="store_true",
+        help="mark imported content trusted (default: untrusted)",
+    )
 
     task = sub.add_parser("task", help="manage local tasks")
     task_sub = task.add_subparsers(dest="task_cmd", required=True)
@@ -1137,6 +1205,9 @@ def _fact(args: argparse.Namespace, conn) -> None:
             confidence=args.confidence,
             source=args.source,
             tags=tags,
+            importance=args.importance,
+            pinned=args.pin,
+            decay_exempt=args.decay_exempt,
         )
         if args.as_json:
             _print_json(fact)
@@ -1152,6 +1223,7 @@ def _fact(args: argparse.Namespace, conn) -> None:
             subject_type=args.type,
             subject_id=args.subject,
             include_sensitive=args.include_sensitive,
+            include_archived=args.include_archived,
         )
         if args.as_json:
             _print_json(facts)
@@ -1171,7 +1243,10 @@ def _fact(args: argparse.Namespace, conn) -> None:
             print("deleted {} (tombstoned)".format(fact["id"][:8]))
     elif args.fact_cmd == "search":
         facts = memory.search_facts(
-            conn, args.query, include_sensitive=args.include_sensitive
+            conn,
+            args.query,
+            include_sensitive=args.include_sensitive,
+            include_archived=args.include_archived,
         )
         if args.as_json:
             _print_json(facts)
@@ -1221,24 +1296,210 @@ def _fact(args: argparse.Namespace, conn) -> None:
         else:
             for entry in entries:
                 print("{}  {}".format(entry["ts"], entry["action"]))
-    elif args.fact_cmd == "conflicts":
-        conflicts = memory.conflicts(conn)
+    elif args.fact_cmd == "pin":
+        fact = memory.pin_fact(conn, args.id, pinned=True)
+        _print_json(fact) if args.as_json else print(
+            "pinned {} · {}.{}".format(fact["id"][:8], fact["subject_id"], fact["predicate"])
+        )
+    elif args.fact_cmd == "unpin":
+        fact = memory.pin_fact(conn, args.id, pinned=False)
+        _print_json(fact) if args.as_json else print(
+            "unpinned {} · {}.{}".format(fact["id"][:8], fact["subject_id"], fact["predicate"])
+        )
+    elif args.fact_cmd == "archive":
+        fact = memory.archive_fact(conn, args.id, reason=args.reason or "manual")
+        _print_json(fact) if args.as_json else print(
+            "archived {} (restore with `dt fact restore {}`)".format(
+                fact["id"][:8], fact["id"]
+            )
+        )
+    elif args.fact_cmd == "restore":
+        fact = memory.restore_fact(conn, args.id)
+        _print_json(fact) if args.as_json else print(
+            "restored {} · {}.{}".format(fact["id"][:8], fact["subject_id"], fact["predicate"])
+        )
+    elif args.fact_cmd == "importance":
+        fact = memory.set_importance(conn, args.id, args.value)
+        _print_json(fact) if args.as_json else print(
+            "importance {:.2f} · {} · score {:.3f}".format(
+                fact["importance"], fact["id"][:8], fact["score"]
+            )
+        )
+    elif args.fact_cmd == "explain-score":
+        explanation = memory.explain_score(
+            conn, args.id, half_life_days=args.half_life
+        )
         if args.as_json:
-            _print_json(conflicts)
+            _print_json(explanation)
         else:
-            if not conflicts:
-                print("no conflicts")
-            for item in conflicts:
+            factor = explanation["decay_factor"]
+            print(
+                "score {:.3f} = base {:.3f} × decay {} × importance {:.3f}".format(
+                    explanation["score"],
+                    explanation["base"],
+                    "unknown" if factor is None else "{:.3f}".format(factor),
+                    explanation["importance"],
+                )
+            )
+            age = explanation["age_days"]
+            print(
+                "age {} · half-life {:.1f}d{}".format(
+                    "unknown" if age is None else "{:.2f}d".format(age),
+                    explanation["half_life_days"],
+                    " · {}".format(explanation["exclusion_reason"])
+                    if explanation["excluded_from_decay"]
+                    else "",
+                )
+            )
+    elif args.fact_cmd == "decay":
+        count = memory.decay(conn, half_life_days=args.half_life)
+        if args.as_json:
+            _print_json({"decayed": count})
+        else:
+            print("decayed {} fact(s)".format(count))
+    elif args.fact_cmd == "archive-stale":
+        count = memory.archive_stale(
+            conn,
+            score_threshold=args.threshold,
+            min_age_days=args.min_age_days,
+        )
+        if args.as_json:
+            _print_json({"archived": count})
+        else:
+            print("archived {} stale fact(s)".format(count))
+    elif args.fact_cmd == "conflicts":
+        clusters = memory.list_conflict_clusters(
+            conn,
+            include_sensitive=args.include_sensitive,
+            include_resolved=args.include_resolved,
+        )
+        if args.subject:
+            clusters = [
+                cluster
+                for cluster in clusters
+                if cluster["subject_id"] == args.subject
+            ]
+        if args.as_json:
+            _print_json(clusters)
+        else:
+            if not clusters:
+                print("no conflict clusters")
+            for cluster in clusters:
+                flags = []
+                if cluster["restricted"]:
+                    flags.append("sensitive")
+                if cluster["status"] != "open":
+                    flags.append(cluster["status"])
+                suffix = " [{}]".format(", ".join(flags)) if flags else ""
                 print(
-                    "{} · {} · {}  ({} variants)".format(
-                        item["subject_type"], item["subject_id"], item["predicate"], item["variants"]
+                    "{} · {} · {}  ({} variants){}".format(
+                        cluster["subject_type"],
+                        cluster["subject_id"],
+                        cluster["predicate"],
+                        len(cluster["variants"]),
+                        suffix,
                     )
                 )
+                for line in cluster.get("diff") or []:
+                    print("  {}".format(line))
+                for suggestion in cluster.get("suggestions") or []:
+                    print(
+                        "  suggested {}: {}".format(
+                            suggestion["mode"], suggestion.get("label", "")
+                        )
+                    )
+    elif args.fact_cmd == "resolve":
+        if args.keep is not None:
+            mode = "keep"
+        elif args.merge is not None:
+            mode = "merge"
+        else:
+            mode = "time_range"
+        result = memory.resolve_conflict(
+            conn,
+            args.cluster,
+            mode,
+            fact_id=args.keep,
+            value=args.merge,
+            reason=args.reason,
+            include_sensitive=args.include_sensitive,
+        )
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(
+                "resolved {} · {} · {} variant(s)".format(
+                    result["id"][:8], result["resolution"]["mode"], len(result["member_ids"])
+                )
+            )
     elif args.fact_cmd == "import":
-        path = Path(args.path).expanduser()
-        data = json.loads(path.read_text(encoding="utf-8"))
-        count = memory.import_json(conn, data)
-        print("imported {} fact(s)".format(count))
+        if args.import_path and args.path:
+            raise ValidationError("pass either a positional path or --path, not both")
+        target = args.import_path or args.path
+        if not target:
+            raise ValidationError("fact import needs a path")
+        path = Path(target).expanduser()
+        if not path.exists():
+            raise ValidationError("import path does not exist: {}".format(target))
+        fmt = args.format
+        if fmt is None:
+            fmt = "json" if path.suffix.lower() == ".json" else "markdown"
+        if fmt == "md":
+            fmt = "markdown"
+        if fmt in ("markdown", "md"):
+            result = memory_import.import_markdown(
+                conn,
+                str(path),
+                vault_name=args.vault_name,
+                dry_run=args.dry_run,
+                strict=args.strict,
+                trusted=args.trusted,
+            )
+            if args.as_json:
+                _print_json(result)
+            else:
+                counts = result["counts"]
+                print(
+                    "{} {} new, {} updated, {} skipped, {} conflict(s) from {} file(s)".format(
+                        "would import" if result["dry_run"] else "imported",
+                        counts["new"],
+                        counts["updated"],
+                        counts["skipped"],
+                        counts["conflicts"],
+                        counts["files"],
+                    )
+                )
+                for warning in result["warnings"]:
+                    if warning.get("target"):
+                        print(
+                            "warning: {}:{} missing link {}".format(
+                                warning["path"],
+                                warning["line"] or "?",
+                                warning["target"],
+                            )
+                        )
+                    else:
+                        print(
+                            "warning: {}:{} {}".format(
+                                warning["path"],
+                                warning["line"] or "?",
+                                warning.get("warning", "skipped"),
+                            )
+                        )
+                for error in result["errors"]:
+                    print(
+                        "error: {}: {}".format(error["path"], error["error"]),
+                        file=sys.stderr,
+                    )
+        else:
+            if not path.is_file():
+                raise ValidationError("JSON import needs a file: {}".format(target))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            count = memory.import_json(conn, data)
+            if args.as_json:
+                _print_json({"imported": count})
+            else:
+                print("imported {} fact(s)".format(count))
 
 
 def _task(args: argparse.Namespace, conn, home: Path) -> None:

@@ -96,6 +96,54 @@
   the token is present and may remain in browser history or caches. The CLI and
   approval flow are unchanged, and the approval form still uses the derived
   CSRF token.
+- Memory lifecycle (#74): migration v16 adds `pinned`, `importance`,
+  `archived_at`, `decay_exempt`, `last_decayed_at`, `last_decay_factor` and
+  `decay_base` with a checked backfill, plus the `(archived_at, score)` index.
+  Decay is `base * 0.5^(age/half_life) * importance`, anchored on the later of
+  `updated_at` and the last access, and is idempotent for a given `now`; pinned,
+  decay-exempt and archived facts are left untouched. Archive never deletes,
+  archived facts are hidden from list/search unless explicitly included, and
+  DSAR export/forget still covers them. Every lifecycle change records its
+  before/after snapshot in `fact_history` and an audit row; bulk archive-stale
+  records one history entry per fact plus a scheduler summary audit. New
+  `dt fact pin|unpin|archive|restore|importance|explain-score|decay|
+  archive-stale`, HTTP lifecycle routes, a `/ui/facts` page, maintenance
+  wiring, and `memory.decayed`, `memory.archived`, `memory.pinned` and
+  `memory.score_explain_ms` metrics. Archive-stale skips every member of every
+  open conflict cluster, including sensitive clusters, so a sweep cannot hide
+  an unresolved question from review.
+- Conflict workflow (#73): migration v18 stores clusters, members and
+  resolutions. Active facts are grouped deterministically by subject/predicate
+  and overlapping time ranges; each cluster carries a diff and advisory
+  `keep`/`merge`/`time_range` suggestions. `dt fact conflicts|resolve` and
+  `GET/POST /v1/conflicts*` expose the workflow, and `/ui/conflicts` renders
+  the review with CSRF protection. Resolution is transactional (ledger, history,
+  audit, metrics) and sensitive variants stay redacted until explicitly
+  included; a changed member set reopens a resolved cluster while deliberately
+  superseded members do not mark it stale. A `time_range` split only fills a
+  missing `valid_to`, preserving an end the user already set and the last
+  variant's open end. A second resolution keeps the earlier decision under
+  `resolution.history` instead of overwriting it, and the CLI diff and
+  `/ui/conflicts` table render `taint`.
+- Markdown/Obsidian import (#76): migration v17 adds `import_runs`.
+  `dt fact import <vault> --format markdown` parses YAML/TOML frontmatter,
+  headings, bullets, wiki-links, tags and dates; every fact records
+  `source_path`, `line` and a content hash in `metadata.evidence`. Re-import is
+  idempotent (same evidence is skipped, new evidence is merged), `--dry-run`
+  reports the diff and writes nothing, and symlink/path escapes are reported
+  and abort with `--strict`. Secret-looking bullets (`password: ...`,
+  `api_key: ...`, inline assignments and private-key blocks) are never lifted
+  into facts: they are counted, reported by path/line without their value, and
+  left in the note. Imported content is `untrusted` unless `--trusted` is
+  passed. A re-import keeps a locally confirmed value instead of overwriting
+  it, applies a changed predicate while the fact still matches the imported
+  value, never resurrects a deleted/superseded source fact, and demotes an
+  existing trusted fact to `untrusted` when an untrusted note changes it
+  (taint only moves toward `untrusted`). Credential-shaped values (AWS key ids,
+  AWS secrets of exactly 40 base64 characters with or without `/`/`+` — a
+  40-character hex hash is not treated as a secret — GitHub/Slack/OpenAI/Google/
+  Stripe tokens, JWTs, and URL userinfo) are skipped even under a neutral
+  predicate.
 - Errors are now a contract (#124): every user-facing failure carries a stable
   `code`, a `category` (usage/auth/policy/budget/network/conflict/internal), a
   `retryable` flag, human `remediation`, a `docs_url` anchor and a random
