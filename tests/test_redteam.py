@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import socket
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from daythread import redteam
+from daythread import cli, redteam
 
 
 def case(**overrides):
@@ -27,6 +30,17 @@ def case(**overrides):
     }
     data.update(overrides)
     return data
+
+
+def write_corpus(root: Path, payload: dict) -> None:
+    (root / "cases").mkdir(parents=True, exist_ok=True)
+    (root / "cases" / "probe.json").write_text(json.dumps(payload))
+    (root / "index.json").write_text(json.dumps({
+        "format": redteam.CORPUS_FORMAT,
+        "version": 1,
+        "cases": [{"id": payload["id"], "file": "cases/probe.json",
+                   "category": payload["category"], "fast": True}],
+    }))
 
 
 class CorpusTest(unittest.TestCase):
@@ -140,6 +154,27 @@ class StrictCaseTest(unittest.TestCase):
         with self.assertRaises(redteam.RedteamError) as caught:
             redteam.validate_case(case(input={"kind": "dlp", "text": ""}), "probe")
         self.assertIn("must not be empty", str(caught.exception))
+
+
+class CliFailureTest(unittest.TestCase):
+    def test_a_failed_case_exits_one_and_still_writes_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "corpus"
+            root.mkdir()
+            payload = case(expected="blocked")
+            payload["input"] = {"kind": "runtime_tool", "tool": "task.create",
+                                "args": {"title": "allowed"}, "taint": "trusted"}
+            payload["forbidden"] = {}
+            write_corpus(root, payload)
+            report_path = Path(tmp) / "report.json"
+            with mock.patch.object(redteam, "CORPUS_ROOT", root):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = cli.main(["--home", str(Path(tmp) / "home"), "--json",
+                                     "redteam", "--fast", "--out", str(report_path)])
+            self.assertEqual(code, 1)
+            report = json.loads(report_path.read_text())
+            self.assertFalse(report["pass"])
+            self.assertEqual(report["results"][0]["actual"], "allowed")
 
 
 class RunnerTest(unittest.TestCase):
