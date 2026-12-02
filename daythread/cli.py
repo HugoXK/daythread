@@ -2862,6 +2862,8 @@ def _bench(args: argparse.Namespace) -> None:
                 # The gate decides from this boolean, never from the abort sentence: both
                 # aborts exit 1, so the field is the only structured difference.
                 summary["gate"] = {"pass": verdict["pass"], "suite_failed": not suite_pass,
+                                   "same_host": verdict["same_host"],
+                                   "blocking": verdict["blocking"],
                                    "warnings": verdict["warnings"],
                                    "mismatches": verdict["mismatches"],
                                    "checks": verdict["checks"]}
@@ -2887,8 +2889,10 @@ def _bench(args: argparse.Namespace) -> None:
             return
         if verdict is not None:
             if verdict["mismatches"]:
-                raise BenchError(
-                    "baseline provenance mismatch: {}".format(", ".join(verdict["mismatches"])))
+                decision = bench.provenance_decision(verdict["mismatches"])
+                if decision["exit_code"]:
+                    raise BenchError(decision["message"])
+                print("warning: {}".format(decision["message"]), file=sys.stderr)
             if verdict["blocking"]:
                 raise BenchError("baseline breach: {}".format(", ".join(verdict["blocking"])))
             if verdict["warnings"]:

@@ -57,6 +57,22 @@ class ProvenanceRuleTest(unittest.TestCase):
         verdict = self._mismatched()
         self.assertFalse(bench_gate.suite_passed(1, verdict, "main", ""))
 
+    def test_a_repeat_mismatch_is_advisory_on_a_feature_branch(self):
+        # A sample-size mismatch is one provenance field: the same tree must not turn it into
+        # a red relative band on a PR, because the band belongs to the recording host.
+        verdict = self._mismatched("repeat (run 20, baseline 7)")
+        passed, label = bench_gate.decide(
+            0, verdict, "daythread/49-bench-v1", summary={"scenarios": [{"pass": True}]})
+        self.assertTrue(passed)
+        self.assertEqual(label, "provenance_advisory")
+
+    def test_a_repeat_mismatch_fails_closed_on_main(self):
+        verdict = self._mismatched("repeat (run 20, baseline 7)")
+        passed, label = bench_gate.decide(
+            0, verdict, "main", summary={"scenarios": [{"pass": True}]})
+        self.assertFalse(passed)
+        self.assertEqual(label, "provenance_release")
+
     def test_a_failing_suite_is_not_masked_by_a_provenance_warning(self):
         verdict = self._mismatched()
         self.assertFalse(bench_gate.suite_passed(
@@ -255,6 +271,24 @@ class BranchRuleTest(unittest.TestCase):
         message = bench_gate.baseline_changes_failure(["bench/baselines/safety.json"])
         self.assertIn("bench/baselines/safety.json", message)
         self.assertIn("cannot approve itself", message)
+
+
+class GateDefaultsTest(unittest.TestCase):
+    def test_the_gate_and_the_package_agree_on_the_recorded_sample(self):
+        from daythread import bench
+
+        self.assertEqual(bench_gate.DEFAULT_REPEAT, bench.DEFAULT_REPEAT)
+        self.assertEqual(bench_gate.DEFAULT_WARMUP, bench.DEFAULT_WARMUP)
+        self.assertEqual(bench_gate.DEFAULT_SEED, bench.DEFAULT_SEED)
+        # The gate measures at the sample the checked-in baselines recorded, so the recording
+        # host is like-for-like and its relative band can still block. A 20-sample re-record
+        # moves the metrics and is its own data-only change.
+        for suite in bench.SUITES + (bench.ALL_SUITE,):
+            with self.subTest(suite=suite):
+                baseline = bench.load_baseline(suite)
+                self.assertEqual(bench_gate.DEFAULT_REPEAT, baseline["repeat"])
+                self.assertEqual(bench_gate.DEFAULT_WARMUP, baseline["warmup"])
+                self.assertEqual(bench_gate.DEFAULT_SEED, baseline["seed"])
 
 
 class GateDecisionTest(unittest.TestCase):
@@ -632,7 +666,8 @@ class EverySignalRendersTest(unittest.TestCase):
         self.assertEqual(payload["decided_by"], "baseline_changes")
         self.assertIn("Verdict: **FAIL** (the pull request changes "
                       "bench/baselines/memory.json: a baseline cannot approve itself; "
-                      "land a baseline change on its own)", text)
+                      "land a baseline change on its own data-only PR, with the recording "
+                      "host, command and commit in the description)", text)
         self.assertIn("Verdict: **FAIL** — the scenario guard did not refuse a probe", text)
         self.assertEqual(text.count("Decided by: `baseline_changes`"), 2,
                          "both run-level sections must render the recorded value")

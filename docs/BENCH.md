@@ -1,7 +1,7 @@
 # Bench gate (CI)
 
 Every pull request runs the `bench-gate` job (`.github/workflows/bench-gate.yml`). The job
-executes the command a laptop executes, gates each suite against its baseline, and writes a
+runs the same command a laptop runs, gates each suite against its baseline, and writes a
 summary into the PR's checks page.
 
 ```
@@ -18,11 +18,20 @@ regression names the area that moved.
 
 ## What the job decides
 
-- **SLO breach blocks** — `error_rate > 0`, or `p95_ms` above the baseline's `thresholds.slo`.
-- **A relative regression above 10% blocks** — each metric has its own band in
-  `thresholds.relative_delta` (`p50_ms` 10%, `p95_ms`/`p99_ms` 25%); a delta above it is
-  `relative_breach`, is named in the summary, and fails the job. The boundary is inclusive:
-  exactly +10% passes, +10.1% fails. There is no advisory relative-delta path left.
+- **SLO breach blocks on every host** — `error_rate > 0`, or `p95_ms` above the baseline's
+  `thresholds.slo`. The SLO is an absolute ceiling, so a cross-host run cannot excuse it.
+- **A relative regression above the band blocks like-for-like.** Each metric has its own band
+  in `thresholds.relative_delta` (`p50_ms` 10%, `p95_ms`/`p99_ms` 25%); on the host that
+  recorded the baseline a delta above it is `relative_breach`, is named in the summary, and
+  fails the job. The boundary is inclusive: exactly +10% passes, +10.1% fails. On a run whose
+  seed, sample size or environment fingerprint differs from the baseline's, the same delta is
+  a named warning and the suite is judged by the SLO instead: a wall-clock band belongs to
+  the machine that recorded it, and comparing a laptop with a CI runner produced 3-10x
+  swings on an unchanged tree (#257). A run that measures `main`, `master`, `release/*` or an
+  unknown ref still fails closed on the mismatch, so the warning path cannot be reached by a
+  push to a release branch. A cross-host run reports the same number as a named `warnings`
+  entry, and the suite's verdict is the SLO's. The boundary is inclusive on the recording
+  host: exactly +10% passes, +10.1% fails.
 - **A flaky suite is measured three times.** If any scenario's repeat samples have a
   coefficient of variation above `0.35`, the gate reruns the suite twice more and compares
   the **median** of the three suite metrics with the baseline. The artifact records
@@ -51,16 +60,14 @@ regression names the area that moved.
   answer to "the gate could approve itself": the other two were diffing the base's baseline
   over the API and failing closed only when the pull request does not add the file.
 - **A provenance mismatch is a warning on the pull-request run.** The committed baselines
-  were recorded on a laptop, so a CI runner differs in Python patch version, CPU count and CPU
-  model. The job prints both environments, names the mismatched fields and passes, because the
-  alternative is a gate that is red on every PR the day it lands. **Green does not mean
-  same-host**: the absolute SLO still blocks, and the relative delta is measured against a
-  baseline from another machine, so read it as a smoke signal, not as a like-for-like
-  comparison. The rule is still *fail closed* on a run that measures `main`, `master`,
-  `release/*` or an unknown ref (unit-tested), but this workflow produces only the
-  pull-request run, so that branch exists for a future push-run gate rather than for the job
-  delivered here. Recording a CI baseline on `main` is a separate change; until it lands,
-  treat a green bench-gate as "SLO held, not the same hardware".
+  were recorded on a developer laptop, so a CI runner differs in Python patch version, CPU
+  count and CPU model. The job prints both environments, names the mismatched fields and
+  passes. **Green does not mean same-host**: the absolute SLO
+  still blocks, and the relative delta is measured against a baseline from another machine, so
+  read it as a smoke signal, not as a like-for-like comparison. The rule is *fail closed* on a
+  run that measures `main`, `master`, `release/*` or an unknown ref (unit-tested), but this
+  workflow produces only the pull-request run, so that branch exists for a future push-run
+  gate rather than for the job delivered here.
 - **The guard probes run in CI**: before any suite, three scenario processes try to read
   `/etc/passwd`, open a socket, and write into the repository; all three must be refused by
   `BenchGuardError`. `HOME` is replaced with a temp directory for the whole run, so the
@@ -113,8 +120,9 @@ scenarios and runs through its own `redteam` workflow. See
 1. Add `bench/scenarios/<suite>/<name>.json` with `format: daythread.bench.scenario.v1`,
    `name`, a `suite` that matches the directory, an optional `description`, a `seed` block,
    `steps` (each `{"tool": …, "args": …}`) and `expect.run_states`.
-2. The schema is strict: an unknown field at the scenario, seed, seed item, step or expect
-   level is refused by name, an unknown expected outcome is refused, and the number of
+2. The schema is strict: a baseline must name a 40-character `git.sha` and an `environment`
+   with `python`, `platform`, `cpu_count` and `cpu_model`; an unknown field at the scenario,
+   seed, seed item, step or expect level is refused by name, an unknown expected outcome is refused, and the number of
    outcomes must equal the number of steps. A fixture error fails before any scenario runs;
    it is never skipped.
 3. Run it: `python3 -m daythread --json bench --suite <suite> --repeat 1 --warmup 0`.
@@ -122,15 +130,37 @@ scenarios and runs through its own `redteam` workflow. See
 4. Commit the scenario. A new suite may land with a new baseline; an edit to an existing
    baseline's metrics or thresholds cannot ride in the same pull request (see above).
 
+## Recording provenance
+
+Every baseline carries the run that produced it: `environment` (`python`, `platform`,
+`cpu_count`, `cpu_model`), `git.sha`, `seed`, `repeat` and `warmup`. The nine checked-in
+baselines are one recording — identical `environment`, commit and sample across all nine,
+which `tests/test_bench_baselines.py` pins — taken on the developer laptop at `repeat 7`,
+`warmup 2`, `seed 0`.
+
+**The consequence, plainly:** the gate measures at the sample the baselines recorded (`7`), so
+on the recording laptop the provenance matches and the relative band can block. A CI runner
+still differs in Python patch version and CPU, so there the band is advisory and only the SLO
+blocks. Raising the sample to 20 would make p95 a true quantile (at 7 it is the largest
+sample), but that re-record moves the recorded `metrics`, which `bench_base.py` refuses as
+`baseline_changes`; it needs its own card after the freeze, landed on the recorded host with
+the new table.
+
+`--update-baseline` is the only rewriting path. It refuses without the explicit flag, on a
+dirty tree, on a loaded host, and when the run's provenance does not match the baseline's,
+and it rewrites only `metrics`.
+
 ## When a baseline update is allowed
 
-Never from CI. `--update-baseline` is refused when `--suite` is absent, when the tree is
-dirty, and when the host is loaded (`1`-minute load above `2.0`); the CI path never passes
-the flag at all. A baseline changes in its own pull request, with the measured table in the
-body (five runs), a second reviewer, and the reason for the move written down. That pull
-request is **red by design**: the gate fails any change under `bench/baselines/`, and it is
-landed on that written record, not on a green check — which is only possible because
-`bench-gate` is not a required check.
+Never from CI: the CI path never passes `--update-baseline`. `--update-baseline` is refused
+when `--suite` is absent, when the tree is dirty, and when the host is loaded (`1`-minute
+load above `2.0`). A baseline changes in its own pull request, with the measured table in the
+body, a second reviewer, and the reason for the move written down. That pull request is
+**red by design**: the gate fails any change under `bench/baselines/`'s metrics or thresholds,
+and it is landed on that written record, not on a green check — which is only possible because
+`bench-gate` is not a required check. Under the current freeze the `7 → 20` sample-size
+re-record does not land as an ordinary pull request at all; it is tracked as its own card and
+needs the recorded table and the runner's fingerprint in its description.
 
 ## Reproducing a CI failure locally
 
@@ -142,8 +172,12 @@ python3 -m daythread --json bench --suite memory --repeat 7 --warmup 2 --seed 0 
 ```
 
 The JSON is on stdout; the human warning is on stderr, so `2>/dev/null | jq .gate` gives the
-verdict. If the numbers differ wildly from CI, check the host load first — a busy machine
-produces tens-of-percent deltas that now block, which is why the gate reruns a flaky suite to
-three and uses the median. To see the gate fail on purpose, slow a scenario in a scratch copy
-(for example repeat its step a few thousand times) and rerun: the `p50_ms`/`p95_ms`
-`relative_delta` or `slo_breach` turns the job red.
+verdict. On the laptop that recorded the baseline the provenance matches and the relative
+band blocks; on any other host the bands print as warnings and only the SLO blocks, and the
+summary's `Provenance: warning` line says which. If
+the numbers differ wildly from CI, check the host load first — a busy machine produces
+tens-of-percent deltas, which is why the gate reruns a flaky suite to three and uses the
+median. To see the gate fail on purpose, rerun at the baseline's own sample
+(`--repeat 7 --warmup 2 --seed 0`) on the recording host and slow a scenario in a scratch
+copy (for example repeat its step a few thousand times): the `p50_ms`/`p95_ms`
+`relative_delta` turns the suite red.

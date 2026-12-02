@@ -2,13 +2,14 @@
 
 Runs the exact command a laptop runs (``python3 -m daythread --json bench --suite <suite>
 --repeat 7 --warmup 2 --seed 0 --baseline``), parses its JSON, renders the PR summary and
-decides the job's exit code: SLO breaches and relative deltas above the recorded band block,
-a missing baseline fails closed, and a baseline recorded on another machine is
-a named warning on a feature-branch run (a run on main/release/* still fails closed). The
-``branch`` argument is the ref being measured -- a PR head, or the branch a push landed on --
-so the same argument drives the missing-baseline rule. Three guard probes prove in the CI path
-that a scenario cannot reach the network, read outside its temp home, or write outside it,
-and ``HOME`` is replaced with a temp directory so the runner's real home is never read.
+decides the job's exit code: SLO breaches block on every host, a relative delta above the
+recorded band blocks on the host that recorded the baseline, a missing baseline fails closed,
+and a baseline recorded on another machine is a named warning on a feature-branch run (a run
+on main/release/* still fails closed). The ``branch`` argument is the ref being measured -- a
+PR head, or the branch a push landed on -- so the same argument drives the missing-baseline
+rule. Three guard probes prove in the CI path that a scenario cannot reach the network, read
+outside its temp home, or write outside it, and ``HOME`` is replaced with a temp directory so
+the runner's real home is never read.
 """
 from __future__ import annotations
 
@@ -28,6 +29,14 @@ if str(REPO_ROOT) not in sys.path:  # run from a checkout without any install
     sys.path.insert(0, str(REPO_ROOT))
 SUITES = ("memory", "retrieval", "runtime", "proactivity", "safety", "sync",
           "connectors", "brief")
+# Kept in step with daythread.bench.DEFAULT_REPEAT: this script runs from a bare checkout,
+# so it does not import the package at module import time. ``test_bench_gate`` pins the pair.
+# The gate measures at the sample size the checked-in baselines recorded (7). Raising it to
+# 20 would make p95 a true quantile, but it moves the recorded metrics and is therefore its
+# own data-only change, not this one.
+DEFAULT_REPEAT = 7
+DEFAULT_WARMUP = 2
+DEFAULT_SEED = 0
 PROBES = ("path", "socket", "write")
 REPRODUCE = ("python3 -m daythread --json bench --suite {suite}"
              " --repeat {repeat} --warmup {warmup} --seed {seed} --baseline")
@@ -60,7 +69,8 @@ def baseline_changes_failure(changed: List[str]) -> str:
     if not changed:
         return ""
     return ("the pull request changes {}: a baseline cannot approve itself; land a "
-            "baseline change on its own".format(", ".join(sorted(changed))))
+            "baseline change on its own data-only PR, with the recording host, command "
+            "and commit in the description".format(", ".join(sorted(changed))))
 
 
 def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
@@ -185,7 +195,8 @@ def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
     if slo:
         parts.append("slo (blocking) " + ", ".join(
             "{} {}".format(name, value) for name, value in sorted(slo.items())))
-    return "; ".join(parts) + " (relative delta and SLO both block)"
+    return "; ".join(parts) + (
+        " (relative delta blocks on the recording host, SLO blocks everywhere)")
 
 
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -408,9 +419,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run and gate the Daythread bench suites")
     parser.add_argument("--suite", action="append", choices=SUITES + ("all",),
                         help="repeatable; default every named suite")
-    parser.add_argument("--repeat", type=int, default=7)
-    parser.add_argument("--warmup", type=int, default=2)
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--repeat", type=int, default=DEFAULT_REPEAT)
+    parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--branch", default="",
                         help="the ref being measured (PR head, or the branch a push landed on)")
     parser.add_argument("--baseline-changes", default="",
