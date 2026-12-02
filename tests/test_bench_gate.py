@@ -38,7 +38,11 @@ class MalformedBaselineTest(unittest.TestCase):
         self.assertIn("relative_delta", text)
 
     def test_threshold_text_keeps_the_normal_case(self):
-        self.assertIn("relative_delta p50_ms 10%", bench_gate._threshold_text(BASELINE))
+        text = bench_gate._threshold_text(BASELINE)
+        self.assertIn("relative_delta p50_ms 10%", text)
+        self.assertIn("relative_delta blocks on a matching host, advisory across "
+                      "machines", text)
+        self.assertIn("SLO blocks on every host", text)
 
 
 class ProvenanceRuleTest(unittest.TestCase):
@@ -69,7 +73,7 @@ class ProvenanceRuleTest(unittest.TestCase):
         self.assertFalse(bench_gate.suite_passed(
             1, verdict, "daythread/141-bench-d", "",
             summary={"scenarios": [{"pass": True}]}),
-            "the gate block has no `blocking` key; checks must decide")
+            "an SLO check must decide even when the blocking list is empty")
         text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "repro", "",
                                        branch="daythread/141-bench-d",
                                        summary={"scenarios": [{"pass": True}]})
@@ -289,9 +293,30 @@ class GateDecisionTest(unittest.TestCase):
         self.assertIn("Verdict: **FAIL** (slo breach in p95_ms)", text)
         advisory = bench_gate.render_suite("memory", 0, _verdict(warnings=["p50_ms"]),
                                            BASELINE, "cmd")
-        self.assertIn("Verdict: **PASS** (advisory relative-delta in p50_ms)", advisory)
+        self.assertIn("Verdict: **PASS** (advisory relative-delta across machines in "
+                      "p50_ms)", advisory)
         self.assertIn("no baseline: the gate could not run",
                       bench_gate.render_suite("memory", 0, None, None, "cmd"))
+
+    def test_render_names_the_same_host_relative_breach_as_blocking(self):
+        verdict = _verdict(passed=False)
+        verdict["checks"][0]["verdict"] = "relative_delta"
+        verdict["blocking"] = ["p50_ms"]
+        text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "cmd")
+        self.assertIn("Verdict: **FAIL** (relative breach in p50_ms on a matching host)",
+                      text)
+        self.assertIn("relative_delta blocks on a matching host, advisory across "
+                      "machines", text)
+
+    def test_render_names_a_cross_host_breach_as_an_advisory(self):
+        verdict = _verdict(warnings=["p50_ms"])
+        verdict["mismatches"] = ["environment.cpu_count (run 4, baseline 16)"]
+        text = bench_gate.render_suite("memory", 0, verdict, BASELINE, "cmd",
+                                       branch="daythread/bench")
+        self.assertIn("Verdict: **PASS** (advisory relative-delta across machines in "
+                      "p50_ms)", text)
+        self.assertIn("Provenance: **warning**", text)
+        self.assertIn("SLO blocks on every host", text)
 
 
 class SummaryEscapingTest(unittest.TestCase):
@@ -336,7 +361,7 @@ class SummaryEscapingTest(unittest.TestCase):
     def test_warnings_and_mismatches_are_escaped_too(self):
         advisory = bench_gate.render_suite("memory", 0, _verdict(warnings=["p50|ms"]),
                                            BASELINE, "cmd")
-        self.assertIn("advisory relative-delta in p50\\|ms", advisory)
+        self.assertIn("advisory relative-delta across machines in p50\\|ms", advisory)
         verdict = self._verdict_with_metric("p50_ms")
         verdict["mismatches"] = ["host|name"]
         text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "cmd")

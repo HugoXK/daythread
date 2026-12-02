@@ -30,21 +30,23 @@ dt bench --suite memory --repeat 7 --warmup 2 --seed 0 --update-baseline   # rew
 
 The suites are `memory`, `retrieval`, `runtime`, `proactivity`, `safety`, `sync`,
 `connectors`, `brief` and the union `all`. `bench/baselines/<suite>.json` records the
-metrics, the per-metric relative bands (`thresholds.relative_delta`, blocking in the CI gate —
-see [`docs/BENCH.md`](BENCH.md)), the recording commit, and the parameters and environment
-fingerprint the numbers were measured under. The gate refuses a run whose `seed`, `repeat`, `warmup` or
-environment fingerprint differs, naming the field, so it never compares across regimes:
+metrics, the per-metric relative bands (`thresholds.relative_delta`, blocking on a matching host
+in the CI gate — see [`docs/BENCH.md`](BENCH.md)), the recording commit, and the parameters and environment
+fingerprint the numbers were measured under. A run whose `seed`, `repeat`, `warmup` or
+environment fingerprint differs is reported as a provenance warning, naming the field, and
+is not a failure by itself:
 
 ```
-error: baseline provenance mismatch: repeat (run 1, baseline 7), warmup (run 0, baseline 2)
+warning: baseline provenance warning: repeat (run 1, baseline 7), warmup (run 0, baseline 2)
 ```
 
 Every metric has its own relative band except `error_rate`, which is judged by the SLO
-only. A relative delta above the band and an absolute SLO breach both fail: the verdict
-carries the offending metrics in `gate.checks` and `gate.blocking`, and the CI gate names
-the decision `relative_breach` or `slo_breach`. `--update-baseline` requires the explicit
-flag and a clean work tree, and refuses a run whose provenance does not match the
-document. A missing baseline fails closed on a release branch and warns with exit 0 on a
+only. A relative delta above the band blocks only when the provenance matches; on a
+cross-host run it is an advisory in `gate.warnings`, while an absolute SLO breach always
+fails. The verdict carries the offending metrics in `gate.checks` and `gate.blocking`, and
+the CI gate names the decision `relative_breach`, `slo_breach` or
+`provenance_advisory`. `--update-baseline` requires the explicit flag and a clean work tree,
+and refuses a run whose provenance does not match the document. A missing baseline fails closed on a release branch and warns with exit 0 on a
 feature branch.
 
 ## Red-team corpus

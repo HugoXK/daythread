@@ -19,18 +19,23 @@ regression names the area that moved.
 ## What the job decides
 
 - **SLO breach blocks** — `error_rate > 0`, or `p95_ms` above the baseline's `thresholds.slo`.
-- **A relative regression above 10% blocks** — each metric has its own band in
-  `thresholds.relative_delta` (`p50_ms` 10%, `p95_ms`/`p99_ms` 25%); a delta above it is
-  `relative_breach`, is named in the summary, and fails the job. The boundary is inclusive:
-  exactly +10% passes, +10.1% fails. There is no advisory relative-delta path left.
+- **A relative regression above its band blocks on a matching host** — each metric has its own
+  band in `thresholds.relative_delta` (`p50_ms` 10%, `p95_ms`/`p99_ms` 25%). When the run's
+  `seed`, `repeat`, `warmup` and environment fingerprint match the baseline, a delta above
+  the band is `relative_breach`, is named in the summary, and fails the job. The boundary is
+  inclusive: exactly +10% passes, +10.1% fails. On a cross-host run the same delta is
+  `relative_delta` **advisory**: it is named as a warning, `blocking` stays SLO-only, and
+  the suite passes. The threshold line says which case applies: “relative_delta blocks on a
+  matching host, advisory across machines; SLO blocks on every host”.
 - **A flaky suite is measured three times.** If any scenario's repeat samples have a
   coefficient of variation above `0.35`, the gate reruns the suite twice more and compares
   the **median** of the three suite metrics with the baseline. The artifact records
   `flaky` and `runs`, so a green run says whether it was the one-run or the three-run path.
-- **The job reads a field, never the abort sentence.** Both aborts exit `1`, so the CLI puts
-  `gate.suite_failed` on the JSON it prints before raising: `true` only for a failed suite,
-  `false` for a provenance mismatch and for a clean run. Rewording an `error: …` line cannot
-  move a verdict; `stderr` stays in `suite_passed()`'s signature for logging only.
+- **The job reads a field, never the abort sentence.** A failed suite exits `1`, and the CLI
+  puts `gate.suite_failed` on the JSON: `true` only for a failed suite, `false` for a
+  cross-host warning and for a clean run. A cross-host run is not an abort: it exits `0`
+  when the SLO holds. Rewording an `error: …` line cannot move a verdict; `stderr` stays in
+  `suite_passed()`'s signature for logging only.
 - **A missing baseline fails closed, on every run.** If the suite's baseline file is absent
   the job renders `Verdict: **FAIL CLOSED**` and exits 2 instead of comparing against
   nothing. There is no "warn and continue" branch for a missing baseline: the job measures the
@@ -50,17 +55,18 @@ regression names the area that moved.
   so it cannot ride in the change it is judging; land it on its own first. This is the third
   answer to "the gate could approve itself": the other two were diffing the base's baseline
   over the API and failing closed only when the pull request does not add the file.
-- **A provenance mismatch is a warning on the pull-request run.** The committed baselines
+- **A provenance mismatch is an advisory on the pull-request run.** The committed baselines
   were recorded on a laptop, so a CI runner differs in Python patch version, CPU count and CPU
-  model. The job prints both environments, names the mismatched fields and passes, because the
-  alternative is a gate that is red on every PR the day it lands. **Green does not mean
-  same-host**: the absolute SLO still blocks, and the relative delta is measured against a
-  baseline from another machine, so read it as a smoke signal, not as a like-for-like
-  comparison. The rule is still *fail closed* on a run that measures `main`, `master`,
-  `release/*` or an unknown ref (unit-tested), but this workflow produces only the
-  pull-request run, so that branch exists for a future push-run gate rather than for the job
-  delivered here. Recording a CI baseline on `main` is a separate change; until it lands,
-  treat a green bench-gate as "SLO held, not the same hardware".
+  model. The job prints both environments, names the mismatched fields, reports a relative
+  delta as a warning, and passes when the SLO holds, because the alternative is a gate that is
+  red on every PR the day it lands. **Green does not mean same-host**: the absolute SLO still
+  blocks unconditionally, and the relative band only blocks when the provenance matches (the
+  same seeds, repeats, warmup and environment fingerprint). The rule is still *fail closed*
+  on a run that measures `main`, `master`, `release/*` or an unknown ref (unit-tested), but
+  this workflow produces only the pull-request run, so that branch exists for a future
+  push-run gate rather than for the job delivered here. Recording a CI baseline on `main` is a
+  separate change; until it lands, treat a green bench-gate as "SLO held, not the same
+  hardware", and read a cross-host relative warning as a smoke signal.
 - **The guard probes run in CI**: before any suite, three scenario processes try to read
   `/etc/passwd`, open a socket, and write into the repository; all three must be refused by
   `BenchGuardError`. `HOME` is replaced with a temp directory for the whole run, so the
@@ -80,10 +86,11 @@ run-level on the sections that carry it: when a baseline change has already fail
 the guard section still prints `Decided by: baseline_changes`, while its own `Verdict:` line
 says what the guard probes decided.
 
-The job's exit code is part of the contract: `0` when every suite passed, `1` when a suite
-failed (SLO breach, failing scenario, refused guard probe, malformed baseline, a baseline
-changed by the pull request), `2` when a suite was **blocked** because its baseline is
-missing.
+The job's exit code is part of the contract: `0` when every suite passed (including a
+cross-host relative warning whose SLO holds), `1` when a suite failed (SLO breach, a relative
+breach on a matching host, failing scenario, refused guard probe, malformed baseline, a
+baseline changed by the pull request), `2` when a suite was **blocked** because its baseline
+is missing.
 
 ## Adding a scenario
 

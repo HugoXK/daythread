@@ -101,11 +101,12 @@ def decide(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
            summary: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
     """Return ``(passed, decided_by)`` for one suite; the single place the precedence lives.
 
-    The CLI aborts with ``BenchError`` -- exit 1, message on stderr -- both for a provenance
-    mismatch and for a failed suite, so neither the exit status nor the message separates the
-    two. Its ``gate`` block carries ``checks`` but no ``blocking`` key, so an SLO breach is
-    read from ``checks[].verdict`` as well; reading only ``blocking`` let a provenance warning
-    mask a blocking breach. An explicit boolean ``suite_failed`` in that block wins over the
+    The CLI aborts with ``BenchError`` -- exit 1, message on stderr -- for a failed suite and
+    for a matching-host relative breach; a cross-host warning exits 0. Its ``gate`` block now
+    carries ``blocking`` as well as ``checks``; an SLO breach is still read from
+    ``checks[].verdict`` so a warning cannot mask a blocking breach, and an older payload
+    without ``blocking`` is judged from the checks rather than trusted blindly. An explicit
+    boolean ``suite_failed`` in that block wins over the
     structured inference (``scenarios[].pass`` in the JSON the CLI printed before it raised),
     so the CLI states the reason instead of the gate guessing it. ``decided_by`` names the
     signal that produced the verdict -- ``ok``, ``slo_breach``, ``suite_failed``,
@@ -185,7 +186,9 @@ def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
     if slo:
         parts.append("slo (blocking) " + ", ".join(
             "{} {}".format(name, value) for name, value in sorted(slo.items())))
-    return "; ".join(parts) + " (relative delta and SLO both block)"
+    return "; ".join(parts) + (
+        " (relative_delta blocks on a matching host, advisory across machines; "
+        "SLO blocks on every host)")
 
 
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -228,16 +231,22 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
                 if item["verdict"] == "slo_breach"]
     warnings = (verdict or {}).get("warnings") or []
     mismatches = (verdict or {}).get("mismatches") or []
+    relative_blocking = [escaped(item["metric"]) for item in checks
+                         if item["verdict"] == "relative_delta"
+                         and item["metric"] in ((verdict or {}).get("blocking") or [])]
     provenance_warns = bool(mismatches) and not is_release_branch(branch)
     passed, decided_by = decide(returncode, verdict, branch, summary=summary)
     if passed:
-        lines.append("Verdict: **PASS**" + (
-            " (advisory relative-delta in {})".format(
-                ", ".join(escaped(item) for item in warnings)) if warnings else ""))
+        advisory = ("advisory relative-delta across machines in {}".format(
+            ", ".join(escaped(item) for item in warnings)) if warnings else "")
+        lines.append("Verdict: **PASS**" + (" ({})".format(advisory) if advisory else ""))
     else:
         reasons = []
         if blocking:
             reasons.append("slo breach in {}".format(", ".join(blocking)))
+        if relative_blocking:
+            reasons.append("relative breach in {} on a matching host".format(
+                ", ".join(relative_blocking)))
         failed_scenarios = [escaped(item.get("name") or "?") for item in
                             (summary or {}).get("scenarios") or [] if not item.get("pass")]
         if failed_scenarios:

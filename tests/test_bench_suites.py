@@ -57,7 +57,7 @@ class SuiteSetTest(unittest.TestCase):
                 self.assertEqual(baseline["format"], bench.BASELINE_FORMAT)
                 self.assertEqual(baseline["repeat"], 7)
                 self.assertEqual(baseline["warmup"], 2)
-                self.assertIn("git", baseline)
+                self.assertEqual(set(baseline["metrics"]), set(bench.BASELINE_METRICS))
 
     def test_an_unknown_suite_names_the_accepted_values(self):
         with self.assertRaises(bench.BenchScenarioError) as ctx:
@@ -159,7 +159,19 @@ class BlockingRelativeTest(unittest.TestCase):
         over = bench.evaluate_baseline(self.summary, self.baseline)
         self.assertFalse(over["pass"])
         self.assertEqual(over["blocking"], ["p50_ms"])
-        self.assertIn("p50_ms", over["warnings"])
+        self.assertEqual(over["warnings"], [])
+
+    def test_a_cross_host_relative_breach_is_named_as_an_advisory(self):
+        other = dict(self.baseline["environment"], cpu_count=4, cpu_model="ci-xeon")
+        verdict = bench.evaluate_baseline(
+            dict(self.summary, environment=other), self.baseline)
+        self.assertTrue(verdict["pass"])
+        self.assertEqual(verdict["blocking"], [])
+        self.assertEqual(verdict["warnings"], ["p50_ms"])
+        self.assertIn("environment.cpu_count", " ".join(verdict["mismatches"]))
+        self.assertEqual(
+            bench_gate.decide(0, verdict, "daythread/49-bench"),
+            (True, "provenance_advisory"))
 
     def test_the_gate_names_a_relative_breach_as_its_own_signal(self):
         verdict = bench.evaluate_baseline(

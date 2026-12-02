@@ -2011,9 +2011,11 @@ def _bench(args: argparse.Namespace) -> None:
             if path.is_file():
                 verdict = bench.evaluate_baseline(summary, bench.load_baseline(args.suite))
                 summary["pass"] = bool(suite_pass and verdict["pass"])
-                # The gate decides from this boolean, never from the abort sentence: both
-                # aborts exit 1, so the field is the only structured difference.
+                # The gate decides from these fields, never from the abort sentence: a
+                # matching-host breach and a failed suite both exit 1, so the structured
+                # difference is what names the signal.
                 summary["gate"] = {"pass": verdict["pass"], "suite_failed": not suite_pass,
+                                   "blocking": verdict["blocking"],
                                    "warnings": verdict["warnings"],
                                    "mismatches": verdict["mismatches"],
                                    "checks": verdict["checks"]}
@@ -2039,14 +2041,14 @@ def _bench(args: argparse.Namespace) -> None:
             return
         if verdict is not None:
             if verdict["mismatches"]:
-                raise BenchError(
-                    "baseline provenance mismatch: {}".format(", ".join(verdict["mismatches"])))
+                print("baseline provenance warning: {}".format(
+                    ", ".join(verdict["mismatches"])), file=human)
             if verdict["blocking"]:
                 raise BenchError("baseline breach: {}".format(", ".join(verdict["blocking"])))
             if verdict["warnings"]:
-                print("baseline warning: relative delta above the band in {}".format(
-                    ", ".join(verdict["warnings"])), file=human)
-            else:
+                print("baseline warning: relative delta above the band in {} (cross-host; "
+                      "advisory)".format(", ".join(verdict["warnings"])), file=human)
+            elif not verdict["mismatches"]:
                 print("baseline: OK", file=human)
         if args.update_baseline:
             bench.update_baseline(args.suite, summary, explicit=True)

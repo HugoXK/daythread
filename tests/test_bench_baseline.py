@@ -87,9 +87,17 @@ class GateMathTest(unittest.TestCase):
                          "pass")
         over = bench.evaluate_baseline(_summary(p95=110.1), baseline)
         self.assertEqual(over["checks"][1]["verdict"], "relative_delta")
-        self.assertEqual(over["warnings"], ["p95_ms"])
+        self.assertEqual(over["warnings"], [])
         self.assertEqual(over["blocking"], ["p95_ms"])
         self.assertFalse(over["pass"])
+
+    def test_the_same_relative_breach_is_advisory_across_hosts(self):
+        other = dict(ENV, cpu_count=4, cpu_model="ci-xeon")
+        over = bench.evaluate_baseline(_summary(p95=130.0, environment=other), _baseline())
+        self.assertTrue(over["pass"])
+        self.assertEqual(over["blocking"], [])
+        self.assertEqual(over["warnings"], ["p95_ms"])
+        self.assertIn("environment.cpu_count", " ".join(over["mismatches"]))
 
     def test_slo_breach_blocks_within_relative_window(self):
         baseline = _baseline(thresholds={"relative_delta": dict(BANDS),
@@ -97,6 +105,17 @@ class GateMathTest(unittest.TestCase):
         verdict = bench.evaluate_baseline(_summary(p95=105.0), baseline)
         self.assertFalse(verdict["pass"])
         self.assertEqual(verdict["blocking"], ["p95_ms"])
+
+    def test_slo_breach_still_blocks_across_hosts(self):
+        baseline = _baseline(thresholds={"relative_delta": dict(BANDS),
+                                         "slo": {"p95_ms": 104.0}})
+        other = dict(ENV, cpu_count=4, cpu_model="ci-xeon")
+        verdict = bench.evaluate_baseline(
+            _summary(p95=105.0, environment=other), baseline)
+        self.assertFalse(verdict["pass"])
+        self.assertEqual(verdict["blocking"], ["p95_ms"])
+        self.assertEqual(verdict["warnings"], [])
+        self.assertEqual(verdict["checks"][1]["verdict"], "slo_breach")
 
     def test_missing_band_fails_closed_and_names_the_metric(self):
         bands = dict(BANDS)
@@ -111,13 +130,14 @@ class GateMathTest(unittest.TestCase):
                 bench.load_baseline("memory", root=repo)
         self.assertIn("thresholds.relative_delta.p95_ms", str(ctx.exception))
 
-    def test_provenance_mismatch_is_named_and_blocks(self):
+    def test_provenance_mismatch_is_named_but_only_warns(self):
         cases = (("seed", 7, "seed"), ("repeat", 3, "repeat"),
                  ("environment", dict(ENV, cpu_count=8), "environment.cpu_count"),
                  ("environment", dict(ENV, cpu_model="other-cpu"), "environment.cpu_model"))
         for key, wrong, field in cases:
             verdict = bench.evaluate_baseline(_summary(**{key: wrong}), _baseline())
-            self.assertFalse(verdict["pass"], key)
+            self.assertTrue(verdict["pass"], key)
+            self.assertEqual(verdict["blocking"], [], key)
             self.assertIn(field, " ".join(verdict["mismatches"]), key)
 
 
@@ -380,8 +400,9 @@ class CliContractTest(unittest.TestCase):
         self.assertEqual(code, 0)
         doc = json.loads(out)
         self.assertTrue(doc["pass"])
-        self.assertEqual(doc["gate"], {"pass": True, "suite_failed": False, "warnings": [],
-                                       "mismatches": [], "checks": doc["gate"]["checks"]})
+        self.assertEqual(doc["gate"], {"pass": True, "suite_failed": False, "blocking": [],
+                                       "warnings": [], "mismatches": [],
+                                       "checks": doc["gate"]["checks"]})
         self.assertIn("baseline: OK", err)
 
     def test_a_failed_suite_sets_the_field_and_pins_the_abort_sentence(self):
@@ -401,9 +422,10 @@ class CliContractTest(unittest.TestCase):
         self.assertEqual(err.strip().splitlines()[-1], "error: bench suite failed: broken")
         self.assertIs(json.loads(out)["gate"]["suite_failed"], True)
 
-    def test_a_provenance_abort_sets_the_field_false(self):
-        # The other abort exits 1 too; the field is what separates the two, so it must be
-        # False here even though the run failed.
+    def test_a_provenance_mismatch_is_a_warning_not_an_abort(self):
+        # A cross-host run is not a failure: the relative band is advisory there and only
+        # the SLO blocks. The gate still sees the mismatch, so a release-branch run can
+        # fail closed on it.
         baseline = _baseline(environment=dict(ENV, python="3.11.0"))
         passing = _summary(scenarios=[{"name": "ok", "pass": True}])
         with tempfile.TemporaryDirectory() as home:
@@ -414,9 +436,31 @@ class CliContractTest(unittest.TestCase):
                     mock.patch("daythread.cli.bench.load_baseline", return_value=baseline):
                 code, out, err = run_cli(["--home", home, "--json", "bench",
                                           "--suite", "memory", "--baseline"])
-        self.assertEqual(code, 1)
-        self.assertIn("baseline provenance mismatch", err)
-        self.assertIs(json.loads(out)["gate"]["suite_failed"], False)
+        self.assertEqual(code, 0)
+        self.assertIn("baseline provenance warning", err)
+        doc = json.loads(out)
+        self.assertIs(doc["gate"]["suite_failed"], False)
+        self.assertTrue(doc["gate"]["pass"])
+        self.assertTrue(doc["gate"]["mismatches"])
+
+    def test_a_cross_host_relative_breach_warns_and_exits_zero(self):
+        baseline = _baseline()
+        over = _summary(p50=160.0, environment=dict(ENV, cpu_count=4, cpu_model="ci-xeon"))
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "memory.json"
+            path.write_text(json.dumps(baseline), encoding="utf-8")
+            with mock.patch("daythread.cli.bench.run_bench", return_value=over), \
+                    mock.patch("daythread.cli.bench._baseline_path", return_value=path), \
+                    mock.patch("daythread.cli.bench.load_baseline", return_value=baseline):
+                code, out, err = run_cli(["--home", home, "--json", "bench",
+                                          "--suite", "memory", "--baseline"])
+        doc = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertTrue(doc["pass"])
+        self.assertTrue(doc["gate"]["pass"])
+        self.assertEqual(doc["gate"]["warnings"], ["p50_ms"])
+        self.assertIn("baseline provenance warning", err)
+        self.assertIn("cross-host; advisory", err)
 
     def test_relative_delta_blocks_in_the_document(self):
         with tempfile.TemporaryDirectory() as home:
@@ -431,7 +475,7 @@ class CliContractTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(doc["pass"])
         self.assertFalse(doc["gate"]["pass"])
-        self.assertEqual(doc["gate"]["warnings"], ["p50_ms"])
+        self.assertEqual(doc["gate"]["warnings"], [])
         self.assertEqual(doc["gate"]["checks"][0]["delta"], 0.2)
         self.assertIn("baseline breach: p50_ms", err)
 
