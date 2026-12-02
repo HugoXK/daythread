@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import errors, mcp_server, scheduler, server, ui, webhook
+from daythread import crypto, errors, mcp_server, scheduler, server, ui, webhook
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
@@ -322,6 +322,7 @@ class HttpProblemTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assert_problem(self.request_full("GET", path), 404, "not_found")
 
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_every_webhook_error_branch_speaks_problem_json(self):
         import http.client
 
