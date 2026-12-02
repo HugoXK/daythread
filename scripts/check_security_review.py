@@ -27,6 +27,7 @@ CRITICAL = (
     "daythread/webhook.py", "daythread/migrations.py", "scripts/release.py",
 )
 WAIVER = re.compile(r"Waiver:[^\n]*owner=\S+[^\n]*\bexpiry=\d{4}-\d{2}-\d{2}\b")
+FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 # Answers that still carry the template's fill-me-in text are not answers.
 PLACEHOLDERS = (
     "…", "...", "<base sha>", "<name>", "<40-hex", "<issue", "b__",
@@ -48,16 +49,33 @@ def requires_checklist(files: Iterable[str], labels: Iterable[str]) -> bool:
 
 
 def section(body: str) -> Optional[str]:
-    lines = body.splitlines()
-    for index, line in enumerate(lines):
-        if line.strip().startswith(SECTION):
-            tail = []
-            for later in lines[index + 1:]:
-                if later.startswith("## "):
-                    break
-                tail.append(later)
-            return "\n".join(tail)
-    return None
+    """Return the checklist section, ignoring ``## ...`` inside code fences."""
+    started = False
+    fence = None
+    tail = []
+    for line in body.splitlines():
+        marker = FENCE.match(line)
+        if marker:
+            marker = marker.group(1)
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence):
+                fence = None
+            if started:
+                tail.append(line)
+            continue
+        if fence is not None:
+            if started:
+                tail.append(line)
+            continue
+        if not started:
+            if line.strip().startswith(SECTION):
+                started = True
+            continue
+        if line.startswith("## "):
+            break
+        tail.append(line)
+    return "\n".join(tail) if started else None
 
 
 def answer_of(tail: str) -> str:
@@ -75,12 +93,17 @@ def is_placeholder(answer: str) -> bool:
 
 
 def waiver_problem(body: str) -> Optional[str]:
+    """Every ``Waiver:`` line must name an owner and an expiry; one good line
+    does not excuse a bare one."""
     found = section(body) or ""
-    if "Waiver:" in found and not WAIVER.search(found):
-        return (
-            "waiver without owner and expiry "
-            "(expected: Waiver: owner=<name> expiry=YYYY-MM-DD)"
-        )
+    for line in found.splitlines():
+        if "Waiver:" in line and not WAIVER.search(line):
+            return (
+                "waiver without owner and expiry: {} "
+                "(expected: Waiver: owner=<name> expiry=YYYY-MM-DD)".format(
+                    line.strip()
+                )
+            )
     return None
 
 

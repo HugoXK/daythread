@@ -97,6 +97,29 @@ class ChecklistTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("waiver", problems[0])
 
+    def test_fenced_heading_does_not_end_section(self):
+        body = FULL.replace(
+            "- [x] Boundary: B3",
+            "- [x] Boundary: B3\n\n```text\n## Not a section heading\n```",
+        )
+        self.assertEqual(checker.check(body, ["daythread/policy.py"], []), [])
+
+    def test_fenced_section_heading_is_not_the_section(self):
+        body = "```\n## Security review checklist\n- [x] Boundary: B3\n```\n"
+        problems = checker.check(body, ["daythread/policy.py"], [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("missing section", problems[0])
+
+    def test_every_waiver_line_needs_owner_and_expiry(self):
+        body = FULL.replace(
+            "- [x] Residual risk: none",
+            "- [x] Residual risk: Waiver: owner=Security expiry=2027-03-01\n"
+            "  also Waiver: alice",
+        )
+        problems = checker.check(body, [], ["risk:T3"])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("waiver", problems[0])
+
     def test_valid_waiver_passes(self):
         body = FULL.replace(
             "- [x] Residual risk: none",
