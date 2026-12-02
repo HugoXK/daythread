@@ -41,11 +41,12 @@ written.
 | GET | `/v1/today?evening=1` | brief |
 | GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`) |
 | GET/DELETE | `/v1/facts/{id}` | get/tombstone |
-| GET/POST | `/v1/runs` | list/propose (`taint`, `force_approval`, `Idempotency-Key`) |
-| GET | `/v1/runs/{id}` | run + steps |
+| GET/POST | `/v1/runs` | list/propose (`taint`, `force_approval`, `Idempotency-Key`); `stale=1` lists runs with an expired lease |
+| GET | `/v1/runs/{id}` | run + steps, including `lease_owner`, `lease_until`, `fencing_token`, `recovered` |
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |
 | GET | `/v1/runs/{id}/receipt` | JSON receipt (CLI `--json` source) + `verified` boolean |
 | POST | `/v1/runs/{id}/approve\|reject\|undo\|resume\|cancel` | run actions |
+| POST | `/v1/runs/{id}/recover` | take over a run whose lease expired; returns `{recovered, run}` |
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |
 | GET | `/v1/connectors` | connector status |

@@ -276,6 +276,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     runs = sub.add_parser("runs", help="list recent runs")
     runs.add_argument("--limit", type=int, default=20)
+    runs.add_argument(
+        "--stale",
+        action="store_true",
+        help="only runs whose lease expired (crashed or unreachable executors)",
+    )
+
+    run = sub.add_parser("run", help="inspect or recover a run's lease")
+    run_sub = run.add_subparsers(dest="run_cmd", required=True)
+    run_show = run_sub.add_parser("show", help="show a run and its ledger steps")
+    run_show.add_argument("run_id")
+    run_recover = run_sub.add_parser(
+        "recover", help="take over runs whose lease expired"
+    )
+    run_recover.add_argument("run_id", nargs="?")
+    run_recover.add_argument(
+        "--dry-run", action="store_true", help="report what would be recovered"
+    )
 
     show = sub.add_parser("show", help="show a run and its ledger steps")
     show.add_argument("run_id")
@@ -660,6 +677,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         # `dt db ...` reports on the database and must not create or migrate it.
         if args.cmd != "db":
             init_db(conn)
+            if args.cmd in ("serve", "ui", "daemon"):
+                # A crashed executor leaves runs "running" with an expired
+                # lease; take them over before accepting new work so the state
+                # is honest and the runs are resumable (#63).
+                recovered = runtime.recover_stale_runs(conn)
+                if recovered:
+                    print(
+                        "recovered {} stale run(s)".format(len(recovered)),
+                        file=sys.stderr,
+                    )
         with net.bind(conn):
             _dispatch(args, conn, home, db_path)
         exit_code = getattr(args, "exit_code", 0)
@@ -746,18 +773,23 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         )
         _print_run(run, args.as_json)
     elif cmd == "runs":
-        runs = runtime.list_runs(conn, limit=args.limit)
+        runs = runtime.stale_runs(conn) if args.stale else runtime.list_runs(conn, limit=args.limit)
         if args.as_json:
             _print_json(runs)
         else:
             if not runs:
-                print("no runs yet")
+                print("no stale runs" if args.stale else "no runs yet")
             for run in runs:
-                print(
-                    "{}  {:<18} {:<10} risk={:<11} {}".format(
-                        run["id"][:8], run["state"], run["tool"], run["risk"], run["intent"]
-                    )
+                line = "{}  {:<18} {:<10} risk={:<11} {}".format(
+                    run["id"][:8], run["state"], run["tool"], run["risk"], run["intent"]
                 )
+                if args.stale:
+                    line += "  owner={} lease_until={}".format(
+                        run.get("lease_owner") or "-", run.get("lease_until") or "-"
+                    )
+                print(line)
+    elif cmd == "run":
+        _run_lease_command(args, conn)
     elif cmd == "show":
         _print_run(runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True)
     elif cmd == "approve":
@@ -2563,6 +2595,44 @@ def _parse_kv(values: List[str]) -> Dict[str, str]:
     return parsed
 
 
+def _run_lease_command(args: argparse.Namespace, conn) -> None:
+    if args.run_cmd == "show":
+        _print_run(
+            runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True
+        )
+        return
+    recovered = runtime.recover_stale_runs(
+        conn, run_id=args.run_id, dry_run=args.dry_run
+    )
+    if args.as_json:
+        _print_json(recovered)
+        return
+    if not recovered:
+        if args.run_id:
+            run = runtime.get_run(conn, args.run_id)
+            print("run {} is {}; nothing to recover".format(args.run_id, run["state"]))
+        else:
+            print("no stale runs")
+        return
+    for item in recovered:
+        if args.dry_run:
+            print(
+                "{}  would recover  needs_review={}".format(
+                    item["id"][:8], str(item["needs_review"]).lower()
+                )
+            )
+        else:
+            print(
+                "{}  {}  needs_review={}".format(
+                    item["id"][:8], item["state"], str(item["needs_review"]).lower()
+                )
+            )
+    if not args.dry_run:
+        for item in recovered:
+            if item["state"] == "paused":
+                print("next: dt resume {}".format(item["id"]))
+
+
 def _print_run(
     run: Dict[str, Any],
     as_json: bool,
@@ -2578,6 +2648,15 @@ def _print_run(
         )
     )
     print("  intent: {}".format(run["intent"]))
+    print(
+        "  lease:  owner={} until={} fencing_token={}".format(
+            run.get("lease_owner") or "-",
+            run.get("lease_until") or "-",
+            int(run.get("fencing_token") or 0),
+        )
+    )
+    if run.get("recovered"):
+        print("  recovered: lease expired; the recovery sweep took the run over")
     if run.get("taint") == "untrusted":
         print("  taint:  untrusted (write/external steps require approval)")
     plan_steps = (run.get("plan") or {}).get("steps", [])

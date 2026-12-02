@@ -17,8 +17,13 @@ from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from . import breakers, obs, planner, policy, sandbox
-from .db import canonical, get_setting, json_load, row_to_dict, utc_now
-from .errors import LeaseLostError, UncertainOutcomeError
+from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
+from .errors import (
+    FencingRejectedError,
+    LeaseLostError,
+    RunConflictError,
+    UncertainOutcomeError,
+)
 from .ledger import append_step, get_steps, verify_run
 from .tools import ToolContext, ToolResult, apply_undo, get_tool
 
@@ -28,70 +33,271 @@ RISK_ORDER = planner.RISK_ORDER
 # blocking the run for minutes.
 RETRY_SLEEP_CEILING_SECONDS = 5.0
 FINAL_STATES = ("completed", "failed", "rejected", "denied", "undone", "cancelled", "undo_failed")
+# A claim that races another writer is retried a bounded number of times with
+# exponential backoff; after that the caller gets a typed conflict, never a
+# spin on "database is locked".
+LOCK_RETRY_ATTEMPTS = 4
+LOCK_RETRY_BASE_SECONDS = 0.05
+LEASE_MIN_SECONDS = 5
+RECOVERED_PREFIX = "needs_review: "
 
 
-def _update_state(conn: sqlite3.Connection, run_id: str, state: str, error: Optional[str] = None) -> None:
+def _update_state(
+    conn: sqlite3.Connection,
+    run_id: str,
+    state: str,
+    error: Optional[str] = None,
+    fencing_token: Optional[int] = None,
+) -> None:
+    now = utc_now()
     if error is None:
-        conn.execute(
-            "UPDATE runs SET state = ?, updated_at = ? WHERE id = ?",
-            (state, utc_now(), run_id),
-        )
+        sql = "UPDATE runs SET state = ?, updated_at = ? WHERE id = ?"
+        values: List[Any] = [state, now, run_id]
     else:
-        conn.execute(
-            "UPDATE runs SET state = ?, error = ?, updated_at = ? WHERE id = ?",
-            (state, error, utc_now(), run_id),
-        )
+        sql = "UPDATE runs SET state = ?, error = ?, updated_at = ? WHERE id = ?"
+        values = [state, error, now, run_id]
+    if fencing_token is not None:
+        sql += " AND fencing_token = ?"
+        values.append(int(fencing_token))
+    cursor = conn.execute(sql, tuple(values))
     if state in FINAL_STATES:
         conn.execute(
             "UPDATE runs SET lease_owner = NULL, lease_until = NULL WHERE id = ?",
             (run_id,),
         )
-    conn.commit()
+    if fencing_token is None:
+        conn.commit()
+    else:
+        _commit_fenced(
+            cursor, conn, run_id, int(fencing_token), "state {}".format(state)
+        )
 
 
 def _lease_owner() -> str:
     return "{}:{}".format(os.getpid(), uuid4().hex[:8])
 
 
+def _lease_seconds(conn: sqlite3.Connection) -> int:
+    raw = get_setting(conn, "runtime.lease_seconds", "60") or 60
+    try:
+        seconds = int(float(raw))
+    except (TypeError, ValueError):
+        seconds = 60
+    return max(seconds, LEASE_MIN_SECONDS)
+
+
 def _lease_until(conn: sqlite3.Connection) -> str:
-    seconds = int(get_setting(conn, "runtime.lease_seconds", "60") or 60)
-    return (datetime.now(timezone.utc) + timedelta(seconds=max(seconds, 5))).replace(
+    return (datetime.now(timezone.utc) + timedelta(seconds=_lease_seconds(conn))).replace(
         microsecond=0
     ).isoformat()
 
 
-def _claim_run(conn: sqlite3.Connection, run_id: str, owner: str) -> bool:
+def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def _write_with_retry(
+    conn: sqlite3.Connection, action: Callable[[], Any], what: str
+) -> Any:
+    """Run a write that may race another process for the database lock.
+
+    The claim is retried a bounded number of times with exponential backoff;
+    after that the caller sees :class:`RunConflictError` instead of a spin or a
+    bare ``sqlite3.OperationalError``.
+    """
+    delay = LOCK_RETRY_BASE_SECONDS
+    last: Optional[sqlite3.OperationalError] = None
+    for attempt in range(1, LOCK_RETRY_ATTEMPTS + 1):
+        try:
+            return action()
+        except sqlite3.OperationalError as exc:
+            if not _is_lock_error(exc):
+                raise
+            last = exc
+            if attempt == LOCK_RETRY_ATTEMPTS:
+                break
+            # A failed write can leave an uncommitted transaction open; undo it
+            # so the retry applies the action exactly once, not on top of the
+            # half-open attempt.
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+            time.sleep(delay)
+            delay = min(delay * 2, 0.8)
+    raise RunConflictError(
+        "{} was blocked by another writer after {} attempts: {}".format(
+            what, LOCK_RETRY_ATTEMPTS, last
+        )
+    )
+
+
+def _claim_run(conn: sqlite3.Connection, run_id: str, owner: str) -> Optional[int]:
+    """Take the run's lease and return the new fencing token, or ``None``.
+
+    The token is incremented by the same conditional UPDATE that takes the
+    lease, so a takeover invalidates every write the previous owner had in
+    flight: a write is accepted only while the run still carries its token.
+    """
     now = utc_now()
     until = _lease_until(conn)
-    cursor = conn.execute(
-        """
-        UPDATE runs
-        SET state = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
-        WHERE id = ? AND state IN ('approved', 'running')
-          AND (lease_owner IS NULL OR lease_owner = ? OR lease_until IS NULL OR lease_until < ?)
-        """,
-        (owner, until, now, run_id, owner, now),
-    )
-    conn.commit()
-    return cursor.rowcount == 1
 
+    def claim() -> sqlite3.Cursor:
+        cursor = conn.execute(
+            """
+            UPDATE runs
+            SET state = 'running', lease_owner = ?, lease_until = ?,
+                fencing_token = fencing_token + 1, updated_at = ?
+            WHERE id = ? AND state IN ('approved', 'running')
+              AND (lease_owner IS NULL OR lease_owner = ? OR lease_until IS NULL OR lease_until < ?)
+            """,
+            (owner, until, now, run_id, owner, now),
+        )
+        conn.commit()
+        return cursor
 
-def _heartbeat(conn: sqlite3.Connection, run_id: str, owner: str) -> None:
-    cursor = conn.execute(
-        "UPDATE runs SET lease_until = ? WHERE id = ? AND lease_owner = ?",
-        (_lease_until(conn), run_id, owner),
-    )
-    conn.commit()
+    cursor = _write_with_retry(conn, claim, "claiming run {}".format(run_id))
     if cursor.rowcount != 1:
-        raise LeaseLostError("run lease lost for {}".format(run_id))
-
-
-def _release_lease(conn: sqlite3.Connection, run_id: str) -> None:
-    conn.execute(
-        "UPDATE runs SET lease_owner = NULL, lease_until = NULL WHERE id = ?",
-        (run_id,),
+        return None
+    row = conn.execute(
+        "SELECT fencing_token, trace_id FROM runs WHERE id = ?", (run_id,)
+    ).fetchone()
+    token = int(row["fencing_token"])
+    append_step(
+        conn,
+        run_id,
+        "lease.claimed",
+        {"owner": owner, "lease_until": until, "fencing_token": token},
+        fencing_token=token,
     )
+    obs.incr(conn, "runtime.lease_claims")
+    obs.audit(
+        conn,
+        "run.claimed",
+        actor="agent",
+        target=run_id,
+        detail={"owner": owner, "lease_until": until, "fencing_token": token},
+        trace_id=row["trace_id"],
+    )
+    return token
+
+
+def _beat(conn: sqlite3.Connection, sql: str, params: tuple) -> sqlite3.Cursor:
+    cursor = conn.execute(sql, params)
     conn.commit()
+    return cursor
+
+
+def _heartbeat(
+    conn: sqlite3.Connection,
+    run_id: str,
+    owner: str,
+    fencing_token: Optional[int] = None,
+) -> None:
+    """Renew the lease; a failed renewal raises before the next step runs."""
+    until = _lease_until(conn)
+    if fencing_token is None:
+        sql = "UPDATE runs SET lease_until = ? WHERE id = ? AND lease_owner = ?"
+        params: tuple = (until, run_id, owner)
+    else:
+        sql = (
+            "UPDATE runs SET lease_until = ? WHERE id = ? AND lease_owner = ? "
+            "AND fencing_token = ?"
+        )
+        params = (until, run_id, owner, int(fencing_token))
+    try:
+        cursor = _write_with_retry(
+            conn,
+            lambda: _beat(conn, sql, params),
+            "renewing the lease for {}".format(run_id),
+        )
+    except RunConflictError as exc:
+        raise LeaseLostError(
+            "run lease for {} could not be renewed: {}".format(run_id, exc)
+        ) from exc
+    if cursor.rowcount != 1:
+        with contextlib.suppress(sqlite3.Error):
+            obs.incr(conn, "runtime.lease_lost")
+            obs.audit(
+                conn,
+                "run.lease_lost",
+                actor="agent",
+                target=run_id,
+                detail={"owner": owner, "fencing_token": fencing_token},
+            )
+        raise LeaseLostError("run lease lost for {}".format(run_id))
+    obs.incr(conn, "runtime.lease_renewals")
+
+
+def _release_lease(
+    conn: sqlite3.Connection, run_id: str, fencing_token: Optional[int] = None
+) -> None:
+    if fencing_token is None:
+        conn.execute(
+            "UPDATE runs SET lease_owner = NULL, lease_until = NULL WHERE id = ?",
+            (run_id,),
+        )
+    else:
+        cursor = conn.execute(
+            "UPDATE runs SET lease_owner = NULL, lease_until = NULL "
+            "WHERE id = ? AND fencing_token = ?",
+            (run_id, int(fencing_token)),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            _note_fencing_rejection(conn, run_id, int(fencing_token))
+            raise FencingRejectedError(
+                "run {} refused to release a lease held under stale fencing token {}".format(
+                    run_id, fencing_token
+                )
+            )
+    conn.commit()
+
+
+def _note_fencing_rejection(
+    conn: sqlite3.Connection, run_id: str, fencing_token: int
+) -> None:
+    """Count a rejected stale write without masking the rejection itself."""
+    with contextlib.suppress(sqlite3.Error):
+        obs.incr(conn, "runtime.fencing_rejections")
+    obs.get_logger().warning(
+        "run %s rejected stale fencing token %s", run_id, fencing_token
+    )
+
+
+def _require_fence(conn: sqlite3.Connection, run_id: str, fencing_token: int) -> None:
+    row = conn.execute(
+        "SELECT fencing_token FROM runs WHERE id = ?", (run_id,)
+    ).fetchone()
+    if row is None:
+        raise KeyError("run not found: {}".format(run_id))
+    current = int(row["fencing_token"])
+    if current != int(fencing_token):
+        _note_fencing_rejection(conn, run_id, fencing_token)
+        raise FencingRejectedError(
+            "run {} rejected stale fencing token {} (current {})".format(
+                run_id, fencing_token, current
+            )
+        )
+
+
+def _commit_fenced(
+    cursor: sqlite3.Cursor,
+    conn: sqlite3.Connection,
+    run_id: str,
+    fencing_token: int,
+    what: str,
+) -> None:
+    """Commit a conditional write, or reject it and undo only that statement."""
+    if cursor.rowcount == 1:
+        conn.commit()
+        return
+    conn.rollback()
+    _note_fencing_rejection(conn, run_id, fencing_token)
+    raise FencingRejectedError(
+        "run {} refused a {} from stale fencing token {}".format(
+            run_id, what, fencing_token
+        )
+    )
 
 
 def _db_file(conn: sqlite3.Connection) -> Optional[str]:
@@ -201,12 +407,22 @@ def _run_with_timeout(fn, ctx, args, timeout: float):
         signal.signal(signal.SIGALRM, previous)
 
 
-def _update_checkpoint(conn: sqlite3.Connection, run_id: str, checkpoint: Dict[str, Any]) -> None:
-    conn.execute(
-        "UPDATE runs SET checkpoint = ?, updated_at = ? WHERE id = ?",
-        (canonical(checkpoint), utc_now(), run_id),
-    )
-    conn.commit()
+def _update_checkpoint(
+    conn: sqlite3.Connection,
+    run_id: str,
+    checkpoint: Dict[str, Any],
+    fencing_token: Optional[int] = None,
+) -> None:
+    sql = "UPDATE runs SET checkpoint = ?, updated_at = ? WHERE id = ?"
+    params: tuple = (canonical(checkpoint), utc_now(), run_id)
+    if fencing_token is not None:
+        sql += " AND fencing_token = ?"
+        params += (int(fencing_token),)
+    cursor = conn.execute(sql, params)
+    if fencing_token is None:
+        conn.commit()
+        return
+    _commit_fenced(cursor, conn, run_id, fencing_token, "checkpoint write")
 
 
 def _default_budget(conn: sqlite3.Connection, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -474,6 +690,27 @@ def list_runs(conn: sqlite3.Connection, limit: int = 20, offset: int = 0) -> Lis
     return runs
 
 
+def stale_runs(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Runs in ``running`` whose lease has expired (or was never written)."""
+    rows = conn.execute(
+        """
+        SELECT * FROM runs
+        WHERE state = 'running' AND (lease_until IS NULL OR lease_until < ?)
+        ORDER BY updated_at ASC
+        """,
+        (utc_now(),),
+    ).fetchall()
+    runs = []
+    for row in rows:
+        run = row_to_dict(row)
+        run["args"] = json_load(run["args"])
+        run["plan"] = json_load(run["plan"]) if run.get("plan") else None
+        run["budget"] = json_load(run.get("budget") or "{}")
+        run["checkpoint"] = json_load(run.get("checkpoint") or "{}")
+        runs.append(run)
+    return runs
+
+
 def pending_runs(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     rows = conn.execute(
         "SELECT * FROM runs WHERE state = 'pending_approval' ORDER BY created_at ASC"
@@ -524,61 +761,147 @@ def execute_run(
     if run["state"] not in ("approved", "running"):
         raise ValueError("run {} is {}, not executable".format(run_id, run["state"]))
     owner = _lease_owner()
-    if not _claim_run(conn, run_id, owner):
+    fencing_token = _claim_run(conn, run_id, owner)
+    if fencing_token is None:
         raise ValueError("run {} is locked by another executor".format(run_id))
     steps = planner.toposort(run["plan"]["steps"])
     single = len(steps) == 1
     if not single:
-        append_step(conn, run_id, "plan.started", {"steps": [step["id"] for step in steps]})
+        append_step(
+            conn,
+            run_id,
+            "plan.started",
+            {"steps": [step["id"] for step in steps]},
+            fencing_token=fencing_token,
+        )
 
     checkpoint = run["checkpoint"] or {"completed": []}
     completed = set(checkpoint.get("completed", []))
     budget = run["budget"] or _default_budget(conn)
+    db_file = _db_file(conn)
+    keeper: Optional[_LeaseKeeper] = None
+    if db_file:
+        keeper = _LeaseKeeper(
+            connect_factory or (lambda: connect(Path(db_file))),
+            run_id,
+            owner,
+            fencing_token,
+            interval=max(_lease_seconds(conn) / 3.0, 0.5),
+        ).start()
+    try:
+        for step in steps:
+            if keeper is not None:
+                keeper.check()
+            if step["id"] in completed:
+                continue
+            if not set(step["depends_on"]).issubset(completed):
+                return _fail_run(
+                    conn,
+                    run_id,
+                    "dependency not satisfied for {}".format(step["id"]),
+                    fencing_token=fencing_token,
+                )
+            if len(completed) >= int(budget["max_steps"]):
+                return _fail_run(
+                    conn,
+                    run_id,
+                    "max_steps budget exceeded",
+                    fencing_token=fencing_token,
+                )
+            if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
+                return _fail_run(
+                    conn,
+                    run_id,
+                    "max_seconds budget exceeded",
+                    fencing_token=fencing_token,
+                )
+            if get_run(conn, run_id)["state"] == "cancelled":
+                append_step(
+                    conn,
+                    run_id,
+                    "cancelled",
+                    {"reason": "between steps"},
+                    fencing_token=fencing_token,
+                )
+                _release_lease(conn, run_id, fencing_token)
+                return get_run(conn, run_id)
+            try:
+                _execute_step(
+                    conn,
+                    home,
+                    run,
+                    step,
+                    single,
+                    budget,
+                    connect_factory=connect_factory,
+                    fencing_token=fencing_token,
+                )
+                _heartbeat(conn, run_id, owner, fencing_token)
+            except LeaseLostError:
+                # Lease loser: do not write to the ledger/DB and do not clear a
+                # lease now held by the new owner. Leave the run "running" for
+                # that owner to pick up.
+                raise
+            except UncertainOutcomeError as exc:
+                _fail_run(
+                    conn,
+                    run_id,
+                    "{}: {}".format(type(exc).__name__, exc),
+                    fencing_token=fencing_token,
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001 - record and stop the run
+                return _fail_run(
+                    conn,
+                    run_id,
+                    "{}: {}".format(type(exc).__name__, exc),
+                    fencing_token=fencing_token,
+                )
+            if keeper is not None:
+                keeper.check()
+            completed.add(step["id"])
+            checkpoint["completed"] = sorted(completed)
+            _update_checkpoint(conn, run_id, checkpoint, fencing_token=fencing_token)
 
-    for step in steps:
-        if step["id"] in completed:
-            continue
-        if not set(step["depends_on"]).issubset(completed):
-            return _fail_run(conn, run_id, "dependency not satisfied for {}".format(step["id"]))
-        if len(completed) >= int(budget["max_steps"]):
-            return _fail_run(conn, run_id, "max_steps budget exceeded")
         if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
-            return _fail_run(conn, run_id, "max_seconds budget exceeded")
-        if get_run(conn, run_id)["state"] == "cancelled":
-            append_step(conn, run_id, "cancelled", {"reason": "between steps"})
-            _release_lease(conn, run_id)
-            return get_run(conn, run_id)
-        try:
-            _execute_step(
-                conn, home, run, step, single, budget,
-                connect_factory=connect_factory,
+            return _fail_run(
+                conn,
+                run_id,
+                "max_seconds budget exceeded",
+                completed=completed,
+                fencing_token=fencing_token,
             )
-            _heartbeat(conn, run_id, owner)
-        except LeaseLostError:
-            # Lease loser: do not write to the ledger/DB and do not clear a
-            # lease now held by the new owner. Leave the run "running" for
-            # that owner to pick up.
-            raise
-        except UncertainOutcomeError as exc:
-            _fail_run(conn, run_id, "{}: {}".format(type(exc).__name__, exc))
-            raise
-        except Exception as exc:  # noqa: BLE001 - record and stop the run
-            return _fail_run(conn, run_id, "{}: {}".format(type(exc).__name__, exc))
-        completed.add(step["id"])
-        checkpoint["completed"] = sorted(completed)
-        _update_checkpoint(conn, run_id, checkpoint)
-
-    if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
-        return _fail_run(conn, run_id, "max_seconds budget exceeded", completed=completed)
-    _update_state(conn, run_id, "completed")
-    _release_lease(conn, run_id)
-    if single:
-        append_step(conn, run_id, "run.completed", {"step_id": steps[0]["id"]})
-    else:
-        append_step(conn, run_id, "plan.completed", {"steps": sorted(completed)})
-    obs.incr(conn, "runs.completed")
-    obs.audit(conn, "run.completed", actor="agent", target=run_id, detail={"steps": sorted(completed)}, trace_id=run.get("trace_id"))
-    return get_run(conn, run_id)
+        _update_state(conn, run_id, "completed", fencing_token=fencing_token)
+        _release_lease(conn, run_id, fencing_token)
+        if single:
+            append_step(
+                conn,
+                run_id,
+                "run.completed",
+                {"step_id": steps[0]["id"], "fencing_token": fencing_token},
+                fencing_token=fencing_token,
+            )
+        else:
+            append_step(
+                conn,
+                run_id,
+                "plan.completed",
+                {"steps": sorted(completed), "fencing_token": fencing_token},
+                fencing_token=fencing_token,
+            )
+        obs.incr(conn, "runs.completed")
+        obs.audit(
+            conn,
+            "run.completed",
+            actor="agent",
+            target=run_id,
+            detail={"steps": sorted(completed), "fencing_token": fencing_token},
+            trace_id=run.get("trace_id"),
+        )
+        return get_run(conn, run_id)
+    finally:
+        if keeper is not None:
+            keeper.stop()
 
 
 def _retry_delay(attempt: int, wait_hint: Optional[float]) -> float:
@@ -619,6 +942,72 @@ def _probe_connect_factory(
     return lambda: connect(Path(home) / "daythread.db")
 
 
+class _LeaseKeeper:
+    """Renew a run lease in the background while the executor works.
+
+    The keeper beats every ``interval`` seconds on its own connection (sqlite3
+    connections are thread-affine).  A failed renewal is remembered, and the
+    executor calls :meth:`check` before each step, so a slow step loses the
+    lease safely instead of letting two owners fork the run.
+    """
+
+    def __init__(
+        self,
+        connect_factory: Callable[[], sqlite3.Connection],
+        run_id: str,
+        owner: str,
+        fencing_token: int,
+        interval: float,
+        heartbeat: Optional[Callable[..., None]] = None,
+    ) -> None:
+        self._connect = connect_factory
+        self._run_id = run_id
+        self._owner = owner
+        self._token = int(fencing_token)
+        self._interval = max(float(interval), 0.05)
+        self._heartbeat = heartbeat or _heartbeat
+        self._stopped = threading.Event()
+        self._lost: Optional[BaseException] = None
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="dt-lease-{}".format(run_id[:8]),
+            daemon=True,
+        )
+
+    def start(self) -> "_LeaseKeeper":
+        self._thread.start()
+        return self
+
+    def check(self) -> None:
+        if self._lost is not None:
+            raise self._lost
+
+    def stop(self) -> None:
+        self._stopped.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=min(self._interval, 5.0) + 0.5)
+
+    def _loop(self) -> None:
+        while not self._stopped.wait(self._interval):
+            conn = None
+            try:
+                conn = self._connect()
+                self._heartbeat(conn, self._run_id, self._owner, self._token)
+            except (LeaseLostError, RunConflictError) as exc:
+                self._lost = exc if isinstance(exc, LeaseLostError) else LeaseLostError(
+                    "run lease for {} could not be renewed: {}".format(self._run_id, exc)
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - an unrenewable lease is lost
+                self._lost = LeaseLostError(
+                    "run lease for {} could not be renewed: {}".format(self._run_id, exc)
+                )
+                return
+            finally:
+                if conn is not None:
+                    conn.close()
+
+
 def _execute_step(
     conn: sqlite3.Connection,
     home: Path,
@@ -627,9 +1016,12 @@ def _execute_step(
     single: bool,
     budget: Dict[str, Any],
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
+    fencing_token: Optional[int] = None,
 ) -> None:
     spec = get_tool(step["tool"])
     step_key = "{}:{}".format(run["id"], step["id"])
+    if fencing_token is not None:
+        _require_fence(conn, run["id"], fencing_token)
     existing = conn.execute(
         "SELECT * FROM idempotency WHERE key = ?", (step_key,)
     ).fetchone()
@@ -648,6 +1040,7 @@ def _execute_step(
                 "data": json_load(existing["result"]) if existing["result"] else {},
                 "idempotent_hit": True,
             },
+            fencing_token=fencing_token,
         )
         return
     if existing and not spec.idempotent and existing["status"] in ("started", "failed"):
@@ -656,11 +1049,29 @@ def _execute_step(
         )
 
     if not spec.idempotent and not existing:
-        conn.execute(
-            "INSERT INTO idempotency(key, run_id, step_key, status, ts) VALUES(?, ?, ?, 'started', ?)",
-            (step_key, run["id"], step["id"], utc_now()),
-        )
-        conn.commit()
+        if fencing_token is None:
+            conn.execute(
+                "INSERT INTO idempotency(key, run_id, step_key, status, ts) VALUES(?, ?, ?, 'started', ?)",
+                (step_key, run["id"], step["id"], utc_now()),
+            )
+            conn.commit()
+        else:
+            cursor = conn.execute(
+                """
+                INSERT INTO idempotency(key, run_id, step_key, status, ts)
+                SELECT ?, ?, ?, 'started', ?
+                WHERE EXISTS (SELECT 1 FROM runs WHERE id = ? AND fencing_token = ?)
+                """,
+                (
+                    step_key,
+                    run["id"],
+                    step["id"],
+                    utc_now(),
+                    run["id"],
+                    int(fencing_token),
+                ),
+            )
+            _commit_fenced(cursor, conn, run["id"], fencing_token, "idempotency start")
 
     max_attempts = min(int(step.get("max_attempts", 1)), max(1, int(budget.get("max_retries", 1)) + 1))
     breaker_key = breakers.key_for(spec.name, step.get("args") or {})
@@ -685,6 +1096,7 @@ def _execute_step(
                     "error_class": breakers.NON_RETRYABLE,
                     "underlying_error": underlying,
                 },
+                fencing_token=fencing_token,
             )
             obs.incr(conn, "steps.failed")
             if underlying is None:
@@ -694,11 +1106,16 @@ def _execute_step(
             raise breakers.BreakerOpenError(
                 breaker_key, exc.next_probe_at, underlying=underlying
             ) from last_error
+        if fencing_token is not None:
+            # A retry sleep can outlive the lease; never start the side effect
+            # under a token a newer claim has already replaced.
+            _require_fence(conn, run["id"], fencing_token)
         append_step(
             conn,
             run["id"],
             "execution_started" if single else "step.started",
             {"step_id": step["id"], "tool": step["tool"], "attempt": attempt},
+            fencing_token=fencing_token,
         )
         ctx = ToolContext(conn=conn, home=Path(home), run_id=run["id"], idempotency_key=step_key)
         timeout = float(
@@ -749,6 +1166,7 @@ def _execute_step(
                     "error_type": type(exc).__name__,
                     "error_class": error_class,
                 },
+                fencing_token=fencing_token,
             )
             obs.incr(conn, "steps.failed")
             wait_hint = breakers.retry_after(exc)
@@ -767,11 +1185,25 @@ def _execute_step(
                 time.sleep(_retry_delay(attempt, wait_hint))
                 continue
             if not spec.idempotent:
-                conn.execute(
-                    "UPDATE idempotency SET status = 'failed', ts = ? WHERE key = ?",
-                    (utc_now(), step_key),
-                )
-                conn.commit()
+                if fencing_token is None:
+                    conn.execute(
+                        "UPDATE idempotency SET status = 'failed', ts = ? WHERE key = ?",
+                        (utc_now(), step_key),
+                    )
+                    conn.commit()
+                else:
+                    cursor = conn.execute(
+                        """
+                        UPDATE idempotency SET status = 'failed', ts = ?
+                        WHERE key = ? AND EXISTS (
+                            SELECT 1 FROM runs WHERE id = ? AND fencing_token = ?
+                        )
+                        """,
+                        (utc_now(), step_key, run["id"], int(fencing_token)),
+                    )
+                    _commit_fenced(
+                        cursor, conn, run["id"], fencing_token, "idempotency failure"
+                    )
             raise
 
         payload = {
@@ -785,17 +1217,61 @@ def _execute_step(
             "data": result.data,
         }
         if spec.idempotent:
-            conn.execute(
-                "INSERT OR REPLACE INTO idempotency(key, run_id, step_key, status, result, ts) VALUES(?, ?, ?, 'done', ?, ?)",
-                (step_key, run["id"], step["id"], canonical(payload), utc_now()),
-            )
+            if fencing_token is None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO idempotency(key, run_id, step_key, status, result, ts) VALUES(?, ?, ?, 'done', ?, ?)",
+                    (step_key, run["id"], step["id"], canonical(payload), utc_now()),
+                )
+                conn.commit()
+            else:
+                cursor = conn.execute(
+                    """
+                    INSERT OR REPLACE INTO idempotency(key, run_id, step_key, status, result, ts)
+                    SELECT ?, ?, ?, 'done', ?, ?
+                    WHERE EXISTS (SELECT 1 FROM runs WHERE id = ? AND fencing_token = ?)
+                    """,
+                    (
+                        step_key,
+                        run["id"],
+                        step["id"],
+                        canonical(payload),
+                        utc_now(),
+                        run["id"],
+                        int(fencing_token),
+                    ),
+                )
+                _commit_fenced(cursor, conn, run["id"], fencing_token, "idempotency result")
         else:
-            conn.execute(
-                "UPDATE idempotency SET status = 'done', result = ?, ts = ? WHERE key = ?",
-                (canonical(payload), utc_now(), step_key),
-            )
-        conn.commit()
-        append_step(conn, run["id"], "executed" if single else "step.succeeded", payload)
+            if fencing_token is None:
+                conn.execute(
+                    "UPDATE idempotency SET status = 'done', result = ?, ts = ? WHERE key = ?",
+                    (canonical(payload), utc_now(), step_key),
+                )
+                conn.commit()
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE idempotency SET status = 'done', result = ?, ts = ?
+                    WHERE key = ? AND EXISTS (
+                        SELECT 1 FROM runs WHERE id = ? AND fencing_token = ?
+                    )
+                    """,
+                    (
+                        canonical(payload),
+                        utc_now(),
+                        step_key,
+                        run["id"],
+                        int(fencing_token),
+                    ),
+                )
+                _commit_fenced(cursor, conn, run["id"], fencing_token, "idempotency result")
+        append_step(
+            conn,
+            run["id"],
+            "executed" if single else "step.succeeded",
+            payload,
+            fencing_token=fencing_token,
+        )
         obs.incr(conn, "steps.succeeded")
         breakers.record_success(conn, breaker_key, owner=probe_owner)
         return
@@ -828,7 +1304,7 @@ def resume_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, A
     run = get_run(conn, run_id)
     if run["state"] not in ("failed", "paused", "running", "approved"):
         raise ValueError("run {} is {}, cannot resume".format(run_id, run["state"]))
-    if run["state"] == "failed":
+    if run["state"] in ("failed", "paused"):
         uncertain = _uncertain_non_idempotent_steps(conn, run)
         if uncertain:
             raise ValueError(
@@ -842,6 +1318,111 @@ def resume_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, A
     obs.incr(conn, "runs.resumed")
     execute_run(conn, home, run_id)
     return get_run(conn, run_id)
+
+
+def recover_stale_runs(
+    conn: sqlite3.Connection,
+    run_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> List[Dict[str, Any]]:
+    """Take over runs whose lease expired and make them safe to resume.
+
+    A run with no uncertain external step becomes ``paused`` and can be
+    resumed.  A run whose non-idempotent step was started (or failed) without a
+    recorded result becomes ``failed`` with a ``needs_review:`` error: the
+    runtime never retries a step whose external outcome it cannot prove.
+    Recovery bumps the fencing token, so an executor that comes back after its
+    lease expired cannot write to the run it lost.
+    """
+    stale = stale_runs(conn)
+    if run_id is not None:
+        stale = [run for run in stale if run["id"] == run_id]
+    results: List[Dict[str, Any]] = []
+    for run in stale:
+        uncertain = _uncertain_non_idempotent_steps(conn, run)
+        if dry_run:
+            results.append(
+                {
+                    "id": run["id"],
+                    "state": "running",
+                    "action": "would_recover",
+                    "needs_review": bool(uncertain),
+                    "lease_owner": run.get("lease_owner"),
+                    "lease_until": run.get("lease_until"),
+                }
+            )
+            continue
+        target = "failed" if uncertain else "paused"
+        error = None
+        if uncertain:
+            error = RECOVERED_PREFIX + (
+                "uncertain external outcome for non-idempotent step(s) {}; verify "
+                "the external side effect before resuming".format(", ".join(uncertain))
+            )
+        now = utc_now()
+        cursor = conn.execute(
+            """
+            UPDATE runs
+            SET state = ?, error = ?, recovered = 1, lease_owner = NULL,
+                lease_until = NULL, fencing_token = fencing_token + 1, updated_at = ?
+            WHERE id = ? AND state = 'running'
+              AND (lease_until IS NULL OR lease_until < ?)
+            """,
+            (target, error, now, run["id"], now),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            continue
+        conn.commit()
+        token = int(
+            conn.execute(
+                "SELECT fencing_token FROM runs WHERE id = ?", (run["id"],)
+            ).fetchone()["fencing_token"]
+        )
+        try:
+            append_step(
+                conn,
+                run["id"],
+                "run.recovered",
+                {
+                    "previous_owner": run.get("lease_owner"),
+                    "previous_lease_until": run.get("lease_until"),
+                    "state": target,
+                    "needs_review": bool(uncertain),
+                    "fencing_token": token,
+                },
+                fencing_token=token,
+            )
+        except FencingRejectedError:
+            # A resume claimed the run between the takeover and this append; the
+            # new owner's ledger is authoritative, so recovery writes no step
+            # into it. The audit row below still records the takeover.
+            pass
+        obs.incr(conn, "runtime.recovered_runs")
+        obs.audit(
+            conn,
+            "run.recovered",
+            actor="system",
+            target=run["id"],
+            detail={
+                "state": target,
+                "needs_review": bool(uncertain),
+                "previous_owner": run.get("lease_owner"),
+                "fencing_token": token,
+            },
+            trace_id=run.get("trace_id"),
+        )
+        results.append(
+            {
+                "id": run["id"],
+                "state": target,
+                "recovered": 1,
+                "needs_review": bool(uncertain),
+                "error": error,
+                "fencing_token": token,
+            }
+        )
+    return results
 
 
 def cancel_run(conn: sqlite3.Connection, run_id: str, actor: str = "user") -> Dict[str, Any]:
@@ -957,13 +1538,22 @@ def _fail_run(
     run_id: str,
     error: str,
     completed: Optional[set] = None,
+    fencing_token: Optional[int] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if completed is not None:
-        _update_checkpoint(conn, run_id, {"completed": sorted(completed)})
-    _update_state(conn, run_id, "failed", error=error)
-    _release_lease(conn, run_id)
-    append_step(conn, run_id, "run.failed", {"error": error})
+        _update_checkpoint(
+            conn,
+            run_id,
+            {"completed": sorted(completed)},
+            fencing_token=fencing_token,
+        )
+    _update_state(conn, run_id, "failed", error=error, fencing_token=fencing_token)
+    _release_lease(conn, run_id, fencing_token)
+    payload: Dict[str, Any] = {"error": error}
+    if fencing_token is not None:
+        payload["fencing_token"] = int(fencing_token)
+    append_step(conn, run_id, "run.failed", payload, fencing_token=fencing_token)
     obs.incr(conn, "runs.failed")
     obs.audit(conn, "run.failed", actor="agent", target=run_id, detail={"error": error}, trace_id=run.get("trace_id"))
     return get_run(conn, run_id)

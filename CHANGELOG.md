@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Run leases are fenced (#63): migration v12 adds `runs.fencing_token`
+  (monotonic, incremented on every claim), `runs.recovered`, and an index on
+  `(state, lease_until)`. Every ledger and idempotency write is conditional on
+  the caller's token, so an executor that wakes after a takeover gets
+  `fencing_rejected` and commits nothing. A heartbeat renews the lease at a
+  third of its TTL and stops the executor before its next step when renewal
+  fails (`lease_lost`); `serve`/`ui`/`daemon` run a startup recovery sweep that
+  moves expired `running` runs to `paused` (or `failed` with `needs_review:`
+  when a non-idempotent step may have run), never auto-retrying an uncertain
+  external step. `dt run show` prints the lease, `dt run recover` recovers by
+  hand, `dt runs --stale` and `GET /v1/runs?stale=1` list candidates, and
+  `POST /v1/runs/<id>/recover` exposes recovery over the local API. Existing
+  databases upgrade in place; the migration is additive and idempotent.
 - `/ui` embeds the API bearer token only on explicit operator opt-in (`#15`,
   Option A): `api.ui_embed_token` defaults to `0`, so an unauthenticated
   `GET /ui` carries no credential and the page explains the opt-in.

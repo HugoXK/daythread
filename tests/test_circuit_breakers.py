@@ -444,7 +444,7 @@ class BreakerMigrationTest(unittest.TestCase):
             }
             self.assertNotIn("probe_deadline", columns)
             self.assertNotIn("probe_owner", columns)
-            self.assertEqual(migrations.migrate(conn, snapshot=False), 11)
+            self.assertEqual(migrations.migrate(conn, snapshot=False), 12)
             columns = {
                 item["name"]
                 for item in conn.execute("PRAGMA table_info(circuit_breakers)")
@@ -468,7 +468,7 @@ class BreakerMigrationTest(unittest.TestCase):
         try:
             init_db(conn)
             self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
-            self.assertEqual(migrations.LATEST_VERSION, 11)
+            self.assertEqual(migrations.LATEST_VERSION, 12)
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='circuit_breakers'"
             ).fetchone()
@@ -501,7 +501,7 @@ class BreakerMigrationTest(unittest.TestCase):
                 ).fetchone()
             )
             version = migrations.migrate(conn, snapshot=False)
-            self.assertEqual(version, 11)
+            self.assertEqual(version, 12)
             self.assertIsNotNone(
                 conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "

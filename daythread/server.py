@@ -371,6 +371,8 @@ def _make_handler(
                 return 200, memory.delete_fact(conn, fact_id)
             if method == "GET" and path == "/v1/runs":
                 limit, offset = _paging(query)
+                if query.get("stale", ["0"])[0] in ("1", "true", "yes"):
+                    return 200, runtime.stale_runs(conn)
                 return 200, runtime.list_runs(conn, limit=limit, offset=offset)
             if method == "POST" and path == "/v1/runs":
                 run = runtime.propose_plan(
@@ -414,6 +416,12 @@ def _make_handler(
                     return 200, runtime.resume_run(conn, home, run_id)
                 if action == "cancel":
                     return 200, runtime.cancel_run(conn, run_id)
+                if action == "recover":
+                    recovered = runtime.recover_stale_runs(conn, run_id=run_id)
+                    return 200, {
+                        "recovered": bool(recovered),
+                        "run": runtime.get_run(conn, run_id),
+                    }
             if method == "GET" and path == "/v1/candidates":
                 limit, offset = _paging(query)
                 return 200, proactivity.list_candidates(
@@ -932,7 +940,14 @@ def _openapi() -> Dict[str, Any]:
                 "delete": {"summary": "Tombstone a fact"},
             },
             "/v1/runs": {
-                "get": {"summary": "List runs", "parameters": [_limit(), _offset()]},
+                "get": {
+                    "summary": "List runs",
+                    "description": (
+                        "With stale=1, returns only runs in `running` whose lease "
+                        "expired: the candidates of the startup recovery sweep."
+                    ),
+                    "parameters": [_limit(), _offset()],
+                },
                 "post": {"summary": "Propose a plan"},
             },
             "/v1/runs/{id}": {"get": {"summary": "Get a run"}},
@@ -955,6 +970,18 @@ def _openapi() -> Dict[str, Any]:
             "/v1/runs/{id}/undo": {"post": {"summary": "Undo a run"}},
             "/v1/runs/{id}/resume": {"post": {"summary": "Resume a run"}},
             "/v1/runs/{id}/cancel": {"post": {"summary": "Cancel a run"}},
+            "/v1/runs/{id}/recover": {
+                "post": {
+                    "summary": "Recover a run whose lease expired",
+                    "description": (
+                        "Takes over a run whose lease expired, bumps its fencing "
+                        "token and moves it to `paused`. A run with an uncertain "
+                        "non-idempotent step becomes `failed` with a "
+                        "`needs_review:` error and is not retried. A run with a "
+                        "live lease is returned unchanged with recovered=false."
+                    ),
+                }
+            },
             "/v1/candidates": {"get": {"summary": "List proactive candidates", "parameters": [_limit(), _offset()]}},
             "/v1/feedback": {"post": {"summary": "Record feedback"}},
             "/v1/connectors": {"get": {"summary": "List connectors"}},

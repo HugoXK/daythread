@@ -315,7 +315,7 @@ class RuntimeV2Test(unittest.TestCase):
         )
         self.conn.commit()
 
-        def lose_lease(conn, run_id, owner):
+        def lose_lease(conn, run_id, owner, token=None):
             conn.execute(
                 "UPDATE runs SET lease_owner = ?, lease_until = ? WHERE id = ?",
                 ("winner", "2999-01-01T00:00:00+00:00", run_id),

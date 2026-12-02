@@ -35,6 +35,7 @@ _TAXONOMY = {
     "budget_exceeded": (429, "budget", False, "Raise the budget for this run or wait for the window to reset, then retry.", "Budget exceeded"),
     "lease_lost": (409, "conflict", True, "Another executor owns this run now; re-read the run and continue from its state.", "Lease lost"),
     "uncertain_outcome": (409, "conflict", False, "Inspect the step result before resuming; a non-idempotent call may have run.", "Uncertain outcome"),
+    "fencing_rejected": (409, "conflict", False, "Re-read the run: a newer claim owns it, so this executor must stop without writing.", "Stale fencing token"),
     "provider_error": (502, "network", True, "Reconnect the provider (`dt provider connect <name>`) and retry; rate limits clear on their own.", "Provider failed"),
     "backup_error": (400, "internal", False, "Check the backup path and free space, then run `dt backup create` again.", "Backup failed"),
     "migration_error": (500, "internal", False, "Run `dt db status`; if the plan fails again, restore from `dt db backup`.", "Migration failed"),
@@ -208,6 +209,18 @@ class LeaseLostError(DaythreadError):
     """The run lease was taken over; this executor must stop."""
 
     code = "lease_lost"
+
+
+class FencingRejectedError(LeaseLostError):
+    """A write carried an older fencing token than the run's current claim."""
+
+    code = "fencing_rejected"
+
+
+class RunConflictError(DaythreadError):
+    """Another writer held the database past the bounded claim retry budget."""
+
+    code = "conflict"
 
 
 class UncertainOutcomeError(DaythreadError):
