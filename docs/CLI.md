@@ -504,9 +504,11 @@ reports undo as unavailable.
 dt signal add|list
 dt proactive [--deliver] | candidate list | feedback <id> accept|ignore|mute
 dt proactive report [--week current|last|YYYY-Www] [--timezone IANA] [--format text|json|markdown] [--no-deliver]
-dt commitment create <description> [--counterparty C] [--due ISO] [--direction outbound|inbound]
+dt commitment create|add <description> [--counterparty C] [--due ISO]
+                 [--direction outbound|inbound] [--sensitivity normal|sensitive|secret|health]
 dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until ISO
-dt commitment drop <id> | complete <id> --evidence ID | followup <id>
+dt commitment drop <id> | complete|done <id> --evidence ID [--source local|connector|system]
+dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
 dt notifications | scheduler list
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
@@ -532,8 +534,13 @@ a one-way hash of muted topics. `proactivity.report.optout=1` suppresses the
 digest, an absent source table marks the report `incomplete` instead of a
 zero week, and `checksum` covers the timezone and counts. `dt commitment`
 keeps a proposal untracked until `confirm`; `scan_due` only enqueues a
-candidate, never a send. A follow-up is proposed through `message.send` and
-stays `pending_approval` until a human approves the run.
+candidate, never a send. Due dates and snoozes are compared as instants, so a
+`+08:00` due date fires at the same moment as its UTC spelling; `secret` and
+`health` commitments never become candidates. A follow-up is proposed through
+`message.send` and stays `pending_approval` until a human approves the run, and
+the approved run must be the one proposed for that commitment. Completion needs
+evidence; `--source connector` (or a `connector:` evidence id) sends an active
+commitment to `needs_review` instead of silently closing it.
 
 `dt webhook sub` manages the subscription records behind `POST /v1/webhooks/{source}`.
 `--events` takes a comma separated event list stored for the provider (not
