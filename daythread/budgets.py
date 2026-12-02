@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from . import obs
 from .db import canonical, get_setting, json_load, utc_now
@@ -463,6 +463,33 @@ def check(
     if estimate.get("requires_confirmation"):
         obs.incr(conn, "budget.unpriced_steps")
     return estimate
+
+
+def remaining_seconds(
+    conn: sqlite3.Connection, run: Mapping[str, Any]
+) -> Optional[float]:
+    """Seconds left in the tightest envelope, or ``None`` when no cap applies.
+
+    The runner caps a step's own timeout at this allowance, so the ``seconds``
+    dimension is enforced while the step runs instead of being discovered by
+    the next one. Both scopes are considered: the run ledger (which also
+    carries the persisted high-water mark) and the UTC-day aggregate.
+    """
+    limits = envelope(conn, run)
+    spent_run = used(conn, run_id=str(run["id"]))
+    spent_day = daily_totals(conn)
+    left: List[float] = []
+    for spent, caps in (
+        (spent_run, limits["run"]),
+        (spent_day, limits["day"]),
+    ):
+        cap = caps.get("max_seconds")
+        if cap is None:
+            continue
+        left.append(max(float(cap) - float(spent.get("seconds", 0.0)), 0.0))
+    if not left:
+        return None
+    return min(left)
 
 
 def charge_step(

@@ -879,8 +879,9 @@ def execute_run(
                 )
                 _release_lease(conn, run_id, fencing_token)
                 return get_run(conn, run_id)
+            started = time.monotonic()
+            charged = True
             try:
-                started = time.monotonic()
                 _execute_step(
                     conn,
                     home,
@@ -891,12 +892,12 @@ def execute_run(
                     connect_factory=connect_factory,
                     fencing_token=fencing_token,
                 )
-                budgets.charge_step(conn, run, step, time.monotonic() - started)
                 _heartbeat(conn, run_id, owner, fencing_token)
             except LeaseLostError:
                 # Lease loser: do not write to the ledger/DB and do not clear a
                 # lease now held by the new owner. Leave the run "running" for
                 # that owner to pick up.
+                charged = False
                 raise
             except UncertainOutcomeError as exc:
                 _fail_run(
@@ -913,6 +914,13 @@ def execute_run(
                     "{}: {}".format(type(exc).__name__, exc),
                     fencing_token=fencing_token,
                 )
+            finally:
+                # Measured, not claimed: a step that raises or times out still
+                # spends a call, a step and its wall clock. Charging only on
+                # success let a marker-writing failure cost nothing while the
+                # documentation promised it was counted.
+                if charged:
+                    budgets.charge_step(conn, run, step, time.monotonic() - started)
             if keeper is not None:
                 keeper.check()
             completed.add(step["id"])
@@ -1075,6 +1083,12 @@ def _execute_step(
     fencing_token: Optional[int] = None,
 ) -> None:
     spec = get_tool(step["tool"])
+    # The seconds dimension is bounded during the step, not only before the
+    # next one: cap the step's own timeout at what is left in the tightest
+    # envelope. Without this a step could run arbitrarily past the cap and the
+    # overshoot would only surface as the next step's budget_exceeded.
+    allowance = budgets.remaining_seconds(conn, run)
+    deadline = None if allowance is None else time.monotonic() + allowance
     step_key = "{}:{}".format(run["id"], step["id"])
     if fencing_token is not None:
         _require_fence(conn, run["id"], fencing_token)
@@ -1166,6 +1180,15 @@ def _execute_step(
             # A retry sleep can outlive the lease; never start the side effect
             # under a token a newer claim has already replaced.
             _require_fence(conn, run["id"], fencing_token)
+        if deadline is not None and time.monotonic() >= deadline:
+            # No seconds left: another attempt would only start past the cap.
+            # Surface the attempt that exhausted the allowance instead of
+            # reporting a 0.1 s stub attempt as the failure.
+            if last_error is not None:
+                raise last_error
+            raise TimeoutError(
+                "budget: seconds allowance exhausted before the step could run"
+            )
         append_step(
             conn,
             run["id"],
@@ -1179,6 +1202,10 @@ def _execute_step(
             or get_setting(conn, "runtime.step_timeout_seconds", "60")
             or 60
         )
+        if deadline is not None:
+            # Each attempt (and each retry) gets the time still left, so retries
+            # cannot spend a fresh allowance past the same cap.
+            timeout = min(timeout, max(deadline - time.monotonic(), 0.1))
         # A half-open probe holds a lease; renew it while the call runs so a
         # tool budget larger than the lease cannot admit a second probe.  The
         # connection factory is only resolved when a probe was admitted, and it

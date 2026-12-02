@@ -63,7 +63,14 @@
   `egress_bytes`, `steps`, and `seconds` (migration v14 adds `cost_ledger`,
   `cost_rates`, and `runs.budget_state`). Enforcement is predictive: the
   runner compares usage plus a worst-case estimate with the limit *before* the
-  step, so a limit bounds the charge instead of being discovered afterwards.
+  step, and caps each step's own timeout at the time left in the envelope. An
+  isolated (subprocess) tool is killed at that cap; an in-process tool is
+  stopped at the cap on the main thread (CLI) but not on a server worker
+  thread, where the excess is measured, charged, and the next step refused, so
+  at most one in-process step per run can exceed the cap. Failed and
+  timed-out steps are charged too (one call, one step and the measured wall
+  clock, once per step even across retries), so a failed
+  attempt cannot spend budget for free.
   Unknown tools and models without a rate are estimated high and pause at the
   approval gate (`requires_confirmation`) rather than silently overspending.
   The model gateway attributes measured tokens and cost to the run through

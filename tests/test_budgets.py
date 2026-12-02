@@ -3,6 +3,7 @@
 import io
 import json
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ from pathlib import Path
 from daythread import budgets, models, runtime
 from daythread.db import connect, get_setting, init_db, set_setting
 from daythread.errors import BudgetExceededError
+from daythread.tools import TOOLS, ToolSpec
 
 
 def run_cli(argv):
@@ -223,6 +225,68 @@ class BudgetTest(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(metric)
         self.assertGreaterEqual(metric["value"], 1)
+
+
+    # -- measured, not claimed ----------------------------------------------
+
+    def test_a_step_that_fails_after_its_side_effect_is_still_charged(self):
+        marker = self.home / "marker.txt"
+
+        def write_then_fail(ctx, args):
+            marker.write_text("wrote", encoding="utf-8")
+            raise RuntimeError("failed after the side effect")
+
+        TOOLS["test.write_then_fail"] = ToolSpec(
+            "test.write_then_fail", "write", "writes then raises", write_then_fail,
+            "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.write_then_fail", None)
+        run = self._plan({"id": "s1", "tool": "test.write_then_fail", "args": {}})
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "failed")
+        self.assertTrue(marker.exists())
+        used = budgets.used(self.conn, run_id=run["id"])
+        self.assertEqual(used["tool_calls"], 1)
+        self.assertEqual(used["steps"], 1)
+        self.assertGreater(used["seconds"], 0.0)
+
+    def test_the_seconds_cap_kills_the_step_instead_of_letting_it_overshoot(self):
+        budgets.set_limits(self.conn, "day", {"max_seconds": 1})
+        budgets.TOOL_ESTIMATES["test.sleep_past_the_cap"] = {
+            "tool_calls": 1,
+            "egress_bytes": 0,
+            "seconds": 0.2,
+            "tokens": 0,
+        }
+
+        def slow(ctx, args):
+            time.sleep(3)
+            return {"ok": True}
+
+        # "write" keeps the plan pending so approve() runs it under test control.
+        TOOLS["test.sleep_past_the_cap"] = ToolSpec(
+            "test.sleep_past_the_cap", "write", "sleeps past the cap", slow, "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.sleep_past_the_cap", None)
+        self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.sleep_past_the_cap", None)
+        try:
+            run = self._plan(
+                {"id": "s1", "tool": "test.sleep_past_the_cap", "args": {}}
+            )
+            started = time.monotonic()
+            result = runtime.approve(self.conn, self.home, run["id"])
+            elapsed = time.monotonic() - started
+        finally:
+            # The connection is closed after the test; reset the cap while it is
+            # still open so the next test is not capped at one second.
+            budgets.set_limits(self.conn, "day", {"max_seconds": None})
+        self.assertEqual(result["state"], "failed")
+        # Killed by the step timeout at the cap, not run to completion (3 s).
+        self.assertLess(elapsed, 2.5)
+        used = budgets.used(self.conn, run_id=run["id"])
+        self.assertGreater(used["seconds"], 0.0)
+        self.assertLessEqual(used["seconds"], 1.5)
+        self.assertEqual(used["tool_calls"], 1)
 
     # -- configuration ------------------------------------------------------
 

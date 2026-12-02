@@ -458,17 +458,30 @@ and `budget.max_retries` keys still work and are read as run limits, so an
 existing `settings` row keeps its meaning after the upgrade.
 
 Enforcement is predictive, before the step runs: the runtime compares
-`used + worst-case estimate` with the limit and stops **before** exceeding it,
-so the limit bounds the charge rather than being discovered afterwards. The
-estimate comes from the tool's declared cost (`TOOL_ESTIMATES`) plus the model
-rate card; an unknown tool has no declared cost and is estimated high, which
-makes the proposal pause at the approval gate instead of silently overspending.
+`used + worst-case estimate` with the limit and stops **before** exceeding it
+rather than discovering the overrun afterwards. The `seconds` dimension is also
+enforced inside the step: the runner caps the step's own timeout (and each
+retry's) at the smaller of its configured timeout and the time left in the
+tightest envelope. An isolated tool (the subprocess tools, `shell.run`
+included) is killed at that cap, so it stops within the kill overhead. An
+in-process tool is stopped at the cap only where the cap can be a signal: the
+runtime runs on the main thread in the CLI, and a server request runs it on a
+worker thread where a process-wide alarm is not safe, so there the timeout is
+not enforced and the step can run to its own duration. That excess is measured
+and charged against the same envelope, and the next step is refused, so at most
+one in-process step per run can exceed the cap: the bound is the cap plus that
+one step's measured excess, not a hard ceiling. The estimate comes from the
+tool's declared cost (`TOOL_ESTIMATES`) plus the model rate card; an unknown
+tool has no declared cost and is estimated high, which makes the proposal pause
+at the approval gate instead of silently overspending.
 `budgets.estimate_model` reports `requires_confirmation` for a model without a
 rate.
 
 Charges are measured, not claimed by the tool: the runtime counts one tool call,
-one step, and the wall-clock seconds around the step; a model call attributes
-`tokens` and `cost_usd` through its `run_id`/`step_id` arguments. `cost_ledger`
+one step, and the wall-clock seconds around the step, including when the step
+raises or times out (a retried step is charged once, not per attempt); a model
+call attributes `tokens` and `cost_usd` through its `run_id`/`step_id`
+arguments. `cost_ledger`
 is append-only, and `runs.budget_state` keeps a high-water mark of what the run
 has already spent, so resuming a run or truncating the ledger cannot reset its
 budget. Reaching a limit fails the run with `budget_exceeded:<dimension>`, writes
