@@ -88,6 +88,12 @@ gap, or a database that is newer than the binary.
 - `--accept-drift` re-baselines checksums after an intentional edit and writes a
   `schema.drift_accepted` audit row. Structural drift (gaps, unknown versions,
   newer database) cannot be waived.
+- `db.SCHEMA` is migration v1's payload: v1's checksum hashes its normalised
+  text, so it is as frozen as `Migration(1)` — editing it after a release
+  drifts every existing database. Since re-baselining only rewrites the stored
+  checksum and never replays v1, `--accept-drift` refuses when v1's payload is
+  drifted and `db.SCHEMA` declares a table the database is missing, naming the
+  missing table(s); restore the pre-migration snapshot or rebuild instead.
 - Concurrent migrators serialize on the write lock; the loser re-checks the
   registry, skips already-applied versions, and reports only the versions it
   actually applied.

@@ -463,6 +463,143 @@ class _FrozenDatetime(datetime):
         return cls(2026, 1, 2, 3, 4, 5, tzinfo=tz)
 
 
+class SchemaDriftShapeTest(unittest.TestCase):
+    """#206: accepting v1 drift must not hide a SCHEMA table never created."""
+
+    INJECTED = "newer_release_table"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "daythread.db"
+        code, _, err = run_cli(["--home", str(self.home), "db", "migrate"])
+        self.assertEqual(code, 0, err)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _drifted_schema(self, declaration=None):
+        # v1's checksum reads db.SCHEMA at call time, so editing the module
+        # attribute is exactly the "engineer injects a table into SCHEMA" shape
+        # the issue measured: drift on v1, table never created. The declaration
+        # is a parameter because comment placement and quoting must not change
+        # which tables the guard sees.
+        if declaration is None:
+            declaration = "CREATE TABLE IF NOT EXISTS {} (id TEXT PRIMARY KEY);".format(
+                self.INJECTED
+            )
+        return mock.patch.object(db, "SCHEMA", db.SCHEMA + "\n" + declaration + "\n")
+
+    def _tables(self):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            return {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+        finally:
+            conn.close()
+
+    def _v1_checksum(self):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            row = conn.execute(
+                "SELECT checksum FROM schema_migrations WHERE version = 1"
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+    def test_verify_reports_v1_drift_after_schema_is_edited(self):
+        with self._drifted_schema():
+            code, _, err = run_cli(["--home", str(self.home), "db", "verify"])
+        self.assertEqual(code, 1)
+        self.assertIn("migration v1", err)
+        self.assertNotIn(self.INJECTED, self._tables())
+
+    def test_accept_drift_refuses_and_names_missing_schema_table(self):
+        before = self._v1_checksum()
+        with self._drifted_schema():
+            code, _, err = run_cli(
+                ["--home", str(self.home), "db", "migrate", "--accept-drift"]
+            )
+        self.assertEqual(code, 1, err)
+        self.assertIn(self.INJECTED, err)
+        self.assertIn("refusing to accept drift", err)
+        # The alarm was not cleared and the table was not conjured.
+        self.assertNotIn(self.INJECTED, self._tables())
+        self.assertEqual(self._v1_checksum(), before)
+        with self._drifted_schema():
+            code, _, _ = run_cli(["--home", str(self.home), "db", "verify"])
+        self.assertEqual(code, 1)
+
+    def _assert_refuses(self, declaration, table):
+        before = self._v1_checksum()
+        with self._drifted_schema(declaration):
+            code, _, err = run_cli(
+                ["--home", str(self.home), "db", "migrate", "--accept-drift"]
+            )
+        self.assertEqual(code, 1, err)
+        self.assertIn(table, err)
+        self.assertIn("refusing to accept drift", err)
+        self.assertNotIn(table, self._tables())
+        self.assertEqual(self._v1_checksum(), before)
+        with self._drifted_schema(declaration):
+            code, _, _ = run_cli(["--home", str(self.home), "db", "verify"])
+        self.assertEqual(code, 1)
+
+    def test_accept_drift_refuses_declaration_behind_a_line_comment(self):
+        # A "--" comment stays in the same split_statements() chunk as the
+        # statement after it, so a parser anchored at the chunk start loses the
+        # declaration. Deriving the set from SQLite must not care.
+        self._assert_refuses(
+            "-- added next release\n"
+            "CREATE TABLE IF NOT EXISTS commented_table (id TEXT PRIMARY KEY);",
+            "commented_table",
+        )
+
+    def test_accept_drift_refuses_declaration_behind_a_block_comment(self):
+        self._assert_refuses(
+            "/* added next release */\n"
+            "CREATE TABLE IF NOT EXISTS block_commented_table (id TEXT PRIMARY KEY);",
+            "block_commented_table",
+        )
+
+    def test_accept_drift_refuses_quoted_table_name_with_a_space(self):
+        self._assert_refuses(
+            'CREATE TABLE IF NOT EXISTS "odd table" (id TEXT PRIMARY KEY);',
+            "odd table",
+        )
+
+    def test_accept_drift_refuses_schema_qualified_table_name(self):
+        self._assert_refuses(
+            "CREATE TABLE IF NOT EXISTS main.qualified_table (id TEXT PRIMARY KEY);",
+            "qualified_table",
+        )
+
+    def test_accept_drift_still_rebaselines_when_schema_is_present(self):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "CREATE TABLE {} (id TEXT PRIMARY KEY)".format(self.INJECTED)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = self._v1_checksum()
+        with self._drifted_schema():
+            code, _, err = run_cli(
+                ["--home", str(self.home), "db", "migrate", "--accept-drift"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(self._v1_checksum(), before)
+        with self._drifted_schema():
+            code, _, err = run_cli(["--home", str(self.home), "db", "verify"])
+        self.assertEqual(code, 0, err)
+
+
 class SnapshotFileHardeningTest(unittest.TestCase):
     """#203: the pre-migration copy must never reuse an existing path."""
 

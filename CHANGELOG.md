@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `db.SCHEMA` is documented as migration v1's payload and is as frozen as
+  `Migration(1)`: v1's checksum hashes its normalised text, so editing it
+  after a release drifts every existing database. `dt db migrate --accept-drift`
+  refuses when v1's payload is drifted and `db.SCHEMA`
+  declares a table the database does not have, naming the missing table(s),
+  instead of clearing the alarm without creating them (#206).
 - `bench-gate` resolves the pull request's base from `pulls/{n}.base` and no longer
   from the event's `GITHUB_BASE_REF`: a retargeted PR no longer reports baseline
   changes it never made. The step summary names the resolved base sha, how it was
