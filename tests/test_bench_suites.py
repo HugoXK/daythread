@@ -178,7 +178,7 @@ class BlockingRelativeTest(unittest.TestCase):
         over = bench.evaluate_baseline(self.summary, self.baseline)
         self.assertFalse(over["pass"])
         self.assertEqual(over["blocking"], ["p50_ms"])
-        self.assertIn("p50_ms", over["warnings"])
+        self.assertEqual(over["warnings"], [], "a same-host delta is a breach, not a warning")
 
     def test_the_gate_names_a_relative_breach_as_its_own_signal(self):
         verdict = bench.evaluate_baseline(

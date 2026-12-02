@@ -663,6 +663,13 @@ RELEASE_BRANCHES = ("main", "master")
 PROVENANCE_FIELDS = ("seed", "repeat", "warmup")
 ENVIRONMENT_FIELDS = ("python", "platform", "cpu_count", "cpu_model")
 IDLE_LOAD_THRESHOLD = 2.0
+# The gate's sample size, equal to the sample the checked-in baselines recorded (7). A
+# 20-sample re-record would make p95 a true quantile, but it moves the recorded metrics and
+# is its own data-only change. The gate script repeats these values (it runs from a bare
+# checkout) and a test pins the pair.
+DEFAULT_REPEAT = 7
+DEFAULT_WARMUP = 2
+DEFAULT_SEED = 0
 
 
 class BenchBaselineError(BenchScenarioError):
@@ -685,6 +692,15 @@ def _validate_baseline(data: Any, source: str) -> None:
                             ("repeat", int), ("warmup", int)):
             _require(data, field, (kind,), field)
         _require(data, "environment", (dict,), "environment")
+        environment = data["environment"]
+        for field, kind in (("python", str), ("platform", str), ("cpu_count", int),
+                            ("cpu_model", str)):
+            _require(environment, field, (kind,), "environment." + field)
+        git = _require(data, "git", (dict,), "git")
+        sha = _require(git, "sha", (str,), "git.sha")
+        if len(sha) != 40 or any(char not in "0123456789abcdef" for char in sha):
+            raise BenchScenarioError(
+                "git.sha: expected a 40-character lowercase hex commit, got {!r}".format(sha))
         thresholds = _require(data, "thresholds", (dict,), "thresholds")
         relative = _require(thresholds, "relative_delta", (dict,), "thresholds.relative_delta")
         for name in RELATIVE_METRICS:
@@ -727,8 +743,17 @@ def provenance_mismatches(summary: Dict[str, Any], baseline: Dict[str, Any]) -> 
 
 
 def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
-    """Both the absolute SLO and a relative regression above the recorded band block."""
+    """Both the absolute SLO and a like-for-like relative regression block.
+
+    The SLO is an absolute ceiling, so it blocks on every host. A wall-clock band is a
+    property of the machine that recorded it: comparing a laptop baseline with a CI runner
+    produced 3-4x swings on an unchanged tree, which is measurement noise rather than a
+    regression. A relative delta therefore blocks only when the run's provenance matches
+    the baseline's (same seed, sample size and host fingerprint); on a cross-host run the
+    same delta is advisory, is named in ``warnings``, and the suite is judged by the SLO.
+    """
     mismatches = provenance_mismatches(summary, baseline)
+    same_host = not mismatches
     measured = summary.get("suite_metrics") or {}
     thresholds = baseline["thresholds"]
     relative = thresholds["relative_delta"]
@@ -747,9 +772,11 @@ def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict
         checks.append({"metric": name, "baseline": base, "observed": observed,
                        "delta": round(delta, 6), "verdict": verdict})
     blocking = [item["metric"] for item in checks
-                if item["verdict"] in ("slo_breach", "relative_delta")]
-    warnings = [item["metric"] for item in checks if item["verdict"] == "relative_delta"]
-    return {"pass": not mismatches and not blocking, "mismatches": mismatches,
+                if item["verdict"] == "slo_breach"
+                or (same_host and item["verdict"] == "relative_delta")]
+    warnings = [item["metric"] for item in checks
+                if item["verdict"] == "relative_delta" and not same_host]
+    return {"pass": not blocking, "same_host": same_host, "mismatches": mismatches,
             "blocking": blocking, "warnings": warnings, "checks": checks}
 
 
@@ -865,4 +892,29 @@ def baseline_missing_decision(root: Optional[Path] = None) -> Dict[str, Any]:
         "message": "missing baseline on {} branch {}: {}".format(
             "release" if release else "feature", name or "<unknown>",
             "fail closed" if release else "warn and continue"),
+    }
+
+
+def provenance_decision(mismatches: List[str], root: Optional[Path] = None) -> Dict[str, Any]:
+    """Fail closed on a release branch, warn and continue on a feature branch.
+
+    A cross-host run cannot support a wall-clock verdict, but the SLO still applies and
+    the CI gate reads the structured ``gate`` block rather than this human sentence. On
+    a feature branch the mismatch is therefore named and the relative bands become
+    advisory; a release branch has no reviewer between the run and the number, so it
+    stays a hard failure.
+    """
+    repo_root = Path(root) if root is not None else BASELINE_ROOT.parent.parent
+    code, branch = _git_output(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    name = branch if code == 0 else ""
+    release = not name or name in RELEASE_BRANCHES or name.startswith("release/")
+    detail = ", ".join(mismatches)
+    return {
+        "mismatches": list(mismatches),
+        "branch": name or "<unknown>",
+        "release": release,
+        "exit_code": 1 if release else 0,
+        "message": "baseline provenance mismatch on {} branch {}: {}: {}".format(
+            "release" if release else "feature", name or "<unknown>", detail,
+            "fail closed" if release else "relative bands are advisory, SLO still blocks"),
     }
