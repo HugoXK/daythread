@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `policy.Request` now rejects a non-string `principal` with `PolicyRuleError: request.principal: expected a string` instead of leaking a bare `TypeError` out of `fnmatch` when a rule matches on it (#162).
 - `dt net check` no longer lets `net.allow_hosts` or `net.allow_private` waive
   the plaintext gate for a host whose resolved answers are public:
   `net.allow_http=1` is the only plaintext waiver, and the allowlist keeps

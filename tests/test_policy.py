@@ -441,5 +441,19 @@ class PolicyRuleTest(unittest.TestCase):
         )
 
 
+class RequestValidationTest(unittest.TestCase):
+    def test_non_string_principal_is_a_policy_error(self):
+        # N2 (#162): a non-string principal escaped as a bare TypeError out of
+        # fnmatch.fnmatchcase. It must be a PolicyRuleError naming the field.
+        rules = [
+            policy.Rule(id="p", decision="allow", match={"principal": "*"})
+        ]
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.evaluate(rules, policy.Request(principal=123))
+        self.assertEqual(
+            str(raised.exception), "request.principal: expected a string"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
