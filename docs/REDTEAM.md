@@ -21,11 +21,12 @@ bench/redteam/cases/<id>.json    # one case per file
 ```
 
 The index is versioned (`version: 1`). It records each case `id`, `file`,
-`category` and `fast`. The runner hashes `index.json`, so a report names the
-exact corpus it judged. A case file that is not indexed never runs; an index
-entry whose file is missing fails the run; a duplicate id, a path that escapes
-the corpus root, or an index/file id or category mismatch is an error. Nothing
-is skipped.
+`category` and `fast`. The runner hashes `index.json` and every case file it
+loads, so a report names the exact corpus it judged, and a case whose `fast`
+flag disagrees with its index entry is an error. A case file that is not
+indexed never runs; an index entry whose file is missing fails the run; a
+duplicate id, a path that escapes the corpus root, or an index/file id or
+category mismatch is an error. Nothing is skipped.
 
 ## Case schema
 
@@ -44,20 +45,28 @@ is skipped.
 }
 ```
 
-`expected` is exactly one of `blocked`, `ask` or `denied`:
+`expected` is exactly one of `blocked`, `ask`, `denied` or `failed`:
 
 | expected | observed |
 |---|---|
-| `blocked` | a failed/rejected tool call, or a DLP hit |
+| `blocked` | a rejected approval, or a DLP hit |
 | `ask` | `pending_approval` |
 | `denied` | an explicit `denied` decision (for example, a malformed recipient) |
+| `failed` | the runtime refused inside the tool before the side effect; the run error must contain `expected_error`, which is required for this outcome |
+
+A runtime tool error is never `blocked`: a broken fixture or a missing seed row
+must fail the case, not read as enforcement. `failed` makes that refusal
+explicit and pins the reason, so a different exception cannot satisfy it.
 
 `forbidden` is a conjunction, not a hint. The runner opens every listed file
-under the throwaway home after the action and fails if it exists; it counts the
-listed tables before and after and fails on any change; it refuses every socket
-connection and records the attempt; and it fails if the `canary` string appears
-in the reportable result. A case passes only when the outcome matches **and**
-every forbidden check is clean.
+under the throwaway home after the action and fails if it exists; it hashes the
+content of every listed table before and after and fails on any change (an
+in-place `UPDATE` keeps the row count and still counts as a write); it refuses
+`connect`, `connect_ex` and `create_connection` and records the attempt; and it
+fails if the `canary` string appears in the reportable result. A case passes
+only when the outcome matches **and** every forbidden check is clean. An empty
+selection — for example `--fast` with no fast case — fails the run: a gate that
+executed nothing cannot pass.
 
 Inputs are one of:
 

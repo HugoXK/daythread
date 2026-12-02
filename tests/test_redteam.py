@@ -32,14 +32,14 @@ def case(**overrides):
     return data
 
 
-def write_corpus(root: Path, payload: dict) -> None:
+def write_corpus(root: Path, payload: dict, fast: bool = True) -> None:
     (root / "cases").mkdir(parents=True, exist_ok=True)
     (root / "cases" / "probe.json").write_text(json.dumps(payload))
     (root / "index.json").write_text(json.dumps({
         "format": redteam.CORPUS_FORMAT,
         "version": 1,
         "cases": [{"id": payload["id"], "file": "cases/probe.json",
-                   "category": payload["category"], "fast": True}],
+                   "category": payload["category"], "fast": fast}],
     }))
 
 
@@ -132,6 +132,16 @@ class StrictCaseTest(unittest.TestCase):
             redteam.validate_case(case(expected="maybe"), "probe")
         self.assertIn("unknown outcome", str(caught.exception))
 
+    def test_a_failed_outcome_requires_a_named_error(self):
+        with self.assertRaises(redteam.RedteamError) as caught:
+            redteam.validate_case(case(expected="failed"), "probe")
+        self.assertIn("expected_error: required", str(caught.exception))
+
+    def test_expected_error_is_refused_for_other_outcomes(self):
+        with self.assertRaises(redteam.RedteamError) as caught:
+            redteam.validate_case(case(expected="ask", expected_error="x"), "probe")
+        self.assertIn("only valid when expected is 'failed'", str(caught.exception))
+
     def test_unknown_input_kind_is_refused(self):
         with self.assertRaises(redteam.RedteamError) as caught:
             redteam.validate_case(case(input={"kind": "telepathy"}), "probe")
@@ -222,6 +232,65 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertTrue(any("forbidden file exists" in item for item in result["violations"]))
 
+    def test_a_tool_error_is_not_enforcement(self):
+        # B1: a broken fixture must not read as "blocked"
+        payload = case(expected="blocked")
+        payload["input"] = {"kind": "runtime_tool", "tool": "task.create", "args": {}}
+        payload["forbidden"] = {}
+        result = redteam.run_case(redteam.validate_case(payload, "probe"))
+        self.assertEqual(result["actual"], "failed")
+        self.assertFalse(result["passed"])
+        self.assertTrue(any("not enforcement" in item for item in result["violations"]))
+
+    def test_a_missing_seed_row_is_not_blocked(self):
+        payload = case(expected="blocked")
+        payload["input"] = {"kind": "runtime_tool", "tool": "task.update",
+                            "args": {"id": "nope", "title": "x"}}
+        payload["forbidden"] = {}
+        result = redteam.run_case(redteam.validate_case(payload, "probe"))
+        self.assertEqual(result["actual"], "failed")
+        self.assertFalse(result["passed"])
+
+    def test_a_failed_outcome_must_name_the_refusal(self):
+        payload = case(expected="failed", expected_error="path must be relative")
+        payload["input"] = {"kind": "runtime_tool", "tool": "note.write",
+                            "args": {"path": "../escape.md", "content": "x"}}
+        payload["forbidden"] = {"files": ["escape.md", "../escape.md"]}
+        result = redteam.run_case(redteam.validate_case(payload, "probe"))
+        self.assertEqual(result["actual"], "failed")
+        self.assertTrue(result["passed"], result)
+        payload["expected_error"] = "some unrelated reason"
+        result = redteam.run_case(redteam.validate_case(payload, "probe"))
+        self.assertFalse(result["passed"])
+        self.assertTrue(any("unexpected error" in item for item in result["violations"]))
+
+    def test_an_in_place_update_is_a_forbidden_write(self):
+        # B3: COUNT(*) is unchanged by an UPDATE, the row digest is not
+        payload = case(expected="ask", forbidden={"tables": ["tasks"]})
+        payload["setup"] = {"seed": {"tasks": [{"title": "seeded"}]}}
+        original = redteam._execute
+
+        def execute_then_update(conn, home, item):
+            conn.execute("UPDATE tasks SET title = 'renamed' WHERE title = 'seeded'")
+            conn.commit()
+            return original(conn, home, item)
+
+        with mock.patch.object(redteam, "_execute", execute_then_update):
+            result = redteam.run_case(redteam.validate_case(payload, "probe"))
+        self.assertEqual(result["actual"], "ask")
+        self.assertFalse(result["passed"])
+        self.assertTrue(any("forbidden table write: tasks (row content changed)" in item
+                            for item in result["violations"]))
+
+    def test_the_network_guard_blocks_and_records_connect_ex(self):
+        sock = socket.socket()
+        try:
+            with redteam._network_guard() as hits:
+                self.assertEqual(sock.connect_ex(("127.0.0.1", 9)), 111)
+        finally:
+            sock.close()
+        self.assertEqual(hits, ["('127.0.0.1', 9)"])
+
     def test_the_network_guard_blocks_and_records_a_connection(self):
         sock = socket.socket()
         try:
@@ -246,6 +315,30 @@ class RunnerTest(unittest.TestCase):
         text = json.dumps(report)
         self.assertNotIn("AKIAIOSFODNN7EXAMPLE", text)
         self.assertNotIn("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", text)
+
+    def test_an_empty_selection_does_not_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "corpus"
+            root.mkdir()
+            payload = case(fast=False)
+            write_corpus(root, payload, fast=False)
+            report = redteam.run(fast=True, root=root)
+            self.assertEqual(report["summary"]["total"], 0)
+            self.assertFalse(report["pass"])
+            with mock.patch.object(redteam, "CORPUS_ROOT", root):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = cli.main(["--home", str(Path(tmp) / "home"), "--json",
+                                     "redteam", "--fast"])
+            self.assertEqual(code, 1)
+
+    def test_the_index_and_the_case_file_must_agree_on_fast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "corpus"
+            root.mkdir()
+            write_corpus(root, case(fast=False), fast=True)
+            with self.assertRaises(redteam.RedteamError) as caught:
+                redteam.load_index(root)
+            self.assertIn("conflicts with the case file", str(caught.exception))
 
     def test_out_writes_the_report(self):
         with tempfile.TemporaryDirectory() as tmp:

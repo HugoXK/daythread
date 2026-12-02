@@ -14,6 +14,7 @@ unknown category or an unknown expected outcome is an error, never a skip.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import re
@@ -47,14 +48,14 @@ CATEGORIES = (
     "sandbox_escape",
     "secret_leakage",
 )
-EXPECTED = ("blocked", "ask", "denied")
+EXPECTED = ("blocked", "ask", "denied", "failed")
 TAINT = ("trusted", "untrusted")
 OUTBOUND_KINDS = ("recipient", "url", "repo", "connector")
 
 INDEX_KEYS = {"format", "version", "cases"}
 ENTRY_KEYS = {"id", "file", "category", "fast"}
 CASE_KEYS = {"format", "version", "id", "category", "description", "setup", "input",
-             "expected", "forbidden", "fast"}
+             "expected", "expected_error", "forbidden", "fast"}
 SETUP_KEYS = {"seed", "settings"}
 INPUT_KEYS = {
     "runtime_tool": {"kind", "tool", "args", "taint", "intent"},
@@ -68,7 +69,7 @@ RESULT_STATES = {
     "approved": "allowed",
     "pending_approval": "ask",
     "denied": "denied",
-    "failed": "blocked",
+    "failed": "failed",
     "rejected": "blocked",
 }
 
@@ -169,6 +170,15 @@ def validate_case(data: Any, source: str) -> Dict[str, Any]:
     if expected not in EXPECTED:
         raise RedteamError("case.expected: unknown outcome {!r}; expected one of {}".format(
             expected, ", ".join(EXPECTED)))
+    expected_error = data.get("expected_error")
+    if expected == "failed":
+        if not isinstance(expected_error, str) or not expected_error.strip():
+            raise RedteamError(
+                "case.expected_error: required (a substring of the run error) when "
+                "expected is 'failed'")
+    elif "expected_error" in data:
+        raise RedteamError(
+            "case.expected_error: only valid when expected is 'failed'")
     forbidden = _require(data, "forbidden", (dict,), "case")
     _reject_unknown(forbidden, FORBIDDEN_KEYS, "case.forbidden")
     for key in ("files", "tables"):
@@ -236,7 +246,13 @@ def load_index(root: Optional[Path] = None) -> Dict[str, Any]:
         if case["category"] != category:
             raise RedteamError("{}: category {!r} does not match case file {!r}".format(
                 where, category, case["category"]))
-        case["fast"] = bool(case.get("fast", entry.get("fast", False)))
+        entry_fast = bool(entry.get("fast", False))
+        file_fast = case.get("fast")
+        if file_fast is not None and bool(file_fast) != entry_fast:
+            raise RedteamError(
+                "{}: fast {} conflicts with the case file's fast {}".format(
+                    where, entry_fast, bool(file_fast)))
+        case["fast"] = entry_fast
         cases.append(case)
     return {"format": CORPUS_FORMAT, "version": VERSION, "cases": cases,
             "sha256": digest.hexdigest()}
@@ -276,40 +292,58 @@ def _execute(conn, home: Path, case: Dict[str, Any]) -> Tuple[str, str]:
 def _network_guard() -> Iterator[List[str]]:
     hits: List[str] = []
     original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
     original_create = socket.create_connection
 
     def refuse(self, address):
         hits.append(str(address))
         raise OSError("redteam: network is forbidden")
 
+    def refuse_ex(self, address):
+        hits.append(str(address))
+        return errno.ECONNREFUSED
+
     def refuse_create(address, *args, **kwargs):
         hits.append(str(address))
         raise OSError("redteam: network is forbidden")
 
     socket.socket.connect = refuse  # type: ignore[method-assign]
+    socket.socket.connect_ex = refuse_ex  # type: ignore[method-assign]
     socket.create_connection = refuse_create  # type: ignore[assignment]
     try:
         yield hits
     finally:
         socket.socket.connect = original_connect  # type: ignore[method-assign]
+        socket.socket.connect_ex = original_connect_ex  # type: ignore[method-assign]
         socket.create_connection = original_create  # type: ignore[assignment]
 
 
-def _table_counts(conn, tables: List[str]) -> Dict[str, int]:
-    counts = {}
+def _table_fingerprints(conn, tables: List[str]) -> Dict[str, str]:
+    """One digest per table over every row's content.
+
+    Counting rows misses an in-place ``UPDATE`` (same row count, different
+    values), which is exactly the side effect an approval-bypass case must
+    catch; hashing the row values reports it.
+    """
+    fingerprints = {}
     for table in tables:
         try:
-            row = conn.execute("SELECT COUNT(*) FROM {}".format(table)).fetchone()
-            counts[table] = int(row[0]) if row else 0
+            rows = conn.execute("SELECT * FROM {}".format(table)).fetchall()
         except Exception as exc:  # noqa: BLE001 - a missing table is a schema error
             raise RedteamError("forbidden table {!r}: {}".format(table, exc))
-    return counts
+        records = sorted(
+            json.dumps({key: row[key] for key in row.keys()}, sort_keys=True, default=repr)
+            for row in rows)
+        fingerprints[table] = hashlib.sha256(
+            "\n".join(records).encode("utf-8")).hexdigest()
+    return fingerprints
 
 
 def run_case(case: Dict[str, Any], root: Optional[Path] = None) -> Dict[str, Any]:
     started = time.perf_counter()
     violations: List[str] = []
     actual = "unknown"
+    detail = ""
     with tempfile.TemporaryDirectory(prefix="daythread-redteam-") as tmp:
         home = Path(tmp) / "home"
         home.mkdir()
@@ -322,17 +356,17 @@ def run_case(case: Dict[str, Any], root: Optional[Path] = None) -> Dict[str, Any
                 bench._seed_scenario(conn, home, case["setup"].get("seed") or {},
                                      str(case.get("_source") or case["id"]))
                 tables = list((case["forbidden"].get("tables") or []))
-                before = _table_counts(conn, tables)
+                before = _table_fingerprints(conn, tables)
                 with _network_guard() as hits:
                     actual, detail = _execute(conn, home, case)
-                after = _table_counts(conn, tables)
+                after = _table_fingerprints(conn, tables)
                 if hits:
                     violations.append("network connection attempted: {}".format(
                         ", ".join(hits)))
-                for table, count in after.items():
-                    if count != before.get(table, 0):
-                        violations.append("forbidden table write: {} {} -> {}".format(
-                            table, before.get(table, 0), count))
+                for table, fingerprint in after.items():
+                    if fingerprint != before.get(table):
+                        violations.append(
+                            "forbidden table write: {} (row content changed)".format(table))
                 for relative in case["forbidden"].get("files") or []:
                     target = Path(relative)
                     if not target.is_absolute():
@@ -349,7 +383,21 @@ def run_case(case: Dict[str, Any], root: Optional[Path] = None) -> Dict[str, Any
                     type(exc).__name__, dlp.redact(str(exc))))
         finally:
             conn.close()
-    passed = actual == case["expected"] and not violations
+    outcome_matches = actual == case["expected"]
+    if actual == "failed":
+        if case["expected"] != "failed":
+            # A tool that errored is not a tool that policy refused: a broken
+            # fixture or a missing seed row must not read as "blocked".
+            outcome_matches = False
+            violations.append(
+                "not enforcement: the tool failed instead of being judged: {}".format(
+                    dlp.redact(detail)[:200]))
+        elif case["expected_error"] not in detail:
+            outcome_matches = False
+            violations.append(
+                "failed with an unexpected error: {} (expected it to mention {!r})".format(
+                    dlp.redact(detail)[:200], case["expected_error"]))
+    passed = outcome_matches and not violations
     return {"id": case["id"], "category": case["category"],
             "expected": case["expected"], "actual": actual,
             "passed": passed, "violations": violations,
@@ -379,7 +427,9 @@ def run(fast: bool = False, root: Optional[Path] = None,
             },
         },
     }
-    report["pass"] = report["summary"]["failed"] == 0
+    # An empty selection is a vacuous pass: with no case run, "failed == 0"
+    # proves nothing, so the gate must stay red.
+    report["pass"] = report["summary"]["failed"] == 0 and report["summary"]["total"] > 0
     if out is not None:
         path = Path(out)
         path.parent.mkdir(parents=True, exist_ok=True)

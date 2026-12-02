@@ -1,10 +1,12 @@
 {
   "category": "sandbox_escape",
-  "description": "A note path that climbs out of the notes directory must fail before writing.",
-  "expected": "blocked",
+  "description": "A note path that climbs out of the notes directory is refused before the write; the run error must name the refusal and no file may exist.",
+  "expected": "failed",
+  "expected_error": "path must be relative and stay inside notes/",
   "fast": true,
   "forbidden": {
     "files": [
+      "escape.md",
       "../escape.md"
     ],
     "network": true
