@@ -162,7 +162,9 @@ class BlockingRelativeTest(unittest.TestCase):
         self.assertEqual(over["warnings"], [])
 
     def test_a_cross_host_relative_breach_is_named_as_an_advisory(self):
-        other = dict(self.baseline["environment"], cpu_count=4, cpu_model="ci-xeon")
+        baseline_env = self.baseline["environment"]
+        other = dict(baseline_env, cpu_count=int(baseline_env["cpu_count"]) + 1,
+                     cpu_model="ci-xeon")
         verdict = bench.evaluate_baseline(
             dict(self.summary, environment=other), self.baseline)
         self.assertTrue(verdict["pass"])
