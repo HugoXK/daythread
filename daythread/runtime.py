@@ -25,7 +25,7 @@ from .errors import (
     RunConflictError,
     UncertainOutcomeError,
 )
-from .ledger import append_step, get_steps, verify_run
+from .ledger import append_step, checkpoint_run, get_steps, verify_run
 from .tools import ToolContext, ToolResult, apply_undo, get_tool
 
 RISK_ORDER = planner.RISK_ORDER
@@ -953,6 +953,9 @@ def execute_run(
                 {"steps": sorted(completed), "fencing_token": fencing_token},
                 fencing_token=fencing_token,
             )
+        # Completion closes the trailing checkpoint window after the last
+        # step, so a finished run is provable without waiting for an append.
+        checkpoint_run(conn, run_id, final=True)
         obs.incr(conn, "runs.completed")
         obs.audit(
             conn,
