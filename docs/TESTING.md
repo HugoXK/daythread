@@ -1,8 +1,12 @@
 # Testing
 
-`make test` runs the whole suite with the standard library. `make ci` adds lint
-and a byte-compile pass; `make coverage` writes the report. `make typecheck`
-runs the incremental static type gate described below.
+`make test` runs the suite with the standard library: everything except the
+type-gate tests, which skip unless the `dev` extra (the pinned checker) is
+installed, so a bare checkout stays green. `make ci` adds lint and a
+byte-compile pass; `make coverage` writes the report. `make typecheck` runs the
+incremental static type gate described below, and the `typecheck` CI job
+installs the dev extra, so a missing checker fails the pipeline instead of
+skipping there.
 
 ## Static type gate (`make typecheck`)
 
@@ -22,7 +26,12 @@ make typecheck
 `<file>:<line>:<error-code>  # owner=<login> issue=<issue>`. The gate
 (`scripts/type_gate.py`) fails in both directions: a reported error missing from
 the baseline is new, and a baseline entry that mypy no longer reports is stale.
-Type checking never replaces behavioral tests.
+One known limitation: entries are unique per `(file, line, code)`, so two
+genuinely identical errors on the same line cannot both be recorded — such a
+pair must be fixed, or split by changing the code so the errors differ. The
+gate's configuration failures (missing or malformed baseline, duplicate entry,
+missing checker, unparsable output) exit 2 and are covered by
+`tests/test_type_gate.py`. Type checking never replaces behavioral tests.
 
 To update the baseline:
 

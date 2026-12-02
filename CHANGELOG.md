@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
+  run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
+  fails on new as well as stale entries; the checker lives in the `dev` extra
+  and no runtime dependency changes. `tests/test_type_gate.py` skips itself when
+  mypy is absent so the documented standard-library suite stays green, while the
+  CI job still fails closed. `models.py` is annotated; the other five modules and
+  their public signatures remain open follow-ups.
 - Commitment completion (#255 follow-up): `complete(..., source="user")` and
   `dt commitment done --source user` are accepted instead of rejected, while
   `local` remains a compatibility alias. The due scan queues its candidates in
