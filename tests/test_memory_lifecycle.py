@@ -375,7 +375,7 @@ class MemoryLifecycleTest(unittest.TestCase):
 
 
 class MemoryLifecycleMigrationTest(unittest.TestCase):
-    def test_v15_database_upgrades_to_v18_and_second_migrate_is_a_no_op(self):
+    def test_v15_database_upgrades_to_the_latest_version_and_second_migrate_is_a_no_op(self):
         with tempfile.TemporaryDirectory() as tmp:
             conn = connect(Path(tmp) / "db.sqlite")
             try:
@@ -401,7 +401,7 @@ class MemoryLifecycleMigrationTest(unittest.TestCase):
                     migrations.migrate(
                         conn, target=migrations.LATEST_VERSION, snapshot=False
                     ),
-                    18,
+                    19,
                 )
                 columns = {
                     row["name"]
@@ -425,9 +425,12 @@ class MemoryLifecycleMigrationTest(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertTrue(
-                    {"import_runs", "conflict_clusters", "conflict_members"}.issubset(
-                        tables
-                    )
+                    {
+                        "import_runs",
+                        "conflict_clusters",
+                        "conflict_members",
+                        "ledger_checkpoints",
+                    }.issubset(tables)
                 )
                 indexes = {
                     row["name"]
@@ -441,6 +444,7 @@ class MemoryLifecycleMigrationTest(unittest.TestCase):
                         "idx_import_runs_created",
                         "idx_conflict_clusters_status",
                         "idx_conflict_clusters_key",
+                        "idx_ledger_checkpoints_run",
                     }.issubset(indexes)
                 )
                 row = conn.execute("SELECT * FROM facts WHERE id = 'v15'").fetchone()
