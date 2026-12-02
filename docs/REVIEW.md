@@ -19,7 +19,21 @@ tip authored by `HugoXK-bot`. A new commit moves the head and voids an older PAS
    reviewer posted no verdict. An explicit `REQUEST_CHANGES` still blocks.
 
 `REQUEST_CHANGES` always blocks, even if an earlier PASS exists. The newest
-verdict wins.
+verdict wins. A new commit re-arms the requirement: the verdict binds to the
+head SHA, never to the pull request.
+
+## The gate never fails open
+
+The gate never fails open on an exception. When the run raises, it publishes a
+completed `review-gate` check at the evaluated head with `failure`, and that
+summary says `gate could not evaluate` plus the exception type and message. It
+does not inherit a previous `success`: a re-run that errors publishes `failure`
+instead of inheriting a previous `success`. If neither the API nor the event
+payload yields a head SHA there is nothing to publish against, so the job exits
+non-zero and says in writing that no check was published — an unclosable case is
+recorded, not glossed. The error summary never reuses the wording of a
+substantive ruling (a missing `Security:` line, a `REQUEST_CHANGES`), so a red
+context always says which of the two it is.
 
 ## Security evidence on `risk:T3` pull requests
 

@@ -81,6 +81,19 @@ class ReferenceTableTest(unittest.TestCase):
 
 
 class ReviewDocTest(unittest.TestCase):
+    def test_the_doc_says_the_gate_never_fails_open_on_an_exception(self):
+        """`#218` AC5: the fail-closed rule is prose a reader can find, and pinned."""
+        text = (ROOT / "docs" / "REVIEW.md").read_text(encoding="utf-8")
+        self.assertIn("## The gate never fails open", text)
+        section = " ".join(text.split("## The gate never fails open", 1)[1].split())
+        self.assertIn(
+            "a re-run that errors publishes `failure` instead of inheriting a "
+            "previous `success`",
+            section,
+        )
+        self.assertIn("gate could not evaluate", section)
+        self.assertIn("no check was published", section)
+
     def test_the_t3_security_section_states_the_rule_and_its_limit(self):
         text = (ROOT / "docs" / "REVIEW.md").read_text(encoding="utf-8")
         self.assertIn("## Security evidence on `risk:T3` pull requests", text)

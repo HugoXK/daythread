@@ -38,6 +38,7 @@ decision is surfaced in the check summary and through `--attribute <author>`.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -82,7 +83,7 @@ DOC_PREFIXES = ("docs/", "changelog.d/")
 LANE = "daythread"
 LANE_DOMAIN = "daythread.invalid"
 SEAT_PREFIX = "Daythread "
-SUPPORTED_POLICY_VERSION = 2
+SUPPORTED_POLICY_VERSION = 3
 GIT_AUTHOR_RE = re.compile(r"^\s*(?P<name>[^<>]*?)\s*<(?P<email>[^<>\s]*)>\s*$")
 
 # `attribution_line` uses this marker so a reader can tell "refused by policy"
@@ -172,14 +173,61 @@ def _decision(state: str, author: str, reason: str, seat: str = "") -> dict[str,
     return {"state": state, "seat": seat, "author": author, "reason": reason}
 
 
+def _policy_today(today: datetime.date | None) -> datetime.date:
+    return today if today is not None else datetime.date.today()
+
+
+def authors_table(authors: Any) -> tuple[dict[str, datetime.date], str]:
+    """Validate the `authors` table; return name -> expiry, or an empty map and why.
+
+    Every entry is an object with exactly `name` and `until`; `until` is an ISO
+    `YYYY-MM-DD` date. A string entry (the version-2 form), a missing or
+    unparseable date, or an unknown key invalidates the whole table: the reader
+    already fails closed on a malformed list, and one bad entry must not leave a
+    half-admitted roster behind.
+    """
+    if not isinstance(authors, list):
+        return {}, "authors is not a list of {name, until} entries"
+    table: dict[str, datetime.date] = {}
+    for index, entry in enumerate(authors, 1):
+        if not isinstance(entry, dict):
+            return {}, f"authors entry {index} is not an object with name and until"
+        unknown = sorted(set(entry) - {"name", "until"})
+        if unknown:
+            return {}, f"authors entry {index} carries unknown key {unknown[0]!r}"
+        name = entry.get("name")
+        until = entry.get("until")
+        if not isinstance(name, str) or not name.strip():
+            return {}, f"authors entry {index} carries no name"
+        if not isinstance(until, str):
+            return {}, f"authors entry {index} ({name}) carries no until date"
+        try:
+            expiry = datetime.date.fromisoformat(until)
+        except ValueError:
+            return {}, f"authors entry {index} ({name}) has an unparseable until {until!r}"
+        if until != expiry.isoformat():
+            return {}, f"authors entry {index} ({name}) has an unparseable until {until!r}"
+        table[name] = expiry
+    return table, ""
+
+
 def attribute(
-    name: str, email: str, policy: dict[str, Any] | None = None
+    name: str,
+    email: str,
+    policy: dict[str, Any] | None = None,
+    today: datetime.date | None = None,
 ) -> dict[str, str]:
     """Decide whether `name <email>` may be named as a pull request author.
 
-    Fail-closed: an unsupported policy version, a malformed `authors` list, a
-    name outside the list, or an address that is not that seat's own identity
-    all produce `unattributed`. Nothing here raises for bad policy input.
+    Fail-closed: an unsupported policy version, a malformed `authors` table, a
+    name outside it, an address that is not that seat's own identity, or an
+    entry whose `until` has passed all produce `unattributed`. Nothing here
+    raises for bad policy input.
+
+    Admission is a property of the name string with a declared lifetime, not a
+    live-seat lookup: the table is read from the base branch, where no Bot tree
+    exists, so `today <= until` is the only liveness the reader can prove. A
+    lapsed entry says when it ended, so a human reads expiry rather than a typo.
     """
     policy = load_policy() if policy is None else policy
     display = f"{name} <{email}>" if email else str(name or "")
@@ -193,13 +241,17 @@ def attribute(
             display,
             f"policy version {seen} is not supported ({SUPPORTED_POLICY_VERSION})",
         )
-    authors = policy.get("authors")
-    if not isinstance(authors, list) or not all(
-        isinstance(entry, str) for entry in authors
-    ):
-        return _decision("unattributed", display, "authors is not a list of names")
-    if not name or name not in authors:
+    table, malformed = authors_table(policy.get("authors"))
+    if malformed:
+        return _decision("unattributed", display, malformed)
+    if not name or name not in table:
         return _decision("unattributed", display, f"{name or 'author'} is not in authors")
+    expiry = table[name]
+    current = _policy_today(today)
+    if current > expiry:
+        return _decision(
+            "unattributed", display, f"{name}: admission ended {expiry.isoformat()}"
+        )
     expected = seat_email(name)
     if expected is None:
         return _decision(
@@ -212,7 +264,11 @@ def attribute(
     return _decision("admitted", display, f"{name} <{expected}>", seat=name)
 
 
-def attribute_author(raw: str, policy: dict[str, Any] | None = None) -> dict[str, str]:
+def attribute_author(
+    raw: str,
+    policy: dict[str, Any] | None = None,
+    today: datetime.date | None = None,
+) -> dict[str, str]:
     """Decide from a git author string; an unparseable one is unattributed."""
     parsed = parse_git_author(raw)
     if parsed is None:
@@ -221,7 +277,7 @@ def attribute_author(raw: str, policy: dict[str, Any] | None = None) -> dict[str
             str(raw or ""),
             "author is not a `Name <email>` pair",
         )
-    return attribute(parsed[0], parsed[1], policy)
+    return attribute(parsed[0], parsed[1], policy, today)
 
 
 def attribution_line(result: dict[str, str]) -> str:
@@ -702,31 +758,39 @@ def default_branch_sha() -> str:
         return ""
 
 
-def publish_check(
-    pull: dict[str, Any], ok: bool, detail: str, attribution: str = ""
-) -> None:
-    head = str(pull["head"]["sha"])
+def _post_check(
+    head: str, ok: bool, detail: str, attribution: str = "", force: bool = False
+) -> bool:
+    """POST one completed `review-gate` run; False when it was refused or skipped.
+
+    `force` skips the "already this conclusion and summary" shortcut. The error
+    path needs it: a second run on a sha that already carries `success` may only
+    narrow the result to `failure`, never inherit the earlier green.
+    """
+    if not head:
+        return False
     # The required `review-gate` context must describe a pull request head, not
     # `main`: a comment-triggered run resolves to the default branch, and a
     # merged fast-forward pull request can share its sha. Refuse to repaint the
     # required name there; the comment job carries `review-gate-comment`.
-    if head and head == default_branch_sha():
+    if head == default_branch_sha():
         print(f"review-gate: {head[:7]} is the default branch; not publishing {CHECK_NAME}")
-        return
+        return False
     conclusion = "success" if ok else "failure"
     summary = detail
     if attribution:
         summary = f"{detail}\n\ntip author {attribution}"
-    current = latest_check(head)
-    current_summary = str((current or {}).get("output", {}).get("summary") or "")
-    if (
-        current
-        and current.get("status") == "completed"
-        and current.get("conclusion") == conclusion
-        and current_summary == summary
-    ):
-        print(f"review-gate: {head[:7]} already {conclusion}")
-        return
+    if not force:
+        current = latest_check(head)
+        current_summary = str((current or {}).get("output", {}).get("summary") or "")
+        if (
+            current
+            and current.get("status") == "completed"
+            and current.get("conclusion") == conclusion
+            and current_summary == summary
+        ):
+            print(f"review-gate: {head[:7]} already {conclusion}")
+            return False
     api(
         "/check-runs",
         method="POST",
@@ -742,6 +806,45 @@ def publish_check(
         },
     )
     print(f"review-gate: {head[:7]} {conclusion} — {summary}")
+    return True
+
+
+def publish_check(
+    pull: dict[str, Any],
+    ok: bool,
+    detail: str,
+    attribution: str = "",
+    force: bool = False,
+) -> bool:
+    return _post_check(str(pull["head"]["sha"]), ok, detail, attribution, force)
+
+
+def evaluation_failure(head: str, error: BaseException) -> str:
+    """The summary an exception owes the sha it could not evaluate.
+
+    It names the full tip sha, so a reader can tell which run is being replaced,
+    and it says the gate could not evaluate rather than reusing the text of a
+    substantive ruling: an exception is not a missing `Security:` line and must
+    not read like one.
+    """
+    return (
+        f"gate could not evaluate {head} — {type(error).__name__}: {error}"
+    )
+
+
+def publish_evaluation_error(number: int, head: str, error: BaseException) -> bool:
+    """Publish `failure` for a sha the gate could not evaluate; never inherit green.
+
+    When neither the API nor the event payload yields a head sha there is
+    nothing to publish against, so the run says so in writing and stays red.
+    """
+    if not head:
+        print(
+            f"review-gate: #{number} ERROR — no head sha from the API or the "
+            "event payload; no check run published"
+        )
+        return False
+    return _post_check(head, False, evaluation_failure(head, error), force=True)
 
 
 def report_attribution(number: int, pull: dict[str, Any], policy: dict[str, Any]) -> str:
@@ -764,6 +867,23 @@ def cli(argv: list[str]) -> int | None:
     return None
 
 
+def payload_head(payload: dict[str, Any], number: int) -> str:
+    """The evaluated head sha as the event payload carries it, or "".
+
+    `pulls/{number}` may be what raised, and then there is no `pull` to read a
+    sha from. `pull_request.head.sha` needs no extra call; when the payload
+    describes a different pull request its sha is not this one's.
+    """
+    pull = payload.get("pull_request")
+    if not isinstance(pull, dict):
+        return ""
+    held = pull.get("number")
+    if held is not None and int(held) != number:
+        return ""
+    head = pull.get("head")
+    return str(head.get("sha") or "") if isinstance(head, dict) else ""
+
+
 def main() -> None:
     policy = load_policy()
     reviewer = reviewer_login(policy)
@@ -775,17 +895,33 @@ def main() -> None:
         return
     failures = 0
     for number in numbers:
+        head = ""
         try:
             pull = api(f"/pulls/{number}")
+            head = str(pull.get("head", {}).get("sha") or "") or payload_head(payload, number)
             if pull.get("draft") is True:
                 print(f"review-gate: #{number} is a draft; skipped")
                 continue
             ok, detail = evaluate(pull, reviewer, auto_pass_t0_docs)
             attribution = report_attribution(number, pull, policy)
             publish_check(pull, ok, detail, attribution=attribution)
-        except RuntimeError as error:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as error:
+            # Fail closed: an exception is a result, and it owes the sha a
+            # published `failure`. Only KeyboardInterrupt and SystemExit are
+            # allowed to escape unrecorded.
             failures += 1
-            print(f"review-gate: #{number} ERROR — {error}")
+            print(f"review-gate: #{number} ERROR — {type(error).__name__}: {error}")
+            try:
+                publish_evaluation_error(
+                    number, head or payload_head(payload, number), error
+                )
+            except Exception as publish_error:
+                print(
+                    f"review-gate: #{number} ERROR — the failure check could not be "
+                    f"published: {type(publish_error).__name__}: {publish_error}"
+                )
     if failures:
         sys.exit(1)
 

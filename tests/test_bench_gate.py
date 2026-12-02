@@ -180,7 +180,8 @@ class DecidedByTest(unittest.TestCase):
             root = Path(tmp)
             baseline_file = root / "memory.json"
             baseline_file.write_text(json.dumps(BASELINE), encoding="utf-8")
-            summary = {"pass": True, "scenarios": [{"name": "ok", "pass": True}]}
+            summary = {"pass": True, "gate": _verdict(),
+                       "scenarios": [{"name": "ok", "pass": True}]}
             result = {"command": ["python3", "-m", "daythread"], "returncode": 0,
                       "summary": summary, "stderr": ""}
             probes = [{"probe": "path", "refused": True, "error": "BenchGuardError: x",
@@ -203,7 +204,8 @@ class DecidedByTest(unittest.TestCase):
             root = Path(tmp)
             baseline_file = root / "memory.json"
             baseline_file.write_text(json.dumps(BASELINE), encoding="utf-8")
-            summary = {"pass": True, "scenarios": [{"name": "ok", "pass": True}]}
+            summary = {"pass": True, "gate": _verdict(),
+                       "scenarios": [{"name": "ok", "pass": True}]}
             result = {"command": ["python3", "-m", "daythread"], "returncode": 0,
                       "summary": summary, "stderr": ""}
             good = [{"probe": "path", "refused": True, "error": "BenchGuardError: x",
@@ -256,7 +258,15 @@ class GateDecisionTest(unittest.TestCase):
         self.assertTrue(bench_gate.suite_passed(0, _verdict()))
         self.assertFalse(bench_gate.suite_passed(1, _verdict()), "a failing suite cannot pass")
         self.assertFalse(bench_gate.suite_passed(0, _verdict(passed=False)))
-        self.assertTrue(bench_gate.suite_passed(0, None), "no baseline: nothing to gate")
+        self.assertFalse(
+            bench_gate.suite_passed(0, None),
+            "a missing verdict is not evidence of a pass: the CLI can exit 0 with "
+            "unreadable JSON, and `verdict.get('pass', True)` read that as green",
+        )
+        for unusable in ({}, {"warnings": []}, ["pass"], "pass", {"pass": 1}):
+            with self.subTest(verdict=unusable):
+                self.assertFalse(bench_gate.suite_passed(0, unusable))
+        self.assertTrue(bench_gate.suite_passed(0, {"pass": True}))
 
     def test_render_names_baseline_current_delta_threshold_and_command(self):
         text = bench_gate.render_suite("memory", 0, _verdict(), BASELINE,
@@ -278,6 +288,70 @@ class GateDecisionTest(unittest.TestCase):
         self.assertIn("Verdict: **PASS** (advisory relative-delta in p50_ms)", advisory)
         self.assertIn("no baseline: the gate could not run",
                       bench_gate.render_suite("memory", 0, None, None, "cmd"))
+
+
+class SummaryEscapingTest(unittest.TestCase):
+    """#195: PR-controlled text cannot forge the step summary or the log."""
+
+    def _verdict_with_metric(self, metric):
+        return {"pass": False, "warnings": [], "mismatches": [], "checks": [
+            {"metric": metric, "baseline": 1.0, "observed": 2.0, "delta": 1.0,
+             "verdict": "slo_breach"}]}
+
+    def test_a_pipe_in_a_metric_name_cannot_open_a_table_column(self):
+        text = bench_gate.render_suite("memory", 1, self._verdict_with_metric("a|b"),
+                                       BASELINE, "cmd")
+        row = [line for line in text.splitlines() if "a\\|b" in line][0]
+        self.assertTrue(row.startswith("| a\\|b |"), row)
+        cells = [cell for cell in re.split(r"(?<!\\)\|", row)[1:-1]]
+        self.assertEqual(len(cells), 5, row)
+
+    def test_a_terminal_escape_is_dropped_from_the_summary(self):
+        text = bench_gate.render_suite("memory", 1,
+                                       self._verdict_with_metric("\x1b[31mp95_ms"),
+                                       BASELINE, "cmd")
+        self.assertNotIn("\x1b", text)
+        self.assertIn("[31mp95_ms", text)
+
+    def test_warnings_and_mismatches_are_escaped_too(self):
+        advisory = bench_gate.render_suite("memory", 0, _verdict(warnings=["p50|ms"]),
+                                           BASELINE, "cmd")
+        self.assertIn("advisory relative-delta in p50\\|ms", advisory)
+        verdict = self._verdict_with_metric("p50_ms")
+        verdict["mismatches"] = ["host|name"]
+        text = bench_gate.render_suite("memory", 1, verdict, BASELINE, "cmd")
+        self.assertIn("host\\|name", text)
+
+    def test_escaped_leaves_ordinary_text_alone(self):
+        self.assertEqual(bench_gate.escaped("p95_ms"), "p95_ms")
+        self.assertEqual(bench_gate.escaped(24.4), "24.4")
+
+
+class RealHomeTest(unittest.TestCase):
+    """#195: the artifact names the runner's home only as a boolean."""
+
+    def test_the_payload_carries_a_boolean_not_an_absolute_home(self):
+        real = {"payload": None}
+
+        def runner(command, **kwargs):
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(
+                {"pass": True, "gate": _verdict()}), stderr="")
+
+        def record(path, payload):
+            real["payload"] = payload
+
+        with mock.patch.object(bench_gate, "run_cli", runner), \
+                mock.patch.object(bench_gate, "_write_json", record), \
+                mock.patch.object(bench_gate, "guard_probes", lambda *a, **k: []), \
+                mock.patch.object(bench_gate, "baseline_path",
+                                  lambda suite, root=None: Path("/nonexistent")), \
+                mock.patch.dict(os.environ, {"HOME": "/home/runner"}):
+            bench_gate.main(["--suite", "memory"])
+        payload = real["payload"]
+        self.assertIsNotNone(payload)
+        self.assertNotIn("real_home", payload)
+        self.assertIsInstance(payload["real_home_differs"], bool)
+        self.assertNotIn("/home/runner", json.dumps(payload))
 
 
 class CliRunTest(unittest.TestCase):
@@ -361,7 +435,8 @@ class MainExitCodeTest(unittest.TestCase):
                    "home": "/tmp/x"} for name in ("path", "socket", "write")]
         summary = {"scenarios": [{"name": "s", "pass": True}],
                    "gate": {"pass": True, "warnings": [], "mismatches": [], "checks": []}}
-        result = {"command": ["x"], "returncode": 0, "summary": summary, "stderr": ""}
+        result = {"command": ["x"], "returncode": 0,
+                  "summary": dict(summary, gate=_verdict()), "stderr": ""}
         with mock.patch.object(bench_gate, "guard_probes", return_value=probes), \
                 mock.patch.object(bench_gate, "run_cli", return_value=result):
             return bench_gate.main(argv)
@@ -453,7 +528,8 @@ class EverySignalRendersTest(unittest.TestCase):
 
     def _result(self, returncode=0, summary=None):
         if summary is None:
-            summary = {"pass": True, "scenarios": [{"name": "ok", "pass": True}]}
+            summary = {"pass": True, "gate": _verdict(),
+                       "scenarios": [{"name": "ok", "pass": True}]}
         return {"command": ["python3", "-m", "daythread"], "returncode": returncode,
                 "summary": summary, "stderr": ""}
 
