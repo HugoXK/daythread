@@ -24,6 +24,40 @@
   index entry is an error. Forbidden tables are compared by row content rather
   than `COUNT(*)`, so an in-place `UPDATE` is reported as a write, and the
   network guard now also refuses `connect_ex`. `docs/REDTEAM.md` is updated.
+- Brief composer v2 (#101): `dt brief` and `GET /v1/today` now return the
+  sections `highlights`, `schedule`, `tasks`, `needs_attention` and
+  `suggested_actions`, each item carrying a stable citation
+  (`[c:xxxxxxxx]`). A model may add one framing sentence; ungrounded output or
+  a timeout is rejected with an explicit `degraded`/`fallback_reason` rather
+  than silently inventing facts. Sensitive facts are filtered before
+  composition. Delivery is idempotent per `(kind, local_date)`, and a failed
+  outbox write leaves the brief `undelivered` with a queued notification for
+  retry. The framing sentence is persisted, a concurrent first composition for
+  the same `(kind, local_date)` replays the winner's row instead of raising an
+  `IntegrityError`, and each composition records `brief.generated`,
+  `brief.latency_ms` and citation counts plus `brief.delivered`/`brief.failed`
+  audit events carrying the context hash.
+- Weekly proactivity transparency report (#102): `dt proactive report` and
+  `GET/POST /v1/proactivity/report` derive per-kind deliveries, feedback,
+  deferred candidates, budget use, interrupts, emergency-lane approvals, false
+  positives and hashed muted topics from `candidates`, `feedback` and
+  `budgets`. The report has an opt-out, a stable checksum, and an explicit
+  `incomplete` state when a source table is missing. Week boundaries follow the
+  requested timezone's calendar rather than the UTC date, and deferred
+  candidates are reported as `undetermined` instead of being attributed to the
+  budget. `/ui/proactivity` renders it without candidate titles or message
+  bodies.
+- Commitment tracker (#103): migration v13 adds `commitments`; `dt commitment`
+  and `/v1/commitments` keep proposals untracked until explicit confirmation,
+  turn due dates into candidates (never sends), support snooze/drop/complete
+  with conflicting-evidence review, and require human approval for follow-up
+  `message.send` runs. Due dates and snoozes are compared as normalized UTC
+  instants, so a stored `+08:00` value no longer hides a due commitment;
+  `secret`/`health` commitments never become candidates; connector-sourced
+  completions route to `needs_review` instead of closing silently; and a
+  follow-up run must be the one proposed for that commitment. `/ui/commitments`
+  lists them.
+
 - `/ui` embeds the API bearer token only on explicit operator opt-in (`#15`,
   Option A): `api.ui_embed_token` defaults to `0`, so an unauthenticated
   `GET /ui` carries no credential and the page explains the opt-in.

@@ -1251,6 +1251,88 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v13(conn: sqlite3.Connection) -> None:
+    # #101/#102/#103: composed briefs, transparency reports, commitments.
+    # The unique keys are the idempotency boundary: one brief per kind and
+    # local date, one report per ISO week and timezone.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS briefs (
+            id              TEXT PRIMARY KEY,
+            kind            TEXT NOT NULL CHECK (kind IN ('morning', 'evening')),
+            local_date      TEXT NOT NULL,
+            generated_at    TEXT NOT NULL,
+            model           TEXT,
+            context_hash    TEXT NOT NULL,
+            sections_json   TEXT NOT NULL,
+            citations_json  TEXT NOT NULL,
+            framing         TEXT,
+            status          TEXT NOT NULL DEFAULT 'generated',
+            degraded        INTEGER NOT NULL DEFAULT 0,
+            fallback_reason TEXT,
+            delivered_at    TEXT,
+            notification_id TEXT,
+            length          TEXT NOT NULL DEFAULT 'standard',
+            UNIQUE(kind, local_date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_briefs_date
+            ON briefs(local_date, kind);
+
+        CREATE TABLE IF NOT EXISTS proactivity_reports (
+            id               TEXT PRIMARY KEY,
+            week_start       TEXT NOT NULL,
+            week_end         TEXT NOT NULL,
+            timezone         TEXT NOT NULL,
+            generated_at     TEXT NOT NULL,
+            counts_json      TEXT NOT NULL,
+            checksum         TEXT NOT NULL,
+            status           TEXT NOT NULL DEFAULT 'generated',
+            incomplete       INTEGER NOT NULL DEFAULT 0,
+            incomplete_reason TEXT,
+            delivered_at     TEXT,
+            notification_id  TEXT,
+            UNIQUE(week_start, timezone)
+        );
+
+        CREATE TABLE IF NOT EXISTS commitments (
+            id                    TEXT PRIMARY KEY,
+            description           TEXT NOT NULL,
+            counterparty          TEXT,
+            direction             TEXT NOT NULL DEFAULT 'outbound',
+            due_at                TEXT,
+            due_raw               TEXT,
+            status                TEXT NOT NULL DEFAULT 'proposed'
+                                  CHECK (status IN (
+                                      'proposed', 'active', 'snoozed', 'done',
+                                      'dropped', 'needs_review'
+                                  )),
+            needs_clarification   INTEGER NOT NULL DEFAULT 0,
+            sensitivity           TEXT NOT NULL DEFAULT 'normal',
+            source                TEXT NOT NULL DEFAULT 'user',
+            fact_id               TEXT,
+            run_id                TEXT,
+            reminder_policy       TEXT NOT NULL
+                                  DEFAULT '{"on_due": true, "followup_days": [1]}',
+            completed_evidence_id TEXT,
+            completed_source      TEXT,
+            review_reason         TEXT,
+            created_at            TEXT NOT NULL,
+            updated_at            TEXT NOT NULL,
+            confirmed_at          TEXT,
+            completed_at          TEXT,
+            snoozed_until         TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_commitments_dedupe
+            ON commitments(
+                description, COALESCE(counterparty, ''), COALESCE(due_at, '')
+            );
+        CREATE INDEX IF NOT EXISTS idx_commitments_due
+            ON commitments(status, due_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1273,6 +1355,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(10, "circuit breaker state", _migrate_v10),
     Migration(11, "circuit breaker probe lease", _migrate_v11),
     Migration(12, "run lease fencing and recovery", _migrate_v12),
+    Migration(13, "briefs, proactivity reports, commitments", _migrate_v13),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

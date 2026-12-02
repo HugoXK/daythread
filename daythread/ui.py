@@ -16,7 +16,7 @@ import json
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from . import brief, memory, runtime
+from . import brief, commitments, memory, proactivity, runtime
 from . import connectors as connectors_module
 
 __all__ = [
@@ -217,8 +217,16 @@ def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, 
 
 def today_view(conn) -> Dict[str, Any]:
     data = brief.morning_brief(conn)
+    record = brief.compose(conn, "morning", data=data)
+    report = proactivity.weekly_report(
+        conn, week="current", home=None, deliver=False, persist=False
+    )
     return {
         "date": data["date"],
+        "brief": record,
+        "sections": record["sections"],
+        "report": report,
+        "commitments": commitments.list_commitments(conn),
         "headline": "{} events · {} tasks due · {} commitments".format(
             len(data.get("calendar") or []),
             len(data.get("tasks") or []),
@@ -342,7 +350,9 @@ def _shell(
         '<style nonce="{nonce}">{css}</style>\n</head>\n<body>\n'
         '<a class="skip" href="#main">Skip to content</a>\n'
         '<header class="top"><span class="brand">Daythread</span><nav>'
-        '<a href="/ui">Today</a><a href="/ui/approvals">Approvals</a></nav></header>\n'
+        '<a href="/ui">Today</a><a href="/ui/approvals">Approvals</a>'
+        '<a href="/ui/proactivity">Proactivity</a>'
+        '<a href="/ui/commitments">Commitments</a></nav></header>\n'
         '<main id="main">\n{body}\n</main>\n'
         '<script type="application/json" id="dt-data" nonce="{nonce}">{payload}</script>\n'
         '<script nonce="{nonce}">{script}</script>\n</body>\n</html>\n'
@@ -450,6 +460,22 @@ def today_page(
             "".join("<li>{}</li>".format(esc(item)) for item in view["items"])
             or '<li class="muted">Nothing scheduled.</li>',
         ),
+        '<h2 id="proactivity">Proactivity this week</h2>'
+        '<div class="card" data-proactivity><p>{} interrupts · {} deferred · {} false positives</p>'
+        '<p><a href="/ui/proactivity">Open the weekly report</a></p></div>'.format(
+            view["report"]["counts"]["interrupts"],
+            view["report"]["counts"]["deferred"]["total"],
+            view["report"]["counts"]["false_positives"],
+        ),
+        '<h2 id="commitments">Commitments</h2><ul class="plain">{}</ul>'.format(
+            "".join(
+                '<li class="card" data-commitment>{} · {}</li>'.format(
+                    esc(item["status"]), esc(item["description"])
+                )
+                for item in view["commitments"]
+            )
+            or '<li class="muted">No commitments.</li>'
+        ),
         '<h2 id="actions">Next actions</h2><ul class="plain">{}</ul>'.format(
             "".join(
                 '<li class="card" data-action>{}</li>'.format(esc(action["label"]))
@@ -519,6 +545,99 @@ def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
     )
     payload = {"code": problem.get("code", ""), "trace_id": problem.get("trace_id", "")}
     return _shell(str(problem.get("title", "Error")), page_nonce, body, payload, _COPY_TRACE_SCRIPT)
+
+
+def _bar(sent: int, maximum: int) -> str:
+    width = int(round(100 * sent / maximum)) if maximum else 0
+    return (
+        '<div class="bar" role="img" aria-label="{sent} of {maximum} interrupts">'
+        '<span style="width:{width}%"></span></div>'
+    ).format(sent=sent, maximum=maximum, width=max(0, min(width, 100)))
+
+
+def proactivity_page(
+    conn, page_nonce: str, embed_token: Optional[str] = None
+) -> str:
+    report = proactivity.weekly_report(
+        conn, week="current", home=None, deliver=False, persist=False
+    )
+    counts = report["counts"]
+    budget_rows = "".join(
+        "<li>{} {} <span class=\"muted\">{} / {}</span></li>".format(
+            esc(row["date"]), _bar(row["sent"], row["max_sent"]), row["sent"], row["max_sent"]
+        )
+        for row in counts["budget"]
+    ) or '<li class="muted">No interrupts recorded this week.</li>'
+    kinds = "".join(
+        "<li>{}: {}</li>".format(esc(kind), count)
+        for kind, count in sorted(counts["delivered_by_kind"].items())
+    ) or '<li class="muted">Nothing delivered.</li>'
+    muted = "".join(
+        "<li><code>{}</code> ×{}</li>".format(esc(topic["topic_hash"]), topic["count"])
+        for topic in counts["top_muted_topics"]
+    ) or '<li class="muted">No muted topics.</li>'
+    body = [
+        _embed_banner(embed_token),
+        "<h1>Proactivity</h1>",
+        '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'.format(
+            esc(report["week_start"]),
+            esc(report["week_end"]),
+            esc(report["timezone"]),
+            esc(report["checksum"][:16]),
+        ),
+        '<h2 id="interrupts">Interrupts</h2>',
+        '<div class="card" data-proactivity-report><p>{} interrupts · {} deferred · {} false positives</p>'
+        "<ul class=\"plain\">{}</ul></div>".format(
+            counts["interrupts"],
+            counts["deferred"]["total"],
+            counts["false_positives"],
+            budget_rows,
+        ),
+        '<h2 id="delivered">Delivered by kind</h2><ul class="plain">{}</ul>'.format(kinds),
+        '<h2 id="muted">Muted topics (hashed)</h2><ul class="plain">{}</ul>'.format(muted),
+        '<p class="muted">No candidate titles or message bodies appear here; '
+        "topics are one-way hashes.</p>",
+    ]
+    if report.get("incomplete"):
+        body.insert(
+            3,
+            '<p class="card warning">Incomplete: {}</p>'.format(
+                esc(report.get("incomplete_reason", "unknown"))
+            ),
+        )
+    return _shell("Proactivity", page_nonce, "\n".join(body), {"report": report}, "")
+
+
+def commitments_page(
+    conn, page_nonce: str, embed_token: Optional[str] = None
+) -> str:
+    items = commitments.list_commitments(conn)
+    rows = []
+    for item in items:
+        rows.append(
+            '<li class="row" data-commitment="{id}">'
+            '<p class="muted">{status} · due {due}{clarify}</p>'
+            "<h3>{description}</h3>"
+            '<p class="muted">{counterparty}</p></li>'.format(
+                id=esc(item["id"]),
+                status=esc(item["status"]),
+                due=esc(item.get("due_at") or item.get("due_raw") or "unset"),
+                clarify=" · needs clarification" if item.get("needs_clarification") else "",
+                description=esc(item["description"]),
+                counterparty=esc(item.get("counterparty") or "no counterparty"),
+            )
+        )
+    body = [
+        _embed_banner(embed_token),
+        "<h1>Commitments</h1>",
+        '<p class="muted">Proposals stay untracked until you confirm them. '
+        "Due reminders become candidates, never sends.</p>",
+        '<ul class="plain" data-commitments>{}</ul>'.format(
+            "".join(rows) or '<li class="muted">No commitments.</li>'
+        ),
+    ]
+    return _shell("Commitments", page_nonce, "\n".join(body), {"count": len(items)}, "")
+
 
 
 def approvals_page(

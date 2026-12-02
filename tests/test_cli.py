@@ -59,6 +59,50 @@ class CliTest(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(data["kind"], "morning")
 
+    def test_brief_v2_flags_and_weekly_report(self):
+        code, out, err = run_cli(
+            ["--home", self.home, "--json", "brief", "--kind", "evening", "--length", "short"]
+        )
+        self.assertEqual(code, 0, err)
+        brief = json.loads(out)
+        self.assertEqual(brief["kind"], "evening")
+        self.assertEqual(brief["length"], "short")
+        self.assertIn("sections", brief)
+
+        code, out, err = run_cli(
+            ["--home", self.home, "proactive", "report", "--week", "current", "--format", "json"]
+        )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertRegex(report["checksum"], r"^[0-9a-f]{64}$")
+        self.assertIn("delivered_by_kind", report["counts"])
+
+    def test_commitment_cli_requires_confirmation(self):
+        from datetime import datetime, timedelta, timezone
+
+        due = (datetime.now(timezone.utc) + timedelta(days=10)).date().isoformat()
+        code, out, err = run_cli(
+            [
+                "--home",
+                self.home,
+                "--json",
+                "commitment",
+                "create",
+                "Send the deck",
+                "--due",
+                due,
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        created = json.loads(out)
+        self.assertEqual(created["status"], "proposed")
+
+        code, out, err = run_cli(
+            ["--home", self.home, "--json", "commitment", "confirm", created["id"]]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["status"], "active")
+
     def test_act_approve_ledger_and_export(self):
         code, out, _ = run_cli(
             [
