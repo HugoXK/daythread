@@ -3,10 +3,11 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from daythread import crypto, receipt
-from daythread.db import connect, init_db
+from daythread import crypto, receipt, runtime
+from daythread.db import canonical, connect, init_db, utc_now
 from daythread.server import ApiServer
 
 
@@ -86,6 +87,63 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(run["state"], "completed")
         return run
+
+    def seed_stale_run(self):
+        conn = connect(self.db_path)
+        try:
+            now = utc_now()
+            past = (
+                datetime.now(timezone.utc) - timedelta(seconds=30)
+            ).isoformat()
+            conn.execute(
+                "INSERT INTO runs(id, intent, tool, args, state, risk, decision, "
+                "created_at, updated_at, lease_owner, lease_until) VALUES("
+                "'run-stale01', 'crashed', 'note.write', ?, 'running', 'write', "
+                "'allow', ?, ?, 'gone:1', ?)",
+                (
+                    canonical({"path": "a.md", "content": "A"}),
+                    now,
+                    now,
+                    past,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return "run-stale01"
+
+    def test_stale_runs_listing_and_recover_endpoint(self):
+        run_id = self.seed_stale_run()
+        status, runs = self.request("GET", "/v1/runs?stale=1")
+        self.assertEqual(status, 200)
+        self.assertEqual([run["id"] for run in runs], [run_id])
+        self.assertEqual(runs[0]["lease_owner"], "gone:1")
+
+        status, payload = self.request(
+            "POST", "/v1/runs/{}/recover".format(run_id)
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["recovered"])
+        self.assertEqual(payload["run"]["state"], "paused")
+        self.assertEqual(payload["run"]["fencing_token"], 1)
+        self.assertIsNone(payload["run"]["lease_owner"])
+
+        # A live (or already recovered) run is reported, not stolen.
+        status, payload = self.request(
+            "POST", "/v1/runs/{}/recover".format(run_id)
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["recovered"])
+        self.assertEqual(payload["run"]["state"], "paused")
+
+        status, document = self.request("GET", "/v1/openapi.json")
+        self.assertEqual(status, 200)
+        self.assertIn("/v1/runs/{id}/recover", document["paths"])
+        conn = connect(self.db_path)
+        try:
+            self.assertEqual(runtime.stale_runs(conn), [])
+        finally:
+            conn.close()
 
     def test_health_without_auth(self):
         status, body = self.request("GET", "/v1/health", auth=False)

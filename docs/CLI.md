@@ -307,7 +307,9 @@ Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
 ```bash
 dt plan "<intent>" [--execute] [--file plan.json] [--taint untrusted]
 dt act <tool> --arg k=v [--taint untrusted]
-dt runs | show <id> | ledger <id> --verify
+dt runs [--stale] | show <id> | ledger <id> --verify
+dt run show <id>              # lease owner, expiry and fencing token
+dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
 dt approve <id> | reject <id> | undo <id> | resume <id> | cancel <id>
@@ -315,6 +317,28 @@ dt policy show | set <risk> <allow|ask|deny> | lint <file>
 ```
 
 `taint=untrusted` forces approval for every non-read step.
+
+`dt run show` adds the lease to the run view: `lease_owner`, `lease_until` and
+`fencing_token`. The token is monotonic per run: every claim increments it, and
+a ledger or idempotency write is accepted only while the writer's token still
+matches `runs.fencing_token`. An executor whose lease was taken over gets
+`409 fencing_rejected` (`conflict`, not retryable) on its next write and stops
+instead of committing a late result. The lease renews at `lease_ttl/3` from a
+heartbeat thread; if a renewal fails the executor stops before its next step
+with `409 lease_lost`.
+
+`dt run recover` is the manual form of the startup sweep that `dt serve`,
+`dt ui` and `dt daemon` run before accepting work. It takes over every
+`running` run whose `lease_until` has passed (or is unset), bumps the fencing
+token, clears the lease, sets `recovered=1` and appends a `run.recovered`
+ledger step. A run whose next step is not idempotent and that already has an
+`execution_started` entry becomes `failed` with a `needs_review:` error, because
+the side effect may have happened; every other stale run becomes `paused` and
+`dt resume` continues it from its checkpoint. A run with a live lease is left
+alone and reported as `no stale runs`, and `--dry-run` lists what would change
+without writing. `dt runs --stale` is the read-only view of the same selection,
+and `GET /v1/runs?stale=1` plus `POST /v1/runs/<id>/recover` expose it over the
+local API.
 
 `dt receipt` projects a *finished* run's ledger into one deterministic document
 (`version`, `run`, step `hash`/`payload_digest` rows, `chain_head`, `policy`,

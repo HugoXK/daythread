@@ -1239,6 +1239,18 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
     _add_column(conn, "circuit_breakers", "probe_owner", "TEXT")
 
 
+def _migrate_v12(conn: sqlite3.Connection) -> None:
+    # Fencing tokens and recovery bookkeeping for the run lease (#63).  The
+    # columns are additive with defaults, so every existing row keeps working
+    # and a second apply is a no-op.  The index serves both the expiry sweep
+    # and `dt runs --stale`.
+    _add_column(conn, "runs", "fencing_token", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "runs", "recovered", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_runs_state_lease ON runs(state, lease_until)"
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1260,6 +1272,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(9, "webhook subscriptions", _migrate_v9),
     Migration(10, "circuit breaker state", _migrate_v10),
     Migration(11, "circuit breaker probe lease", _migrate_v11),
+    Migration(12, "run lease fencing and recovery", _migrate_v12),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

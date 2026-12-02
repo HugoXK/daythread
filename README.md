@@ -414,10 +414,18 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
 - **Taint**: `taint=untrusted` (external agent content, webhooks, email) forces
   approval for every non-read step even if the policy would auto-allow.
 - **Runtime leases**: only one executor can claim a run; leases expire and are
-  released on completion/failure. External/MCP/connector/shell steps run in a
-  subprocess and are killed by process group on timeout, including server
-  worker threads. Local steps use a main-thread signal timeout; cancellation is
-  checked between steps.
+  released on completion/failure. Every claim bumps `runs.fencing_token`, every
+  ledger and idempotency write is conditional on the token this executor holds,
+  so an executor that wakes up after a takeover cannot commit anything. A
+  heartbeat renews the lease at a third of its TTL and stops the executor before
+  its next step if renewal fails. On `serve`/`ui`/`daemon` startup the recovery
+  sweep moves `running` runs whose lease expired to `paused` (or `failed` with a
+  `needs_review:` error when a non-idempotent step may have run) and marks them
+  `recovered=1`; `dt run recover` does the same by hand, `dt runs --stale`
+  lists the candidates, and `dt run show` prints owner, expiry and token.
+  External/MCP/connector/shell steps run in a subprocess and are killed by
+  process group on timeout, including server worker threads. Local steps use a
+  main-thread signal timeout; cancellation is checked between steps.
 - **Retention**: old events, steps, audit, usage, messages, and connector items
   can be pruned; pending runs are always kept.
 - **Sensitivity**: `secret`/`health` facts are hidden from list/search/export/

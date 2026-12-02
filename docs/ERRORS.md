@@ -18,6 +18,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 | [`crypto_unavailable`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#crypto_unavailable) | 501 | usage | no | Install the optional dependency: pip install 'daythread[crypto]'. |
 | [`csrf_failed`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#csrf_failed) | 403 | auth | no | Reload the page so the CSRF token matches, then submit again. |
 | [`egress_denied`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#egress_denied) | 403 | policy | no | Add the host to the network policy with `dt net allow <host>` if it is intended. |
+| [`fencing_rejected`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#fencing_rejected) | 409 | conflict | no | Re-read the run: a newer claim owns it, so this executor must stop without writing. |
 | [`internal_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#internal_error) | 500 | internal | no | Retry once; if it persists run `dt doctor` and attach the trace id. |
 | [`invalid_decision`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_decision) | 400 | usage | no | Send a decision of approve or reject for a pending run. |
 | [`invalid_host`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_host) | 400 | usage | no | Request the API through the loopback host printed by `dt serve`. |

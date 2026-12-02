@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from .db import canonical, json_load, row_to_dict, utc_now
+from .errors import FencingRejectedError
 
 
 def _sha256(text: str) -> str:
@@ -68,8 +69,16 @@ def append_step(
     run_id: str,
     kind: str,
     payload: Dict[str, Any],
+    fencing_token: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Append a step to a run's hash chain."""
+    """Append a step to a run's hash chain.
+
+    When ``fencing_token`` is given the insert is conditional on the run still
+    carrying that token, in the same statement that writes the row.  A claim
+    that took the run over has already bumped the token, so a stale executor's
+    append inserts nothing and raises :class:`FencingRejectedError` instead of
+    forking the chain.
+    """
     created_at = utc_now()
     last = conn.execute(
         "SELECT seq, hash FROM run_steps WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
@@ -87,22 +96,42 @@ def append_step(
     }
     step_hash = _sha256(canonical(body))
     step_id = uuid4().hex
-    conn.execute(
-        """
-        INSERT INTO run_steps(id, run_id, seq, kind, payload, prev_hash, hash, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            step_id,
-            run_id,
-            seq,
-            kind,
-            canonical(payload),
-            prev_hash,
-            step_hash,
-            created_at,
-        ),
+    values = (
+        step_id,
+        run_id,
+        seq,
+        kind,
+        canonical(payload),
+        prev_hash,
+        step_hash,
+        created_at,
     )
+    if fencing_token is None:
+        conn.execute(
+            """
+            INSERT INTO run_steps(id, run_id, seq, kind, payload, prev_hash, hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            values,
+        )
+    else:
+        cursor = conn.execute(
+            """
+            INSERT INTO run_steps(id, run_id, seq, kind, payload, prev_hash, hash, created_at)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+                SELECT 1 FROM runs WHERE id = ? AND fencing_token = ?
+            )
+            """,
+            values + (run_id, int(fencing_token)),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise FencingRejectedError(
+                "run {} refused a ledger step from stale fencing token {}".format(
+                    run_id, fencing_token
+                )
+            )
     conn.commit()
     return {
         "id": step_id,
