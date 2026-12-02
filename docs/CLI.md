@@ -100,6 +100,37 @@ gap, or a database that is newer than the binary.
 
 Policy: never edit, reorder, or reformat a released migration. Add a new one.
 
+## Circuit breakers
+
+```bash
+dt breaker list [--json]   # key, state, failures, next probe time
+dt breaker reset <key>     # close one breaker after reviewing the failure
+```
+
+`runtime._execute_step` consults a persisted per-tool breaker before every
+attempt. State lives in `circuit_breakers` (migration v10) so an open breaker
+survives a restart; keys are the tool name, or `provider.action` for connector
+calls. States move `closed -> open -> half_open -> closed`:
+
+- **Error classes.** `retryable` (5xx, timeout, rate limit) may be retried and
+  may open a breaker; `non_retryable` (4xx validation, auth) is never retried and
+  never opens one, so a breaker cannot hide an auth failure; `uncertain` (network
+  reset after send) is never retried for a non-idempotent step. Every failed step
+  payload records `error_class`.
+- **Open.** After `runtime.breaker_threshold` (default 3) consecutive retryable
+  failures the breaker opens for `runtime.breaker_cooldown_seconds` (default 30,
+  capped by `runtime.breaker_max_cooldown_seconds`, default 900). A
+  `Retry-After` on the error extends the cooldown, never past the cap.
+- **Half-open.** The first call after the cooldown is the single probe; other
+  callers fail fast. A probe success closes the breaker, a probe failure reopens
+  it with a doubled cooldown.
+- **Backoff.** Retries use full jitter: `random() * min(cap, base * 2**n)` with
+  `base = 0.05s` and `cap = 2s`, so a retry storm cannot synchronise.
+- **Audit and metrics.** Opening a breaker writes `breaker.opened`, a probe
+  increments `breaker.probes`, retries increment `retry.attempts.<class>`, and
+  `dt breaker reset` writes `breaker.reset` (reset is only available from the
+  CLI, never from a tool). Breaker rows are not editable by tools.
+
 ## Outbound network (egress guard)
 
 All HTTP(S) in Daythread goes through `daythread/net.py`; direct

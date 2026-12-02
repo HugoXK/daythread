@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added per-tool circuit breakers with persisted state (migration v10
+  `circuit_breakers`): error classification (`retryable`, `non_retryable`,
+  `uncertain`), full-jitter exponential backoff, `Retry-After` support, and a
+  single half-open probe. `runtime._execute_step` refuses a call while the
+  breaker is open, records `error_class` on failed step payloads, and never
+  retries non-idempotent `uncertain` outcomes or auth/validation failures. New
+  `dt breaker list|reset`; reset is CLI-only and audited as `breaker.reset`
+  (#62).
 - `db.SCHEMA` is documented as migration v1's payload and is as frozen as
   `Migration(1)`: v1's checksum hashes its normalised text, so editing it
   after a release drifts every existing database. `dt db migrate --accept-drift`

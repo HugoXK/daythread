@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import obs, planner, policy, sandbox
+from . import breakers, obs, planner, policy, sandbox
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import LeaseLostError, UncertainOutcomeError
 from .ledger import append_step, get_steps, verify_run
@@ -611,8 +611,27 @@ def _execute_step(
         conn.commit()
 
     max_attempts = min(int(step.get("max_attempts", 1)), max(1, int(budget.get("max_retries", 1)) + 1))
+    breaker_key = breakers.key_for(step["tool"], step.get("args") or {})
     last_error: Optional[Exception] = None
     for attempt in range(1, max_attempts + 1):
+        try:
+            breakers.allow(conn, breaker_key)
+        except breakers.BreakerOpenError as exc:
+            append_step(
+                conn,
+                run["id"],
+                "execution_failed" if single else "step.failed",
+                {
+                    "step_id": step["id"],
+                    "tool": step["tool"],
+                    "attempt": attempt,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "error_class": breakers.NON_RETRYABLE,
+                },
+            )
+            obs.incr(conn, "steps.failed")
+            raise
         append_step(
             conn,
             run["id"],
@@ -640,6 +659,7 @@ def _execute_step(
                 result = _run_with_timeout(spec.handler, ctx, step["args"], max(timeout, 0.1))
         except Exception as exc:  # noqa: BLE001 - recorded per attempt
             last_error = exc
+            error_class = breakers.classify(exc)
             append_step(
                 conn,
                 run["id"],
@@ -650,11 +670,23 @@ def _execute_step(
                     "attempt": attempt,
                     "error": str(exc),
                     "error_type": type(exc).__name__,
+                    "error_class": error_class,
                 },
             )
             obs.incr(conn, "steps.failed")
-            if attempt < max_attempts and spec.idempotent:
-                time.sleep(min(0.05 * attempt, 0.2))
+            wait_hint = breakers.retry_after(exc)
+            breakers.record_failure(
+                conn, breaker_key, error_class, retry_after_seconds=wait_hint
+            )
+            retryable = error_class == breakers.RETRYABLE or (
+                error_class == breakers.UNCERTAIN and spec.idempotent
+            )
+            if attempt < max_attempts and spec.idempotent and retryable:
+                delay = breakers.backoff_delay(attempt)
+                if wait_hint:
+                    delay = min(max(delay, wait_hint), breakers.max_cooldown_seconds(conn))
+                obs.incr(conn, "retry.attempts.{}".format(error_class))
+                time.sleep(delay)
                 continue
             if not spec.idempotent:
                 conn.execute(
@@ -687,6 +719,7 @@ def _execute_step(
         conn.commit()
         append_step(conn, run["id"], "executed" if single else "step.succeeded", payload)
         obs.incr(conn, "steps.succeeded")
+        breakers.record_success(conn, breaker_key)
         return
     if last_error:
         raise last_error

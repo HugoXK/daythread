@@ -19,6 +19,7 @@ from . import (
     __version__,
     backup,
     bench,
+    breakers,
     brief,
     compliance,
     connectors,
@@ -104,6 +105,17 @@ def build_parser() -> argparse.ArgumentParser:
     for db_command in (db_migrate, db_status, db_verify):
         db_command.add_argument("--json", action="store_true", dest="as_json",
                                 default=argparse.SUPPRESS)
+    breaker_p = sub.add_parser("breaker", help="inspect and reset per-tool circuit breakers")
+    breaker_sub = breaker_p.add_subparsers(dest="breaker_cmd", required=True)
+    breaker_list = breaker_sub.add_parser("list", help="list breaker state")
+    breaker_list.add_argument("--json", action="store_true", dest="as_json",
+                              default=argparse.SUPPRESS)
+    breaker_reset = breaker_sub.add_parser(
+        "reset", help="close one breaker after reviewing the failure"
+    )
+    breaker_reset.add_argument("key")
+    breaker_reset.add_argument("--json", action="store_true", dest="as_json",
+                               default=argparse.SUPPRESS)
     net_p = sub.add_parser("net", help="check and manage outbound egress policy")
     net_sub = net_p.add_subparsers(dest="net_cmd", required=True)
     net_check = net_sub.add_parser("check", help="resolve and classify a URL")
@@ -653,6 +665,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         print("schema v{}".format(version))
     elif cmd == "db":
         _db(args, conn)
+    elif cmd == "breaker":
+        _breaker(args, conn)
     elif cmd == "net":
         _net(args, conn)
     elif cmd == "outbound":
@@ -1597,6 +1611,44 @@ def _config(args: argparse.Namespace, conn) -> None:
     elif args.config_cmd == "set":
         set_setting(conn, args.key, args.value)
         print("{} = {}".format(args.key, args.value))
+
+
+def _breaker(args: argparse.Namespace, conn) -> None:
+    if args.breaker_cmd == "reset":
+        if not breakers.reset(conn, args.key):
+            raise ValidationError("no breaker recorded for key {!r}".format(args.key))
+        payload = {"key": args.key, "state": breakers.CLOSED}
+        _print_json(payload) if args.as_json else print(
+            "breaker {}: closed".format(args.key)
+        )
+        return
+    rows = [
+        {
+            "key": row["key"],
+            "state": row["state"],
+            "failures": row["failures"],
+            "opened_at": row["opened_at"],
+            "next_probe_at": row["next_probe_at"],
+            "updated_at": row["updated_at"],
+        }
+        for row in breakers.list_rows(conn)
+    ]
+    if args.as_json:
+        _print_json(rows)
+        return
+    if not rows:
+        print("no circuit breakers recorded")
+        return
+    print("{:<28} {:<10} {:>8}  {}".format("KEY", "STATE", "FAILURES", "NEXT PROBE"))
+    for row in rows:
+        print(
+            "{:<28} {:<10} {:>8}  {}".format(
+                row["key"],
+                row["state"],
+                row["failures"],
+                row["next_probe_at"] or "-",
+            )
+        )
 
 
 def _db(args: argparse.Namespace, conn) -> None:

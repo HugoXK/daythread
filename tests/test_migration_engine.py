@@ -39,7 +39,7 @@ class RegistryTest(unittest.TestCase):
     def test_registry_is_contiguous_and_ordered(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
-        self.assertEqual(migrations.LATEST_VERSION, 9)
+        self.assertEqual(migrations.LATEST_VERSION, 10)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)
@@ -264,7 +264,7 @@ class ReviewFixTest(unittest.TestCase):
     def test_version_nine_ships_with_its_consumer(self):
         # v9 was dropped while #129 was closed and nothing read the table; the
         # version is born in the commit that adds a consumer (see c1bf684).
-        self.assertEqual(migrations.LATEST_VERSION, 9)
+        self.assertGreaterEqual(migrations.LATEST_VERSION, 9)
         self.assertIn(9, [item.version for item in migrations.MIGRATIONS])
         migrations.migrate(self.conn, snapshot=False)
         row = self.conn.execute(
