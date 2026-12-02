@@ -244,6 +244,25 @@ class CheckpointTest(unittest.TestCase):
         )
         self.conn.commit()
 
+    def test_in_band_checkpoint_counts_steps_since_the_last_window(self):
+        # Completion already folded seq 0..last; an absolute `(seq+1) % N`
+        # trigger would then skip the next window entirely (Reviewer 3's
+        # 260-appended-steps repro), so the trigger counts pending steps.
+        last = int(get_steps(self.conn, self.run["id"])[-1]["seq"])
+        for index in range(4):
+            append_step(
+                self.conn,
+                self.run["id"],
+                "tick",
+                {"i": index},
+                checkpoint_every=4,
+            )
+        checkpoints = list_checkpoints(self.conn, self.run["id"])
+        self.assertEqual(
+            [(item["start_seq"], item["end_seq"]) for item in checkpoints],
+            [(0, last), (last + 1, last + 4)],
+        )
+
     def test_migration_v19_creates_the_table(self):
         self.assertEqual(LATEST_VERSION, 19)
         row = self.conn.execute(
@@ -528,6 +547,29 @@ class AnchorTest(unittest.TestCase):
         anchor = write_anchor(self.path, self.conn, key="device", run_ids=[self.run["id"]])
         self.assertEqual(anchor_status(anchor, "x", "y", None), "anchor-unverified")
 
+    def test_offline_proof_relabelled_to_another_run_or_step_is_refused(self):
+        anchor = write_anchor(
+            self.path, self.conn, key="device", run_ids=[self.run["id"]]
+        )
+        proof = build_proof(self.conn, self.run["id"], 0, key="device")
+        self.assertTrue(
+            verify_proof(proof, conn=None, anchor=anchor, key="device")["ok"]
+        )
+        # Same leaf, same checkpoint and root: only the claimed identity moves.
+        relabelled = json.loads(json.dumps(proof))
+        relabelled["run_id"] = "run-somewhere-else"
+        result = verify_proof(relabelled, conn=None, anchor=anchor, key="device")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["anchored"], "anchor-mismatch")
+        self.assertIn(
+            "anchor entry does not cover", "; ".join(result["errors"])
+        )
+        moved = json.loads(json.dumps(proof))
+        moved["seq"] = 7
+        result = verify_proof(moved, conn=None, anchor=anchor, key="device")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["anchored"], "anchor-mismatch")
+
 
 class TamperLocalizationTest(unittest.TestCase):
     def setUp(self):
@@ -584,6 +626,182 @@ class TamperLocalizationTest(unittest.TestCase):
         verify_run(self.conn, self.run["id"])
         verify_run(self.conn, self.run["id"])
         self.assertEqual(get_steps(self.conn, self.run["id"]), before)
+
+
+class TamperRefusalTest(unittest.TestCase):
+    """A stale ``hash`` column must not launder a rewritten body."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "t.md", "content": "tamper"},
+            intent="test",
+        )
+        self.run_id = self.run["id"]
+        self.steps = get_steps(self.conn, self.run_id)
+        self.last_seq = int(self.steps[-1]["seq"])
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _rewrite_payload(self, seq, payload='{"i": 999}'):
+        self.conn.execute(
+            "UPDATE run_steps SET payload = ? WHERE run_id = ? AND seq = ?",
+            (payload, self.run_id, seq),
+        )
+        self.conn.commit()
+
+    def _drop_checkpoints(self):
+        self.conn.execute(
+            "DELETE FROM ledger_checkpoints WHERE run_id = ?", (self.run_id,)
+        )
+        self.conn.commit()
+
+    def test_proof_verification_rejects_a_rewritten_payload_with_a_stale_hash(self):
+        proof = build_proof(self.conn, self.run_id, 2)
+        self.assertTrue(verify_proof(proof, conn=self.conn)["ok"])
+        self._rewrite_payload(2)
+        self.assertFalse(verify_run(self.conn, self.run_id)[0])
+        result = verify_proof(proof, conn=self.conn)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any("stored hash" in error for error in result["errors"]),
+            result["errors"],
+        )
+
+    def test_checkpoint_refuses_a_window_whose_body_no_longer_matches(self):
+        self._drop_checkpoints()
+        self._rewrite_payload(2)
+        with self.assertRaises(LedgerProofError) as caught:
+            create_checkpoint(self.conn, self.run_id, 0, self.last_seq)
+        self.assertIn("tampered window", str(caught.exception))
+        self.assertEqual(list_checkpoints(self.conn, self.run_id), [])
+
+    def test_build_proof_refuses_to_fold_a_tampered_window(self):
+        self._drop_checkpoints()
+        self._rewrite_payload(2)
+        with self.assertRaises(LedgerProofError) as caught:
+            build_proof(self.conn, self.run_id, 2)
+        self.assertIn("tampered window", str(caught.exception))
+        self.assertEqual(list_checkpoints(self.conn, self.run_id), [])
+
+    def test_proof_over_a_deleted_row_fails(self):
+        proof = build_proof(self.conn, self.run_id, 0)
+        self.conn.execute(
+            "DELETE FROM run_steps WHERE run_id = ? AND seq = 0", (self.run_id,)
+        )
+        self.conn.commit()
+        result = verify_proof(proof, conn=self.conn)
+        self.assertFalse(result["ok"])
+        self.assertIn("no step is stored at that seq", result["errors"])
+        with self.assertRaises(LedgerProofError) as caught:
+            build_proof(self.conn, self.run_id, 1)
+        self.assertIn("missing stored steps", str(caught.exception))
+
+    def test_in_band_checkpoint_still_folds_an_intact_window(self):
+        self._drop_checkpoints()
+        created = checkpoint_run(
+            self.conn, self.run_id, every=2, final=False
+        )
+        self.assertTrue(created)
+        self.assertEqual(created[0]["start_seq"], 0)
+        self.assertEqual(created[0]["end_seq"], 1)
+
+
+class UnmigratedDatabaseTest(unittest.TestCase):
+    """The v18 shape the rollback recipe leaves behind: no checkpoint table."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.conn.execute("DROP TABLE ledger_checkpoints")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_run_completion_needs_no_checkpoint_table(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "v18.md", "content": "no table"},
+            intent="test",
+        )
+        self.assertEqual(run["state"], "completed")
+        self.assertEqual(list_checkpoints(self.conn, run["id"]), [])
+        ok, errors = verify_run(self.conn, run["id"])
+        self.assertTrue(ok, errors)
+
+    def test_writers_report_the_missing_table_instead_of_crashing(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "v18b.md", "content": "no table"},
+            intent="test",
+        )
+        run_id = run["id"]
+        for call in (
+            lambda: checkpoint_run(self.conn, run_id),
+            lambda: build_proof(self.conn, run_id, 0),
+            lambda: write_anchor(self.home / "a.json", self.conn, key="device"),
+        ):
+            with self.assertRaises(LedgerProofError) as caught:
+                call()
+            self.assertIn("no ledger_checkpoints table", str(caught.exception))
+
+
+class CliUnmigratedLedgerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self._env = patch.dict(os.environ, {LEDGER_KEY_ENV: ""})
+        self._env.start()
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "cli18.md", "content": "no table"},
+            intent="test",
+        )
+        self.run_id = run["id"]
+        self.conn.execute("DROP TABLE ledger_checkpoints")
+        self.conn.commit()
+        self.conn.close()
+
+    def tearDown(self):
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def test_ledger_commands_are_structured_without_the_table(self):
+        for argv in (
+            ("ledger", self.run_id, "--checkpoint"),
+            ("ledger", self.run_id, "--proof", "0"),
+            ("ledger", self.run_id, "--anchor"),
+        ):
+            code, out, err = run_cli(["--home", str(self.home), *argv])
+            self.assertEqual(code, 1, (argv, out, err))
+            self.assertIn("no ledger_checkpoints table", err)
+            self.assertNotIn("internal_error", err)
+        code, out, err = run_cli(
+            ["--home", str(self.home), "ledger", self.run_id, "--verify"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("ledger OK", out)
+        self.assertIn("checkpoints: none (linear chain only)", out)
 
 
 class CliLedgerTest(unittest.TestCase):
