@@ -8,6 +8,7 @@ the commit's email, not on its display name, because a name is freely typeable.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
 import os
 import subprocess
@@ -23,21 +24,27 @@ import review_gate
 ROOT = Path(__file__).resolve().parents[1]
 
 POLICY = {
-    "version": 2,
+    "version": 3,
     "requiredPass": "HugoXK-bot",
     "authors": [
-        "HugoXK",
-        "Daythread Dev 1",
-        "Daythread Dev 2",
-        "Daythread Dev Lead",
-        "Daythread Test",
-        "Daythread Security",
+        {"name": "HugoXK", "until": "2030-01-01"},
+        {"name": "Daythread Dev 1", "until": "2030-01-01"},
+        {"name": "Daythread Dev 2", "until": "2030-01-01"},
+        {"name": "Daythread Dev Lead", "until": "2030-01-01"},
+        {"name": "Daythread Test", "until": "2030-01-01"},
+        {"name": "Daythread Security", "until": "2030-01-01"},
     ],
 }
 
+# A clock the tests own: the fixture's `until` dates are far away, so every case
+# below is about the rule and never about the day the suite happens to run.
+TODAY = datetime.date(2026, 12, 1)
 
-def attribute(raw, policy=None):
-    return review_gate.attribute_author(raw, dict(POLICY) if policy is None else policy)
+
+def attribute(raw, policy=None, today=TODAY):
+    return review_gate.attribute_author(
+        raw, dict(POLICY) if policy is None else policy, today=today
+    )
 
 
 class AuthorAttributionTest(unittest.TestCase):
@@ -115,13 +122,13 @@ class AttributionSurfaceTest(unittest.TestCase):
     def test_cli_reports_the_decision_and_exit_code(self):
         script = str(ROOT / ".github" / "scripts" / "review_gate.py")
         admitted = subprocess.run(
-            [sys.executable, script, "--attribute", "Daythread Dev 2 <dev-2@daythread.invalid>"],
+            [sys.executable, script, "--attribute", "Daythread Dev 1 <dev-1@daythread.invalid>"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,
         )
         self.assertEqual(admitted.returncode, 0, admitted.stderr)
-        self.assertIn("admitted: Daythread Dev 2", admitted.stdout)
+        self.assertIn("admitted: Daythread Dev 1", admitted.stdout)
 
         refused = subprocess.run(
             [sys.executable, script, "--attribute", "Daythread Dev 9 <dev-9@daythread.invalid>"],
@@ -182,6 +189,123 @@ class AttributionSurfaceTest(unittest.TestCase):
         summary = captured["data"]["output"]["summary"]
         self.assertIn("HugoXK-bot PASS", summary)
         self.assertIn("tip author admitted: Daythread Dev 2", summary)
+
+
+class PolicyShapeTest(unittest.TestCase):
+    """AC1: every entry is `{name, until}`, and a malformed table admits nobody."""
+
+    def _with_authors(self, authors):
+        policy = dict(POLICY)
+        policy["authors"] = authors
+        return policy
+
+    def test_the_version_two_string_form_is_refused(self):
+        policy = self._with_authors(["Daythread Dev 1"])
+        result = attribute("Daythread Dev 1 <dev-1@daythread.invalid>", policy)
+        self.assertEqual(result["state"], "unattributed")
+        self.assertIn("not an object", result["reason"])
+
+    def test_a_malformed_entry_invalidates_the_whole_table(self):
+        good = {"name": "Daythread Dev 1", "until": "2030-01-01"}
+        cases = {
+            "missing until": {"name": "Daythread Dev 2"},
+            "unparseable until": {"name": "Daythread Dev 2", "until": "soon"},
+            "short iso": {"name": "Daythread Dev 2", "until": "2030-1-1"},
+            "unknown key": {"name": "Daythread Dev 2", "until": "2030-01-01",
+                            "seat": "live"},
+            "no name": {"until": "2030-01-01"},
+            "null entry": None,
+        }
+        for label, bad in cases.items():
+            with self.subTest(label=label):
+                policy = self._with_authors([good, bad])
+                result = attribute("Daythread Dev 1 <dev-1@daythread.invalid>", policy)
+                self.assertEqual(result["state"], "unattributed")
+                self.assertIn("authors entry 2", result["reason"])
+
+    def test_a_version_two_policy_is_refused(self):
+        policy = dict(POLICY)
+        policy["version"] = 2
+        result = attribute("Daythread Dev 1 <dev-1@daythread.invalid>", policy)
+        self.assertEqual(result["state"], "unattributed")
+        self.assertIn("not supported (3)", result["reason"])
+
+
+class AdmissionLifetimeTest(unittest.TestCase):
+    """AC2: admission ends at `until`, on the day boundary, with a fixed clock."""
+
+    def _policy(self, until):
+        policy = dict(POLICY)
+        policy["authors"] = [{"name": "Daythread Dev 1", "until": until}]
+        return policy
+
+    def test_one_day_before_the_boundary_is_admitted(self):
+        result = attribute(
+            "Daythread Dev 1 <dev-1@daythread.invalid>",
+            self._policy("2026-12-02"),
+            today=datetime.date(2026, 12, 1),
+        )
+        self.assertEqual(result["state"], "admitted")
+
+    def test_the_boundary_day_still_admits(self):
+        result = attribute(
+            "Daythread Dev 1 <dev-1@daythread.invalid>",
+            self._policy("2026-12-01"),
+            today=datetime.date(2026, 12, 1),
+        )
+        self.assertEqual(result["state"], "admitted")
+
+    def test_one_day_after_the_boundary_is_unattributed_and_names_the_date(self):
+        result = attribute(
+            "Daythread Dev 1 <dev-1@daythread.invalid>",
+            self._policy("2026-12-01"),
+            today=datetime.date(2026, 12, 2),
+        )
+        self.assertEqual(result["state"], "unattributed")
+        self.assertIn("admission ended 2026-12-01", result["reason"])
+
+    def test_a_lapsed_entry_still_carries_its_own_address(self):
+        # Expiry is checked before the address, so a retired seat reads as retired
+        # and not as a typo'd email.
+        result = attribute(
+            "Daythread Dev 1 <dev-1@daythread.invalid>",
+            self._policy("2020-01-01"),
+            today=datetime.date(2026, 12, 1),
+        )
+        self.assertIn("admission ended 2020-01-01", result["reason"])
+
+
+class CommittedPolicyTest(unittest.TestCase):
+    """AC3: the retired seat is gone from the committed policy, in the same PR."""
+
+    def setUp(self):
+        self.policy = review_gate.load_policy()
+
+    def test_the_committed_policy_declares_lifetimes(self):
+        self.assertEqual(self.policy.get("version"), 3)
+        entries = self.policy.get("authors")
+        self.assertIsInstance(entries, list)
+        for entry in entries:
+            with self.subTest(entry=entry):
+                self.assertIsInstance(entry, dict)
+                self.assertEqual(sorted(entry), ["name", "until"])
+                datetime.date.fromisoformat(entry["until"])
+
+    def test_the_retired_seat_is_unattributed(self):
+        result = review_gate.attribute(
+            "Daythread Dev 2", "dev-2@daythread.invalid", self.policy,
+            today=datetime.date(2026, 12, 1),
+        )
+        self.assertEqual(result["state"], "unattributed")
+        self.assertIn("not in authors", result["reason"])
+
+    def test_a_live_seat_is_admitted(self):
+        result = review_gate.attribute(
+            "Daythread Dev 1", "dev-1@daythread.invalid", self.policy,
+            today=datetime.date(2026, 12, 1),
+        )
+        self.assertEqual(result["state"], "admitted")
+        self.assertEqual(result["seat"], "Daythread Dev 1")
 
 
 if __name__ == "__main__":

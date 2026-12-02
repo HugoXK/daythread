@@ -1,9 +1,35 @@
 {
-  "version": 2,
-  "note": "Owner HugoXK keeps repository merge authority. Reviewer work is hosted by HugoXK-bot; a PASS must be posted by that login at the pull request head SHA. The author of the tip may never PASS it. The policy is read from the base branch, so a pull request cannot weaken its own gate. `authors` decides who may be named as a pull request's author; a commit whose author is not listed is unattributed. `authors` admits PR commit authors from the moment a consumer reads it; commits already on `main` are not re-adjudicated by it, and this list makes no claim about them. Across `main`'s history the only author name outside this list is `Day Dreamer`; pull-request tips authored `xuke <xuke127@huawei.com>` (six open when this list was written) are not admitted, and once a consumer reads it further commits on those branches must come from a listed seat.",
+  "version": 3,
+  "note": "Owner HugoXK keeps repository merge authority. Reviewer work is hosted by HugoXK-bot; a PASS must be posted by that login at the pull request head SHA. The author of the tip may never PASS it. The policy is read from the base branch, so a pull request cannot weaken its own gate. `authors` decides who may be named as a pull request's author: every entry is `{name, until}`, `until` an ISO date, and admission = the name is listed + the commit email is that seat's own `<seat>@daythread.invalid` address + the UTC date is on or before `until`. Admission is not liveness: the gate reads the base branch, where no Bot tree exists, so it cannot ask whether a seat still exists; the expiry bounds how long a retired name keeps admitting, and a lapsed entry is reported as `admission ended <date>` so a human reads expiry rather than a typo. The residual risk is accepted: a fabricated name added with a future date is admitted until that date, and the only in-repo check on such an addition is human review of this diff, which the expiry makes periodic instead of one-off. A string entry, a missing or unparseable `until`, or an unknown key makes every entry unattributed; only `version` 3 is read. Commits already on `main` are not re-adjudicated by this list.",
   "requiredPass": "HugoXK-bot",
-  "reviewers": ["HugoXK-bot"],
-  "writers": ["HugoXK", "HugoXK-bot"],
-  "authors": ["HugoXK", "Daythread Dev 1", "Daythread Dev 2", "Daythread Dev 3", "Daythread Dev Lead", "Daythread Test", "Daythread Security"],
+  "reviewers": [
+    "HugoXK-bot"
+  ],
+  "writers": [
+    "HugoXK",
+    "HugoXK-bot"
+  ],
+  "authors": [
+    {
+      "name": "HugoXK",
+      "until": "2027-03-31"
+    },
+    {
+      "name": "Daythread Dev 1",
+      "until": "2027-03-31"
+    },
+    {
+      "name": "Daythread Dev Lead",
+      "until": "2027-03-31"
+    },
+    {
+      "name": "Daythread Test",
+      "until": "2027-03-31"
+    },
+    {
+      "name": "Daythread Security",
+      "until": "2027-03-31"
+    }
+  ],
   "t0DocsAutoPass": true
 }

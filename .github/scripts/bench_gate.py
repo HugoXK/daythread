@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -123,7 +124,7 @@ def decide(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
 def _suite_decision(returncode: int, verdict: Optional[Dict[str, Any]], branch: str = "",
                     summary: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
     """The precedence itself; :func:`decide` is its only caller and validates the label."""
-    verdict = verdict or {}
+    verdict = verdict if isinstance(verdict, dict) else {}
     if verdict.get("blocking") or any(
             item.get("verdict") == "slo_breach" for item in verdict.get("checks") or []):
         return False, "slo_breach"
@@ -148,7 +149,10 @@ def _suite_decision(returncode: int, verdict: Optional[Dict[str, Any]], branch: 
             return False, "suite_failed"
         failed = [scenario for scenario in scenarios if not bool(scenario.get("pass"))]
         return (not failed), ("suite_failed" if failed else "provenance_advisory")
-    passed = returncode == 0 and bool(verdict.get("pass", True))
+    # A missing or non-object ``gate`` block is not evidence of a pass: the CLI can exit 0
+    # with unreadable JSON, and ``verdict.get("pass", True)`` read that as green. The pass
+    # must be stated explicitly.
+    passed = returncode == 0 and isinstance(verdict, dict) and verdict.get("pass") is True
     return passed, ("ok" if passed else "suite_failed")
 
 
@@ -177,42 +181,65 @@ def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
     return "; ".join(parts) + " (relative delta is advisory, SLO is blocking)"
 
 
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+WHITESPACE_RUN_RE = re.compile(r"[\t\n\r\f\v]+")
+
+
+def escaped(value: Any) -> str:
+    """One field of the step summary, built from PR-controlled text.
+
+    The summary is Markdown that anyone with repo access reads in the Actions UI, so a
+    metric name must not be able to end a table cell (``|``), start a code span, carry a
+    terminal escape into the job log, or end the line. A run of whitespace -- line feed,
+    carriage return, tab, form feed -- is folded to one space before control bytes are
+    dropped: a surviving newline starts a new Markdown block, and a name at column 0 can
+    open a heading above the verdict. A backtick or a pipe is escaped rather than removed,
+    so the text still reads as what it was.
+    """
+    text = CONTROL_CHARS_RE.sub("", WHITESPACE_RUN_RE.sub(" ", str(value)))
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+
+
 def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
                  baseline: Optional[Dict[str, Any]], reproduce_command: str,
                  stderr: str = "", branch: str = "",
                  summary: Optional[Dict[str, Any]] = None) -> str:
     """Markdown for one suite: baseline, current, delta, threshold, verdict, command."""
-    lines = ["### bench · {}".format(suite), ""]
+    lines = ["### bench · {}".format(escaped(suite)), ""]
     checks = (verdict or {}).get("checks") or []
     if checks:
         lines.append("| metric | baseline | current | delta | verdict |")
         lines.append("| --- | --- | --- | --- | --- |")
         for item in checks:
             lines.append("| {} | {} | {} | {:+.1%} | {} |".format(
-                item["metric"], item["baseline"], item["observed"], item["delta"],
-                item["verdict"]))
+                escaped(item["metric"]), escaped(item["baseline"]),
+                escaped(item["observed"]), item["delta"],
+                escaped(item["verdict"])))
         lines.append("")
     lines.append("Threshold: " + _threshold_text(baseline))
-    blocking = [item["metric"] for item in checks if item["verdict"] == "slo_breach"]
+    blocking = [escaped(item["metric"]) for item in checks
+                if item["verdict"] == "slo_breach"]
     warnings = (verdict or {}).get("warnings") or []
     mismatches = (verdict or {}).get("mismatches") or []
     provenance_warns = bool(mismatches) and not is_release_branch(branch)
     passed, decided_by = decide(returncode, verdict, branch, summary=summary)
     if passed:
         lines.append("Verdict: **PASS**" + (
-            " (advisory relative-delta in {})".format(", ".join(warnings)) if warnings else ""))
+            " (advisory relative-delta in {})".format(
+                ", ".join(escaped(item) for item in warnings)) if warnings else ""))
     else:
         reasons = []
         if blocking:
             reasons.append("slo breach in {}".format(", ".join(blocking)))
-        failed_scenarios = [item.get("name") or "?" for item in
+        failed_scenarios = [escaped(item.get("name") or "?") for item in
                             (summary or {}).get("scenarios") or [] if not item.get("pass")]
         if failed_scenarios:
             reasons.append("suite failed in {}".format(", ".join(failed_scenarios)))
         if mismatches:
-            reasons.append("provenance mismatch: {}".format("; ".join(mismatches)))
+            reasons.append("provenance mismatch: {}".format(
+                "; ".join(escaped(item) for item in mismatches)))
         if not reasons:
-            reasons.append(stderr.strip().splitlines()[-1] if stderr.strip()
+            reasons.append(escaped(stderr.strip().splitlines()[-1]) if stderr.strip()
                            else "gate exited {}".format(returncode))
         lines.append("Verdict: **FAIL** ({})".format("; ".join(reasons)))
     lines.append(decided_by_line(decided_by))
@@ -223,7 +250,8 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
             "({}); advisory on this feature-branch run `{}`, while a run on "
             "`main`/`release/*` still fails closed. Green here does **not** mean same-host; "
             "see `docs/BENCH.md`.".format(
-                "; ".join(mismatches), branch or "<unknown>"),
+                "; ".join(escaped(item) for item in mismatches),
+                escaped(branch) or "<unknown>"),
         ])
     lines.append("")
     lines.append("Reproduce: `{}`".format(reproduce_command))
@@ -316,7 +344,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sections: List[str] = ["## Bench gate", "",
                            "HOME replaced with `{}` for the run.".format(tmp_home), ""]
     payload: Dict[str, Any] = {"probes": probes, "suites": {}, "home": str(tmp_home),
-                               "real_home": str(real_home), "branch": branch,
+                               "real_home_differs": real_home != tmp_home, "branch": branch,
                                "baseline_changes": baseline_changes,
                                "decided_by": decided_by_label("ok", run_level=True)}
     failed = bool(baseline_changes)
