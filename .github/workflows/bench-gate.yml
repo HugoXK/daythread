@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: bench-gate-${{ github.event.pull_request.number }}
@@ -33,14 +34,18 @@ jobs:
       - name: Note baseline changes
         # A pull request that adds or edits a baseline can approve itself, so the paths it
         # touches under bench/baselines are handed to the gate as a named failure.
+        #
+        # The base is read from `pulls/{n}.base`, never from the event payload: after a
+        # retarget an event minted before the change still names the old base, and diffing
+        # that ref reported baselines the PR never touched (#133, card #204). The payload
+        # ref is passed only so a disagreement with the API is named in the step summary.
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
         run: |
-          git fetch --no-tags origin "$GITHUB_BASE_REF"
-          changed=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- bench/baselines \
-            | tr '\n' ' ')
-          echo "BASELINE_CHANGES=$changed" >> "$GITHUB_ENV"
-          echo "baseline changes: ${changed:-none}"
+          python3 .github/scripts/bench_base.py \
+            --pull "${{ github.event.pull_request.number }}" \
+            --payload-base-ref "$GITHUB_BASE_REF"
 
       - name: Gate the bench suites
         env:

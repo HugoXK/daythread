@@ -28,7 +28,11 @@ python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 
   and a rule that warns there is a rule that says "delete the baseline and the gate is green".
 - **A pull request that touches a baseline fails the gate.** The workflow diffs the pull
   request against its base and hands every path under `bench/baselines/` to the gate, which
-  renders `Verdict: **FAIL**` and names them. A baseline change is a change to the yardstick,
+  renders `Verdict: **FAIL**` and names them. The base is the one the API reports on
+  `pulls/{n}.base`, not the event's `GITHUB_BASE_REF`: after a retarget, an event minted
+  before the change still names the old base, and diffing that ref once reported baselines a
+  pull request never touched (#133, card #204). The step summary names the resolved base sha
+  and how it was obtained, and states it when the payload and the API disagree. A baseline change is a change to the yardstick,
   so it cannot ride in the change it is judging; land it on its own first. This is the third
   answer to "the gate could approve itself": the other two were diffing the base's baseline
   over the API and failing closed only when the pull request does not add the file.
@@ -53,10 +57,14 @@ The raw JSON for each suite is uploaded as the `bench-gate` artifact, and
 it: a per-suite `decided_by` (`ok`, `slo_breach`, `suite_failed`, `provenance_advisory`,
 `provenance_release`, `missing_baseline`, `malformed_baseline`) and a run-level one for
 `baseline_changes` / `guard_probe` (`ok` when the per-suite values decided the run). The PR
-summary names the same value on its `Decided by:` line, including on the run-level sections: a
-provenance mismatch that is also reported as `suite_failed: true` is named `suite_failed` even
-on `main`, `master`, `release/*` or an unknown ref, because that is the stronger signal, while
-`provenance_release` is kept when the field is false or absent.
+summary names the same value on its `Decided by:` line, including on the run-level sections. A
+per-suite `Decided by:` is the section's own decision: a provenance mismatch that is also
+reported as `suite_failed: true` is named `suite_failed` even on `main`, `master`,
+`release/*` or an unknown ref, because that is the stronger signal, while
+`provenance_release` is kept when the field is false or absent. A run-level `Decided by:` is
+run-level on the sections that carry it: when a baseline change has already failed the run,
+the guard section still prints `Decided by: baseline_changes`, while its own `Verdict:` line
+says what the guard probes decided.
 
 The job's exit code is part of the contract: `0` when every suite passed, `1` when a suite
 failed (SLO breach, failing scenario, refused guard probe, malformed baseline, a baseline
