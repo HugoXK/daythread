@@ -3,8 +3,8 @@
     python scripts/check_security_review.py --body-file pr.md --files-file changed.txt
 
 Required when a PR carries ``risk:T3`` or touches a security-critical path.
-Exit 0 ok/not required, 1 missing or incomplete checklist or invalid waiver,
-2 unreadable input.
+Exit 0 ok/not required, 1 missing section, unchecked item, placeholder answer
+or invalid waiver, 2 unreadable input.
 """
 
 from __future__ import annotations
@@ -27,16 +27,21 @@ CRITICAL = (
     "daythread/webhook.py", "daythread/migrations.py", "scripts/release.py",
 )
 WAIVER = re.compile(r"Waiver:[^\n]*owner=\S+[^\n]*\bexpiry=\d{4}-\d{2}-\d{2}\b")
-# Pull requests opened before the check existed are exempt once; the rule starts
-# with this change and applies to every PR opened afterwards.
-GRANDFATHER_BEFORE = "2026-12-02T01:43:00Z"
+# Answers that still carry the template's fill-me-in text are not answers.
+PLACEHOLDERS = (
+    "…", "...", "<base sha>", "<name>", "<40-hex", "<issue", "b__",
+    "yyyy-mm-dd",
+)
+ITEM_LINE = {
+    item: re.compile(
+        r"^\s*[-*]\s*\[([ xX])\]\s*" + re.escape(item) + r"\b(.*)$",
+        re.M,
+    )
+    for item in ITEMS
+}
 
 
-def requires_checklist(
-    files: Iterable[str], labels: Iterable[str], created_at: str = ""
-) -> bool:
-    if created_at and created_at < GRANDFATHER_BEFORE:
-        return False
+def requires_checklist(files: Iterable[str], labels: Iterable[str]) -> bool:
     return "risk:T3" in set(labels) or any(
         path.startswith(CRITICAL) for path in files
     )
@@ -55,11 +60,18 @@ def section(body: str) -> Optional[str]:
     return None
 
 
-def missing_items(body: str) -> list:
-    found = section(body)
-    if found is None:
-        return list(ITEMS)
-    return [item for item in ITEMS if item not in found]
+def answer_of(tail: str) -> str:
+    tail = tail.strip()
+    if tail.startswith(":"):
+        tail = tail[1:].strip()
+    return tail
+
+
+def is_placeholder(answer: str) -> bool:
+    if not answer:
+        return True
+    lowered = answer.lower()
+    return any(token in lowered for token in PLACEHOLDERS)
 
 
 def waiver_problem(body: str) -> Optional[str]:
@@ -72,21 +84,43 @@ def waiver_problem(body: str) -> Optional[str]:
     return None
 
 
-def check(
-    body: str, files: Iterable[str], labels: Iterable[str], created_at: str = ""
-) -> list:
-    if not requires_checklist(files, labels, created_at):
-        return []
-    if section(body) is None:
+def checklist_problems(body: str) -> list:
+    found = section(body)
+    if found is None:
         return ["missing section: {}".format(SECTION)]
     problems = []
-    lacking = missing_items(body)
-    if lacking:
-        problems.append("missing checklist items: {}".format(", ".join(lacking)))
+    missing = []
+    unchecked = []
+    placeholders = []
+    for item in ITEMS:
+        match = ITEM_LINE[item].search(found)
+        if match is None:
+            missing.append(item)
+            continue
+        if match.group(1) == " ":
+            unchecked.append(item)
+        if is_placeholder(answer_of(match.group(2))):
+            placeholders.append(item)
+    if missing:
+        problems.append("missing checklist items: {}".format(", ".join(missing)))
+    if unchecked:
+        problems.append("unchecked checklist items: {}".format(", ".join(unchecked)))
+    if placeholders:
+        problems.append(
+            "placeholder answers (fill in or write N/A and why): {}".format(
+                ", ".join(placeholders)
+            )
+        )
     waiver = waiver_problem(body)
     if waiver:
         problems.append(waiver)
     return problems
+
+
+def check(body: str, files: Iterable[str], labels: Iterable[str]) -> list:
+    if not requires_checklist(files, labels):
+        return []
+    return checklist_problems(body)
 
 
 def main(argv=None) -> int:
@@ -94,7 +128,6 @@ def main(argv=None) -> int:
     parser.add_argument("--body-file", required=True)
     parser.add_argument("--files-file", required=True)
     parser.add_argument("--labels", default="", help="comma-separated")
-    parser.add_argument("--created-at", default="", help="PR created_at, ISO 8601")
     args = parser.parse_args(argv)
     try:
         with open(args.body_file, encoding="utf-8") as handle:
@@ -105,7 +138,7 @@ def main(argv=None) -> int:
         print("check_security_review: {}".format(exc), file=sys.stderr)
         return 2
     labels = [label.strip() for label in args.labels.split(",") if label.strip()]
-    problems = check(body, files, labels, args.created_at)
+    problems = check(body, files, labels)
     for problem in problems:
         print("check_security_review: {}".format(problem), file=sys.stderr)
     return 1 if problems else 0

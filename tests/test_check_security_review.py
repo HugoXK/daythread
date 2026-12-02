@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import re
 import tempfile
 import unittest
 
@@ -9,6 +10,8 @@ spec = importlib.util.spec_from_file_location(
 )
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
+
+TEMPLATE = os.path.join(ROOT, ".github", "pull_request_template.md")
 
 FULL = """## What changed
 
@@ -29,22 +32,24 @@ x
 """
 
 
+def fill_template(text):
+    for item in checker.ITEMS:
+        answer = "none" if item == "Residual risk" else "ok"
+        text = re.sub(
+            r"^- \[ \] " + re.escape(item) + r":.*$",
+            "- [x] {}: {}".format(item, answer),
+            text,
+            flags=re.M,
+        )
+    return text
+
+
 class ChecklistTest(unittest.TestCase):
     def test_required_by_label_or_path(self):
         self.assertTrue(checker.requires_checklist(["docs/x.md"], ["risk:T3"]))
         self.assertTrue(checker.requires_checklist([".github/workflows/ci.yml"], []))
         self.assertTrue(checker.requires_checklist(["daythread/sandbox.py"], []))
         self.assertFalse(checker.requires_checklist(["docs/REVIEW.md"], ["risk:T1"]))
-
-    def test_grandfathered_pr_is_exempt(self):
-        self.assertEqual(
-            checker.check("", ["daythread/crypto.py"], ["risk:T3"],
-                          "2026-12-01T00:00:00Z"), [])
-
-    def test_post_cutoff_pr_is_required(self):
-        problems = checker.check("", ["daythread/crypto.py"], ["risk:T3"],
-                                 "2026-12-02T03:00:00Z")
-        self.assertEqual(len(problems), 1)
 
     def test_not_required_passes_empty_body(self):
         self.assertEqual(checker.check("", ["docs/REVIEW.md"], []), [])
@@ -63,6 +68,26 @@ class ChecklistTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("Secrets", problems[0])
 
+    def test_unticked_box_fails(self):
+        body = FULL.replace("- [x] Taint:", "- [ ] Taint:")
+        problems = checker.check(body, ["daythread/policy.py"], [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("unchecked checklist items: Taint", problems[0])
+
+    def test_placeholder_answer_fails(self):
+        body = FULL.replace(
+            "- [x] Tests: red at abc, green at def",
+            "- [x] Tests: red at <base sha>, green at head; test id(s) …",
+        )
+        problems = checker.check(body, ["daythread/policy.py"], [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("placeholder answers", problems[0])
+
+    def test_empty_answer_fails(self):
+        body = FULL.replace("- [x] Secrets: none", "- [x] Secrets:")
+        problems = checker.check(body, ["daythread/policy.py"], [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("placeholder answers", problems[0])
 
     def test_waiver_needs_owner_and_expiry(self):
         body = FULL.replace(
@@ -78,6 +103,38 @@ class ChecklistTest(unittest.TestCase):
             "- [x] Residual risk: Waiver: owner=Security expiry=2027-03-01",
         )
         self.assertEqual(checker.check(body, [], ["risk:T3"]), [])
+
+    def test_template_does_not_claim_a_waiver(self):
+        with open(TEMPLATE, encoding="utf-8") as handle:
+            template = handle.read()
+        self.assertNotIn("Waiver:", template)
+        problems = checker.check(template, ["daythread/policy.py"], [])
+        self.assertTrue(problems)
+        self.assertFalse(any("waiver" in problem for problem in problems))
+
+    def test_filled_template_passes(self):
+        with open(TEMPLATE, encoding="utf-8") as handle:
+            template = fill_template(handle.read())
+        self.assertEqual(checker.check(template, ["daythread/policy.py"], []), [])
+
+    def test_unfilled_template_fails_on_checkboxes(self):
+        with open(TEMPLATE, encoding="utf-8") as handle:
+            template = handle.read()
+        body = template.replace("…", "x").replace("<base sha>", "abc").replace("B__", "B3")
+        problems = checker.check(body, ["daythread/policy.py"], [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("unchecked checklist items: Boundary", problems[0])
+
+    def test_template_and_docs_list_every_critical_path(self):
+        with open(os.path.join(ROOT, "docs", "REVIEW.md"), encoding="utf-8") as handle:
+            docs = handle.read()
+        with open(TEMPLATE, encoding="utf-8") as handle:
+            template = handle.read()
+        for path in checker.CRITICAL:
+            token = path[len("daythread/"):] if path.startswith("daythread/") else path
+            self.assertIn(token, docs, path)
+            self.assertIn(token, template, path)
+        self.assertNotIn("`api`", docs)
 
     def test_main_exit_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
