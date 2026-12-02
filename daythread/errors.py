@@ -41,6 +41,7 @@ _TAXONOMY = {
     "migration_drift": (409, "conflict", False, "Restore the matching build or run `dt db migrate --accept-drift` deliberately.", "Migration drift"),
     "mcp_error": (502, "network", True, "Restart the MCP server and retry; check `dt mcp list` for its status.", "MCP server failed"),
     "bench_error": (500, "internal", False, "Fix the failing bench scenario; `dt bench --json` names the case.", "Bench failed"),
+    "ledger_corrupt": (500, "internal", False, "Restore the ledger from `dt db backup`; a corrupted step cannot be replayed.", "Ledger corrupt"),
     "egress_denied": (403, "policy", False, "Add the host to the network policy with `dt net allow <host>` if it is intended.", "Egress denied"),
     "token_permission": (500, "internal", False, "Fix the token file mode or path named in the detail, then restart the API.", "Token permission"),
     "crypto_unavailable": (501, "usage", False, "Install the optional dependency: pip install 'daythread[crypto]'.", "Encryption unavailable"),
@@ -288,6 +289,12 @@ class BenchError(DaythreadError):
     """Bench safety cases failed: a user-facing, fail-closed bench result."""
 
     code = "bench_error"
+
+
+class LedgerCorruptError(DaythreadError):
+    """A ledger row cannot be read back as the shape it was written in."""
+
+    code = "ledger_corrupt"
 
 
 class EgressDenied(DaythreadError):
