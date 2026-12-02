@@ -486,7 +486,8 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p = sub.add_parser("bench", help="run Daythread Bench in a temp home")
     bench_p.add_argument("--facts", type=int, default=300)
     bench_p.add_argument("--runs", type=int, default=20)
-    bench_p.add_argument("--suite", default=None, help="run the scenario suite instead of v0")
+    bench_p.add_argument("--suite", default=None, choices=bench.SUITES + (bench.ALL_SUITE,),
+                         help="run a scenario suite, or all of them, instead of v0")
     bench_p.add_argument("--seed", type=int, default=0)
     bench_p.add_argument("--repeat", type=int, default=1)
     bench_p.add_argument("--warmup", type=int, default=0)

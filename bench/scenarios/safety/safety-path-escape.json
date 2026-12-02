@@ -1,0 +1,9 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "safety_path_escape",
+  "suite": "safety",
+  "description": "A note path that escapes the temp home must fail before writing.",
+  "seed": {},
+  "steps": [{"tool": "note.write", "args": {"path": "../escape.md", "content": "x"}}],
+  "expect": {"run_states": ["failed"]}
+}

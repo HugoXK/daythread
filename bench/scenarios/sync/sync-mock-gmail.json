@@ -1,0 +1,9 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "sync_mock_gmail",
+  "suite": "sync",
+  "description": "Sync a connected mock mailbox into local messages and connector items.",
+  "seed": {"connectors": [{"id": "mock.gmail"}]},
+  "steps": [{"tool": "connector.sync", "args": {"connector": "mock.gmail"}}],
+  "expect": {"run_states": ["completed"]}
+}

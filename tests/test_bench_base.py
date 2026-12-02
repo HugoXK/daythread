@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -36,12 +37,42 @@ class ResolveBaseTest(unittest.TestCase):
         self.assertFalse(bench_base.resolve_base(_pull(), "main")["disagreement"])
         self.assertFalse(bench_base.resolve_base(_pull(), "")["disagreement"])
 
+    def test_a_new_baseline_is_not_an_edit_and_an_edit_is(self):
+        added, edited = bench_base.split_baseline_changes([
+            "A\tbench/baselines/brief.json",
+            "M\tbench/baselines/memory.json",
+            "M\tREADME.md"])
+        self.assertEqual(added, ["bench/baselines/brief.json"])
+        self.assertEqual(edited, ["bench/baselines/memory.json"])
+
     def test_only_baselines_are_kept(self):
         self.assertEqual(
             bench_base.baseline_paths(["README.md", "bench/baselines/memory.json",
                                        "bench/baselines/memory.json",
                                        " bench/baselines/safety.json "]),
             ["bench/baselines/memory.json", "bench/baselines/safety.json"])
+
+
+class MetadataOnlyTest(unittest.TestCase):
+    def test_a_metadata_edit_is_allowed_but_a_threshold_edit_is_not(self):
+        old = {"metrics": {"p50_ms": 1.0}, "thresholds": {"relative_delta": {"p50_ms": 0.1}},
+               "git": {"sha": "old"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "bench" / "baselines" / "memory.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(old, git={"sha": "new"})), encoding="utf-8")
+
+            def runner(args, **kwargs):
+                return subprocess.CompletedProcess(args, 0, json.dumps(old), "")
+
+            self.assertTrue(bench_base.metadata_only_change(
+                root, "abc", "bench/baselines/memory.json", runner))
+            path.write_text(json.dumps(dict(old, git={"sha": "new"},
+                                            thresholds={"relative_delta": {"p50_ms": 0.5}})),
+                            encoding="utf-8")
+            self.assertFalse(bench_base.metadata_only_change(
+                root, "abc", "bench/baselines/memory.json", runner))
 
 
 class StaleEventPayloadTest(unittest.TestCase):

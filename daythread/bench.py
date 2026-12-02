@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import connectors as connector_mod
 from . import memory, proactivity, receipt, runtime
 from .db import connect, init_db
 
@@ -157,6 +158,9 @@ def run(
 # Bench v1 scenario fixtures (slice a of #49): schema, isolation, guards.
 SCENARIO_FORMAT = "daythread.bench.scenario.v1"
 SCENARIO_ROOT = Path(__file__).resolve().parent.parent / "bench" / "scenarios"
+SUITES = ("memory", "retrieval", "runtime", "proactivity", "safety", "sync",
+          "connectors", "brief")
+ALL_SUITE = "all"
 DEFAULT_SCENARIO_TIMEOUT_MS = 5000
 MAX_SCENARIO_TIMEOUT_MS = 600000  # 10 minutes; bounds the schema and caller paths
 _RESULT_PREFIX = "BENCH_RESULT "
@@ -187,17 +191,50 @@ _SEED_FIELDS = {
     "signals": ("source", "kind", "payload"),
     "webhooks": ("source", "payload"),
     "connector_items": ("connector", "kind", "external_id", "payload"),
+    "connectors": ("id",),
 }
 _SEED_TYPES = {"value": (str, int, float, bool), "payload": (dict,)}
+_SCENARIO_KEYS = {"format", "name", "suite", "seed", "steps", "expect", "timeout_ms",
+                  "description"}
+_STEP_KEYS = {"tool", "args"}
+_EXPECT_KEYS = {"run_states"}
+_RUN_STATES = ("approved", "completed", "denied", "failed", "pending_approval",
+               "rejected", "undone")
+_ITEM_KEYS = {
+    "facts": {"subject_type", "subject_id", "predicate", "value"},
+    "tasks": {"title", "due"},
+    "calendar": {"title", "start", "end"},
+    "signals": {"source", "kind", "payload"},
+    "webhooks": {"source", "payload"},
+    "connector_items": {"connector", "kind", "external_id", "payload"},
+    "connectors": {"id", "token_ref"},
+}
+
+
+def _reject_unknown(mapping: Dict[str, Any], allowed: set, path: str) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise BenchScenarioError(
+            "{}.{}: unknown field; expected one of {}".format(
+                path, unknown[0], ", ".join(sorted(allowed))))
 
 
 def _validate_fields(data: Dict[str, Any]) -> None:
+    _reject_unknown({key: value for key, value in data.items() if key != "_source"},
+                    _SCENARIO_KEYS, "scenario")
     if _require(data, "format", (str,), "format") != SCENARIO_FORMAT:
         raise BenchScenarioError("format: unknown format {!r}".format(data["format"]))
     for key in ("name", "suite"):
         if not _require(data, key, (str,), key).strip():
             raise BenchScenarioError("{}: must not be empty".format(key))
+    if data["suite"] not in SUITES:
+        raise BenchScenarioError("suite: unknown suite {!r}; expected one of {}".format(
+            data["suite"], ", ".join(SUITES)))
+    if "description" in data and not isinstance(data["description"], str):
+        raise BenchScenarioError("description: expected str, got {}".format(
+            type(data["description"]).__name__))
     seed = _require(data, "seed", (dict,), "seed")
+    _reject_unknown(seed, set(_SEED_FIELDS), "seed")
     states = _require(_require(data, "expect", (dict,), "expect"), "run_states", (list,),
                       "expect.run_states")
     timeout = data.get("timeout_ms")
@@ -208,26 +245,46 @@ def _validate_fields(data: Dict[str, Any]) -> None:
         raise BenchScenarioError("timeout_ms: must be <= {} (got {})".format(
             MAX_SCENARIO_TIMEOUT_MS, timeout))
     for key, names in _SEED_FIELDS.items():
-        for index, item in enumerate(_require(seed, key, (list,), "seed." + key)):
+        items = seed.get(key, [])
+        if not isinstance(items, list):
+            raise BenchScenarioError("seed.{}: expected list, got {}".format(
+                key, type(items).__name__))
+        for index, item in enumerate(items):
             path = "seed.{}[{}]".format(key, index)
             if not isinstance(item, dict):
                 raise BenchScenarioError("{}: expected object, got {}".format(
                     path, type(item).__name__))
+            _reject_unknown(item, _ITEM_KEYS[key], path)
             for name in names:
                 _require(item, name, _SEED_TYPES.get(name, (str,)), path + "." + name)
             for name in ("due", "end"):
                 if name in item and not isinstance(item[name], str):
                     raise BenchScenarioError("{}: expected str, got {}".format(
                         path + "." + name, type(item[name]).__name__))
-    for index, step in enumerate(_require(data, "steps", (list,), "steps")):
+    steps = _require(data, "steps", (list,), "steps")
+    for index, step in enumerate(steps):
         path = "steps[{}]".format(index)
+        if not isinstance(step, dict):
+            raise BenchScenarioError("{}: expected object, got {}".format(
+                path, type(step).__name__))
+        _reject_unknown(step, _STEP_KEYS, path)
         if not _require(step, "tool", (str,), path + ".tool").strip():
             raise BenchScenarioError("{}.tool: must not be empty".format(path))
         _require(step, "args", (dict,), path + ".args")
+    expect = data["expect"]
+    _reject_unknown(expect, _EXPECT_KEYS, "expect")
+    if len(states) != len(steps):
+        raise BenchScenarioError(
+            "expect.run_states: {} outcomes for {} steps; every step needs exactly one".format(
+                len(states), len(steps)))
     for index, state in enumerate(states):
         if not isinstance(state, str):
             raise BenchScenarioError("expect.run_states[{}]: expected str, got {}".format(
                 index, type(state).__name__))
+        if state not in _RUN_STATES:
+            raise BenchScenarioError(
+                "expect.run_states[{}]: unknown outcome {!r}; expected one of {}".format(
+                    index, state, ", ".join(_RUN_STATES)))
 
 
 def _validate_scenario(data: Any, source: str) -> None:
@@ -250,14 +307,43 @@ def _load_one(path: Path) -> Dict[str, Any]:
 
 
 def load_scenarios(suite: str, root: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Load and fully validate the whole suite before anything runs."""
-    directory = (Path(root) if root is not None else SCENARIO_ROOT) / suite
+    """Load and fully validate the whole suite before anything runs.
+
+    ``all`` is the union of :data:`SUITES`; its scenarios keep their own ``suite`` name so a
+    single baseline can cover the release set without erasing which suite regressed.
+    """
+    base = Path(root) if root is not None else SCENARIO_ROOT
+    if suite == ALL_SUITE:
+        scenarios: List[Dict[str, Any]] = []
+        for name in SUITES:
+            scenarios.extend(load_scenarios(name, root=root))
+        names = [item["name"] for item in scenarios]
+        duplicates = sorted({item for item in names if names.count(item) > 1})
+        if duplicates:
+            raise BenchScenarioError("suite all: duplicate scenario name(s): {}".format(
+                ", ".join(duplicates)))
+        return scenarios
+    if suite not in SUITES:
+        raise BenchScenarioError("suite {}: unknown suite; expected one of {} or {}".format(
+            suite, ", ".join(SUITES), ALL_SUITE))
+    directory = base / suite
     paths = sorted(directory.glob("*.json"))
     if not directory.is_dir():
         raise BenchScenarioError("suite {}: directory not found: {}".format(suite, directory))
     if not paths:
         raise BenchScenarioError("suite {}: no scenarios under {}".format(suite, directory))
-    return [_load_one(path) for path in paths]
+    scenarios = [_load_one(path) for path in paths]
+    for item in scenarios:
+        if item["suite"] != suite:
+            raise BenchScenarioError(
+                "{}: scenario suite {!r} does not match directory {!r}".format(
+                    item["_source"], item["suite"], suite))
+    names = [item["name"] for item in scenarios]
+    duplicates = sorted({item for item in names if names.count(item) > 1})
+    if duplicates:
+        raise BenchScenarioError("suite {}: duplicate scenario name(s): {}".format(
+            suite, ", ".join(duplicates)))
+    return scenarios
 
 
 def _within(path: Path, root: Path) -> bool:
@@ -319,6 +405,8 @@ def _seed_scenario(conn, home: Path, seed: Dict[str, Any], source: str) -> None:
         proactivity.ingest_signal(conn, signal["source"], signal["kind"], signal["payload"])
     for webhook in seed.get("webhooks", []):
         proactivity.ingest_signal(conn, webhook["source"], "webhook", webhook["payload"])
+    for connector in seed.get("connectors", []):
+        connector_mod.connect(conn, connector["id"], connector.get("token_ref"))
     conn.executemany(
         "INSERT OR IGNORE INTO connector_items(id, connector, kind, external_id, payload, ts)"
         " VALUES (?, ?, ?, ?, ?, ?)",
@@ -631,7 +719,7 @@ def provenance_mismatches(summary: Dict[str, Any], baseline: Dict[str, Any]) -> 
 
 
 def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
-    """The absolute SLO blocks; the per-metric relative delta only reports."""
+    """Both the absolute SLO and a relative regression above the recorded band block."""
     mismatches = provenance_mismatches(summary, baseline)
     measured = summary.get("suite_metrics") or {}
     thresholds = baseline["thresholds"]
@@ -650,7 +738,8 @@ def evaluate_baseline(summary: Dict[str, Any], baseline: Dict[str, Any]) -> Dict
             verdict = "pass"
         checks.append({"metric": name, "baseline": base, "observed": observed,
                        "delta": round(delta, 6), "verdict": verdict})
-    blocking = [item["metric"] for item in checks if item["verdict"] == "slo_breach"]
+    blocking = [item["metric"] for item in checks
+                if item["verdict"] in ("slo_breach", "relative_delta")]
     warnings = [item["metric"] for item in checks if item["verdict"] == "relative_delta"]
     return {"pass": not mismatches and not blocking, "mismatches": mismatches,
             "blocking": blocking, "warnings": warnings, "checks": checks}

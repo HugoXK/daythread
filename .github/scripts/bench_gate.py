@@ -2,8 +2,8 @@
 
 Runs the exact command a laptop runs (``python3 -m daythread --json bench --suite <suite>
 --repeat 7 --warmup 2 --seed 0 --baseline``), parses its JSON, renders the PR summary and
-decides the job's exit code: SLO breaches block, relative deltas stay advisory, a missing
-baseline fails closed on a release-branch run, and a baseline recorded on another machine is
+decides the job's exit code: SLO breaches and relative deltas above the recorded band block,
+a missing baseline fails closed, and a baseline recorded on another machine is
 a named warning on a feature-branch run (a run on main/release/* still fails closed). The
 ``branch`` argument is the ref being measured -- a PR head, or the branch a push landed on --
 so the same argument drives the missing-baseline rule. Three guard probes prove in the CI path
@@ -26,7 +26,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:  # run from a checkout without any install
     sys.path.insert(0, str(REPO_ROOT))
-SUITES = ("memory", "safety")
+SUITES = ("memory", "retrieval", "runtime", "proactivity", "safety", "sync",
+          "connectors", "brief")
 PROBES = ("path", "socket", "write")
 REPRODUCE = ("python3 -m daythread --json bench --suite {suite}"
              " --repeat {repeat} --warmup {warmup} --seed {seed} --baseline")
@@ -66,8 +67,9 @@ def reproduce(suite: str, repeat: int, warmup: int, seed: int) -> str:
     return REPRODUCE.format(suite=suite, repeat=repeat, warmup=warmup, seed=seed)
 
 
-DECIDED_BY = ("ok", "slo_breach", "suite_failed", "provenance_advisory",
-              "provenance_release", "missing_baseline", "malformed_baseline")
+DECIDED_BY = ("ok", "slo_breach", "relative_breach", "suite_failed",
+              "provenance_advisory", "provenance_release", "missing_baseline",
+              "malformed_baseline")
 # ``main()`` records a run-level label of its own; ``baseline_changes`` and ``guard_probe``
 # are never produced by ``decide()``, and both already reached the payload before this set
 # existed. Declaring them here is what makes the label set live instead of a written-once
@@ -125,8 +127,13 @@ def _suite_decision(returncode: int, verdict: Optional[Dict[str, Any]], branch: 
                     summary: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
     """The precedence itself; :func:`decide` is its only caller and validates the label."""
     verdict = verdict if isinstance(verdict, dict) else {}
-    if verdict.get("blocking") or any(
-            item.get("verdict") == "slo_breach" for item in verdict.get("checks") or []):
+    checks = verdict.get("checks") or []
+    if any(item.get("verdict") == "slo_breach" for item in checks):
+        return False, "slo_breach"
+    if verdict.get("blocking") and any(
+            item.get("verdict") == "relative_delta" for item in checks):
+        return False, "relative_breach"
+    if verdict.get("blocking"):
         return False, "slo_breach"
     if verdict.get("mismatches"):
         explicit = verdict.get("suite_failed")
@@ -178,7 +185,7 @@ def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
     if slo:
         parts.append("slo (blocking) " + ", ".join(
             "{} {}".format(name, value) for name, value in sorted(slo.items())))
-    return "; ".join(parts) + " (relative delta is advisory, SLO is blocking)"
+    return "; ".join(parts) + " (relative delta and SLO both block)"
 
 
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -258,6 +265,89 @@ def render_suite(suite: str, returncode: int, verdict: Optional[Dict[str, Any]],
     return "\n".join(lines)
 
 
+FLAKY_CV = 0.35
+FLAKY_RERUNS = 3
+
+
+def flaky_reasons(summary: Optional[Dict[str, Any]]) -> List[str]:
+    """Scenarios whose repeat samples vary enough that one aggregate is not evidence.
+
+    The coefficient of variation is computed over the per-scenario ``durations_ms`` the
+    runner already records. A suite is rerun twice more (three runs total) and the median of
+    the suite metrics is compared with the baseline, so a single noisy run cannot block a
+    pull request and a real regression cannot hide behind one lucky run.
+    """
+    reasons: List[str] = []
+    for scenario in (summary or {}).get("scenarios") or []:
+        values = [float(item) for item in scenario.get("durations_ms") or []]
+        if len(values) < 3:
+            continue
+        mean = sum(values) / len(values)
+        if mean <= 0:
+            continue
+        variance = sum((value - mean) ** 2 for value in values) / len(values)
+        if (variance ** 0.5) / mean > FLAKY_CV:
+            reasons.append(str(scenario.get("name") or "<unnamed>"))
+    return reasons
+
+
+def _median(values: List[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2.0
+
+
+def median_summary(summaries: List[Dict[str, Any]],
+                   baseline: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """A summary whose aggregate metrics are the median of the three runs.
+
+    Per-scenario timing rows are kept from the first run for context; only the suite-level
+    metrics drive the gate. With a baseline the ``gate`` block is recomputed here, because
+    the CLI's block was computed from one run and would undo the median.
+    """
+    first = dict(summaries[0])
+    metrics = [item.get("suite_metrics") or {} for item in summaries
+               if isinstance(item.get("suite_metrics"), dict)]
+    combined: Dict[str, Any] = {}
+    for key in ("p50_ms", "p95_ms", "p99_ms", "error_rate"):
+        values = [float(metric[key]) for metric in metrics if key in metric]
+        if values:
+            combined[key] = round(_median(values), 6)
+    if "runs" in (metrics[0] if metrics else {}):
+        combined["runs"] = int(metrics[0]["runs"])
+    if "errors" in (metrics[0] if metrics else {}):
+        combined["errors"] = int(metrics[0]["errors"])
+    first["suite_metrics"] = combined
+    first["pass"] = all(bool(item.get("pass")) for item in summaries)
+    if baseline is not None:
+        from daythread import bench  # noqa: PLC0415 - only used on the flaky path
+
+        first["gate"] = bench.evaluate_baseline(first, baseline)
+    return first
+
+
+def run_suite_median(suite: str, repeat: int, warmup: int, seed: int,
+                     baseline: Optional[Dict[str, Any]] = None,
+                     runner: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    """Run once; on a flaky measurement rerun to three and return the median."""
+    runs = [run_cli(suite, repeat, warmup, seed, runner=runner)]
+    reasons = flaky_reasons(runs[0]["summary"])
+    if reasons:
+        for _ in range(FLAKY_RERUNS - 1):
+            runs.append(run_cli(suite, repeat, warmup, seed, runner=runner))
+    summaries = [item["summary"] for item in runs if isinstance(item["summary"], dict)]
+    if reasons and len(summaries) == FLAKY_RERUNS:
+        combined = median_summary(summaries, baseline=baseline)
+        return {"command": runs[0]["command"],
+                "returncode": 0 if combined["pass"] else 1,
+                "summary": combined,
+                "stderr": "\n".join(item["stderr"] for item in runs),
+                "flaky": reasons, "runs": FLAKY_RERUNS}
+    return dict(runs[0], flaky=[], runs=1)
+
+
 def run_cli(suite: str, repeat: int, warmup: int, seed: int, cwd: Optional[Path] = None,
             runner: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
     """Run the same command a laptop runs; return its returncode, JSON and stderr."""
@@ -316,7 +406,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     from daythread import bench  # noqa: PLC0415 - main() is what talks to the bench module
 
     parser = argparse.ArgumentParser(description="Run and gate the Daythread bench suites")
-    parser.add_argument("--suite", action="append", choices=SUITES, help="repeatable; default all")
+    parser.add_argument("--suite", action="append", choices=SUITES + ("all",),
+                        help="repeatable; default every named suite")
     parser.add_argument("--repeat", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
@@ -391,7 +482,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                                 "malformed_baseline")}
                 failed = True
                 continue
-        result = run_cli(suite, args.repeat, args.warmup, args.seed)
+        result = run_suite_median(suite, args.repeat, args.warmup, args.seed,
+                                  baseline=baseline)
         summary = result["summary"] if isinstance(result["summary"], dict) else {}
         verdict = summary.get("gate")
         passed, decided_by = decide(result["returncode"], verdict, branch, summary=summary)
@@ -409,6 +501,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     "command": result["command"],
                                     "returncode": result["returncode"], "verdict": verdict,
                                     "missing_baseline": decision, "reproduce": command,
+                                    "flaky": result.get("flaky") or [],
+                                    "runs": result.get("runs", 1),
                                     "stderr": result["stderr"][-2000:]}
 
     if not all(item["refused"] and item["in_temp_root"] for item in probes):

@@ -6,11 +6,14 @@
     "python": "3.12.3"
   },
   "format": "daythread.bench.baseline.v1",
+  "git": {
+    "sha": "dd97625ba746b7ed7c50c525aad20d0a9012346f"
+  },
   "metrics": {
     "error_rate": 0.0,
-    "p50_ms": 19.7,
-    "p95_ms": 21.2,
-    "p99_ms": 21.2
+    "p50_ms": 155.4,
+    "p95_ms": 239.3,
+    "p99_ms": 239.3
   },
   "repeat": 7,
   "seed": 0,

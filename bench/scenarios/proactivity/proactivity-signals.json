@@ -1,0 +1,17 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "proactivity_signals",
+  "suite": "proactivity",
+  "description": "Seed inbound signals and webhooks, then generate the brief that scores them.",
+  "seed": {
+    "signals": [
+      {"source": "mail", "kind": "message", "payload": {"subject": "Investor follow-up", "sender": "investor@example.com"}},
+      {"source": "calendar", "kind": "event", "payload": {"title": "Board meeting", "start": "2026-12-03T15:00:00+00:00"}}
+    ],
+    "webhooks": [
+      {"source": "github", "payload": {"action": "opened", "issue": {"number": 49, "title": "Bench v1"}}}
+    ]
+  },
+  "steps": [{"tool": "brief.generate", "args": {}}],
+  "expect": {"run_states": ["completed"]}
+}

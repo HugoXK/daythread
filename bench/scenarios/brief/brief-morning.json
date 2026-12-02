@@ -1,0 +1,12 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "brief_morning",
+  "suite": "brief",
+  "description": "Generate the morning brief from seeded open tasks and calendar entries.",
+  "seed": {
+    "tasks": [{"title": "Tighten opening slide", "due": "2026-12-03"}],
+    "calendar": [{"title": "Design review", "start": "2026-12-03T15:00:00+00:00", "end": "2026-12-03T16:00:00+00:00"}]
+  },
+  "steps": [{"tool": "brief.generate", "args": {}}],
+  "expect": {"run_states": ["completed"]}
+}
