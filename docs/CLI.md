@@ -108,9 +108,10 @@ dt breaker reset <key>     # close one breaker after reviewing the failure
 ```
 
 `runtime._execute_step` consults a persisted per-tool breaker before every
-attempt. State lives in `circuit_breakers` (migration v10) so an open breaker
-survives a restart; keys are the tool name, or `provider.action` for connector
-calls. States move `closed -> open -> half_open -> closed`:
+attempt. State lives in `circuit_breakers` (migration v10, with the probe-lease
+columns added in v11 so a database migrated at v10 upgrades in place) so an
+open breaker survives a restart; keys are the tool name, or `provider.action`
+for connector calls. States move `closed -> open -> half_open -> closed`:
 
 - **Error classes.** `retryable` (5xx, timeout, rate limit) may be retried and
   may open a breaker; `non_retryable` (4xx validation, auth) is never retried and
@@ -124,8 +125,12 @@ calls. States move `closed -> open -> half_open -> closed`:
 - **Half-open.** The first call after the cooldown is the single probe; other
   callers fail fast. The admission is one conditional `UPDATE` on the row, so
   concurrent callers cannot both be admitted. The probe holds a lease
-  (`probe_deadline`, 300s); a probe whose process disappeared is reclaimable
-  after the lease instead of refusing the tool until an operator resets it. A
+  (`probe_deadline`, 300s) that the holder renews at a third of the lease while
+  its call is still running, and only the holder's token may renew or resolve
+  it, so a tool call that outlives the lease cannot be double-probed; a renewal
+  that misses a beat keeps the lease instead of yielding it, and a probe whose
+  process disappeared stops renewing and is reclaimable after the lease instead
+  of refusing the tool until an operator resets it. A
   retryable probe failure reopens the breaker with a doubled cooldown, while a
   non-retryable probe result (401/422) means the provider is answering: the
   breaker closes and the real error surfaces.

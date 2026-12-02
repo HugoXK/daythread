@@ -1,17 +1,20 @@
 """Per-tool circuit breakers with error classification and jittered retries.
 
-State is persisted in ``circuit_breakers`` (migration v10) so a crash cannot
-forget an open breaker. Only ``retryable`` errors may open a breaker or retry;
-``non_retryable`` errors (auth, validation) surface immediately, and
-``uncertain`` outcomes never retry a non-idempotent step.
+State is persisted in ``circuit_breakers`` (migration v10; the probe-lease
+columns arrive in v11) so a crash cannot forget an open breaker. Only
+``retryable`` errors may open a breaker or retry; ``non_retryable`` errors
+(auth, validation) surface immediately, and ``uncertain`` outcomes never retry
+a non-idempotent step.
 """
 
 from __future__ import annotations
 
 import random
+import secrets
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import obs
 from .db import get_setting, utc_now
@@ -186,17 +189,21 @@ def _stamp(moment: datetime) -> str:
 
 
 def _write(
-    conn, key, state, failures, opened_at, next_probe_at, probe_deadline=None
+    conn, key, state, failures, opened_at, next_probe_at, probe_deadline=None,
+    probe_owner=None,
 ) -> None:
     conn.execute(
         "INSERT INTO circuit_breakers"
-        "(key, state, failures, opened_at, next_probe_at, probe_deadline, updated_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?) "
+        "(key, state, failures, opened_at, next_probe_at, probe_deadline, "
+        "probe_owner, updated_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(key) DO UPDATE SET state = excluded.state, "
         "failures = excluded.failures, opened_at = excluded.opened_at, "
         "next_probe_at = excluded.next_probe_at, "
-        "probe_deadline = excluded.probe_deadline, updated_at = excluded.updated_at",
-        (key, state, failures, opened_at, next_probe_at, probe_deadline, utc_now()),
+        "probe_deadline = excluded.probe_deadline, "
+        "probe_owner = excluded.probe_owner, updated_at = excluded.updated_at",
+        (key, state, failures, opened_at, next_probe_at, probe_deadline,
+         probe_owner, utc_now()),
     )
 
 
@@ -210,28 +217,31 @@ def list_rows(conn: sqlite3.Connection) -> List[sqlite3.Row]:
 
 def _claim_probe(
     conn: sqlite3.Connection, key: str, expected_state: str, moment: datetime
-) -> bool:
-    """Atomically take the probe lease; False when another caller won it.
+) -> Optional[str]:
+    """Atomically take the probe lease; None when another caller won it.
 
     The read in :func:`allow` is only a fast path.  This conditional ``UPDATE``
     re-checks the state and the expired deadline inside the write lock, so two
     callers that both saw an expired row cannot both be admitted.
     """
     deadline = _stamp(moment + timedelta(seconds=PROBE_LEASE_SECONDS))
+    owner = secrets.token_hex(8)
     if expected_state == OPEN:
         expiry = "next_probe_at <= ?"
     else:
         expiry = "(probe_deadline IS NULL OR probe_deadline <= ?)"
     cursor = conn.execute(
-        "UPDATE circuit_breakers SET state = ?, probe_deadline = ?, updated_at = ? "
-        "WHERE key = ? AND state = ? AND " + expiry,
-        (HALF_OPEN, deadline, utc_now(), key, expected_state, _stamp(moment)),
+        "UPDATE circuit_breakers SET state = ?, probe_owner = ?, probe_deadline = ?, "
+        "updated_at = ? WHERE key = ? AND state = ? AND " + expiry,
+        (HALF_OPEN, owner, deadline, utc_now(), key, expected_state, _stamp(moment)),
     )
     conn.commit()
-    return cursor.rowcount == 1
+    return owner if cursor.rowcount == 1 else None
 
 
-def allow(conn: sqlite3.Connection, key: str, now: Optional[datetime] = None) -> str:
+def admit(
+    conn: sqlite3.Connection, key: str, now: Optional[datetime] = None
+) -> Tuple[str, Optional[str]]:
     """Admit or refuse one call; returns the state the call runs under.
 
     ``next_probe_at`` is the next attempt time while ``open`` and the lease
@@ -242,33 +252,86 @@ def allow(conn: sqlite3.Connection, key: str, now: Optional[datetime] = None) ->
     """
     row = get(conn, key)
     if row is None or row["state"] == CLOSED:
-        return CLOSED
+        return CLOSED, None
     moment = now or datetime.now(timezone.utc)
     if row["state"] == OPEN:
         probe_at = _parse(row["next_probe_at"])
-        if probe_at is not None and moment >= probe_at and _claim_probe(
-            conn, key, OPEN, moment
-        ):
-            obs.incr(conn, "breaker.probes")
-            return HALF_OPEN
+        if probe_at is not None and moment >= probe_at:
+            owner = _claim_probe(conn, key, OPEN, moment)
+            if owner is not None:
+                obs.incr(conn, "breaker.probes")
+                return HALF_OPEN, owner
         raise BreakerOpenError(key, row["next_probe_at"])
     deadline = _parse(row["probe_deadline"])
-    if (deadline is None or moment >= deadline) and _claim_probe(
-        conn, key, HALF_OPEN, moment
-    ):
-        obs.incr(conn, "breaker.probes.reclaimed")
-        return HALF_OPEN
+    if deadline is None or moment >= deadline:
+        owner = _claim_probe(conn, key, HALF_OPEN, moment)
+        if owner is not None:
+            obs.incr(conn, "breaker.probes.reclaimed")
+            return HALF_OPEN, owner
     raise BreakerOpenError(key, None)
 
 
-def record_success(conn: sqlite3.Connection, key: str) -> None:
+def allow(conn: sqlite3.Connection, key: str, now: Optional[datetime] = None) -> str:
+    """Admit or refuse one call; returns the state the call runs under."""
+    return admit(conn, key, now)[0]
+
+
+def renew_probe(
+    conn: sqlite3.Connection, key: str, owner: str,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Extend a live probe's lease.
+
+    Returns False only when the row no longer carries this owner's token, i.e.
+    the lease is genuinely gone.  A renewal that cannot reach the database
+    raises ``sqlite3.Error`` instead: that is a missed beat, not a handover,
+    and the caller must keep the lease rather than yield it.
+    """
+    moment = now or datetime.now(timezone.utc)
+    cursor = conn.execute(
+        "UPDATE circuit_breakers SET probe_deadline = ?, updated_at = ? "
+        "WHERE key = ? AND state = ? AND probe_owner = ?",
+        (
+            _stamp(moment + timedelta(seconds=PROBE_LEASE_SECONDS)),
+            utc_now(),
+            key,
+            HALF_OPEN,
+            owner,
+        ),
+    )
+    conn.commit()
+    return cursor.rowcount == 1
+
+
+def _lease_lost(conn: sqlite3.Connection, key: str, owner: Optional[str]) -> bool:
+    """True when a late writer no longer owns the half-open probe.
+
+    A probe whose lease lapsed may already have been replaced by a new one; its
+    result must not clear or re-open the row the new holder is working on.
+    """
+    if owner is None:
+        return False
+    row = get(conn, key)
+    return (
+        row is not None
+        and row["state"] == HALF_OPEN
+        and row["probe_owner"] != owner
+    )
+
+
+def record_success(
+    conn: sqlite3.Connection, key: str, owner: Optional[str] = None
+) -> bool:
     """Close the breaker; a success in any state proves the provider is back."""
+    if _lease_lost(conn, key, owner):
+        return False
     row = get(conn, key)
     if row is None:
         _write(conn, key, CLOSED, 0, None, None)
     elif row["state"] != CLOSED or row["failures"]:
         _write(conn, key, CLOSED, 0, None, None)
     conn.commit()
+    return True
 
 
 def record_failure(
@@ -277,8 +340,9 @@ def record_failure(
     error_class: str,
     retry_after_seconds: Optional[float] = None,
     now: Optional[datetime] = None,
-) -> str:
-    """Count a failure and return the resulting state.
+    owner: Optional[str] = None,
+) -> Optional[str]:
+    """Count a failure and return the resulting state, or ``None`` if lost.
 
     Only ``retryable`` failures move the streak: a ``non_retryable`` error
     (auth, validation) is recorded nowhere the retry path would read it, so two
@@ -287,6 +351,10 @@ def record_failure(
     provider is demonstrably up, so the breaker closes and the real error
     surfaces instead of hiding behind a cooldown.
     """
+    if _lease_lost(conn, key, owner):
+        # The lease lapsed and someone else may own the probe now: report that
+        # nothing was recorded rather than a state transition we never made.
+        return None
     row = get(conn, key)
     moment = now or datetime.now(timezone.utc)
     prior_state = row["state"] if row else CLOSED
@@ -342,6 +410,68 @@ def record_failure(
     _write(conn, key, OPEN, failures, opened_at, next_probe_at)
     conn.commit()
     return OPEN
+
+
+class ProbeHeartbeat:
+    """Renew a half-open probe's lease while its tool call is still running.
+
+    The lease alone bounds a *crashed* probe badly when the tool call outlives
+    it: the reclaim would admit a second caller while the first still runs.  A
+    live holder therefore renews its lease, and only the owner token can renew
+    or resolve the row, so a lapsed holder cannot clobber its replacement.
+
+    The thread opens its own short-lived connection (``connect`` is a
+    zero-argument factory, e.g. ``lambda: db.connect(home / "db.sqlite")``) so
+    it never touches the caller's connection across threads; SQLite connections
+    are thread-affine, which is why the factory is per probe rather than shared.
+    If the process dies, renewals stop and the lease lapses exactly as before.
+    """
+
+    def __init__(self, connect, key: str, owner: str, interval=None, now=None):
+        self._connect = connect
+        self._key = key
+        self._owner = owner
+        # Renew at lease/3, so one missed beat still lands a renewal before the
+        # deadline; the cadence is fixed here, not by step timeouts.
+        self._interval = PROBE_LEASE_SECONDS / 3.0 if interval is None else interval
+        self._now = now
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="breaker-probe-lease"
+        )
+
+    def __enter__(self) -> "ProbeHeartbeat":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        self.stop()
+        return False
+
+    def _run(self) -> None:
+        try:
+            conn = self._connect()
+        except sqlite3.Error:  # cannot open the side connection: no lease to keep
+            return
+        try:
+            while not self._stop.wait(self._interval):
+                try:
+                    alive = renew_probe(conn, self._key, self._owner, self._now)
+                except sqlite3.Error:
+                    # A locked or busy database is a missed beat, not a lost
+                    # lease.  Retrying on the next tick, at lease/3, leaves two
+                    # more chances before the deadline; ending the thread here
+                    # would hand the probe to a second caller.
+                    continue
+                if not alive:
+                    return
+        finally:
+            conn.close()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=max(self._interval, 0.1) * 2)
 
 
 def reset(conn: sqlite3.Connection, key: str, actor: str = "operator") -> bool:

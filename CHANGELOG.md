@@ -3,8 +3,10 @@
 ## Unreleased
 
 - Added per-tool circuit breakers with persisted state (migration v10
-  `circuit_breakers`): error classification (`retryable`, `non_retryable`,
-  `uncertain`), full-jitter exponential backoff, `Retry-After` support, and a
+  `circuit_breakers`, with `probe_deadline`/`probe_owner` added in v11 so a
+  database already migrated at v10 upgrades in place): error classification
+  (`retryable`, `non_retryable`, `uncertain`), full-jitter exponential backoff,
+  `Retry-After` support, and a
   single half-open probe claimed atomically and bounded by a 300s lease, so
   concurrent callers cannot both probe and a probe that died mid-flight does
   not wedge the tool. Only retryable failures move the streak used to open a
@@ -13,8 +15,14 @@
   records `error_class` on failed step payloads, keeps the real tool error in
   `run["error"]` when the breaker opens mid-step, and never retries
   non-idempotent `uncertain` outcomes or auth/validation failures. The retry
-  sleep honours `Retry-After` only up to 5s. New `dt breaker list|reset`; reset
-  is audited as `breaker.reset` (#62).
+  sleep honours `Retry-After` only up to 5s. The half-open lease is renewed by
+  a `ProbeHeartbeat` thread every lease/3 while the tool call runs, so a step
+  budget larger than the lease (the server's worker-thread path can have no
+  timeout at all) cannot admit a second probe; only the owner token may renew
+  or resolve the row, a missed beat keeps the lease rather than handing it
+  over, and a lapsed owner's result is dropped instead of clobbering its
+  replacement. New `dt breaker list|reset`; reset is audited as
+  `breaker.reset` (#62).
 - `db.SCHEMA` is documented as migration v1's payload and is as frozen as
   `Migration(1)`: v1's checksum hashes its normalised text, so editing it
   after a release drifts every existing database. `dt db migrate --accept-drift`

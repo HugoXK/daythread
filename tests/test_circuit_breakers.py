@@ -2,6 +2,7 @@
 
 import io
 import random
+import sqlite3
 import tempfile
 import threading
 import time
@@ -9,6 +10,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import breakers, runtime
 from daythread.cli import main
@@ -209,6 +211,92 @@ class BreakerUnitTest(unittest.TestCase):
         with self.assertRaises(breakers.BreakerOpenError):
             breakers.allow(self.conn, key, now=later)
 
+    def _opened_breaker(self, key="tool.heartbeat"):
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "10")
+        set_setting(self.conn, "runtime.breaker_max_cooldown_seconds", "600")
+        breakers.record_failure(self.conn, key, breakers.RETRYABLE, now=_moment(-11))
+        return key
+
+    def test_a_live_probe_keeps_exclusivity_past_the_lease(self):
+        """RED on 991b555c: the lease is reclaimed while the probe still runs."""
+        key = self._opened_breaker()
+        state, owner = breakers.admit(self.conn, key, now=_moment())
+        self.assertEqual(state, breakers.HALF_OPEN)
+        self.assertTrue(owner)
+        self.assertTrue(breakers.renew_probe(self.conn, key, owner, now=_moment(200)))
+        with self.assertRaises(breakers.BreakerOpenError):
+            breakers.admit(self.conn, key, now=_moment(breakers.PROBE_LEASE_SECONDS + 1))
+
+    def test_only_the_owner_may_renew(self):
+        """A stale holder must not extend a lease it lost."""
+        key = self._opened_breaker("tool.owner")
+        _, owner = breakers.admit(self.conn, key, now=_moment())
+        row = breakers.get(self.conn, key)
+        before = row["probe_deadline"]
+        self.assertFalse(breakers.renew_probe(self.conn, key, "not-the-owner", now=_moment(10)))
+        self.assertEqual(breakers.get(self.conn, key)["probe_deadline"], before)
+        self.assertTrue(breakers.renew_probe(self.conn, key, owner, now=_moment(10)))
+
+    def test_a_lapsed_owner_cannot_clobber_the_new_probe(self):
+        """RED on 991b555c: no owner token, so a late result rewrote the row."""
+        key = self._opened_breaker("tool.clobber")
+        _, first = breakers.admit(self.conn, key, now=_moment())
+        later = _moment(breakers.PROBE_LEASE_SECONDS + 1)
+        _, second = breakers.admit(self.conn, key, now=later)
+        self.assertNotEqual(first, second)
+        self.assertFalse(breakers.record_success(self.conn, key, owner=first))
+        row = breakers.get(self.conn, key)
+        self.assertEqual(row["state"], breakers.HALF_OPEN)
+        self.assertEqual(row["probe_owner"], second)
+        self.assertTrue(breakers.record_success(self.conn, key, owner=second))
+        self.assertEqual(breakers.get(self.conn, key)["state"], breakers.CLOSED)
+
+    def test_a_lapsed_owner_cannot_record_a_failure(self):
+        """A stale holder must report that nothing was written, not a state."""
+        key = self._opened_breaker("tool.latefail")
+        _, first = breakers.admit(self.conn, key, now=_moment())
+        _, second = breakers.admit(
+            self.conn, key, now=_moment(breakers.PROBE_LEASE_SECONDS + 1)
+        )
+        self.assertIsNone(
+            breakers.record_failure(
+                self.conn, key, breakers.RETRYABLE, owner=first
+            )
+        )
+        row = breakers.get(self.conn, key)
+        self.assertEqual(row["state"], breakers.HALF_OPEN)
+        self.assertEqual(row["probe_owner"], second)
+
+    def test_a_missed_heartbeat_beat_does_not_hand_over_the_lease(self):
+        """A locked database is a missed beat, not a lost lease (lease/3)."""
+        key = self._opened_breaker("tool.missed")
+        _, owner = breakers.admit(self.conn, key, now=_moment())
+        before = breakers.get(self.conn, key)["probe_deadline"]
+
+        def factory():
+            return connect(self.home / "db.sqlite")
+
+        beats = [sqlite3.OperationalError("database is locked")] + [True] * 50
+        with mock.patch.object(breakers, "renew_probe", side_effect=beats) as renew:
+            with breakers.ProbeHeartbeat(factory, key, owner, interval=0.01):
+                time.sleep(0.08)
+        self.assertGreaterEqual(renew.call_count, 2)
+        row = breakers.get(self.conn, key)
+        self.assertEqual(row["probe_owner"], owner)
+        self.assertEqual(row["probe_deadline"], before)
+
+    def test_the_heartbeat_thread_keeps_the_lease_alive(self):
+        key = self._opened_breaker("tool.beat")
+        _, owner = breakers.admit(self.conn, key, now=_moment())
+        first = breakers.get(self.conn, key)["probe_deadline"]
+        def factory():
+            return connect(self.home / "db.sqlite")
+
+        with breakers.ProbeHeartbeat(factory, key, owner, interval=0.01):
+            time.sleep(0.08)
+        self.assertGreater(breakers.get(self.conn, key)["probe_deadline"], first)
+
     def test_half_open_probe_is_single_flight_and_closes_on_success(self):
         set_setting(self.conn, "runtime.breaker_threshold", "1")
         set_setting(self.conn, "runtime.breaker_cooldown_seconds", "10")
@@ -308,14 +396,56 @@ class BreakerMigrationTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_fresh_install_reaches_v10_with_the_table(self):
+    V10_SHIPPED_CHECKSUM = (
+        "bb9ba3c566167c4bbf9a0410e59e5aafd0eea83b6b2f53c0601f4fc6af1d949a"
+    )
+
+    def test_the_v10_entry_is_the_source_4f9dbb9c_shipped(self):
+        # v10's source is hashed into schema_migrations. Editing it in place
+        # would leave every database that already applied it drifted, so the
+        # shipped source is pinned here and the lease columns live in v11.
+        from daythread import migrations
+
+        v10 = [item for item in migrations.MIGRATIONS if item.version == 10][0]
+        self.assertEqual(v10.checksum, self.V10_SHIPPED_CHECKSUM)
+
+    def test_a_database_at_the_shipped_v10_upgrades_to_v11(self):
+        from daythread import migrations
+
+        conn = connect(self.path)
+        try:
+            migrations.migrate(conn, target=10, snapshot=False)
+            columns = {
+                item["name"]
+                for item in conn.execute("PRAGMA table_info(circuit_breakers)")
+            }
+            self.assertNotIn("probe_deadline", columns)
+            self.assertNotIn("probe_owner", columns)
+            self.assertEqual(migrations.migrate(conn, snapshot=False), 11)
+            columns = {
+                item["name"]
+                for item in conn.execute("PRAGMA table_info(circuit_breakers)")
+            }
+            self.assertIn("probe_deadline", columns)
+            self.assertIn("probe_owner", columns)
+            self.assertIn("probe_owner", columns)
+            # The upgraded row must be usable, not just present.
+            self.assertEqual(breakers.allow(conn, "tool.upgraded"), breakers.CLOSED)
+            self.assertEqual(
+                breakers.record_failure(conn, "tool.upgraded", breakers.RETRYABLE),
+                breakers.CLOSED,
+            )
+        finally:
+            conn.close()
+
+    def test_fresh_install_reaches_v11_with_the_table(self):
         from daythread import migrations
 
         conn = connect(self.path)
         try:
             init_db(conn)
             self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
-            self.assertEqual(migrations.LATEST_VERSION, 10)
+            self.assertEqual(migrations.LATEST_VERSION, 11)
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='circuit_breakers'"
             ).fetchone()
@@ -348,7 +478,7 @@ class BreakerMigrationTest(unittest.TestCase):
                 ).fetchone()
             )
             version = migrations.migrate(conn, snapshot=False)
-            self.assertEqual(version, 10)
+            self.assertEqual(version, 11)
             self.assertIsNotNone(
                 conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "
@@ -463,6 +593,54 @@ class BreakerRuntimeTest(unittest.TestCase):
         # actually failed: the refusal sits beside it.
         self.assertIn("upstream 503", run["error"])
         self.assertEqual(calls["n"], 1)
+
+    def test_the_probe_heartbeat_uses_the_injected_connection_factory(self):
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "600")
+
+        def down(ctx, args):
+            raise _HttpError("upstream 503", 503)
+
+        self._register("test.probe.factory", down)
+        runtime.propose_plan(
+            self.conn,
+            self.home,
+            [{"id": "s1", "tool": "test.probe.factory", "args": {}, "max_attempts": 1}],
+        )
+        self.assertEqual(
+            breakers.get(self.conn, "test.probe.factory")["state"], breakers.OPEN
+        )
+        self.conn.execute(
+            "UPDATE circuit_breakers SET next_probe_at = ? WHERE key = ?",
+            ("2000-01-01T00:00:00+00:00", "test.probe.factory"),
+        )
+        self.conn.commit()
+
+        opened = []
+
+        def factory():
+            opened.append(1)
+            return connect(self.home / "db.sqlite")
+
+        def slow(ctx, args):
+            time.sleep(0.2)
+            return ToolResult("ok")
+
+        self._register("test.probe.factory", slow)
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            [{"id": "s1", "tool": "test.probe.factory", "args": {}}],
+            force_approval=True,
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        self.conn.execute("UPDATE runs SET state = 'approved' WHERE id = ?", (run["id"],))
+        self.conn.commit()
+        runtime.execute_run(self.conn, self.home, run["id"], connect_factory=factory)
+        self.assertEqual(opened, [1])
+        self.assertEqual(
+            breakers.get(self.conn, "test.probe.factory")["state"], breakers.CLOSED
+        )
 
     def test_retry_sleep_is_capped_and_an_explicit_zero_is_a_value(self):
         delay = runtime._retry_delay(1, 600.0)
