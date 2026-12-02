@@ -594,16 +594,29 @@ def _retry_delay(attempt: int, wait_hint: Optional[float]) -> float:
     return delay
 
 
-def _probe_connect_factory(home: Path) -> Callable[[], sqlite3.Connection]:
-    """Open a fresh connection for the probe-lease heartbeat thread.
+def _probe_connect_factory(
+    conn: sqlite3.Connection, home: Path
+) -> Callable[[], sqlite3.Connection]:
+    """Open a fresh connection to the database file this run actually holds.
 
     ``sqlite3`` connections are thread-affine, so the heartbeat cannot share the
     caller's; the factory is injectable (``execute_run(..., connect_factory=)``)
     so the worker-thread path can be tested without patching the module.
+
+    The default path is read back from the caller's live connection
+    (``_db_file``, so a ``--db`` override is honoured) rather than rebuilt from
+    ``home``: a renewal aimed at a different file opens an empty database, and
+    its "no such table" is indistinguishable from a missed beat - which is
+    exactly how a live probe could lose its lease to a second caller.  Only an
+    in-memory database, which no other executor can open, falls back to the
+    CLI's default file name.
     """
     from .db import connect
 
-    return lambda: connect(Path(home) / "db.sqlite")
+    path = _db_file(conn)
+    if path:
+        return lambda: connect(Path(path))
+    return lambda: connect(Path(home) / "daythread.db")
 
 
 def _execute_step(
@@ -694,8 +707,12 @@ def _execute_step(
             or 60
         )
         # A half-open probe holds a lease; renew it while the call runs so a
-        # tool budget larger than the lease cannot admit a second probe.
-        factory = connect_factory or _probe_connect_factory(Path(home))
+        # tool budget larger than the lease cannot admit a second probe.  The
+        # connection factory is only resolved when a probe was admitted, and it
+        # defaults to the file this run holds (never a guessed name under home).
+        factory = connect_factory
+        if probe_owner is not None and factory is None:
+            factory = _probe_connect_factory(conn, Path(home))
         lease = (
             breakers.ProbeHeartbeat(factory, breaker_key, probe_owner)
             if probe_owner is not None

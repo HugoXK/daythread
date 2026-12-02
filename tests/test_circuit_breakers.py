@@ -665,6 +665,135 @@ class BreakerRuntimeTest(unittest.TestCase):
             breakers.get(self.conn, "test.probe.factory")["state"], breakers.CLOSED
         )
 
+    def _prepare_probe(self, home, db_path, key, slow):
+        self.conn.close()
+        self.conn = connect(db_path)
+        init_db(self.conn)
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "600")
+
+        def down(ctx, args):
+            raise _HttpError("upstream 503", 503)
+
+        self._register(key, down)
+        runtime.propose_plan(
+            self.conn,
+            home,
+            [{"id": "s1", "tool": key, "args": {}, "max_attempts": 1}],
+        )
+        self.assertEqual(breakers.get(self.conn, key)["state"], breakers.OPEN)
+        self.conn.execute(
+            "UPDATE circuit_breakers SET next_probe_at = ? WHERE key = ?",
+            ("2000-01-01T00:00:00+00:00", key),
+        )
+        self.conn.commit()
+
+        self._register(key, slow)
+        run = runtime.propose_plan(
+            self.conn,
+            home,
+            [{"id": "s1", "tool": key, "args": {}}],
+            force_approval=True,
+        )
+        self.conn.execute("UPDATE runs SET state = 'approved' WHERE id = ?", (run["id"],))
+        self.conn.commit()
+        return run
+
+    def _assert_lease_held_through_the_call(self, home, db_path, key):
+        """Run one probe through ``execute_run`` with the default factory and
+        prove a second caller is still refused after the original lease span."""
+        lease = 0.3
+        started = threading.Event()
+
+        def slow(ctx, args):
+            started.set()
+            time.sleep(lease * 3)
+            return ToolResult("ok")
+
+        run = self._prepare_probe(home, db_path, key, slow)
+        second = {}
+
+        def second_caller():
+            self.assertTrue(started.wait(5))
+            time.sleep(lease * 1.6)  # past the lease, while the probe still runs
+            other = connect(db_path)
+            try:
+                try:
+                    breakers.admit(other, key)
+                except breakers.BreakerOpenError:
+                    second["refused"] = True
+                else:
+                    second["refused"] = False
+            finally:
+                other.close()
+
+        thread = threading.Thread(target=second_caller)
+        thread.start()
+        try:
+            with mock.patch.object(breakers, "PROBE_LEASE_SECONDS", lease):
+                runtime.execute_run(self.conn, home, run["id"])
+        finally:
+            thread.join(10)
+        self.assertEqual(second, {"refused": True})
+        self.assertEqual(breakers.get(self.conn, key)["state"], breakers.CLOSED)
+
+    def test_the_probe_factory_opens_the_database_the_run_is_using(self):
+        """The default factory follows the live connection, not a guess."""
+        db_path = self.home / "daythread.db"
+        conn = connect(db_path)
+        try:
+            side = runtime._probe_connect_factory(conn, self.home)()
+            try:
+                paths = [
+                    row["file"]
+                    for row in side.execute("PRAGMA database_list").fetchall()
+                    if row["name"] == "main"
+                ]
+                self.assertEqual(paths, [str(db_path)])
+            finally:
+                side.close()
+        finally:
+            conn.close()
+
+    def test_an_in_memory_database_falls_back_to_the_cli_file(self):
+        """No other executor can open ``:memory:``; the factory uses the CLI
+        default instead of inventing a second memory database."""
+        conn = connect(Path(":memory:"))
+        try:
+            init_db(conn)
+            side = runtime._probe_connect_factory(conn, self.home)()
+        finally:
+            conn.close()
+        try:
+            paths = [
+                row["file"]
+                for row in side.execute("PRAGMA database_list").fetchall()
+                if row["name"] == "main"
+            ]
+            self.assertEqual(paths, [str(self.home / "daythread.db")])
+        finally:
+            side.close()
+
+    def test_the_default_heartbeat_renews_the_lease_on_the_cli_database(self):
+        """RED on 2abcf11b: the factory opened ``<home>/db.sqlite`` while the
+        CLI opens ``<home>/daythread.db``, so the renewal hit an empty file,
+        its "no such table" was swallowed, and the lease lapsed mid-call."""
+        home = self.home / "home"
+        home.mkdir()
+        self._assert_lease_held_through_the_call(
+            home, home / "daythread.db", "test.probe.cli"
+        )
+        self.assertFalse((home / "db.sqlite").exists())
+
+    def test_the_heartbeat_follows_a_custom_database_path(self):
+        """RED on 2abcf11b: ``--db`` moves the database, the heartbeat must not
+        stay pointed at the default name under ``home``."""
+        home = self.home / "home"
+        home.mkdir()
+        db_path = self.home / "elsewhere" / "custom.db"
+        self._assert_lease_held_through_the_call(home, db_path, "test.probe.custom")
+        self.assertFalse((home / "db.sqlite").exists())
+
     def test_a_step_cannot_forge_another_tools_breaker_key(self):
         """RED on 991b555c: forged provider/action opened google.calendar.list."""
         set_setting(self.conn, "runtime.breaker_threshold", "1")

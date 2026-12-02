@@ -12,6 +12,7 @@ from __future__ import annotations
 import random
 import secrets
 import sqlite3
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -469,24 +470,40 @@ class ProbeHeartbeat:
         return False
 
     def _run(self) -> None:
+        conn: Optional[sqlite3.Connection] = None
+        reported = False
+        first = True  # open and renew once immediately, then beat every interval
         try:
-            conn = self._connect()
-        except sqlite3.Error:  # cannot open the side connection: no lease to keep
-            return
-        try:
-            while not self._stop.wait(self._interval):
+            while first or not self._stop.wait(self._interval):
+                first = False
                 try:
+                    if conn is None:
+                        conn = self._connect()
                     alive = renew_probe(conn, self._key, self._owner, self._now)
-                except sqlite3.Error:
-                    # A locked or busy database is a missed beat, not a lost
-                    # lease.  Retrying on the next tick, at lease/3, leaves two
-                    # more chances before the deadline; ending the thread here
-                    # would hand the probe to a second caller.
+                except Exception as exc:  # noqa: BLE001 - the thread must not die
+                    # A missed beat is not a lost lease, and a failed side
+                    # connection is not a reason to hand the probe over either:
+                    # keep the beat going and record the failure once, loudly
+                    # enough that a wrong path is not silently swallowed (that
+                    # silence is how the wrong-file bug survived two rounds).
+                    if not reported:
+                        reported = True
+                        print(
+                            "warning: probe heartbeat for {!r} could not renew "
+                            "its lease: {}: {}".format(
+                                self._key, type(exc).__name__, exc
+                            ),
+                            file=sys.stderr,
+                        )
+                    if conn is not None:
+                        conn.close()
+                        conn = None
                     continue
                 if not alive:
                     return
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def stop(self) -> None:
         self._stop.set()
