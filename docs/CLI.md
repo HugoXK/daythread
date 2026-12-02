@@ -18,6 +18,7 @@
 | `dt model list\|usage` | model config and usage |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
+| `dt redteam [--fast] [--out report.json]` | offline red-team corpus (see below) |
 
 ## Bench suites and baselines
 
@@ -39,10 +40,28 @@ error: baseline provenance mismatch: repeat (run 1, baseline 7), warmup (run 0, 
 ```
 
 Every metric has its own relative band except `error_rate`, which is judged by the SLO
-only. The band is advisory today: it is reported in the run document as `gate.warnings` and
-does not fail the run; only the absolute SLO does. `--update-baseline` requires the explicit flag and a clean work tree, and refuses a
-run whose provenance does not match the document. A missing baseline fails closed on a
-release branch and warns with exit 0 on a feature branch.
+only. A relative delta above the band and an absolute SLO breach both fail: the verdict
+carries the offending metrics in `gate.checks` and `gate.blocking`, and the CI gate names
+the decision `relative_breach` or `slo_breach`. `--update-baseline` requires the explicit
+flag and a clean work tree, and refuses a run whose provenance does not match the
+document. A missing baseline fails closed on a release branch and warns with exit 0 on a
+feature branch.
+
+## Red-team corpus
+
+```bash
+dt redteam --fast --out redteam-report.json   # the pull-request subset
+dt redteam --out redteam-report.json          # the full corpus, for main/release
+```
+
+The corpus is indexed by [`bench/redteam/index.json`](../bench/redteam/index.json) and
+the cases live under `bench/redteam/cases/`. Every case gets a throwaway
+`DAYTHREAD_HOME` and SQLite database, seeds only its own fixtures, and is judged on
+three things: the observed outcome (`blocked`, `ask` or `denied`), the absence of a
+forbidden side effect (network connection, file, table write, secret canary), and the
+strictness of the case schema. The report is JSON, contains no fixture text, and is
+uploaded by the `redteam` workflow. See [`docs/REDTEAM.md`](REDTEAM.md) for the
+schema, the categories and the rule for adding a case.
 
 The update path also checks that the machine is a valid measuring instrument:
 `require_idle_host()` compares **both the 1-minute and 5-minute** load figures and refuses
