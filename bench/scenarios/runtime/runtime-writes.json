@@ -1,0 +1,13 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "runtime_writes",
+  "suite": "runtime",
+  "description": "Plan a mixed write batch: note, task and calendar, all under the temp home.",
+  "seed": {"facts": [], "tasks": [], "calendar": []},
+  "steps": [
+    {"tool": "note.write", "args": {"path": "bench/runtime.md", "content": "runtime"}},
+    {"tool": "task.create", "args": {"title": "Runtime bench task"}},
+    {"tool": "calendar.add", "args": {"title": "Runtime bench", "start": "2026-12-03T10:00:00+00:00", "end": "2026-12-03T10:30:00+00:00"}}
+  ],
+  "expect": {"run_states": ["completed", "completed", "completed"]}
+}

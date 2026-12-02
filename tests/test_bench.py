@@ -35,7 +35,13 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(results["runs"], 2)
         self.assertTrue(results["safety_pass"])
         self.assertIn("memory_search_ms_mean", results)
+        self.assertIn("memory_search_ms_max", results)
+        self.assertIn("memory_insert_per_sec", results)
         self.assertIn("runtime_plan_ms", results)
+        self.assertIn("runtime_runs_per_sec", results)
+        self.assertIn("proactivity_candidates", results)
+        self.assertEqual(set(results["safety_cases"][0]), {"name", "pass", "ms"})
+        self.assertGreater(results["memory_insert_per_sec"], 0)
 
     def test_bench_cli(self):
         code, out, _ = run_cli(

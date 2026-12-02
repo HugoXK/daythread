@@ -88,8 +88,8 @@ class GateMathTest(unittest.TestCase):
         over = bench.evaluate_baseline(_summary(p95=110.1), baseline)
         self.assertEqual(over["checks"][1]["verdict"], "relative_delta")
         self.assertEqual(over["warnings"], ["p95_ms"])
-        self.assertEqual(over["blocking"], [])
-        self.assertTrue(over["pass"])
+        self.assertEqual(over["blocking"], ["p95_ms"])
+        self.assertFalse(over["pass"])
 
     def test_slo_breach_blocks_within_relative_window(self):
         baseline = _baseline(thresholds={"relative_delta": dict(BANDS),
@@ -418,7 +418,7 @@ class CliContractTest(unittest.TestCase):
         self.assertIn("baseline provenance mismatch", err)
         self.assertIs(json.loads(out)["gate"]["suite_failed"], False)
 
-    def test_relative_delta_is_advisory_in_the_document(self):
+    def test_relative_delta_blocks_in_the_document(self):
         with tempfile.TemporaryDirectory() as home:
             path = Path(home) / "memory.json"
             path.write_text(json.dumps(_baseline()), encoding="utf-8")
@@ -428,11 +428,12 @@ class CliContractTest(unittest.TestCase):
                 code, out, err = run_cli(["--home", home, "--json", "bench",
                                           "--suite", "memory", "--baseline"])
         doc = json.loads(out)
-        self.assertEqual(code, 0)
-        self.assertTrue(doc["pass"])
+        self.assertEqual(code, 1)
+        self.assertFalse(doc["pass"])
+        self.assertFalse(doc["gate"]["pass"])
         self.assertEqual(doc["gate"]["warnings"], ["p50_ms"])
         self.assertEqual(doc["gate"]["checks"][0]["delta"], 0.2)
-        self.assertIn("relative delta above the band in p50_ms", err)
+        self.assertIn("baseline breach: p50_ms", err)
 
     def test_slo_breach_document_and_exit_agree(self):
         baseline = _baseline(thresholds={"relative_delta": dict(BANDS),

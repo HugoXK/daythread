@@ -19,6 +19,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 API = "https://api.github.com"
@@ -73,7 +74,51 @@ def baseline_paths(paths: Sequence[str]) -> List[str]:
                    if item.strip().startswith(BASELINE_PREFIX)})
 
 
-def note_text(base: Dict[str, Any], paths: Sequence[str]) -> str:
+def split_baseline_changes(status_lines: Sequence[str]) -> tuple:
+    """Separate a new baseline from an edited one.
+
+    A new file cannot approve itself -- there was no yardstick to move -- while an edit can.
+    ``git diff --name-status`` marks them ``A`` and ``M``; a plain ``--name-only`` diff (the
+    shape older callers and tests produce) is treated as an edit so it stays fail-closed.
+    """
+    added: List[str] = []
+    edited: List[str] = []
+    for line in status_lines:
+        if not line.strip():
+            continue
+        if "\t" in line:
+            status, path = line.split("\t", 1)
+        else:
+            status, path = "M", line
+        path = path.strip()
+        if not path.startswith(BASELINE_PREFIX):
+            continue
+        (added if status.startswith("A") else edited).append(path)
+    return sorted(set(added)), sorted(set(edited))
+
+
+def metadata_only_change(root: Path, base_sha: str, path: str,
+                         runner: Callable[..., Any]) -> bool:
+    """True when a baseline edit leaves ``metrics`` and ``thresholds`` untouched.
+
+    Adding the recording commit or refreshing the environment fingerprint cannot move the
+    yardstick; changing a metric or a threshold can. Anything unreadable stays an edit, so
+    the gate fails closed on a malformed or missing object.
+    """
+    try:
+        old = _git(["show", "{}:{}".format(base_sha, path)], runner)
+        new = (root / path).read_text(encoding="utf-8")
+        before, after = json.loads(old), json.loads(new)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    return (before.get("metrics") == after.get("metrics")
+            and before.get("thresholds") == after.get("thresholds"))
+
+
+def note_text(base: Dict[str, Any], paths: Sequence[str],
+              additions: Sequence[str] = ()) -> str:
     """The step summary: the resolved base, how it was obtained, and any disagreement."""
     lines = ["## Bench base", ""]
     if base["sha"]:
@@ -94,6 +139,9 @@ def note_text(base: Dict[str, Any], paths: Sequence[str]) -> str:
                                                             for item in paths)))
     else:
         lines.append("Baseline changes: none")
+    if additions:
+        lines.append("New baselines (not a self-approval): {}".format(
+            ", ".join("`{}`".format(item) for item in additions)))
     return "\n".join(lines)
 
 
@@ -141,10 +189,13 @@ def main(argv: Optional[Sequence[str]] = None,
 
     runner = git_fn or subprocess.run
     _git(["fetch", "--no-tags", "origin", base["sha"]], runner)
-    changed = _git(["diff", "--name-only", "{}...HEAD".format(base["sha"]),
+    changed = _git(["diff", "--name-status", "{}...HEAD".format(base["sha"]),
                     "--", BASELINE_PREFIX], runner).splitlines()
-    paths = baseline_paths(changed)
-    text = note_text(base, paths)
+    additions, edited = split_baseline_changes(changed)
+    root = Path(_git(["rev-parse", "--show-toplevel"], runner).strip() or ".")
+    paths = [item for item in baseline_paths(edited)
+             if not metadata_only_change(root, base["sha"], item, runner)]
+    text = note_text(base, paths, additions)
     print(text)
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as handle:
@@ -152,6 +203,7 @@ def main(argv: Optional[Sequence[str]] = None,
     if args.env_file:
         with open(args.env_file, "a", encoding="utf-8") as handle:
             handle.write("BASELINE_CHANGES={}\n".format(" ".join(paths)))
+            handle.write("BASELINE_ADDITIONS={}\n".format(" ".join(additions)))
     return 0
 
 

@@ -23,13 +23,15 @@
 
 ```bash
 dt bench --suite memory --repeat 7 --warmup 2 --seed 0                     # measure
-dt bench --suite memory --repeat 7 --warmup 2 --seed 0 --baseline          # gate the run
+dt bench --suite all --repeat 7 --warmup 2 --seed 0 --baseline             # gate every suite
 dt bench --suite memory --repeat 7 --warmup 2 --seed 0 --update-baseline   # rewrite metrics
 ```
 
-`bench/baselines/<suite>.json` records the metrics, the per-metric relative bands
-(`thresholds.relative_delta`, advisory in the CI gate too — see [`docs/BENCH.md`](BENCH.md)), and the parameters and environment fingerprint the
-numbers were measured under. The gate refuses a run whose `seed`, `repeat`, `warmup` or
+The suites are `memory`, `retrieval`, `runtime`, `proactivity`, `safety`, `sync`,
+`connectors`, `brief` and the union `all`. `bench/baselines/<suite>.json` records the
+metrics, the per-metric relative bands (`thresholds.relative_delta`, blocking in the CI gate —
+see [`docs/BENCH.md`](BENCH.md)), the recording commit, and the parameters and environment
+fingerprint the numbers were measured under. The gate refuses a run whose `seed`, `repeat`, `warmup` or
 environment fingerprint differs, naming the field, so it never compares across regimes:
 
 ```

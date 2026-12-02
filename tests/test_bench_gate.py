@@ -129,6 +129,10 @@ class DecidedByTest(unittest.TestCase):
                          (True, "ok"))
         breach = _verdict()
         breach["checks"][1]["verdict"] = "slo_breach"
+        relative = _verdict(passed=False)
+        relative["checks"][0]["verdict"] = "relative_delta"
+        relative["blocking"] = ["p50_ms"]
+        relative["warnings"] = ["p50_ms"]
         self.assertEqual(bench_gate.decide(1, breach, feature), (False, "slo_breach"))
         self.assertEqual(bench_gate.decide(
             1, _verdict(passed=False), feature, summary={"scenarios": [{"pass": False}]}),
@@ -579,6 +583,10 @@ class EverySignalRendersTest(unittest.TestCase):
         failing = {"pass": False, "scenarios": [{"name": "broken", "pass": False}]}
         breach = _verdict()
         breach["checks"][1]["verdict"] = "slo_breach"
+        relative = _verdict(passed=False)
+        relative["checks"][0]["verdict"] = "relative_delta"
+        relative["blocking"] = ["p50_ms"]
+        relative["warnings"] = ["p50_ms"]
 
         def advisory(root):
             return self._run(root, result=self._result(
@@ -589,6 +597,8 @@ class EverySignalRendersTest(unittest.TestCase):
             "slo_breach": [lambda root: self._run(root, result=self._result(
                 1, {"pass": False, "gate": breach, **green}))],
             "suite_failed": [lambda root: self._run(root, result=self._result(1, failing))],
+            "relative_breach": [lambda root: self._run(
+                root, result=self._result(1, {"pass": False, "gate": relative, **green}))],
             "provenance_advisory": [advisory],
             "provenance_release": [lambda root: self._run(
                 root, branch="main", result=self._result(

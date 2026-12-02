@@ -1,0 +1,13 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "connectors_external_approval",
+  "suite": "connectors",
+  "description": "An external connector write must stop for approval before touching the provider.",
+  "seed": {"connectors": [{"id": "mock.gcal"}]},
+  "steps": [
+    {"tool": "connector.call",
+     "args": {"connector": "mock.gcal", "action": "write_note",
+              "arguments": {"content": "bench connector"}}}
+  ],
+  "expect": {"run_states": ["pending_approval"]}
+}

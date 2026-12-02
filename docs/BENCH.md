@@ -5,18 +5,28 @@ executes the command a laptop executes, gates each suite against its baseline, a
 summary into the PR's checks page.
 
 ```
-python3 -m daythread --json bench --suite memory --repeat 7 --warmup 2 --seed 0 --baseline
-python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 --baseline
+for suite in memory retrieval runtime proactivity safety sync connectors brief; do
+  python3 -m daythread --json bench --suite "$suite" --repeat 7 --warmup 2 --seed 0 --baseline
+done
 ```
 
-`--json` is a root flag (`dt --json bench …`), not a `bench` subcommand flag, and there is no
-`--suite all`: the suites are `memory` and `safety`, each with its own baseline file.
+`--json` is a root flag (`dt --json bench …`), not a `bench` subcommand flag. The suites are
+`memory`, `retrieval`, `runtime`, `proactivity`, `safety`, `sync`, `connectors` and `brief`;
+`--suite all` runs their union and compares it with `bench/baselines/all.json`. A suite
+fixture lives under `bench/scenarios/<suite>/`, and every suite has its own baseline so a
+regression names the area that moved.
 
 ## What the job decides
 
 - **SLO breach blocks** — `error_rate > 0`, or `p95_ms` above the baseline's `thresholds.slo`.
-- **Relative delta is advisory** — a delta above `thresholds.relative_delta` is named in the
-  summary and does not fail the job.
+- **A relative regression above 10% blocks** — each metric has its own band in
+  `thresholds.relative_delta` (`p50_ms` 10%, `p95_ms`/`p99_ms` 25%); a delta above it is
+  `relative_breach`, is named in the summary, and fails the job. The boundary is inclusive:
+  exactly +10% passes, +10.1% fails. There is no advisory relative-delta path left.
+- **A flaky suite is measured three times.** If any scenario's repeat samples have a
+  coefficient of variation above `0.35`, the gate reruns the suite twice more and compares
+  the **median** of the three suite metrics with the baseline. The artifact records
+  `flaky` and `runs`, so a green run says whether it was the one-run or the three-run path.
 - **The job reads a field, never the abort sentence.** Both aborts exit `1`, so the CLI puts
   `gate.suite_failed` on the JSON it prints before raising: `true` only for a failed suite,
   `false` for a provenance mismatch and for a clean run. Rewording an `error: …` line cannot
@@ -26,9 +36,13 @@ python3 -m daythread --json bench --suite safety --repeat 7 --warmup 2 --seed 0 
   nothing. There is no "warn and continue" branch for a missing baseline: the job measures the
   pull request's head, where the release-branch half of the old split could never be reached,
   and a rule that warns there is a rule that says "delete the baseline and the gate is green".
-- **A pull request that touches a baseline fails the gate.** The workflow diffs the pull
-  request against its base and hands every path under `bench/baselines/` to the gate, which
-  renders `Verdict: **FAIL**` and names them. The base is the one the API reports on
+- **A pull request that edits a baseline's metrics or thresholds fails the gate.** The
+  workflow diffs the pull request against its base and hands every edited path under
+  `bench/baselines/` to the gate, which renders `Verdict: **FAIL**` and names them. Adding
+  the recording commit/`environment` to an existing baseline is allowed only when `metrics`
+  and `thresholds` are byte-identical, and a **new** baseline file is reported separately:
+  there was no yardstick to move, so a new suite can land with its baseline. A metrics or
+  threshold change still lands on its own, red by design. The base is the one the API reports on
   `pulls/{n}.base`, not the event's `GITHUB_BASE_REF`: after a retarget, an event minted
   before the change still names the old base, and diffing that ref once reported baselines a
   pull request never touched (#133, card #204). The step summary names the resolved base sha
@@ -74,13 +88,16 @@ missing.
 ## Adding a scenario
 
 1. Add `bench/scenarios/<suite>/<name>.json` with `format: daythread.bench.scenario.v1`,
-   `name`, `suite`, a `seed` block, `steps` (each `{"tool": …, "args": …}`) and
-   `expect.run_states`.
-2. Run it: `python3 -m daythread --json bench --suite <suite> --repeat 1 --warmup 0`.
+   `name`, a `suite` that matches the directory, an optional `description`, a `seed` block,
+   `steps` (each `{"tool": …, "args": …}`) and `expect.run_states`.
+2. The schema is strict: an unknown field at the scenario, seed, seed item, step or expect
+   level is refused by name, an unknown expected outcome is refused, and the number of
+   outcomes must equal the number of steps. A fixture error fails before any scenario runs;
+   it is never skipped.
+3. Run it: `python3 -m daythread --json bench --suite <suite> --repeat 1 --warmup 0`.
    A scenario that does not match `expect.run_states` fails the suite and therefore the job.
-3. Commit the scenario. **Do not** commit a new baseline in the same pull request unless the
-   card says so: the CI gate compares against the committed baseline, so a new scenario plus
-   a new baseline is self-approving.
+4. Commit the scenario. A new suite may land with a new baseline; an edit to an existing
+   baseline's metrics or thresholds cannot ride in the same pull request (see above).
 
 ## When a baseline update is allowed
 
@@ -103,6 +120,7 @@ python3 -m daythread --json bench --suite memory --repeat 7 --warmup 2 --seed 0 
 
 The JSON is on stdout; the human warning is on stderr, so `2>/dev/null | jq .gate` gives the
 verdict. If the numbers differ wildly from CI, check the host load first — a busy machine
-produces tens-of-percent deltas that the advisory band reports and does not block. To see the
-gate fail on purpose, slow a scenario in a scratch copy (for example repeat its step a few
-thousand times) and rerun: the `p95_ms` `slo_breach` turns the job red.
+produces tens-of-percent deltas that now block, which is why the gate reruns a flaky suite to
+three and uses the median. To see the gate fail on purpose, slow a scenario in a scratch copy
+(for example repeat its step a few thousand times) and rerun: the `p50_ms`/`p95_ms`
+`relative_delta` or `slo_breach` turns the job red.
