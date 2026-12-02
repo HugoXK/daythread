@@ -374,6 +374,98 @@ def verify_inclusion(leaf: str, siblings: Any, root: str) -> bool:
     return current == root
 
 
+def sibling_path_positions(index: int, leaf_count: int) -> List[str]:
+    """Sibling sides on the path of leaf ``index`` under odd-node promotion.
+
+    This is the same walk :func:`merkle_siblings` makes, but from the claimed
+    index alone: a verifier that does not hold the window can still rebuild the
+    expected path and refuse labels that describe some other leaf.
+    """
+    if leaf_count < 1:
+        raise LedgerProofError("cannot walk the path of an empty tree")
+    if index < 0 or index >= leaf_count:
+        raise LedgerProofError(
+            "leaf index {} out of range for {} leaves".format(index, leaf_count)
+        )
+    positions: List[str] = []
+    position = index
+    count = leaf_count
+    while count > 1:
+        if position % 2 == 1:
+            positions.append("left")
+        elif position + 1 < count:
+            positions.append("right")
+        position //= 2
+        count = (count + 1) // 2
+    return positions
+
+
+def proof_path_error(
+    siblings: Any, index: int, leaf_count: int
+) -> Optional[str]:
+    """Name the mismatch when the sibling labels are not ``index``'s path."""
+    try:
+        expected = sibling_path_positions(index, leaf_count)
+    except LedgerProofError as exc:
+        return str(exc)
+    if not isinstance(siblings, list):
+        return "proof.siblings must be a list"
+    if len(siblings) != len(expected):
+        return (
+            "proof has {} sibling(s), but index {} of a {}-leaf window has {}"
+        ).format(len(siblings), index, leaf_count, len(expected))
+    for depth, (want, sibling) in enumerate(zip(expected, siblings)):
+        if not isinstance(sibling, dict):
+            return "proof sibling {} is not an object".format(depth)
+        got = sibling.get("position")
+        if got != want:
+            return (
+                "proof sibling {} is marked {!r}, but index {} of this window "
+                "expects {!r}".format(depth, got, index, want)
+            )
+    return None
+
+
+def anchor_entry(
+    anchor: Any, checkpoint_id: str, root_hash: str
+) -> Optional[Dict[str, Any]]:
+    """The anchor entry a proof claims, or ``None`` when it is not anchored."""
+    if not isinstance(anchor, dict):
+        return None
+    for entry in anchor.get("checkpoints") or []:
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("checkpoint_id") == checkpoint_id
+            and entry.get("root_hash") == root_hash
+        ):
+            return entry
+    return None
+
+
+def anchored_path_error(
+    entry: Optional[Dict[str, Any]], seq: int, siblings: Any
+) -> Optional[str]:
+    """Check a proof's sibling path against the window of its anchored entry.
+
+    Offline verification has no rows to compare the leaf with, so the leaf's
+    position must come from the anchor: ``index = seq - entry.start_seq``.  A
+    proof whose ``seq`` was relabelled inside the window would otherwise carry
+    a valid root for the wrong step and print ``OK``.
+    """
+    if not isinstance(entry, dict):
+        return "the proof claims an anchor entry that is no longer present"
+    start = entry.get("start_seq")
+    end = entry.get("end_seq")
+    if not isinstance(start, int) or not isinstance(end, int):
+        return "anchored entry has no integer start_seq/end_seq window"
+    if not start <= seq <= end:
+        return "anchor entry window {}-{} does not cover step {}".format(
+            start, end, seq
+        )
+    return proof_path_error(siblings, seq - start, end - start + 1)
+
+
 def resolve_ledger_key(key: Optional[str] = None) -> Optional[str]:
     """Device key for checkpoint signatures and anchors, never logged."""
     if key:
@@ -665,7 +757,13 @@ def verify_proof(
     anchor: Optional[Dict[str, Any]] = None,
     key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Verify an inclusion proof; never raises on malformed input."""
+    """Verify an inclusion proof; never raises on malformed input.
+
+    With ``conn`` the leaf is compared against the stored row and checkpoint.
+    Without it, an ``anchor`` file is the only authority: the proof's sibling
+    labels must walk the binary path of ``seq - entry.start_seq`` inside the
+    anchored window, so a relabelled ``seq`` fails as ``anchor-mismatch``.
+    """
     resolved = resolve_ledger_key(key)
     result: Dict[str, Any] = {
         "ok": False,
@@ -787,6 +885,18 @@ def verify_proof(
                 "anchor entry does not cover run {} step {}".format(run_id, seq)
             )
             return result
+        if state == "anchored":
+            # Offline there are no rows to compare the leaf with, so the anchor
+            # fixes the leaf's index: seq - entry.start_seq.  The sibling labels
+            # must reproduce that index's binary path, or a proof relabelled to
+            # another step inside the window would still print OK.
+            path_error = anchored_path_error(
+                anchor_entry(anchor, checkpoint_id, root), seq, siblings or []
+            )
+            if path_error is not None:
+                result["anchored"] = "anchor-mismatch"
+                result["errors"].append(path_error)
+                return result
     result["ok"] = True
     return result
 
@@ -973,22 +1083,17 @@ def anchor_status(
         return "anchor-unverified"
     if not verify_anchor(anchor, resolved):
         return "anchor-tampered"
-    for entry in anchor.get("checkpoints") or []:
-        if not isinstance(entry, dict):
-            continue
-        if (
-            entry.get("checkpoint_id") == checkpoint_id
-            and entry.get("root_hash") == root_hash
-        ):
-            entry_run = entry.get("run_id")
-            if run_id is not None and entry_run != run_id:
-                return "anchor-mismatch"
-            if seq is not None:
-                start = entry.get("start_seq")
-                end = entry.get("end_seq")
-                if not isinstance(start, int) or not isinstance(end, int):
-                    return "anchor-mismatch"
-                if not start <= int(seq) <= end:
-                    return "anchor-mismatch"
-            return "anchored"
-    return "unanchored"
+    entry = anchor_entry(anchor, checkpoint_id, root_hash)
+    if entry is None:
+        return "unanchored"
+    entry_run = entry.get("run_id")
+    if run_id is not None and entry_run != run_id:
+        return "anchor-mismatch"
+    if seq is not None:
+        start = entry.get("start_seq")
+        end = entry.get("end_seq")
+        if not isinstance(start, int) or not isinstance(end, int):
+            return "anchor-mismatch"
+        if not start <= int(seq) <= end:
+            return "anchor-mismatch"
+    return "anchored"

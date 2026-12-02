@@ -32,6 +32,7 @@ from daythread.ledger import (
     merkle_levels,
     merkle_root,
     merkle_siblings,
+    sibling_path_positions,
     verify_anchor,
     verify_checkpoint_signature,
     verify_inclusion,
@@ -196,6 +197,20 @@ class MerkleTreeTest(unittest.TestCase):
                 siblings = merkle_siblings(leaves, index)
                 self.assertTrue(
                     verify_inclusion(leaves[index], siblings, root),
+                    "size {} index {}".format(size, index),
+                )
+
+    def test_sibling_path_positions_match_merkle_siblings(self):
+        """The index-only walk and the tree walk must agree under promotion."""
+        for size in range(1, 18):
+            leaves = ["{:02x}{}".format(i, "x" * 62) for i in range(size)]
+            for index in range(size):
+                expected = [
+                    item["position"] for item in merkle_siblings(leaves, index)
+                ]
+                self.assertEqual(
+                    sibling_path_positions(index, size),
+                    expected,
                     "size {} index {}".format(size, index),
                 )
 
@@ -547,7 +562,7 @@ class AnchorTest(unittest.TestCase):
         anchor = write_anchor(self.path, self.conn, key="device", run_ids=[self.run["id"]])
         self.assertEqual(anchor_status(anchor, "x", "y", None), "anchor-unverified")
 
-    def test_offline_proof_relabelled_to_another_run_or_step_is_refused(self):
+    def test_offline_proof_relabelled_to_another_run_is_refused(self):
         anchor = write_anchor(
             self.path, self.conn, key="device", run_ids=[self.run["id"]]
         )
@@ -564,11 +579,52 @@ class AnchorTest(unittest.TestCase):
         self.assertIn(
             "anchor entry does not cover", "; ".join(result["errors"])
         )
+
+    def test_offline_proof_relabelled_outside_the_anchored_window_is_refused(self):
+        anchor = write_anchor(
+            self.path, self.conn, key="device", run_ids=[self.run["id"]]
+        )
+        proof = build_proof(self.conn, self.run["id"], 0, key="device")
         moved = json.loads(json.dumps(proof))
         moved["seq"] = 7
         result = verify_proof(moved, conn=None, anchor=anchor, key="device")
         self.assertFalse(result["ok"])
         self.assertEqual(result["anchored"], "anchor-mismatch")
+
+    def test_offline_proof_relabelled_inside_the_anchored_window_is_refused(self):
+        """The anchor fixes the leaf index, so the path must match it exactly.
+
+        Offline there are no rows to compare the leaf with; before the index
+        check, moving ``seq`` to another step inside the same checkpoint left
+        the root reconstructing and printed OK.
+        """
+        anchor = write_anchor(
+            self.path, self.conn, key="device", run_ids=[self.run["id"]]
+        )
+        checkpoint = list_checkpoints(self.conn, self.run["id"])[-1]
+        start = int(checkpoint["start_seq"])
+        end = int(checkpoint["end_seq"])
+        self.assertLess(start, end, "need a window with more than one step")
+        relabels = 0
+        for seq in range(start, end + 1):
+            proof = build_proof(self.conn, self.run["id"], seq, key="device")
+            honest = verify_proof(proof, conn=None, anchor=anchor, key="device")
+            self.assertTrue(honest["ok"], (seq, honest["errors"]))
+            self.assertEqual(honest["anchored"], "anchored")
+            for target in range(start, end + 1):
+                if target == seq:
+                    continue
+                relabelled = json.loads(json.dumps(proof))
+                relabelled["seq"] = target
+                result = verify_proof(
+                    relabelled, conn=None, anchor=anchor, key="device"
+                )
+                self.assertFalse(result["ok"], (seq, target, result["errors"]))
+                self.assertEqual(
+                    result["anchored"], "anchor-mismatch", (seq, target)
+                )
+                relabels += 1
+        self.assertGreater(relabels, 0)
 
 
 class TamperLocalizationTest(unittest.TestCase):
