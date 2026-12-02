@@ -39,7 +39,15 @@ def _checked_run_id(run_id: Any) -> str:
 
 
 def _payload(step: Dict[str, Any], run_id: str) -> Dict[str, Any]:
-    """Return a step payload, refusing a row that cannot be read back."""
+    """Return a step payload, refusing a row that cannot be read back.
+
+    A payload that is well-formed JSON but not the object it was written as is
+    corruption, not a step to skip. An executed or failed row with no usable
+    ``step_id`` cannot be attributed to a plan step; dropping it silently made
+    the run render with that step missing from ``outputs`` while ``trace`` and
+    ``ledger_steps`` still counted it — the skinned trace this module refuses to
+    emit (review of PR #252, seat 2, at `fee0ce39`).
+    """
     payload = step.get("payload")
     if not isinstance(payload, dict):
         raise LedgerCorruptError(
@@ -48,6 +56,19 @@ def _payload(step: Dict[str, Any], run_id: str) -> Dict[str, Any]:
             ),
             details={"run_id": run_id, "seq": step.get("seq")},
         )
+    if step.get("kind") in EXECUTED_KINDS + FAILED_KINDS:
+        step_id = payload.get("step_id")
+        if not isinstance(step_id, str) or not step_id.strip():
+            raise LedgerCorruptError(
+                "run {} step {} {} payload has no step_id".format(
+                    run_id, step.get("seq"), step.get("kind")
+                ),
+                details={
+                    "run_id": run_id,
+                    "seq": step.get("seq"),
+                    "kind": step.get("kind"),
+                },
+            )
     return payload
 
 
@@ -94,19 +115,17 @@ def inspect_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
     steps: List[Dict[str, Any]] = run.get("steps") or []
     payloads = [_payload(step, run_id) for step in steps]
 
-    outputs: Dict[str, Any] = {}
-    failures: Dict[str, Any] = {}
+    outputs: Dict[str, List[Dict[str, Any]]] = {}
+    failures: Dict[str, List[Dict[str, Any]]] = {}
     denials: List[Dict[str, Any]] = []
     for step, payload in zip(steps, payloads):
         kind = step.get("kind")
         if kind in EXECUTED_KINDS:
             item = _executed(payload)
-            if item["step_id"]:
-                outputs[item["step_id"]] = item
+            outputs.setdefault(item["step_id"], []).append(item)
         elif kind in FAILED_KINDS:
             item = _failed(payload)
-            if item["step_id"]:
-                failures[item["step_id"]] = item
+            failures.setdefault(item["step_id"], []).append(item)
         elif kind in DENIED_KINDS:
             denials.append(
                 {

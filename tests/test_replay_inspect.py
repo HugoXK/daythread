@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import replay, runtime
+from daythread import ledger, replay, runtime
 from daythread.db import connect, init_db
 from daythread.errors import LedgerCorruptError, NotFoundError, ValidationError
 from daythread.tools import TOOLS, ToolResult, ToolSpec
@@ -40,8 +40,9 @@ class ReplayInspectTest(unittest.TestCase):
         self.assertEqual(view["state"], "completed")
         self.assertEqual([s["id"] for s in view["plan"]["steps"]], ["s1", "s2"])
         self.assertEqual(sorted(view["outputs"]), ["s1", "s2"])
-        self.assertEqual(view["outputs"]["s1"]["tool"], "note.write")
-        self.assertTrue(view["outputs"]["s1"]["data"]["path"].endswith("a.md"))
+        self.assertEqual(len(view["outputs"]["s1"]), 1)
+        self.assertEqual(view["outputs"]["s1"][0]["tool"], "note.write")
+        self.assertTrue(view["outputs"]["s1"][0]["data"]["path"].endswith("a.md"))
         kinds = [item["kind"] for item in view["trace"]]
         self.assertIn("step.succeeded", kinds)
         self.assertEqual(view["ledger_steps"], len(run["steps"]))
@@ -106,6 +107,58 @@ class ReplayInspectTest(unittest.TestCase):
             replay.inspect_run(self.conn, run["id"])
         self.assertEqual(caught.exception.code, "ledger_corrupt")
         self.assertIn("step 0", str(caught.exception))
+
+    def test_executed_row_without_step_id_is_corrupt(self):
+        """Well-formed JSON in the wrong shape is corruption, not a step to drop.
+
+        Dropping it rendered the run with that executed step missing from
+        ``outputs`` while ``trace`` and ``ledger_steps`` still counted it
+        (PR #252, seat 2, at `fee0ce39`).
+        """
+        run = self._completed_run()
+        seq = self.conn.execute(
+            "SELECT seq FROM run_steps WHERE run_id = ? AND kind = 'step.succeeded'"
+            " ORDER BY seq LIMIT 1",
+            (run["id"],),
+        ).fetchone()[0]
+        self.conn.execute(
+            "UPDATE run_steps SET payload = ? WHERE run_id = ? AND seq = ?",
+            (json.dumps({"tool": "note.write"}), run["id"], seq),
+        )
+        self.conn.commit()
+        with self.assertRaises(LedgerCorruptError) as caught:
+            replay.inspect_run(self.conn, run["id"])
+        self.assertEqual(caught.exception.code, "ledger_corrupt")
+        self.assertIn("step {}".format(seq), str(caught.exception))
+        self.assertIn("no step_id", str(caught.exception))
+
+    def test_every_attempt_is_preserved(self):
+        """A step that fails twice must keep both failures, oldest first.
+
+        Last-write-wins dropped the first attempt's error, so the replay could
+        not answer "which attempt failed first" (PR #252, seat 2).
+        """
+        run = self._completed_run()
+        for attempt, error in ((1, "boom one"), (2, "boom two")):
+            ledger.append_step(
+                self.conn,
+                run["id"],
+                "step.failed",
+                {
+                    "step_id": "s1",
+                    "tool": "note.write",
+                    "attempt": attempt,
+                    "error": error,
+                    "error_type": "RuntimeError",
+                    "error_class": "retryable",
+                },
+            )
+        view = replay.inspect_run(self.conn, run["id"])
+        attempts = view["failures"]["s1"]
+        self.assertEqual([item["attempt"] for item in attempts], [1, 2])
+        self.assertEqual([item["error"] for item in attempts], ["boom one", "boom two"])
+        # The successful attempt is still reported alongside the failures.
+        self.assertEqual(len(view["outputs"]["s1"]), 1)
 
     def test_denied_steps_are_reported_as_policy(self):
         steps = [
