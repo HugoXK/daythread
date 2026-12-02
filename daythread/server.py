@@ -159,11 +159,14 @@ class ApiServer:
         rotate_token: bool = False,
         certfile: Optional[str] = None,
         keyfile: Optional[str] = None,
+        ui_embed_token: Optional[bool] = None,
     ) -> None:
         self.home = Path(home)
         self.db_path = Path(db_path)
         self.token = ensure_token(self.home, rotate=rotate_token)
-        handler = _make_handler(self.home, self.db_path, self.token)
+        handler = _make_handler(
+            self.home, self.db_path, self.token, ui_embed_token=ui_embed_token
+        )
         self.httpd = ThreadingHTTPServer((host, port), handler)
         self.certfile = certfile
         if certfile and keyfile:
@@ -195,7 +198,12 @@ class ApiServer:
         self.httpd.serve_forever()
 
 
-def _make_handler(home: Path, db_path: Path, token: str):
+def _make_handler(
+    home: Path,
+    db_path: Path,
+    token: str,
+    ui_embed_token: Optional[bool] = None,
+):
     csrf_secret = secrets.token_hex(32)
 
     class Handler(BaseHTTPRequestHandler):
@@ -238,7 +246,12 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     page_nonce = ui.nonce()
                     self._html(
                         200,
-                        ui.today_page(conn, ui.csrf_token(csrf_secret, token), page_nonce),
+                        ui.today_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(conn, ui_embed_token, token),
+                        ),
                         request_id,
                         page_nonce,
                     )
@@ -250,7 +263,12 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     page_nonce = ui.nonce()
                     self._html(
                         200,
-                        ui.approvals_page(conn, ui.csrf_token(csrf_secret, token), page_nonce),
+                        ui.approvals_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(conn, ui_embed_token, token),
+                        ),
                         request_id,
                         page_nonce,
                     )
@@ -795,6 +813,29 @@ def _ui_enabled(conn) -> bool:
     """
     value = get_setting(conn, "api.ui_enabled", "1") or "1"
     return value in ("1", "true", "yes")
+
+
+def _ui_embed_token(
+    conn: sqlite3.Connection, override: Optional[bool] = None
+) -> bool:
+    """Whether ``/ui`` may embed the bearer token; off unless explicitly opted in.
+
+    ``api.ui_embed_token`` defaults to ``0`` because loopback is not an
+    authorization boundary: any local process can read an unauthenticated
+    ``GET /ui``. An unknown value is treated as off (fail closed); the CLI
+    ``--embed-token`` flag passes an explicit per-process override.
+    """
+    if override is not None:
+        return override
+    value = get_setting(conn, "api.ui_embed_token", "0") or "0"
+    return value in ("1", "true", "yes", "on")
+
+
+def _page_embed_token(
+    conn: sqlite3.Connection, override: Optional[bool], token: str
+) -> Optional[str]:
+    """The token to embed, or ``None`` so the page carries no credential."""
+    return token if _ui_embed_token(conn, override) else None
 
 
 def _hostname(header: str) -> str:

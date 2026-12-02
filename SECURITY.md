@@ -87,8 +87,14 @@ The baseline is designed to preserve these invariants:
   per-source secrets in the encrypted vault, rate limits, and dedupe.
 - Sync cursors (`syncToken`, `deltaLink`) are stored per connector and may contain
   opaque provider identifiers; they are not treated as secrets but are local-only.
-- `dt ui` serves on loopback without embedding the bearer token in the page; the
-  approval form carries a CSRF token bound to it. Disable it with `api.ui_enabled=0`.
+- `dt ui` serves on loopback without embedding the bearer token by default
+  (`api.ui_embed_token=0`); the approval form carries a CSRF token bound to it.
+  An operator can opt in with `dt ui --embed-token` (process only) or
+  `dt config set api.ui_embed_token 1` (persistent). The opt-in page then carries
+  the full-privilege token in inline JavaScript and states that it is visible in
+  the page and may remain in browser history or caches; any local process that
+  can read `GET /ui` can use that token. Disable the shell with
+  `api.ui_enabled=0`.
 - Release manifests can be HMAC-signed with `DAYTHREAD_RELEASE_KEY` or
   Ed25519-signed with `--signing-key`; the public key is embedded for
   verification. DSSE/in-toto attestations cover artifact and SBOM digests.

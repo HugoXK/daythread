@@ -489,8 +489,15 @@ dt restore <file> [--verify] [--replace] [--trust]
 ```bash
 dt mcp add|list|remove|tools|call|serve
 dt serve [--host 127.0.0.1] [--port 8765] [--certfile cert --keyfile key]
-dt ui [--port 8765] [--no-browser]
+dt ui [--port 8765] [--no-browser] [--embed-token]
 ```
+
+`dt ui` serves the loopback dashboard. It does **not** embed the API bearer
+token by default (`api.ui_embed_token=0`), because any local process can read an
+unauthenticated `GET /ui`. `--embed-token` opts in for that process only and
+prints a warning; `dt config set api.ui_embed_token 1` opts in persistently.
+Either way the page says the token is present and may be retained in browser
+history or caches. Set `api.ui_embed_token=0` to return to the default.
 
 ## Maintenance
 

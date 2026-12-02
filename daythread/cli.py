@@ -48,7 +48,7 @@ from . import (
     webhook,
 )
 from .crypto import SecretVault
-from .db import connect, get_setting, init_db, set_setting
+from .db import connect, get_setting, init_db, is_initialized, set_setting
 from .errors import (
     BenchError,
     DaythreadError,
@@ -393,6 +393,14 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p = sub.add_parser("ui", help="open the local dashboard")
     ui_p.add_argument("--port", type=int, default=8765)
     ui_p.add_argument("--no-browser", action="store_true")
+    ui_p.add_argument(
+        "--embed-token",
+        action="store_true",
+        help=(
+            "opt in to embedding the API bearer token in /ui for this process; "
+            "the token is then visible in the page and browser history"
+        ),
+    )
     ui_p.add_argument("--certfile", default=None)
     ui_p.add_argument("--keyfile", default=None)
 
@@ -2395,6 +2403,18 @@ def _relay_devices(args: argparse.Namespace, home: Path) -> None:
 
 
 def _ui(args: argparse.Namespace, home: Path, db_path: Path) -> None:
+    conn = connect(db_path)
+    try:
+        if not is_initialized(conn):
+            init_db(conn)
+        configured = (get_setting(conn, "api.ui_embed_token", "0") or "0") in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+    finally:
+        conn.close()
     server = ApiServer(
         home,
         db_path,
@@ -2402,9 +2422,25 @@ def _ui(args: argparse.Namespace, home: Path, db_path: Path) -> None:
         port=args.port,
         certfile=args.certfile,
         keyfile=args.keyfile,
+        ui_embed_token=True if args.embed_token else None,
     )
     url = "{}://127.0.0.1:{}/ui".format(server.scheme, server.port)
     print("daythread UI on {}".format(url))
+    if args.embed_token:
+        print(
+            "warning: --embed-token puts the API bearer token in the page, where "
+            "it can reach browser history and any local process that reads /ui"
+        )
+    elif configured:
+        print(
+            "warning: api.ui_embed_token=1 puts the API bearer token in the page, "
+            "where it can reach browser history and any local process that reads /ui"
+        )
+    else:
+        print(
+            "token embedding: off (api.ui_embed_token=0); run `dt ui --embed-token` "
+            "or `dt config set api.ui_embed_token 1` to opt in"
+        )
     if not args.no_browser:
         webbrowser.open(url)
     try:
