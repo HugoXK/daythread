@@ -274,19 +274,20 @@ def add_candidates(
     now: Optional[datetime] = None,
     commit: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Insert a batch of candidates with one statement and one commit.
+    """Insert a batch of candidates in one transaction.
 
     Used by the due-commitment scan: a thousand due items must not cost a
     thousand fsyncs. Idempotency is checked per (kind, title, day) in one
-    query, exactly like :func:`add_candidate`.
+    query, exactly like :func:`add_candidate`. A failed insert rolls the whole
+    batch back, so a caller never observes a prefix of the rows.
     """
     moment = _now(now)
     day = moment.date().isoformat()
     existing = {
-        row["title"]
+        (row["kind"], row["title"])
         for row in conn.execute(
             """
-            SELECT title FROM candidates
+            SELECT kind, title FROM candidates
             WHERE date(created_at) = ?
               AND status IN ('new', 'delivered', 'accepted')
             """,
@@ -297,7 +298,8 @@ def add_candidates(
     rows = []
     for entry in entries:
         title = entry["title"]
-        if title in existing:
+        key = (entry["kind"], title)
+        if key in existing:
             continue
         urgency = float(entry.get("urgency", 0.5))
         actionability = float(entry.get("actionability", 0.5))
@@ -336,19 +338,33 @@ def add_candidates(
                 candidate["created_at"],
             )
         )
-        existing.add(title)
+        existing.add(key)
         created.append(candidate)
     if rows:
-        conn.executemany(
-            """
-            INSERT INTO candidates(id, signal_id, kind, title, body, score,
-                urgency, actionability, novelty, status, created_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
-            """,
-            rows,
-        )
-    if commit and rows:
-        conn.commit()
+        try:
+            if commit:
+                with conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO candidates(id, signal_id, kind, title, body, score,
+                            urgency, actionability, novelty, status, created_at)
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+                        """,
+                        rows,
+                    )
+            else:
+                conn.executemany(
+                    """
+                    INSERT INTO candidates(id, signal_id, kind, title, body, score,
+                        urgency, actionability, novelty, status, created_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+                    """,
+                    rows,
+                )
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
     return created
 
 

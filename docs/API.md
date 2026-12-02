@@ -57,7 +57,7 @@ written.
 | GET/POST | `/v1/proactivity/report` | weekly transparency report (`week`, `timezone`, `deliver`) |
 | GET/POST | `/v1/commitments` | list/propose commitments (`sensitivity` on create) |
 | GET | `/v1/commitments/{id}` | one commitment |
-| POST | `/v1/commitments/{id}/confirm\|snooze\|drop\|complete\|followup` | commitment actions (`source` on complete) |
+| POST | `/v1/commitments/{id}/confirm\|snooze\|drop\|complete\|followup` | commitment actions (`source` on complete: `user` or `connector`; `system` is internal) |
 | GET | `/v1/connectors` | connector status |
 | POST | `/v1/connectors/{id}/sync` | sync |
 | POST | `/v1/connectors/{id}/actions/{action}` | propose a write action |
@@ -78,6 +78,10 @@ written.
 | POST | `/v1/webhooks/subscriptions/{source}/rotate` | rotate the source secret |
 | POST | `/v1/webhooks/subscriptions/{source}/pause` | pause ingestion |
 | POST | `/v1/webhooks/subscriptions/{source}/resume` | resume ingestion |
+
+`complete` accepts `user` and `connector` from callers. The API also keeps
+`system` for internal callers; the CLI does not expose it, and it is not a
+caller-asserted human source.
 
 `GET /v1/runs/{id}/receipt` is read-only and loopback-only like every other
 `/v1` route: the bearer token and the Host allowlist are checked before routing.

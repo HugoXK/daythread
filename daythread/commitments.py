@@ -368,19 +368,18 @@ def scan_due(
             continue
         due_rows.append((due, row))
     due_rows.sort(key=lambda pair: pair[0])
-    existing_titles = {
-        row["title"]
+    existing_keys = {
+        (row["kind"], row["title"])
         for row in conn.execute(
             """
-            SELECT title FROM candidates
-            WHERE kind IN ('commitment_due', 'commitment_followup')
-              AND date(created_at) = ?
+            SELECT kind, title FROM candidates
+            WHERE date(created_at) = ?
               AND status IN ('new', 'delivered', 'accepted')
             """,
             (moment.date().isoformat(),),
         ).fetchall()
     }
-    created_existing: List[str] = []
+    created_existing: List[tuple] = []
     entries = []
     for due, item in due_rows:
         kind = "commitment_due"
@@ -388,8 +387,8 @@ def scan_due(
         if due.date() < moment.date():
             kind = "commitment_followup"
             title = "Commitment follow-up: {}".format(item["description"])
-        if title in existing_titles:
-            created_existing.append(title)
+        if (kind, title) in existing_keys:
+            created_existing.append((kind, title))
             continue
         entries.append(
             {
@@ -406,37 +405,43 @@ def scan_due(
                 "novelty": 0.5,
             }
         )
-    created.extend(proactivity.add_candidates(conn, entries, now=moment))
+    with conn:
+        created.extend(
+            proactivity.add_candidates(conn, entries, now=moment, commit=False)
+        )
     if created_existing:
         rows = {
-            row["title"]: row
+            (row["kind"], row["title"]): row
             for row in conn.execute(
                 """
                 SELECT * FROM candidates
-                WHERE kind IN ('commitment_due', 'commitment_followup')
-                  AND date(created_at) = ?
+                WHERE date(created_at) = ?
                   AND status IN ('new', 'delivered', 'accepted')
+                ORDER BY created_at
                 """,
                 (moment.date().isoformat(),),
             ).fetchall()
         }
-        for title in created_existing:
-            row = rows.get(title)
+        for key in created_existing:
+            row = rows.get(key)
             if row is None:
                 continue
             candidate = row_to_dict(row)
             candidate["body"] = json_load(candidate.get("body"))
             created.append(candidate)
-    by_title = {candidate["title"]: candidate for candidate in created}
+    by_key = {(candidate["kind"], candidate["title"]): candidate for candidate in created}
     ordered = []
+    seen_ids = set()
     for due, item in due_rows:
         kind = "commitment_due"
         title = "Commitment due: {}".format(item["description"])
         if due.date() < moment.date():
             kind = "commitment_followup"
             title = "Commitment follow-up: {}".format(item["description"])
-        if title in by_title:
-            ordered.append(by_title[title])
+        candidate = by_key.get((kind, title))
+        if candidate is not None and candidate["id"] not in seen_ids:
+            seen_ids.add(candidate["id"])
+            ordered.append(candidate)
     return ordered
 
 def propose_followup(

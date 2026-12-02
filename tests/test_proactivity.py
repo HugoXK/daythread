@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -513,6 +514,74 @@ class CommitmentTest(unittest.TestCase):
         commitment = self._proposal(sensitivity="secret")
         commitments.confirm(self.conn, commitment["id"], now=self.now)
         self.assertEqual(commitments.scan_due(self.conn, now=self.now), [])
+
+    def test_due_scan_rolls_back_a_partial_batch(self):
+        from daythread import commitments
+
+        for suffix in ("one", "two", "three"):
+            commitment = self._proposal(description="Send deck " + suffix)
+            commitments.confirm(self.conn, commitment["id"], now=self.now)
+        self.conn.execute(
+            """
+            CREATE TRIGGER abort_third_candidate
+            BEFORE INSERT ON candidates
+            WHEN (SELECT COUNT(*) FROM candidates) >= 2
+            BEGIN
+                SELECT RAISE(ABORT, 'boom');
+            END
+            """
+        )
+        self.conn.commit()
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            commitments.scan_due(self.conn, now=self.now)
+
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0
+        )
+        # A later commit must not resurrect rows from the failed batch.
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0
+        )
+
+    def test_other_kind_title_does_not_hide_a_due_candidate(self):
+        from daythread import commitments
+
+        commitment = self._proposal()
+        commitments.confirm(self.conn, commitment["id"], now=self.now)
+        existing = proactivity.add_candidate(
+            self.conn,
+            "calendar",
+            "Commitment due: Send the deck to Maya",
+            {"summary": "Overlap"},
+            now=self.now,
+        )
+        due = commitments.scan_due(self.conn, now=self.now)
+        self.assertEqual(len(due), 1)
+        self.assertEqual(due[0]["kind"], "commitment_due")
+        self.assertNotEqual(due[0]["id"], existing["id"])
+        self.assertEqual(due[0]["body"]["commitment_id"], commitment["id"])
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 2
+        )
+
+    def test_duplicate_descriptions_return_one_candidate(self):
+        from daythread import commitments
+
+        first = self._proposal(
+            description="Send the same deck", counterparty="a@example.com"
+        )
+        second = self._proposal(
+            description="Send the same deck", counterparty="b@example.com"
+        )
+        commitments.confirm(self.conn, first["id"], now=self.now)
+        commitments.confirm(self.conn, second["id"], now=self.now)
+
+        due = commitments.scan_due(self.conn, now=self.now)
+
+        self.assertEqual(len(due), 1)
+        self.assertEqual(len({item["id"] for item in due}), 1)
 
     def test_offset_due_is_compared_as_an_instant(self):
         # 09:00+08:00 is 01:00Z, already past at 09:00Z.
