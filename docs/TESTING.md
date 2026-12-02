@@ -29,9 +29,10 @@ the baseline is new, and a baseline entry that mypy no longer reports is stale.
 One known limitation: entries are unique per `(file, line, code)`, so two
 genuinely identical errors on the same line cannot both be recorded — such a
 pair must be fixed, or split by changing the code so the errors differ. The
-gate's configuration failures (missing or malformed baseline, duplicate entry,
-missing checker, unparsable output) exit 2 and are covered by
-`tests/test_type_gate.py`. Type checking never replaces behavioral tests.
+gate's configuration failures exit 2; `tests/test_type_gate.py` pins the
+baseline-parsing cases (missing file, missing owner/issue, malformed line,
+duplicate entry), while the missing-checker and unparsable-output paths are
+exercised by hand. Type checking never replaces behavioral tests.
 
 To update the baseline:
 
