@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import memory, proactivity
 from daythread.db import connect, init_db, set_setting
@@ -305,6 +306,22 @@ class WeeklyReportTest(unittest.TestCase):
             deliver=False,
         )
         self.assertEqual(report["week_start"], "2026-11-30")
+
+    def test_utc_report_does_not_require_tzdata(self):
+        # Bench children may read only under their home and sys.prefix; a
+        # ZoneInfo("UTC") lookup would open /usr/share/zoneinfo and fail there.
+        with mock.patch.object(
+            proactivity, "ZoneInfo", side_effect=AssertionError("tzdata read")
+        ):
+            report = proactivity.weekly_report(
+                self.conn,
+                week="current",
+                timezone_name="UTC",
+                now=REPORT_NOW,
+                deliver=False,
+            )
+        self.assertEqual(report["timezone"], "UTC")
+        self.assertEqual(report["week_start"], WEEK_START)
 
 
 class CommitmentTest(unittest.TestCase):

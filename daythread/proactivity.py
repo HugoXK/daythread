@@ -776,10 +776,15 @@ def weekly_report(
 ) -> Dict[str, Any]:
     """Build the weekly transparency report from candidates/feedback/budgets."""
     moment = _now(now)
-    try:
-        zone = ZoneInfo(timezone_name)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ValidationError("unknown timezone: {}".format(timezone_name)) from exc
+    if timezone_name == "UTC":
+        # UTC is a fixed offset. Using the built-in avoids a tzdata file read,
+        # which the bench scenario sandbox denies outside its temp home.
+        zone = timezone.utc
+    else:
+        try:
+            zone = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValidationError("unknown timezone: {}".format(timezone_name)) from exc
     # Week boundaries follow the user's own calendar: a Monday 01:00 local
     # moment is still Sunday in UTC and must not report last week.
     start_date, end_date = _week_bounds(week, moment, zone)
