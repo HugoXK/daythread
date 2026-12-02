@@ -345,6 +345,17 @@ class MemoryApiTest(unittest.TestCase):
         status, _, body = self.get("/ui/conflicts?subject=someone-else")
         self.assertIn("No open conflicts", body)
 
+    def test_ui_conflict_rows_show_taint(self):
+        self.add(
+            "timezone", "Asia/Shanghai", metadata={"taint": "untrusted"}
+        )
+        self.add("timezone", "Europe/Berlin")
+        status, _, body = self.get("/ui/conflicts")
+        self.assertEqual(status, 200)
+        self.assertIn("<th>taint</th>", body)
+        self.assertIn("untrusted", body)
+        self.assertIn("trusted", body)
+
     def test_ui_sensitive_cluster_needs_an_explicit_opt_in(self):
         first = self.add("condition", "asthma", sensitivity="health")
         self.add("condition", "none")

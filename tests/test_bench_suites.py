@@ -49,6 +49,24 @@ class SuiteSetTest(unittest.TestCase):
                           "sync_mock_gmail", "connectors_external_approval",
                           "brief_morning"])
 
+    def test_memory_conflicts_scenario_runs_through_the_tools(self):
+        scenarios = bench.load_scenarios("memory")
+        conflict = next(item for item in scenarios if item["name"] == "memory-conflicts")
+        self.assertIn("memory.remember", [step["tool"] for step in conflict["steps"]])
+        result = bench.run_suite("memory")
+        self.assertTrue(result["pass"], result["scenarios"])
+
+    def test_memory_smoke_exercises_import_lifecycle_and_conflicts(self):
+        scenarios = bench.load_scenarios("memory")
+        smoke = next(item for item in scenarios if item["name"] == "memory-smoke")
+        tools = [step["tool"] for step in smoke["steps"]]
+        self.assertIn("memory.import", tools)
+        self.assertIn("memory.lifecycle", tools)
+        self.assertIn("memory.conflicts", tools)
+        self.assertTrue(any(note["path"].startswith("vault/") for note in smoke["seed"]["notes"]))
+        result = bench.run_suite("memory")
+        self.assertTrue(result["pass"], result["scenarios"])
+
     def test_every_suite_has_a_baseline_that_names_itself(self):
         for suite in bench.SUITES + (bench.ALL_SUITE,):
             with self.subTest(suite=suite):

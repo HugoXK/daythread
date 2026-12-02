@@ -175,6 +175,21 @@ class MemoryCliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("validation_error", err)
 
+    def test_conflict_text_output_shows_taint(self):
+        fact = self.add_json("timezone", "Asia/Shanghai")
+        conn = self._conn()
+        try:
+            metadata = dict(fact["metadata"])
+            metadata["taint"] = "untrusted"
+            memory.edit_fact(conn, fact["id"], metadata=metadata)
+        finally:
+            conn.close()
+        self.add_json("timezone", "Europe/Berlin")
+        code, out, err = self.cli("fact", "conflicts")
+        self.assertEqual(code, 0, err)
+        self.assertIn("taint untrusted", out)
+        self.assertIn("taint trusted", out)
+
     def test_markdown_import_dry_run_apply_and_strict(self):
         vault = self.home / "vault"
         vault.mkdir()
@@ -264,19 +279,6 @@ class MemoryCliTest(unittest.TestCase):
     def _conn(self):
         return connect(self.db)
 
-
-    def test_conflicts_text_output_shows_variant_taint(self):
-        self.add_json("timezone", "Asia/Shanghai")
-        second = self.add_json("timezone", "Europe/Berlin")
-        conn = connect(self.db)
-        try:
-            memory.edit_fact(conn, second["id"], taint="untrusted")
-        finally:
-            conn.close()
-        code, out, err = self.cli("fact", "conflicts")
-        self.assertEqual(code, 0, err)
-        self.assertIn("taint untrusted", out)
-        self.assertIn("taint trusted", out)
 
 if __name__ == "__main__":
     unittest.main()

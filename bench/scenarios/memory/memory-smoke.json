@@ -4,13 +4,19 @@
   "suite": "memory",
   "seed": {
     "facts": [{"subject_type": "person", "subject_id": "maya", "predicate": "role", "value": "designer"},
-              {"subject_type": "person", "subject_id": "hugo", "predicate": "role", "value": "engineer"}],
+              {"subject_type": "person", "subject_id": "hugo", "predicate": "role", "value": "engineer"},
+              {"subject_type": "person", "subject_id": "maya", "predicate": "timezone", "value": "Asia/Shanghai"},
+              {"subject_type": "person", "subject_id": "maya", "predicate": "timezone", "value": "Europe/Berlin"}],
+    "notes": [{"path": "vault/daythread.md", "text": "# Daythread\n- stage: prototype\n- owner: Hugo\n"}],
     "tasks": [{"title": "Send investor update", "due": "2026-11-30"}],
     "calendar": [{"title": "Design review", "start": "2026-11-30T10:00:00+00:00"}],
     "signals": [], "connector_items": [], "webhooks": []
   },
-  "steps": [{"tool": "memory.search", "args": {"query": "designer"}},
+  "steps": [{"tool": "memory.search", "args": {"q": "designer"}},
+            {"tool": "memory.import", "args": {"path": "vault"}},
+            {"tool": "memory.lifecycle", "args": {"action": "stats"}},
+            {"tool": "memory.conflicts", "args": {}},
             {"tool": "task.list", "args": {}},
             {"tool": "calendar.list", "args": {}}],
-  "expect": {"run_states": ["completed", "completed", "completed"]}
+  "expect": {"run_states": ["completed", "completed", "completed", "completed", "completed", "completed"]}
 }

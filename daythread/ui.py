@@ -576,7 +576,7 @@ def conflicts_page(
             )
             variants.append(
                 "<tr><td><code>{fact}</code></td><td>{value}</td>"
-                "<td class=\"muted\">{period}</td><td class=\"muted\">{taint}</td>"
+                "<td class=\"muted\">{period}</td><td>{taint}</td>"
                 "<td>{source}</td></tr>".format(
                     fact=esc(variant.get("fact_id", "")[:12]),
                     value=esc(variant.get("object", "")),

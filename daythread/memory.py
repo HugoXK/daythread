@@ -350,6 +350,7 @@ def edit_fact(
     tags: Optional[List[str]] = None,
     sensitivity: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    predicate: Optional[str] = None,
     taint: Optional[str] = None,
     confirmed: bool = True,
 ) -> Dict[str, Any]:
@@ -358,15 +359,17 @@ def edit_fact(
     ``confirmed`` stamps ``metadata.user_confirmed``: the surfaces that carry a
     person's decision (CLI, API, UI) keep the default, while the importer passes
     ``confirmed=False`` so a re-import can tell an imported value from a value
-    someone deliberately chose. ``taint`` can only move toward ``untrusted``;
-    the importer uses it so an untrusted source cannot launder itself through an
-    edit of a trusted row.
+    someone deliberately chose. ``taint`` can only move toward ``untrusted``.
     """
     before = get_fact(conn, fact_id)
     if before["deleted_at"]:
         raise ValueError("cannot edit a deleted fact")
     if sensitivity is not None and sensitivity not in SENSITIVITIES:
         raise ValueError("sensitivity must be one of {}".format(", ".join(SENSITIVITIES)))
+    if predicate is not None and (
+        not isinstance(predicate, str) or not predicate.strip()
+    ):
+        raise ValueError("predicate must not be empty")
     if taint is not None and taint not in TAINTS:
         raise ValueError("taint must be one of {}".format(", ".join(TAINTS)))
     if confirmed:
@@ -384,6 +387,9 @@ def edit_fact(
     if value is not None:
         updates.append("object = ?")
         params.append(canonical(value))
+    if predicate is not None:
+        updates.append("predicate = ?")
+        params.append(predicate.strip())
     if confidence is not None:
         if isinstance(confidence, bool):
             raise ValueError("confidence must be between 0 and 1")
@@ -416,6 +422,7 @@ def edit_fact(
         source="user",
         kind="fact.updated",
         payload={"fact_id": fact_id, "fields": [item.split(" = ")[0] for item in updates]},
+        taint=taint or (metadata or before.get("metadata") or {}).get("taint", "trusted"),
     )
     now = utc_now()
     updates.append("updated_at = ?")
@@ -696,27 +703,19 @@ def decay(
     return updated
 
 
-def _open_conflict_fact_ids(conn: sqlite3.Connection) -> set:
-    """Facts that currently belong to an open conflict.
+def _open_conflict_fact_ids(
+    conn: sqlite3.Connection, now: Optional[datetime] = None
+) -> set:
+    """Facts that currently belong to an open conflict cluster.
 
-    A cluster is derived from the active rows, so archiving one member of a
-    two-member conflict would make the cluster disappear without a
-    ``conflict.resolved`` record. The archiver refuses those rows instead.
+    Includes sensitive clusters so a secret conflict is protected too, and
+    consults the persisted status so a cluster resolved as a time range is not
+    held forever merely because its intervals still touch.
     """
-    rows = conn.execute(
-        "SELECT * FROM facts WHERE deleted_at IS NULL AND superseded_by IS NULL "
-        "AND archived_at IS NULL"
-    ).fetchall()
-    groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
-    for row in rows:
-        fact = _row_to_fact(row)
-        key = (fact["subject_type"], fact["subject_id"], fact["predicate"])
-        groups.setdefault(key, []).append(fact)
-    blocked: set = set()
-    for facts in groups.values():
-        for component in _overlap_components(facts):
-            if len({canonical(fact["object"]) for fact in component}) >= 2:
-                blocked.update(fact["id"] for fact in component)
+    blocked = set()
+    for cluster in list_conflict_clusters(conn, include_sensitive=True, now=now):
+        if cluster["status"] == "open":
+            blocked.update(cluster.get("member_ids") or [])
     return blocked
 
 
@@ -756,6 +755,10 @@ def archive_stale(
         )
     )
     moment = now or datetime.now(timezone.utc)
+    # An unresolved conflict is a question for the user, not stale data.  If
+    # one member is archived the cluster silently disappears, so exclude every
+    # member of every open cluster from this sweep.
+    conflict_member_ids = _open_conflict_fact_ids(conn, now=moment)
     candidates = conn.execute(
         """
         SELECT * FROM facts
@@ -767,12 +770,10 @@ def archive_stale(
     ).fetchall()
     archived = 0
     held = 0
-    blocked = _open_conflict_fact_ids(conn)
     stamp = moment.replace(microsecond=0).isoformat()
     for row in candidates:
         fact = _row_to_fact(row)
-        if fact["id"] in blocked:
-            # Keep an open conflict reviewable instead of archiving one side.
+        if fact["id"] in conflict_member_ids:
             held += 1
             continue
         age = _age_days(_decay_anchor(fact), moment)
@@ -1047,14 +1048,18 @@ def _diff_lines(members: Sequence[Dict[str, Any]]) -> List[str]:
         if location and source["line"]:
             location = "{}:{}".format(location, source["line"])
         suffix = "  [{}]".format(location) if location else ""
-        taint = "untrusted" if (fact.get("metadata") or {}).get("taint") == "untrusted" else "trusted"
+        taint = (
+            "untrusted"
+            if (fact.get("metadata") or {}).get("taint") == "untrusted"
+            else "trusted"
+        )
         lines.append(
-            "- object: {}  (fact {}, confidence {:.2f}, {}, taint {}){}".format(
+            "- object: {}  (fact {}, confidence {:.2f}, taint {}, {}){}".format(
                 canonical(fact["object"]),
                 fact["id"][:8],
                 fact["confidence"],
-                fact["updated_at"],
                 taint,
+                fact["updated_at"],
                 suffix,
             )
         )
@@ -1489,17 +1494,16 @@ def resolve_conflict(
             ordered = sorted(facts, key=lambda fact: _parse_ts(fact["valid_from"]))
             boundaries: Dict[str, Optional[str]] = {}
             for position, fact in enumerate(ordered):
-                boundary = (
-                    ordered[position + 1]["valid_from"]
-                    if position + 1 < len(ordered)
-                    else None
-                )
-                if fact["valid_to"]:
-                    # An interval that already ends somewhere is a fact about
-                    # this row, not a gap: only fill the empty ones.
-                    boundaries[fact["id"]] = fact["valid_to"]
-                    continue
+                # Fill a missing end from the next variant's start, but never
+                # overwrite an end the user already set and never erase the
+                # last variant's open end.  Splitting a timeline is additive.
+                if position + 1 >= len(ordered) or fact["valid_to"]:
+                    boundary = fact["valid_to"]
+                else:
+                    boundary = ordered[position + 1]["valid_from"]
                 boundaries[fact["id"]] = boundary
+                if fact["valid_to"] or position + 1 >= len(ordered):
+                    continue
                 before = dict(fact)
                 conn.execute(
                     "UPDATE facts SET valid_to = ?, updated_at = ? WHERE id = ?",
@@ -1532,11 +1536,7 @@ def resolve_conflict(
             # decision in the same record, oldest first.
             history = list(prior.get("history") or [])
             history.append(
-                {
-                    key: value
-                    for key, value in prior.items()
-                    if key != "history"
-                }
+                {key: value for key, value in prior.items() if key != "history"}
             )
             resolution["history"] = history
         created_at = existing["created_at"] if existing is not None else stamp

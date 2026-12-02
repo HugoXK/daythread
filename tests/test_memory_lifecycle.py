@@ -208,6 +208,25 @@ class MemoryLifecycleTest(unittest.TestCase):
         ).fetchone()
         self.assertEqual(source["source"], "scheduler")
 
+    def test_archive_stale_never_hides_an_open_conflict(self):
+        first = memory.add_fact(self.conn, "person", "maya", "timezone", "A")
+        second = memory.add_fact(self.conn, "person", "maya", "timezone", "B")
+        self.assertEqual(len(memory.list_conflict_clusters(self.conn)), 1)
+        stamp = (datetime.now(timezone.utc) - timedelta(days=200)).isoformat()
+        for fact in (first, second):
+            self.conn.execute(
+                "UPDATE facts SET updated_at = ?, score = 0.01 WHERE id = ?",
+                (stamp, fact["id"]),
+            )
+        self.conn.commit()
+        self.assertEqual(
+            memory.archive_stale(self.conn, score_threshold=0.2, min_age_days=90),
+            0,
+        )
+        self.assertIsNone(memory.get_fact(self.conn, first["id"])["archived_at"])
+        self.assertIsNone(memory.get_fact(self.conn, second["id"])["archived_at"])
+        self.assertEqual(len(memory.list_conflict_clusters(self.conn)), 1)
+
     def test_archive_stale_thresholds_are_clamped(self):
         fact = memory.add_fact(self.conn, "person", "old", "note", "stale")
         stamp = (datetime.now(timezone.utc) - timedelta(days=5000)).isoformat()
@@ -321,6 +340,92 @@ class MemoryLifecycleTest(unittest.TestCase):
 
 
 class MemoryLifecycleMigrationTest(unittest.TestCase):
+    def test_v15_database_upgrades_to_v18_and_second_migrate_is_a_no_op(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "db.sqlite")
+            try:
+                conn.executescript(db_module.SCHEMA)
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES('schema_version', '1')"
+                )
+                conn.commit()
+                self.assertEqual(
+                    migrations.migrate(conn, target=15, snapshot=False), 15
+                )
+                conn.execute(
+                    """
+                    INSERT INTO facts(
+                        id, subject_type, subject_id, predicate, object,
+                        confidence, provenance, created_by, updated_at
+                    ) VALUES('v15', 'person', 'maya', 'role', 'founder',
+                             0.8, '[]', 'user', '2020-01-01T00:00:00+00:00')
+                    """
+                )
+                conn.commit()
+                self.assertEqual(
+                    migrations.migrate(
+                        conn, target=migrations.LATEST_VERSION, snapshot=False
+                    ),
+                    18,
+                )
+                columns = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(facts)").fetchall()
+                }
+                self.assertTrue(
+                    {
+                        "pinned",
+                        "importance",
+                        "archived_at",
+                        "decay_exempt",
+                        "last_decayed_at",
+                        "last_decay_factor",
+                        "decay_base",
+                    }.issubset(columns)
+                )
+                tables = {
+                    row["name"]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                self.assertTrue(
+                    {"import_runs", "conflict_clusters", "conflict_members"}.issubset(
+                        tables
+                    )
+                )
+                indexes = {
+                    row["name"]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    ).fetchall()
+                }
+                self.assertTrue(
+                    {
+                        "idx_facts_archive",
+                        "idx_import_runs_created",
+                        "idx_conflict_clusters_status",
+                        "idx_conflict_clusters_key",
+                    }.issubset(indexes)
+                )
+                row = conn.execute("SELECT * FROM facts WHERE id = 'v15'").fetchone()
+                self.assertEqual(row["pinned"], 0)
+                self.assertEqual(row["importance"], 0.5)
+                self.assertEqual(row["decay_base"], 1.0)
+                before = conn.total_changes
+                self.assertEqual(
+                    migrations.migrate(
+                        conn, target=migrations.LATEST_VERSION, snapshot=False
+                    ),
+                    migrations.LATEST_VERSION,
+                )
+                self.assertEqual(conn.total_changes, before)
+                self.assertEqual(
+                    conn.execute("PRAGMA integrity_check").fetchone()[0], "ok"
+                )
+            finally:
+                conn.close()
+
     def test_v11_database_upgrades_with_lifecycle_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             conn = connect(Path(tmp) / "db.sqlite")

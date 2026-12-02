@@ -425,6 +425,54 @@ def memory_search(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     )
 
 
+def memory_import_preview(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    from . import memory_import
+
+    root = _safe_path(ctx.home, str(args.get("path") or "vault"))
+    if not root.is_dir():
+        raise ValueError("path must name a directory inside daythread home")
+    result = memory_import.import_markdown(ctx.conn, str(root), dry_run=True)
+    return ToolResult(
+        summary="previewed {} file(s), {} candidate fact(s)".format(
+            result["counts"]["files"], result["counts"]["facts"]
+        ),
+        data=result,
+    )
+
+
+def memory_lifecycle(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    from . import memory
+
+    action = str(args.get("action") or "stats")
+    if action == "stats":
+        stats = memory.lifecycle_stats(ctx.conn)
+        return ToolResult(
+            summary="{} active fact(s)".format(stats.get("active", 0)),
+            data={"stats": stats},
+        )
+    if action == "explain":
+        fact_id = str(args.get("id") or "").strip()
+        if not fact_id:
+            raise ValueError("id is required for action=explain")
+        return ToolResult(
+            summary="explained {}".format(fact_id),
+            data={"score": memory.explain_score(ctx.conn, fact_id)},
+        )
+    raise ValueError("action must be stats or explain")
+
+
+def memory_conflicts(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    from . import memory
+
+    clusters = memory.list_conflict_clusters(
+        ctx.conn, include_sensitive=bool(args.get("include_sensitive", False))
+    )
+    return ToolResult(
+        summary="{} open conflict cluster(s)".format(len(clusters)),
+        data={"clusters": clusters, "count": len(clusters)},
+    )
+
+
 def brief_generate(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     from . import brief
 
@@ -623,6 +671,9 @@ TOOLS: Dict[str, ToolSpec] = {
     ),
     "memory.remember": ToolSpec("memory.remember", "write", "Remember a structured fact or extract from text.", memory_remember, "memory.write", provides_undo=True),
     "memory.search": ToolSpec("memory.search", "read", "Search memory facts.", memory_search, "memory.read"),
+    "memory.import": ToolSpec("memory.import", "read", "Preview a Markdown/Obsidian vault import without writing.", memory_import_preview, "memory.read"),
+    "memory.lifecycle": ToolSpec("memory.lifecycle", "read", "Read lifecycle stats or one fact's decay score.", memory_lifecycle, "memory.read"),
+    "memory.conflicts": ToolSpec("memory.conflicts", "read", "List open conflict clusters.", memory_conflicts, "memory.read"),
     "brief.generate": ToolSpec("brief.generate", "read", "Generate a morning or evening brief.", brief_generate, "brief.read"),
     "connector.sync": ToolSpec("connector.sync", "write", "Sync a connected connector into local state.", connector_sync, "connectors.sync", isolated=True),
     "connector.call": ToolSpec(

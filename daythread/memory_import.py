@@ -49,25 +49,26 @@ SECRET_PREDICATES = {
     "encryption_key",
 }
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+# Credential-shaped values are rejected regardless of the predicate.  A note
+# can call the line ``aws:`` or ``deploy:`` and still paste an access key; the
+# predicate allow-list alone must not decide what is safe to store.
+CREDENTIAL_VALUE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b|"
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b|github_pat_[A-Za-z0-9_]{20,}|"
+    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|sk-[A-Za-z0-9_-]{16,}|"
+    r"\bAIza[0-9A-Za-z_-]{30,}\b|"
+    r"\b(?:sk|rk)_live_[A-Za-z0-9]{10,}\b|"
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|"
+    r"https?://[^/\s:@]+:[^/\s:@]+@|"
+    # An AWS secret is 40 characters with at least one ``/`` or ``+``.  Do not
+    # reject a plain 40-char hex commit id as a credential.
+    r"\b(?=[A-Za-z0-9/+=]{40}\b)[A-Za-z0-9/+=]*[/+][A-Za-z0-9/+=]*\b"
+    r")"
+)
 SECRET_INLINE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|secret|token|api[_ -]?key|"
     r"access[_ -]?key|private[_ -]?key|credential)s?\b\s*(?:[:=]|\bis\b)\s*\S+"
-)
-# A keyword is not enough: ``- deploy: AKIA…`` and ``- aws: wJalr…`` carry a
-# credential with no secret-looking predicate at all. These are shapes, so the
-# value itself is the evidence, and the predicate plays no part.
-CREDENTIAL_SHAPE = re.compile(
-    r"(?i)(?:"
-    r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b"          # AWS key id
-    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"          # GitHub token
-    r"|\bgithub_pat_[A-Za-z0-9_]{40,}\b"
-    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"                       # Slack token
-    r"|\bAIza[0-9A-Za-z\-_]{35}\b"                             # Google API key
-    r"|\bsk-[A-Za-z0-9]{20,}\b"                                # OpenAI-style
-    r"|\b(?:sk|rk)_live_[A-Za-z0-9]{10,}\b"                    # Stripe live key
-    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"  # JWT
-    r"|\b(?=[A-Za-z0-9/+=]{40}\b)[A-Za-z0-9/+=]*[/+][A-Za-z0-9/+=]*\b"  # AWS secret
-    r")"
 )
 
 FRONTMATTER_KEYS = {
@@ -393,7 +394,7 @@ def _parse_file(
         if (
             probe_predicate.replace("-", "_") in SECRET_PREDICATES
             or PRIVATE_KEY.search(raw_content)
-            or CREDENTIAL_SHAPE.search(raw_content)
+            or CREDENTIAL_VALUE.search(raw_content)
             or SECRET_INLINE.search(raw_content)
         ):
             secret_indent = indent
@@ -604,36 +605,50 @@ def import_markdown(
             }
         )
 
-    # Tombstones participate: a deleted or superseded row still owns its value
-    # and its note line, so a re-import must see it and keep it dead instead of
-    # minting a fresh live fact at a new id.
-    existing = memory.list_facts(
+    all_existing = memory.list_facts(
         conn,
         include_deleted=True,
         include_superseded=True,
         include_sensitive=True,
         include_archived=True,
     )
+    # Tombstones are deliberately kept in the provenance index: a deleted or
+    # superseded fact must never be recreated under a new id by a re-import.
+    active_existing = [
+        fact
+        for fact in all_existing
+        if not fact["deleted_at"] and not fact["superseded_by"]
+    ]
     index: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-    for fact in existing:
+    by_predicate: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    for fact in active_existing:
         key = (
             fact["subject_type"],
             fact["subject_id"],
             fact["predicate"],
+            _normalize(fact["object"]),
         )
-        index.setdefault(
-            (key[0], key[1], key[2], _normalize(fact["object"])), fact
-        )
-    by_predicate: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        index[key] = fact
+        by_predicate.setdefault(key[:3], []).append(fact)
+    for fact in all_existing:
+        # Tombstones stay in the value index when no live row owns the value:
+        # a deleted or superseded fact must not be recreated at a new id just
+        # because its note line moved.
+        if fact["deleted_at"] or fact["superseded_by"]:
+            key = (
+                fact["subject_type"],
+                fact["subject_id"],
+                fact["predicate"],
+                _normalize(fact["object"]),
+            )
+            index.setdefault(key, fact)
     # A vault can be re-imported under a different name, and two vaults can
     # share a relative path.  Provenance lookup is therefore scoped by vault
     # as well as path/line, so one vault never edits another's fact.
     by_location: Dict[Tuple[Optional[str], str, int], Dict[str, Any]] = {}
-    for fact in existing:
+    for fact in all_existing:
         metadata = fact.get("metadata") or {}
         vault = metadata.get("vault")
-        key = (fact["subject_type"], fact["subject_id"], fact["predicate"])
-        by_predicate.setdefault(key, []).append(fact)
         for evidence in metadata.get("evidence") or []:
             if isinstance(evidence, dict) and evidence.get("path") and evidence.get("line"):
                 by_location[(vault, evidence["path"], int(evidence["line"]))] = fact
@@ -659,7 +674,9 @@ def import_markdown(
         )
         base_key = key[:3]
         metadata = dict(
-            candidate["metadata"], taint="trusted" if trusted else "untrusted"
+            candidate["metadata"],
+            taint="trusted" if trusted else "untrusted",
+            import_value=candidate["value"],
         )
         if not dry_run:
             metadata = dict(
@@ -673,51 +690,98 @@ def import_markdown(
             candidate["line"],
         )
         location = by_location.get(location_key)
-        if duplicate is not None and duplicate.get("deleted_at"):
-            counts["skipped"] += 1
-            items.append(
-                {**candidate, "status": "skipped", "reason": "deleted; tombstone kept"}
-            )
-            continue
-        if location is not None and location.get("deleted_at"):
-            counts["skipped"] += 1
-            items.append(
-                {**candidate, "status": "skipped", "reason": "deleted; tombstone kept"}
-            )
-            continue
-        if location is not None and location.get("superseded_by"):
-            counts["skipped"] += 1
-            items.append(
-                {**candidate, "status": "skipped", "reason": "superseded; history kept"}
-            )
-            continue
-        if (
-            location is not None
-            and (location.get("metadata") or {}).get("user_confirmed")
-            and _normalize(location["object"]) != _normalize(candidate["value"])
+        if duplicate is not None and (
+            duplicate["deleted_at"] or duplicate["superseded_by"]
         ):
-            # This value was chosen by a person, not by an import: report the
-            # difference and leave the confirmed value untouched.
-            counts["conflicts"] += 1
-            items.append(
-                {
-                    **candidate,
-                    "status": "conflict",
-                    "reason": "user-confirmed value kept",
-                }
-            )
+            counts["skipped"] += 1
             warnings.append(
                 {
                     "path": candidate["path"],
                     "line": candidate["line"],
-                    "warning": "user-confirmed value kept; the import differs",
+                    "predicate": candidate["predicate"],
+                    "warning": "source fact was deleted or superseded; skipped",
+                }
+            )
+            items.append(
+                {
+                    **candidate,
+                    "status": "skipped",
+                    "reason": (
+                        "deleted; tombstone kept"
+                        if duplicate["deleted_at"]
+                        else "superseded; history kept"
+                    ),
+                }
+            )
+            continue
+        if location is not None and (
+            location["subject_type"],
+            location["subject_id"],
+        ) != (candidate["subject_type"], candidate["subject_id"]):
+            # A changed note heading is a different entity; never rewrite the
+            # previous entity merely because the line number is unchanged.
+            location = None
+        if duplicate is None and location is not None and (
+            location["deleted_at"] or location["superseded_by"]
+        ):
+            counts["skipped"] += 1
+            warnings.append(
+                {
+                    "path": candidate["path"],
+                    "line": candidate["line"],
+                    "predicate": candidate["predicate"],
+                    "warning": "source fact was deleted or superseded; skipped",
+                }
+            )
+            items.append(
+                {
+                    **candidate,
+                    "status": "skipped",
+                    "reason": (
+                        "deleted; tombstone kept"
+                        if location["deleted_at"]
+                        else "superseded; history kept"
+                    ),
                 }
             )
             continue
         if duplicate is None and location is not None:
-            # The same note line now carries a different value: keep one fact,
-            # append provenance, and update its content rather than creating a
-            # second, competing fact from an edited line.
+            # The same note line now carries a different value or predicate.
+            old_metadata = dict(location.get("metadata") or {})
+            old_value = canonical(location["object"])
+            imported_value = (
+                canonical(old_metadata["import_value"])
+                if "import_value" in old_metadata
+                else None
+            )
+            # A value a person chose is not the import's to overwrite.  Facts
+            # imported before the marker existed are treated the same way:
+            # silently rewriting them on the next import would lose the user's
+            # edit.  New imports always record their source value and never
+            # stamp ``user_confirmed``.
+            value_changed = _normalize(location["object"]) != key[3]
+            user_confirmed = bool(old_metadata.get("user_confirmed"))
+            legacy_confirmed = (
+                "import_value" not in old_metadata or imported_value != old_value
+            )
+            if value_changed and (user_confirmed or legacy_confirmed):
+                counts["conflicts"] += 1
+                warnings.append(
+                    {
+                        "path": candidate["path"],
+                        "line": candidate["line"],
+                        "predicate": candidate["predicate"],
+                        "warning": "user-confirmed value kept; the import differs",
+                    }
+                )
+                items.append(
+                    {
+                        **candidate,
+                        "status": "conflict",
+                        "reason": "user-confirmed value kept",
+                    }
+                )
+                continue
             counts["updated"] += 1
             items.append({**candidate, "status": "updated"})
             old_key = (
@@ -726,17 +790,16 @@ def import_markdown(
                 location["predicate"],
                 _normalize(location["object"]),
             )
+            old_base = old_key[:3]
+            old_taint = old_metadata.get("taint", "trusted")
+            new_taint = _merge_taint(old_taint, metadata["taint"])
             if not dry_run:
-                old_metadata = dict(location.get("metadata") or {})
                 evidence = list(old_metadata.get("evidence") or [])
                 old_metadata["evidence"] = evidence + metadata["evidence"]
                 old_metadata["source_path"] = candidate["path"]
                 old_metadata["line"] = candidate["line"]
-                # Taint is monotonic: an untrusted import cannot wash a row
-                # clean, and a trusted one cannot launder an untrusted row.
-                old_metadata["taint"] = _merge_taint(
-                    old_metadata.get("taint"), metadata["taint"]
-                )
+                old_metadata["taint"] = new_taint
+                old_metadata["import_value"] = candidate["value"]
                 updated = memory.edit_fact(
                     conn,
                     location["id"],
@@ -745,32 +808,43 @@ def import_markdown(
                     tags=candidate["tags"],
                     sensitivity=candidate["sensitivity"],
                     metadata=old_metadata,
-                    taint=old_metadata["taint"],
+                    predicate=(
+                        candidate["predicate"]
+                        if candidate["predicate"] != location["predicate"]
+                        else None
+                    ),
+                    taint=new_taint,
                     confirmed=False,
                 )
                 by_location[location_key] = updated
-                siblings = by_predicate.get(base_key, [])
-                for position, fact in enumerate(siblings):
-                    if fact["id"] == updated["id"]:
-                        siblings[position] = updated
-                        break
                 location = updated
             else:
                 location = dict(
                     location,
+                    predicate=candidate["predicate"],
                     object=candidate["value"],
                     confidence=candidate["confidence"],
                     tags=list(candidate["tags"]),
                     sensitivity=candidate["sensitivity"],
                     metadata=dict(
                         metadata,
-                        taint=_merge_taint(
-                            (location.get("metadata") or {}).get("taint"),
-                            metadata["taint"],
-                        ),
+                        import_value=candidate["value"],
                     ),
                 )
                 by_location[location_key] = location
+            if old_base == base_key:
+                siblings = by_predicate.setdefault(base_key, [])
+                for position, fact in enumerate(siblings):
+                    if fact["id"] == location["id"]:
+                        siblings[position] = location
+                        break
+            else:
+                by_predicate[old_base] = [
+                    fact
+                    for fact in by_predicate.get(old_base, [])
+                    if fact["id"] != location["id"]
+                ]
+                by_predicate.setdefault(base_key, []).append(location)
             index.pop(old_key, None)
             index[key] = location
             continue
@@ -811,11 +885,7 @@ def import_markdown(
                 duplicate["metadata"] = updated_metadata
             continue
 
-        siblings = [
-            fact
-            for fact in by_predicate.get(base_key, [])
-            if not fact.get("deleted_at") and not fact.get("superseded_by")
-        ]
+        siblings = by_predicate.get(base_key, [])
         conflict = any(
             _normalize(fact["object"]) != key[3] for fact in siblings
         )

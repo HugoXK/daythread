@@ -109,7 +109,9 @@
   `dt fact pin|unpin|archive|restore|importance|explain-score|decay|
   archive-stale`, HTTP lifecycle routes, a `/ui/facts` page, maintenance
   wiring, and `memory.decayed`, `memory.archived`, `memory.pinned` and
-  `memory.score_explain_ms` metrics.
+  `memory.score_explain_ms` metrics. Archive-stale skips every member of every
+  open conflict cluster, including sensitive clusters, so a sweep cannot hide
+  an unresolved question from review.
 - Conflict workflow (#73): migration v18 stores clusters, members and
   resolutions. Active facts are grouped deterministically by subject/predicate
   and overlapping time ranges; each cluster carries a diff and advisory
@@ -118,12 +120,11 @@
   the review with CSRF protection. Resolution is transactional (ledger, history,
   audit, metrics) and sensitive variants stay redacted until explicitly
   included; a changed member set reopens a resolved cluster while deliberately
-  superseded members do not mark it stale. Every variant carries its taint in
-  the text table, the JSON and `/ui/conflicts`; `archive-stale` holds back any
-  fact that belongs to an open conflict so the review cannot disappear without
-  a resolution; `time_range` fills only an empty `valid_to` and leaves an end
-  that is already set; and a second resolution keeps the earlier one under
-  `resolution.history` instead of overwriting it.
+  superseded members do not mark it stale. A `time_range` split only fills a
+  missing `valid_to`, preserving an end the user already set and the last
+  variant's open end. A second resolution keeps the earlier decision under
+  `resolution.history` instead of overwriting it, and the CLI diff and
+  `/ui/conflicts` table render `taint`.
 - Markdown/Obsidian import (#76): migration v17 adds `import_runs`.
   `dt fact import <vault> --format markdown` parses YAML/TOML frontmatter,
   headings, bullets, wiki-links, tags and dates; every fact records
@@ -133,14 +134,14 @@
   and abort with `--strict`. Secret-looking bullets (`password: ...`,
   `api_key: ...`, inline assignments and private-key blocks) are never lifted
   into facts: they are counted, reported by path/line without their value, and
-  left in the note, and a credential shape (an AWS key id or secret, a GitHub,
-  Slack, Google or Stripe token, a JWT) is refused the same way even under an
-  innocuous predicate such as `deploy:` or `aws:`. Re-import also respects
-  tombstones (a deleted or superseded row is not resurrected at a new id),
-  never overwrites a value a person confirmed (it reports a conflict and a
-  warning instead), and keeps taint monotonic, so a trusted re-import cannot
-  wash an untrusted row clean. Imported content is `untrusted` unless
-  `--trusted` is passed.
+  left in the note. Imported content is `untrusted` unless `--trusted` is
+  passed. A re-import keeps a locally confirmed value instead of overwriting
+  it, applies a changed predicate while the fact still matches the imported
+  value, never resurrects a deleted/superseded source fact, and demotes an
+  existing trusted fact to `untrusted` when an untrusted note changes it
+  (taint only moves toward `untrusted`). Credential-shaped values (AWS key ids
+  and secrets, GitHub/Slack/OpenAI/Google/Stripe tokens, JWTs, and URL
+  userinfo) are skipped even under a neutral predicate.
 - Errors are now a contract (#124): every user-facing failure carries a stable
   `code`, a `category` (usage/auth/policy/budget/network/conflict/internal), a
   `retryable` flag, human `remediation`, a `docs_url` anchor and a random

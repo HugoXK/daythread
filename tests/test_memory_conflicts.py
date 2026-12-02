@@ -244,6 +244,134 @@ class MemoryConflictTest(unittest.TestCase):
         self.assertIsNone(memory.get_fact(self.conn, second["id"])["valid_to"])
         self.assertEqual(memory.list_conflict_clusters(self.conn), [])
 
+    def test_time_range_preserves_existing_ends_and_the_last_open_end(self):
+        first = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "timezone",
+            "Asia/Shanghai",
+            valid_from="2026-01-01T00:00:00+00:00",
+        )
+        second = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "timezone",
+            "Europe/Berlin",
+            valid_from="2026-02-01T00:00:00+00:00",
+        )
+        self.conn.execute(
+            "UPDATE facts SET valid_to = ? WHERE id = ?",
+            ("2026-06-01T00:00:00+00:00", first["id"]),
+        )
+        self.conn.commit()
+        cluster = memory.list_conflict_clusters(self.conn)[0]
+        resolved = memory.resolve_conflict(
+            self.conn, cluster["id"], "time_range"
+        )
+        self.assertEqual(
+            resolved["resolution"]["valid_to"][first["id"]],
+            "2026-06-01T00:00:00+00:00",
+        )
+        self.assertEqual(
+            memory.get_fact(self.conn, first["id"])["valid_to"],
+            "2026-06-01T00:00:00+00:00",
+        )
+        self.assertIsNone(memory.get_fact(self.conn, second["id"])["valid_to"])
+
+    def test_time_range_never_nulls_a_non_empty_end_on_the_last_member(self):
+        first = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "timezone",
+            "Asia/Shanghai",
+            valid_from="2026-01-01T00:00:00+00:00",
+        )
+        second = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "timezone",
+            "Europe/Berlin",
+            valid_from="2026-02-01T00:00:00+00:00",
+        )
+        self.conn.execute(
+            "UPDATE facts SET valid_to = ? WHERE id = ?",
+            ("2026-12-01T00:00:00+00:00", second["id"]),
+        )
+        self.conn.commit()
+        cluster = memory.list_conflict_clusters(self.conn)[0]
+        resolved = memory.resolve_conflict(
+            self.conn, cluster["id"], "time_range"
+        )
+        self.assertEqual(
+            memory.get_fact(self.conn, second["id"])["valid_to"],
+            "2026-12-01T00:00:00+00:00",
+        )
+        self.assertEqual(
+            resolved["resolution"]["valid_to"][second["id"]],
+            "2026-12-01T00:00:00+00:00",
+        )
+        self.assertEqual(
+            memory.get_fact(self.conn, first["id"])["valid_to"],
+            second["valid_from"],
+        )
+
+    def test_a_second_resolution_keeps_the_first_in_history(self):
+        facts, cluster = self._pair("Asia/Shanghai", "Europe/Berlin")
+        memory.resolve_conflict(
+            self.conn,
+            cluster["id"],
+            "keep",
+            fact_id=facts[0]["id"],
+            reason="first call",
+        )
+        third = memory.add_fact(self.conn, "person", "maya", "timezone", "UTC")
+        reopened = memory.list_conflict_clusters(self.conn)
+        self.assertEqual(len(reopened), 1)
+        second = memory.resolve_conflict(
+            self.conn,
+            cluster["id"],
+            "keep",
+            fact_id=third["id"],
+            reason="second call",
+        )
+        history = second["resolution"]["history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["reason"], "first call")
+        self.assertEqual(history[0]["fact_id"], facts[0]["id"])
+        self.assertEqual(second["resolution"]["reason"], "second call")
+        durable = memory.get_conflict_cluster(self.conn, cluster["id"])
+        self.assertEqual(durable["resolution"]["history"][0]["reason"], "first call")
+
+    def test_archive_stale_leaves_an_open_conflict_reviewable(self):
+        facts, cluster = self._pair("Asia/Shanghai", "Europe/Berlin")
+        stamp = (datetime.now(timezone.utc) - timedelta(days=200)).isoformat()
+        for fact in facts:
+            self.conn.execute(
+                "UPDATE facts SET updated_at = ?, score = ? WHERE id = ?",
+                (stamp, 0.01, fact["id"]),
+            )
+        self.conn.commit()
+
+        self.assertEqual(
+            memory.archive_stale(self.conn, score_threshold=0.2, min_age_days=90), 0
+        )
+        for fact in facts:
+            self.assertIsNone(memory.get_fact(self.conn, fact["id"])["archived_at"])
+        self.assertEqual(len(memory.list_conflict_clusters(self.conn)), 1)
+
+        # After the decision the loser is superseded and the winner ages out.
+        memory.resolve_conflict(
+            self.conn, cluster["id"], "keep", fact_id=facts[0]["id"]
+        )
+        self.assertEqual(
+            memory.archive_stale(self.conn, score_threshold=0.2, min_age_days=90), 1
+        )
+        self.assertIsNotNone(memory.get_fact(self.conn, facts[0]["id"])["archived_at"])
+
     def test_time_range_rejects_missing_or_duplicate_starts(self):
         memory.add_fact(self.conn, "person", "maya", "timezone", "A")
         memory.add_fact(self.conn, "person", "maya", "timezone", "B")
@@ -456,125 +584,6 @@ class MemoryConflictTest(unittest.TestCase):
         )
         self.assertEqual(memory.list_conflict_clusters(self.conn)[0]["status"], "open")
 
-
-    # -- second-seat review findings (#76) ----------------------------------
-    def test_time_range_only_fills_a_missing_valid_to(self):
-        first = memory.add_fact(
-            self.conn,
-            "person",
-            "maya",
-            "timezone",
-            "Asia/Shanghai",
-            valid_from="2026-01-01T00:00:00+00:00",
-        )
-        known_end = "2026-03-01T00:00:00+00:00"
-        self.conn.execute(
-            "UPDATE facts SET valid_to = ? WHERE id = ?", (known_end, first["id"])
-        )
-        self.conn.commit()
-        second = memory.add_fact(
-            self.conn,
-            "person",
-            "maya",
-            "timezone",
-            "Europe/Berlin",
-            valid_from="2026-02-01T00:00:00+00:00",
-        )
-        cluster = memory.list_conflict_clusters(self.conn)[0]
-        self.assertEqual(set(cluster["member_ids"]), {first["id"], second["id"]})
-        resolved = memory.resolve_conflict(
-            self.conn, cluster["id"], "time_range", reason="moved"
-        )
-        # The row that already ended somewhere keeps its own end.
-        self.assertEqual(
-            memory.get_fact(self.conn, first["id"])["valid_to"], known_end
-        )
-        self.assertEqual(
-            resolved["resolution"]["valid_to"][first["id"]], known_end
-        )
-        self.assertIsNone(memory.get_fact(self.conn, second["id"])["valid_to"])
-
-    def test_a_second_resolution_keeps_the_first_in_history(self):
-        facts, cluster = self._pair("Asia/Shanghai", "Europe/Berlin")
-        memory.resolve_conflict(
-            self.conn,
-            cluster["id"],
-            "keep",
-            fact_id=facts[0]["id"],
-            reason="first call",
-        )
-        third = memory.add_fact(self.conn, "person", "maya", "timezone", "UTC")
-        reopened = memory.list_conflict_clusters(self.conn)
-        self.assertEqual(len(reopened), 1)
-        second = memory.resolve_conflict(
-            self.conn,
-            cluster["id"],
-            "keep",
-            fact_id=third["id"],
-            reason="second call",
-        )
-        history = second["resolution"]["history"]
-        self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["reason"], "first call")
-        self.assertEqual(history[0]["fact_id"], facts[0]["id"])
-        self.assertEqual(second["resolution"]["reason"], "second call")
-        durable = memory.get_conflict_cluster(self.conn, cluster["id"])
-        self.assertEqual(durable["resolution"]["history"][0]["reason"], "first call")
-
-    def test_archive_stale_leaves_an_open_conflict_reviewable(self):
-        facts, cluster = self._pair("Asia/Shanghai", "Europe/Berlin")
-        stamp = (datetime.now(timezone.utc) - timedelta(days=200)).isoformat()
-        for fact in facts:
-            self.conn.execute(
-                "UPDATE facts SET updated_at = ?, score = ? WHERE id = ?",
-                (stamp, 0.01, fact["id"]),
-            )
-        self.conn.commit()
-
-        self.assertEqual(
-            memory.archive_stale(self.conn, score_threshold=0.2, min_age_days=90), 0
-        )
-        for fact in facts:
-            self.assertIsNone(memory.get_fact(self.conn, fact["id"])["archived_at"])
-        self.assertEqual(len(memory.list_conflict_clusters(self.conn)), 1)
-
-        # After the decision the loser is superseded and the winner ages out.
-        memory.resolve_conflict(
-            self.conn, cluster["id"], "keep", fact_id=facts[0]["id"]
-        )
-        self.assertEqual(
-            memory.archive_stale(self.conn, score_threshold=0.2, min_age_days=90), 1
-        )
-        self.assertIsNotNone(memory.get_fact(self.conn, facts[0]["id"])["archived_at"])
-
-    def test_untrusted_taint_is_visible_in_the_text_diff(self):
-        facts, cluster = self._pair("Asia/Shanghai", "Europe/Berlin")
-        memory.edit_fact(
-            self.conn, facts[1]["id"], taint="untrusted", metadata={"taint": "untrusted"}
-        )
-        refreshed = memory.list_conflict_clusters(self.conn)[0]
-        untrusted_lines = [line for line in refreshed["diff"] if "taint untrusted" in line]
-        self.assertEqual(len(untrusted_lines), 1)
-        self.assertIn(facts[1]["id"][:8], untrusted_lines[0])
-        self.assertTrue(
-            any(
-                variant["taint"] == "untrusted"
-                for variant in refreshed["variants"]
-            )
-        )
-
-    def test_conflicts_page_shows_taint_per_variant(self):
-        from daythread import ui
-
-        facts, cluster = self._pair("Asia/Shanghai", "Europe/Berlin")
-        memory.edit_fact(
-            self.conn, facts[1]["id"], taint="untrusted", metadata={"taint": "untrusted"}
-        )
-        page = ui.conflicts_page(self.conn, "csrf-token", "nonce")
-        self.assertIn("<th>taint</th>", page)
-        self.assertIn("untrusted", page)
-        self.assertIn("trusted", page)
-        self.assertIn(cluster["id"], page)
 
 if __name__ == "__main__":
     unittest.main()
