@@ -294,8 +294,8 @@ _EMBED_ON_WARNING = (
     "<strong>Operator opt-in: this page embeds the API bearer token.</strong> "
     "The token is visible in the page source and may be retained in browser "
     "history, caches, or a saved copy. Any local process that can read this "
-    "response can use it. Set <code>api.ui_embed_token=0</code> (or run "
-    "<code>dt ui</code> without <code>--embed-token</code>) to turn this off."
+    "response can use it. Set <code>api.ui_embed_token=0</code> and restart "
+    "<code>dt ui</code> to turn this off."
     "</div>\n"
 )
 
