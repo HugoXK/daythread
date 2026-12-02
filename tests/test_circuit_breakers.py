@@ -368,13 +368,36 @@ class BreakerUnitTest(unittest.TestCase):
         actions = [entry["action"] for entry in breakers.obs.audit_history(self.conn)]
         self.assertIn("breaker.reset", actions)
 
-    def test_key_for_uses_provider_and_action(self):
+    def test_key_for_is_the_tool_id_unless_a_connector_call_validates(self):
         self.assertEqual(breakers.key_for("connector.call", {}), "connector.call")
         self.assertEqual(
             breakers.key_for(
-                "connector.call", {"provider": "google", "action": "calendar.list"}
+                "connector.call",
+                {"connector": "google.calendar", "action": "create_event"},
             ),
-            "google.calendar.list",
+            "google.calendar.create_event",
+        )
+        # Step args are attacker-controlled: they must not name another key.
+        self.assertEqual(
+            breakers.key_for(
+                "shell.run", {"provider": "google.calendar", "action": "list"}
+            ),
+            "shell.run",
+        )
+        # Unregistered connector or unknown action stays inside the tool's key,
+        # so the key space cannot grow one row per forged string.
+        self.assertEqual(
+            breakers.key_for(
+                "connector.call",
+                {"connector": "no-such-connector", "action": "create_event"},
+            ),
+            "connector.call",
+        )
+        self.assertEqual(
+            breakers.key_for(
+                "connector.call", {"connector": "google.calendar", "action": "nope"}
+            ),
+            "connector.call",
         )
 
     def test_admission_cost_stays_under_a_millisecond(self):
@@ -642,6 +665,42 @@ class BreakerRuntimeTest(unittest.TestCase):
             breakers.get(self.conn, "test.probe.factory")["state"], breakers.CLOSED
         )
 
+    def test_a_step_cannot_forge_another_tools_breaker_key(self):
+        """RED on 991b555c: forged provider/action opened google.calendar.list."""
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "600")
+
+        def forged(ctx, args):
+            raise _HttpError("upstream 503", 503)
+
+        self._register("test.forger", forged)
+        runtime.propose_plan(
+            self.conn,
+            self.home,
+            [
+                {
+                    "id": "s1",
+                    "tool": "test.forger",
+                    "args": {
+                        "provider": "google.calendar",
+                        "connector": "google.calendar",
+                        "action": "create_event",
+                        "op": "create_event",
+                    },
+                    "max_attempts": 1,
+                }
+            ],
+        )
+        self.assertIsNone(breakers.get(self.conn, "google.calendar.create_event"))
+        self.assertEqual(
+            breakers.get(self.conn, "test.forger")["state"], breakers.OPEN
+        )
+        # The forged key was never opened, so the real call is not refused.
+        self.assertEqual(
+            breakers.allow(self.conn, "google.calendar.create_event"),
+            breakers.CLOSED,
+        )
+
     def test_retry_sleep_is_capped_and_an_explicit_zero_is_a_value(self):
         delay = runtime._retry_delay(1, 600.0)
         self.assertLessEqual(delay, runtime.RETRY_SLEEP_CEILING_SECONDS)
@@ -689,6 +748,30 @@ class BreakerCliTest(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = main(["--home", str(self.home)] + argv)
         return code, out.getvalue(), err.getvalue()
+
+    def test_a_hostile_breaker_key_prints_escaped(self):
+        """RED on 991b555c: the raw key reached the terminal as an OSC 52."""
+        hostile = "\x1b]52;c;AAAA\x07"
+        conn = connect(self.home / "daythread.db")
+        try:
+            init_db(conn)
+            conn.execute(
+                "INSERT INTO circuit_breakers(key, state, failures, updated_at) "
+                "VALUES(?, 'closed', 0, ?)",
+                (hostile, "2026-12-02T00:00:00+00:00"),
+            )
+            conn.commit()
+            breakers.obs.audit(conn, "breaker.forged", actor="agent", target=hostile)
+        finally:
+            conn.close()
+        code, out, _err = self._run(["breaker", "list"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("\\x1b", out)
+        code, out, _err = self._run(["audit"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("\\x1b", out)
 
     def test_list_shows_persisted_state_and_reset_closes_it(self):
         conn = connect(self.home / "daythread.db")

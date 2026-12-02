@@ -104,14 +104,34 @@ def max_cooldown_seconds(conn: sqlite3.Connection) -> float:
         conn, "runtime.breaker_max_cooldown_seconds", DEFAULT_MAX_COOLDOWN_SECONDS))
 
 
+CONNECTOR_TOOL = "connector.call"
+
+
 def key_for(tool: str, args: Optional[Dict[str, Any]] = None) -> str:
-    """Breaker key: provider+action for connectors, else the tool name."""
+    """Breaker key for one step, derived only from validated identity.
+
+    A local tool is keyed by its tool id: step args are attacker-controlled, so
+    a step that puts ``provider``/``action`` in them must not be able to forge
+    (and open or refuse) another tool's breaker.  ``connector.call`` is keyed
+    by connector id and action only after the id is a registered connector and
+    the action is in that connector's allowlist, which also keeps the key space
+    bounded to the registry; anything unrecognised falls back to the tool id
+    and the handler still reports the real validation error.
+    """
+    if tool != CONNECTOR_TOOL:
+        return tool
+    from . import connectors
+
     args = args or {}
-    provider = args.get("provider") or args.get("connector")
-    action = args.get("action") or args.get("op")
-    if provider and action:
-        return "{}.{}".format(provider, action)
-    return "{}.{}".format(tool, action) if action else tool
+    connector_id = str(args.get("connector") or "").strip()
+    action = str(args.get("action") or "").strip()
+    try:
+        spec = connectors.get_connector(connector_id)
+    except KeyError:
+        return tool
+    if action not in spec.action_handlers:
+        return tool
+    return "{}.{}".format(connector_id, action)
 
 
 def classify(exc: BaseException) -> str:

@@ -759,7 +759,12 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
             for entry in entries:
                 print(
                     "{}  {:<10} {:<22} {}".format(
-                        entry["ts"], entry["actor"], entry["action"], entry["target"] or ""
+                        entry["ts"],
+                        entry["actor"],
+                        entry["action"],
+                        policy.field_name(entry["target"])
+                        if entry["target"]
+                        else "",
                     )
                 )
     elif cmd == "export":
@@ -1643,7 +1648,7 @@ def _breaker(args: argparse.Namespace, conn) -> None:
     for row in rows:
         print(
             "{:<28} {:<10} {:>8}  {}".format(
-                row["key"],
+                policy.field_name(row["key"]),
                 row["state"],
                 row["failures"],
                 row["next_probe_at"] or "-",

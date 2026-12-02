@@ -110,8 +110,12 @@ dt breaker reset <key>     # close one breaker after reviewing the failure
 `runtime._execute_step` consults a persisted per-tool breaker before every
 attempt. State lives in `circuit_breakers` (migration v10, with the probe-lease
 columns added in v11 so a database migrated at v10 upgrades in place) so an
-open breaker survives a restart; keys are the tool name, or `provider.action`
-for connector calls. States move `closed -> open -> half_open -> closed`:
+open breaker survives a restart; a key is the tool's own id, or
+`connector.action` for `connector.call` after the connector id is registered and
+the action is in its allowlist. Step args never name another tool's key, and
+`dt breaker list`/`dt audit` render a hostile key through `policy.field_name`
+so a control sequence prints escaped instead of reaching the terminal. States
+move `closed -> open -> half_open -> closed`:
 
 - **Error classes.** `retryable` (5xx, timeout, rate limit) may be retried and
   may open a breaker; `non_retryable` (4xx validation, auth) is never retried and

@@ -650,7 +650,7 @@ def _execute_step(
         conn.commit()
 
     max_attempts = min(int(step.get("max_attempts", 1)), max(1, int(budget.get("max_retries", 1)) + 1))
-    breaker_key = breakers.key_for(step["tool"], step.get("args") or {})
+    breaker_key = breakers.key_for(spec.name, step.get("args") or {})
     last_error: Optional[Exception] = None
     for attempt in range(1, max_attempts + 1):
         try:

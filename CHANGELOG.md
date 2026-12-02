@@ -21,7 +21,11 @@
   timeout at all) cannot admit a second probe; only the owner token may renew
   or resolve the row, a missed beat keeps the lease rather than handing it
   over, and a lapsed owner's result is dropped instead of clobbering its
-  replacement. New `dt breaker list|reset`; reset is audited as
+  replacement. Breaker keys come from the tool id, never from step args: a
+  `connector.call` is keyed `connector.action` only after the id is registered
+  and the action allowlisted, so no step can forge another tool's key or grow
+  the key space, and `dt breaker list`/`dt audit` escape a hostile key through
+  `policy.field_name`. New `dt breaker list|reset`; reset is audited as
   `breaker.reset` (#62).
 - `db.SCHEMA` is documented as migration v1's payload and is as frozen as
   `Migration(1)`: v1's checksum hashes its normalised text, so editing it
