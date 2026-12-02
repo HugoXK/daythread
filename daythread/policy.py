@@ -236,6 +236,8 @@ class Request:
 
     def __post_init__(self) -> None:
         _validate_risk_value(self.risk, "request.risk")
+        if self.principal is not None and not isinstance(self.principal, str):
+            raise PolicyRuleError("request.principal: expected a string")
 
 
 @dataclass(frozen=True)
