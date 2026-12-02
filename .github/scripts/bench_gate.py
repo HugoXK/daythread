@@ -182,17 +182,21 @@ def _threshold_text(baseline: Optional[Dict[str, Any]]) -> str:
 
 
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+WHITESPACE_RUN_RE = re.compile(r"[\t\n\r\f\v]+")
 
 
 def escaped(value: Any) -> str:
     """One field of the step summary, built from PR-controlled text.
 
     The summary is Markdown that anyone with repo access reads in the Actions UI, so a
-    metric name must not be able to end a table cell (``|``), start a code span, or carry a
-    terminal escape into the job log. Control bytes are dropped; a backtick or a pipe is
-    escaped rather than removed, so the text still reads as what it was.
+    metric name must not be able to end a table cell (``|``), start a code span, carry a
+    terminal escape into the job log, or end the line. A run of whitespace -- line feed,
+    carriage return, tab, form feed -- is folded to one space before control bytes are
+    dropped: a surviving newline starts a new Markdown block, and a name at column 0 can
+    open a heading above the verdict. A backtick or a pipe is escaped rather than removed,
+    so the text still reads as what it was.
     """
-    text = CONTROL_CHARS_RE.sub("", str(value))
+    text = CONTROL_CHARS_RE.sub("", WHITESPACE_RUN_RE.sub(" ", str(value)))
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
 
 

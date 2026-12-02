@@ -313,6 +313,22 @@ class SummaryEscapingTest(unittest.TestCase):
         self.assertNotIn("\x1b", text)
         self.assertIn("[31mp95_ms", text)
 
+    def test_a_line_feed_in_a_metric_name_cannot_open_a_heading(self):
+        text = bench_gate.render_suite(
+            "memory", 1, self._verdict_with_metric("p95_ms\n\n## injected"),
+            BASELINE, "cmd")
+        self.assertNotIn("\n##", text)
+        for line in text.splitlines():
+            self.assertFalse(line.startswith("## injected"), line)
+        row = [line for line in text.splitlines() if "p95_ms" in line][0]
+        self.assertIn("p95_ms ## injected", row)
+
+    def test_line_feed_and_tab_are_folded_to_one_space(self):
+        self.assertEqual(bench_gate.escaped("p95_ms\n\n## injected"),
+                         "p95_ms ## injected")
+        self.assertEqual(bench_gate.escaped("a\tb"), "a b")
+        self.assertEqual(bench_gate.escaped("a\r\nb"), "a b")
+
     def test_warnings_and_mismatches_are_escaped_too(self):
         advisory = bench_gate.render_suite("memory", 0, _verdict(warnings=["p50|ms"]),
                                            BASELINE, "cmd")
