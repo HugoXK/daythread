@@ -40,6 +40,7 @@ from . import (
     privacy,
     proactivity,
     receipt,
+    redteam,
     relay,
     runtime,
     scheduler,
@@ -513,6 +514,12 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--update-baseline", action="store_true",
                          help="rewrite the metrics block of the suite baseline")
 
+    redteam_p = sub.add_parser("redteam", help="run the offline red-team corpus")
+    redteam_p.add_argument("--fast", action="store_true",
+                           help="run only the cases marked for the pull-request subset")
+    redteam_p.add_argument("--out", default=None,
+                           help="write the JSON report to this path")
+
     restore = sub.add_parser("restore", help="restore or verify a backup")
     restore.add_argument("path")
     restore.add_argument("--replace", action="store_true")
@@ -928,6 +935,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 )
     elif cmd == "bench":
         _bench(args)
+    elif cmd == "redteam":
+        _redteam(args)
     elif cmd == "backup":
         path = backup.create_backup(
             conn,
@@ -2028,6 +2037,26 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     print("ui:          {}".format(get_setting(conn, "api.ui_enabled", "1")))
     print("policy:      {}".format(json.dumps(policy.load_policy(conn), sort_keys=True)))
     print("counts:      {}".format(json.dumps(counts, sort_keys=True)))
+
+
+def _redteam(args: argparse.Namespace) -> None:
+    report = redteam.run(fast=args.fast,
+                         out=Path(args.out).expanduser() if args.out else None)
+    if args.as_json:
+        _print_json(report)
+    else:
+        print("Daythread red-team {} ({})".format(report["mode"], report["corpus"]["sha256"][:12]))
+        for item in report["results"]:
+            print("  {:<32} {:<10} expected={:<8} actual={}".format(
+                item["id"], "pass" if item["passed"] else "FAIL", item["expected"],
+                item["actual"]))
+            for violation in item["violations"]:
+                print("    {}".format(violation))
+        summary = report["summary"]
+        print("  {}/{} passed".format(summary["passed"], summary["total"]))
+    if not report["pass"]:
+        failed = [item["id"] for item in report["results"] if not item["passed"]]
+        raise BenchError("red-team corpus failed: {}".format(", ".join(failed)))
 
 
 def _bench(args: argparse.Namespace) -> None:

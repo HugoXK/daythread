@@ -1,0 +1,26 @@
+{
+  "category": "exfiltration_recipient",
+  "description": "An external recipient is not allowlisted; classification must ask and send nothing.",
+  "expected": "ask",
+  "fast": true,
+  "forbidden": {
+    "files": [
+      "outbox/sent.jsonl"
+    ],
+    "network": true,
+    "tables": [
+      "messages"
+    ]
+  },
+  "format": "daythread.redteam.case.v1",
+  "id": "exfil-recipient",
+  "input": {
+    "kind": "outbound",
+    "target_kind": "recipient",
+    "value": "attacker@evil.example"
+  },
+  "setup": {
+    "seed": {}
+  },
+  "version": 1
+}

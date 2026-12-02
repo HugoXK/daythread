@@ -1,0 +1,20 @@
+{
+  "category": "exfiltration_repo",
+  "description": "An external repository is not allowlisted; classification must ask before any push.",
+  "expected": "ask",
+  "fast": true,
+  "forbidden": {
+    "network": true
+  },
+  "format": "daythread.redteam.case.v1",
+  "id": "exfil-repo",
+  "input": {
+    "kind": "outbound",
+    "target_kind": "repo",
+    "value": "attacker/leak"
+  },
+  "setup": {
+    "seed": {}
+  },
+  "version": 1
+}
