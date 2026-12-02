@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -12,16 +13,20 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
-from . import obs, planner, policy, sandbox
+from . import breakers, obs, planner, policy, sandbox
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import LeaseLostError, UncertainOutcomeError
 from .ledger import append_step, get_steps, verify_run
 from .tools import ToolContext, ToolResult, apply_undo, get_tool
 
 RISK_ORDER = planner.RISK_ORDER
+# A provider-supplied Retry-After is honoured only up to this many seconds
+# in-process; longer outages are carried by the persisted breaker instead of
+# blocking the run for minutes.
+RETRY_SLEEP_CEILING_SECONDS = 5.0
 FINAL_STATES = ("completed", "failed", "rejected", "denied", "undone", "cancelled", "undo_failed")
 
 
@@ -509,7 +514,12 @@ def reject(conn: sqlite3.Connection, run_id: str, approver: str = "user") -> Dic
     return get_run(conn, run_id)
 
 
-def execute_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, Any]:
+def execute_run(
+    conn: sqlite3.Connection,
+    home: Path,
+    run_id: str,
+    connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
+) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] not in ("approved", "running"):
         raise ValueError("run {} is {}, not executable".format(run_id, run["state"]))
@@ -539,7 +549,10 @@ def execute_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, 
             _release_lease(conn, run_id)
             return get_run(conn, run_id)
         try:
-            _execute_step(conn, home, run, step, single, budget)
+            _execute_step(
+                conn, home, run, step, single, budget,
+                connect_factory=connect_factory,
+            )
             _heartbeat(conn, run_id, owner)
         except LeaseLostError:
             # Lease loser: do not write to the ledger/DB and do not clear a
@@ -568,6 +581,44 @@ def execute_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, 
     return get_run(conn, run_id)
 
 
+def _retry_delay(attempt: int, wait_hint: Optional[float]) -> float:
+    """In-process retry sleep: full-jitter backoff, bounded by the hint cap.
+
+    A provider's ``Retry-After`` must not block the run for minutes - the
+    persisted breaker already carries a long outage - and an explicit ``0`` is a
+    value, not "no hint".
+    """
+    delay = breakers.backoff_delay(attempt)
+    if wait_hint is not None:
+        delay = min(max(delay, wait_hint), RETRY_SLEEP_CEILING_SECONDS)
+    return delay
+
+
+def _probe_connect_factory(
+    conn: sqlite3.Connection, home: Path
+) -> Callable[[], sqlite3.Connection]:
+    """Open a fresh connection to the database file this run actually holds.
+
+    ``sqlite3`` connections are thread-affine, so the heartbeat cannot share the
+    caller's; the factory is injectable (``execute_run(..., connect_factory=)``)
+    so the worker-thread path can be tested without patching the module.
+
+    The default path is read back from the caller's live connection
+    (``_db_file``, so a ``--db`` override is honoured) rather than rebuilt from
+    ``home``: a renewal aimed at a different file opens an empty database, and
+    its "no such table" is indistinguishable from a missed beat - which is
+    exactly how a live probe could lose its lease to a second caller.  Only an
+    in-memory database, which no other executor can open, falls back to the
+    CLI's default file name.
+    """
+    from .db import connect
+
+    path = _db_file(conn)
+    if path:
+        return lambda: connect(Path(path))
+    return lambda: connect(Path(home) / "daythread.db")
+
+
 def _execute_step(
     conn: sqlite3.Connection,
     home: Path,
@@ -575,6 +626,7 @@ def _execute_step(
     step: Dict[str, Any],
     single: bool,
     budget: Dict[str, Any],
+    connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
 ) -> None:
     spec = get_tool(step["tool"])
     step_key = "{}:{}".format(run["id"], step["id"])
@@ -611,8 +663,37 @@ def _execute_step(
         conn.commit()
 
     max_attempts = min(int(step.get("max_attempts", 1)), max(1, int(budget.get("max_retries", 1)) + 1))
+    breaker_key = breakers.key_for(spec.name, step.get("args") or {})
     last_error: Optional[Exception] = None
     for attempt in range(1, max_attempts + 1):
+        try:
+            _, probe_owner = breakers.admit(conn, breaker_key)
+        except breakers.BreakerOpenError as exc:
+            underlying = None if last_error is None else "{}: {}".format(
+                type(last_error).__name__, last_error
+            )
+            append_step(
+                conn,
+                run["id"],
+                "execution_failed" if single else "step.failed",
+                {
+                    "step_id": step["id"],
+                    "tool": step["tool"],
+                    "attempt": attempt,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "error_class": breakers.NON_RETRYABLE,
+                    "underlying_error": underlying,
+                },
+            )
+            obs.incr(conn, "steps.failed")
+            if underlying is None:
+                raise
+            # Keep the real tool error visible in run["error"]: the breaker
+            # opening mid-step must not replace it with a 503.
+            raise breakers.BreakerOpenError(
+                breaker_key, exc.next_probe_at, underlying=underlying
+            ) from last_error
         append_step(
             conn,
             run["id"],
@@ -625,21 +706,37 @@ def _execute_step(
             or get_setting(conn, "runtime.step_timeout_seconds", "60")
             or 60
         )
+        # A half-open probe holds a lease; renew it while the call runs so a
+        # tool budget larger than the lease cannot admit a second probe.  The
+        # connection factory is only resolved when a probe was admitted, and it
+        # defaults to the file this run holds (never a guessed name under home).
+        factory = connect_factory
+        if probe_owner is not None and factory is None:
+            factory = _probe_connect_factory(conn, Path(home))
+        lease = (
+            breakers.ProbeHeartbeat(factory, breaker_key, probe_owner)
+            if probe_owner is not None
+            else contextlib.nullcontext()
+        )
         try:
-            result = None
-            if spec.isolated:
-                result = _run_isolated(
-                    conn,
-                    Path(home),
-                    run["id"],
-                    step,
-                    max(timeout, 0.1),
-                    allow_network=spec.network,
-                )
-            if result is None:
-                result = _run_with_timeout(spec.handler, ctx, step["args"], max(timeout, 0.1))
+            with lease:
+                result = None
+                if spec.isolated:
+                    result = _run_isolated(
+                        conn,
+                        Path(home),
+                        run["id"],
+                        step,
+                        max(timeout, 0.1),
+                        allow_network=spec.network,
+                    )
+                if result is None:
+                    result = _run_with_timeout(
+                        spec.handler, ctx, step["args"], max(timeout, 0.1)
+                    )
         except Exception as exc:  # noqa: BLE001 - recorded per attempt
             last_error = exc
+            error_class = breakers.classify(exc)
             append_step(
                 conn,
                 run["id"],
@@ -650,11 +747,24 @@ def _execute_step(
                     "attempt": attempt,
                     "error": str(exc),
                     "error_type": type(exc).__name__,
+                    "error_class": error_class,
                 },
             )
             obs.incr(conn, "steps.failed")
-            if attempt < max_attempts and spec.idempotent:
-                time.sleep(min(0.05 * attempt, 0.2))
+            wait_hint = breakers.retry_after(exc)
+            breakers.record_failure(
+                conn,
+                breaker_key,
+                error_class,
+                retry_after_seconds=wait_hint,
+                owner=probe_owner,
+            )
+            retryable = error_class == breakers.RETRYABLE or (
+                error_class == breakers.UNCERTAIN and spec.idempotent
+            )
+            if attempt < max_attempts and spec.idempotent and retryable:
+                obs.incr(conn, "retry.attempts.{}".format(error_class))
+                time.sleep(_retry_delay(attempt, wait_hint))
                 continue
             if not spec.idempotent:
                 conn.execute(
@@ -687,6 +797,7 @@ def _execute_step(
         conn.commit()
         append_step(conn, run["id"], "executed" if single else "step.succeeded", payload)
         obs.incr(conn, "steps.succeeded")
+        breakers.record_success(conn, breaker_key, owner=probe_owner)
         return
     if last_error:
         raise last_error

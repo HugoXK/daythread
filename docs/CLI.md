@@ -100,6 +100,55 @@ gap, or a database that is newer than the binary.
 
 Policy: never edit, reorder, or reformat a released migration. Add a new one.
 
+## Circuit breakers
+
+```bash
+dt breaker list [--json]   # key, state, failures, next probe time
+dt breaker reset <key>     # close one breaker after reviewing the failure
+```
+
+`runtime._execute_step` consults a persisted per-tool breaker before every
+attempt. State lives in `circuit_breakers` (migration v10, with the probe-lease
+columns added in v11 so a database migrated at v10 upgrades in place) so an
+open breaker survives a restart; a key is the tool's own id, or
+`connector.action` for `connector.call` after the connector id is registered and
+the action is in its allowlist. Step args never name another tool's key, and
+`dt breaker list`/`dt audit` render a hostile key through `policy.field_name`
+so a control sequence prints escaped instead of reaching the terminal. States
+move `closed -> open -> half_open -> closed`:
+
+- **Error classes.** `retryable` (5xx, timeout, rate limit) may be retried and
+  may open a breaker; `non_retryable` (4xx validation, auth) is never retried and
+  never opens one, so a breaker cannot hide an auth failure; `uncertain` (network
+  reset after send) is never retried for a non-idempotent step. Every failed step
+  payload records `error_class`.
+- **Open.** After `runtime.breaker_threshold` (default 3) consecutive retryable
+  failures the breaker opens for `runtime.breaker_cooldown_seconds` (default 30,
+  capped by `runtime.breaker_max_cooldown_seconds`, default 900). A
+  `Retry-After` on the error extends the cooldown, never past the cap.
+- **Half-open.** The first call after the cooldown is the single probe; other
+  callers fail fast. The admission is one conditional `UPDATE` on the row, so
+  concurrent callers cannot both be admitted. The probe holds a lease
+  (`probe_deadline`, 300s) that the holder renews at a third of the lease while
+  its call is still running, and only the holder's token may renew or resolve
+  it, so a tool call that outlives the lease cannot be double-probed; a renewal
+  that misses a beat keeps the lease instead of yielding it, and a probe whose
+  process disappeared stops renewing and is reclaimable after the lease instead
+  of refusing the tool until an operator resets it. A
+  retryable probe failure reopens the breaker with a doubled cooldown, while a
+  non-retryable probe result (401/422) means the provider is answering: the
+  breaker closes and the real error surfaces.
+- **Backoff.** Retries use full jitter: `random() * min(cap, base * 2**n)` with
+  `base = 0.05s` and `cap = 2s`, so a retry storm cannot synchronise. A
+  `Retry-After` raises the in-process sleep only up to 5s; a longer outage is
+  carried by the persisted breaker instead of blocking the run for minutes.
+- **Audit and metrics.** Opening a breaker writes `breaker.opened`, a probe
+  increments `breaker.probes` (a reclaimed one `breaker.probes.reclaimed`),
+  retries increment `retry.attempts.<class>`, and `dt breaker reset` writes
+  `breaker.reset`. Reset is an in-process admin call, so `dt breaker reset` is
+  the supported path but not an enforced one; breaker rows are not writable by
+  tools.
+
 ## Outbound network (egress guard)
 
 All HTTP(S) in Daythread goes through `daythread/net.py`; direct

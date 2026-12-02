@@ -39,7 +39,7 @@ class RegistryTest(unittest.TestCase):
     def test_registry_is_contiguous_and_ordered(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
-        self.assertEqual(migrations.LATEST_VERSION, 9)
+        self.assertEqual(migrations.LATEST_VERSION, 11)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)
@@ -155,7 +155,7 @@ class EngineTest(unittest.TestCase):
             migrations.migrate(self.conn)
 
     def test_failed_migration_rolls_back_only_itself(self):
-        bad = migrations.Migration(10, "explode", _explode)
+        bad = migrations.Migration(12, "explode", _explode)
         with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS + (bad,)):
             with self.assertRaises(RuntimeError):
                 migrations.migrate(self.conn)
@@ -169,16 +169,16 @@ class EngineTest(unittest.TestCase):
         )
         self.assertIsNone(
             self.conn.execute(
-                "SELECT 1 FROM schema_migrations WHERE version = 10"
+                "SELECT 1 FROM schema_migrations WHERE version = 12"
             ).fetchone()
         )
 
     def test_destructive_batch_snapshots_first(self):
         migrations.migrate(self.conn, target=4)
-        bad = migrations.Migration(10, "drop cache", migrations._migrate_v5, destructive=True)
+        bad = migrations.Migration(12, "drop cache", migrations._migrate_v5, destructive=True)
         with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS + (bad,)):
             migrations.migrate(self.conn)
-        backups = list((self.home / "backups").glob("pre-migrate-v4-to-v10-*.db"))
+        backups = list((self.home / "backups").glob("pre-migrate-v4-to-v12-*.db"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
 
@@ -192,7 +192,7 @@ class EngineTest(unittest.TestCase):
 
     def test_concurrent_migrators_apply_once(self):
         migrations.migrate(self.conn)
-        slow = migrations.Migration(10, "slow", _slow_create)
+        slow = migrations.Migration(12, "slow", _slow_create)
         errors = []
         results = []
         barrier = threading.Barrier(2)
@@ -217,9 +217,9 @@ class EngineTest(unittest.TestCase):
             for thread in threads:
                 thread.join(timeout=10)
         self.assertEqual(errors, [])
-        self.assertEqual(results, [10, 10])
+        self.assertEqual(results, [12, 12])
         count = self.conn.execute(
-            "SELECT COUNT(*) FROM schema_migrations WHERE version = 10"
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 12"
         ).fetchone()[0]
         self.assertEqual(count, 1)
 
@@ -264,7 +264,8 @@ class ReviewFixTest(unittest.TestCase):
     def test_version_nine_ships_with_its_consumer(self):
         # v9 was dropped while #129 was closed and nothing read the table; the
         # version is born in the commit that adds a consumer (see c1bf684).
-        self.assertEqual(migrations.LATEST_VERSION, 9)
+        # `>=` is deliberate: later migrations must not force an edit here.
+        self.assertGreaterEqual(migrations.LATEST_VERSION, 9)
         self.assertIn(9, [item.version for item in migrations.MIGRATIONS])
         migrations.migrate(self.conn, snapshot=False)
         row = self.conn.execute(

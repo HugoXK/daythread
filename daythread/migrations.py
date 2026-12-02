@@ -1211,6 +1211,34 @@ def _migrate_v9(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v10(conn: sqlite3.Connection) -> None:
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS circuit_breakers (
+            key           TEXT PRIMARY KEY,
+            state         TEXT NOT NULL DEFAULT 'closed'
+                          CHECK (state IN ('closed', 'open', 'half_open')),
+            failures      INTEGER NOT NULL DEFAULT 0,
+            opened_at     TEXT,
+            next_probe_at TEXT,
+            updated_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_circuit_breakers_state
+            ON circuit_breakers(state);
+        """,
+    )
+
+
+def _migrate_v11(conn: sqlite3.Connection) -> None:
+    # v10 shipped (#62, 4f9dbb9c) before the probe lease existed, and its
+    # source is hashed in schema_migrations.  The lease columns therefore get
+    # their own version: editing v10 in place would leave every database that
+    # already applied it without the columns.
+    _add_column(conn, "circuit_breakers", "probe_deadline", "TEXT")
+    _add_column(conn, "circuit_breakers", "probe_owner", "TEXT")
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1230,6 +1258,8 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(7, "connector state", _migrate_v7),
     Migration(8, "run taint", _migrate_v8),
     Migration(9, "webhook subscriptions", _migrate_v9),
+    Migration(10, "circuit breaker state", _migrate_v10),
+    Migration(11, "circuit breaker probe lease", _migrate_v11),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
