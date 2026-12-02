@@ -3,6 +3,9 @@ name: ci
 on:
   push:
   pull_request:
+    # edited/labeled: a body fixed after a red run, or a late risk:T3
+    # label, must re-run the security-review job.
+    types: [opened, synchronize, reopened, edited, labeled]
 
 jobs:
   test:
@@ -83,9 +86,35 @@ jobs:
           binary=$(ls desktop-tauri/src-tauri/binaries/dt-*)
           "$binary" --version
 
+  security-review:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Checklist meta-tests
+        run: python -m unittest tests.test_check_security_review
+      - name: Security checklist
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr.md"
+          # --no-renames: a rename must list old and new path, so moving a
+          # critical file out of its name cannot skip the checklist.
+          git diff --no-renames --name-only "origin/${{ github.base_ref }}...HEAD" > "$RUNNER_TEMP/files.txt"
+          python scripts/check_security_review.py \
+            --body-file "$RUNNER_TEMP/pr.md" \
+            --files-file "$RUNNER_TEMP/files.txt" \
+            --labels "$PR_LABELS"
+
   ci-ok:
     name: ci-ok
-    needs: [test, docker-sandbox, bwrap-sandbox, sidecar]
+    needs: [test, docker-sandbox, bwrap-sandbox, sidecar, security-review]
     runs-on: ubuntu-22.04
     steps:
       - run: echo "all ci checks passed"
