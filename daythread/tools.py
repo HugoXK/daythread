@@ -491,6 +491,34 @@ def brief_generate(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     )
 
 
+def proactivity_report(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    from . import proactivity
+
+    report = proactivity.weekly_report(
+        ctx.conn,
+        week=str(args.get("week", "current")),
+        timezone_name=str(args.get("timezone", "UTC")),
+        home=ctx.home,
+        deliver=False,
+        persist=False,
+    )
+    return ToolResult(
+        summary="proactivity report {}-{}".format(
+            report["week_start"], report["week_end"]
+        ),
+        data={"report": report},
+    )
+
+
+def commitment_list(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    from . import commitments
+
+    items = commitments.list_commitments(ctx.conn, status=args.get("status"))
+    return ToolResult(
+        summary="{} commitment(s)".format(len(items)), data={"commitments": items}
+    )
+
+
 def connector_sync(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     from . import connectors
 
@@ -675,6 +703,20 @@ TOOLS: Dict[str, ToolSpec] = {
     "memory.lifecycle": ToolSpec("memory.lifecycle", "read", "Read lifecycle stats or one fact's decay score.", memory_lifecycle, "memory.read"),
     "memory.conflicts": ToolSpec("memory.conflicts", "read", "List open conflict clusters.", memory_conflicts, "memory.read"),
     "brief.generate": ToolSpec("brief.generate", "read", "Generate a morning or evening brief.", brief_generate, "brief.read"),
+    "proactivity.report": ToolSpec(
+        "proactivity.report",
+        "read",
+        "Build the weekly proactivity transparency report.",
+        proactivity_report,
+        "proactivity.read",
+    ),
+    "commitment.list": ToolSpec(
+        "commitment.list",
+        "read",
+        "List tracked commitments.",
+        commitment_list,
+        "commitments.read",
+    ),
     "connector.sync": ToolSpec("connector.sync", "write", "Sync a connected connector into local state.", connector_sync, "connectors.sync", isolated=True),
     "connector.call": ToolSpec(
         "connector.call",

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Commitment completion (#255 follow-up): `complete(..., source="user")` and
+  `dt commitment done --source user` are accepted instead of rejected, while
+  `local` remains a compatibility alias. The due scan queues its candidates in
+  one batch, so 1,000 commitments stay within the scan budget. A reproducible
+  `scripts/evaluate_proactivity.py` and three bench scenarios cover the #101/
+  #102/#103 paths; no baseline file changes.
 - Run leases are fenced (#63): migration v12 adds `runs.fencing_token`
   (monotonic, incremented on every claim), `runs.recovered`, and an index on
   `(state, lease_until)`. Every ledger and idempotency write is conditional on

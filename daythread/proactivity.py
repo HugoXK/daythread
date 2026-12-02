@@ -228,6 +228,8 @@ def add_candidate(
     actionability: float = 0.5,
     novelty: float = 0.5,
     now: Optional[datetime] = None,
+    commit: bool = True,
+    check_existing: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Public candidate insertion used by other proactive features.
 
@@ -245,6 +247,8 @@ def add_candidate(
         actionability=actionability,
         novelty=novelty,
         now=moment,
+        commit=commit,
+        check_existing=check_existing,
     )
     if item:
         return item
@@ -262,6 +266,90 @@ def add_candidate(
     existing = row_to_dict(row)
     existing["body"] = json_load(existing["body"])
     return existing
+
+
+def add_candidates(
+    conn: sqlite3.Connection,
+    entries: List[Dict[str, Any]],
+    now: Optional[datetime] = None,
+    commit: bool = True,
+) -> List[Dict[str, Any]]:
+    """Insert a batch of candidates with one statement and one commit.
+
+    Used by the due-commitment scan: a thousand due items must not cost a
+    thousand fsyncs. Idempotency is checked per (kind, title, day) in one
+    query, exactly like :func:`add_candidate`.
+    """
+    moment = _now(now)
+    day = moment.date().isoformat()
+    existing = {
+        row["title"]
+        for row in conn.execute(
+            """
+            SELECT title FROM candidates
+            WHERE date(created_at) = ?
+              AND status IN ('new', 'delivered', 'accepted')
+            """,
+            (day,),
+        ).fetchall()
+    }
+    created: List[Dict[str, Any]] = []
+    rows = []
+    for entry in entries:
+        title = entry["title"]
+        if title in existing:
+            continue
+        urgency = float(entry.get("urgency", 0.5))
+        actionability = float(entry.get("actionability", 0.5))
+        novelty = float(entry.get("novelty", 0.5))
+        relevance = float(entry.get("relevance", 0.5))
+        score = round(
+            0.35 * relevance
+            + 0.30 * urgency
+            + 0.20 * actionability
+            + 0.15 * novelty,
+            3,
+        )
+        candidate = {
+            "id": uuid4().hex,
+            "kind": entry["kind"],
+            "title": title,
+            "body": entry["body"],
+            "score": score,
+            "urgency": urgency,
+            "actionability": actionability,
+            "novelty": novelty,
+            "status": "new",
+            "created_at": moment.isoformat(),
+        }
+        rows.append(
+            (
+                candidate["id"],
+                candidate["body"].get("signal_id"),
+                candidate["kind"],
+                title,
+                canonical(candidate["body"]),
+                score,
+                urgency,
+                actionability,
+                novelty,
+                candidate["created_at"],
+            )
+        )
+        existing.add(title)
+        created.append(candidate)
+    if rows:
+        conn.executemany(
+            """
+            INSERT INTO candidates(id, signal_id, kind, title, body, score,
+                urgency, actionability, novelty, status, created_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+            """,
+            rows,
+        )
+    if commit and rows:
+        conn.commit()
+    return created
 
 
 def list_candidates(
@@ -361,19 +449,22 @@ def _candidate(
     actionability: float,
     novelty: float,
     now: datetime,
+    commit: bool = True,
+    check_existing: bool = True,
 ) -> Optional[Dict[str, Any]]:
     day = now.date().isoformat()
-    existing = conn.execute(
-        """
-        SELECT id FROM candidates
-        WHERE kind = ? AND title = ? AND date(created_at) = ?
-          AND status IN ('new', 'delivered', 'accepted')
-        LIMIT 1
-        """,
-        (kind, title, day),
-    ).fetchone()
-    if existing:
-        return None
+    if check_existing:
+        existing = conn.execute(
+            """
+            SELECT id FROM candidates
+            WHERE kind = ? AND title = ? AND date(created_at) = ?
+              AND status IN ('new', 'delivered', 'accepted')
+            LIMIT 1
+            """,
+            (kind, title, day),
+        ).fetchone()
+        if existing:
+            return None
     score = (
         0.35 * relevance
         + 0.30 * urgency
@@ -410,7 +501,8 @@ def _candidate(
             candidate["created_at"],
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return candidate
 
 

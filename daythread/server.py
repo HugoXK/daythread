@@ -746,7 +746,7 @@ def _make_handler(
                         conn,
                         commitment_id,
                         str(body.get("evidence", "")),
-                        source=str(body.get("source", "local")),
+                        source=str(body.get("source", "user")),
                     )
                 if action == "followup":
                     return 201, commitments.propose_followup(

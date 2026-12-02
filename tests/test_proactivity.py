@@ -461,6 +461,21 @@ class CommitmentTest(unittest.TestCase):
             self.conn.execute("SELECT COUNT(*) FROM commitments").fetchone()[0], 1
         )
 
+    def test_user_source_completion_is_accepted(self):
+        from daythread import commitments
+
+        commitment = self._proposal()
+        commitments.confirm(self.conn, commitment["id"], now=self.now)
+        done = commitments.complete(
+            self.conn,
+            commitment["id"],
+            evidence_id="event-user",
+            now=self.now,
+            source="user",
+        )
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["completed_source"], "user")
+
     def test_connector_completion_requires_review(self):
         from daythread import commitments
 

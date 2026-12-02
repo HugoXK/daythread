@@ -534,9 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commitment_done.add_argument("id")
     commitment_done.add_argument("--evidence", required=True)
-    commitment_done.add_argument(
-        "--source", choices=("local", "connector", "system"), default="local"
-    )
+    commitment_done.add_argument("--source", choices=("user", "connector"), default="user")
     commitment_followup = commitment_sub.add_parser("followup", help="propose a follow-up send")
     commitment_followup.add_argument("id")
 

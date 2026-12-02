@@ -55,9 +55,9 @@ written.
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |
 | GET/POST | `/v1/proactivity/report` | weekly transparency report (`week`, `timezone`, `deliver`) |
-| GET/POST | `/v1/commitments` | list/propose commitments |
+| GET/POST | `/v1/commitments` | list/propose commitments (`sensitivity` on create) |
 | GET | `/v1/commitments/{id}` | one commitment |
-| POST | `/v1/commitments/{id}/confirm\|snooze\|drop\|complete\|followup` | commitment actions |
+| POST | `/v1/commitments/{id}/confirm\|snooze\|drop\|complete\|followup` | commitment actions (`source` on complete) |
 | GET | `/v1/connectors` | connector status |
 | POST | `/v1/connectors/{id}/sync` | sync |
 | POST | `/v1/connectors/{id}/actions/{action}` | propose a write action |

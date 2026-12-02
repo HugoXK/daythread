@@ -283,7 +283,7 @@ def complete(
     commitment_id: str,
     evidence_id: str,
     now: Optional[datetime] = None,
-    source: str = "local",
+    source: str = "user",
 ) -> Dict[str, Any]:
     """Complete with evidence; a conflicting later claim needs review.
 
@@ -293,8 +293,10 @@ def complete(
     """
     if not str(evidence_id or "").strip():
         raise ValidationError("completion requires evidence")
-    if source not in ("local", "connector", "system"):
-        raise ValidationError("completion source must be local, connector, or system")
+    if source == "local":
+        source = "user"
+    if source not in ("user", "connector", "system"):
+        raise ValidationError("completion source must be user, connector, or system")
     item = _get(conn, commitment_id)
     if item["status"] == "dropped":
         raise ValidationError("a dropped commitment cannot be completed")
@@ -357,40 +359,75 @@ def scan_due(
 
     due_rows = []
     for row in rows:
-        item = _row(row)
-        if item.get("sensitivity") in ("secret", "health"):
+        # The scan only needs the due fields; skip JSON decoding of the
+        # reminder policy for every active commitment.
+        if row["sensitivity"] in ("secret", "health"):
             continue
-        due = _parse_due(item["due_at"])
-        if due is None or not _reached(due, item["due_at"], moment):
+        due = _parse_due(row["due_at"])
+        if due is None or not _reached(due, row["due_at"], moment):
             continue
-        due_rows.append((due, item))
+        due_rows.append((due, row))
     due_rows.sort(key=lambda pair: pair[0])
-
+    existing_titles = {
+        row["title"]
+        for row in conn.execute(
+            """
+            SELECT title FROM candidates
+            WHERE kind IN ('commitment_due', 'commitment_followup')
+              AND date(created_at) = ?
+              AND status IN ('new', 'delivered', 'accepted')
+            """,
+            (moment.date().isoformat(),),
+        ).fetchall()
+    }
+    created_existing: List[str] = []
+    entries = []
     for due, item in due_rows:
         kind = "commitment_due"
         title = "Commitment due: {}".format(item["description"])
         if due.date() < moment.date():
             kind = "commitment_followup"
             title = "Commitment follow-up: {}".format(item["description"])
-        candidate = proactivity.add_candidate(
-            conn,
-            kind=kind,
-            title=title,
-            body={
-                "commitment_id": item["id"],
-                "due_at": item["due_at"],
-                "counterparty": item.get("counterparty"),
-            },
-            relevance=0.9,
-            urgency=0.9 if kind == "commitment_due" else 0.6,
-            actionability=0.7,
-            novelty=0.5,
-            now=moment,
+        if title in existing_titles:
+            created_existing.append(title)
+            continue
+        entries.append(
+            {
+                "kind": kind,
+                "title": title,
+                "body": {
+                    "commitment_id": item["id"],
+                    "due_at": item["due_at"],
+                    "counterparty": item["counterparty"],
+                },
+                "relevance": 0.9,
+                "urgency": 0.9 if kind == "commitment_due" else 0.6,
+                "actionability": 0.7,
+                "novelty": 0.5,
+            }
         )
-        if candidate:
+    created.extend(proactivity.add_candidates(conn, entries, now=moment))
+    if created_existing:
+        rows = {
+            row["title"]: row
+            for row in conn.execute(
+                """
+                SELECT * FROM candidates
+                WHERE kind IN ('commitment_due', 'commitment_followup')
+                  AND date(created_at) = ?
+                  AND status IN ('new', 'delivered', 'accepted')
+                """,
+                (moment.date().isoformat(),),
+            ).fetchall()
+        }
+        for title in created_existing:
+            row = rows.get(title)
+            if row is None:
+                continue
+            candidate = row_to_dict(row)
+            candidate["body"] = json_load(candidate.get("body"))
             created.append(candidate)
     return created
-
 
 def propose_followup(
     conn: sqlite3.Connection,
