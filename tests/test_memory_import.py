@@ -561,5 +561,79 @@ class MemoryImportTest(unittest.TestCase):
         self.assertEqual(memory.list_facts(self.conn)[0]["object"], "founder")
 
 
+    # -- re-import correctness (#76 review, second seat) --------------------
+    def test_credential_shapes_are_skipped_under_a_harmless_predicate(self):
+        self.write(
+            "ops.md",
+            "\n".join(
+                [
+                    "# Ops",
+                    "- deploy: AKIAIOSFODNN7EXAMPLE",
+                    "- aws: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                    "- region: us-east-1",
+                ]
+            ),
+        )
+        result = self.import_vault()
+        values = [fact["object"] for fact in memory.list_facts(self.conn)]
+        self.assertIn("us-east-1", values)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", values)
+        self.assertNotIn("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", values)
+        self.assertEqual(result["counts"]["skipped"], 2)
+        self.assertEqual(
+            sorted(item["line"] for item in result["warnings"]), [2, 3]
+        )
+
+    def test_reimport_keeps_a_user_confirmed_value_and_reports_it(self):
+        self.write("maya.md", "# Maya\n- role: co-founder\n")
+        self.import_vault()
+        fact = memory.list_facts(self.conn)[0]
+        edited = memory.edit_fact(self.conn, fact["id"], value="co-founder & CTO")
+        self.assertTrue(edited["metadata"]["user_confirmed"])
+
+        self.write("maya.md", "# Maya\n- role: CEO\n")
+        second = self.import_vault()
+        self.assertEqual(second["counts"]["conflicts"], 1)
+        self.assertEqual(
+            [item["status"] for item in second["items"]], ["conflict"]
+        )
+        kept = memory.list_facts(self.conn)[0]
+        self.assertEqual(kept["object"], "co-founder & CTO")
+        self.assertTrue(kept["metadata"]["user_confirmed"])
+        self.assertTrue(
+            any("user-confirmed" in item["warning"] for item in second["warnings"])
+        )
+
+    def test_reimport_does_not_resurrect_a_deleted_fact(self):
+        self.write("maya.md", "# Maya\n- role: co-founder\n")
+        self.import_vault()
+        fact = memory.list_facts(self.conn)[0]
+        memory.delete_fact(self.conn, fact["id"])
+
+        second = self.import_vault()
+        live = memory.list_facts(self.conn)
+        self.assertEqual(live, [])
+        self.assertIsNotNone(memory.get_fact(self.conn, fact["id"])["deleted_at"])
+        self.assertEqual(second["counts"]["skipped"], 1)
+        self.assertEqual(second["items"][0]["status"], "skipped")
+        self.assertIn("tombstone", second["items"][0]["reason"])
+
+    def test_taint_moves_only_toward_untrusted_on_reimport(self):
+        self.write("maya.md", "# Maya\n- role: co-founder\n")
+        self.import_vault(trusted=True)
+        fact = memory.list_facts(self.conn)[0]
+        self.assertEqual(fact["metadata"]["taint"], "trusted")
+
+        self.write("maya.md", "# Maya\n- role: founder\n")
+        self.import_vault(trusted=False)
+        updated = memory.list_facts(self.conn)[0]
+        self.assertEqual(updated["object"], "founder")
+        self.assertEqual(updated["metadata"]["taint"], "untrusted")
+
+        self.write("maya.md", "# Maya\n- role: CEO\n")
+        self.import_vault(trusted=True)
+        still = memory.list_facts(self.conn)[0]
+        self.assertEqual(still["metadata"]["taint"], "untrusted")
+
 if __name__ == "__main__":
     unittest.main()

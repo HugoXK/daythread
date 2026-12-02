@@ -118,7 +118,12 @@
   the review with CSRF protection. Resolution is transactional (ledger, history,
   audit, metrics) and sensitive variants stay redacted until explicitly
   included; a changed member set reopens a resolved cluster while deliberately
-  superseded members do not mark it stale.
+  superseded members do not mark it stale. Every variant carries its taint in
+  the text table, the JSON and `/ui/conflicts`; `archive-stale` holds back any
+  fact that belongs to an open conflict so the review cannot disappear without
+  a resolution; `time_range` fills only an empty `valid_to` and leaves an end
+  that is already set; and a second resolution keeps the earlier one under
+  `resolution.history` instead of overwriting it.
 - Markdown/Obsidian import (#76): migration v17 adds `import_runs`.
   `dt fact import <vault> --format markdown` parses YAML/TOML frontmatter,
   headings, bullets, wiki-links, tags and dates; every fact records
@@ -128,8 +133,14 @@
   and abort with `--strict`. Secret-looking bullets (`password: ...`,
   `api_key: ...`, inline assignments and private-key blocks) are never lifted
   into facts: they are counted, reported by path/line without their value, and
-  left in the note. Imported content is `untrusted` unless `--trusted` is
-  passed.
+  left in the note, and a credential shape (an AWS key id or secret, a GitHub,
+  Slack, Google or Stripe token, a JWT) is refused the same way even under an
+  innocuous predicate such as `deploy:` or `aws:`. Re-import also respects
+  tombstones (a deleted or superseded row is not resurrected at a new id),
+  never overwrites a value a person confirmed (it reports a conflict and a
+  warning instead), and keeps taint monotonic, so a trusted re-import cannot
+  wash an untrusted row clean. Imported content is `untrusted` unless
+  `--trusted` is passed.
 - Errors are now a contract (#124): every user-facing failure carries a stable
   `code`, a `category` (usage/auth/policy/budget/network/conflict/internal), a
   `retryable` flag, human `remediation`, a `docs_url` anchor and a random

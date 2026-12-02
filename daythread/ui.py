@@ -576,10 +576,12 @@ def conflicts_page(
             )
             variants.append(
                 "<tr><td><code>{fact}</code></td><td>{value}</td>"
-                "<td class=\"muted\">{period}</td><td>{source}</td></tr>".format(
+                "<td class=\"muted\">{period}</td><td class=\"muted\">{taint}</td>"
+                "<td>{source}</td></tr>".format(
                     fact=esc(variant.get("fact_id", "")[:12]),
                     value=esc(variant.get("object", "")),
                     period=esc(period),
+                    taint=esc(variant.get("taint") or "trusted"),
                     source=esc(
                         "{}:{}".format(
                             variant.get("source_path") or "?",
@@ -659,7 +661,8 @@ def conflicts_page(
             '<li class="card" data-cluster="{id}">'
             '<p class="muted">{type} · {subject} · {predicate} · {status}{restricted}</p>'
             '<table class="variants"><thead><tr><th>fact</th><th>value</th>'
-            "<th>valid</th><th>source</th></tr></thead><tbody>{rows}</tbody></table>"
+            "<th>valid</th><th>taint</th><th>source</th></tr></thead>"
+            "<tbody>{rows}</tbody></table>"
             '<pre class="diff">{diff}</pre>'
             '<p class="muted">Advisory only: nothing changes until you choose.</p>'
             '<div>{suggestions}</div>'

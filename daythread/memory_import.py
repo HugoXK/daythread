@@ -42,11 +42,32 @@ SECRET_PREDICATES = {
     "credentials",
     "ssh_key",
     "bearer",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "deploy_key",
+    "signing_key",
+    "encryption_key",
 }
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 SECRET_INLINE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|secret|token|api[_ -]?key|"
     r"access[_ -]?key|private[_ -]?key|credential)s?\b\s*(?:[:=]|\bis\b)\s*\S+"
+)
+# A keyword is not enough: ``- deploy: AKIA…`` and ``- aws: wJalr…`` carry a
+# credential with no secret-looking predicate at all. These are shapes, so the
+# value itself is the evidence, and the predicate plays no part.
+CREDENTIAL_SHAPE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b"          # AWS key id
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"          # GitHub token
+    r"|\bgithub_pat_[A-Za-z0-9_]{40,}\b"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"                       # Slack token
+    r"|\bAIza[0-9A-Za-z\-_]{35}\b"                             # Google API key
+    r"|\bsk-[A-Za-z0-9]{20,}\b"                                # OpenAI-style
+    r"|\b(?:sk|rk)_live_[A-Za-z0-9]{10,}\b"                    # Stripe live key
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"  # JWT
+    r"|\b(?=[A-Za-z0-9/+=]{40}\b)[A-Za-z0-9/+=]*[/+][A-Za-z0-9/+=]*\b"  # AWS secret
+    r")"
 )
 
 FRONTMATTER_KEYS = {
@@ -79,6 +100,13 @@ class MarkdownParseError(ValueError):
 def _slug(text: str) -> str:
     value = re.sub(r"[^a-z0-9]+", "-", str(text).strip().casefold()).strip("-")
     return value[:120] or "note"
+
+
+def _merge_taint(old: Any, new: Any) -> str:
+    """Taint only ever moves toward ``untrusted``."""
+    if old == "untrusted" or new == "untrusted":
+        return "untrusted"
+    return "trusted"
 
 
 def _normalize(text: Any) -> str:
@@ -365,6 +393,7 @@ def _parse_file(
         if (
             probe_predicate.replace("-", "_") in SECRET_PREDICATES
             or PRIVATE_KEY.search(raw_content)
+            or CREDENTIAL_SHAPE.search(raw_content)
             or SECRET_INLINE.search(raw_content)
         ):
             secret_indent = indent
@@ -575,10 +604,13 @@ def import_markdown(
             }
         )
 
+    # Tombstones participate: a deleted or superseded row still owns its value
+    # and its note line, so a re-import must see it and keep it dead instead of
+    # minting a fresh live fact at a new id.
     existing = memory.list_facts(
         conn,
-        include_deleted=False,
-        include_superseded=False,
+        include_deleted=True,
+        include_superseded=True,
         include_sensitive=True,
         include_archived=True,
     )
@@ -641,6 +673,47 @@ def import_markdown(
             candidate["line"],
         )
         location = by_location.get(location_key)
+        if duplicate is not None and duplicate.get("deleted_at"):
+            counts["skipped"] += 1
+            items.append(
+                {**candidate, "status": "skipped", "reason": "deleted; tombstone kept"}
+            )
+            continue
+        if location is not None and location.get("deleted_at"):
+            counts["skipped"] += 1
+            items.append(
+                {**candidate, "status": "skipped", "reason": "deleted; tombstone kept"}
+            )
+            continue
+        if location is not None and location.get("superseded_by"):
+            counts["skipped"] += 1
+            items.append(
+                {**candidate, "status": "skipped", "reason": "superseded; history kept"}
+            )
+            continue
+        if (
+            location is not None
+            and (location.get("metadata") or {}).get("user_confirmed")
+            and _normalize(location["object"]) != _normalize(candidate["value"])
+        ):
+            # This value was chosen by a person, not by an import: report the
+            # difference and leave the confirmed value untouched.
+            counts["conflicts"] += 1
+            items.append(
+                {
+                    **candidate,
+                    "status": "conflict",
+                    "reason": "user-confirmed value kept",
+                }
+            )
+            warnings.append(
+                {
+                    "path": candidate["path"],
+                    "line": candidate["line"],
+                    "warning": "user-confirmed value kept; the import differs",
+                }
+            )
+            continue
         if duplicate is None and location is not None:
             # The same note line now carries a different value: keep one fact,
             # append provenance, and update its content rather than creating a
@@ -659,6 +732,11 @@ def import_markdown(
                 old_metadata["evidence"] = evidence + metadata["evidence"]
                 old_metadata["source_path"] = candidate["path"]
                 old_metadata["line"] = candidate["line"]
+                # Taint is monotonic: an untrusted import cannot wash a row
+                # clean, and a trusted one cannot launder an untrusted row.
+                old_metadata["taint"] = _merge_taint(
+                    old_metadata.get("taint"), metadata["taint"]
+                )
                 updated = memory.edit_fact(
                     conn,
                     location["id"],
@@ -667,6 +745,8 @@ def import_markdown(
                     tags=candidate["tags"],
                     sensitivity=candidate["sensitivity"],
                     metadata=old_metadata,
+                    taint=old_metadata["taint"],
+                    confirmed=False,
                 )
                 by_location[location_key] = updated
                 siblings = by_predicate.get(base_key, [])
@@ -682,7 +762,13 @@ def import_markdown(
                     confidence=candidate["confidence"],
                     tags=list(candidate["tags"]),
                     sensitivity=candidate["sensitivity"],
-                    metadata=metadata,
+                    metadata=dict(
+                        metadata,
+                        taint=_merge_taint(
+                            (location.get("metadata") or {}).get("taint"),
+                            metadata["taint"],
+                        ),
+                    ),
                 )
                 by_location[location_key] = location
             index.pop(old_key, None)
@@ -712,11 +798,24 @@ def import_markdown(
                 updated_metadata["evidence"] = merged
                 updated_metadata["source_path"] = candidate["path"]
                 updated_metadata["line"] = candidate["line"]
-                memory.edit_fact(conn, duplicate["id"], metadata=updated_metadata)
+                updated_metadata["taint"] = _merge_taint(
+                    updated_metadata.get("taint"), metadata["taint"]
+                )
+                memory.edit_fact(
+                    conn,
+                    duplicate["id"],
+                    metadata=updated_metadata,
+                    taint=updated_metadata["taint"],
+                    confirmed=False,
+                )
                 duplicate["metadata"] = updated_metadata
             continue
 
-        siblings = by_predicate.get(base_key, [])
+        siblings = [
+            fact
+            for fact in by_predicate.get(base_key, [])
+            if not fact.get("deleted_at") and not fact.get("superseded_by")
+        ]
         conflict = any(
             _normalize(fact["object"]) != key[3] for fact in siblings
         )

@@ -343,14 +343,26 @@ Archive never deletes: archived facts stay exportable and are returned by
 excluded by default. DSAR export/forget still covers archived facts. Conflict
 clusters are derived from active facts; every suggestion is advisory and
 nothing changes until `resolve` is called. Resolution is transactional and
-records the ledger event, fact history, audit row and `resolution.member_ids`.
+records the ledger event, fact history, audit row and `resolution.member_ids`;
+a cluster resolved a second time keeps the earlier decision under
+`resolution.history`, so nothing is overwritten. Each variant shows its taint
+in the text table (`taint untrusted`), the JSON and `/ui/conflicts`, and
+`archive-stale` never archives a row that belongs to an open conflict — the
+cluster stays reviewable instead of disappearing. `time_range` fills only a
+`valid_to` that is empty; an end that is already set is left alone.
 Imported Markdown is `untrusted` by default (pass `--trusted` to mark a vault
 trusted); re-import skips identical evidence and appends new evidence instead
-of creating a duplicate fact. Bullets that look like credentials (for example
-`password: ...`, `api_key: ...`, inline `password = ...`, or a private-key
-block) are never extracted: they are counted, reported by path and line without
-the value, and left in the note. `--strict` therefore still succeeds for a
-vault that merely contains such a bullet.
+of creating a duplicate fact, keeps a deleted or superseded row dead rather
+than resurrecting it at a new id, and refuses to overwrite a value a person
+confirmed: it reports a conflict item and a warning and leaves the confirmed
+value in place. Taint only moves toward `untrusted`, so a re-import cannot wash
+a row clean. Bullets that look like credentials (for example `password: ...`,
+`api_key: ...`, inline `password = ...`, a private-key block, or a credential
+shape such as an AWS key id or secret, a GitHub, Slack, Google or Stripe token,
+or a JWT, even under a harmless predicate like `deploy:` or `aws:`) are never
+extracted: they are counted, reported by path and line without the value, and
+left in the note. `--strict` therefore still succeeds for a vault that merely
+contains such a bullet.
 
 ## Plans, runs, approvals
 

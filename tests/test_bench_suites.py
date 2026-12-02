@@ -44,7 +44,7 @@ class SuiteSetTest(unittest.TestCase):
         scenarios = bench.load_scenarios("all")
         self.assertEqual({item["suite"] for item in scenarios}, set(bench.SUITES))
         self.assertEqual([item["name"] for item in scenarios],
-                         ["memory-smoke", "retrieval_recall", "runtime_writes",
+                         ["memory-conflicts", "memory-smoke", "retrieval_recall", "runtime_writes",
                           "proactivity_signals", "safety_path_escape", "safety-smoke",
                           "sync_mock_gmail", "connectors_external_approval",
                           "brief_morning"])

@@ -1,0 +1,44 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "memory-conflicts",
+  "suite": "memory",
+  "description": "Remember two different values for one predicate, then read one back: the conflict path through the tools.",
+  "seed": {
+    "facts": [],
+    "tasks": [],
+    "calendar": []
+  },
+  "steps": [
+    {
+      "tool": "memory.remember",
+      "args": {
+        "subject_type": "person",
+        "subject_id": "maya",
+        "predicate": "role",
+        "value": "designer"
+      }
+    },
+    {
+      "tool": "memory.remember",
+      "args": {
+        "subject_type": "person",
+        "subject_id": "maya",
+        "predicate": "role",
+        "value": "engineer"
+      }
+    },
+    {
+      "tool": "memory.search",
+      "args": {
+        "query": "engineer"
+      }
+    }
+  ],
+  "expect": {
+    "run_states": [
+      "completed",
+      "completed",
+      "completed"
+    ]
+  }
+}

@@ -17,6 +17,7 @@ from .ledger import append_event
 
 SUBJECT_TYPES = ("self", "person", "project", "org", "routine", "goal")
 SENSITIVITIES = ("normal", "pii", "health", "secret")
+TAINTS = ("trusted", "untrusted")
 
 # Lifecycle settings (#74). Every read goes through ``_setting_float`` so a
 # misconfigured value is clamped, never applied verbatim.
@@ -349,12 +350,34 @@ def edit_fact(
     tags: Optional[List[str]] = None,
     sensitivity: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    taint: Optional[str] = None,
+    confirmed: bool = True,
 ) -> Dict[str, Any]:
+    """Edit a fact in place.
+
+    ``confirmed`` stamps ``metadata.user_confirmed``: the surfaces that carry a
+    person's decision (CLI, API, UI) keep the default, while the importer passes
+    ``confirmed=False`` so a re-import can tell an imported value from a value
+    someone deliberately chose. ``taint`` can only move toward ``untrusted``;
+    the importer uses it so an untrusted source cannot launder itself through an
+    edit of a trusted row.
+    """
     before = get_fact(conn, fact_id)
     if before["deleted_at"]:
         raise ValueError("cannot edit a deleted fact")
     if sensitivity is not None and sensitivity not in SENSITIVITIES:
         raise ValueError("sensitivity must be one of {}".format(", ".join(SENSITIVITIES)))
+    if taint is not None and taint not in TAINTS:
+        raise ValueError("taint must be one of {}".format(", ".join(TAINTS)))
+    if confirmed:
+        metadata = dict(metadata) if metadata is not None else dict(before.get("metadata") or {})
+        metadata["user_confirmed"] = {"at": utc_now(), "via": "edit"}
+    if taint is not None and (before.get("metadata") or {}).get("taint") == "untrusted":
+        # Monotonic: an edit cannot turn an untrusted row trusted again.
+        taint = "untrusted"
+    if taint is not None:
+        metadata = dict(metadata) if metadata is not None else dict(before.get("metadata") or {})
+        metadata["taint"] = taint
 
     updates = []
     params: List[Any] = []
@@ -673,6 +696,30 @@ def decay(
     return updated
 
 
+def _open_conflict_fact_ids(conn: sqlite3.Connection) -> set:
+    """Facts that currently belong to an open conflict.
+
+    A cluster is derived from the active rows, so archiving one member of a
+    two-member conflict would make the cluster disappear without a
+    ``conflict.resolved`` record. The archiver refuses those rows instead.
+    """
+    rows = conn.execute(
+        "SELECT * FROM facts WHERE deleted_at IS NULL AND superseded_by IS NULL "
+        "AND archived_at IS NULL"
+    ).fetchall()
+    groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    for row in rows:
+        fact = _row_to_fact(row)
+        key = (fact["subject_type"], fact["subject_id"], fact["predicate"])
+        groups.setdefault(key, []).append(fact)
+    blocked: set = set()
+    for facts in groups.values():
+        for component in _overlap_components(facts):
+            if len({canonical(fact["object"]) for fact in component}) >= 2:
+                blocked.update(fact["id"] for fact in component)
+    return blocked
+
+
 def archive_stale(
     conn: sqlite3.Connection,
     score_threshold: Optional[float] = None,
@@ -719,9 +766,15 @@ def archive_stale(
         (threshold,),
     ).fetchall()
     archived = 0
+    held = 0
+    blocked = _open_conflict_fact_ids(conn)
     stamp = moment.replace(microsecond=0).isoformat()
     for row in candidates:
         fact = _row_to_fact(row)
+        if fact["id"] in blocked:
+            # Keep an open conflict reviewable instead of archiving one side.
+            held += 1
+            continue
         age = _age_days(_decay_anchor(fact), moment)
         if age is None or age < min_age:
             continue
@@ -746,7 +799,12 @@ def archive_stale(
             conn,
             "memory.archived",
             actor="scheduler",
-            detail={"count": archived, "threshold": threshold, "min_age_days": min_age},
+            detail={
+                "count": archived,
+                "threshold": threshold,
+                "min_age_days": min_age,
+                "held_for_conflict": held,
+            },
         )
         obs.set_metric(conn, "memory.archived", float(lifecycle_stats(conn)["archived"]))
     return archived
@@ -989,12 +1047,14 @@ def _diff_lines(members: Sequence[Dict[str, Any]]) -> List[str]:
         if location and source["line"]:
             location = "{}:{}".format(location, source["line"])
         suffix = "  [{}]".format(location) if location else ""
+        taint = "untrusted" if (fact.get("metadata") or {}).get("taint") == "untrusted" else "trusted"
         lines.append(
-            "- object: {}  (fact {}, confidence {:.2f}, {}){}".format(
+            "- object: {}  (fact {}, confidence {:.2f}, {}, taint {}){}".format(
                 canonical(fact["object"]),
                 fact["id"][:8],
                 fact["confidence"],
                 fact["updated_at"],
+                taint,
                 suffix,
             )
         )
@@ -1434,6 +1494,11 @@ def resolve_conflict(
                     if position + 1 < len(ordered)
                     else None
                 )
+                if fact["valid_to"]:
+                    # An interval that already ends somewhere is a fact about
+                    # this row, not a gap: only fill the empty ones.
+                    boundaries[fact["id"]] = fact["valid_to"]
+                    continue
                 boundaries[fact["id"]] = boundary
                 before = dict(fact)
                 conn.execute(
@@ -1461,6 +1526,19 @@ def resolve_conflict(
             resolution["superseded_ids"] = superseded
         resolution["member_state"] = _member_state(conn, resolution["member_ids"])
         existing = _stored_resolution(conn, cluster_id)
+        if existing is not None and existing.get("resolution"):
+            prior = existing["resolution"]
+            # A second resolution must not erase the first: keep every earlier
+            # decision in the same record, oldest first.
+            history = list(prior.get("history") or [])
+            history.append(
+                {
+                    key: value
+                    for key, value in prior.items()
+                    if key != "history"
+                }
+            )
+            resolution["history"] = history
         created_at = existing["created_at"] if existing is not None else stamp
         conn.execute(
             """

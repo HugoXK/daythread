@@ -265,5 +265,18 @@ class MemoryCliTest(unittest.TestCase):
         return connect(self.db)
 
 
+    def test_conflicts_text_output_shows_variant_taint(self):
+        self.add_json("timezone", "Asia/Shanghai")
+        second = self.add_json("timezone", "Europe/Berlin")
+        conn = connect(self.db)
+        try:
+            memory.edit_fact(conn, second["id"], taint="untrusted")
+        finally:
+            conn.close()
+        code, out, err = self.cli("fact", "conflicts")
+        self.assertEqual(code, 0, err)
+        self.assertIn("taint untrusted", out)
+        self.assertIn("taint trusted", out)
+
 if __name__ == "__main__":
     unittest.main()
