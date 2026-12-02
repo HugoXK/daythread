@@ -22,6 +22,10 @@ from .ledger import append_step, get_steps, verify_run
 from .tools import ToolContext, ToolResult, apply_undo, get_tool
 
 RISK_ORDER = planner.RISK_ORDER
+# A provider-supplied Retry-After is honoured only up to this many seconds
+# in-process; longer outages are carried by the persisted breaker instead of
+# blocking the run for minutes.
+RETRY_SLEEP_CEILING_SECONDS = 5.0
 FINAL_STATES = ("completed", "failed", "rejected", "denied", "undone", "cancelled", "undo_failed")
 
 
@@ -568,6 +572,19 @@ def execute_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, 
     return get_run(conn, run_id)
 
 
+def _retry_delay(attempt: int, wait_hint: Optional[float]) -> float:
+    """In-process retry sleep: full-jitter backoff, bounded by the hint cap.
+
+    A provider's ``Retry-After`` must not block the run for minutes - the
+    persisted breaker already carries a long outage - and an explicit ``0`` is a
+    value, not "no hint".
+    """
+    delay = breakers.backoff_delay(attempt)
+    if wait_hint is not None:
+        delay = min(max(delay, wait_hint), RETRY_SLEEP_CEILING_SECONDS)
+    return delay
+
+
 def _execute_step(
     conn: sqlite3.Connection,
     home: Path,
@@ -617,6 +634,9 @@ def _execute_step(
         try:
             breakers.allow(conn, breaker_key)
         except breakers.BreakerOpenError as exc:
+            underlying = None if last_error is None else "{}: {}".format(
+                type(last_error).__name__, last_error
+            )
             append_step(
                 conn,
                 run["id"],
@@ -628,10 +648,17 @@ def _execute_step(
                     "error": str(exc),
                     "error_type": type(exc).__name__,
                     "error_class": breakers.NON_RETRYABLE,
+                    "underlying_error": underlying,
                 },
             )
             obs.incr(conn, "steps.failed")
-            raise
+            if underlying is None:
+                raise
+            # Keep the real tool error visible in run["error"]: the breaker
+            # opening mid-step must not replace it with a 503.
+            raise breakers.BreakerOpenError(
+                breaker_key, exc.next_probe_at, underlying=underlying
+            ) from last_error
         append_step(
             conn,
             run["id"],
@@ -682,11 +709,8 @@ def _execute_step(
                 error_class == breakers.UNCERTAIN and spec.idempotent
             )
             if attempt < max_attempts and spec.idempotent and retryable:
-                delay = breakers.backoff_delay(attempt)
-                if wait_hint:
-                    delay = min(max(delay, wait_hint), breakers.max_cooldown_seconds(conn))
                 obs.incr(conn, "retry.attempts.{}".format(error_class))
-                time.sleep(delay)
+                time.sleep(_retry_delay(attempt, wait_hint))
                 continue
             if not spec.idempotent:
                 conn.execute(

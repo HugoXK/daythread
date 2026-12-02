@@ -264,6 +264,7 @@ class ReviewFixTest(unittest.TestCase):
     def test_version_nine_ships_with_its_consumer(self):
         # v9 was dropped while #129 was closed and nothing read the table; the
         # version is born in the commit that adds a consumer (see c1bf684).
+        # `>=` is deliberate: later migrations must not force an edit here.
         self.assertGreaterEqual(migrations.LATEST_VERSION, 9)
         self.assertIn(9, [item.version for item in migrations.MIGRATIONS])
         migrations.migrate(self.conn, snapshot=False)

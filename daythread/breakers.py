@@ -32,6 +32,12 @@ DEFAULT_MAX_COOLDOWN_SECONDS = 900.0
 DEFAULT_BACKOFF_BASE_SECONDS = 0.05
 DEFAULT_BACKOFF_CAP_SECONDS = 2.0
 
+# How long the single half-open probe may hold its lease before another caller
+# may reclaim it.  A process killed between admission and its result would
+# otherwise wedge the tool until an operator ran `dt breaker reset`; the lease
+# bounds that refusal to one window instead.
+PROBE_LEASE_SECONDS = 300.0
+
 _AUTH_MARKERS = (
     "auth", "unauthor", "forbidden", "invalid api key", "permission",
     "credential", "validation", "bad request", "not found",
@@ -52,7 +58,12 @@ class BreakerOpenError(RuntimeError):
     code = "breaker_open"
     status = 503
 
-    def __init__(self, key: str, next_probe_at: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        key: str,
+        next_probe_at: Optional[str] = None,
+        underlying: Optional[str] = None,
+    ) -> None:
         self.key = key
         self.next_probe_at = next_probe_at
         if next_probe_at:
@@ -61,6 +72,8 @@ class BreakerOpenError(RuntimeError):
             )
         else:
             message = "circuit breaker open for {}; probe already in flight".format(key)
+        if underlying:
+            message = "{}; last error was {}".format(message, underlying)
         super().__init__(message)
 
 
@@ -172,15 +185,18 @@ def _stamp(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
-def _write(conn, key, state, failures, opened_at, next_probe_at) -> None:
+def _write(
+    conn, key, state, failures, opened_at, next_probe_at, probe_deadline=None
+) -> None:
     conn.execute(
         "INSERT INTO circuit_breakers"
-        "(key, state, failures, opened_at, next_probe_at, updated_at) "
-        "VALUES(?, ?, ?, ?, ?, ?) "
+        "(key, state, failures, opened_at, next_probe_at, probe_deadline, updated_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(key) DO UPDATE SET state = excluded.state, "
         "failures = excluded.failures, opened_at = excluded.opened_at, "
-        "next_probe_at = excluded.next_probe_at, updated_at = excluded.updated_at",
-        (key, state, failures, opened_at, next_probe_at, utc_now()),
+        "next_probe_at = excluded.next_probe_at, "
+        "probe_deadline = excluded.probe_deadline, updated_at = excluded.updated_at",
+        (key, state, failures, opened_at, next_probe_at, probe_deadline, utc_now()),
     )
 
 
@@ -192,20 +208,56 @@ def list_rows(conn: sqlite3.Connection) -> List[sqlite3.Row]:
     return list(conn.execute("SELECT * FROM circuit_breakers ORDER BY key").fetchall())
 
 
+def _claim_probe(
+    conn: sqlite3.Connection, key: str, expected_state: str, moment: datetime
+) -> bool:
+    """Atomically take the probe lease; False when another caller won it.
+
+    The read in :func:`allow` is only a fast path.  This conditional ``UPDATE``
+    re-checks the state and the expired deadline inside the write lock, so two
+    callers that both saw an expired row cannot both be admitted.
+    """
+    deadline = _stamp(moment + timedelta(seconds=PROBE_LEASE_SECONDS))
+    if expected_state == OPEN:
+        expiry = "next_probe_at <= ?"
+    else:
+        expiry = "(probe_deadline IS NULL OR probe_deadline <= ?)"
+    cursor = conn.execute(
+        "UPDATE circuit_breakers SET state = ?, probe_deadline = ?, updated_at = ? "
+        "WHERE key = ? AND state = ? AND " + expiry,
+        (HALF_OPEN, deadline, utc_now(), key, expected_state, _stamp(moment)),
+    )
+    conn.commit()
+    return cursor.rowcount == 1
+
+
 def allow(conn: sqlite3.Connection, key: str, now: Optional[datetime] = None) -> str:
-    """Admit or refuse one call; returns the state the call runs under."""
+    """Admit or refuse one call; returns the state the call runs under.
+
+    ``next_probe_at`` is the next attempt time while ``open`` and the lease
+    deadline of the single probe while ``half_open`` is ``probe_deadline``.
+    Both transitions are claimed atomically, so at most one caller probes at a
+    time and a probe whose process vanished is reclaimable once its lease
+    expires instead of refusing the tool forever.
+    """
     row = get(conn, key)
     if row is None or row["state"] == CLOSED:
         return CLOSED
     moment = now or datetime.now(timezone.utc)
     if row["state"] == OPEN:
         probe_at = _parse(row["next_probe_at"])
-        if probe_at is not None and moment >= probe_at:
-            _write(conn, key, HALF_OPEN, row["failures"], row["opened_at"], row["next_probe_at"])
-            conn.commit()
+        if probe_at is not None and moment >= probe_at and _claim_probe(
+            conn, key, OPEN, moment
+        ):
             obs.incr(conn, "breaker.probes")
             return HALF_OPEN
         raise BreakerOpenError(key, row["next_probe_at"])
+    deadline = _parse(row["probe_deadline"])
+    if (deadline is None or moment >= deadline) and _claim_probe(
+        conn, key, HALF_OPEN, moment
+    ):
+        obs.incr(conn, "breaker.probes.reclaimed")
+        return HALF_OPEN
     raise BreakerOpenError(key, None)
 
 
@@ -228,51 +280,76 @@ def record_failure(
 ) -> str:
     """Count a failure and return the resulting state.
 
-    ``non_retryable`` errors are recorded but never open a breaker: auth and
-    validation failures must surface, not hide behind a cooldown.
+    Only ``retryable`` failures move the streak: a ``non_retryable`` error
+    (auth, validation) is recorded nowhere the retry path would read it, so two
+    auth failures followed by one 503 cannot open a breaker.  Such an error also
+    never opens or holds one - if it arrives as the half-open probe's answer the
+    provider is demonstrably up, so the breaker closes and the real error
+    surfaces instead of hiding behind a cooldown.
     """
     row = get(conn, key)
     moment = now or datetime.now(timezone.utc)
-    failures = (row["failures"] if row else 0) + 1
     prior_state = row["state"] if row else CLOSED
+    previous = row["failures"] if row else 0
     opened_at = row["opened_at"] if row else None
     next_probe_at = row["next_probe_at"] if row else None
+    retryable = error_class == RETRYABLE
+
+    if prior_state == CLOSED and not retryable:
+        # No streak to move and no entry worth creating: an auth failure must
+        # not leave state that a later transient error could inherit.
+        return CLOSED
+
+    failures = previous + 1 if retryable else previous
+
+    if prior_state == HALF_OPEN and not retryable:
+        _write(conn, key, CLOSED, 0, None, None)
+        conn.commit()
+        return CLOSED
 
     cooldown = cooldown_seconds(conn)
     ceiling = max_cooldown_seconds(conn)
-    if prior_state == HALF_OPEN:
-        # The single probe failed: reopen and double the previous cooldown.
-        previous, started = _parse(next_probe_at), _parse(opened_at)
-        if previous is not None and started is not None:
-            cooldown = max(cooldown, (previous - started).total_seconds() * 2)
-        state = OPEN
-    elif error_class == RETRYABLE and failures >= threshold(conn):
-        state = OPEN
-    elif prior_state == OPEN:
-        state = OPEN
-    else:
-        state = prior_state
+    reopen = prior_state == HALF_OPEN or (retryable and failures >= threshold(conn))
 
-    if state == OPEN:
-        if retry_after_seconds:
-            cooldown = max(cooldown, retry_after_seconds)
-        cooldown = min(cooldown, ceiling)
-        opened_at = _stamp(moment)
-        next_probe_at = _stamp(moment + timedelta(seconds=cooldown))
-        if prior_state != OPEN:
-            obs.incr(conn, "breaker.opened")
-            obs.audit(
-                conn, "breaker.opened", actor="agent", target=key,
-                detail={"error_class": error_class, "failures": failures,
-                        "next_probe_at": next_probe_at},
-            )
-    _write(conn, key, state, failures, opened_at, next_probe_at)
+    if not reopen:
+        if prior_state == OPEN:
+            # Already open and this is not a new retryable failure: keep the
+            # window instead of pushing the next probe further out.
+            _write(conn, key, OPEN, failures, opened_at, next_probe_at)
+            conn.commit()
+            return OPEN
+        _write(conn, key, CLOSED, failures, opened_at, next_probe_at)
+        conn.commit()
+        return CLOSED
+
+    if prior_state == HALF_OPEN:
+        # The single probe failed: double the window that produced it.
+        previous_probe, started = _parse(next_probe_at), _parse(opened_at)
+        if previous_probe is not None and started is not None:
+            cooldown = max(cooldown, (previous_probe - started).total_seconds() * 2)
+    if retry_after_seconds is not None:
+        cooldown = max(cooldown, retry_after_seconds)
+    cooldown = min(cooldown, ceiling)
+    opened_at = _stamp(moment)
+    next_probe_at = _stamp(moment + timedelta(seconds=cooldown))
+    if prior_state != OPEN:
+        obs.incr(conn, "breaker.opened")
+        obs.audit(
+            conn, "breaker.opened", actor="agent", target=key,
+            detail={"error_class": error_class, "failures": failures,
+                    "next_probe_at": next_probe_at},
+        )
+    _write(conn, key, OPEN, failures, opened_at, next_probe_at)
     conn.commit()
-    return state
+    return OPEN
 
 
 def reset(conn: sqlite3.Connection, key: str, actor: str = "operator") -> bool:
-    """Close one breaker explicitly. Returns False when the key is unknown."""
+    """Close one breaker explicitly. Returns False when the key is unknown.
+
+    The supported path is ``dt breaker reset``; there is no auth layer here
+    because a caller that already holds the connection can import this module.
+    """
     if get(conn, key) is None:
         return False
     _write(conn, key, CLOSED, 0, None, None)

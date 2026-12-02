@@ -122,14 +122,23 @@ calls. States move `closed -> open -> half_open -> closed`:
   capped by `runtime.breaker_max_cooldown_seconds`, default 900). A
   `Retry-After` on the error extends the cooldown, never past the cap.
 - **Half-open.** The first call after the cooldown is the single probe; other
-  callers fail fast. A probe success closes the breaker, a probe failure reopens
-  it with a doubled cooldown.
+  callers fail fast. The admission is one conditional `UPDATE` on the row, so
+  concurrent callers cannot both be admitted. The probe holds a lease
+  (`probe_deadline`, 300s); a probe whose process disappeared is reclaimable
+  after the lease instead of refusing the tool until an operator resets it. A
+  retryable probe failure reopens the breaker with a doubled cooldown, while a
+  non-retryable probe result (401/422) means the provider is answering: the
+  breaker closes and the real error surfaces.
 - **Backoff.** Retries use full jitter: `random() * min(cap, base * 2**n)` with
-  `base = 0.05s` and `cap = 2s`, so a retry storm cannot synchronise.
+  `base = 0.05s` and `cap = 2s`, so a retry storm cannot synchronise. A
+  `Retry-After` raises the in-process sleep only up to 5s; a longer outage is
+  carried by the persisted breaker instead of blocking the run for minutes.
 - **Audit and metrics.** Opening a breaker writes `breaker.opened`, a probe
-  increments `breaker.probes`, retries increment `retry.attempts.<class>`, and
-  `dt breaker reset` writes `breaker.reset` (reset is only available from the
-  CLI, never from a tool). Breaker rows are not editable by tools.
+  increments `breaker.probes` (a reclaimed one `breaker.probes.reclaimed`),
+  retries increment `retry.attempts.<class>`, and `dt breaker reset` writes
+  `breaker.reset`. Reset is an in-process admin call, so `dt breaker reset` is
+  the supported path but not an enforced one; breaker rows are not writable by
+  tools.
 
 ## Outbound network (egress guard)
 

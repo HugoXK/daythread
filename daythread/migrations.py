@@ -1222,6 +1222,7 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
             failures      INTEGER NOT NULL DEFAULT 0,
             opened_at     TEXT,
             next_probe_at TEXT,
+            probe_deadline TEXT,
             updated_at    TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_circuit_breakers_state

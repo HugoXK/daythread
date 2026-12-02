@@ -3,6 +3,7 @@
 import io
 import random
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -106,10 +107,107 @@ class BreakerUnitTest(unittest.TestCase):
         key = "tool.auth"
         for _ in range(5):
             state = breakers.record_failure(self.conn, key, breakers.NON_RETRYABLE)
-        self.assertEqual(state, breakers.CLOSED)
+            self.assertEqual(state, breakers.CLOSED)
+        # An auth failure leaves no breaker state at all: nothing for a later
+        # transient failure to inherit, nothing for `dt breaker list` to show.
+        self.assertIsNone(breakers.get(self.conn, key))
         self.assertEqual(breakers.allow(self.conn, key), breakers.CLOSED)
         actions = [entry["action"] for entry in breakers.obs.audit_history(self.conn)]
         self.assertNotIn("breaker.opened", actions)
+
+    def test_non_retryable_failures_do_not_move_the_retryable_streak(self):
+        """RED on 4f9dbb9c: `failures` counted every class, so 2 auth + 1 503 opened."""
+        set_setting(self.conn, "runtime.breaker_threshold", "3")
+        key = "tool.streak"
+        for _ in range(2):
+            self.assertEqual(
+                breakers.record_failure(self.conn, key, breakers.NON_RETRYABLE),
+                breakers.CLOSED,
+            )
+        self.assertIsNone(breakers.get(self.conn, key))
+        # One transient 503 after two auth failures is one retryable failure,
+        # not the third: the breaker must stay closed.
+        self.assertEqual(
+            breakers.record_failure(self.conn, key, breakers.RETRYABLE), breakers.CLOSED
+        )
+        self.assertEqual(breakers.get(self.conn, key)["failures"], 1)
+        breakers.record_failure(self.conn, key, breakers.RETRYABLE)
+        self.assertEqual(
+            breakers.record_failure(self.conn, key, breakers.RETRYABLE), breakers.OPEN
+        )
+        self.assertEqual(breakers.get(self.conn, key)["failures"], 3)
+
+    def test_auth_response_to_the_probe_closes_instead_of_reopening(self):
+        """RED on 4f9dbb9c: a 401 during the probe reopened and doubled the cooldown."""
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "10")
+        set_setting(self.conn, "runtime.breaker_max_cooldown_seconds", "600")
+        key = "tool.authprobe"
+        breakers.record_failure(self.conn, key, breakers.RETRYABLE, now=_moment(-11))
+        self.assertEqual(breakers.allow(self.conn, key, now=_moment()), breakers.HALF_OPEN)
+        self.assertEqual(
+            breakers.record_failure(self.conn, key, breakers.NON_RETRYABLE, now=_moment()),
+            breakers.CLOSED,
+        )
+        row = breakers.get(self.conn, key)
+        self.assertEqual(row["state"], breakers.CLOSED)
+        self.assertEqual(row["failures"], 0)
+        self.assertIsNone(row["opened_at"])
+        self.assertIsNone(row["next_probe_at"])
+        self.assertEqual(breakers.allow(self.conn, key, now=_moment()), breakers.CLOSED)
+
+    def test_only_one_caller_is_admitted_as_the_probe(self):
+        """RED on 4f9dbb9c: read-then-write admitted both racers (400/400 double)."""
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "10")
+        key = "tool.race"
+        breakers.record_failure(self.conn, key, breakers.RETRYABLE, now=_moment(-30))
+        self.assertEqual(breakers.get(self.conn, key)["state"], breakers.OPEN)
+
+        barrier = threading.Barrier(2)
+        outcomes, guard = [], threading.Lock()
+
+        def call():
+            conn = connect(self.home / "db.sqlite")
+            try:
+                barrier.wait(timeout=10)
+                try:
+                    result = breakers.allow(conn, key, now=_moment())
+                except breakers.BreakerOpenError:
+                    result = "refused"
+            finally:
+                conn.close()
+            with guard:
+                outcomes.append(result)
+
+        threads = [threading.Thread(target=call) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertEqual(sorted(outcomes), [breakers.HALF_OPEN, "refused"])
+        row = breakers.get(self.conn, key)
+        self.assertEqual(row["state"], breakers.HALF_OPEN)
+        self.assertIsNotNone(row["probe_deadline"])
+        probes = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'breaker.probes'"
+        ).fetchone()
+        self.assertEqual(probes["value"], 1.0)
+
+    def test_a_vanished_probe_is_reclaimed_after_its_lease(self):
+        """RED on 4f9dbb9c: half-open refused every later call forever (C3)."""
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "10")
+        set_setting(self.conn, "runtime.breaker_max_cooldown_seconds", "600")
+        key = "tool.lease"
+        breakers.record_failure(self.conn, key, breakers.RETRYABLE, now=_moment(-11))
+        self.assertEqual(breakers.allow(self.conn, key, now=_moment()), breakers.HALF_OPEN)
+        with self.assertRaises(breakers.BreakerOpenError):
+            breakers.allow(self.conn, key, now=_moment(1))
+        later = _moment(breakers.PROBE_LEASE_SECONDS + 1)
+        self.assertEqual(breakers.allow(self.conn, key, now=later), breakers.HALF_OPEN)
+        with self.assertRaises(breakers.BreakerOpenError):
+            breakers.allow(self.conn, key, now=later)
 
     def test_half_open_probe_is_single_flight_and_closes_on_success(self):
         set_setting(self.conn, "runtime.breaker_threshold", "1")
@@ -222,6 +320,11 @@ class BreakerMigrationTest(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='circuit_breakers'"
             ).fetchone()
             self.assertIsNotNone(row)
+            columns = {
+                item["name"]
+                for item in conn.execute("PRAGMA table_info(circuit_breakers)").fetchall()
+            }
+            self.assertIn("probe_deadline", columns)
         finally:
             conn.close()
 
@@ -318,7 +421,7 @@ class BreakerRuntimeTest(unittest.TestCase):
         self.assertEqual(calls["n"], 1)
         failed = [step for step in run["steps"] if step["kind"] in ("execution_failed", "step.failed")]
         self.assertEqual(failed[0]["payload"]["error_class"], breakers.UNCERTAIN)
-        self.assertEqual(breakers.get(self.conn, "test.uncertain")["state"], breakers.CLOSED)
+        self.assertIsNone(breakers.get(self.conn, "test.uncertain"))
 
     def test_auth_errors_surface_immediately(self):
         calls = {"n": 0}
@@ -336,7 +439,36 @@ class BreakerRuntimeTest(unittest.TestCase):
         self.assertEqual(run["state"], "failed")
         self.assertEqual(calls["n"], 1)
         self.assertIn("unauthorized", run["error"])
-        self.assertEqual(breakers.get(self.conn, "test.auth")["state"], breakers.CLOSED)
+        self.assertIsNone(breakers.get(self.conn, "test.auth"))
+
+    def test_breaker_opening_mid_step_keeps_the_real_error(self):
+        set_setting(self.conn, "runtime.breaker_threshold", "1")
+        set_setting(self.conn, "runtime.breaker_cooldown_seconds", "600")
+        calls = {"n": 0}
+
+        def down(ctx, args):
+            calls["n"] += 1
+            raise _HttpError("upstream 503", 503)
+
+        self._register("test.hides", down)
+        set_setting(self.conn, "budget.max_retries", "2")
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            [{"id": "s1", "tool": "test.hides", "args": {}, "max_attempts": 3}],
+        )
+        self.assertEqual(run["state"], "failed")
+        self.assertIn("circuit breaker open", run["error"])
+        # The breaker opening on attempt 2 must not replace the 503 that
+        # actually failed: the refusal sits beside it.
+        self.assertIn("upstream 503", run["error"])
+        self.assertEqual(calls["n"], 1)
+
+    def test_retry_sleep_is_capped_and_an_explicit_zero_is_a_value(self):
+        delay = runtime._retry_delay(1, 600.0)
+        self.assertLessEqual(delay, runtime.RETRY_SLEEP_CEILING_SECONDS)
+        self.assertLessEqual(runtime._retry_delay(1, 0.0), 2.0)
+        self.assertLessEqual(runtime._retry_delay(1, None), 2.0)
 
     def test_open_breaker_refuses_without_calling_the_tool(self):
         set_setting(self.conn, "runtime.breaker_threshold", "1")
