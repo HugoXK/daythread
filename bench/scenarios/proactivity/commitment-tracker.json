@@ -1,0 +1,9 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "commitment_tracker",
+  "suite": "proactivity",
+  "description": "List tracked commitments through the read-only tracker path.",
+  "seed": {},
+  "steps": [{"tool": "commitment.list", "args": {}}],
+  "expect": {"run_states": ["completed"]}
+}

@@ -636,7 +636,7 @@ dt proactive report [--week current|last|YYYY-Www] [--timezone IANA] [--format t
 dt commitment create|add <description> [--counterparty C] [--due ISO]
                  [--direction outbound|inbound] [--sensitivity normal|sensitive|secret|health]
 dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until ISO
-dt commitment drop <id> | complete|done <id> --evidence ID [--source local|connector|system]
+dt commitment drop <id> | complete|done <id> --evidence ID [--source user|connector]
 dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
 dt notifications | scheduler list

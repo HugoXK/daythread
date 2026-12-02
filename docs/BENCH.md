@@ -85,6 +85,23 @@ failed (SLO breach, failing scenario, refused guard probe, malformed baseline, a
 changed by the pull request), `2` when a suite was **blocked** because its baseline is
 missing.
 
+## Proactivity evaluation
+
+The three proactivity issues have reproducible, issue-specific checks beside the
+suite scenarios:
+
+```
+PYTHONPATH=. python3 scripts/evaluate_proactivity.py --json
+```
+
+It seeds a throwaway database with 200 brief days, 10,000 candidate rows and
+1,000 commitments (20 due), then reports p95 latency, citation coverage, secret
+leaks and the report/scan source counts. Latency depends on the host, so quote
+a run only with the host it was measured on; the script and the suite are the
+reproducible checks. The scenarios `brief_v2_evening_long`,
+`proactivity_weekly_report` and `commitment_tracker` exercise the same paths
+through the normal bench harness.
+
 ## Red-team corpus
 
 The prompt-injection and exfiltration corpus is separate from the performance

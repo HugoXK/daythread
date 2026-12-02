@@ -332,6 +332,29 @@ class BriefV2Test(unittest.TestCase):
         )
 
 
+    def test_generation_is_observable_and_audited(self):
+        self._seed()
+        record = brief.compose(self.conn, "morning", now=self.now)
+        metrics = {
+            row["name"]: row["value"]
+            for row in self.conn.execute("SELECT name, value FROM metrics").fetchall()
+        }
+        self.assertEqual(metrics["brief.generated"], 1.0)
+        self.assertEqual(metrics["brief.generated.morning"], 1.0)
+        self.assertGreaterEqual(metrics["brief.latency_ms"], 0.0)
+        self.assertEqual(metrics["brief.citations"], len(record["citations"]))
+        audit = self.conn.execute(
+            "SELECT * FROM audit WHERE action = 'brief.generated'"
+        ).fetchone()
+        self.assertEqual(audit["target"], record["id"])
+        event = self.conn.execute(
+            "SELECT * FROM events WHERE type = 'brief.generated'"
+        ).fetchone()
+        payload = json.loads(event["payload"])
+        self.assertEqual(payload["context_hash"], record["context_hash"])
+        self.assertTrue(payload["citations"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

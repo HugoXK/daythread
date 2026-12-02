@@ -103,6 +103,24 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["status"], "active")
 
+        code, out, err = run_cli(
+            [
+                "--home",
+                self.home,
+                "--json",
+                "commitment",
+                "done",
+                created["id"],
+                "--evidence",
+                "event-1",
+                "--source",
+                "user",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["status"], "done")
+        self.assertEqual(json.loads(out)["completed_source"], "user")
+
     def test_act_approve_ledger_and_export(self):
         code, out, _ = run_cli(
             [
