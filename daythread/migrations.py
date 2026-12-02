@@ -1394,6 +1394,35 @@ def _migrate_v14(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v15(conn: sqlite3.Connection) -> None:
+    # Standing consent (#52). Rows are retained after revocation and expiry so
+    # the audit trail can explain why a later proposal was not pre-approved.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS consents (
+            id             TEXT PRIMARY KEY,
+            principal      TEXT NOT NULL,
+            device_id      TEXT,
+            connector      TEXT NOT NULL,
+            action         TEXT NOT NULL,
+            resource       TEXT NOT NULL,
+            scopes         TEXT NOT NULL DEFAULT '[]',
+            note           TEXT,
+            policy_version INTEGER NOT NULL DEFAULT 1,
+            granted_at     TEXT NOT NULL,
+            expires_at     TEXT,
+            revoked_at     TEXT,
+            revoked_by     TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_consents_lookup
+            ON consents(connector, action, revoked_at);
+        CREATE INDEX IF NOT EXISTS idx_consents_expiry
+            ON consents(expires_at);
+        """,
+    )
+
+
 MIGRATIONS: Tuple[Migration, ...] = (
     Migration(1, "base schema", _migrate_v1),
     Migration(2, "fact/run columns and core tables", _migrate_v2),
@@ -1409,6 +1438,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(12, "run lease fencing and recovery", _migrate_v12),
     Migration(13, "briefs, proactivity reports, commitments", _migrate_v13),
     Migration(14, "budget state, rate card, and cost ledger", _migrate_v14),
+    Migration(15, "standing consent", _migrate_v15),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

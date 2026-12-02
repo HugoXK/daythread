@@ -25,6 +25,7 @@ from . import (
     budgets,
     compliance,
     connectors,
+    consent,
     dlp,
     export,
     maintenance,
@@ -141,6 +142,35 @@ def build_parser() -> argparse.ArgumentParser:
     budget_set.add_argument("--day", action="append", default=[], metavar="DIM=VALUE")
     budget_set.add_argument("--json", action="store_true", dest="as_json",
                             default=argparse.SUPPRESS)
+    consent_p = sub.add_parser(
+        "consent", help="list, grant, and revoke standing consent"
+    )
+    consent_sub = consent_p.add_subparsers(dest="consent_cmd", required=True)
+    consent_list = consent_sub.add_parser("list", help="list grants and their status")
+    consent_list.add_argument("--active", action="store_true",
+                              help="hide revoked, expired, and invalidated grants")
+    consent_list.add_argument("--json", action="store_true", dest="as_json",
+                              default=argparse.SUPPRESS)
+    consent_grant = consent_sub.add_parser(
+        "grant", help="grant one capability one resource until it expires"
+    )
+    consent_grant.add_argument("--action", required=True, help="tool name, e.g. message.send")
+    consent_grant.add_argument("--resource", required=True, help="glob-only target")
+    consent_grant.add_argument("--connector", default="local")
+    consent_grant.add_argument("--principal", default="user")
+    consent_grant.add_argument("--device", dest="device_id")
+    consent_grant.add_argument("--scopes", default="", help="comma-separated scopes")
+    consent_grant.add_argument("--note")
+    consent_grant.add_argument("--expires-in", dest="expires_in")
+    consent_grant.add_argument("--expires-at", dest="expires_at")
+    consent_grant.add_argument("--allow-wildcard", action="store_true")
+    consent_grant.add_argument("--allow-destructive", action="store_true")
+    consent_grant.add_argument("--json", action="store_true", dest="as_json",
+                               default=argparse.SUPPRESS)
+    consent_revoke = consent_sub.add_parser("revoke", help="revoke a grant immediately")
+    consent_revoke.add_argument("id")
+    consent_revoke.add_argument("--json", action="store_true", dest="as_json",
+                                default=argparse.SUPPRESS)
     net_p = sub.add_parser("net", help="check and manage outbound egress policy")
     net_sub = net_p.add_subparsers(dest="net_cmd", required=True)
     net_check = net_sub.add_parser("check", help="resolve and classify a URL")
@@ -325,6 +355,14 @@ def build_parser() -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="show a run and its ledger steps")
     show.add_argument("run_id")
 
+    approve_p = sub.add_parser("approve", help="approve a pending run")
+    approve_p.add_argument("run_id")
+    approve_p.add_argument(
+        "--standing",
+        metavar="JSON",
+        help='also grant standing consent, e.g. \'{"action":"message.send",'
+        '"resource":"maya@example.com","expires_in":"7d"}\'',
+    )
     for name, help_text in (
         ("approve", "approve a pending run"),
         ("reject", "reject a pending run"),
@@ -332,6 +370,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("resume", "resume a failed or paused run"),
         ("cancel", "cancel a pending or running run"),
     ):
+        if name == "approve":
+            continue
         command = sub.add_parser(name, help=help_text)
         command.add_argument("run_id")
 
@@ -821,6 +861,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _breaker(args, conn)
     elif cmd == "budget":
         _budget(args, conn)
+    elif cmd == "consent":
+        _consent(args, conn)
     elif cmd == "net":
         _net(args, conn)
     elif cmd == "outbound":
@@ -881,7 +923,19 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "show":
         _print_run(runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True)
     elif cmd == "approve":
-        _print_run(runtime.approve(conn, home, args.run_id), args.as_json, steps=True)
+        standing = None
+        if args.standing:
+            try:
+                standing = json.loads(args.standing)
+            except ValueError as exc:
+                raise ValidationError("--standing must be a JSON object: {}".format(exc))
+            if not isinstance(standing, dict):
+                raise ValidationError("--standing must be a JSON object")
+        _print_run(
+            runtime.approve(conn, home, args.run_id, standing=standing),
+            args.as_json,
+            steps=True,
+        )
     elif cmd == "reject":
         _print_run(runtime.reject(conn, args.run_id), args.as_json, steps=True)
     elif cmd == "undo":
@@ -1936,6 +1990,55 @@ def _budget(args: argparse.Namespace, conn) -> None:
                     else "{:.6g}".format(block["remaining"][dimension]),
                 )
             )
+
+
+def _consent(args: argparse.Namespace, conn) -> None:
+    if args.consent_cmd == "grant":
+        row = consent.grant(
+            conn,
+            principal=args.principal,
+            connector=args.connector,
+            action=args.action,
+            resource=args.resource,
+            scopes=args.scopes,
+            note=args.note,
+            device_id=args.device_id,
+            expires_in=args.expires_in,
+            expires_at=args.expires_at,
+            allow_wildcard=args.allow_wildcard,
+            allow_destructive=args.allow_destructive,
+        )
+        if args.as_json:
+            _print_json(row)
+            return
+        print(
+            "consent {}: {} {} {} until {}".format(
+                row["id"], row["connector"], row["action"], row["resource"], row["expires_at"]
+            )
+        )
+        return
+    if args.consent_cmd == "revoke":
+        row = consent.revoke(conn, args.id)
+        if args.as_json:
+            _print_json(row)
+            return
+        print("consent {}: revoked".format(row["id"]))
+        return
+    rows = consent.list_consents(conn, include_inactive=not args.active)
+    if args.as_json:
+        _print_json({"consents": rows})
+        return
+    if not rows:
+        print("no standing consent recorded")
+        return
+    print("{:<34} {:<10} {:<20} {:<28} {}".format("ID", "STATUS", "ACTION", "RESOURCE", "EXPIRES"))
+    for row in rows:
+        print(
+            "{:<34} {:<10} {:<20} {:<28} {}".format(
+                row["id"], row["status"], row["action"], row["resource"],
+                row["expires_at"] or "-",
+            )
+        )
 
 
 def _db(args: argparse.Namespace, conn) -> None:

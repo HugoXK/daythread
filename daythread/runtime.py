@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
-from . import breakers, budgets, obs, planner, policy, sandbox
+from . import breakers, budgets, consent, obs, planner, policy, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .errors import (
     BudgetExceededError,
@@ -474,17 +474,22 @@ def _decisions(
     for step in steps:
         request = policy_request(step, taint)
         verdict = policy.evaluate(rules, request)
-        items.append(
-            {
-                "id": step["id"],
-                "tool": step["tool"],
-                "risk": request.risk,
-                "decision": verdict.decision,
-                "rule_id": verdict.rule_id,
-                "reason": verdict.reason,
-                "specificity": verdict.specificity,
-            }
-        )
+        # A standing consent can only narrow an `ask`: policy `deny` is never
+        # consulted for consent, and an unmatched grant leaves the verdict as is.
+        decision, consent_id = consent.authorize(conn, step, verdict.decision)
+        item = {
+            "id": step["id"],
+            "tool": step["tool"],
+            "risk": request.risk,
+            "decision": decision,
+            "rule_id": verdict.rule_id,
+            "reason": verdict.reason,
+            "specificity": verdict.specificity,
+        }
+        if consent_id:
+            item["consent_id"] = consent_id
+            item["reason"] = "standing consent {}".format(consent_id)
+        items.append(item)
     return items
 
 
@@ -605,6 +610,7 @@ def propose_plan(
             "risk": aggregate["risk"],
             "taint": taint,
             "steps": normalized if not single else None,
+            "consent_id": decisions[0].get("consent_id") if single else None,
         },
     )
     append_step(
@@ -733,13 +739,45 @@ def approve(
     home: Path,
     run_id: str,
     approver: str = "user",
+    standing: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] != "pending_approval":
         raise ValueError("run {} is {}, not pending_approval".format(run_id, run["state"]))
-    append_step(conn, run_id, "approval", {"approver": approver})
-    _update_state(conn, run_id, "approved")
-    obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"]}, trace_id=run.get("trace_id"))
+    approval_detail: Dict[str, Any] = {"approver": approver}
+    if standing is not None:
+        # The grant and the state change are written in one transaction: either
+        # the user approved and the consent exists, or neither happened. A bad
+        # standing request therefore leaves the run pending with no grant.
+        prepared = consent.prepare(
+            conn,
+            action=str(standing.get("action") or ""),
+            resource=str(standing.get("resource") or ""),
+            principal=str(standing.get("principal") or approver),
+            connector=str(standing.get("connector") or "local"),
+            scopes=standing.get("scopes"),
+            note=standing.get("note"),
+            expires_in=standing.get("expires_in"),
+            expires_at=standing.get("expires_at"),
+            allow_wildcard=bool(standing.get("allow_wildcard")),
+            allow_destructive=bool(standing.get("allow_destructive")),
+        )
+        consent.insert(conn, prepared)
+        cursor = conn.execute(
+            "UPDATE runs SET state = 'approved', updated_at = ?"
+            " WHERE id = ? AND state = 'pending_approval'",
+            (utc_now(), run_id),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise ValueError("run {} is not pending_approval".format(run_id))
+        conn.commit()
+        consent.announce(conn, prepared, actor=approver)
+        approval_detail["consent_id"] = prepared["id"]
+    else:
+        _update_state(conn, run_id, "approved")
+    append_step(conn, run_id, "approval", approval_detail)
+    obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"], **approval_detail}, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.approved")
     execute_run(conn, home, run_id)
     return get_run(conn, run_id)

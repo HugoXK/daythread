@@ -26,6 +26,7 @@ from . import (
     budgets,
     commitments,
     connectors,
+    consent,
     memory,
     migrations,
     models,
@@ -434,6 +435,31 @@ def _make_handler(
                 if not isinstance(limits, dict) or not limits:
                     raise ValidationError("limits must be a non-empty object")
                 return 200, {scope: budgets.set_limits(conn, scope, limits)}
+            if method == "GET" and path == "/v1/consents":
+                include_inactive = query.get("all", ["1"])[0] not in ("0", "false", "no")
+                return 200, {
+                    "consents": consent.list_consents(
+                        conn, include_inactive=include_inactive
+                    )
+                }
+            if method == "POST" and path == "/v1/consents":
+                row = consent.grant(
+                    conn,
+                    principal=str(body.get("principal") or "user"),
+                    connector=str(body.get("connector") or "local"),
+                    action=str(body.get("action") or ""),
+                    resource=str(body.get("resource") or ""),
+                    scopes=body.get("scopes"),
+                    note=body.get("note"),
+                    device_id=body.get("device_id"),
+                    expires_in=body.get("expires_in"),
+                    expires_at=body.get("expires_at"),
+                    allow_wildcard=bool(body.get("allow_wildcard", False)),
+                    allow_destructive=bool(body.get("allow_destructive", False)),
+                )
+                return 201, row
+            if method == "DELETE" and path.startswith("/v1/consents/"):
+                return 200, consent.revoke(conn, path.split("/")[3])
             if method == "GET" and path == "/v1/runs":
                 limit, offset = _paging(query)
                 if query.get("stale", ["0"])[0] in ("1", "true", "yes"):
@@ -472,7 +498,10 @@ def _make_handler(
                 parts = path.split("/")
                 run_id, action = parts[3], parts[4]
                 if action == "approve":
-                    return 200, runtime.approve(conn, home, run_id)
+                    standing = body.get("standing") if isinstance(body, dict) else None
+                    return 200, runtime.approve(
+                        conn, home, run_id, standing=standing
+                    )
                 if action == "reject":
                     return 200, runtime.reject(conn, run_id)
                 if action == "undo":
@@ -1081,6 +1110,13 @@ def _openapi() -> Dict[str, Any]:
             "/v1/budget": {
                 "get": {"summary": "Show the run or day budget envelope"},
                 "post": {"summary": "Set run or day budget limits"},
+            },
+            "/v1/consents": {
+                "get": {"summary": "List standing consent"},
+                "post": {"summary": "Grant standing consent"},
+            },
+            "/v1/consents/{id}": {
+                "delete": {"summary": "Revoke standing consent"},
             },
             "/v1/runs": {
                 "get": {

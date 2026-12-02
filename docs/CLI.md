@@ -475,6 +475,41 @@ budget. Reaching a limit fails the run with `budget_exceeded:<dimension>`, write
 an audited `budget.exceeded` event, and increments
 `budget.exceeded.<dimension>`.
 
+## Standing consent
+
+```bash
+dt consent list [--active] [--json]
+dt consent grant --action message.send --resource maya@example.com \
+                 --expires-in 7d [--connector local] [--principal user] \
+                 [--device laptop] [--scopes send] [--note "deck review"] \
+                 [--allow-wildcard] [--allow-destructive]
+dt consent revoke <id> [--json]
+```
+
+A standing consent narrows the approval gate; it never widens it. It only turns
+an `ask` decision into `allow` for its own connector, action, and resource, so a
+`deny` rule always wins and the run is refused. A grant has one connector, one
+action, one resource pattern, an expiry, and the scopes it was approved for;
+`dt consent list` shows `active`, `revoked`, `expired`, or `invalidated` (the
+grant was made under a different policy version and must be re-approved).
+
+Patterns are glob-only (`fnmatch`): `notes/*` is fine, `*` is refused, and a
+wildcard needs `--allow-wildcard`; regex shapes (`(a|b)`, `\d+`, `^start$`) and
+URLs/paths where the tool expects an email, name, or relative path are refused.
+A destructive tool (`shell.run`) needs `--allow-destructive`, which is an
+explicit second decision, not a default. Device-bound grants only match when
+`device.id` is listed in `consent.trusted_devices`, so a copied database cannot
+reuse a laptop's grant.
+
+Revocation is immediate: `dt consent revoke` writes `revoked_at` and the next
+matching step asks again. Revoked and expired rows are retained for the audit
+record and can never be resurrected by replaying the same id. If the lookup
+itself fails (for example the consent table is unreadable), the gate **fails
+closed** (`ask`), rather than assuming consent. `dt approve <id> --standing
+'<json>'` grants and approves in one transaction: either the run is approved
+and the grant exists, or nothing is written and the run stays
+`pending_approval`.
+
 ## Policy documents
 
 `dt policy` reads and writes the risk gate; the document face is a versioned JSON

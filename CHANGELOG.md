@@ -71,6 +71,16 @@
   keeps a high-water mark, so resume or ledger truncation cannot reset a
   budget. `dt budget show|set` and `GET|POST /v1/budget` expose the envelope.
   The legacy `budget.max_steps`/`max_seconds`/`max_retries` settings still work.
+- Standing consent is now a scoped, revocable ledger (#52, migration v15
+  `consents`). A grant covers one connector, action, and glob-only resource,
+  carries an expiry and scopes, and only narrows the gate: it turns `ask` into
+  `allow` and never overrides `deny`. Bare wildcards, regex shapes, and
+  kind-mismatched resources are refused; destructive tools need
+  `--allow-destructive`; device-bound grants only match a trusted `device.id`.
+  Revocation is immediate, expired/revoked rows are retained, a policy-version
+  change invalidates old grants, and a lookup failure fails closed. `dt consent
+  list|grant|revoke`, `POST|GET|DELETE /v1/consents`, and the `/ui` list expose
+  it; `dt approve --standing` grants and approves in one transaction.
 - `/ui` embeds the API bearer token only on explicit operator opt-in (`#15`,
   Option A): `api.ui_embed_token` defaults to `0`, so an unauthenticated
   `GET /ui` carries no credential and the page explains the opt-in.

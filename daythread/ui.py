@@ -16,7 +16,7 @@ import json
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from . import brief, commitments, memory, proactivity, runtime
+from . import brief, commitments, consent, memory, proactivity, runtime
 from . import connectors as connectors_module
 
 __all__ = [
@@ -236,6 +236,7 @@ def today_view(conn) -> Dict[str, Any]:
         "actions": _next_actions(conn, data),
         "approvals": data.get("pending_approvals") or [],
         "health": health_line(conn),
+        "consents": consent.list_consents(conn, include_inactive=False),
         "connector_names": [
             item.get("name") or item.get("id") or "connector"
             for item in connectors_module.list_connectors(conn)
@@ -491,6 +492,16 @@ def today_page(
                 for run in view["approvals"]
             )
             or '<li class="muted">No pending approvals.</li>'
+        ),
+        '<h2 id="consent">Standing consent</h2><ul class="plain">{}</ul>'.format(
+            "".join(
+                '<li class="card" data-consent>{} {} · <span class="muted">{}</span>'
+                "</li>".format(
+                    esc(row["action"]), esc(row["resource"]), esc(row["expires_at"] or "-")
+                )
+                for row in view["consents"]
+            )
+            or '<li class="muted">No standing consent.</li>'
         ),
         '<h2 id="connectors">Connectors</h2><p class="muted">{}</p>'.format(
             " · ".join(esc(name) for name in view["connector_names"]) or "No connectors."
