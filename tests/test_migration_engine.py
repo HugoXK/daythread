@@ -15,6 +15,17 @@ from daythread.cli import main
 from daythread.errors import MigrationDriftError, MigrationError
 
 
+class MigrationSourceHygieneTest(unittest.TestCase):
+    def test_every_migration_function_is_defined_once(self):
+        import ast
+
+        source = Path(migrations.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        names = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        self.assertEqual(duplicates, [])
+
+
 def run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):

@@ -345,8 +345,9 @@ clusters are derived from active facts; every suggestion is advisory and
 nothing changes until `resolve` is called. Resolution is transactional and
 records the ledger event, fact history, audit row and `resolution.member_ids`;
 a cluster resolved a second time keeps the earlier decision under
-`resolution.history`, so nothing is overwritten. Each variant shows its taint
-in the text table (`taint untrusted`), the JSON and `/ui/conflicts`, and
+`resolution.history`, so nothing is overwritten. Each variant's taint is
+printed on its own diff line in the text output (`taint untrusted`) and appears
+as a `taint` cell in `/ui/conflicts` and as a JSON field, and
 `archive-stale` never archives a row that belongs to an open conflict — the
 cluster stays reviewable instead of disappearing. `time_range` fills only a
 `valid_to` that is empty; an end that is already set is left alone.
@@ -361,8 +362,11 @@ a row clean. Bullets that look like credentials (for example `password: ...`,
 shape such as an AWS key id or secret, a GitHub, Slack, Google or Stripe token,
 or a JWT, even under a harmless predicate like `deploy:` or `aws:`) are never
 extracted: they are counted, reported by path and line without the value, and
-left in the note. `--strict` therefore still succeeds for a vault that merely
-contains such a bullet.
+left in the note. An AWS secret is recognised by its shape too: exactly 40
+characters of the AWS base64 alphabet, with or without `/` or `+`, unless the
+value is a 40-character hex hash (a git or sha1 id, which a note may carry).
+`--strict` therefore still succeeds for a vault that merely contains such a
+bullet.
 
 ## Plans, runs, approvals
 

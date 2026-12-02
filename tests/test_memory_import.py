@@ -365,6 +365,32 @@ class MemoryImportTest(unittest.TestCase):
         self.assertEqual(result["counts"]["skipped"], 0)
         self.assertEqual([fact["object"] for fact in memory.list_facts(self.conn)], [commit])
 
+    def test_a_40_character_aws_secret_without_punctuation_is_refused(self):
+        secret = "je7tf7a7yd4z9wq2m8x3k9c2b5n6p1r0s4u8v3z1"
+        self.assertEqual(len(secret), 40)
+        self.write(
+            "ops.md",
+            "\n".join(["# Ops", "- deploy: " + secret, "- aws: " + secret]),
+        )
+        result = self.import_vault()
+        self.assertEqual(memory.list_facts(self.conn), [])
+        self.assertEqual(result["counts"]["skipped"], 2)
+        self.assertNotIn(secret, json.dumps(result))
+
+    def test_reimport_leaves_an_archived_fact_archived(self):
+        self.write("maya.md", "# Maya\n- role: co-founder\n")
+        self.import_vault()
+        fact = memory.list_facts(self.conn)[0]
+        memory.archive_fact(self.conn, fact["id"], reason="stale")
+
+        second = self.import_vault()
+        self.assertEqual(second["counts"]["skipped"], 1)
+        self.assertIn("archived", second["items"][0]["reason"])
+        self.assertEqual(memory.list_facts(self.conn), [])
+        kept = memory.get_fact(self.conn, fact["id"])
+        self.assertIsNotNone(kept["archived_at"])
+        self.assertEqual(kept["object"], "co-founder")
+
     def test_reimport_keeps_a_user_confirmed_value_and_reports_it(self):
         self.write("maya.md", "# Maya\n- role: co-founder\n")
         self.import_vault()

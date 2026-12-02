@@ -773,11 +773,13 @@ def archive_stale(
     stamp = moment.replace(microsecond=0).isoformat()
     for row in candidates:
         fact = _row_to_fact(row)
-        if fact["id"] in conflict_member_ids:
-            held += 1
-            continue
         age = _age_days(_decay_anchor(fact), moment)
         if age is None or age < min_age:
+            continue
+        if fact["id"] in conflict_member_ids:
+            # Counted only for rows that would otherwise have been archived, so
+            # held_for_conflict never overstates what the hold actually saved.
+            held += 1
             continue
         conn.execute("UPDATE facts SET archived_at = ? WHERE id = ?", (stamp, fact["id"]))
         conn.commit()

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -225,6 +226,40 @@ class MemoryLifecycleTest(unittest.TestCase):
         )
         self.assertIsNone(memory.get_fact(self.conn, first["id"])["archived_at"])
         self.assertIsNone(memory.get_fact(self.conn, second["id"])["archived_at"])
+        self.assertEqual(len(memory.list_conflict_clusters(self.conn)), 1)
+
+    def test_held_for_conflict_counts_only_rows_the_hold_saved(self):
+        first = memory.add_fact(self.conn, "person", "maya", "timezone", "A")
+        second = memory.add_fact(self.conn, "person", "maya", "timezone", "B")
+        self.assertEqual(len(memory.list_conflict_clusters(self.conn)), 1)
+        stamp = (datetime.now(timezone.utc) - timedelta(days=200)).isoformat()
+        for fact in (first, second):
+            self.conn.execute(
+                "UPDATE facts SET score = 0.01 WHERE id = ?", (fact["id"],)
+            )
+        # Only the first member is old enough to archive, so the hold saves one.
+        self.conn.execute(
+            "UPDATE facts SET updated_at = ? WHERE id = ?", (stamp, first["id"])
+        )
+        spare = memory.add_fact(self.conn, "person", "maya", "nickname", "m")
+        self.conn.execute(
+            "UPDATE facts SET score = 0.01, updated_at = ? WHERE id = ?",
+            (stamp, spare["id"]),
+        )
+        self.conn.commit()
+
+        self.assertEqual(
+            memory.archive_stale(self.conn, score_threshold=0.2, min_age_days=90), 1
+        )
+        rows = [
+            row
+            for row in obs.audit_history(self.conn)
+            if row["action"] == "memory.archived"
+        ]
+        self.assertTrue(rows)
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["count"], 1)
+        self.assertEqual(detail["held_for_conflict"], 1)
         self.assertEqual(len(memory.list_conflict_clusters(self.conn)), 1)
 
     def test_archive_stale_thresholds_are_clamped(self):

@@ -1333,13 +1333,6 @@ def _migrate_v13(conn: sqlite3.Connection) -> None:
     )
 
 
-def _migrate_v1(conn: sqlite3.Connection) -> None:
-    # Local import: db imports this module lazily inside init_db().
-    from .db import SCHEMA
-
-    _exec_script(conn, SCHEMA)
-
-
 # The registry is append-only. Never edit, reorder, or reformat a released
 # entry: its source is hashed and stored in schema_migrations on first apply.
 

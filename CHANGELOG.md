@@ -139,9 +139,11 @@
   it, applies a changed predicate while the fact still matches the imported
   value, never resurrects a deleted/superseded source fact, and demotes an
   existing trusted fact to `untrusted` when an untrusted note changes it
-  (taint only moves toward `untrusted`). Credential-shaped values (AWS key ids
-  and secrets, GitHub/Slack/OpenAI/Google/Stripe tokens, JWTs, and URL
-  userinfo) are skipped even under a neutral predicate.
+  (taint only moves toward `untrusted`). Credential-shaped values (AWS key ids,
+  AWS secrets of exactly 40 base64 characters with or without `/`/`+` — a
+  40-character hex hash is not treated as a secret — GitHub/Slack/OpenAI/Google/
+  Stripe tokens, JWTs, and URL userinfo) are skipped even under a neutral
+  predicate.
 - Errors are now a contract (#124): every user-facing failure carries a stable
   `code`, a `category` (usage/auth/policy/budget/network/conflict/internal), a
   `retryable` flag, human `remediation`, a `docs_url` anchor and a random

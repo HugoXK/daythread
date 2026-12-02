@@ -44,6 +44,10 @@ SECRET_PREDICATES = {
     "bearer",
     "aws_access_key_id",
     "aws_secret_access_key",
+    "aws_access_key",
+    "aws_secret_key",
+    "secret_access_key",
+    "secret_key_id",
     "deploy_key",
     "signing_key",
     "encryption_key",
@@ -61,9 +65,11 @@ CREDENTIAL_VALUE = re.compile(
     r"\b(?:sk|rk)_live_[A-Za-z0-9]{10,}\b|"
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|"
     r"https?://[^/\s:@]+:[^/\s:@]+@|"
-    # An AWS secret is 40 characters with at least one ``/`` or ``+``.  Do not
-    # reject a plain 40-char hex commit id as a credential.
-    r"\b(?=[A-Za-z0-9/+=]{40}\b)[A-Za-z0-9/+=]*[/+][A-Za-z0-9/+=]*\b"
+    # An AWS secret is exactly 40 characters of its base64 alphabet.  It need
+    # not contain ``/`` or ``+`` (``je7t7a7...v3z1`` does not), so the shape is
+    # the length and alphabet; a plain 40-character hex hash (a git or sha1 id,
+    # which a note may legitimately carry) is excluded.
+    r"\b(?=[A-Za-z0-9/+=]{40}\b)(?![0-9a-fA-F]{40}\b)[A-Za-z0-9/+=]{40}\b"
     r")"
 )
 SECRET_INLINE = re.compile(
@@ -742,6 +748,20 @@ def import_markdown(
                         if location["deleted_at"]
                         else "superseded; history kept"
                     ),
+                }
+            )
+            continue
+        if (location is not None and location.get("archived_at")) or (
+            duplicate is not None and duplicate.get("archived_at")
+        ):
+            # An archived fact is out of default search on purpose; a re-import
+            # must not quietly revive it or rewrite it behind that decision.
+            counts["skipped"] += 1
+            items.append(
+                {
+                    **candidate,
+                    "status": "skipped",
+                    "reason": "archived; the import does not revive an archived fact",
                 }
             )
             continue
