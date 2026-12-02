@@ -428,9 +428,18 @@ def memory_search(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
 def brief_generate(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     from . import brief
 
-    data = brief.evening_brief(ctx.conn) if args.get("evening") else brief.morning_brief(ctx.conn)
+    kind = "evening" if args.get("evening") else "morning"
+    record = brief.compose(
+        ctx.conn,
+        kind,
+        length=str(args.get("length", "standard")),
+        home=ctx.home,
+        notify=False,
+        persist=False,
+    )
     return ToolResult(
-        summary="generated {} brief".format(data["kind"]), data={"brief": data}
+        summary="generated {} brief".format(kind),
+        data={"brief": record, "sections": record["sections"], "citations": record["citations"]},
     )
 
 

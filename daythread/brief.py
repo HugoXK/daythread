@@ -6,12 +6,13 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
-from . import obs, proactivity
+from . import ledger, obs, proactivity
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import ValidationError
 
@@ -463,12 +464,14 @@ def compose(
     delivered: bool = True,
     synthesize: Optional[Callable[[str], str]] = None,
     include_sensitive: bool = False,
+    persist: bool = True,
 ) -> Dict[str, Any]:
     """Compose, persist and (optionally) deliver one idempotent daily brief."""
     if kind not in KINDS:
         raise ValidationError("brief kind must be morning or evening")
     if length not in LENGTHS:
         raise ValidationError("brief length must be short, standard, or long")
+    started = time.perf_counter()
     moment = _today(now)
     local_date = moment.date().isoformat()
     existing = conn.execute(
@@ -502,31 +505,62 @@ def compose(
         "delivered_at": None,
         "notification_id": uuid4().hex if notify else None,
     }
-    conn.execute(
-        """
-        INSERT INTO briefs(
-            id, kind, local_date, generated_at, model, context_hash,
-            sections_json, citations_json, status, degraded, fallback_reason,
-            delivered_at, notification_id, length
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-        """,
-        (
-            record["id"],
-            kind,
-            local_date,
-            record["generated_at"],
-            record["model"],
-            record["context_hash"],
-            canonical(sections),
-            canonical(citations),
-            record["status"],
-            record["degraded"],
-            record["fallback_reason"],
-            record["notification_id"],
-            length,
-        ),
-    )
-    conn.commit()
+    if persist:
+        try:
+            conn.execute(
+                """
+                INSERT INTO briefs(
+                    id, kind, local_date, generated_at, model, context_hash,
+                    sections_json, citations_json, framing, status, degraded,
+                    fallback_reason, delivered_at, notification_id, length
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    record["id"],
+                    kind,
+                    local_date,
+                    record["generated_at"],
+                    record["model"],
+                    record["context_hash"],
+                    canonical(sections),
+                    canonical(citations),
+                    framing,
+                    record["status"],
+                    record["degraded"],
+                    record["fallback_reason"],
+                    record["notification_id"],
+                    length,
+                ),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            # Another scheduler won the unique (kind, local_date) race.  Its
+            # row is canonical; replay it instead of leaking a traceback or
+            # inserting a second brief.  The winner owns delivery.
+            conn.rollback()
+            row = conn.execute(
+                "SELECT * FROM briefs WHERE kind = ? AND local_date = ?",
+                (kind, local_date),
+            ).fetchone()
+            if row is None:
+                raise
+            return _record(row, replayed=True)
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        obs.set_metric(conn, "brief.latency_ms", elapsed_ms)
+        obs.incr(conn, "brief.generated")
+        obs.incr(conn, "brief.generated.{}".format(kind))
+        obs.incr(conn, "brief.citations", len(citations))
+        detail = {
+            "kind": kind,
+            "length": length,
+            "context_hash": record["context_hash"],
+            "citations": [item.get("id") or item.get("evidence_id") for item in citations],
+            "degraded": record["degraded"],
+        }
+        obs.audit(conn, "brief.generated", target=record["id"], detail=detail)
+        ledger.append_event(conn, "brief", "brief.generated", dict(detail))
+
     record["text"] = _render_sections(record)
     if notify:
         record = _deliver(conn, record, home, delivered)
@@ -548,6 +582,7 @@ def _deliver(
     ).fetchone()
     status = "generated"
     delivered_at = None
+    failed = False
     if delivered and home is not None:
         try:
             outbox = Path(home) / "outbox" / "notifications.jsonl"
@@ -568,6 +603,7 @@ def _deliver(
                 )
         except OSError:
             delivered = False
+            failed = True
         else:
             status = "delivered"
             delivered_at = utc_now()
@@ -607,9 +643,35 @@ def _deliver(
     record["notification_id"] = notification_id
     record["status"] = status if delivered else "undelivered"
     record["delivered_at"] = delivered_at
-    obs.incr(conn, "brief.{}".format(record["status"]))
+    if failed:
+        obs.incr(conn, "brief.delivery_failures")
+        obs.audit(
+            conn,
+            "brief.failed",
+            target=record["id"],
+            detail={"kind": record["kind"], "reason": "outbox write failed"},
+        )
+    elif delivered:
+        obs.incr(conn, "brief.delivered")
+        obs.audit(
+            conn,
+            "brief.delivered",
+            target=record["id"],
+            detail={
+                "kind": record["kind"],
+                "context_hash": record.get("context_hash"),
+                "citations": len(record.get("citations") or []),
+            },
+        )
+    else:
+        obs.incr(conn, "brief.queued")
+        obs.audit(
+            conn,
+            "brief.queued",
+            target=record["id"],
+            detail={"kind": record["kind"], "reason": "delivery deferred"},
+        )
     return record
-
 
 def render(brief: Dict[str, Any]) -> str:
     if brief.get("sections"):

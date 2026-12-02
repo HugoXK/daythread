@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -262,6 +263,74 @@ class BriefV2Test(unittest.TestCase):
             "SELECT * FROM notifications WHERE kind = 'morning'"
         ).fetchone()
         self.assertEqual(notification["status"], "queued")
+
+
+    def test_replay_keeps_framing(self):
+        self._seed()
+        first = brief.compose(
+            self.conn,
+            "morning",
+            now=self.now,
+            synthesize=lambda prompt: "Design review",
+        )
+        self.assertIn("Design review", first["text"])
+        replay = brief.compose(self.conn, "morning", now=self.now)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["framing"], first["framing"])
+        self.assertIn("Design review", replay["text"])
+
+    def test_concurrent_first_compose_replays_instead_of_raising(self):
+        self._seed()
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+
+        def run():
+            conn = connect(self.home / "db.sqlite")
+            try:
+                results.append(
+                    brief.compose(
+                        conn,
+                        "morning",
+                        now=self.now,
+                        synthesize=lambda prompt: (barrier.wait(), "")[1],
+                    )
+                )
+            except Exception as exc:  # pragma: no cover - the assertion reports it
+                errors.append(exc)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(sum(1 for item in results if item.get("replayed")), 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM briefs").fetchone()[0], 1
+        )
+
+    def test_failed_delivery_retries_after_outbox_recovers(self):
+        self._seed()
+        outbox = self.home / "outbox"
+        outbox.write_text("not a directory")
+        first = brief.compose(
+            self.conn, "morning", now=self.now, home=self.home, notify=True, delivered=True
+        )
+        self.assertEqual(first["status"], "undelivered")
+        outbox.unlink()
+        second = brief.compose(
+            self.conn, "morning", now=self.now, home=self.home, notify=True, delivered=True
+        )
+        self.assertEqual(second["status"], "delivered")
+        self.assertTrue(second["replayed"])
+        self.assertEqual(
+            len((outbox / "notifications.jsonl").read_text().splitlines()), 1
+        )
+
 
 
 if __name__ == "__main__":

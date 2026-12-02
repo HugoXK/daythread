@@ -368,7 +368,7 @@ def _make_handler(
                     if evening
                     else brief.morning_brief(conn)
                 )
-                record = brief.compose(conn, kind, length=length, data=data)
+                record = brief.compose(conn, kind, length=length, data=data, persist=False)
                 payload = dict(data)
                 payload.update(
                     {
@@ -511,6 +511,7 @@ def _make_handler(
                     counterparty=body.get("counterparty"),
                     direction=str(body.get("direction", "outbound")),
                     due_at=body.get("due_at"),
+                    sensitivity=str(body.get("sensitivity", "normal")),
                 )
             if (
                 method == "POST"
@@ -531,7 +532,10 @@ def _make_handler(
                     return 200, commitments.drop(conn, commitment_id)
                 if action == "complete":
                     return 200, commitments.complete(
-                        conn, commitment_id, str(body.get("evidence", ""))
+                        conn,
+                        commitment_id,
+                        str(body.get("evidence", "")),
+                        source=str(body.get("source", "local")),
                     )
                 if action == "followup":
                     return 201, commitments.propose_followup(

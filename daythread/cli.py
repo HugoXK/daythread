@@ -382,11 +382,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     commitment = sub.add_parser("commitment", help="track confirmed commitments")
     commitment_sub = commitment.add_subparsers(dest="commitment_cmd", required=True)
-    commitment_create = commitment_sub.add_parser("create", help="propose a commitment")
+    commitment_create = commitment_sub.add_parser(
+        "create", aliases=["add"], help="propose a commitment"
+    )
     commitment_create.add_argument("description")
     commitment_create.add_argument("--counterparty", default=None)
     commitment_create.add_argument("--due", default=None)
     commitment_create.add_argument("--direction", choices=("outbound", "inbound"), default="outbound")
+    commitment_create.add_argument(
+        "--sensitivity",
+        choices=("normal", "sensitive", "secret", "health"),
+        default="normal",
+    )
     commitment_list = commitment_sub.add_parser("list", help="list commitments")
     commitment_list.add_argument("--status", default=None)
     commitment_confirm = commitment_sub.add_parser("confirm", help="confirm a proposal")
@@ -397,9 +404,14 @@ def build_parser() -> argparse.ArgumentParser:
     commitment_snooze.add_argument("--until", required=True)
     commitment_drop = commitment_sub.add_parser("drop", help="drop a commitment")
     commitment_drop.add_argument("id")
-    commitment_done = commitment_sub.add_parser("complete", help="complete with evidence")
+    commitment_done = commitment_sub.add_parser(
+        "complete", aliases=["done"], help="complete with evidence"
+    )
     commitment_done.add_argument("id")
     commitment_done.add_argument("--evidence", required=True)
+    commitment_done.add_argument(
+        "--source", choices=("local", "connector", "system"), default="local"
+    )
     commitment_followup = commitment_sub.add_parser("followup", help="propose a follow-up send")
     commitment_followup.add_argument("id")
 
@@ -1501,13 +1513,14 @@ def _commitment(args: argparse.Namespace, conn, home: Path) -> None:
     from . import commitments
 
     command = args.commitment_cmd
-    if command == "create":
+    if command in ("create", "add"):
         item = commitments.propose(
             conn,
             args.description,
             counterparty=args.counterparty,
             direction=args.direction,
             due_at=args.due,
+            sensitivity=args.sensitivity,
         )
     elif command == "list":
         items = commitments.list_commitments(conn, status=args.status)
@@ -1530,8 +1543,10 @@ def _commitment(args: argparse.Namespace, conn, home: Path) -> None:
         item = commitments.snooze(conn, args.id, args.until)
     elif command == "drop":
         item = commitments.drop(conn, args.id)
-    elif command == "complete":
-        item = commitments.complete(conn, args.id, args.evidence)
+    elif command in ("complete", "done"):
+        item = commitments.complete(
+            conn, args.id, args.evidence, source=args.source
+        )
     elif command == "followup":
         item = commitments.propose_followup(conn, home, args.id)
     else:  # pragma: no cover - argparse owns the choices

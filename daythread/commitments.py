@@ -31,7 +31,11 @@ def _parse_due(value: Optional[str]) -> Optional[datetime]:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    if not parsed.tzinfo:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    # Normalize every stored instant to UTC so lexicographic and SQLite string
+    # comparisons mean the same instant regardless of the caller's offset.
+    return parsed.astimezone(timezone.utc)
 
 
 def _past_due(parsed: datetime, raw: Optional[str], moment: datetime) -> bool:
@@ -40,6 +44,14 @@ def _past_due(parsed: datetime, raw: Optional[str], moment: datetime) -> bool:
     if len(str(raw or "").strip()) == 10:
         return parsed.date() < moment.date()
     return parsed < moment
+
+
+def _reached(parsed: datetime, raw: Optional[str], moment: datetime) -> bool:
+    # A date-only due date is reached for the whole of that day; a timestamp is
+    # reached once its instant (not its text) has passed.
+    if len(str(raw or "").strip()) == 10:
+        return parsed.date() <= moment.date()
+    return parsed <= moment
 
 
 def _row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -68,6 +80,7 @@ def propose(
     source: str = "user",
     fact_id: Optional[str] = None,
     run_id: Optional[str] = None,
+    sensitivity: str = "normal",
 ) -> Dict[str, Any]:
     """Store a proposal. Nothing becomes active or reminder-eligible here."""
     description = str(description or "").strip()
@@ -75,6 +88,8 @@ def propose(
         raise ValidationError("commitment description is required")
     if direction not in ("outbound", "inbound"):
         raise ValidationError("commitment direction must be outbound or inbound")
+    if sensitivity not in ("normal", "sensitive", "secret", "health"):
+        raise ValidationError("commitment sensitivity must be normal, sensitive, secret, or health")
     moment = _now(now)
     parsed = _parse_due(due_at)
     needs_clarification = bool(str(due_at or "").strip()) and parsed is None
@@ -101,9 +116,9 @@ def propose(
         """
         INSERT INTO commitments(
             id, description, counterparty, direction, due_at, due_raw, status,
-            needs_clarification, source, fact_id, run_id, reminder_policy,
-            created_at, updated_at
-        ) VALUES(?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?)
+            needs_clarification, sensitivity, source, fact_id, run_id,
+            reminder_policy, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             commitment_id,
@@ -113,6 +128,7 @@ def propose(
             stored_due,
             str(due_at) if needs_clarification else None,
             int(needs_clarification),
+            sensitivity,
             source,
             fact_id,
             run_id,
@@ -216,18 +232,32 @@ def snooze(
 def wake(
     conn: sqlite3.Connection, now: Optional[datetime] = None
 ) -> int:
-    """Return snoozed commitments whose wake time has passed to active."""
+    """Return snoozed commitments whose wake time has passed to active.
+
+    ``snoozed_until`` may carry any UTC offset, so instants are compared after
+    parsing: ``09:00+08:00`` and ``01:00+00:00`` are the same instant but sort
+    far apart as strings.
+    """
     moment = _now(now)
-    cursor = conn.execute(
+    woken = 0
+    rows = conn.execute(
         """
-        UPDATE commitments
-        SET status = 'active', snoozed_until = NULL, updated_at = ?
-        WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ?
-        """,
-        (utc_now(), moment.isoformat()),
-    )
-    conn.commit()
-    return int(cursor.rowcount or 0)
+        SELECT id, snoozed_until FROM commitments
+        WHERE status = 'snoozed' AND snoozed_until IS NOT NULL
+        """
+    ).fetchall()
+    for row in rows:
+        scheduled = _parse_due(row["snoozed_until"])
+        if scheduled is None or scheduled > moment:
+            continue
+        conn.execute(
+            "UPDATE commitments SET status = 'active', snoozed_until = NULL, updated_at = ? WHERE id = ?",
+            (utc_now(), row["id"]),
+        )
+        woken += 1
+    if woken:
+        conn.commit()
+    return woken
 
 
 def drop(
@@ -253,15 +283,34 @@ def complete(
     commitment_id: str,
     evidence_id: str,
     now: Optional[datetime] = None,
+    source: str = "local",
 ) -> Dict[str, Any]:
-    """Complete with evidence; a conflicting later claim needs review."""
+    """Complete with evidence; a conflicting later claim needs review.
+
+    ``source`` names who says it is done. Connector evidence is not proof of a
+    human's local state: when it contradicts an active commitment it is routed
+    to review instead of silently flipping the status.
+    """
     if not str(evidence_id or "").strip():
         raise ValidationError("completion requires evidence")
+    if source not in ("local", "connector", "system"):
+        raise ValidationError("completion source must be local, connector, or system")
     item = _get(conn, commitment_id)
     if item["status"] == "dropped":
         raise ValidationError("a dropped commitment cannot be completed")
     if item["status"] == "needs_review":
         return item
+    connector_sourced = source == "connector" or str(evidence_id).startswith("connector:")
+    if connector_sourced and item["status"] == "active":
+        reason = "connector evidence needs review: {}".format(evidence_id)
+        conn.execute(
+            "UPDATE commitments SET status = 'needs_review', review_reason = ?, updated_at = ? WHERE id = ?",
+            (reason, utc_now(), commitment_id),
+        )
+        conn.commit()
+        obs.audit(conn, "commitment.needs_review", target=commitment_id, detail={"source": source})
+        obs.incr(conn, "commitments.needs_review")
+        return _get(conn, commitment_id)
     if item["status"] == "done":
         if item.get("completed_evidence_id") == evidence_id:
             return item
@@ -279,10 +328,11 @@ def complete(
     conn.execute(
         """
         UPDATE commitments
-        SET status = 'done', completed_evidence_id = ?, completed_at = ?, updated_at = ?
+        SET status = 'done', completed_evidence_id = ?, completed_source = ?,
+            completed_at = ?, updated_at = ?
         WHERE id = ?
         """,
-        (evidence_id, utc_now(), utc_now(), commitment_id),
+        (evidence_id, str(source), utc_now(), utc_now(), commitment_id),
     )
     conn.commit()
     obs.audit(conn, "commitment.complete", target=commitment_id, detail={"status": "done"})
@@ -299,19 +349,24 @@ def scan_due(
     rows = conn.execute(
         """
         SELECT * FROM commitments
-        WHERE status = 'active' AND due_at IS NOT NULL AND due_at <= ?
-        ORDER BY due_at
-        """,
-        (moment.isoformat(),),
+        WHERE status = 'active' AND due_at IS NOT NULL
+        """
     ).fetchall()
     created: List[Dict[str, Any]] = []
     from . import proactivity
 
+    due_rows = []
     for row in rows:
         item = _row(row)
-        due = _parse_due(item["due_at"])
-        if due is None:
+        if item.get("sensitivity") in ("secret", "health"):
             continue
+        due = _parse_due(item["due_at"])
+        if due is None or not _reached(due, item["due_at"], moment):
+            continue
+        due_rows.append((due, item))
+    due_rows.sort(key=lambda pair: pair[0])
+
+    for due, item in due_rows:
         kind = "commitment_due"
         title = "Commitment due: {}".format(item["description"])
         if due.date() < moment.date():
@@ -377,5 +432,9 @@ def send_followup(
     if run.get("state") != "approved":
         raise PolicyDeniedError(
             "commitment follow-up {} requires an approved run".format(run_id)
+        )
+    if str(run.get("intent") or "") != "commitment follow-up {}".format(commitment_id):
+        raise PolicyDeniedError(
+            "run {} is not the follow-up for commitment {}".format(run_id, commitment_id)
         )
     return runtime.execute_run(conn, Path(home), run_id)

@@ -424,11 +424,12 @@ def _as_utc(value: Any) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def _week_bounds(week: str, now: datetime) -> tuple:
+def _week_bounds(week: str, now: datetime, zone: ZoneInfo) -> tuple:
+    local = now.astimezone(zone)
     if week in ("current", "this"):
-        start = now.date() - timedelta(days=now.weekday())
+        start = local.date() - timedelta(days=local.weekday())
     elif week in ("last", "previous"):
-        start = now.date() - timedelta(days=now.weekday() + 7)
+        start = local.date() - timedelta(days=local.weekday() + 7)
     else:
         match = re.fullmatch(r"(\d{4})-W(\d{2})", str(week or ""))
         if not match:
@@ -511,7 +512,10 @@ def _report_counts(conn: sqlite3.Connection, start: datetime, end: datetime) -> 
         },
         "delivered_by_kind": delivered,
         "feedback": feedback_counts,
-        "deferred": {"total": deferred, "reasons": {"awaiting_budget": deferred}},
+        # The reason is not known here: suppression happens in the dispatcher
+        # (budget, quiet hours, score threshold), so name it undetermined
+        # instead of inventing a cause.
+        "deferred": {"total": deferred, "reasons": {"undetermined": deferred}},
         "budget": budget,
         "interrupts": interrupts,
         "emergency_lane": emergency,
@@ -680,11 +684,13 @@ def weekly_report(
 ) -> Dict[str, Any]:
     """Build the weekly transparency report from candidates/feedback/budgets."""
     moment = _now(now)
-    start_date, end_date = _week_bounds(week, moment)
     try:
         zone = ZoneInfo(timezone_name)
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValidationError("unknown timezone: {}".format(timezone_name)) from exc
+    # Week boundaries follow the user's own calendar: a Monday 01:00 local
+    # moment is still Sunday in UTC and must not report last week.
+    start_date, end_date = _week_bounds(week, moment, zone)
     start = datetime.combine(start_date, time.min, tzinfo=zone)
     end = start + timedelta(days=7)
     required = ("candidates", "feedback", "budgets", "proactivity_reports")

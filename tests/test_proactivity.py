@@ -183,6 +183,7 @@ class WeeklyReportTest(unittest.TestCase):
         self.assertEqual(counts["delivered_by_kind"], {"approval": 1, "task": 2})
         self.assertEqual(counts["feedback"], {"accept": 1, "ignore": 1, "mute": 2})
         self.assertEqual(counts["deferred"]["total"], 1)
+        self.assertEqual(counts["deferred"]["reasons"], {"undetermined": 1})
         self.assertEqual(counts["false_positives"], 2)
         self.assertEqual(counts["interrupts"], 3)
         self.assertEqual(len(counts["budget"]), 3)
@@ -288,6 +289,22 @@ class WeeklyReportTest(unittest.TestCase):
             proactivity.weekly_report(
                 self.conn, timezone_name="Not/AZone", now=REPORT_NOW, deliver=False
             )
+
+
+
+    def test_timezone_week_bounds_use_local_monday(self):
+        # 2026-11-29 16:30Z is Monday 00:30 in Shanghai, so the current week
+        # starts on 2026-11-30 locally, not on the UTC Sunday's week.
+        moment = datetime(2026, 11, 29, 16, 30, tzinfo=timezone.utc)
+        report = proactivity.weekly_report(
+            self.conn,
+            week="current",
+            timezone_name="Asia/Shanghai",
+            now=moment,
+            home=self.home,
+            deliver=False,
+        )
+        self.assertEqual(report["week_start"], "2026-11-30")
 
 
 class CommitmentTest(unittest.TestCase):
@@ -443,6 +460,53 @@ class CommitmentTest(unittest.TestCase):
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM commitments").fetchone()[0], 1
         )
+
+    def test_connector_completion_requires_review(self):
+        from daythread import commitments
+
+        commitment = self._proposal()
+        commitments.confirm(self.conn, commitment["id"], now=self.now)
+        review = commitments.complete(
+            self.conn,
+            commitment["id"],
+            evidence_id="connector:event-42",
+            now=self.now,
+        )
+        self.assertEqual(review["status"], "needs_review")
+        self.assertIn("connector", review["review_reason"])
+
+    def test_sensitive_commitment_is_not_reminded(self):
+        from daythread import commitments
+
+        commitment = self._proposal(sensitivity="secret")
+        commitments.confirm(self.conn, commitment["id"], now=self.now)
+        self.assertEqual(commitments.scan_due(self.conn, now=self.now), [])
+
+    def test_offset_due_is_compared_as_an_instant(self):
+        # 09:00+08:00 is 01:00Z, already past at 09:00Z.
+        with self.assertRaises(ValidationError):
+            self._proposal(due_at="2026-12-02T09:00:00+08:00")
+        future = self._proposal(due_at="2026-12-02T18:00:00+08:00")
+        self.assertEqual(future["due_at"], "2026-12-02T10:00:00+00:00")
+
+    def test_followup_requires_the_matching_run(self):
+        from daythread import commitments, runtime
+
+        commitment = self._proposal()
+        commitments.confirm(self.conn, commitment["id"], now=self.now)
+        other = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "someone@example.com", "subject": "Other", "body": "Other"},
+            intent="not this commitment",
+        )
+        runtime.approve(self.conn, self.home, other["id"])
+        with self.assertRaises(PolicyDeniedError):
+            commitments.send_followup(
+                self.conn, self.home, commitment["id"], other["id"]
+            )
+
 
 
 if __name__ == "__main__":

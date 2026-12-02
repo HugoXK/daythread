@@ -1267,6 +1267,7 @@ def _migrate_v13(conn: sqlite3.Connection) -> None:
             context_hash    TEXT NOT NULL,
             sections_json   TEXT NOT NULL,
             citations_json  TEXT NOT NULL,
+            framing         TEXT,
             status          TEXT NOT NULL DEFAULT 'generated',
             degraded        INTEGER NOT NULL DEFAULT 0,
             fallback_reason TEXT,
@@ -1307,12 +1308,14 @@ def _migrate_v13(conn: sqlite3.Connection) -> None:
                                       'dropped', 'needs_review'
                                   )),
             needs_clarification   INTEGER NOT NULL DEFAULT 0,
+            sensitivity           TEXT NOT NULL DEFAULT 'normal',
             source                TEXT NOT NULL DEFAULT 'user',
             fact_id               TEXT,
             run_id                TEXT,
             reminder_policy       TEXT NOT NULL
                                   DEFAULT '{"on_due": true, "followup_days": [1]}',
             completed_evidence_id TEXT,
+            completed_source      TEXT,
             review_reason         TEXT,
             created_at            TEXT NOT NULL,
             updated_at            TEXT NOT NULL,
