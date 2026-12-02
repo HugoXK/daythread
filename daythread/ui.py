@@ -255,6 +255,8 @@ h1{font-size:20px;margin:0 0 4px}
 h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:26px 0 8px}
 .health{font-family:ui-monospace,monospace;color:var(--ok)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px}
+.card.warning{border-color:var(--bad);background:#2a151b}
+code{font-family:ui-monospace,monospace;font-size:12px}
 .muted{color:var(--muted)}
 ul.plain{list-style:none;margin:0;padding:0}
 li.row{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
@@ -277,7 +279,62 @@ def _script_payload(value: Any) -> str:
     return text.replace("<", "\\u003c").replace(">", "\\u003e")
 
 
-def _shell(title: str, page_nonce: str, body: str, payload: Any, script: str) -> str:
+_EMBED_OFF_NOTICE = (
+    '<div class="card" role="note" data-embed-token-off>'
+    "Token embedding is off (<code>api.ui_embed_token=0</code>): this page does "
+    "not carry the API bearer token. To load a session that embeds it, run "
+    "<code>dt ui --embed-token</code> or set <code>api.ui_embed_token=1</code> "
+    "first; that opt-in puts the token in the page and may leave it in browser "
+    "history and caches."
+    "</div>\n"
+)
+
+_EMBED_ON_WARNING = (
+    '<div class="card warning" role="alert" data-embed-token-warning>'
+    "<strong>Operator opt-in: this page embeds the API bearer token.</strong> "
+    "The token is visible in the page source and may be retained in browser "
+    "history, caches, or a saved copy. Any local process that can read this "
+    "response can use it. Set <code>api.ui_embed_token=0</code> (or run "
+    "<code>dt ui</code> without <code>--embed-token</code>) to turn this off."
+    "</div>\n"
+)
+
+_AUTH_JS = """
+const TOKEN = __TOKEN__;
+window.DAYTHREAD_TOKEN = TOKEN;
+window.daythreadApi = function (path, options) {
+  options = options || {};
+  options.headers = Object.assign({}, options.headers || {}, {
+    Authorization: 'Bearer ' + TOKEN
+  });
+  return fetch(path, options).then(function (response) {
+    if (!response.ok) {
+      return response.text().then(function (text) {
+        throw new Error(text || ('HTTP ' + response.status));
+      });
+    }
+    return response.json();
+  });
+};
+"""
+
+
+def _embed_banner(embed_token: Optional[str]) -> str:
+    """The visible statement for the chosen token mode; never contains the token."""
+    return _EMBED_ON_WARNING if embed_token is not None else _EMBED_OFF_NOTICE
+
+
+def _shell(
+    title: str,
+    page_nonce: str,
+    body: str,
+    payload: Any,
+    script: str,
+    embed_token: Optional[str] = None,
+) -> str:
+    auth_script = ""
+    if embed_token is not None:
+        auth_script = _AUTH_JS.replace("__TOKEN__", _script_payload(embed_token))
     return (
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
@@ -295,7 +352,7 @@ def _shell(title: str, page_nonce: str, body: str, payload: Any, script: str) ->
         css=_CSS,
         body=body,
         payload=_script_payload(payload),
-        script=script,
+        script=auth_script + script,
     )
 
 
@@ -378,9 +435,12 @@ _APPROVALS_JS = """
 """
 
 
-def today_page(conn, csrf: str, page_nonce: str) -> str:
+def today_page(
+    conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
+) -> str:
     view = today_view(conn)
     parts = [
+        _embed_banner(embed_token),
         "<h1>Today</h1>",
         '<p class="muted">{} · health: <span class="health">{}</span></p>'.format(
             esc(view["date"]), esc(view["health"])
@@ -415,7 +475,14 @@ def today_page(conn, csrf: str, page_nonce: str) -> str:
         '<input id="palette-q" type="search" placeholder="Search runs, facts, connectors" '
         'autocomplete="off"><ul id="palette-results"></ul></dialog>',
     ]
-    return _shell("Today", page_nonce, "\n".join(parts), {"palette": view["palette"]}, _TODAY_JS)
+    return _shell(
+        "Today",
+        page_nonce,
+        "\n".join(parts),
+        {"palette": view["palette"]},
+        _TODAY_JS,
+        embed_token=embed_token,
+    )
 
 
 _COPY_TRACE_SCRIPT = """
@@ -454,7 +521,9 @@ def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
     return _shell(str(problem.get("title", "Error")), page_nonce, body, payload, _COPY_TRACE_SCRIPT)
 
 
-def approvals_page(conn, csrf: str, page_nonce: str) -> str:
+def approvals_page(
+    conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
+) -> str:
     runs = [runtime.get_run(conn, item["id"]) for item in runtime.pending_runs(conn)]
     rows = []
     for position, run in enumerate(runs):
@@ -480,6 +549,7 @@ def approvals_page(conn, csrf: str, page_nonce: str) -> str:
             )
         )
     body = [
+        _embed_banner(embed_token),
         "<h1>Approvals</h1>",
         '<p class="muted">Move with <kbd>j</kbd>/<kbd>k</kbd>, approve with <kbd>a</kbd>, '
         "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>",
@@ -487,4 +557,11 @@ def approvals_page(conn, csrf: str, page_nonce: str) -> str:
         "".join(rows) or '<li class="muted">No pending approvals.</li>',
         "</ul>",
     ]
-    return _shell("Approvals", page_nonce, "\n".join(body), {"count": len(runs)}, _APPROVALS_JS)
+    return _shell(
+        "Approvals",
+        page_nonce,
+        "\n".join(body),
+        {"count": len(runs)},
+        _APPROVALS_JS,
+        embed_token=embed_token,
+    )

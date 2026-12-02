@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `/ui` embeds the API bearer token only on explicit operator opt-in (`#15`,
+  Option A): `api.ui_embed_token` defaults to `0`, so an unauthenticated
+  `GET /ui` carries no credential and the page explains the opt-in.
+  `dt ui --embed-token` opts in for one process; the persisted
+  `api.ui_embed_token=1` setting opts in across processes. The page then says
+  the token is present and may remain in browser history or caches. The CLI and
+  approval flow are unchanged, and the approval form still uses the derived
+  CSRF token.
 - Errors are now a contract (#124): every user-facing failure carries a stable
   `code`, a `category` (usage/auth/policy/budget/network/conflict/internal), a
   `retryable` flag, human `remediation`, a `docs_url` anchor and a random

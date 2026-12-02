@@ -59,7 +59,7 @@ T3 checklist), `docs/DESIGN.md` (architecture), `docs/security/attack-trees/`.
 | B3 | Forged step/taint | Plan changed after approval | Approval object is the record | Plan text in logs | Approval flood | Untrusted step lands approved |
 | B4 | Spoofed webhook source | Edited content (HMAC covers) | Webhook events stored | Exfil via connector | Payload size/rate | Content read as instruction |
 | B5 | Relay impersonates device | Bundle tamper (AES-GCM fails) | Sync audited | Token theft from bundle | Sync loop | Hijack via relayed token |
-| B6 | CSRF on `/ui` | Approve request mutation | Access log | Token in page (R2), cross-origin read | Request flood | Unauthenticated call |
+| B6 | CSRF on `/ui` | Approve request mutation | Access log | Token in page only on opt-in (R2), cross-origin read | Request flood | Unauthenticated call |
 | B7 | Action tag swapped | Workflow edited in PR | CI logs | Secrets in logs | Runner exhaustion | PR code with write token |
 | B8 | Foreign backup | Checksum mismatch | Export provenance | Secrets in backup | Large export | Restore of attacker bundle |
 
@@ -76,7 +76,7 @@ T3 checklist), `docs/DESIGN.md` (architecture), `docs/security/attack-trees/`.
 | R | Risk | Owner | Status | Expiry |
 |---|---|---|---|---|
 | R1 | Actions by mutable tag (e.g. `actions/checkout@v4`), release key handling | Security | Open (`#236` closed, folded into post-thaw list) | 2027-03-01 |
-| R2 | `/ui` hands the bearer token to the page (no HttpOnly session) | Security | Open (`#15`) | 2027-03-01 |
+| R2 | `/ui` hands the bearer token to the page (no HttpOnly session) | Security | Mitigated (`#15`): default `api.ui_embed_token=0`; the explicit opt-in retains the page/history exposure | 2027-03-01 |
 | R3 | Runner error can leave a stale gate success | Security | Open (`#218`) | 2027-03-01 |
 | R4 | Author admission is a name with a lifetime | Security | Open (`#196`) | 2027-03-01 |
 | R5 | `resource` unset until `#54`; canonicalize before `fnmatch` then | Security | Open (`#54`) | 2027-03-01 |
