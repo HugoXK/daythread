@@ -113,6 +113,15 @@ class TodayHome(UiV2Test):
         self.assertIn("send the deck", body)
         self.assertIn('health: <span class="health">ok · 1 runs · 1 pending</span>', body)
 
+    def test_proactivity_and_commitment_pages(self):
+        status, _, report = self.get("/ui/proactivity")
+        self.assertEqual(status, 200)
+        self.assertIn("data-proactivity-report", report)
+        self.assertIn("checksum", report)
+        status, _, commitments = self.get("/ui/commitments")
+        self.assertEqual(status, 200)
+        self.assertIn("data-commitments", commitments)
+
     def test_empty_db_health_unknown(self):
         _, _, body = self.get("/ui")
         self.assertIn('health: <span class="health">unknown</span>', body)

@@ -38,7 +38,7 @@ written.
 | GET | `/v1/health` | liveness |
 | GET | `/v1/version` | version |
 | GET | `/v1/openapi.json` | OpenAPI document |
-| GET | `/v1/today?evening=1` | brief |
+| GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
 | GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`) |
 | GET/DELETE | `/v1/facts/{id}` | get/tombstone |
 | GET/POST | `/v1/runs` | list/propose (`taint`, `force_approval`, `Idempotency-Key`); `stale=1` lists runs with an expired lease |
@@ -49,6 +49,10 @@ written.
 | POST | `/v1/runs/{id}/recover` | take over a run whose lease expired; returns `{recovered, run}` |
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |
+| GET/POST | `/v1/proactivity/report` | weekly transparency report (`week`, `timezone`, `deliver`) |
+| GET/POST | `/v1/commitments` | list/propose commitments |
+| GET | `/v1/commitments/{id}` | one commitment |
+| POST | `/v1/commitments/{id}/confirm\|snooze\|drop\|complete\|followup` | commitment actions |
 | GET | `/v1/connectors` | connector status |
 | POST | `/v1/connectors/{id}/sync` | sync |
 | POST | `/v1/connectors/{id}/actions/{action}` | propose a write action |
@@ -59,6 +63,8 @@ written.
 | GET | `/v1/metrics` | JSON metrics |
 | GET | `/metrics` | Prometheus text |
 | GET | `/ui` | Today shell (loopback) |
+| GET | `/ui/proactivity` | weekly transparency report (loopback) |
+| GET | `/ui/commitments` | commitment list (loopback) |
 | GET | `/ui/approvals` | approvals page (loopback) |
 | POST | `/ui/approvals/{id}` | approve/reject a run (`csrf` form field) |
 | POST | `/v1/webhooks/{source}` | signed webhook ingestion |

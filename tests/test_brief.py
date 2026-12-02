@@ -136,18 +136,35 @@ class BriefV2Test(unittest.TestCase):
 
     def test_length_budget_and_validation(self):
         self._seed()
+        for index in range(6):
+            self.conn.execute(
+                "INSERT INTO tasks(id, title, status, due, created_at, updated_at) "
+                "VALUES(?, ?, 'open', ?, ?, ?)",
+                (
+                    "extra{}".format(index),
+                    "Extra task {}".format(index),
+                    self.now.date().isoformat(),
+                    self.now.isoformat(),
+                    self.now.isoformat(),
+                ),
+            )
+        self.conn.commit()
         short = brief.compose(
             self.conn, "morning", length="short", now=self.now, notify=False
         )
+        self.conn.execute("DELETE FROM briefs")
+        self.conn.commit()
         long = brief.compose(
             self.conn, "morning", length="long", now=self.now, notify=False
         )
-        self.assertLessEqual(len(short["sections"]["tasks"]), 2)
+        self.assertLessEqual(len(short["sections"]["tasks"]), 3)
         self.assertGreaterEqual(
             len(long["sections"]["schedule"]) + len(long["sections"]["tasks"]),
             len(short["sections"]["schedule"]) + len(short["sections"]["tasks"]),
         )
-        self.assertLessEqual(len(short["text"]), len(long["text"]))
+        self.assertLess(len(short["text"]), len(long["text"]))
+        self.assertEqual(short["length"], "short")
+        self.assertEqual(long["length"], "long")
         with self.assertRaises(ValidationError):
             brief.compose(self.conn, "weekly", now=self.now)
         with self.assertRaises(ValidationError):
@@ -244,7 +261,7 @@ class BriefV2Test(unittest.TestCase):
         notification = self.conn.execute(
             "SELECT * FROM notifications WHERE kind = 'morning'"
         ).fetchone()
-        self.assertEqual(notification["delivered"], 0)
+        self.assertEqual(notification["status"], "queued")
 
 
 if __name__ == "__main__":

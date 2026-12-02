@@ -254,6 +254,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     brief_p = sub.add_parser("brief", help="print the morning or evening brief")
     brief_p.add_argument("--evening", action="store_true")
+    brief_p.add_argument(
+        "--kind", choices=("morning", "evening"), default=None,
+        help="brief kind (default: morning, or evening with --evening)",
+    )
+    brief_p.add_argument(
+        "--length", choices=("short", "standard", "long"), default="standard"
+    )
+    brief_p.add_argument(
+        "--deliver", action="store_true", help="also write the notification outbox"
+    )
 
     plan = sub.add_parser("plan", help="preview or execute a plan")
     plan.add_argument("intent", nargs="?", help="intent template, e.g. 'send me@x | Deck | hi'")
@@ -345,6 +355,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     proactive = sub.add_parser("proactive", help="score candidates and enforce the interrupt budget")
     proactive.add_argument("--deliver", action="store_true")
+    proactive.add_argument(
+        "action", nargs="?", choices=("report",), default=None,
+        help="report: weekly transparency digest",
+    )
+    proactive.add_argument(
+        "--week", default="current", help="current, last, or an ISO week such as 2026-W49"
+    )
+    proactive.add_argument("--timezone", default="UTC", dest="timezone_name")
+    proactive.add_argument(
+        "--format", choices=("text", "json", "markdown"), default="text"
+    )
+    proactive.add_argument(
+        "--no-deliver", action="store_true", help="build the report without a digest"
+    )
 
     candidate = sub.add_parser("candidate", help="inspect proactive candidates")
     candidate_sub = candidate.add_subparsers(dest="candidate_cmd", required=True)
@@ -355,6 +379,29 @@ def build_parser() -> argparse.ArgumentParser:
     feedback = sub.add_parser("feedback", help="record proactive feedback")
     feedback.add_argument("target")
     feedback.add_argument("action", choices=("accept", "ignore", "mute"))
+
+    commitment = sub.add_parser("commitment", help="track confirmed commitments")
+    commitment_sub = commitment.add_subparsers(dest="commitment_cmd", required=True)
+    commitment_create = commitment_sub.add_parser("create", help="propose a commitment")
+    commitment_create.add_argument("description")
+    commitment_create.add_argument("--counterparty", default=None)
+    commitment_create.add_argument("--due", default=None)
+    commitment_create.add_argument("--direction", choices=("outbound", "inbound"), default="outbound")
+    commitment_list = commitment_sub.add_parser("list", help="list commitments")
+    commitment_list.add_argument("--status", default=None)
+    commitment_confirm = commitment_sub.add_parser("confirm", help="confirm a proposal")
+    commitment_confirm.add_argument("id")
+    commitment_confirm.add_argument("--due", default=None)
+    commitment_snooze = commitment_sub.add_parser("snooze", help="snooze a commitment")
+    commitment_snooze.add_argument("id")
+    commitment_snooze.add_argument("--until", required=True)
+    commitment_drop = commitment_sub.add_parser("drop", help="drop a commitment")
+    commitment_drop.add_argument("id")
+    commitment_done = commitment_sub.add_parser("complete", help="complete with evidence")
+    commitment_done.add_argument("id")
+    commitment_done.add_argument("--evidence", required=True)
+    commitment_followup = commitment_sub.add_parser("followup", help="propose a follow-up send")
+    commitment_followup.add_argument("id")
 
     connector = sub.add_parser("connector", help="manage connectors")
     connector_sub = connector.add_subparsers(dest="connector_cmd", required=True)
@@ -760,11 +807,14 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "task":
         _task(args, conn, home)
     elif cmd == "brief":
-        data = brief.evening_brief(conn) if args.evening else brief.morning_brief(conn)
+        kind = args.kind or ("evening" if args.evening else "morning")
+        record = brief.compose(
+            conn, kind, length=args.length, home=home, notify=args.deliver
+        )
         if args.as_json:
-            _print_json(data)
+            _print_json(record)
         else:
-            print(brief.render(data))
+            print(record["text"])
     elif cmd == "plan":
         _plan(args, conn, home)
     elif cmd == "act":
@@ -818,9 +868,11 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "signal":
         _signal(args, conn)
     elif cmd == "proactive":
-        _proactive(args, conn)
+        _proactive(args, conn, home)
     elif cmd == "candidate":
         _candidate(args, conn)
+    elif cmd == "commitment":
+        _commitment(args, conn, home)
     elif cmd == "feedback":
         result = proactivity.feedback(conn, args.target, args.action)
         _print_json(result) if args.as_json else print(
@@ -1414,7 +1466,20 @@ def _signal(args: argparse.Namespace, conn) -> None:
                 )
 
 
-def _proactive(args: argparse.Namespace, conn) -> None:
+def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.action == "report":
+        report = proactivity.weekly_report(
+            conn,
+            week=args.week,
+            timezone_name=args.timezone_name,
+            home=home,
+            deliver=not args.no_deliver,
+        )
+        if args.as_json or args.format == "json":
+            _print_json(report)
+        else:
+            print(proactivity.render_report(report))
+        return
     result = proactivity.proactive(conn, deliver=args.deliver)
     if args.as_json:
         _print_json(result)
@@ -1430,6 +1495,51 @@ def _proactive(args: argparse.Namespace, conn) -> None:
     for item in result["candidates"]:
         marker = "*" if item in result["selected"] else " "
         print("{} {:.2f}  {:<12} {}".format(marker, item["score"], item["kind"], item["title"]))
+
+
+def _commitment(args: argparse.Namespace, conn, home: Path) -> None:
+    from . import commitments
+
+    command = args.commitment_cmd
+    if command == "create":
+        item = commitments.propose(
+            conn,
+            args.description,
+            counterparty=args.counterparty,
+            direction=args.direction,
+            due_at=args.due,
+        )
+    elif command == "list":
+        items = commitments.list_commitments(conn, status=args.status)
+        if args.as_json:
+            _print_json(items)
+        else:
+            for item in items:
+                print(
+                    "{:<12} {:<12} {:<10} {}".format(
+                        item["id"][:12],
+                        item["status"],
+                        item.get("due_at") or "no due date",
+                        item["description"],
+                    )
+                )
+        return
+    elif command == "confirm":
+        item = commitments.confirm(conn, args.id, due_at=args.due)
+    elif command == "snooze":
+        item = commitments.snooze(conn, args.id, args.until)
+    elif command == "drop":
+        item = commitments.drop(conn, args.id)
+    elif command == "complete":
+        item = commitments.complete(conn, args.id, args.evidence)
+    elif command == "followup":
+        item = commitments.propose_followup(conn, home, args.id)
+    else:  # pragma: no cover - argparse owns the choices
+        raise ValueError("unknown commitment command: {}".format(command))
+    if args.as_json:
+        _print_json(item)
+    else:
+        print("{} {}".format(item["id"], item["status"]))
 
 
 def _candidate(args: argparse.Namespace, conn) -> None:

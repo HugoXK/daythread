@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+from uuid import uuid4
 
-from . import proactivity
-from .db import json_load, row_to_dict
+from . import obs, proactivity
+from .db import canonical, get_setting, json_load, row_to_dict, utc_now
+from .errors import ValidationError
 
 
 def _today(now: Optional[datetime]) -> datetime:
@@ -140,7 +146,474 @@ def evening_brief(
     }
 
 
+SECTION_KEYS = ("highlights", "schedule", "tasks", "needs_attention", "suggested_actions")
+KINDS = ("morning", "evening")
+LENGTHS = ("short", "standard", "long")
+_LIMITS = {
+    "short": {"highlights": 2, "schedule": 3, "tasks": 3, "needs_attention": 3, "suggested_actions": 2},
+    "standard": {"highlights": 3, "schedule": 5, "tasks": 5, "needs_attention": 5, "suggested_actions": 4},
+    "long": {"highlights": 5, "schedule": 10, "tasks": 10, "needs_attention": 10, "suggested_actions": 8},
+}
+
+# Framing may connect the facts, not introduce new ones. These tokens carry no
+# factual content, so they do not have to appear in the selected state.
+_FRAMING_WORDS = frozenset(
+    """
+    a about above after again all also an and any are around as at be because
+    before being below between both but by can could day did do does doing down
+    during each early either else enough even ever every few first for from
+    further get give go good had has have having he her here hers him his how
+    i if in into is it its itself just keep last later least less let like
+    likely little long made make many may me might more most much must my near
+    need next no nor not now of off on once one only or other our out over own
+    perhaps please plus put rather really same say see seem she should since so
+    some start still such take than that the their them then there these they
+    thing think this those though through thus time to too toward two under
+    until up upon us very via was way we well were what when where whether which
+    while who whom why will with within without would yet you your yours
+    morning evening brief today tomorrow focus note plan review schedule status
+    summary update action actions attention highlight highlights priority
+    priorities suggested task tasks calendar reminder reminders clear all
+    """.split()
+)
+
+
+def _citation(kind: str, item_id: str, label: str, fact_id: Optional[str] = None) -> Dict[str, Any]:
+    citation = {
+        "id": "{}:{}".format(kind, item_id),
+        "kind": kind,
+        "label": str(label)[:80],
+    }
+    if fact_id:
+        citation["fact_id"] = fact_id
+    return citation
+
+
+def _text_item(
+    text: str,
+    evidence_id: str,
+    kind: str,
+    **extra: Any,
+) -> Dict[str, Any]:
+    item = {"text": text, "evidence_id": evidence_id, "kind": kind}
+    item.update(extra)
+    return item
+
+
+def _sections(
+    data: Dict[str, Any], length: str, include_sensitive: bool = False
+) -> tuple:
+    limits = _LIMITS[length]
+    citations: Dict[str, Dict[str, Any]] = {}
+
+    def add_citation(citation: Dict[str, Any]) -> str:
+        citations.setdefault(citation["id"], citation)
+        return citation["id"]
+
+    highlights: List[Dict[str, Any]] = []
+    for candidate in data.get("candidates", []):
+        if len(highlights) >= limits["highlights"]:
+            break
+        if candidate.get("sensitivity") in ("secret", "health"):
+            continue
+        evidence = add_citation(
+            _citation("candidate", candidate["id"], candidate.get("title", "candidate"))
+        )
+        highlights.append(
+            _text_item(
+                "{} (score {:.2f})".format(
+                    candidate.get("title", "Candidate"),
+                    float(candidate.get("score", 0.0)),
+                ),
+                evidence,
+                "candidate",
+                confidence=float(candidate.get("score", 0.0)),
+            )
+        )
+    if not highlights:
+        for task in data.get("tasks", [])[: limits["highlights"]]:
+            evidence = add_citation(_citation("task", task["id"], task.get("title", "task")))
+            highlights.append(
+                _text_item(
+                    "Finish {}".format(task.get("title", "task")),
+                    evidence,
+                    "task",
+                    confidence=1.0,
+                )
+            )
+
+    schedule: List[Dict[str, Any]] = []
+    for event in data.get("calendar", [])[: limits["schedule"]]:
+        evidence = add_citation(
+            _citation("event", event["id"], event.get("title", "event"))
+        )
+        schedule.append(
+            _text_item(
+                "{}  {}".format(event.get("start", ""), event.get("title", "")),
+                evidence,
+                "event",
+                confidence=1.0,
+            )
+        )
+
+    tasks: List[Dict[str, Any]] = []
+    for task in data.get("tasks", [])[: limits["tasks"]]:
+        evidence = add_citation(_citation("task", task["id"], task.get("title", "task")))
+        due = task.get("due")
+        tasks.append(
+            _text_item(
+                "{}{}".format(task.get("title", ""), " (due {})".format(due) if due else ""),
+                evidence,
+                "task",
+                confidence=1.0,
+            )
+        )
+
+    needs: List[Dict[str, Any]] = []
+    for fact in data.get("commitments", data.get("recent_facts", [])):
+        if len(needs) >= limits["needs_attention"]:
+            break
+        if not include_sensitive and fact.get("sensitivity") in ("secret", "health"):
+            continue
+        value = fact.get("object")
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False)
+        evidence = add_citation(
+            _citation(
+                "fact",
+                fact["id"],
+                "{} {}".format(fact.get("predicate", ""), value),
+                fact_id=fact["id"],
+            )
+        )
+        needs.append(
+            _text_item(
+                "{} · {} · {}".format(
+                    fact.get("subject_id", ""), fact.get("predicate", ""), value
+                ),
+                evidence,
+                "fact",
+                fact_id=fact["id"],
+                confidence=float(fact.get("confidence", 1.0)),
+            )
+        )
+    for run in data.get("pending_approvals", []):
+        if len(needs) >= limits["needs_attention"]:
+            break
+        evidence = add_citation(
+            _citation("run", run["id"], "{} approval".format(run.get("tool", "run")))
+        )
+        needs.append(
+            _text_item(
+                "Approval needed: {} {}".format(
+                    run.get("tool", ""), _args_hint(run.get("args", {}))
+                ).strip(),
+                evidence,
+                "run",
+                confidence=1.0,
+            )
+        )
+
+    actions: List[Dict[str, Any]] = []
+    for run in data.get("pending_approvals", [])[: limits["suggested_actions"]]:
+        evidence = add_citation(
+            _citation("run", run["id"], "{} approval".format(run.get("tool", "run")))
+        )
+        actions.append(
+            _text_item(
+                "Review and approve {} ({}).".format(run.get("tool", "run"), run["id"][:8]),
+                evidence,
+                "run",
+                confidence=1.0,
+            )
+        )
+    for task in data.get("tasks", []):
+        if len(actions) >= limits["suggested_actions"]:
+            break
+        evidence = add_citation(_citation("task", task["id"], task.get("title", "task")))
+        actions.append(
+            _text_item(
+                "Finish or reschedule {}.".format(task.get("title", "task")),
+                evidence,
+                "task",
+                confidence=1.0,
+            )
+        )
+
+    sections = {
+        "highlights": highlights,
+        "schedule": schedule,
+        "tasks": tasks,
+        "needs_attention": needs,
+        "suggested_actions": actions,
+    }
+    return sections, list(citations.values())
+
+
+def _prompt(kind: str, sections: Dict[str, List[Dict[str, Any]]]) -> str:
+    facts = []
+    for key in SECTION_KEYS:
+        for item in sections[key]:
+            facts.append("- {}".format(item["text"]))
+    return (
+        "Write one short framing sentence for a {} brief. Use only these facts; "
+        "do not add names, numbers, or claims.\n{}".format(kind, "\n".join(facts))
+    )
+
+
+def _grounded(text: str, sections: Dict[str, List[Dict[str, Any]]]) -> Optional[str]:
+    corpus = " ".join(
+        item["text"] for key in SECTION_KEYS for item in sections[key]
+    ).lower()
+    tokens = re.findall(r"[a-z0-9']+", text.lower())
+    unknown = sorted(
+        {
+            token
+            for token in tokens
+            if (len(token) >= 4 or any(char.isdigit() for char in token))
+            and token not in _FRAMING_WORDS
+            and token not in corpus
+        }
+    )
+    if unknown:
+        # Do not echo the model's invented tokens back to the user.
+        return "synthesis rejected: content not grounded in selected facts"
+    return None
+
+
+def _synthesize(
+    conn: sqlite3.Connection,
+    kind: str,
+    sections: Dict[str, List[Dict[str, Any]]],
+    synthesize: Optional[Callable[[str], str]],
+) -> tuple:
+    if synthesize is None:
+        if str(get_setting(conn, "model.provider", "local.echo")) == "local.echo":
+            return None, None
+
+        def synthesize(prompt: str) -> str:
+            from . import models
+
+            return models.ask(conn, prompt, task="brief").text
+
+    try:
+        text = str(synthesize(_prompt(kind, sections)) or "").strip()
+    except Exception as exc:  # noqa: BLE001 - degradation is part of the contract
+        reason = (
+            "timeout"
+            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+            else type(exc).__name__
+        )
+        # Never echo exception text: it can contain the prompt or local paths.
+        return None, "model {}: framing unavailable".format(reason)
+    if not text:
+        return None, "model returned an empty framing"
+    problem = _grounded(text, sections)
+    if problem:
+        return None, problem
+    return text[:240], None
+
+
+def _render_sections(record: Dict[str, Any]) -> str:
+    kind = record.get("kind", "morning")
+    title = "Morning brief" if kind == "morning" else "Evening brief"
+    lines = ["{} — {}".format(title, record.get("date", ""))]
+    if record.get("framing"):
+        lines.append(record["framing"])
+    if record.get("degraded"):
+        lines.append("(degraded: {})".format(record.get("fallback_reason", "fallback")))
+    labels = (
+        ("highlights", "Highlights"),
+        ("schedule", "Tomorrow" if kind == "evening" else "Schedule"),
+        ("tasks", "Tasks"),
+        ("needs_attention", "Needs attention"),
+        ("suggested_actions", "Suggested actions"),
+    )
+    for key, label in labels:
+        items = record["sections"].get(key, [])
+        lines.append("")
+        if not items:
+            lines.append("{}: nothing.".format(label))
+            continue
+        lines.append("{} ({})".format(label, len(items)))
+        for item in items:
+            short = item["evidence_id"].split(":", 1)[-1][:8]
+            lines.append("  - {} [c:{}]".format(item["text"], short))
+    return "\n".join(lines)
+
+
+def _record(row: sqlite3.Row, replayed: bool = False) -> Dict[str, Any]:
+    record = row_to_dict(row)
+    record["sections"] = json_load(record.pop("sections_json")) or {}
+    record["citations"] = json_load(record.pop("citations_json")) or []
+    record["degraded"] = int(record.get("degraded") or 0)
+    record["text"] = _render_sections(record)
+    record["replayed"] = replayed
+    return record
+
+
+def compose(
+    conn: sqlite3.Connection,
+    kind: str = "morning",
+    length: str = "standard",
+    now: Optional[datetime] = None,
+    home: Optional[Path] = None,
+    data: Optional[Dict[str, Any]] = None,
+    notify: bool = False,
+    delivered: bool = True,
+    synthesize: Optional[Callable[[str], str]] = None,
+    include_sensitive: bool = False,
+) -> Dict[str, Any]:
+    """Compose, persist and (optionally) deliver one idempotent daily brief."""
+    if kind not in KINDS:
+        raise ValidationError("brief kind must be morning or evening")
+    if length not in LENGTHS:
+        raise ValidationError("brief length must be short, standard, or long")
+    moment = _today(now)
+    local_date = moment.date().isoformat()
+    existing = conn.execute(
+        "SELECT * FROM briefs WHERE kind = ? AND local_date = ?", (kind, local_date)
+    ).fetchone()
+    if existing:
+        record = _record(existing, replayed=True)
+        if notify and record.get("status") != "delivered":
+            record = _deliver(conn, record, home, delivered)
+        return record
+
+    if data is None:
+        data = morning_brief(conn, now=moment) if kind == "morning" else evening_brief(conn, now=moment)
+    sections, citations = _sections(data, length, include_sensitive=include_sensitive)
+    framing, fallback_reason = _synthesize(conn, kind, sections, synthesize)
+    record = {
+        "id": uuid4().hex,
+        "kind": kind,
+        "date": local_date,
+        "local_date": local_date,
+        "generated_at": utc_now(),
+        "model": str(get_setting(conn, "model.provider", "local.echo")),
+        "context_hash": hashlib.sha256(canonical(sections).encode("utf-8")).hexdigest(),
+        "sections": sections,
+        "citations": citations,
+        "length": length,
+        "status": "generated",
+        "degraded": 1 if fallback_reason else 0,
+        "fallback_reason": fallback_reason,
+        "framing": framing,
+        "delivered_at": None,
+        "notification_id": uuid4().hex if notify else None,
+    }
+    conn.execute(
+        """
+        INSERT INTO briefs(
+            id, kind, local_date, generated_at, model, context_hash,
+            sections_json, citations_json, status, degraded, fallback_reason,
+            delivered_at, notification_id, length
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        """,
+        (
+            record["id"],
+            kind,
+            local_date,
+            record["generated_at"],
+            record["model"],
+            record["context_hash"],
+            canonical(sections),
+            canonical(citations),
+            record["status"],
+            record["degraded"],
+            record["fallback_reason"],
+            record["notification_id"],
+            length,
+        ),
+    )
+    conn.commit()
+    record["text"] = _render_sections(record)
+    if notify:
+        record = _deliver(conn, record, home, delivered)
+    return record
+
+
+def _deliver(
+    conn: sqlite3.Connection,
+    record: Dict[str, Any],
+    home: Optional[Path],
+    delivered: bool,
+) -> Dict[str, Any]:
+    moment = datetime.now(timezone.utc)
+    notification_id = record.get("notification_id") or uuid4().hex
+    title = "Morning brief" if record["kind"] == "morning" else "Evening brief"
+    body = record["text"]
+    row = conn.execute(
+        "SELECT * FROM notifications WHERE id = ?", (notification_id,)
+    ).fetchone()
+    status = "generated"
+    delivered_at = None
+    if delivered and home is not None:
+        try:
+            outbox = Path(home) / "outbox" / "notifications.jsonl"
+            outbox.parent.mkdir(parents=True, exist_ok=True)
+            with outbox.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "id": notification_id,
+                            "ts": moment.isoformat(),
+                            "kind": record["kind"],
+                            "title": title,
+                            "body": body,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        except OSError:
+            delivered = False
+        else:
+            status = "delivered"
+            delivered_at = utc_now()
+    if row is None:
+        conn.execute(
+            """
+            INSERT INTO notifications(id, ts, kind, title, body, status, delivered_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                notification_id,
+                moment.isoformat(),
+                record["kind"],
+                title,
+                body,
+                status if delivered else "queued",
+                delivered_at,
+            ),
+        )
+    else:
+        conn.execute(
+            "UPDATE notifications SET body = ?, status = ?, delivered_at = ? WHERE id = ?",
+            (body, status if delivered else "queued", delivered_at, notification_id),
+        )
+    conn.execute(
+        "UPDATE briefs SET status = ?, delivered_at = ?, notification_id = ?, fallback_reason = ?, degraded = ? WHERE id = ?",
+        (
+            status if delivered else "undelivered",
+            delivered_at,
+            notification_id,
+            record.get("fallback_reason"),
+            int(record.get("degraded") or 0),
+            record["id"],
+        ),
+    )
+    conn.commit()
+    record["notification_id"] = notification_id
+    record["status"] = status if delivered else "undelivered"
+    record["delivered_at"] = delivered_at
+    obs.incr(conn, "brief.{}".format(record["status"]))
+    return record
+
+
 def render(brief: Dict[str, Any]) -> str:
+    if brief.get("sections"):
+        return _render_sections(brief)
     kind = brief.get("kind", "morning")
     title = "Morning brief" if kind == "morning" else "Evening brief"
     lines = ["{} — {}".format(title, brief.get("date", ""))]

@@ -39,7 +39,7 @@ class RegistryTest(unittest.TestCase):
     def test_registry_is_contiguous_and_ordered(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
-        self.assertEqual(migrations.LATEST_VERSION, 12)
+        self.assertEqual(migrations.LATEST_VERSION, 13)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)
@@ -155,7 +155,7 @@ class EngineTest(unittest.TestCase):
             migrations.migrate(self.conn)
 
     def test_failed_migration_rolls_back_only_itself(self):
-        bad = migrations.Migration(13, "explode", _explode)
+        bad = migrations.Migration(migrations.LATEST_VERSION + 1, "explode", _explode)
         with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS + (bad,)):
             with self.assertRaises(RuntimeError):
                 migrations.migrate(self.conn)
@@ -169,16 +169,23 @@ class EngineTest(unittest.TestCase):
         )
         self.assertIsNone(
             self.conn.execute(
-                "SELECT 1 FROM schema_migrations WHERE version = 13"
+                "SELECT 1 FROM schema_migrations WHERE version = ?",
+                (migrations.LATEST_VERSION + 1,),
             ).fetchone()
         )
 
     def test_destructive_batch_snapshots_first(self):
         migrations.migrate(self.conn, target=4)
-        bad = migrations.Migration(13, "drop cache", migrations._migrate_v5, destructive=True)
+        bad = migrations.Migration(
+            migrations.LATEST_VERSION + 1,
+            "drop cache",
+            migrations._migrate_v5,
+            destructive=True,
+        )
         with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS + (bad,)):
             migrations.migrate(self.conn)
-        backups = list((self.home / "backups").glob("pre-migrate-v4-to-v13-*.db"))
+        pattern = "pre-migrate-v4-to-v{}-*.db".format(migrations.LATEST_VERSION + 1)
+        backups = list((self.home / "backups").glob(pattern))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
 
@@ -192,7 +199,7 @@ class EngineTest(unittest.TestCase):
 
     def test_concurrent_migrators_apply_once(self):
         migrations.migrate(self.conn)
-        slow = migrations.Migration(13, "slow", _slow_create)
+        slow = migrations.Migration(migrations.LATEST_VERSION + 1, "slow", _slow_create)
         errors = []
         results = []
         barrier = threading.Barrier(2)
@@ -217,9 +224,11 @@ class EngineTest(unittest.TestCase):
             for thread in threads:
                 thread.join(timeout=10)
         self.assertEqual(errors, [])
-        self.assertEqual(results, [13, 13])
+        expected = migrations.LATEST_VERSION + 1
+        self.assertEqual(results, [expected, expected])
         count = self.conn.execute(
-            "SELECT COUNT(*) FROM schema_migrations WHERE version = 13"
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = ?",
+            (expected,),
         ).fetchone()[0]
         self.assertEqual(count, 1)
 

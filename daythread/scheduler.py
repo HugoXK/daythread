@@ -100,21 +100,23 @@ def tick(
                 if selected_job == "morning"
                 else brief.evening_brief(conn, now=moment)
             )
-            title = "Morning brief" if selected_job == "morning" else "Evening brief"
-            body = brief.render(data)
             delivered = bool(proactive["selected"]) and not proactive["deferred"]
-            notification_id = _notify(
+            record = brief.compose(
                 conn,
-                home,
-                kind=selected_job,
-                title=title,
-                body=body,
+                selected_job,
+                now=moment,
+                home=home,
+                data=data,
+                notify=True,
                 delivered=delivered,
-                moment=moment,
             )
-            status = "delivered" if delivered else "queued"
+            notification_id = record.get("notification_id")
+            status = "delivered" if record.get("status") == "delivered" else "queued"
             detail = {
                 "notification_id": notification_id,
+                "brief_id": record["id"],
+                "degraded": record.get("degraded", 0),
+                "fallback_reason": record.get("fallback_reason"),
                 "candidates": len(proactive["candidates"]),
                 "selected": len(proactive["selected"]),
                 "deferred": proactive["deferred"],

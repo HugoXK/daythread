@@ -24,6 +24,28 @@
   index entry is an error. Forbidden tables are compared by row content rather
   than `COUNT(*)`, so an in-place `UPDATE` is reported as a write, and the
   network guard now also refuses `connect_ex`. `docs/REDTEAM.md` is updated.
+- Brief composer v2 (#101): `dt brief` and `GET /v1/today` now return the
+  sections `highlights`, `schedule`, `tasks`, `needs_attention` and
+  `suggested_actions`, each item carrying a stable citation
+  (`[c:xxxxxxxx]`). A model may add one framing sentence; ungrounded output or
+  a timeout is rejected with an explicit `degraded`/`fallback_reason` rather
+  than silently inventing facts. Sensitive facts are filtered before
+  composition. Delivery is idempotent per `(kind, local_date)`, and a failed
+  outbox write leaves the brief `undelivered` with a queued notification for
+  retry.
+- Weekly proactivity transparency report (#102): `dt proactive report` and
+  `GET/POST /v1/proactivity/report` derive per-kind deliveries, feedback,
+  deferred candidates, budget use, interrupts, emergency-lane approvals, false
+  positives and hashed muted topics from `candidates`, `feedback` and
+  `budgets`. The report has an opt-out, a stable checksum, and an explicit
+  `incomplete` state when a source table is missing. `/ui/proactivity` renders
+  it without candidate titles or message bodies.
+- Commitment tracker (#103): migration v13 adds `commitments`; `dt commitment`
+  and `/v1/commitments` keep proposals untracked until explicit confirmation,
+  turn due dates into candidates (never sends), support snooze/drop/complete
+  with conflicting-evidence review, and require human approval for follow-up
+  `message.send` runs. `/ui/commitments` lists them.
+
 - `/ui` embeds the API bearer token only on explicit operator opt-in (`#15`,
   Option A): `api.ui_embed_token` defaults to `0`, so an unauthenticated
   `GET /ui` carries no credential and the page explains the opt-in.

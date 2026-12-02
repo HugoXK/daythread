@@ -23,6 +23,7 @@ from uuid import uuid4
 from . import (
     __version__,
     brief,
+    commitments,
     connectors,
     memory,
     migrations,
@@ -256,6 +257,38 @@ def _make_handler(
                         page_nonce,
                     )
                     return
+                if path == "/ui/proactivity" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.proactivity_page(
+                            conn,
+                            page_nonce,
+                            embed_token=_page_embed_token(conn, ui_embed_token, token),
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/commitments" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.commitments_page(
+                            conn,
+                            page_nonce,
+                            embed_token=_page_embed_token(conn, ui_embed_token, token),
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
                 if path == "/ui/approvals" and method == "GET":
                     if not _ui_enabled(conn):
                         self._problem(error_for_code("not_found"), request_id)
@@ -328,8 +361,25 @@ def _make_handler(
                 return 200, _openapi()
             if method == "GET" and path == "/v1/today":
                 evening = query.get("evening", ["0"])[0] in ("1", "true", "yes")
-                data = brief.evening_brief(conn) if evening else brief.morning_brief(conn)
-                return 200, data
+                kind = "evening" if evening else "morning"
+                length = query.get("length", ["standard"])[0]
+                data = (
+                    brief.evening_brief(conn)
+                    if evening
+                    else brief.morning_brief(conn)
+                )
+                record = brief.compose(conn, kind, length=length, data=data)
+                payload = dict(data)
+                payload.update(
+                    {
+                        "brief": record,
+                        "sections": record["sections"],
+                        "citations": record["citations"],
+                        "degraded": record["degraded"],
+                        "fallback_reason": record.get("fallback_reason"),
+                    }
+                )
+                return 200, payload
             if method == "GET" and path == "/v1/facts":
                 limit, offset = _paging(query)
                 q = query.get("q", [""])[0]
@@ -434,6 +484,76 @@ def _make_handler(
                 return 200, proactivity.feedback(
                     conn, str(body.get("target", "")), str(body.get("action", ""))
                 )
+            if path == "/v1/proactivity/report" and method in ("GET", "POST"):
+                source = body if method == "POST" else {}
+                if method == "GET":
+                    source = {
+                        "week": query.get("week", ["current"])[0],
+                        "timezone": query.get("timezone", ["UTC"])[0],
+                        "deliver": query.get("deliver", ["0"])[0],
+                    }
+                return 200, proactivity.weekly_report(
+                    conn,
+                    week=str(source.get("week", "current")),
+                    timezone_name=str(source.get("timezone", "UTC")),
+                    home=home,
+                    deliver=str(source.get("deliver", "0")).lower()
+                    in ("1", "true", "yes"),
+                )
+            if method == "GET" and path == "/v1/commitments":
+                return 200, commitments.list_commitments(
+                    conn, status=query.get("status", [None])[0]
+                )
+            if method == "POST" and path == "/v1/commitments":
+                return 201, commitments.propose(
+                    conn,
+                    str(body.get("description", "")),
+                    counterparty=body.get("counterparty"),
+                    direction=str(body.get("direction", "outbound")),
+                    due_at=body.get("due_at"),
+                )
+            if (
+                method == "POST"
+                and path.startswith("/v1/commitments/")
+                and len(path.split("/")) == 5
+            ):
+                parts = path.split("/")
+                commitment_id, action = parts[3], parts[4]
+                if action == "confirm":
+                    return 200, commitments.confirm(
+                        conn, commitment_id, due_at=body.get("due_at")
+                    )
+                if action == "snooze":
+                    return 200, commitments.snooze(
+                        conn, commitment_id, str(body.get("until", ""))
+                    )
+                if action == "drop":
+                    return 200, commitments.drop(conn, commitment_id)
+                if action == "complete":
+                    return 200, commitments.complete(
+                        conn, commitment_id, str(body.get("evidence", ""))
+                    )
+                if action == "followup":
+                    return 201, commitments.propose_followup(
+                        conn, home, commitment_id
+                    )
+            if (
+                method == "GET"
+                and path.startswith("/v1/commitments/")
+                and len(path.split("/")) == 4
+            ):
+                commitment_id = path.split("/")[3]
+                item = next(
+                    (
+                        candidate
+                        for candidate in commitments.list_commitments(conn)
+                        if candidate["id"] == commitment_id
+                    ),
+                    None,
+                )
+                if item is None:
+                    raise KeyError("commitment not found: {}".format(commitment_id))
+                return 200, item
             if method == "GET" and path == "/v1/connectors":
                 return 200, connectors.list_connectors(conn)
             if method == "POST" and path.startswith("/v1/connectors/") and path.endswith("/sync"):
@@ -984,6 +1104,19 @@ def _openapi() -> Dict[str, Any]:
             },
             "/v1/candidates": {"get": {"summary": "List proactive candidates", "parameters": [_limit(), _offset()]}},
             "/v1/feedback": {"post": {"summary": "Record feedback"}},
+            "/v1/proactivity/report": {
+                "get": {"summary": "Weekly proactivity transparency report"},
+                "post": {"summary": "Build and optionally deliver the weekly report"},
+            },
+            "/v1/commitments": {
+                "get": {"summary": "List commitments"},
+                "post": {"summary": "Propose a commitment"},
+            },
+            "/v1/commitments/{id}/confirm": {"post": {"summary": "Confirm a commitment"}},
+            "/v1/commitments/{id}/snooze": {"post": {"summary": "Snooze a commitment"}},
+            "/v1/commitments/{id}/drop": {"post": {"summary": "Drop a commitment"}},
+            "/v1/commitments/{id}/complete": {"post": {"summary": "Complete with evidence"}},
+            "/v1/commitments/{id}/followup": {"post": {"summary": "Propose a follow-up send"}},
             "/v1/connectors": {"get": {"summary": "List connectors"}},
             "/v1/connectors/{id}/sync": {"post": {"summary": "Sync a connector"}},
             "/v1/connectors/{id}/actions/{action}": {

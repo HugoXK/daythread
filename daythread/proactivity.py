@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import obs
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
+from .errors import ValidationError
 
 DEFAULTS = {
     "proactivity.max_per_day": "3",
@@ -206,7 +212,56 @@ def generate_candidates(
         conn.execute("UPDATE signals SET processed = 1 WHERE id = ?", (signal_dict["id"],))
     conn.commit()
 
+    from . import commitments
+
+    created.extend(commitments.scan_due(conn, now=moment))
     return [item for item in created if item]
+
+
+def add_candidate(
+    conn: sqlite3.Connection,
+    kind: str,
+    title: str,
+    body: Dict[str, Any],
+    relevance: float = 0.5,
+    urgency: float = 0.5,
+    actionability: float = 0.5,
+    novelty: float = 0.5,
+    now: Optional[datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """Public candidate insertion used by other proactive features.
+
+    Idempotent per (kind, title, day): a repeat returns the existing candidate
+    instead of creating a second queue item.
+    """
+    moment = _now(now)
+    item = _candidate(
+        conn,
+        kind=kind,
+        title=title,
+        body=body,
+        relevance=relevance,
+        urgency=urgency,
+        actionability=actionability,
+        novelty=novelty,
+        now=moment,
+    )
+    if item:
+        return item
+    row = conn.execute(
+        """
+        SELECT * FROM candidates
+        WHERE kind = ? AND title = ? AND date(created_at) = ?
+          AND status IN ('new', 'delivered', 'accepted')
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (kind, title, moment.date().isoformat()),
+    ).fetchone()
+    if row is None:
+        return None
+    existing = row_to_dict(row)
+    existing["body"] = json_load(existing["body"])
+    return existing
 
 
 def list_candidates(
@@ -357,3 +412,367 @@ def _candidate(
     )
     conn.commit()
     return candidate
+
+
+def _as_utc(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _week_bounds(week: str, now: datetime) -> tuple:
+    if week in ("current", "this"):
+        start = now.date() - timedelta(days=now.weekday())
+    elif week in ("last", "previous"):
+        start = now.date() - timedelta(days=now.weekday() + 7)
+    else:
+        match = re.fullmatch(r"(\d{4})-W(\d{2})", str(week or ""))
+        if not match:
+            raise ValidationError("week must be current, last, or YYYY-Www")
+        try:
+            start = date.fromisocalendar(int(match.group(1)), int(match.group(2)), 1)
+        except ValueError as exc:
+            raise ValidationError("invalid ISO week: {}".format(week)) from exc
+    return start, start + timedelta(days=6)
+
+
+def _muted_topics(candidates: Dict[str, Dict[str, Any]], feedback: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    counts: Dict[str, int] = {}
+    for item in feedback:
+        if item["action"] != "mute":
+            continue
+        candidate = candidates.get(item["target"])
+        if not candidate:
+            continue
+        topic = hashlib.sha256(str(candidate.get("title", "")).encode("utf-8")).hexdigest()[:12]
+        counts[topic] = counts.get(topic, 0) + 1
+    return [
+        {"topic_hash": topic, "count": count}
+        for topic, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:5]
+    ]
+
+
+def _report_counts(conn: sqlite3.Connection, start: datetime, end: datetime) -> Dict[str, Any]:
+    candidates: Dict[str, Dict[str, Any]] = {}
+    delivered: Dict[str, int] = {}
+    deferred = 0
+    emergency = 0
+    for row in conn.execute("SELECT * FROM candidates").fetchall():
+        item = row_to_dict(row)
+        created = _as_utc(item.get("created_at"))
+        if created is None or not (start <= created < end):
+            continue
+        candidates[item["id"]] = item
+        if item["status"] == "new":
+            deferred += 1
+            continue
+        delivered[item["kind"]] = delivered.get(item["kind"], 0) + 1
+        if item["kind"] == "approval" and item["status"] in ("delivered", "accepted"):
+            emergency += 1
+
+    feedback_rows = []
+    feedback_counts = {"accept": 0, "ignore": 0, "mute": 0}
+    for row in conn.execute("SELECT * FROM feedback").fetchall():
+        item = row_to_dict(row)
+        stamp = _as_utc(item.get("ts"))
+        if stamp is None or not (start <= stamp < end):
+            continue
+        feedback_rows.append(item)
+        if item["action"] in feedback_counts:
+            feedback_counts[item["action"]] += 1
+
+    budget = []
+    interrupts = 0
+    for row in conn.execute("SELECT * FROM budgets ORDER BY date").fetchall():
+        item = row_to_dict(row)
+        try:
+            day = date.fromisoformat(str(item["date"]))
+        except ValueError:
+            continue
+        if start.date() <= day <= end.date():
+            budget.append(
+                {
+                    "date": item["date"],
+                    "sent": int(item["sent"]),
+                    "max_sent": int(item["max_sent"]),
+                }
+            )
+            interrupts += int(item["sent"])
+
+    return {
+        "window": {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "timezone": str(start.tzinfo),
+        },
+        "delivered_by_kind": delivered,
+        "feedback": feedback_counts,
+        "deferred": {"total": deferred, "reasons": {"awaiting_budget": deferred}},
+        "budget": budget,
+        "interrupts": interrupts,
+        "emergency_lane": emergency,
+        "false_positives": feedback_counts["mute"],
+        "top_muted_topics": _muted_topics(candidates, feedback_rows),
+    }
+
+
+def _empty_counts(start: datetime, end: datetime) -> Dict[str, Any]:
+    return {
+        "window": {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "timezone": str(start.tzinfo),
+        },
+        "delivered_by_kind": {},
+        "feedback": {"accept": 0, "ignore": 0, "mute": 0},
+        "deferred": {"total": 0, "reasons": {}},
+        "budget": [],
+        "interrupts": 0,
+        "emergency_lane": 0,
+        "false_positives": 0,
+        "top_muted_topics": [],
+    }
+
+
+def _checksum(week_start: str, week_end: str, timezone_name: str, counts: Dict[str, Any]) -> str:
+    payload = {
+        "week_start": week_start,
+        "week_end": week_end,
+        "timezone": timezone_name,
+        "counts": counts,
+    }
+    return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()
+
+
+def render_report(report: Dict[str, Any]) -> str:
+    counts = report["counts"]
+    lines = [
+        "Weekly proactivity report — {} to {}".format(
+            report["week_start"], report["week_end"]
+        ),
+        "Timezone: {} · checksum: {}…".format(report["timezone"], report["checksum"][:12]),
+    ]
+    if report.get("incomplete"):
+        lines.append("INCOMPLETE: {}".format(report.get("incomplete_reason", "unknown")))
+    lines.append("")
+    lines.append("Interrupts: {} · deferred: {}".format(
+        counts["interrupts"], counts["deferred"]["total"]
+    ))
+    lines.append("")
+    lines.append("Delivered by kind")
+    if counts["delivered_by_kind"]:
+        for kind, count in sorted(counts["delivered_by_kind"].items()):
+            lines.append("  {}: {}".format(kind, count))
+    else:
+        lines.append("  nothing delivered")
+    lines.append("")
+    lines.append("Feedback")
+    for action in ("accept", "ignore", "mute"):
+        lines.append("  {}: {}".format(action, counts["feedback"][action]))
+    lines.append("")
+    lines.append("Budget")
+    if counts["budget"]:
+        for row in counts["budget"]:
+            width = int(round(10 * row["sent"] / row["max_sent"])) if row["max_sent"] else 0
+            lines.append(
+                "  {} {}{} {}/{}".format(
+                    row["date"], "#" * width, "." * (10 - width), row["sent"], row["max_sent"]
+                )
+            )
+    else:
+        lines.append("  no interrupts recorded")
+    lines.append("")
+    lines.append("False positives flagged: {}".format(counts["false_positives"]))
+    lines.append("Emergency lane (approval-path): {}".format(counts["emergency_lane"]))
+    lines.append("")
+    lines.append("Top muted topics (hashed)")
+    if counts["top_muted_topics"]:
+        for topic in counts["top_muted_topics"]:
+            lines.append("  {} ×{}".format(topic["topic_hash"], topic["count"]))
+    else:
+        lines.append("  none")
+    if report.get("incomplete"):
+        lines.append("")
+        lines.append("This report is incomplete; it is not a zero week.")
+    return "\n".join(lines)
+
+
+def _deliver_report(
+    conn: sqlite3.Connection,
+    home: Path,
+    report: Dict[str, Any],
+    delivered: bool,
+) -> Dict[str, Any]:
+    moment = _now(None)
+    notification_id = report.get("notification_id") or uuid4().hex
+    body = render_report(report)
+    status = "generated"
+    delivered_at = None
+    if delivered:
+        try:
+            outbox = Path(home) / "outbox" / "notifications.jsonl"
+            outbox.parent.mkdir(parents=True, exist_ok=True)
+            with outbox.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "id": notification_id,
+                            "ts": moment.isoformat(),
+                            "kind": "proactivity_report",
+                            "title": "Weekly proactivity report",
+                            "body": body,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        except OSError:
+            delivered = False
+        else:
+            status = "delivered"
+            delivered_at = utc_now()
+    row = conn.execute(
+        "SELECT * FROM notifications WHERE id = ?", (notification_id,)
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            """
+            INSERT INTO notifications(id, ts, kind, title, body, status, delivered_at)
+            VALUES(?, ?, 'proactivity_report', 'Weekly proactivity report', ?, ?, ?)
+            """,
+            (
+                notification_id,
+                moment.isoformat(),
+                body,
+                status if delivered else "queued",
+                delivered_at,
+            ),
+        )
+    else:
+        conn.execute(
+            "UPDATE notifications SET body = ?, status = ?, delivered_at = ? WHERE id = ?",
+            (body, status if delivered else "queued", delivered_at, notification_id),
+        )
+    conn.execute(
+        "UPDATE proactivity_reports SET status = ?, delivered_at = ?, notification_id = ? WHERE id = ?",
+        (status if delivered else "undelivered", delivered_at, notification_id, report["id"]),
+    )
+    conn.commit()
+    report["status"] = status if delivered else "undelivered"
+    report["delivered_at"] = delivered_at
+    report["notification_id"] = notification_id
+    obs.incr(conn, "proactivity.report.{}".format(report["status"]))
+    return report
+
+
+def weekly_report(
+    conn: sqlite3.Connection,
+    week: str = "current",
+    timezone_name: str = "UTC",
+    now: Optional[datetime] = None,
+    home: Optional[Path] = None,
+    deliver: bool = True,
+    persist: bool = True,
+) -> Dict[str, Any]:
+    """Build the weekly transparency report from candidates/feedback/budgets."""
+    moment = _now(now)
+    start_date, end_date = _week_bounds(week, moment)
+    try:
+        zone = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValidationError("unknown timezone: {}".format(timezone_name)) from exc
+    start = datetime.combine(start_date, time.min, tzinfo=zone)
+    end = start + timedelta(days=7)
+    required = ("candidates", "feedback", "budgets", "proactivity_reports")
+    missing = [
+        table
+        for table in required
+        if conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        is None
+    ]
+    counts = _empty_counts(start, end) if missing else _report_counts(conn, start, end)
+    checksum = _checksum(start_date.isoformat(), end_date.isoformat(), timezone_name, counts)
+    incomplete = bool(missing)
+    incomplete_reason = (
+        "missing tables: {}".format(", ".join(missing)) if missing else None
+    )
+
+    existing = None
+    if not missing:
+        existing = conn.execute(
+            "SELECT * FROM proactivity_reports WHERE week_start = ? AND timezone = ?",
+            (start_date.isoformat(), timezone_name),
+        ).fetchone()
+    if existing:
+        report = row_to_dict(existing)
+        report["counts"] = json_load(report.pop("counts_json")) or {}
+        report["incomplete"] = bool(report.get("incomplete"))
+        report["replayed"] = True
+        optout = str(get_setting(conn, "proactivity.report.optout", "0")) == "1"
+        if deliver and not optout and report["status"] != "delivered" and home is not None:
+            report = _deliver_report(conn, Path(home), report, delivered=True)
+        report["text"] = render_report(report)
+        return report
+
+    report = {
+        "id": uuid4().hex,
+        "week_start": start_date.isoformat(),
+        "week_end": end_date.isoformat(),
+        "timezone": timezone_name,
+        "generated_at": utc_now(),
+        "counts": counts,
+        "checksum": checksum,
+        "status": "generated",
+        "incomplete": incomplete,
+        "incomplete_reason": incomplete_reason,
+        "delivered_at": None,
+        "notification_id": None,
+        "replayed": False,
+    }
+    optout = str(get_setting(conn, "proactivity.report.optout", "0")) == "1"
+    if optout:
+        report["status"] = "suppressed"
+    if persist and not missing:
+        conn.execute(
+            """
+            INSERT INTO proactivity_reports(
+                id, week_start, week_end, timezone, generated_at, counts_json,
+                checksum, status, incomplete, incomplete_reason, delivered_at,
+                notification_id
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+            """,
+            (
+                report["id"],
+                report["week_start"],
+                report["week_end"],
+                report["timezone"],
+                report["generated_at"],
+                canonical(counts),
+                checksum,
+                report["status"],
+                int(incomplete),
+            ),
+        )
+        conn.commit()
+        obs.audit(
+            conn,
+            "proactivity.report",
+            target=report["id"],
+            detail={
+                "week_start": report["week_start"],
+                "week_end": report["week_end"],
+                "checksum": checksum,
+                "incomplete": incomplete,
+            },
+        )
+    if deliver and not optout and home is not None and not missing:
+        report = _deliver_report(conn, Path(home), report, delivered=True)
+    report["text"] = render_report(report)
+    return report

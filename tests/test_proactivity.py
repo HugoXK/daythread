@@ -160,6 +160,20 @@ class WeeklyReportTest(unittest.TestCase):
             )
         self.conn.commit()
 
+    def test_missing_source_is_explicitly_incomplete(self):
+        self._fixture()
+        self.conn.execute("DROP TABLE budgets")
+        self.conn.commit()
+        report = proactivity.weekly_report(
+            self.conn, now=REPORT_NOW, home=self.home, deliver=False
+        )
+        self.assertTrue(report["incomplete"])
+        self.assertIn("budgets", report["incomplete_reason"])
+        self.assertEqual(report["counts"]["interrupts"], 0)
+        rendered = proactivity.render_report(report)
+        self.assertIn("INCOMPLETE", rendered)
+        self.assertIn("not a zero week", rendered)
+
     def test_counts_match_fixture(self):
         self._fixture()
         report = proactivity.weekly_report(
@@ -388,6 +402,19 @@ class CommitmentTest(unittest.TestCase):
                 self.conn, self.home, commitment["id"], run["id"]
             )
 
+    def test_date_only_due_today_is_confirmable(self):
+        from daythread import commitments
+
+        item = commitments.propose(
+            self.conn,
+            "Send the deck today",
+            due_at=self.now.date().isoformat(),
+            now=self.now,
+        )
+        self.assertEqual(item["status"], "proposed")
+        confirmed = commitments.confirm(self.conn, item["id"], now=self.now)
+        self.assertEqual(confirmed["status"], "active")
+
     def test_ambiguous_due_is_proposal(self):
         from daythread import commitments
 
@@ -410,8 +437,6 @@ class CommitmentTest(unittest.TestCase):
             )
 
     def test_duplicate_proposal_is_idempotent(self):
-        from daythread import commitments
-
         first = self._proposal()
         second = self._proposal()
         self.assertEqual(first["id"], second["id"])

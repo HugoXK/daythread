@@ -13,7 +13,7 @@
 | `dt outbound check --to\|--url\|--repo\|--connector` | offline outbound-target classification |
 | `dt dlp scan --text\|--file\|-` | offline secret/PII scanning, hashes only |
 | `dt demo` | seed a demo dataset |
-| `dt brief [--evening]` | morning / evening brief |
+| `dt brief [--kind morning\|evening] [--length short\|standard\|long] [--deliver]` | structured, cited brief |
 | `dt ask <text> [--stream]` | model gateway (local echo by default) |
 | `dt model list\|usage` | model config and usage |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
@@ -503,12 +503,37 @@ reports undo as unavailable.
 ```bash
 dt signal add|list
 dt proactive [--deliver] | candidate list | feedback <id> accept|ignore|mute
+dt proactive report [--week current|last|YYYY-Www] [--timezone IANA] [--format text|json|markdown] [--no-deliver]
+dt commitment create <description> [--counterparty C] [--due ISO] [--direction outbound|inbound]
+dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until ISO
+dt commitment drop <id> | complete <id> --evidence ID | followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
 dt notifications | scheduler list
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
 dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D]
 dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>
 ```
+
+`dt brief` composes `highlights`, `schedule`, `tasks`, `needs_attention` and
+`suggested_actions` with a citation for every item. `--length` only truncates
+those sections; it never changes the underlying selection. A model may add one
+framing sentence, but an ungrounded or timed-out response is rejected and the
+brief is marked degraded (`fallback_reason`) instead of hiding the fallback.
+`--deliver` writes `outbox/notifications.jsonl` once per `(kind, local_date)`;
+a failed write leaves the brief `undelivered` and its notification `queued` for
+retry. `GET /v1/today` exposes the same sections and citations while keeping
+the legacy top-level fields.
+
+`dt proactive report` builds the weekly transparency digest from the
+`candidates`, `feedback` and `budgets` tables (not from render-time fixtures).
+It reports delivery counts per kind, accept/ignore/mute, deferred candidates,
+budget utilization, interrupts, emergency-lane approvals, false positives and
+a one-way hash of muted topics. `proactivity.report.optout=1` suppresses the
+digest, an absent source table marks the report `incomplete` instead of a
+zero week, and `checksum` covers the timezone and counts. `dt commitment`
+keeps a proposal untracked until `confirm`; `scan_due` only enqueues a
+candidate, never a send. A follow-up is proposed through `message.send` and
+stays `pending_approval` until a human approves the run.
 
 `dt webhook sub` manages the subscription records behind `POST /v1/webhooks/{source}`.
 `--events` takes a comma separated event list stored for the provider (not

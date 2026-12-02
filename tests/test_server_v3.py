@@ -49,6 +49,32 @@ class ServerV3Test(unittest.TestCase):
             body = exc.read()
             return exc.code, json.loads(body) if body else {}, dict(exc.headers)
 
+    def test_brief_v2_report_and_commitment_endpoints(self):
+        status, today, _ = self.request("GET", "/v1/today?length=short")
+        self.assertEqual(status, 200)
+        self.assertTrue(today["date"])
+        self.assertIn("sections", today)
+        self.assertEqual(today["brief"]["length"], "short")
+
+        status, report, _ = self.request("GET", "/v1/proactivity/report?week=current")
+        self.assertEqual(status, 200)
+        self.assertRegex(report["checksum"], r"^[0-9a-f]{64}$")
+        self.assertIn("delivered_by_kind", report["counts"])
+
+        due = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+        status, created, _ = self.request(
+            "POST",
+            "/v1/commitments",
+            {"description": "Send the deck", "due_at": due},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created["status"], "proposed")
+        status, confirmed, _ = self.request(
+            "POST", "/v1/commitments/{}/confirm".format(created["id"]), {}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(confirmed["status"], "active")
+
     def test_openapi_and_version(self):
         status, body, _ = self.request("GET", "/v1/openapi.json")
         self.assertEqual(status, 200)
