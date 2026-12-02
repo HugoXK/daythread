@@ -50,7 +50,7 @@ class RegistryTest(unittest.TestCase):
     def test_registry_is_contiguous_and_ordered(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
-        self.assertEqual(migrations.LATEST_VERSION, 18)
+        self.assertEqual(migrations.LATEST_VERSION, 19)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)

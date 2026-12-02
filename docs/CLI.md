@@ -438,8 +438,75 @@ digest, or remote attestation; do not present a receipt as tamper-proof.
 Missing fields, a bad version, or unreadable JSON exit 1 with `error: …` and no
 traceback. A broken link, a malformed `hash`, or a `chain_head` that no longer
 matches the last step all report `first broken step: <seq>`. `--verify` cannot
-be combined with `--out` or `--json` (it exits 1). `dt ledger <id> --verify` is
-otherwise unchanged.
+be combined with `--out` or `--json` (it exits 1). `dt ledger <id> --verify`
+keeps its old lines and exit codes; on a migrated database it also prints one
+`checkpoints:` line (see below), which is additive.
+
+## Merkle checkpoints and inclusion proofs
+
+The linear chain stays the source of truth. On top of it the ledger keeps
+**checkpoints**: the step hashes of a contiguous `seq` window are folded into a
+Merkle root and stored in `ledger_checkpoints` (migration v19). A window closes
+when the steps appended since the last checkpoint reach the interval, 256 by
+default, and once more when a run completes, which folds the trailing partial
+window. Rows written without `append_step`, or
+appends that pass `checkpoint_every=None`, close no in-band window; `--checkpoint`
+folds the missing ones explicitly. A leaf hash *is* the step's chain hash, and
+both folding and proof verification recompute the body hash and refuse a row
+whose body no longer matches its stored `hash`, so a checkpoint or proof can
+never disagree with the chain about a step. Inner nodes hash the concatenated
+hex digests of their children; a lone node is promoted, never duplicated.
+
+```
+dt ledger <run-id> --checkpoint [--checkpoint-every N]
+dt ledger <run-id> --proof <seq> [--out proof.json]
+dt ledger <run-id> --verify --proof proof.json
+dt ledger <run-id> --anchor [--anchor-file PATH]
+```
+
+`--checkpoint` creates the missing windows and prints their `seq` range, root
+prefix and whether they are signed; running it again on an unchanged run prints
+`no new steps to checkpoint`. `--proof <seq>` writes the portable proof object
+(`format: daythread.ledger.proof.v1`, `run_id`, `seq`, `leaf_hash`, `siblings`,
+`root_hash`, `checkpoint_id`, `signature`) to stdout, or to `--out PATH`.
+
+`--verify --proof PATH` verifies that file without trusting the exporter: it
+recomputes the root from `leaf_hash` + `siblings`, then (when the local database
+has it) checks that the named checkpoint exists, covers that `seq`, carries the
+same root, that the step stored at that `seq` still hashes to exactly that leaf
+(the body is recomputed, not just compared to its `hash` column), and that the
+signature is valid. A proof for another run, another `seq`, a corrupt
+sibling, or an unknown checkpoint fails closed; malformed JSON exits 1 with
+`error: …`. The proof binds the leaf to its `seq` only when the verifying side
+has the ledger rows; with the file and anchor alone it proves membership in the
+checkpoint root, not the run's authorship.
+
+Signatures are HMAC-SHA256 over the checkpoint digest with a device key taken
+from `DAYTHREAD_LEDGER_KEY` (never printed or logged). Without the variable,
+checkpoints are stored unsigned, `--verify` reports the latest checkpoint as
+`unsigned`, and proofs still verify; a signature that *is* present but does not
+match the key fails closed. `--anchor` writes `ledger-anchor.json` (mode 0600,
+atomic replace) in the daythread home, or at `--anchor-file PATH`, listing
+`checkpoint_id`/`root_hash`/`signature` with an HMAC over the whole file; it
+requires the device key. One file holds one snapshot of the run or runs it was
+written with: writing again replaces the previous file rather than merging, so
+keep a copy per snapshot (or per run via `--anchor-file`) when older checkpoints
+must stay anchored. `--verify --proof` picks up the anchor next to the home
+when it exists and reports `anchored`, `unanchored`, `anchor-tampered` (fails
+closed), `anchor-unverified` (no key on the verifying side) or
+`anchor-mismatch` (an anchor entry with that checkpoint id and root does not
+carry the proof's `run_id`, or its `seq` falls outside that entry's window -
+fails closed).
+
+`--verify` reports the chain result first, then `first bad step: seq N (hash:
+expected …, actual …)` when localization found a break, then the checkpoint
+count and latest root. It never repairs a chain and never writes on a read-only
+path; `--json` adds `first_bad` and `checkpoints` to the existing object. The
+old `dt ledger <id> --verify` lines and exit codes are unchanged; an intact
+chain additionally prints one `checkpoints: N (latest seq a-b root … signed)`
+line (or `checkpoints: none (linear chain only)` on a database below v19), so
+scripts that compare complete output byte for byte must expect that line.
+
 
 The Markdown form lists the full `hash` and `prev_hash` of every step (the JSON
 form is authoritative for tooling) and includes an `## Approvals` section with

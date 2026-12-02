@@ -25,7 +25,14 @@ from .errors import (
     RunConflictError,
     UncertainOutcomeError,
 )
-from .ledger import append_step, get_steps, verify_run
+from .ledger import (
+    LedgerProofError,
+    _has_checkpoint_table,
+    append_step,
+    checkpoint_run,
+    get_steps,
+    verify_run,
+)
 from .tools import ToolContext, ToolResult, apply_undo, get_tool
 
 RISK_ORDER = planner.RISK_ORDER
@@ -953,6 +960,28 @@ def execute_run(
                 {"steps": sorted(completed), "fencing_token": fencing_token},
                 fencing_token=fencing_token,
             )
+        # Completion closes the trailing checkpoint window after the last
+        # step, so a finished run is provable without waiting for an append.
+        # A database that has not migrated to v19 has no checkpoint table and
+        # folds no window here: the step chain is still complete and
+        # `dt ledger --verify` still reports it, so this is a documented no-op
+        # rather than a crash on the rollback path.  A window whose rows no
+        # longer match their stored hashes is refused; that must not turn a
+        # completed run into a failed one or skip the audit record below -
+        # `dt ledger --verify` reports the break.
+        if _has_checkpoint_table(conn):
+            try:
+                checkpoint_run(conn, run_id, final=True)
+            except LedgerProofError as exc:
+                obs.incr(conn, "ledger.checkpoint_refused")
+                obs.audit(
+                    conn,
+                    "ledger.checkpoint_refused",
+                    actor="agent",
+                    target=run_id,
+                    detail={"reason": str(exc)},
+                    trace_id=run.get("trace_id"),
+                )
         obs.incr(conn, "runs.completed")
         obs.audit(
             conn,

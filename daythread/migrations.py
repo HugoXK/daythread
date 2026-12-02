@@ -1498,6 +1498,29 @@ def _migrate_v18(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v19(conn: sqlite3.Connection) -> None:
+    # Merkle checkpoints over the run ledger (#55). A checkpoint commits to a
+    # contiguous seq window of one run; the linear chain stays authoritative,
+    # so this table only stores roots and the linking digest.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS ledger_checkpoints (
+            id                   TEXT PRIMARY KEY,
+            run_id               TEXT NOT NULL,
+            start_seq            INTEGER NOT NULL,
+            end_seq              INTEGER NOT NULL,
+            root_hash            TEXT NOT NULL,
+            prev_checkpoint_hash TEXT NOT NULL DEFAULT '',
+            signature            TEXT NOT NULL DEFAULT '',
+            created_at           TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ledger_checkpoints_run
+            ON ledger_checkpoints(run_id, end_seq);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1526,6 +1549,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(16, "memory lifecycle columns", _migrate_v16),
     Migration(17, "markdown import runs", _migrate_v17),
     Migration(18, "conflict clusters and resolutions", _migrate_v18),
+    Migration(19, "ledger merkle checkpoints", _migrate_v19),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
