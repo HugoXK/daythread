@@ -427,7 +427,17 @@ def scan_due(
             candidate = row_to_dict(row)
             candidate["body"] = json_load(candidate.get("body"))
             created.append(candidate)
-    return created
+    by_title = {candidate["title"]: candidate for candidate in created}
+    ordered = []
+    for due, item in due_rows:
+        kind = "commitment_due"
+        title = "Commitment due: {}".format(item["description"])
+        if due.date() < moment.date():
+            kind = "commitment_followup"
+            title = "Commitment follow-up: {}".format(item["description"])
+        if title in by_title:
+            ordered.append(by_title[title])
+    return ordered
 
 def propose_followup(
     conn: sqlite3.Connection,
