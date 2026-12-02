@@ -25,5 +25,6 @@ M2 `backup.py` excludes device-local secrets and redacts env; M3
 `0600` + `O_EXCL`; M6 `oauth.py` code + PKCE, `state`, loopback callback.
 
 Tests: `test_backup.py`, `test_sync.py`, `test_crypto.py`, `test_oauth.py`,
-`test_migration_engine.py`. Residual: the key is only as safe as the device; no
-hardware keystore.
+`test_migration_engine.py`. Residual: R8 (the key is only as safe as the device;
+no hardware keystore); owner Security, expiry 2027-03-01 — see
+`THREAT-MODEL.md` §6.

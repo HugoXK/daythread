@@ -81,6 +81,9 @@ T3 checklist), `docs/DESIGN.md` (architecture), `docs/security/attack-trees/`.
 | R4 | Author admission is a name with a lifetime | Security | Open (`#196`) | 2027-03-01 |
 | R5 | `resource` unset until `#54`; canonicalize before `fnmatch` then | Security | Open (`#54`) | 2027-03-01 |
 | R6 | Non-string `resource`/`tool`/`capability`/context values leak a bare `TypeError` (fail-closed) | Security | Open (follow-up to `#162`) | 2027-03-01 |
+| R7 | Model summary can lose provenance; the step label, not the text, is the control | Security | Open | 2027-03-01 |
+| R8 | Device key is only as safe as the device; no hardware keystore | Security | Open | 2027-03-01 |
+| R9 | Kernel/runtime sandbox bugs out of scope; `sandbox-exec` tests skip on Linux (named skip, never an allow) | Security | Open | 2027-03-01 |
 
 Every residual entry carries an owner and an expiry date; the expiry is the next
 quarterly review unless the risk is closed first. A waiver is valid only with an

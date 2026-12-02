@@ -25,7 +25,9 @@ carries `--user <uid>:<gid>`, `--security-opt no-new-privileges`, isolated
 `HOME`, `-e USER`, network namespace; M5 bwrap profile asserted in
 `test_sandbox.py`; M6 absent/unknown backend raises `ValidationError`.
 
-Tests: `test_sandbox.py`, including `test_docker_wrap_runs_as_the_caller_user`
-and `test_docker_wrap_withholds_root_and_privilege_escalation` from `#129`.
-Residual: kernel/runtime bugs out of scope; `sandbox-exec` tests skip on Linux —
-skip is named, never an allow.
+Tests: `test_sandbox.py`, including `test_docker_runs_as_the_caller_user`
+(`tests/test_sandbox.py:157`) and
+`test_docker_wrap_withholds_root_and_privilege_escalation` from `#129`.
+Residual: R9 (kernel/runtime bugs out of scope; `sandbox-exec` tests skip on
+Linux — skip is named, never an allow); owner Security, expiry 2027-03-01 —
+see `THREAT-MODEL.md` §6.

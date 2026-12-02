@@ -25,5 +25,6 @@ event, and `execute` re-checks it; M4 only `trusted`/`untrusted` accepted, else
 `ValueError`.
 
 Tests: `test_runtime.py` (untrusted → ask, audit carries taint),
-`test_webhook.py`, `test_connectors.py`. Residual: the model can lose provenance
-inside a summary; the step label, not the text, is the control.
+`test_webhook.py`, `test_connectors.py`. Residual: R7 (the model can lose
+provenance inside a summary; the step label, not the text, is the control);
+owner Security, expiry 2027-03-01 — see `THREAT-MODEL.md` §6.
