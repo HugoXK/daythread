@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import os
 import sqlite3
 from pathlib import Path
@@ -93,19 +95,54 @@ def decrypt_with_key(key: bytes, nonce: str, ciphertext: str) -> bytes:
         raise DaythreadError("decryption failed (wrong key or corrupted data)")
 
 
-def load_or_create_master_key(home: Path) -> bytes:
-    ensure_crypto()
-    path = Path(home) / "master.key"
+def load_or_create_key_file(path: Path, length: int = KEY_LENGTH) -> bytes:
+    """Read a 32-byte key file, creating it with mode 0600 when absent."""
+    path = Path(path)
     if path.exists():
         key = path.read_bytes()
-        if len(key) != KEY_LENGTH:
-            raise DaythreadError("master.key must be {} bytes".format(KEY_LENGTH))
+        if len(key) != length:
+            raise DaythreadError("{} must be {} bytes".format(path.name, length))
         return key
-    key = random_bytes(KEY_LENGTH)
+    key = random_bytes(length)
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as handle:
         handle.write(key)
     return key
+
+
+def load_or_create_master_key(home: Path) -> bytes:
+    ensure_crypto()
+    return load_or_create_key_file(Path(home) / "master.key")
+
+
+def load_or_create_ledger_key(home: Path) -> bytes:
+    """Derive the ledger HMAC key from the device master key.
+
+    The derivation label keeps ledger signatures independent from the AES-GCM
+    key that encrypts the secret vault, even though both live in ``master.key``.
+    HMAC is stdlib, so checkpoints keep working without the optional
+    ``cryptography`` dependency.  The key is never returned to a caller outside
+    this process and is never logged.
+    """
+    master = load_or_create_key_file(Path(home) / "master.key")
+    return hmac.new(master, b"daythread.ledger.signing.v1", hashlib.sha256).digest()
+
+
+def load_ledger_key(home: Path) -> Optional[bytes]:
+    """Read the ledger key, or return ``None`` when the device has no key yet.
+
+    Verification uses this read-only form: a verifier must not create a fresh
+    key (and then fail every existing signature against it).
+    """
+    path = Path(home) / "master.key"
+    if not path.exists():
+        return None
+    master = path.read_bytes()
+    if len(master) != KEY_LENGTH:
+        raise DaythreadError(
+            "master.key must be {} bytes".format(KEY_LENGTH)
+        )
+    return hmac.new(master, b"daythread.ledger.signing.v1", hashlib.sha256).digest()
 
 
 class SecretVault:

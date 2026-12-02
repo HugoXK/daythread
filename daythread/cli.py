@@ -10,6 +10,7 @@ import secrets
 import shlex
 import sys
 import tempfile
+import time
 import traceback
 import webbrowser
 from datetime import datetime, timedelta, timezone
@@ -60,7 +61,18 @@ from .errors import (
     ValidationError,
     coerce_error,
 )
-from .ledger import get_steps, verify_run
+from .ledger import (
+    CHECKPOINT_INTERVAL,
+    PROOF_FORMAT,
+    anchor_file,
+    build_proof,
+    checkpoint_run,
+    get_checkpoints,
+    get_steps,
+    verify_ledger,
+    verify_proof,
+    write_anchor,
+)
 from .server import ApiServer, ensure_token
 
 SUBJECT_TYPES = memory.SUBJECT_TYPES
@@ -446,6 +458,30 @@ def build_parser() -> argparse.ArgumentParser:
     ledger = sub.add_parser("ledger", help="show or verify a run ledger")
     ledger.add_argument("run_id")
     ledger.add_argument("--verify", action="store_true")
+    ledger.add_argument(
+        "--checkpoint",
+        action="store_true",
+        help="seal the run in Merkle checkpoints and refresh the signed anchor",
+    )
+    ledger.add_argument(
+        "--proof",
+        default=None,
+        metavar="SEQ_OR_FILE",
+        help="with --verify, read a proof file; otherwise emit a proof for this seq",
+    )
+    ledger.add_argument(
+        "--anchor",
+        default=None,
+        metavar="PATH",
+        help="anchor file (default: <home>/ledger-anchor.json)",
+    )
+    ledger.add_argument(
+        "--interval",
+        type=int,
+        default=CHECKPOINT_INTERVAL,
+        metavar="N",
+        help="steps per checkpoint (default: %(default)s)",
+    )
 
     receipt_p = sub.add_parser("receipt", help="export or verify a run receipt")
     receipt_p.add_argument("run_id", nargs="?")
@@ -1011,7 +1047,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "cancel":
         _print_run(runtime.cancel_run(conn, args.run_id), args.as_json, steps=True)
     elif cmd == "ledger":
-        _ledger(args, conn)
+        _ledger(args, conn, home)
     elif cmd == "receipt":
         _receipt(args, conn)
     elif cmd == "policy":
@@ -1583,10 +1619,180 @@ def _plan(args: argparse.Namespace, conn, home: Path) -> None:
         )
 
 
-def _ledger(args: argparse.Namespace, conn) -> None:
+def _ledger_anchor_path(args: argparse.Namespace, home: Path) -> Path:
+    if args.anchor:
+        return Path(args.anchor).expanduser()
+    return anchor_file(home)
+
+
+def _ledger_usage_failure(
+    args: argparse.Namespace, code: str, message: str
+) -> None:
+    """Exit 2: the caller's proof document or flag value is malformed."""
+    document = {
+        "format": PROOF_FORMAT,
+        "ok": False,
+        "errors": [{"code": code, "message": message}],
+    }
+    if args.as_json:
+        _print_json(document)
+    print("error: {}".format(message), file=sys.stderr)
+    print("code: {}".format(code), file=sys.stderr)
+    args.exit_code = 2
+
+
+def _ledger_emit_proof(
+    args: argparse.Namespace, conn, home: Path
+) -> None:
+    try:
+        seq = int(args.proof)
+    except (TypeError, ValueError):
+        _ledger_usage_failure(
+            args,
+            "invalid_seq",
+            "--proof needs a step sequence number when --verify is absent",
+        )
+        return
+    try:
+        proof = build_proof(conn, args.run_id, seq, home, interval=args.interval)
+    except ValueError as exc:
+        _ledger_usage_failure(args, "invalid_proof_request", str(exc))
+        return
+    obs.incr(conn, "ledger.proofs_emitted")
+    _print_json(proof)
+
+
+def _ledger_checkpoints(
+    args: argparse.Namespace, conn, home: Path
+) -> None:
+    created = checkpoint_run(
+        conn, args.run_id, home, interval=args.interval, final=True
+    )
+    location = _ledger_anchor_path(args, home)
+    written = write_anchor(conn, args.run_id, home, path=location)
+    checkpoints = get_checkpoints(conn, args.run_id)
+    if args.as_json:
+        _print_json(
+            {
+                "run_id": args.run_id,
+                "created": len(created),
+                "checkpoints": checkpoints,
+                "anchor": str(written),
+            }
+        )
+        return
+    print(
+        "checkpointed {}: {} new checkpoint(s), {} total".format(
+            args.run_id, len(created), len(checkpoints)
+        )
+    )
+    if checkpoints:
+        print("root: {}".format(checkpoints[-1]["root_hash"]))
+    print("anchor: {}".format(written))
+
+
+def _ledger_verify_proof(
+    args: argparse.Namespace, conn, home: Path
+) -> None:
+    location = Path(args.proof).expanduser()
+    try:
+        text = location.read_text(encoding="utf-8")
+    except OSError as exc:
+        _ledger_usage_failure(
+            args, "proof_unreadable", "cannot read {}: {}".format(location, exc)
+        )
+        return
+    try:
+        proof = json.loads(text)
+    except ValueError as exc:
+        _ledger_usage_failure(
+            args, "invalid_proof_json", "{} is not valid JSON: {}".format(location, exc)
+        )
+        return
+    started = time.perf_counter()
+    result = verify_proof(
+        conn,
+        args.run_id,
+        proof,
+        home=home,
+        anchor_path=_ledger_anchor_path(args, home),
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    obs.set_metric(conn, "ledger.verify_ms", elapsed_ms)
+    if result["ok"]:
+        obs.incr(conn, "ledger.proofs_verified")
+        obs.audit(
+            conn,
+            "ledger.verified",
+            target=args.run_id,
+            detail={"proof": True, "seq": result.get("seq"), "anchored": result["anchored"]},
+        )
+    else:
+        obs.incr(conn, "ledger.proof_failed")
+        obs.audit(
+            conn,
+            "ledger.proof_failed",
+            target=args.run_id,
+            detail={
+                "seq": result.get("seq"),
+                "code": (result["errors"][0]["code"] if result["errors"] else None),
+            },
+        )
+    if args.as_json:
+        _print_json(result)
+        if not result["ok"]:
+            print("error: proof verification failed", file=sys.stderr)
+            args.exit_code = 1
+        return
+    if result["ok"]:
+        mode = "anchored" if result["anchored"] else "unanchored"
+        print(
+            "proof OK: run {} seq {} checkpoint {} ({})".format(
+                result["run_id"],
+                result["seq"],
+                result["checkpoint_id"],
+                mode,
+            )
+        )
+        if not result["anchored"]:
+            print(
+                "note: no anchor entry for this checkpoint; verified against the local database"
+            )
+        return
+    print(
+        "proof INVALID: run {} seq {}".format(result["run_id"], result["seq"]),
+        file=sys.stderr,
+    )
+    for error in result["errors"]:
+        print("  - {}: {}".format(error["code"], error["message"]), file=sys.stderr)
+    if result["first_bad_seq"] is not None:
+        print("first bad seq: {}".format(result["first_bad_seq"]), file=sys.stderr)
+        if result["expected"] is not None:
+            print("  expected: {}".format(result["expected"]), file=sys.stderr)
+        if result["actual"] is not None:
+            print("  actual:   {}".format(result["actual"]), file=sys.stderr)
+    args.exit_code = 1
+
+
+def _ledger(args: argparse.Namespace, conn, home: Path) -> None:
     # Refuse unknown run ids before printing anything: an empty step list
     # otherwise "verifies" cleanly and reports a misleading ledger OK.
     runtime.get_run(conn, args.run_id)
+    if args.interval < 1:
+        _ledger_usage_failure(
+            args, "invalid_interval", "--interval must be at least 1"
+        )
+        return
+    if args.verify and args.proof is not None:
+        _ledger_verify_proof(args, conn, home)
+        return
+    if args.proof is not None:
+        _ledger_emit_proof(args, conn, home)
+        return
+    if args.checkpoint:
+        _ledger_checkpoints(args, conn, home)
+        if not args.verify:
+            return
     steps = get_steps(conn, args.run_id)
     if args.verify and not steps:
         # An empty chain is vacuously consistent: exit 0 without claiming OK.
@@ -1600,9 +1806,49 @@ def _ledger(args: argparse.Namespace, conn) -> None:
     verify_errors = []
     verify_failed = False
     if args.verify:
-        ok, errors = verify_run(conn, args.run_id)
+        started = time.perf_counter()
+        result = verify_ledger(
+            conn, args.run_id, home, interval=args.interval, create=True
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        ok = bool(result["ok"])
+        errors = list(result["errors"])
+        obs.set_metric(conn, "ledger.verify_ms", elapsed_ms)
+        obs.incr(conn, "ledger.verified")
+        if not ok:
+            obs.incr(conn, "ledger.tamper_detected")
+        obs.audit(
+            conn,
+            "ledger.verified",
+            target=args.run_id,
+            detail={
+                "proof": False,
+                "ok": ok,
+                "mode": result.get("mode"),
+                "first_bad_seq": result.get("first_bad_seq"),
+            },
+        )
         if args.as_json:
-            _print_json({"run_id": args.run_id, "ok": ok, "errors": errors, "steps": steps})
+            document = {
+                "run_id": args.run_id,
+                "ok": ok,
+                "errors": errors,
+                "steps": steps,
+            }
+            for key in (
+                "mode",
+                "note",
+                "checkpoints",
+                "created_checkpoints",
+                "checkpoint_errors",
+                "first_bad_seq",
+                "expected",
+                "actual",
+                "code",
+            ):
+                if result.get(key) is not None:
+                    document[key] = result[key]
+            _print_json(document)
             if not ok:
                 raise ValueError(
                     "ledger verification failed: {}".format(
@@ -1613,6 +1859,12 @@ def _ledger(args: argparse.Namespace, conn) -> None:
         print("ledger {}: {}".format("OK" if ok else "TAMPERED", args.run_id))
         for error in errors:
             print("  - {}".format(error))
+        if not ok and result.get("first_bad_seq") is not None:
+            print("first bad seq: {}".format(result["first_bad_seq"]))
+            if result.get("expected") is not None:
+                print("  expected: {}".format(result["expected"]))
+            if result.get("actual") is not None:
+                print("  actual:   {}".format(result["actual"]))
         print("")
         verify_errors = errors
         verify_failed = not ok

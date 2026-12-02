@@ -100,6 +100,27 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+# Ledger v2 checkpoints (#55).  This is deliberately separate from ``SCHEMA``:
+# SCHEMA is migration v1's hashed payload, so appending to it would make every
+# existing database report v1 drift before v19 ever runs.  ``init_db`` applies
+# this DDL after SCHEMA, and migration v19 applies the same DDL to databases
+# that predate the feature.
+LEDGER_CHECKPOINTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ledger_checkpoints (
+    id                   TEXT PRIMARY KEY,
+    run_id               TEXT NOT NULL,
+    start_seq            INTEGER NOT NULL,
+    end_seq              INTEGER NOT NULL,
+    root_hash            TEXT NOT NULL,
+    prev_checkpoint_hash TEXT NOT NULL DEFAULT '',
+    signature            TEXT NOT NULL DEFAULT '',
+    created_at           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_checkpoints_run_end
+    ON ledger_checkpoints(run_id, end_seq);
+"""
+
 
 def utc_now() -> str:
     """Return a second-resolution UTC timestamp."""
@@ -178,6 +199,9 @@ def connect(db_path: Path, timeout: float = 5.0) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # Forward schema additions that must not alter v1's checksum.  Migration
+    # v19 repeats this DDL for databases whose schema_version is already 18.
+    conn.executescript(LEDGER_CHECKPOINTS_SCHEMA)
     row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if row is None:
         conn.execute(

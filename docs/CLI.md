@@ -434,6 +434,8 @@ strong as the local database and its file permissions: it detects edits to the
 ledger, not an attacker who rewrites both the ledger and the exported receipt,
 and it says nothing about another machine's copy. There is no signing, keyed
 digest, or remote attestation; do not present a receipt as tamper-proof.
+Ledger checkpoints (below) sign ranges of the chain separately; the receipt
+itself remains unsigned.
 
 Missing fields, a bad version, or unreadable JSON exit 1 with `error: …` and no
 traceback. A broken link, a malformed `hash`, or a `chain_head` that no longer
@@ -483,6 +485,88 @@ call took effect, and start a new run instead of retrying in place.
 executed (its idempotency state is `started` or `failed`). Verify the external
 side effect first, inspect `dt show <id>` / `dt ledger <id> --verify`, and start
 a new run if a retry is needed; the failed run stays as an audit record.
+
+## Ledger checkpoints, inclusion proofs and anchors
+
+```bash
+dt ledger <id> --verify [--proof FILE] [--anchor PATH] [--interval N]
+dt ledger <id> --checkpoint [--anchor PATH] [--interval N]
+dt ledger <id> --proof <seq> [--anchor PATH] [--interval N]
+```
+
+The append-only chain in `run_steps` is the source of truth. A **checkpoint**
+seals a contiguous range of steps: its `root_hash` is the Merkle root over the
+steps' stored hashes, `prev_checkpoint_hash` links it to the previous
+checkpoint, and an HMAC-SHA-256 signature over the checkpoint body binds it to
+the device's ledger key (derived from `master.key`; the key is never printed or
+written to a log). Checkpoints are created every 256 steps by default (change
+with `--interval`) and once more when a run reaches a terminal state. A run
+that is still executing only gets whole ranges; its trailing partial range is
+sealed by `--checkpoint` or by a proof request that needs it.
+
+`--checkpoint` seals the run, then refreshes the signed anchor. The default
+anchor is `<home>/ledger-anchor.json`; `--anchor PATH` writes it elsewhere so it
+can be copied off-device. The anchor is a `daythread.ledger.anchor.v1`
+document holding every checkpoint for the run (and entries for other runs
+already in that anchor), signed with the same key. Writing is atomic and mode
+0600. An existing anchor whose signature does not verify is never overwritten:
+that would destroy evidence.
+
+`--proof <seq>` prints a JSON inclusion proof and nothing else, so it can be
+redirected to a file:
+
+```json
+{
+  "format": "daythread.ledger.proof.v1",
+  "run_id": "e9ab8c5a...",
+  "seq": 42,
+  "leaf_hash": "…",
+  "siblings": [
+    {"hash": "…", "position": "left"},
+    {"hash": "…", "position": "right"}
+  ],
+  "root_hash": "…",
+  "checkpoint_id": "…",
+  "signature": "…",
+  "start_seq": 0,
+  "end_seq": 255,
+  "leaf_index": 42
+}
+```
+
+`siblings` are ordered from the leaf upwards; `position` says whether the
+sibling is on the left or the right of the current node. `leaf_index` is
+`seq - start_seq`, and `start_seq`/`end_seq` bind the proof to one checkpoint
+range. Odd nodes are promoted unchanged rather than duplicated, so the tree is
+deterministic for any leaf count (including 1, 2, 3 and non-powers of two).
+
+`--verify --proof FILE` checks the proof, the checkpoint signature, and the
+step body, in that order. When the anchor exists and contains the checkpoint,
+the proof's root and signature are checked against the off-device copy
+(`anchored`); otherwise it is verified against the local database
+(`unanchored`). A missing anchor is not an error. A malformed anchor, a bad
+signature, a wrong run id or sequence, a corrupt sibling path, or a tampered
+step fails closed with a structured error. The success line names the run,
+sequence, checkpoint and mode:
+
+```text
+proof OK: run e9ab8c5a... seq 42 checkpoint 5f2c... (anchored)
+```
+
+`--verify` without `--proof` keeps its existing output: `ledger OK: <id>` or
+`ledger TAMPERED: <id>`, followed by the first bad `seq` and its expected and
+actual hash. Verification never repairs anything. If checkpoints exist it
+checks them; if none exist it verifies the linear chain and prints a note that
+no checkpoints were found, so an older database keeps working.
+
+Exit codes are stable: `0` success, `1` a failed/tampered verification, and `2`
+a malformed invocation or an unreadable/corrupt proof document. With `--json`,
+proof verification returns `ok`, `errors` (each with `code`, `message` and
+`seq`), `anchored`, `verified_against`, `checkpoint_id`, `root_hash`,
+`first_bad_seq`, `expected` and `actual`. `--checkpoint --json` returns
+`run_id`, `created`, `checkpoints` and the anchor path. Checkpoint creation
+emits `ledger.checkpointed`; verification records `ledger.verified` and the
+`ledger.verify_ms` metric.
 
 ## Budgets and the cost ledger
 

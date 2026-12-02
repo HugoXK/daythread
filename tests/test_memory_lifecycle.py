@@ -375,7 +375,7 @@ class MemoryLifecycleTest(unittest.TestCase):
 
 
 class MemoryLifecycleMigrationTest(unittest.TestCase):
-    def test_v15_database_upgrades_to_v18_and_second_migrate_is_a_no_op(self):
+    def test_v15_database_upgrades_to_v19_and_second_migrate_is_a_no_op(self):
         with tempfile.TemporaryDirectory() as tmp:
             conn = connect(Path(tmp) / "db.sqlite")
             try:
@@ -401,7 +401,7 @@ class MemoryLifecycleMigrationTest(unittest.TestCase):
                     migrations.migrate(
                         conn, target=migrations.LATEST_VERSION, snapshot=False
                     ),
-                    18,
+                    19,
                 )
                 columns = {
                     row["name"]

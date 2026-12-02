@@ -1498,6 +1498,15 @@ def _migrate_v18(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v19(conn: sqlite3.Connection) -> None:
+    # Ledger v2 Merkle checkpoints (#55).  The DDL lives in db.py next to the
+    # base schema so fresh databases and migrations share one definition; it is
+    # kept out of db.SCHEMA because that script is v1's hashed payload.
+    from .db import LEDGER_CHECKPOINTS_SCHEMA
+
+    _exec_script(conn, LEDGER_CHECKPOINTS_SCHEMA)
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1526,6 +1535,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(16, "memory lifecycle columns", _migrate_v16),
     Migration(17, "markdown import runs", _migrate_v17),
     Migration(18, "conflict clusters and resolutions", _migrate_v18),
+    Migration(19, "ledger Merkle checkpoints", _migrate_v19),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

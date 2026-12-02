@@ -95,6 +95,10 @@ Unknown runs return `404`,
 unfinished runs `400`, and error bodies carry no home path or traceback.
 `X-Request-Id` is echoed.
 
+`GET /v1/runs/{id}/ledger` still returns the hash-chained step list. Merkle
+checkpoints, inclusion proofs and the signed anchor are a local CLI feature
+(`dt ledger ...`, see `docs/CLI.md`) and add no HTTP route.
+
 ## Errors
 
 ```json
