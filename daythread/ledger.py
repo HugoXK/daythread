@@ -19,6 +19,7 @@ import hmac
 import json
 import os
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
@@ -707,11 +708,25 @@ def write_anchor(
     document = _anchor_payload(runs)
     document["signature"] = _anchor_signature(runs, key)
     location.parent.mkdir(parents=True, exist_ok=True)
-    temporary = location.with_name(location.name + ".tmp")
-    with open(str(temporary), "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(document, sort_keys=True, indent=2) + "\n")
-    os.chmod(str(temporary), 0o600)
-    os.replace(str(temporary), str(location))
+    # mkstemp uses O_CREAT|O_EXCL with a random name and mode 0600, so a
+    # planted symlink or file at a predictable temp path cannot be followed or
+    # truncated.  The rename is atomic; a failed write removes its temp file.
+    descriptor, temporary = tempfile.mkstemp(
+        prefix="." + location.name + ".", suffix=".tmp", dir=str(location.parent)
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(document, sort_keys=True, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, str(location))
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
     return location
 
 

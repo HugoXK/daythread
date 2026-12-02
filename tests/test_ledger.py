@@ -306,6 +306,20 @@ class LedgerTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["errors"][0]["code"], "anchor_invalid")
 
+    def test_anchor_write_does_not_follow_a_planted_temp_symlink(self):
+        run = self._completed_run()
+        checkpoint_run(self.conn, run["id"], self.home, final=True)
+        decoy = Path(self.home) / "decoy.txt"
+        decoy.write_text("do not touch")
+        planted = anchor_file(self.home).with_name(ANCHOR_FILENAME + ".tmp")
+        try:
+            planted.symlink_to(decoy)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        path = write_anchor(self.conn, run["id"], self.home)
+        self.assertEqual(decoy.read_text(), "do not touch")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
     def test_broken_chain_is_never_checkpointed(self):
         run = self._completed_run()
         steps = get_steps(self.conn, run["id"])
