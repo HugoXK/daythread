@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
-from . import breakers, obs, planner, policy, sandbox
+from . import breakers, budgets, obs, planner, policy, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .errors import (
+    BudgetExceededError,
     FencingRejectedError,
     LeaseLostError,
     RunConflictError,
@@ -426,13 +427,15 @@ def _update_checkpoint(
 
 
 def _default_budget(conn: sqlite3.Connection, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    budget = {
-        "max_steps": int(get_setting(conn, "budget.max_steps", "20") or 20),
-        "max_seconds": int(get_setting(conn, "budget.max_seconds", "120") or 120),
-        "max_retries": int(get_setting(conn, "budget.max_retries", "1") or 1),
-    }
+    budget = budgets.run_limits(conn)
     if override:
-        budget.update(override)
+        budget.update(
+            {
+                name: value
+                for name, value in override.items()
+                if name in budgets.LIMITS and value is not None
+            }
+        )
     return budget
 
 
@@ -539,7 +542,9 @@ def propose_plan(
                 "state": "pending_approval",
                 "risk": aggregate["risk"],
             }
-    run_budget = _default_budget(conn, budget)
+    # Only the explicit override is stored; the rest of the envelope is read
+    # live at execution time so `dt budget set` affects the next run.
+    run_budget = dict(budget or {})
     run_id = uuid4().hex
     now = utc_now()
     trace_id = obs.new_trace_id()
@@ -777,7 +782,7 @@ def execute_run(
 
     checkpoint = run["checkpoint"] or {"completed": []}
     completed = set(checkpoint.get("completed", []))
-    budget = run["budget"] or _default_budget(conn)
+    budget = _default_budget(conn, run["budget"] or {})
     db_file = _db_file(conn)
     keeper: Optional[_LeaseKeeper] = None
     if db_file:
@@ -815,6 +820,17 @@ def execute_run(
                     "max_seconds budget exceeded",
                     fencing_token=fencing_token,
                 )
+            try:
+                budgets.check(conn, run, step)
+            except BudgetExceededError as exc:
+                budgets.record_exceeded(conn, run, exc)
+                dimension = (exc.details or {}).get("dimension", "unknown")
+                return _fail_run(
+                    conn,
+                    run_id,
+                    "budget_exceeded:{}: {}".format(dimension, exc),
+                    fencing_token=fencing_token,
+                )
             if get_run(conn, run_id)["state"] == "cancelled":
                 append_step(
                     conn,
@@ -826,6 +842,7 @@ def execute_run(
                 _release_lease(conn, run_id, fencing_token)
                 return get_run(conn, run_id)
             try:
+                started = time.monotonic()
                 _execute_step(
                     conn,
                     home,
@@ -836,6 +853,7 @@ def execute_run(
                     connect_factory=connect_factory,
                     fencing_token=fencing_token,
                 )
+                budgets.charge_step(conn, run, step, time.monotonic() - started)
                 _heartbeat(conn, run_id, owner, fencing_token)
             except LeaseLostError:
                 # Lease loser: do not write to the ledger/DB and do not clear a

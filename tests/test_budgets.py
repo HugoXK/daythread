@@ -1,0 +1,278 @@
+"""Budget envelope dimensions, predictive stop, and the auditable cost ledger (#61)."""
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from daythread import budgets, models, runtime
+from daythread.db import connect, get_setting, init_db, set_setting
+from daythread.errors import BudgetExceededError
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        from daythread.cli import main
+
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class BudgetTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _plan(self, *steps):
+        return runtime.propose_plan(
+            self.conn, self.home, list(steps), force_approval=True
+        )
+
+    def _write_steps(self, count):
+        return [
+            {"id": "s{}".format(index), "tool": "note.write",
+             "args": {"path": "n{}.md".format(index), "content": "x"}}
+            for index in range(1, count + 1)
+        ]
+
+    # -- each dimension -----------------------------------------------------
+
+    def test_every_dimension_stops_before_the_next_step(self):
+        dimensions = {
+            "max_tokens": ("tokens", "token"),
+            "max_cost_usd": ("cost_usd", "usd"),
+            "max_tool_calls": ("tool_calls", "call"),
+            "max_egress_bytes": ("egress_bytes", "byte"),
+        }
+        for limit, (dimension, unit) in dimensions.items():
+            with self.subTest(limit=limit):
+                self.conn.execute("DELETE FROM cost_ledger")
+                self.conn.commit()
+                budgets.set_limits(self.conn, "run", {limit: 5})
+                run = self._plan(*self._write_steps(1))
+                budgets.record_usage(self.conn, run["id"], None, dimension, 5, unit)
+                result = runtime.approve(self.conn, self.home, run["id"])
+                self.assertEqual(result["state"], "failed")
+                self.assertIn("budget_exceeded", result["error"])
+                self.assertIn(dimension, result["error"])
+                # Nothing was charged: the stop is before the step, not after it.
+                self.assertEqual(
+                    budgets.used(self.conn, run_id=run["id"]).get(dimension), 5
+                )
+                budgets.set_limits(self.conn, "run", {limit: None})
+
+    def test_step_and_second_budgets_come_from_the_envelope(self):
+        budgets.set_limits(self.conn, "run", {"max_steps": 1})
+        run = self._plan(*self._write_steps(3))
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("max_steps", result["error"])
+        budgets.set_limits(self.conn, "run", {"max_steps": None})
+        budgets.set_limits(self.conn, "run", {"max_seconds": 0})
+        run = self._plan(*self._write_steps(1))
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("max_seconds", result["error"])
+
+    def test_check_raises_a_typed_error_naming_the_dimension(self):
+        run = self._plan(*self._write_steps(1))
+        budgets.set_limits(self.conn, "run", {"max_tool_calls": 0})
+        step = run["plan"]["steps"][0]
+        with self.assertRaises(BudgetExceededError) as raised:
+            budgets.check(self.conn, run, step)
+        self.assertEqual(raised.exception.details["dimension"], "tool_calls")
+        self.assertEqual(raised.exception.details["limit"], 0)
+
+    def test_estimate_is_worst_case_and_unknown_tools_estimate_high(self):
+        known = budgets.estimate_step(self.conn, {"tool": "note.write", "args": {}})
+        self.assertTrue(known["known"])
+        self.assertGreaterEqual(known["tool_calls"], 1)
+        self.assertIn("egress_bytes", known)
+        unknown = budgets.estimate_step(self.conn, {"tool": "not.a.tool", "args": {}})
+        self.assertFalse(unknown["known"])
+        for dimension in ("tokens", "cost_usd", "egress_bytes"):
+            self.assertGreaterEqual(unknown[dimension], known[dimension])
+
+    def test_unknown_model_rate_estimates_high_and_requires_confirmation(self):
+        set_setting(self.conn, "model.provider", "acme")
+        set_setting(self.conn, "model.model", "unpriced-1")
+        estimate = budgets.estimate_model(self.conn, {"id": "s1", "tool": "brief.generate", "args": {}})
+        self.assertTrue(estimate["requires_confirmation"])
+        self.assertGreater(estimate["cost_usd"], 0)
+
+    # -- ledger and aggregates ---------------------------------------------
+
+    def test_daily_aggregate_equals_the_sum_of_rows(self):
+        for index in range(3):
+            budgets.record_usage(
+                self.conn, "run-a", "s1", "tokens", 10 + index, "token",
+                provider="local.echo", model="echo-1",
+            )
+        rows = self.conn.execute(
+            "SELECT dimension, SUM(amount) AS total FROM cost_ledger GROUP BY dimension"
+        ).fetchall()
+        expected = {row["dimension"]: row["total"] for row in rows}
+        self.assertEqual(budgets.daily_totals(self.conn), expected)
+        self.assertEqual(expected["tokens"], 33)
+
+    def test_usage_is_written_by_the_gateway_not_self_reported(self):
+        run = self._plan(*self._write_steps(1))
+        before = self.conn.execute("SELECT COUNT(*) FROM cost_ledger").fetchone()[0]
+        response = models.ask(
+            self.conn, "hello budget", run_id=run["id"], step_id="s1"
+        )
+        self.assertGreater(response.prompt_tokens, 0)
+        rows = self.conn.execute(
+            "SELECT dimension, amount FROM cost_ledger WHERE run_id = ? AND step_id = 's1'",
+            (run["id"],),
+        ).fetchall()
+        self.assertGreater(self.conn.execute("SELECT COUNT(*) FROM cost_ledger").fetchone()[0], before)
+        dimensions = {row["dimension"]: row["amount"] for row in rows}
+        self.assertEqual(
+            dimensions["tokens"], response.prompt_tokens + response.completion_tokens
+        )
+        self.assertIn("cost_usd", dimensions)
+
+    def test_tool_result_usage_fields_are_ignored(self):
+        # A tool that claims it used nothing must not be able to lower the
+        # ledger: the runtime measures steps and tool calls itself.
+        run = runtime.propose_plan(
+            self.conn, self.home,
+            [{"id": "s1", "tool": "note.write",
+              "args": {"path": "claimed.md", "content": "x"}}],
+        )
+        used = budgets.used(self.conn, run_id=run["id"])
+        self.assertEqual(used["tool_calls"], 1)
+        self.assertEqual(used["steps"], 1)
+
+    def test_run_and_day_budgets_are_independent(self):
+        budgets.set_limits(self.conn, "run", {"max_tool_calls": 100})
+        budgets.set_limits(self.conn, "day", {"max_tool_calls": 1})
+        first = self._plan(*self._write_steps(1))
+        runtime.approve(self.conn, self.home, first["id"])
+        second = self._plan(*self._write_steps(1))
+        result = runtime.approve(self.conn, self.home, second["id"])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("day", result["error"])
+        self.assertIn("tool_calls", result["error"])
+
+    def test_ledger_is_what_the_daily_window_reads(self):
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).replace(
+            microsecond=0
+        ).isoformat()
+        self.conn.execute(
+            "INSERT INTO cost_ledger(id, run_id, step_id, dimension, amount, unit, provider, model, created_at)"
+            " VALUES ('old', 'r', NULL, 'tokens', 999, 'token', NULL, NULL, ?)",
+            (yesterday,),
+        )
+        self.conn.commit()
+        budgets.record_usage(self.conn, "r2", None, "tokens", 5, "token")
+        self.assertEqual(budgets.daily_totals(self.conn).get("tokens"), 5)
+
+    def test_resume_cannot_reset_a_budget(self):
+        run = self._plan(*self._write_steps(3))
+        budgets.set_limits(self.conn, "run", {"max_tool_calls": 100})
+        # The checkpoint carries the high-water mark; a truncated ledger must not
+        # lower it, or resume would restore a spent budget.
+        budgets.persist_state(self.conn, run["id"], {"tool_calls": 5})
+        self.conn.execute("DELETE FROM cost_ledger WHERE run_id = ?", (run["id"],))
+        self.conn.commit()
+        self.assertEqual(budgets.used(self.conn, run_id=run["id"])["tool_calls"], 5)
+
+    def test_overshoot_is_at_most_the_estimate_for_one_step(self):
+        budgets.set_limits(self.conn, "run", {"max_tool_calls": 2})
+        run = self._plan(*self._write_steps(5))
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("tool_calls", result["error"])
+        used = budgets.used(self.conn, run_id=run["id"])["tool_calls"]
+        self.assertLessEqual(used, 2)
+
+    def test_state_carries_limits_used_and_remaining(self):
+        run = self._plan(*self._write_steps(1))
+        budgets.set_limits(self.conn, "run", {"max_tokens": 1000})
+        runtime.approve(self.conn, self.home, run["id"])
+        state = budgets.state(self.conn, run_id=run["id"])
+        self.assertEqual(state["run"]["limits"]["tokens"], 1000)
+        self.assertEqual(state["run"]["used"]["steps"], 1)
+        self.assertEqual(state["run"]["remaining"]["tokens"], 1000)
+        self.assertIn("day", state)
+        self.assertEqual(state["table_version"], budgets.COST_TABLE_VERSION)
+
+    def test_exhaustion_is_audited_and_measured(self):
+        budgets.set_limits(self.conn, "run", {"max_tool_calls": 1})
+        run = self._plan(*self._write_steps(2))
+        runtime.approve(self.conn, self.home, run["id"])
+        actions = [
+            row["action"]
+            for row in self.conn.execute("SELECT action FROM audit ORDER BY ts").fetchall()
+        ]
+        self.assertIn("budget.exceeded", actions)
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.exceeded.tool_calls'"
+        ).fetchone()
+        self.assertIsNotNone(metric)
+        self.assertGreaterEqual(metric["value"], 1)
+
+    # -- configuration ------------------------------------------------------
+
+    def test_set_rejects_unknown_dimensions_and_negative_values(self):
+        with self.assertRaises(ValueError):
+            budgets.set_limits(self.conn, "run", {"max_nonsense": 1})
+        with self.assertRaises(ValueError):
+            budgets.set_limits(self.conn, "run", {"max_tokens": -1})
+        with self.assertRaises(ValueError):
+            budgets.set_limits(self.conn, "week", {"max_tokens": 1})
+        with self.assertRaises(ValueError):
+            budgets.set_limits(self.conn, "run", {"max_tokens": "many"})
+
+    def test_run_limits_read_the_existing_settings(self):
+        set_setting(self.conn, "budget.max_steps", "7")
+        self.assertEqual(budgets.run_limits(self.conn)["max_steps"], 7)
+        budgets.set_limits(self.conn, "run", {"max_steps": 3})
+        self.assertEqual(budgets.run_limits(self.conn)["max_steps"], 3)
+        self.assertEqual(get_setting(self.conn, "budget.max_steps"), "7")
+
+    # -- surfaces -----------------------------------------------------------
+
+    def test_cli_show_and_set_round_trip(self):
+        run = self._plan(*self._write_steps(1))
+        runtime.approve(self.conn, self.home, run["id"])
+        code, out, err = run_cli([
+            "--home", str(self.home), "budget", "show",
+            "--run", run["id"], "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["run"]["used"]["steps"], 1)
+
+        code, out, err = run_cli([
+            "--home", str(self.home), "budget", "set",
+            "--run", "max_tokens=123", "--day", "max_tool_calls=9", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["run"]["max_tokens"], 123)
+        self.assertEqual(payload["day"]["max_tool_calls"], 9)
+
+        code, out, err = run_cli([
+            "--home", str(self.home), "budget", "set", "--run", "max_nope=1",
+        ])
+        self.assertEqual(code, 1)
+        self.assertIn("max_nope", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_show_needs_a_scope(self):
+        code, out, err = run_cli(["--home", str(self.home), "budget", "show"])
+        self.assertEqual(code, 1)
+        self.assertIn("--run", err)

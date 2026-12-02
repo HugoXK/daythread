@@ -58,6 +58,19 @@
   follow-up run must be the one proposed for that commitment. `/ui/commitments`
   lists them.
 
+- Budgets are now multi-dimensional and measured (#61). A run and the current
+  UTC day each carry limits for `tokens`, `cost_usd`, `tool_calls`,
+  `egress_bytes`, `steps`, and `seconds` (migration v14 adds `cost_ledger`,
+  `cost_rates`, and `runs.budget_state`). Enforcement is predictive: the
+  runner compares usage plus a worst-case estimate with the limit *before* the
+  step, so a limit bounds the charge instead of being discovered afterwards.
+  Unknown tools and models without a rate are estimated high and pause at the
+  approval gate (`requires_confirmation`) rather than silently overspending.
+  The model gateway attributes measured tokens and cost to the run through
+  `run_id`/`step_id`; `cost_ledger` is append-only and `runs.budget_state`
+  keeps a high-water mark, so resume or ledger truncation cannot reset a
+  budget. `dt budget show|set` and `GET|POST /v1/budget` expose the envelope.
+  The legacy `budget.max_steps`/`max_seconds`/`max_retries` settings still work.
 - `/ui` embeds the API bearer token only on explicit operator opt-in (`#15`,
   Option A): `api.ui_embed_token` defaults to `0`, so an unauthenticated
   `GET /ui` carries no credential and the page explains the opt-in.

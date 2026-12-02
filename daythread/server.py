@@ -23,6 +23,7 @@ from uuid import uuid4
 from . import (
     __version__,
     brief,
+    budgets,
     commitments,
     connectors,
     memory,
@@ -38,7 +39,7 @@ from . import (
     webhook,
 )
 from .db import connect, get_setting, init_db, is_initialized
-from .errors import DaythreadError, coerce_error, error_for_code
+from .errors import DaythreadError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
 
@@ -419,6 +420,20 @@ def _make_handler(
             if method == "DELETE" and path.startswith("/v1/facts/"):
                 fact_id = path.split("/")[3]
                 return 200, memory.delete_fact(conn, fact_id)
+            if method == "GET" and path == "/v1/budget":
+                run_id = query.get("run", [None])[0]
+                wants_day = query.get("day", ["0"])[0] in ("1", "true", "yes")
+                if run_id is None and not wants_day:
+                    raise ValidationError(
+                        "budget needs ?run=<id> or ?day=1"
+                    )
+                return 200, budgets.state(conn, run_id=run_id)
+            if method == "POST" and path == "/v1/budget":
+                scope = str(body.get("scope") or "run")
+                limits = body.get("limits")
+                if not isinstance(limits, dict) or not limits:
+                    raise ValidationError("limits must be a non-empty object")
+                return 200, {scope: budgets.set_limits(conn, scope, limits)}
             if method == "GET" and path == "/v1/runs":
                 limit, offset = _paging(query)
                 if query.get("stale", ["0"])[0] in ("1", "true", "yes"):
@@ -1062,6 +1077,10 @@ def _openapi() -> Dict[str, Any]:
             "/v1/facts/{id}": {
                 "get": {"summary": "Get a fact"},
                 "delete": {"summary": "Tombstone a fact"},
+            },
+            "/v1/budget": {
+                "get": {"summary": "Show the run or day budget envelope"},
+                "post": {"summary": "Set run or day budget limits"},
             },
             "/v1/runs": {
                 "get": {

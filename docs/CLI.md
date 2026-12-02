@@ -439,6 +439,42 @@ executed (its idempotency state is `started` or `failed`). Verify the external
 side effect first, inspect `dt show <id>` / `dt ledger <id> --verify`, and start
 a new run if a retry is needed; the failed run stays as an audit record.
 
+## Budgets and the cost ledger
+
+```bash
+dt budget show --run <id> [--json]     # limits, usage, remaining for one run
+dt budget show --day [--json]          # today's aggregate (UTC day window)
+dt budget set --run max_tokens=1000 [--day max_tool_calls=500] [--json]
+```
+
+The envelope has two scopes. The **run** scope is spent by one run; the **day**
+scope is the sum of every `cost_ledger` row in the current UTC day. Both exist
+for the same dimensions: `tokens`, `cost_usd`, `tool_calls`, `egress_bytes`,
+`steps`, and `seconds` (plus `retries`, which the runner does not charge yet).
+
+Limits live in `settings` as `budget.run.<dimension>` /
+`budget.day.<dimension>`. The older `budget.max_steps`, `budget.max_seconds`,
+and `budget.max_retries` keys still work and are read as run limits, so an
+existing `settings` row keeps its meaning after the upgrade.
+
+Enforcement is predictive, before the step runs: the runtime compares
+`used + worst-case estimate` with the limit and stops **before** exceeding it,
+so the limit bounds the charge rather than being discovered afterwards. The
+estimate comes from the tool's declared cost (`TOOL_ESTIMATES`) plus the model
+rate card; an unknown tool has no declared cost and is estimated high, which
+makes the proposal pause at the approval gate instead of silently overspending.
+`budgets.estimate_model` reports `requires_confirmation` for a model without a
+rate.
+
+Charges are measured, not claimed by the tool: the runtime counts one tool call,
+one step, and the wall-clock seconds around the step; a model call attributes
+`tokens` and `cost_usd` through its `run_id`/`step_id` arguments. `cost_ledger`
+is append-only, and `runs.budget_state` keeps a high-water mark of what the run
+has already spent, so resuming a run or truncating the ledger cannot reset its
+budget. Reaching a limit fails the run with `budget_exceeded:<dimension>`, writes
+an audited `budget.exceeded` event, and increments
+`budget.exceeded.<dimension>`.
+
 ## Policy documents
 
 `dt policy` reads and writes the risk gate; the document face is a versioned JSON

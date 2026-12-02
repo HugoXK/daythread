@@ -22,6 +22,7 @@ from . import (
     bench,
     breakers,
     brief,
+    budgets,
     compliance,
     connectors,
     dlp,
@@ -124,6 +125,22 @@ def build_parser() -> argparse.ArgumentParser:
     breaker_reset.add_argument("key")
     breaker_reset.add_argument("--json", action="store_true", dest="as_json",
                                default=argparse.SUPPRESS)
+    budget_p = sub.add_parser("budget", help="show or set the run and day budget envelope")
+    budget_sub = budget_p.add_subparsers(dest="budget_cmd", required=True)
+    budget_show = budget_sub.add_parser(
+        "show", help="show limits, usage, and remaining for a run or the day"
+    )
+    budget_show.add_argument("--run", dest="run_id", metavar="RUN")
+    budget_show.add_argument("--day", action="store_true")
+    budget_show.add_argument("--json", action="store_true", dest="as_json",
+                             default=argparse.SUPPRESS)
+    budget_set = budget_sub.add_parser(
+        "set", help="set a limit, for example --run max_tokens=1000"
+    )
+    budget_set.add_argument("--run", action="append", default=[], metavar="DIM=VALUE")
+    budget_set.add_argument("--day", action="append", default=[], metavar="DIM=VALUE")
+    budget_set.add_argument("--json", action="store_true", dest="as_json",
+                            default=argparse.SUPPRESS)
     net_p = sub.add_parser("net", help="check and manage outbound egress policy")
     net_sub = net_p.add_subparsers(dest="net_cmd", required=True)
     net_check = net_sub.add_parser("check", help="resolve and classify a URL")
@@ -802,6 +819,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _db(args, conn)
     elif cmd == "breaker":
         _breaker(args, conn)
+    elif cmd == "budget":
+        _budget(args, conn)
     elif cmd == "net":
         _net(args, conn)
     elif cmd == "outbound":
@@ -1862,6 +1881,61 @@ def _breaker(args: argparse.Namespace, conn) -> None:
                 row["next_probe_at"] or "-",
             )
         )
+
+
+def _budget(args: argparse.Namespace, conn) -> None:
+    if args.budget_cmd == "set":
+        payload: Dict[str, Any] = {}
+        for scope, pairs in (("run", args.run), ("day", args.day)):
+            values: Dict[str, Any] = {}
+            for item in pairs:
+                if "=" not in item:
+                    raise ValidationError(
+                        "--{} expects DIM=VALUE, got {!r}".format(scope, item)
+                    )
+                name, _, raw = item.partition("=")
+                values[name.strip()] = raw.strip()
+            if values:
+                payload[scope] = budgets.set_limits(conn, scope, values)
+        if not payload:
+            raise ValidationError(
+                "budget set needs --run or --day (for example --run max_tokens=1000)"
+            )
+        if args.as_json:
+            _print_json(payload)
+            return
+        for scope, limits in payload.items():
+            print(
+                "{}: {}".format(
+                    scope, " ".join("{}={}".format(key, value) for key, value in limits.items())
+                )
+            )
+        return
+
+    if not args.run_id and not args.day:
+        raise ValidationError("budget show needs --run <id> or --day")
+    payload = budgets.state(conn, run_id=args.run_id)
+    if args.as_json:
+        _print_json(payload)
+        return
+    for scope in ("run", "day"):
+        if scope not in payload:
+            continue
+        block = payload[scope]
+        print("{} budget".format(scope))
+        if block.get("id"):
+            print("  run: {}".format(block["id"]))
+        print("  {:<14} {:>12} {:>12} {:>12}".format("DIMENSION", "LIMIT", "USED", "REMAINING"))
+        for dimension, cap in block["limits"].items():
+            print(
+                "  {:<14} {:>12} {:>12} {:>12}".format(
+                    dimension,
+                    "-" if cap is None else "{:.6g}".format(cap),
+                    "{:.6g}".format(block["used"][dimension]),
+                    "-" if block["remaining"][dimension] is None
+                    else "{:.6g}".format(block["remaining"][dimension]),
+                )
+            )
 
 
 def _db(args: argparse.Namespace, conn) -> None:
