@@ -34,6 +34,16 @@ def _has_checkpoint_table(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _require_checkpoint_table(conn: sqlite3.Connection) -> None:
+    """Fail with a structured error on a database that is not at v19 yet."""
+    if not _has_checkpoint_table(conn):
+        raise LedgerProofError(
+            "this database has no ledger_checkpoints table (migration v19 has "
+            "not run); run `dt migrate` before using --checkpoint, --proof or "
+            "--anchor"
+        )
+
+
 def append_event(
     conn: sqlite3.Connection,
     source: str,
@@ -106,8 +116,12 @@ def append_step(
     append inserts nothing and raises :class:`FencingRejectedError` instead of
     forking the chain.
 
-    Every ``checkpoint_every`` steps the append closes a Merkle checkpoint in
-    the same transaction (``None`` disables the in-band checkpoint).
+    Once the steps appended since the last checkpoint reach
+    ``checkpoint_every``, the append closes a Merkle checkpoint right after its
+    own commit, not inside that transaction: the window is recomputed from the
+    last covered ``seq``, so a crash between the two leaves the step stored and
+    the window open rather than half-folded (``None`` disables the in-band
+    checkpoint, and a database without the v19 table skips it).
     """
     created_at = utc_now()
     last = conn.execute(
@@ -164,10 +178,16 @@ def append_step(
             )
     conn.commit()
     interval = int(checkpoint_every) if checkpoint_every else 0
-    if interval > 0 and (seq + 1) % interval == 0 and _has_checkpoint_table(conn):
-        # In-band checkpoint: a long run is provable at every window boundary
-        # even if the process dies before completion.
-        checkpoint_run(conn, run_id, every=interval, final=False)
+    if interval > 0 and _has_checkpoint_table(conn):
+        # In-band checkpoint: close a window once the steps since the last one
+        # reach the interval, so a long run stays provable at every boundary
+        # even if the process dies before completion.  Measuring from the last
+        # covered seq (not from seq 0) keeps the window full after a resumed or
+        # completed-then-extended run, where an absolute multiple would skip it.
+        existing = list_checkpoints(conn, run_id)
+        covered = int(existing[-1]["end_seq"]) if existing else -1
+        if seq - covered >= interval:
+            checkpoint_run(conn, run_id, every=interval, final=False)
     return {
         "id": step_id,
         "run_id": run_id,
@@ -251,6 +271,36 @@ def leaf_hash(step: Dict[str, Any]) -> str:
     if isinstance(stored, str) and stored:
         return stored
     return _sha256(canonical(step_leaf_body(step)))
+
+
+def recomputed_hash(step: Dict[str, Any]) -> str:
+    """Hash of the body as it reads now, ignoring any stored ``hash`` column."""
+    return _sha256(canonical(step_leaf_body(step)))
+
+
+def refuse_tampered_window(
+    run_id: str, window: List[Dict[str, Any]]
+) -> None:
+    """Fail closed when a folded row's body no longer matches its ``hash``.
+
+    The chain's ``hash`` column is only as good as the row it sits in: a
+    payload edit that leaves ``hash`` untouched would otherwise fold into a
+    fresh, correctly signed root, and a proof over that window would print
+    ``OK``.  Recomputing the body closes that gap wherever a window is folded
+    or verified.
+    """
+    for step in window:
+        stored = step.get("hash")
+        if not isinstance(stored, str) or not stored:
+            raise LedgerProofError(
+                "step {} of run {} has no stored hash".format(step["seq"], run_id)
+            )
+        actual = recomputed_hash(step)
+        if actual != stored:
+            raise LedgerProofError(
+                "step {} of run {} does not match its stored hash; refusing to "
+                "fold a tampered window".format(step["seq"], run_id)
+            )
 
 
 def inner_hash(left: str, right: str) -> str:
@@ -383,6 +433,9 @@ def checkpoint_digest(checkpoint: Dict[str, Any]) -> str:
 
 
 def list_checkpoints(conn: sqlite3.Connection, run_id: str) -> List[Dict[str, Any]]:
+    """Stored checkpoints for a run; empty on a database without the v19 table."""
+    if not _has_checkpoint_table(conn):
+        return []
     rows = conn.execute(
         "SELECT * FROM ledger_checkpoints WHERE run_id = ? ORDER BY end_seq ASC",
         (run_id,),
@@ -400,6 +453,7 @@ def create_checkpoint(
     commit: bool = True,
 ) -> Dict[str, Any]:
     """Checkpoint the contiguous window ``start_seq..end_seq`` of one run."""
+    _require_checkpoint_table(conn)
     start_seq = int(start_seq)
     end_seq = int(end_seq)
     if end_seq < start_seq:
@@ -418,6 +472,7 @@ def create_checkpoint(
                 start_seq, end_seq
             )
         )
+    refuse_tampered_window(run_id, window)
     previous = list_checkpoints(conn, run_id)
     if previous:
         gap = int(previous[-1]["end_seq"])
@@ -488,6 +543,7 @@ def checkpoint_run(
     ``final=True`` also checkpoints a trailing partial window (completion);
     ``final=False`` keeps the last partial window open for the next append.
     """
+    _require_checkpoint_table(conn)
     if int(every) < 1:
         raise LedgerProofError("checkpoint interval must be >= 1")
     every = int(every)
@@ -520,6 +576,9 @@ def checkpoint_run(
 def checkpoint_for_seq(
     conn: sqlite3.Connection, run_id: str, seq: int
 ) -> Optional[Dict[str, Any]]:
+    """The checkpoint covering ``seq``; ``None`` on a database below v19."""
+    if not _has_checkpoint_table(conn):
+        return None
     row = conn.execute(
         """
         SELECT * FROM ledger_checkpoints
@@ -555,6 +614,7 @@ def build_proof(
     create: bool = True,
 ) -> Dict[str, Any]:
     """Portable inclusion proof for one step, format ``...proof.v1``."""
+    _require_checkpoint_table(conn)
     seq = int(seq)
     row = conn.execute(
         "SELECT 1 FROM run_steps WHERE run_id = ? AND seq = ?", (run_id, seq)
@@ -572,6 +632,13 @@ def build_proof(
     start = int(checkpoint["start_seq"])
     end = int(checkpoint["end_seq"])
     window = get_steps_between(conn, run_id, start, end)
+    if [int(step["seq"]) for step in window] != list(range(start, end + 1)):
+        raise LedgerProofError(
+            "checkpoint {} window {}-{} is missing stored steps".format(
+                checkpoint["id"], start, end
+            )
+        )
+    refuse_tampered_window(run_id, window)
     leaves = [leaf_hash(step) for step in window]
     index = seq - start
     if merkle_root(leaves) != checkpoint["root_hash"]:
@@ -648,6 +715,12 @@ def verify_proof(
         )
         return result
     if conn is not None:
+        if not _has_checkpoint_table(conn):
+            result["errors"].append(
+                "this database has no ledger_checkpoints table (migration v19 "
+                "has not run), so the named checkpoint cannot be checked"
+            )
+            return result
         row = conn.execute(
             "SELECT * FROM ledger_checkpoints WHERE id = ?", (checkpoint_id,)
         ).fetchone()
@@ -666,13 +739,22 @@ def verify_proof(
         if checkpoint["root_hash"] != root:
             result["errors"].append("checkpoint root does not match proof root")
         step_row = conn.execute(
-            "SELECT hash FROM run_steps WHERE run_id = ? AND seq = ?",
+            "SELECT * FROM run_steps WHERE run_id = ? AND seq = ?",
             (run_id, seq),
         ).fetchone()
-        if step_row is None or step_row["hash"] != leaf:
-            result["errors"].append(
-                "proof leaf does not match the step stored at that seq"
-            )
+        if step_row is None:
+            result["errors"].append("no step is stored at that seq")
+        else:
+            step = row_to_dict(step_row)
+            step["payload"] = json_load(step["payload"])
+            if step.get("hash") != leaf:
+                result["errors"].append(
+                    "proof leaf does not match the step stored at that seq"
+                )
+            elif recomputed_hash(step) != leaf:
+                result["errors"].append(
+                    "step body does not match its stored hash at that seq"
+                )
         if checkpoint["signature"]:
             if resolved:
                 digest = checkpoint_digest(checkpoint)
@@ -687,10 +769,17 @@ def verify_proof(
         if result["errors"]:
             return result
     if anchor is not None:
-        state = anchor_status(anchor, checkpoint_id, root, resolved)
+        state = anchor_status(
+            anchor, checkpoint_id, root, resolved, run_id=run_id, seq=seq
+        )
         result["anchored"] = state
         if state == "anchor-tampered":
             result["errors"].append("anchor file failed its integrity check")
+            return result
+        if state == "anchor-mismatch":
+            result["errors"].append(
+                "anchor entry does not cover run {} step {}".format(run_id, seq)
+            )
             return result
     result["ok"] = True
     return result
@@ -750,6 +839,7 @@ def build_anchor(
     key: Optional[str] = None,
     run_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    _require_checkpoint_table(conn)
     resolved = resolve_ledger_key(key)
     if not resolved:
         raise LedgerProofError(
@@ -858,8 +948,16 @@ def anchor_status(
     checkpoint_id: str,
     root_hash: str,
     key: Optional[str] = None,
+    run_id: Optional[str] = None,
+    seq: Optional[int] = None,
 ) -> str:
-    """``anchored`` | ``unanchored`` | ``anchor-tampered`` | ``anchor-unverified``."""
+    """``anchored`` | ``unanchored`` | ``anchor-tampered`` | ``anchor-unverified``
+    | ``anchor-mismatch``.
+
+    ``run_id``/``seq`` bind the proof to the anchor entry, so a proof relabelled
+    to another run or to a step outside the anchored window is reported as
+    ``anchor-mismatch`` instead of ``anchored``.
+    """
     if anchor is None:
         return "unanchored"
     if not isinstance(anchor, dict) or anchor.get("format") != ANCHOR_FORMAT:
@@ -876,5 +974,16 @@ def anchor_status(
             entry.get("checkpoint_id") == checkpoint_id
             and entry.get("root_hash") == root_hash
         ):
+            entry_run = entry.get("run_id")
+            if run_id is not None and entry_run != run_id:
+                return "anchor-mismatch"
+            if seq is not None:
+                try:
+                    start = int(entry.get("start_seq"))
+                    end = int(entry.get("end_seq"))
+                except (TypeError, ValueError):
+                    return "anchor-mismatch"
+                if not start <= int(seq) <= end:
+                    return "anchor-mismatch"
             return "anchored"
     return "unanchored"
