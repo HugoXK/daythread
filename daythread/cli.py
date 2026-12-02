@@ -10,6 +10,7 @@ import secrets
 import shlex
 import sys
 import tempfile
+import traceback
 import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -53,6 +54,7 @@ from .errors import (
     DaythreadError,
     MigrationDriftError,
     ValidationError,
+    coerce_error,
 )
 from .ledger import get_steps, verify_run
 from .server import ApiServer, ensure_token
@@ -79,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--db", default=None, help="override the SQLite database path")
     parser.add_argument("--json", action="store_true", dest="as_json", help="machine-readable output")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="print the traceback behind an internal error (never shown by default)",
+    )
     parser.add_argument("--version", action="version", version="daythread {}".format(__version__))
 
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -614,25 +621,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.cmd in ("serve", "ui"):
-        try:
-            _refuse_symlinked_home(args.home)
-        except ValueError as exc:
-            print("error: {}".format(exc), file=sys.stderr)
-            return 1
-    home = Path(args.home).expanduser().resolve()
-    home.mkdir(parents=True, exist_ok=True)
-    db_path = Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
-    ephemeral = (
-        args.cmd == "db"
-        and not db_path.exists()
-        and (
-            args.db_cmd in ("status", "verify")
-            or (args.db_cmd == "migrate" and args.db_dry_run)
-        )
-    )
     conn = None
     try:
+        # Preparing --home/--db is part of the boundary as well: an unwritable
+        # home used to escape as a traceback from before this handler (#244).
+        if args.cmd in ("serve", "ui"):
+            try:
+                _refuse_symlinked_home(args.home)
+            except ValueError as exc:
+                print("error: {}".format(exc), file=sys.stderr)
+                return 1
+        home = Path(args.home).expanduser().resolve()
+        home.mkdir(parents=True, exist_ok=True)
+        db_path = (
+            Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
+        )
+        ephemeral = (
+            args.cmd == "db"
+            and not db_path.exists()
+            and (
+                args.db_cmd in ("status", "verify")
+                or (args.db_cmd == "migrate" and args.db_dry_run)
+            )
+        )
         # Inside the handler on purpose: `connect()` maps its own failures to
         # `DaythreadError`, and this is the only place that turns one into an
         # `error:` line instead of a traceback (#205).
@@ -643,17 +654,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         with net.bind(conn):
             _dispatch(args, conn, home, db_path)
         exit_code = getattr(args, "exit_code", 0)
-    except (DaythreadError, KeyError, ValueError) as exc:
-        message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
-        reason = getattr(exc, "reason", None)
-        if reason:
-            message = "{} ({})".format(message, reason)
-        print("error: {}".format(message), file=sys.stderr)
-        return 1
+    except DaythreadError as exc:
+        return _fail(exc, args)
+    except (KeyError, ValueError) as exc:
+        return _fail(coerce_error(exc), args)
+    except Exception as exc:  # noqa: BLE001 - the CLI boundary never leaks a traceback
+        if getattr(args, "debug", False):
+            traceback.print_exc(file=sys.stderr)
+        return _fail(coerce_error(exc, debug=bool(getattr(args, "debug", False))), args)
     finally:
         if conn is not None:
             conn.close()
     return exit_code if "exit_code" in dir() else 0
+
+
+def _fail(exc: DaythreadError, args: argparse.Namespace) -> int:
+    """Report a user-facing failure: code, next step and a copyable trace id."""
+    document = exc.problem()
+    message = document["detail"]
+    reason = getattr(exc, "reason", None)
+    if reason and "({})".format(reason) not in message:
+        message = "{} ({})".format(message, reason)
+        document["detail"] = message
+    if getattr(args, "as_json", False):
+        # stdout stays exactly one machine document (or empty on a failure before
+        # output); the problem document goes to stderr, with the human line last.
+        print(json.dumps(document, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+        print("error: {}".format(message), file=sys.stderr)
+        return 1
+    print("error: {}".format(message), file=sys.stderr)
+    print("code: {} ({}, retryable={})".format(exc.code, exc.category, str(exc.retryable).lower()), file=sys.stderr)
+    print("next: {}".format(exc.remediation), file=sys.stderr)
+    print("trace: {}".format(exc.trace_id), file=sys.stderr)
+    return 1
 
 
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:

@@ -30,12 +30,24 @@ class CliV3Test(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_cli_does_not_swallow_unrelated_runtime_errors(self):
+    def test_cli_converts_unrelated_runtime_errors_at_the_boundary(self):
+        # #124: an unknown exception must become an internal_error with a trace
+        # id and no traceback, not escape the CLI and not be silently swallowed.
         with mock.patch(
             "daythread.cli.brief.morning_brief", side_effect=RuntimeError("boom")
         ):
-            with self.assertRaises(RuntimeError):
-                run_cli(["--home", self.home, "brief"])
+            code, out, err = run_cli(["--home", self.home, "brief"])
+        self.assertEqual(code, 1)
+        self.assertIn("internal_error", err)
+        self.assertIn("trace:", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("boom", err)
+        with mock.patch(
+            "daythread.cli.brief.morning_brief", side_effect=RuntimeError("boom")
+        ):
+            code, out, err = run_cli(["--home", self.home, "--debug", "brief"])
+        self.assertEqual(code, 1)
+        self.assertIn("Traceback", err)
 
     def test_cli_reports_token_permission_error_cleanly(self):
         from daythread.server import TokenPermissionError

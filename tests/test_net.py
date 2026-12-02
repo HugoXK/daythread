@@ -986,7 +986,7 @@ class CliNetTest(unittest.TestCase):
         code, out, err = self.run_cli("net", "allowlist", "add", "a,b.example")
         self.assertEqual(code, 1)
         self.assertEqual(
-            err.strip(),
+            err.strip().splitlines()[0],
             "error: allowlist entries are hostnames or *.suffix patterns, "
             "got 'a,b.example'",
         )

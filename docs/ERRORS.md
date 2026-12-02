@@ -1,0 +1,42 @@
+# Error catalogue
+
+Generated from `daythread/errors.py` — do not edit by hand.
+Regenerate with `python3 -m daythread.errors`; the contract test fails when
+this file is stale, a raised code is missing here, or two classes share a code.
+
+Every user-facing failure carries the fields below; the HTTP surface sends them
+as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
+`code`, `remediation`, `trace_id`), and `dt --json` prints the same document.
+
+| code | status | category | retryable | what to do |
+| --- | --- | --- | --- | --- |
+| [`backup_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#backup_error) | 400 | internal | no | Check the backup path and free space, then run `dt backup create` again. |
+| [`bench_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#bench_error) | 500 | internal | no | Fix the failing bench scenario; `dt bench --json` names the case. |
+| [`breaker_open`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#breaker_open) | 503 | network | yes | Wait for the probe window or `dt breaker reset <key>` after the upstream recovers. |
+| [`budget_exceeded`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#budget_exceeded) | 429 | budget | no | Raise the budget for this run or wait for the window to reset, then retry. |
+| [`conflict`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#conflict) | 409 | conflict | no | Re-read the object; it changed since it was loaded. |
+| [`crypto_unavailable`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#crypto_unavailable) | 501 | usage | no | Install the optional dependency: pip install 'daythread[crypto]'. |
+| [`csrf_failed`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#csrf_failed) | 403 | auth | no | Reload the page so the CSRF token matches, then submit again. |
+| [`egress_denied`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#egress_denied) | 403 | policy | no | Add the host to the network policy with `dt net allow <host>` if it is intended. |
+| [`internal_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#internal_error) | 500 | internal | no | Retry once; if it persists run `dt doctor` and attach the trace id. |
+| [`invalid_decision`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_decision) | 400 | usage | no | Send a decision of approve or reject for a pending run. |
+| [`invalid_host`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_host) | 400 | usage | no | Request the API through the loopback host printed by `dt serve`. |
+| [`invalid_json`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_json) | 400 | usage | no | Send a JSON object as the request body (`GET /v1/openapi.json` lists shapes). |
+| [`invalid_signature`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_signature) | 401 | auth | no | Check the webhook secret configured for this subscription matches the sender. |
+| [`invalid_webhook_source`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_webhook_source) | 400 | usage | no | Register the sending provider with `dt webhook add` before delivering events. |
+| [`lease_lost`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#lease_lost) | 409 | conflict | yes | Another executor owns this run now; re-read the run and continue from its state. |
+| [`mcp_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#mcp_error) | 502 | network | yes | Restart the MCP server and retry; check `dt mcp list` for its status. |
+| [`method_not_allowed`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#method_not_allowed) | 405 | usage | no | Use the documented HTTP method for this path (`GET /v1/openapi.json`). |
+| [`migration_drift`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#migration_drift) | 409 | conflict | no | Restore the matching build or run `dt db migrate --accept-drift` deliberately. |
+| [`migration_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#migration_error) | 500 | internal | no | Run `dt db status`; if the plan fails again, restore from `dt db backup`. |
+| [`not_found`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#not_found) | 404 | usage | no | Check the identifier or path; `dt --help` lists the objects that exist. |
+| [`payload_must_be_object`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#payload_must_be_object) | 400 | usage | no | Wrap the request body in a JSON object; arrays and scalars are rejected. |
+| [`policy_denied`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#policy_denied) | 403 | policy | no | Review the policy rule that refused this action and change it deliberately. |
+| [`provider_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#provider_error) | 502 | network | yes | Reconnect the provider (`dt provider connect <name>`) and retry; rate limits clear on their own. |
+| [`rate_limited`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#rate_limited) | 429 | network | yes | Wait for the Retry-After window, then retry the request. |
+| [`token_permission`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#token_permission) | 500 | internal | no | Fix the token file mode or path named in the detail, then restart the API. |
+| [`unauthorized`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#unauthorized) | 401 | auth | no | Send the bearer token printed by `dt serve` and retry. |
+| [`uncertain_outcome`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#uncertain_outcome) | 409 | conflict | no | Inspect the step result before resuming; a non-idempotent call may have run. |
+| [`validation_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#validation_error) | 400 | usage | no | Fix the input named in the detail and retry; `dt --help` lists accepted values. |
+| [`version_conflict`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#version_conflict) | 409 | conflict | no | Re-read the peer's state and retry the sync from the current version. |
+| [`webhook_paused`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#webhook_paused) | 409 | conflict | yes | Resume the subscription with `dt webhook resume <id>` and resend the event. |

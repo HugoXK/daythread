@@ -89,7 +89,7 @@ class ServerV3Test(unittest.TestCase):
         self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
         status, body, _ = self.request("GET", "/v1/facts")
         self.assertEqual(status, 429)
-        self.assertEqual(body["error"], "rate_limited")
+        self.assertEqual(body["code"], "rate_limited")
 
     def test_tick_and_notifications(self):
         status, result, _ = self.request("POST", "/v1/tick", {"job": "morning"})
@@ -137,7 +137,7 @@ class ServerV3Test(unittest.TestCase):
             headers={"Host": "evil.example"},
         )
         self.assertEqual(status, 400)
-        self.assertEqual(body["error"], "invalid_host")
+        self.assertEqual(body["code"], "invalid_host")
 
     def test_prometheus_metrics(self):
         status, body, headers = self.request_raw(

@@ -37,7 +37,7 @@ from . import (
     webhook,
 )
 from .db import connect, get_setting, init_db, is_initialized
-from .errors import DaythreadError
+from .errors import DaythreadError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
 
@@ -51,6 +51,7 @@ FRAME_CONTENT_SECURITY_POLICY = "frame-ancestors 'none'"
 
 def _html_csp(nonce: str) -> str:
     return HTML_CONTENT_SECURITY_POLICY.format(nonce=nonce)
+PROBLEM_CONTENT_TYPE = "application/problem+json; charset=utf-8"
 SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
@@ -225,18 +226,14 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 else:
                     migrations.migrate(conn)
                 if not self._host_allowed(conn):
-                    self._json(
-                        400,
-                        {"error": "invalid_host", "request_id": request_id},
-                        request_id,
-                    )
+                    self._problem(error_for_code("invalid_host"), request_id)
                     return
                 if path == "/v1/health":
                     self._json(200, {"ok": True, "version": __version__}, request_id)
                     return
                 if path == "/ui" and method == "GET":
                     if not _ui_enabled(conn):
-                        self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                        self._problem(error_for_code("not_found"), request_id)
                         return
                     page_nonce = ui.nonce()
                     self._html(
@@ -248,7 +245,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     return
                 if path == "/ui/approvals" and method == "GET":
                     if not _ui_enabled(conn):
-                        self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                        self._problem(error_for_code("not_found"), request_id)
                         return
                     page_nonce = ui.nonce()
                     self._html(
@@ -269,16 +266,15 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     self._handle_webhook(path, conn, request_id)
                     return
                 if not self._authorized():
-                    self._json(401, {"error": "unauthorized", "request_id": request_id}, request_id)
+                    self._problem(error_for_code("unauthorized"), request_id)
                     return
                 try:
                     limit = int(get_setting(conn, "api.rate_limit_per_minute", "120") or 120)
                 except (TypeError, ValueError):
                     limit = 120
                 if not _rate_limit(conn, token, limit):
-                    self._json(
-                        429,
-                        {"error": "rate_limited", "request_id": request_id},
+                    self._problem(
+                        error_for_code("rate_limited"),
                         request_id,
                         extra_headers={"Retry-After": "60"},
                     )
@@ -290,22 +286,12 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 status, payload = self._route(method, path, query, body, conn)
                 self._json(status, payload, request_id)
             except DaythreadError as exc:
-                self._json(
-                    exc.status,
-                    {"error": exc.code, "detail": str(exc), "request_id": request_id},
-                    request_id,
-                )
-            except KeyError as exc:
-                self._json(404, {"error": "not_found", "detail": str(exc), "request_id": request_id}, request_id)
-            except ValueError as exc:
-                self._json(400, {"error": "validation_error", "detail": str(exc), "request_id": request_id}, request_id)
-            except Exception:  # noqa: BLE001 - never leak tracebacks
+                self._problem(exc, request_id)
+            except (KeyError, ValueError) as exc:
+                self._problem(coerce_error(exc), request_id)
+            except Exception as exc:  # noqa: BLE001 - never leak tracebacks
                 obs.get_logger().exception("api request failed")
-                self._json(
-                    500,
-                    {"error": "internal_error", "request_id": request_id},
-                    request_id,
-                )
+                self._problem(coerce_error(exc), request_id)
             finally:
                 net.pop_bind(net_tokens)
                 conn.close()
@@ -528,7 +514,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                         return 200, webhook.set_subscription_status(conn, source, "paused")
                     if action == "resume":
                         return 200, webhook.set_subscription_status(conn, source, "active")
-            return 404, {"error": "not_found", "path": path}
+            raise error_for_code("not_found", path)
 
         def _host_allowed(self, conn) -> bool:
             header = self.headers.get("Host", "")
@@ -577,12 +563,11 @@ def _make_handler(home: Path, db_path: Path, token: str):
             self, path: str, method: str, conn, request_id: str
         ) -> None:
             if not _ui_enabled(conn):
-                self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                self._problem(error_for_code("not_found"), request_id)
                 return
             if method != "POST":
-                self._json(
-                    405,
-                    {"error": "method_not_allowed", "request_id": request_id},
+                self._problem(
+                    error_for_code("method_not_allowed"),
                     request_id,
                     extra_headers={"Allow": "POST"},
                 )
@@ -590,9 +575,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
             run_id = path[len("/ui/approvals/"):]
             form = self._read_form()
             if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
-                self._json(
-                    403, {"error": "csrf_failed", "request_id": request_id}, request_id
-                )
+                self._problem_page(error_for_code("csrf_failed"), request_id)
                 return
             decision = (form.get("decision") or [""])[-1]
             try:
@@ -601,19 +584,13 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 elif decision == "reject":
                     runtime.reject(conn, run_id)
                 else:
-                    self._json(
-                        400, {"error": "invalid_decision", "request_id": request_id}, request_id
-                    )
+                    self._problem_page(error_for_code("invalid_decision"), request_id)
                     return
             except KeyError:
-                self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                self._problem_page(error_for_code("not_found"), request_id)
                 return
             except ValueError as exc:
-                self._json(
-                    409,
-                    {"error": "conflict", "detail": str(exc), "request_id": request_id},
-                    request_id,
-                )
+                self._problem_page(error_for_code("conflict", str(exc)), request_id)
                 return
             self.send_response(303)
             self.send_header("Location", "/ui/approvals")
@@ -649,29 +626,30 @@ def _make_handler(home: Path, db_path: Path, token: str):
         def _handle_webhook(self, path: str, conn, request_id: str) -> None:
             parts = path.split("/")
             if len(parts) != 4 or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", parts[3]):
-                self._json(400, {"error": "invalid_webhook_source", "request_id": request_id}, request_id)
+                self._problem(error_for_code("invalid_webhook_source"), request_id)
                 return
             source = parts[3]
             try:
                 secret = webhook.get_secret(conn, home, source)
             except KeyError:
-                self._json(401, {"error": "unauthorized", "request_id": request_id}, request_id)
+                self._problem(error_for_code("unauthorized"), request_id)
                 return
             try:
                 subscription = webhook.get_subscription(conn, source)
             except KeyError:
                 subscription = None
             if subscription and subscription.get("status") != "active":
-                self._json(
-                    403,
-                    {"error": "webhook_paused", "request_id": request_id},
-                    request_id,
+                # Catalog default is 409; the delivery wire has always been 403.
+                self._problem(
+                    error_for_code("webhook_paused", status=403), request_id
                 )
                 return
             try:
                 raw = self._read_raw()
-            except ValueError as exc:
-                self._json(400, {"error": str(exc), "request_id": request_id}, request_id)
+            except ValueError:
+                self._problem(
+                    error_for_code("invalid_json", "request body too large"), request_id
+                )
                 return
             max_age = int(get_setting(conn, "webhook.max_age_seconds", "300") or 300)
             mode = str(
@@ -686,13 +664,12 @@ def _make_handler(home: Path, db_path: Path, token: str):
             if not webhook.verify_request(
                 secret, raw, self.headers, mode=mode, max_age=max_age
             ):
-                self._json(401, {"error": "invalid_signature", "request_id": request_id}, request_id)
+                self._problem(error_for_code("invalid_signature"), request_id)
                 return
             limit = int(get_setting(conn, "webhook.rate_limit_per_minute", "120") or 120)
             if not _rate_limit(conn, "webhook:{}".format(source), limit):
-                self._json(
-                    429,
-                    {"error": "rate_limited", "request_id": request_id},
+                self._problem(
+                    error_for_code("rate_limited"),
                     request_id,
                     extra_headers={"Retry-After": "60"},
                 )
@@ -700,10 +677,10 @@ def _make_handler(home: Path, db_path: Path, token: str):
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
-                self._json(400, {"error": "invalid_json", "request_id": request_id}, request_id)
+                self._problem(error_for_code("invalid_json"), request_id)
                 return
             if not isinstance(payload, dict):
-                self._json(400, {"error": "payload_must_be_object", "request_id": request_id}, request_id)
+                self._problem(error_for_code("payload_must_be_object"), request_id)
                 return
             dedupe = (
                 payload.get("id")
@@ -747,16 +724,44 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 raise ValueError("JSON body must be an object")
             return data
 
+        def _problem_page(self, exc: DaythreadError, request_id: Optional[str] = None) -> None:
+            """HTML failure for the UI: remediation and a copyable trace id, no traceback."""
+            page_nonce = ui.nonce()
+            document = exc.problem()
+            self._html(
+                document["status"],
+                ui.error_page(document, page_nonce),
+                request_id,
+                page_nonce,
+            )
+
+        def _problem(
+            self,
+            exc: DaythreadError,
+            request_id: Optional[str] = None,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
+            """RFC 9457 problem+json; the trace id is the error's, not the request id."""
+            document = exc.problem()
+            self._json(
+                document["status"],
+                document,
+                request_id,
+                extra_headers=extra_headers,
+                content_type=PROBLEM_CONTENT_TYPE,
+            )
+
         def _json(
             self,
             status: int,
             payload: Any,
             request_id: Optional[str] = None,
             extra_headers: Optional[Dict[str, str]] = None,
+            content_type: str = "application/json; charset=utf-8",
         ) -> None:
             encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
@@ -863,7 +868,7 @@ def _paging(query: Dict[str, list]) -> Tuple[int, int]:
 
 
 def _openapi() -> Dict[str, Any]:
-    return {
+    document = {
         "openapi": "3.1.0",
         "info": {"title": "Daythread local API", "version": __version__},
         "servers": [{"url": "http://127.0.0.1:8765"}],
@@ -945,6 +950,52 @@ def _openapi() -> Dict[str, Any]:
             },
         },
     }
+    return _document_problem_responses(document)
+
+
+def _document_problem_responses(document: Dict[str, Any]) -> Dict[str, Any]:
+    """Publish the error contract: one Problem schema, a default response per operation."""
+    schemas = document["components"].setdefault("schemas", {})
+    schemas["Problem"] = {
+        "type": "object",
+        "description": (
+            "RFC 9457 problem document. `trace_id` is random and copyable; `detail` is "
+            "redacted of secrets and internal paths."
+        ),
+        "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "code",
+            "category",
+            "retryable",
+            "remediation",
+            "trace_id",
+        ],
+        "properties": {
+            "type": {"type": "string", "description": "docs/ERRORS.md anchor for the code"},
+            "title": {"type": "string"},
+            "status": {"type": "integer"},
+            "detail": {"type": "string"},
+            "code": {"type": "string", "description": "stable snake_case code"},
+            "category": {"type": "string"},
+            "retryable": {"type": "boolean"},
+            "remediation": {"type": "string"},
+            "trace_id": {"type": "string"},
+            "details": {"type": "object", "additionalProperties": True},
+        },
+    }
+    response = {
+        "description": "Error, as application/problem+json (RFC 9457).",
+        "content": {
+            "application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}
+        },
+    }
+    for operations in document["paths"].values():
+        for operation in operations.values():
+            operation.setdefault("responses", {})["default"] = response
+    return document
 
 
 def _limit() -> Dict[str, Any]:

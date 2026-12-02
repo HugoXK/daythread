@@ -418,6 +418,42 @@ def today_page(conn, csrf: str, page_nonce: str) -> str:
     return _shell("Today", page_nonce, "\n".join(parts), {"palette": view["palette"]}, _TODAY_JS)
 
 
+_COPY_TRACE_SCRIPT = """
+document.querySelectorAll("[data-copy]").forEach(function (button) {
+  button.addEventListener("click", function () {
+    var target = document.getElementById(button.getAttribute("data-copy"));
+    if (target && navigator.clipboard) {
+      navigator.clipboard.writeText(target.textContent || "");
+    }
+  });
+});
+"""
+
+
+def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
+    """Render a failure with code, next step and a copyable trace id (never a traceback)."""
+    trace_id = esc(problem.get("trace_id", ""))
+    body = (
+        '<section class="error" role="alert">'
+        "<h1>{title}</h1>"
+        '<p class="detail">{detail}</p>'
+        '<p class="next"><strong>Next step:</strong> {remediation}</p>'
+        '<p class="trace">Trace id: <code id="trace-id">{trace}</code> '
+        '<button type="button" data-copy="trace-id">Copy</button></p>'
+        '<p class="code">code: {code} · {category}</p>'
+        "</section>"
+    ).format(
+        title=esc(problem.get("title", "Error")),
+        detail=esc(problem.get("detail", "")),
+        remediation=esc(problem.get("remediation", "")),
+        trace=trace_id,
+        code=esc(problem.get("code", "")),
+        category=esc(problem.get("category", "")),
+    )
+    payload = {"code": problem.get("code", ""), "trace_id": problem.get("trace_id", "")}
+    return _shell(str(problem.get("title", "Error")), page_nonce, body, payload, _COPY_TRACE_SCRIPT)
+
+
 def approvals_page(conn, csrf: str, page_nonce: str) -> str:
     runs = [runtime.get_run(conn, item["id"]) for item in runtime.pending_runs(conn)]
     rows = []

@@ -1,21 +1,195 @@
-"""Domain errors with stable codes for CLI and HTTP mapping."""
+"""Domain errors with a stable, documented taxonomy for CLI, HTTP and MCP.
+
+Every failure a user can see carries: a stable snake_case ``code``, a
+``category`` (usage/auth/policy/budget/network/conflict/internal), a
+``retryable`` flag, human ``remediation`` text, a ``docs_url`` anchor and a
+random ``trace_id``. Unknown exceptions are converted at the boundaries with
+:func:`coerce_error`, so no traceback reaches a user unless ``--debug`` was
+asked for.
+
+``CATALOG`` is the single source of truth: classes pull their fields from it at
+class creation, the HTTP problem document is built from an instance, and
+``docs/ERRORS.md`` is rendered from it. Regenerate the document with
+``python3 -m daythread.errors``; ``tests/test_error_contract.py`` fails when
+the file is stale, a raised code is missing, or two classes share a code.
+"""
 
 from __future__ import annotations
 
+import re
+import secrets
+from typing import Any, Dict, Mapping, NamedTuple, Optional
+
+DOCS_BASE = "https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md"
+CATEGORIES = ("usage", "auth", "policy", "budget", "network", "conflict", "internal")
+
+_SAFE_MESSAGE = "An unexpected internal error occurred. Attach the trace id when reporting it."
+
+# code -> (status, category, retryable, remediation, title)
+_TAXONOMY = {
+    # class-backed domain errors
+    "internal_error": (500, "internal", False, "Retry once; if it persists run `dt doctor` and attach the trace id.", "Internal error"),
+    "validation_error": (400, "usage", False, "Fix the input named in the detail and retry; `dt --help` lists accepted values.", "Invalid input"),
+    "not_found": (404, "usage", False, "Check the identifier or path; `dt --help` lists the objects that exist.", "Not found"),
+    "policy_denied": (403, "policy", False, "Review the policy rule that refused this action and change it deliberately.", "Policy denied"),
+    "budget_exceeded": (429, "budget", False, "Raise the budget for this run or wait for the window to reset, then retry.", "Budget exceeded"),
+    "lease_lost": (409, "conflict", True, "Another executor owns this run now; re-read the run and continue from its state.", "Lease lost"),
+    "uncertain_outcome": (409, "conflict", False, "Inspect the step result before resuming; a non-idempotent call may have run.", "Uncertain outcome"),
+    "provider_error": (502, "network", True, "Reconnect the provider (`dt provider connect <name>`) and retry; rate limits clear on their own.", "Provider failed"),
+    "backup_error": (400, "internal", False, "Check the backup path and free space, then run `dt backup create` again.", "Backup failed"),
+    "migration_error": (500, "internal", False, "Run `dt db status`; if the plan fails again, restore from `dt db backup`.", "Migration failed"),
+    "migration_drift": (409, "conflict", False, "Restore the matching build or run `dt db migrate --accept-drift` deliberately.", "Migration drift"),
+    "mcp_error": (502, "network", True, "Restart the MCP server and retry; check `dt mcp list` for its status.", "MCP server failed"),
+    "bench_error": (500, "internal", False, "Fix the failing bench scenario; `dt bench --json` names the case.", "Bench failed"),
+    "egress_denied": (403, "policy", False, "Add the host to the network policy with `dt net allow <host>` if it is intended.", "Egress denied"),
+    "token_permission": (500, "internal", False, "Fix the token file mode or path named in the detail, then restart the API.", "Token permission"),
+    "crypto_unavailable": (501, "usage", False, "Install the optional dependency: pip install 'daythread[crypto]'.", "Encryption unavailable"),
+    "breaker_open": (503, "network", True, "Wait for the probe window or `dt breaker reset <key>` after the upstream recovers.", "Circuit breaker open"),
+    # boundary-only codes (HTTP payloads and connector paths)
+    "unauthorized": (401, "auth", False, "Send the bearer token printed by `dt serve` and retry.", "Unauthorized"),
+    "rate_limited": (429, "network", True, "Wait for the Retry-After window, then retry the request.", "Rate limited"),
+    "method_not_allowed": (405, "usage", False, "Use the documented HTTP method for this path (`GET /v1/openapi.json`).", "Method not allowed"),
+    "csrf_failed": (403, "auth", False, "Reload the page so the CSRF token matches, then submit again.", "CSRF check failed"),
+    "invalid_decision": (400, "usage", False, "Send a decision of approve or reject for a pending run.", "Invalid decision"),
+    "conflict": (409, "conflict", False, "Re-read the object; it changed since it was loaded.", "Conflict"),
+    "invalid_webhook_source": (400, "usage", False, "Register the sending provider with `dt webhook add` before delivering events.", "Unknown webhook source"),
+    "webhook_paused": (409, "conflict", True, "Resume the subscription with `dt webhook resume <id>` and resend the event.", "Webhook paused"),
+    "invalid_signature": (401, "auth", False, "Check the webhook secret configured for this subscription matches the sender.", "Invalid signature"),
+    "invalid_json": (400, "usage", False, "Send a JSON object as the request body (`GET /v1/openapi.json` lists shapes).", "Invalid JSON"),
+    "payload_must_be_object": (400, "usage", False, "Wrap the request body in a JSON object; arrays and scalars are rejected.", "Payload must be an object"),
+    "version_conflict": (409, "conflict", False, "Re-read the peer's state and retry the sync from the current version.", "Version conflict"),
+    "invalid_host": (400, "usage", False, "Request the API through the loopback host printed by `dt serve`.", "Invalid host"),
+}
+_SECRET_KEYS = (
+    "token",
+    "secret",
+    "password",
+    "passphrase",
+    "authorization",
+    "api_key",
+    "apikey",
+    "credential",
+    "cookie",
+)
+_SECRET_PATTERN = re.compile(
+    r"(?i)\b(token|secret|password|passphrase|api[_-]?key|authorization)\b\s*[=:]\s*\S+"
+)
+_BEARER_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+")
+_PATH_PATTERN = re.compile(
+    r"(?:/(?:home|Users|root|tmp)/[^\s:'\",;]+|[A-Za-z]:\\Users\\[^\s:'\",;]+)"
+)
+
+
+class CatalogEntry(NamedTuple):
+    code: str
+    status: int
+    category: str
+    retryable: bool
+    remediation: str
+    title: str
+
+    @property
+    def docs_url(self) -> str:
+        return _doc_url(self.code)
+
+
+def _doc_url(code: str) -> str:
+    return "{}#{}".format(DOCS_BASE, code)
+
+
+def new_trace_id() -> str:
+    """A random, unguessable trace id (32 hex characters)."""
+    return secrets.token_hex(16)
+
+
+CATALOG = {
+    code: CatalogEntry(code, status, category, retryable, remediation, title)
+    for code, (status, category, retryable, remediation, title) in _TAXONOMY.items()
+}
+
+
+def redact(text: str, *, paths: bool = True) -> str:
+    """Strip secrets from a user-facing string; ``paths`` also masks internal paths."""
+    cleaned = _BEARER_PATTERN.sub("Bearer <redacted>", str(text))
+    cleaned = _SECRET_PATTERN.sub(lambda m: "{}={}".format(m.group(1), "<redacted>"), cleaned)
+    return _PATH_PATTERN.sub("<path>", cleaned) if paths else cleaned
+
+
+def _safe_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, Mapping):
+        return _safe_details(value)
+    if isinstance(value, (list, tuple)):
+        return [_safe_value(item) for item in value]
+    return value
+
+
+def _safe_details(details: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    safe: Dict[str, Any] = {}
+    for key, value in (details or {}).items():
+        if any(marker in str(key).lower() for marker in _SECRET_KEYS):
+            safe[str(key)] = "<redacted>"
+        else:
+            safe[str(key)] = _safe_value(value)
+    return safe
+
 
 class DaythreadError(Exception):
-    code = "daythread_error"
+    code = "internal_error"
     status = 500
+    category = "internal"
+    retryable = False
+    remediation = _TAXONOMY["internal_error"][3]
+    title = _TAXONOMY["internal_error"][4]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        row = _TAXONOMY.get(getattr(cls, "code", ""))
+        if row is None:
+            raise RuntimeError("undocumented error code on {}: {}".format(cls.__name__, cls.code))
+        cls.status, cls.category, cls.retryable, cls.remediation, cls.title = row
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        details: Optional[Mapping[str, Any]] = None,
+        trace_id: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = str(message) if message not in (None, "") else self.title
+        self.details = _safe_details(details)
+        self.trace_id = trace_id or new_trace_id()
+
+    @property
+    def docs_url(self) -> str:
+        return _doc_url(self.code)
+
+    def problem(self, *, status: Optional[int] = None) -> Dict[str, Any]:
+        """The RFC 9457 document for this error; the CLI --json form is the same."""
+        document: Dict[str, Any] = {
+            "type": self.docs_url,
+            "title": self.title,
+            "status": int(self.status if status is None else status),
+            "detail": redact(self.message, paths=False),
+            "code": self.code,
+            "category": self.category,
+            "retryable": bool(self.retryable),
+            "remediation": self.remediation,
+            "trace_id": self.trace_id,
+        }
+        if self.details:
+            document["details"] = self.details
+        return document
 
 
 class ValidationError(DaythreadError, ValueError):
     code = "validation_error"
-    status = 400
 
 
 class NotFoundError(DaythreadError, KeyError):
     code = "not_found"
-    status = 404
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else "not found"
@@ -23,71 +197,207 @@ class NotFoundError(DaythreadError, KeyError):
 
 class PolicyDeniedError(DaythreadError):
     code = "policy_denied"
-    status = 403
 
 
 class BudgetExceededError(DaythreadError):
     code = "budget_exceeded"
-    status = 429
 
 
 class LeaseLostError(DaythreadError):
     """The run lease was taken over; this executor must stop."""
 
     code = "lease_lost"
-    status = 409
 
 
 class UncertainOutcomeError(DaythreadError):
     """A non-idempotent external step may have run; review before resuming."""
 
     code = "uncertain_outcome"
-    status = 409
 
 
 class ProviderError(DaythreadError):
     code = "provider_error"
-    status = 502
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        details: Optional[Mapping[str, Any]] = None,
+        trace_id: Optional[str] = None,
+    ) -> None:
+        super().__init__(message, details=details, trace_id=trace_id)
+        self._classify(str(message))
+
+    def _classify(self, message: str) -> None:
+        lowered = message.lower()
+        if any(word in lowered for word in ("rate limit", "429", "too many")):
+            self.category = "network"
+            self.retryable = True
+            self.remediation = (
+                "Wait for the provider's rate-limit window, then retry; the circuit "
+                "breaker will admit one probe."
+            )
+        elif any(word in lowered for word in ("expired", "revoked")):
+            self.category = "auth"
+            self.retryable = False
+            self.remediation = (
+                "Reconnect the provider (`dt provider connect <name>`) to refresh the "
+                "expired credential, then retry."
+            )
+        elif any(word in lowered for word in ("unauthorized", "forbidden", "401", "403")):
+            self.category = "auth"
+            self.retryable = False
+            self.remediation = (
+                "Reconnect the provider (`dt provider connect <name>`); a rejected "
+                "credential does not fix itself."
+            )
+        elif any(word in lowered for word in ("validation", "invalid", "400")):
+            self.category = "usage"
+            self.retryable = False
+            self.remediation = "Fix the input the provider rejected, then retry."
+        elif any(word in lowered for word in ("timeout", "timed out", "503", "502", "unavailable")):
+            self.category = "network"
+            self.retryable = True
+            self.remediation = (
+                "Retry shortly; the provider is transiently unavailable and the call "
+                "is safe to repeat."
+            )
 
 
 class BackupError(DaythreadError):
     code = "backup_error"
-    status = 400
 
 
 class MigrationError(DaythreadError):
     """A schema migration could not be planned, verified, or applied."""
 
     code = "migration_error"
-    status = 500
 
 
 class MigrationDriftError(MigrationError):
     """Applied migrations no longer match this build; refuse to continue."""
 
     code = "migration_drift"
-    status = 409
 
 
 class McpError(DaythreadError):
     code = "mcp_error"
-    status = 502
 
 
 class BenchError(DaythreadError):
     """Bench safety cases failed: a user-facing, fail-closed bench result."""
 
     code = "bench_error"
-    status = 500
 
 
 class EgressDenied(DaythreadError):
     """An outbound request violated the network egress policy."""
 
     code = "egress_denied"
-    status = 403
 
     def __init__(self, message: str, *, reason: str = "denied", host: str = "") -> None:
         super().__init__(message)
         self.reason = reason
         self.host = host
+
+
+def _subclasses(cls: type) -> list:
+    found = []
+    for child in cls.__subclasses__():
+        found.append(child)
+        found.extend(_subclasses(child))
+    return found
+
+
+def _error_class(code: str) -> type:
+    for cls in _subclasses(DaythreadError):
+        if cls.code == code:
+            return cls
+    return DaythreadError
+
+
+def error_for_code(
+    code: str,
+    detail: str = "",
+    *,
+    status: Optional[int] = None,
+    trace_id: Optional[str] = None,
+) -> DaythreadError:
+    """Build a domain error for a catalog code that has no exception class."""
+    entry = CATALOG[code]
+    cls = _error_class(code)
+    exc = cls(detail or entry.title, trace_id=trace_id)
+    # Catalog-only codes have no dedicated class, and the base class carries
+    # ``internal_error``; bind the requested entry so the document cannot lie.
+    exc.code = entry.code
+    exc.category = entry.category
+    exc.retryable = entry.retryable
+    exc.remediation = entry.remediation
+    exc.title = entry.title
+    exc.status = int(entry.status if status is None else status)
+    return exc
+
+
+def coerce_error(exc: BaseException, *, debug: bool = False) -> DaythreadError:
+    """Map any exception to a domain error, preserving one that already is one."""
+    if isinstance(exc, DaythreadError):
+        return exc
+    if isinstance(exc, KeyError):
+        detail = str(exc.args[0]) if exc.args else "object not found"
+        return error_for_code("not_found", detail)
+    if isinstance(exc, ValueError):
+        return error_for_code("validation_error", str(exc))
+    return DaythreadError(redact(str(exc)) if debug and str(exc) else _SAFE_MESSAGE)
+
+
+def render_catalog() -> str:
+    """Render docs/ERRORS.md. Deterministic: the contract test compares bytes."""
+    lines = [
+        "# Error catalogue",
+        "",
+        "Generated from `daythread/errors.py` — do not edit by hand.",
+        "Regenerate with `python3 -m daythread.errors`; the contract test fails when",
+        "this file is stale, a raised code is missing here, or two classes share a code.",
+        "",
+        "Every user-facing failure carries the fields below; the HTTP surface sends them",
+        "as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,",
+        "`code`, `remediation`, `trace_id`), and `dt --json` prints the same document.",
+        "",
+        "| code | status | category | retryable | what to do |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for code in sorted(CATALOG):
+        entry = CATALOG[code]
+        remediation = entry.remediation.replace("|", "\\|")
+        lines.append(
+            "| [`{}`]({}) | {} | {} | {} | {} |".format(
+                code,
+                _doc_url(code),
+                entry.status,
+                entry.category,
+                "yes" if entry.retryable else "no",
+                remediation,
+            )
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_catalog_document(target: Optional[str] = None) -> str:
+    """Write docs/ERRORS.md and return the path used."""
+    from pathlib import Path
+
+    path = Path(target) if target else Path("docs") / "ERRORS.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_catalog(), encoding="utf-8")
+    return str(path)
+
+
+def main() -> int:
+    """Regenerate docs/ERRORS.md from the working directory (repo root)."""
+    print("wrote {}".format(write_catalog_document()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
