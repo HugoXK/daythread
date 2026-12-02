@@ -17,7 +17,6 @@ import hashlib
 import inspect
 import json
 import os
-import re
 import sqlite3
 import textwrap
 import time
@@ -639,28 +638,26 @@ def _discard_owned_snapshot(fd: int, path: Path) -> None:
         return
 
 
-_SCHEMA_TABLE_RE = re.compile(
-    r"^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"'`\[]?"
-    r"([A-Za-z_][A-Za-z0-9_]*)",
-    re.IGNORECASE,
-)
-
-
 def schema_tables() -> List[str]:
-    """The table names ``db.SCHEMA`` declares, in script order.
+    """The table names ``db.SCHEMA`` creates, in script order.
 
     ``db.SCHEMA`` is migration v1's payload (#206), so this is the set a
-    database migrated by this build is expected to contain. Read at call time,
-    exactly like v1's checksum, so an edit is visible here too.
+    database migrated by this build is expected to contain. Ask SQLite instead
+    of parsing the script: running it into an in-memory database and reading
+    ``sqlite_master`` is the set by construction, so comment placement,
+    quoting, and schema-qualified names cannot change the answer.
     """
     from .db import SCHEMA
 
-    names: List[str] = []
-    for statement in split_statements(SCHEMA):
-        match = _SCHEMA_TABLE_RE.match(statement)
-        if match and match.group(1) not in names:
-            names.append(match.group(1))
-    return names
+    conn = sqlite3.connect(":memory:")
+    try:
+        _exec_script(conn, SCHEMA)
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY rowid"
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+    finally:
+        conn.close()
 
 
 def missing_schema_tables(conn: sqlite3.Connection) -> List[str]:
