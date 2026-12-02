@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sqlite3
 import textwrap
 import time
@@ -638,6 +639,68 @@ def _discard_owned_snapshot(fd: int, path: Path) -> None:
         return
 
 
+_SCHEMA_TABLE_RE = re.compile(
+    r"^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"'`\[]?"
+    r"([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+
+def schema_tables() -> List[str]:
+    """The table names ``db.SCHEMA`` declares, in script order.
+
+    ``db.SCHEMA`` is migration v1's payload (#206), so this is the set a
+    database migrated by this build is expected to contain. Read at call time,
+    exactly like v1's checksum, so an edit is visible here too.
+    """
+    from .db import SCHEMA
+
+    names: List[str] = []
+    for statement in split_statements(SCHEMA):
+        match = _SCHEMA_TABLE_RE.match(statement)
+        if match and match.group(1) not in names:
+            names.append(match.group(1))
+    return names
+
+
+def missing_schema_tables(conn: sqlite3.Connection) -> List[str]:
+    """Tables ``db.SCHEMA`` declares that this database does not have."""
+    present = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    return [name for name in schema_tables() if name not in present]
+
+
+def _refuse_unrepaired_v1_drift(
+    conn: sqlite3.Connection, drift: Sequence[Dict[str, Any]]
+) -> None:
+    """#206: accepting v1 drift must not clear a structural gap silently.
+
+    v1's checksum covers ``db.SCHEMA``, and ``--accept-drift`` only re-stamps
+    the stored checksum; no migration replays v1. If a table SCHEMA declares is
+    absent, re-stamping leaves a database that verifies clean while lacking
+    part of its base schema, so refuse and name the gap instead.
+    """
+    if not any(
+        item.get("kind") == "checksum" and item.get("version") == 1 for item in drift
+    ):
+        return
+    missing = missing_schema_tables(conn)
+    if not missing:
+        return
+    raise MigrationDriftError(
+        "refusing to accept drift: migration v1's payload is db.SCHEMA, but this "
+        "database is missing table{} {}; re-baselining would clear the alarm "
+        "without creating them. Restore the pre-migration snapshot or rebuild "
+        "the database (for example with `dt init`)".format(
+            "" if len(missing) == 1 else "s", ", ".join(missing)
+        )
+    )
+
+
 def _rebaseline(conn: sqlite3.Connection, applied: Sequence[Dict[str, Any]], entries: Sequence[Migration]) -> None:
     by_version = {item.version: item for item in entries}
     replaced: List[int] = []
@@ -673,6 +736,7 @@ def apply(
                     "; ".join(str(item["message"]) for item in plan_.drift)
                 )
             )
+        _refuse_unrepaired_v1_drift(conn, plan_.drift)
         _ensure_registry_table(conn)
         _rebaseline(conn, plan_.applied, entries)
     if plan_.needs_bootstrap:
