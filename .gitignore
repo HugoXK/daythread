@@ -18,3 +18,4 @@ release.pem
 desktop-tauri/src-tauri/target/
 desktop-tauri/src-tauri/gen/
 desktop-tauri/src-tauri/binaries/
+.mypy_cache/

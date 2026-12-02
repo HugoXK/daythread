@@ -505,6 +505,18 @@ make test
 python3 -m unittest discover -s tests -v
 ```
 
+The incremental static type gate for the six core modules is dev-only:
+
+```bash
+python3 -m pip install -e ".[crypto,dev]"
+make typecheck
+```
+
+`mypy-baseline.txt` holds the tolerated errors and `scripts/type_gate.py` fails
+on new errors and stale baseline entries. See
+[`docs/TESTING.md`](docs/TESTING.md#static-type-gate-make-typecheck) for the
+update procedure.
+
 Coverage includes migrations, memory history/supersede/conflicts/extraction,
 planner validation/cycles, multi-step runtime, retries, resume, budgets,
 proactivity budgets/feedback, connectors, skills, model gateway (providers,
