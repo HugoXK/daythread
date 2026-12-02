@@ -1,8 +1,10 @@
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import policy, runtime
+from daythread import cli, policy, runtime
 from daythread.db import connect, init_db
 
 
@@ -105,6 +107,120 @@ class RuntimeTest(unittest.TestCase):
             {"path": "../escape.md", "content": "nope"},
         )
         self.assertEqual(run["state"], "failed")
+
+
+# One tool per risk tier, so the table below exercises every legacy rule.
+TIER_TOOLS = {
+    "read": "task.list",
+    "write": "task.create",
+    "external": "message.send",
+    "destructive": "shell.run",
+}
+
+# policy.decide() verdict -> the run state the gate must still reach.
+EXPECTED_STATE = {"allow": "approved", "ask": "pending_approval", "deny": "denied"}
+
+
+class PolicyRequestWiringTest(unittest.TestCase):
+    """Slice d1 of #50: the gate passes a Request and records the winning rule."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _step(self, tool, step_id="1"):
+        return {"id": step_id, "tool": tool, "args": {}, "depends_on": []}
+
+    def test_decisions_match_legacy_decide_for_every_tier_and_policy_state(self):
+        states = ("default", "allow", "deny")
+        for risk, tool in TIER_TOOLS.items():
+            for state in states:
+                with self.subTest(risk=risk, policy=state):
+                    policy.set_policy(
+                        self.conn,
+                        risk,
+                        "allow" if state == "allow" else
+                        "deny" if state == "deny" else policy.DEFAULTS[risk],
+                    )
+                    expected = policy.decide(self.conn, risk)
+                    decisions = runtime._decisions(self.conn, [self._step(tool)])
+                    self.assertEqual(decisions[0]["decision"], expected)
+                    aggregate = runtime._aggregate(decisions)
+                    self.assertEqual(aggregate["decision"], expected)
+                    self.assertEqual(aggregate["state"], EXPECTED_STATE[expected])
+                    if state == "deny":
+                        self.assertEqual(decisions[0]["rule_id"], "legacy.{}".format(risk))
+
+    def test_policy_step_records_rule_id_reason_and_specificity(self):
+        policy.set_policy(self.conn, "external", "deny")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck"},
+        )
+        policy_step = [s for s in run["steps"] if s["kind"] == "policy"][0]
+        item = policy_step["payload"]["decisions"][0]
+        self.assertEqual(
+            (item["id"], item["tool"], item["risk"], item["decision"]),
+            ("s1", "message.send", "external", "deny"),
+        )
+        self.assertEqual(item["rule_id"], "legacy.external")
+        self.assertEqual(item["reason"], "legacy policy.external")
+        self.assertGreater(item["specificity"], 0)
+        self.assertIn("legacy.external", policy_step["payload"]["summary"])
+
+    def test_untrusted_taint_reaches_the_request_context(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "a.md", "content": "x"},
+            taint="untrusted",
+        )
+        policy_step = [s for s in run["steps"] if s["kind"] == "policy"][0]
+        self.assertEqual(policy_step["payload"]["context"]["taint"], "untrusted")
+        self.assertEqual(policy_step["payload"]["principal"], "agent")
+        # The same request the gate builds matches a taint rule.
+        request = runtime.policy_request(self._step("message.send"), "untrusted")
+        rule = policy.Rule(id="no.taint", decision="ask", match={"taint": "untrusted"})
+        self.assertEqual(policy.evaluate([rule], request).rule_id, "no.taint")
+        self.assertIsNone(
+            policy.evaluate([rule], runtime.policy_request(self._step("message.send"), "trusted")).rule_id
+        )
+
+    def test_capability_is_wired_from_the_tool_spec(self):
+        request = runtime.policy_request(self._step("message.send"), "trusted")
+        self.assertEqual(request.capability, "messages.send")
+        self.assertEqual(request.principal, "agent")
+        self.assertIsNone(request.resource)
+
+    def test_dt_show_prints_the_winning_rule(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck"},
+        )
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.main(
+                [
+                    "--home", str(self.home),
+                    "--db", str(self.home / "db.sqlite"),
+                    "show", run["id"],
+                ]
+            )
+        self.assertEqual(code, 0)
+        printed = buffer.getvalue()
+        self.assertIn("policy", printed)
+        self.assertIn("legacy.external", printed)
 
 
 if __name__ == "__main__":
