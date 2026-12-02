@@ -202,6 +202,62 @@ class BreakerUnitTest(unittest.TestCase):
         self.assertLess(p95, 0.001, "breaker admission p95 {:.6f}s".format(p95))
 
 
+class BreakerMigrationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "db.sqlite"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fresh_install_reaches_v10_with_the_table(self):
+        from daythread import migrations
+
+        conn = connect(self.path)
+        try:
+            init_db(conn)
+            self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
+            self.assertEqual(migrations.LATEST_VERSION, 10)
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='circuit_breakers'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+        finally:
+            conn.close()
+
+    def test_upgrade_from_v9_keeps_existing_data_and_adds_the_table(self):
+        from daythread import migrations
+
+        conn = connect(self.path)
+        try:
+            migrations.migrate(conn, target=9, snapshot=False)
+            conn.execute(
+                "INSERT INTO facts(id, subject_type, subject_id, predicate, object, "
+                "confidence, provenance, created_by, updated_at) "
+                "VALUES('f1', 'person', 'p1', 'likes', 'tea', 1.0, 'test', "
+                "'test', '2026-12-02T00:00:00Z')"
+            )
+            conn.commit()
+            self.assertIsNone(
+                conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name='circuit_breakers'"
+                ).fetchone()
+            )
+            version = migrations.migrate(conn, snapshot=False)
+            self.assertEqual(version, 10)
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name='circuit_breakers'"
+                ).fetchone()
+            )
+            fact = conn.execute("SELECT object FROM facts WHERE id = 'f1'").fetchone()
+            self.assertEqual(fact["object"], "tea")
+        finally:
+            conn.close()
+
+
 class BreakerRuntimeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
