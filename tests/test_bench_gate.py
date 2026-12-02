@@ -338,8 +338,11 @@ class WorkflowBranchTest(unittest.TestCase):
 
     def test_the_workflow_hands_the_gate_its_baseline_changes(self):
         workflow = (REPO / ".github" / "workflows" / "bench-gate.yml").read_text()
-        self.assertIn('git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- bench/baselines',
-                      workflow)
+        # The base is resolved from the API, not from the event payload (#204): the step
+        # delegates to bench_base.py and never diffs the payload ref.
+        self.assertIn("python3 .github/scripts/bench_base.py", workflow)
+        self.assertIn("--pull", workflow)
+        self.assertNotIn("origin/${GITHUB_BASE_REF}", workflow)
         # A trailing backslash inside `run:` reaches the shell literally; that shipped a
         # "--baseline-changes: unrecognized arguments" failure, so the flags share one line.
         self.assertIn(
@@ -510,6 +513,30 @@ class EverySignalRendersTest(unittest.TestCase):
             "guard_probe": [lambda root: self._run(
                 root, probes=self._probes(root, refused=False))],
         }
+
+    def test_a_baseline_change_and_a_failing_guard_name_the_run_level_value(self):
+        """#204 F2: the product of the two run-level signals, pinned with exact text.
+
+        Each half is covered on its own above; here both fire at once, and the recorded
+        run-level value must be the same one both sections render. `baseline_changes` is
+        written first and a failing guard probe does not overwrite it, so it wins.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code, payload, text = self._run(
+                root, probes=self._probes(root, refused=False),
+                extra=("--baseline-changes", "bench/baselines/memory.json"))
+        self.assertEqual(code, 1, "either signal alone fails the job, so both must")
+        self.assertEqual(payload["decided_by"], "baseline_changes")
+        self.assertIn("Verdict: **FAIL** (the pull request changes "
+                      "bench/baselines/memory.json: a baseline cannot approve itself; "
+                      "land a baseline change on its own)", text)
+        self.assertIn("Verdict: **FAIL** — the scenario guard did not refuse a probe", text)
+        self.assertEqual(text.count("Decided by: `baseline_changes`"), 2,
+                         "both run-level sections must render the recorded value")
+        self.assertEqual(set(re.findall(r"Decided by: `([^`]+)`", text)),
+                         {"ok", "baseline_changes"},
+                         "no third label may appear")
 
     def test_every_recorded_signal_renders_its_line(self):
         declared = set(bench_gate.DECIDED_BY) | set(bench_gate.RUN_DECIDED_BY)

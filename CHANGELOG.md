@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `bench-gate` resolves the pull request's base from `pulls/{n}.base` and no longer
+  from the event's `GITHUB_BASE_REF`: a retargeted PR no longer reports baseline
+  changes it never made. The step summary names the resolved base sha, how it was
+  obtained, and any disagreement between the payload and the API (#204).
 - `policy.Request` now rejects a non-string `principal` with `PolicyRuleError: request.principal: expected a string` instead of leaking a bare `TypeError` out of `fnmatch` when a rule matches on it (#162).
 - `dt net check` no longer lets `net.allow_hosts` or `net.allow_private` waive
   the plaintext gate for a host whose resolved answers are public:
