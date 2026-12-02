@@ -515,3 +515,24 @@ dt config show | set <key> <value>
 
 Exit code `0` on success, `1` on a handled error, non-zero from the OS for
 fatal failures.
+
+## Errors
+
+Every failure is one taxonomy entry (`docs/ERRORS.md`): a stable `code`, a
+`category`, a `retryable` flag, human `remediation` and a random `trace_id`.
+The default output is one `error:` line plus the next step, the code and the
+trace id:
+
+```
+error: amount must be positive
+code: validation_error (usage, retryable=false)
+next: Fix the input named in the detail and retry; `dt --help` lists accepted values.
+trace: 5f0c2a9d8b1e4a6c9d3f2b7e1a0c4d8e
+```
+
+`dt --json` keeps stdout exactly one machine document (empty when the failure
+happens before output) and writes the RFC 9457 problem document to stderr,
+ending with the same `error:` line. `dt --debug` is the only mode that prints a
+traceback; it never appears otherwise. The HTTP API and the local UI use the
+same document (`application/problem+json`), and `docs/ERRORS.md` is generated
+from `daythread/errors.py` with `python3 -m daythread.errors`.

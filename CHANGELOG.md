@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Errors are now a contract (#124): every user-facing failure carries a stable
+  `code`, a `category` (usage/auth/policy/budget/network/conflict/internal), a
+  `retryable` flag, human `remediation`, a `docs_url` anchor and a random
+  `trace_id`. Unknown exceptions are converted at the CLI, HTTP, MCP and
+  scheduler boundaries, so no traceback reaches a user unless `--debug` is
+  passed. The HTTP API returns RFC 9457 `application/problem+json`, the UI
+  renders the next step with a copyable trace id, and `docs/ERRORS.md` is
+  generated from `daythread/errors.py` and enforced by
+  `tests/test_error_contract.py` (undocumented or duplicated codes fail CI).
+  Details are redacted of tokens, bearer headers and internal home paths.
 - Added per-tool circuit breakers with persisted state (migration v10
   `circuit_breakers`, with `probe_deadline`/`probe_owner` added in v11 so a
   database already migrated at v10 upgrades in place): error classification

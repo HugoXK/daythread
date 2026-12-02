@@ -19,10 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import errors, mcp_server, scheduler, server
+from daythread import errors, mcp_server, scheduler, server, ui
 from daythread.cli import main
 from daythread.db import connect, init_db
 from daythread.errors import ValidationError
+from daythread.server import ApiServer
 
 # Late-bound on purpose: on the base tree these names do not exist yet, and the
 # red probe should report the missing contract per test, not one import error.
@@ -32,7 +33,6 @@ render_catalog = getattr(errors, "render_catalog", lambda: "")
 
 def coerce_error(exc, **kwargs):
     return errors.coerce_error(exc, **kwargs)
-from daythread.server import ApiServer
 
 ROOT = Path(__file__).resolve().parent.parent
 CATEGORIES = {"usage", "auth", "policy", "budget", "network", "conflict", "internal"}
@@ -189,12 +189,15 @@ class CliBoundaryTest(unittest.TestCase):
         with mock.patch("daythread.cli._dispatch", side_effect=ValidationError("bad input")):
             code, out, err = run_cli(["--home", self.home, "--json", "init"])
         self.assertEqual(code, 1)
-        doc = json.loads(out)
+        # stdout stays exactly one machine document, so a failure before output
+        # leaves it empty; the problem document is the first stderr line.
+        self.assertEqual(out, "")
+        lines = err.strip().splitlines()
+        doc = json.loads(lines[0])
         self.assertEqual(doc["code"], "validation_error")
         for key in PROBLEM_FIELDS:
             self.assertIn(key, doc)
-        # --json keeps the human line as the last stderr line.
-        self.assertEqual(err.strip().splitlines()[-1], "error: bad input")
+        self.assertEqual(lines[-1], "error: bad input")
 
     def test_cli_never_prints_a_traceback_by_default(self):
         with mock.patch("daythread.cli._dispatch", side_effect=RuntimeError("kaboom")):
@@ -297,6 +300,20 @@ class McpBoundaryTest(unittest.TestCase):
         self.assertEqual(data["code"], "validation_error")
         self.assertTrue(data["remediation"])
         self.assertRegex(data["trace_id"], r"^[0-9a-f]{32}$")
+
+
+class UiErrorSurfaceTest(unittest.TestCase):
+    def test_ui_shows_remediation_and_a_copyable_trace_id(self):
+        problem = errors.error_for_code(
+            "validation_error", "bad <script>alert(1)</script>"
+        ).problem()
+        page = ui.error_page(problem, "n0nce")
+        self.assertIn("Next step:", page)
+        self.assertIn(problem["remediation"], page)
+        self.assertIn(problem["trace_id"], page)
+        self.assertIn('data-copy="trace-id"', page)
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertNotIn("Traceback", page)
 
 
 class SchedulerBoundaryTest(unittest.TestCase):

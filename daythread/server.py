@@ -37,7 +37,7 @@ from . import (
     webhook,
 )
 from .db import connect, get_setting, init_db, is_initialized
-from .errors import DaythreadError
+from .errors import DaythreadError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
 
@@ -51,6 +51,7 @@ FRAME_CONTENT_SECURITY_POLICY = "frame-ancestors 'none'"
 
 def _html_csp(nonce: str) -> str:
     return HTML_CONTENT_SECURITY_POLICY.format(nonce=nonce)
+PROBLEM_CONTENT_TYPE = "application/problem+json; charset=utf-8"
 SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
@@ -290,22 +291,12 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 status, payload = self._route(method, path, query, body, conn)
                 self._json(status, payload, request_id)
             except DaythreadError as exc:
-                self._json(
-                    exc.status,
-                    {"error": exc.code, "detail": str(exc), "request_id": request_id},
-                    request_id,
-                )
-            except KeyError as exc:
-                self._json(404, {"error": "not_found", "detail": str(exc), "request_id": request_id}, request_id)
-            except ValueError as exc:
-                self._json(400, {"error": "validation_error", "detail": str(exc), "request_id": request_id}, request_id)
-            except Exception:  # noqa: BLE001 - never leak tracebacks
+                self._problem(exc, request_id)
+            except (KeyError, ValueError) as exc:
+                self._problem(coerce_error(exc), request_id)
+            except Exception as exc:  # noqa: BLE001 - never leak tracebacks
                 obs.get_logger().exception("api request failed")
-                self._json(
-                    500,
-                    {"error": "internal_error", "request_id": request_id},
-                    request_id,
-                )
+                self._problem(coerce_error(exc), request_id)
             finally:
                 net.pop_bind(net_tokens)
                 conn.close()
@@ -590,9 +581,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
             run_id = path[len("/ui/approvals/"):]
             form = self._read_form()
             if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
-                self._json(
-                    403, {"error": "csrf_failed", "request_id": request_id}, request_id
-                )
+                self._problem_page(error_for_code("csrf_failed"), request_id)
                 return
             decision = (form.get("decision") or [""])[-1]
             try:
@@ -601,19 +590,13 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 elif decision == "reject":
                     runtime.reject(conn, run_id)
                 else:
-                    self._json(
-                        400, {"error": "invalid_decision", "request_id": request_id}, request_id
-                    )
+                    self._problem_page(error_for_code("invalid_decision"), request_id)
                     return
             except KeyError:
-                self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                self._problem_page(error_for_code("not_found"), request_id)
                 return
             except ValueError as exc:
-                self._json(
-                    409,
-                    {"error": "conflict", "detail": str(exc), "request_id": request_id},
-                    request_id,
-                )
+                self._problem_page(error_for_code("conflict", str(exc)), request_id)
                 return
             self.send_response(303)
             self.send_header("Location", "/ui/approvals")
@@ -747,16 +730,38 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 raise ValueError("JSON body must be an object")
             return data
 
+        def _problem_page(self, exc: DaythreadError, request_id: Optional[str] = None) -> None:
+            """HTML failure for the UI: remediation and a copyable trace id, no traceback."""
+            page_nonce = ui.nonce()
+            document = exc.problem()
+            self._html(
+                document["status"],
+                ui.error_page(document, page_nonce),
+                request_id,
+                page_nonce,
+            )
+
+        def _problem(self, exc: DaythreadError, request_id: Optional[str] = None) -> None:
+            """RFC 9457 problem+json; the trace id is the error's, not the request id."""
+            document = exc.problem()
+            self._json(
+                document["status"],
+                document,
+                request_id,
+                content_type=PROBLEM_CONTENT_TYPE,
+            )
+
         def _json(
             self,
             status: int,
             payload: Any,
             request_id: Optional[str] = None,
             extra_headers: Optional[Dict[str, str]] = None,
+            content_type: str = "application/json; charset=utf-8",
         ) -> None:
             encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
@@ -863,7 +868,7 @@ def _paging(query: Dict[str, list]) -> Tuple[int, int]:
 
 
 def _openapi() -> Dict[str, Any]:
-    return {
+    document = {
         "openapi": "3.1.0",
         "info": {"title": "Daythread local API", "version": __version__},
         "servers": [{"url": "http://127.0.0.1:8765"}],
@@ -945,6 +950,52 @@ def _openapi() -> Dict[str, Any]:
             },
         },
     }
+    return _document_problem_responses(document)
+
+
+def _document_problem_responses(document: Dict[str, Any]) -> Dict[str, Any]:
+    """Publish the error contract: one Problem schema, a default response per operation."""
+    schemas = document["components"].setdefault("schemas", {})
+    schemas["Problem"] = {
+        "type": "object",
+        "description": (
+            "RFC 9457 problem document. `trace_id` is random and copyable; `detail` is "
+            "redacted of secrets and internal paths."
+        ),
+        "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "code",
+            "category",
+            "retryable",
+            "remediation",
+            "trace_id",
+        ],
+        "properties": {
+            "type": {"type": "string", "description": "docs/ERRORS.md anchor for the code"},
+            "title": {"type": "string"},
+            "status": {"type": "integer"},
+            "detail": {"type": "string"},
+            "code": {"type": "string", "description": "stable snake_case code"},
+            "category": {"type": "string"},
+            "retryable": {"type": "boolean"},
+            "remediation": {"type": "string"},
+            "trace_id": {"type": "string"},
+            "details": {"type": "object", "additionalProperties": True},
+        },
+    }
+    response = {
+        "description": "Error, as application/problem+json (RFC 9457).",
+        "content": {
+            "application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}
+        },
+    }
+    for operations in document["paths"].values():
+        for operation in operations.values():
+            operation.setdefault("responses", {})["default"] = response
+    return document
 
 
 def _limit() -> Dict[str, Any]:

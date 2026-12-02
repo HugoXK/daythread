@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO
 
 from . import __version__, brief, connectors, memory, runtime, webhook
-from .errors import ValidationError
+from .errors import ValidationError, coerce_error
 
 READ_TOOLS = {
     "daythread.today",
@@ -168,13 +168,22 @@ def serve(
             result = _handle(conn, home, read_only, method, params)
             response = {"jsonrpc": "2.0", "id": request_id, "result": result}
         except Exception as exc:  # noqa: BLE001 - MCP error response
-            code = -32603
-            if isinstance(exc, ValidationError):
-                code = -32602
+            error = coerce_error(exc)
+            code = -32602 if isinstance(exc, ValidationError) else -32603
             response = {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "error": {"code": code, "message": str(exc)},
+                "error": {
+                    "code": code,
+                    "message": error.message,
+                    "data": {
+                        "code": error.code,
+                        "category": error.category,
+                        "retryable": error.retryable,
+                        "remediation": error.remediation,
+                        "trace_id": error.trace_id,
+                    },
+                },
             }
         out.write(json.dumps(response, ensure_ascii=False) + "\n")
         out.flush()

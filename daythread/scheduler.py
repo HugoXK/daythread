@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from . import brief, maintenance, memory, obs, proactivity, webhook
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
-from .errors import ValidationError
+from .errors import ValidationError, coerce_error
 
 JOBS = ("morning", "evening", "maintenance")
 
@@ -153,18 +153,30 @@ def tick(
             detail={"scheduled_for": scheduled_for, "status": status},
         )
     except Exception as exc:  # noqa: BLE001 - record the failure and keep the daemon alive
+        error = coerce_error(exc)
+        detail = {
+            "error": error.message,
+            "code": error.code,
+            "trace_id": error.trace_id,
+            "type": type(exc).__name__,
+        }
         conn.execute(
             "UPDATE scheduler_runs SET finished_at = ?, status = 'error', detail = ? WHERE id = ?",
-            (utc_now(), canonical({"error": str(exc), "type": type(exc).__name__}), run_id),
+            (utc_now(), canonical(detail), run_id),
         )
         conn.commit()
         obs.incr(conn, "scheduler.errors")
+        obs.get_logger().warning(
+            "scheduler job %s failed: %s (trace %s)", selected_job, error.code, error.trace_id
+        )
         return {
             "id": run_id,
             "job": selected_job,
             "scheduled_for": scheduled_for,
             "status": "error",
-            "error": str(exc),
+            "error": error.message,
+            "error_code": error.code,
+            "trace_id": error.trace_id,
             "already_ran": False,
         }
 
