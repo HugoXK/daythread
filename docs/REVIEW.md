@@ -96,7 +96,10 @@ path (`.github/workflows/`, `daythread/policy.py`, `sandbox.py`, `crypto.py`,
 script fails the change when it is missing. Boundary definitions, assets and
 residual-risk ids live in `docs/THREAT-MODEL.md`.
 
-Each item is answerable from the diff, a command, or a test — not from intent:
+Each item is answerable from the diff, a command, or a test — not from intent.
+Pull requests opened before `2026-12-02T01:43:00Z` (the flip of `#127`) are
+exempt once, because they predate the check; every PR opened after it is in
+scope, and the exemption ends at the next quarterly review.
 
 1. **Boundary.** Which boundary (B1–B8) does this diff cross, and what enforces
    it at the crossing point? A new boundary must also update

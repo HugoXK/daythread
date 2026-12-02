@@ -36,6 +36,16 @@ class ChecklistTest(unittest.TestCase):
         self.assertTrue(checker.requires_checklist(["daythread/sandbox.py"], []))
         self.assertFalse(checker.requires_checklist(["docs/REVIEW.md"], ["risk:T1"]))
 
+    def test_grandfathered_pr_is_exempt(self):
+        self.assertEqual(
+            checker.check("", ["daythread/crypto.py"], ["risk:T3"],
+                          "2026-12-01T00:00:00Z"), [])
+
+    def test_post_cutoff_pr_is_required(self):
+        problems = checker.check("", ["daythread/crypto.py"], ["risk:T3"],
+                                 "2026-12-02T03:00:00Z")
+        self.assertEqual(len(problems), 1)
+
     def test_not_required_passes_empty_body(self):
         self.assertEqual(checker.check("", ["docs/REVIEW.md"], []), [])
 

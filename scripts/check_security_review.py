@@ -27,9 +27,16 @@ CRITICAL = (
     "daythread/webhook.py", "daythread/migrations.py", "scripts/release.py",
 )
 WAIVER = re.compile(r"Waiver:[^\n]*owner=\S+[^\n]*\bexpiry=\d{4}-\d{2}-\d{2}\b")
+# Pull requests opened before the check existed are exempt once; the rule starts
+# with this change and applies to every PR opened afterwards.
+GRANDFATHER_BEFORE = "2026-12-02T01:43:00Z"
 
 
-def requires_checklist(files: Iterable[str], labels: Iterable[str]) -> bool:
+def requires_checklist(
+    files: Iterable[str], labels: Iterable[str], created_at: str = ""
+) -> bool:
+    if created_at and created_at < GRANDFATHER_BEFORE:
+        return False
     return "risk:T3" in set(labels) or any(
         path.startswith(CRITICAL) for path in files
     )
@@ -65,8 +72,10 @@ def waiver_problem(body: str) -> Optional[str]:
     return None
 
 
-def check(body: str, files: Iterable[str], labels: Iterable[str]) -> list:
-    if not requires_checklist(files, labels):
+def check(
+    body: str, files: Iterable[str], labels: Iterable[str], created_at: str = ""
+) -> list:
+    if not requires_checklist(files, labels, created_at):
         return []
     if section(body) is None:
         return ["missing section: {}".format(SECTION)]
@@ -85,6 +94,7 @@ def main(argv=None) -> int:
     parser.add_argument("--body-file", required=True)
     parser.add_argument("--files-file", required=True)
     parser.add_argument("--labels", default="", help="comma-separated")
+    parser.add_argument("--created-at", default="", help="PR created_at, ISO 8601")
     args = parser.parse_args(argv)
     try:
         with open(args.body_file, encoding="utf-8") as handle:
@@ -95,7 +105,7 @@ def main(argv=None) -> int:
         print("check_security_review: {}".format(exc), file=sys.stderr)
         return 2
     labels = [label.strip() for label in args.labels.split(",") if label.strip()]
-    problems = check(body, files, labels)
+    problems = check(body, files, labels, args.created_at)
     for problem in problems:
         print("check_security_review: {}".format(problem), file=sys.stderr)
     return 1 if problems else 0

@@ -99,13 +99,15 @@ jobs:
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_CREATED: ${{ github.event.pull_request.created_at }}
         run: |
           printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr.md"
           git diff --name-only "origin/${{ github.base_ref }}...HEAD" > "$RUNNER_TEMP/files.txt"
           python scripts/check_security_review.py \
             --body-file "$RUNNER_TEMP/pr.md" \
             --files-file "$RUNNER_TEMP/files.txt" \
-            --labels "$PR_LABELS"
+            --labels "$PR_LABELS" \
+            --created-at "$PR_CREATED"
 
   ci-ok:
     name: ci-ok
