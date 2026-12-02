@@ -621,25 +621,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.cmd in ("serve", "ui"):
-        try:
-            _refuse_symlinked_home(args.home)
-        except ValueError as exc:
-            print("error: {}".format(exc), file=sys.stderr)
-            return 1
-    home = Path(args.home).expanduser().resolve()
-    home.mkdir(parents=True, exist_ok=True)
-    db_path = Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
-    ephemeral = (
-        args.cmd == "db"
-        and not db_path.exists()
-        and (
-            args.db_cmd in ("status", "verify")
-            or (args.db_cmd == "migrate" and args.db_dry_run)
-        )
-    )
     conn = None
     try:
+        # Preparing --home/--db is part of the boundary as well: an unwritable
+        # home used to escape as a traceback from before this handler (#244).
+        if args.cmd in ("serve", "ui"):
+            try:
+                _refuse_symlinked_home(args.home)
+            except ValueError as exc:
+                print("error: {}".format(exc), file=sys.stderr)
+                return 1
+        home = Path(args.home).expanduser().resolve()
+        home.mkdir(parents=True, exist_ok=True)
+        db_path = (
+            Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
+        )
+        ephemeral = (
+            args.cmd == "db"
+            and not db_path.exists()
+            and (
+                args.db_cmd in ("status", "verify")
+                or (args.db_cmd == "migrate" and args.db_dry_run)
+            )
+        )
         # Inside the handler on purpose: `connect()` maps its own failures to
         # `DaythreadError`, and this is the only place that turns one into an
         # `error:` line instead of a traceback (#205).

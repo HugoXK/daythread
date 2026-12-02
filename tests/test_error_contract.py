@@ -10,7 +10,9 @@ that can actually be raised.
 
 import io
 import json
+import os
 import re
+import sys
 import tempfile
 import time
 import unittest
@@ -19,9 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import errors, mcp_server, scheduler, server, ui
+from daythread import errors, mcp_server, scheduler, server, ui, webhook
 from daythread.cli import main
-from daythread.db import connect, init_db
+from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
 from daythread.server import ApiServer
 
@@ -113,6 +115,18 @@ class TaxonomyTest(unittest.TestCase):
         self.assertTrue(dry.retryable)
         auth = errors.ProviderError("OAuth token expired")
         self.assertIn("reconnect", auth.remediation.lower())
+
+    def test_error_for_code_binds_the_catalogue_entry(self):
+        entry = CATALOG["invalid_host"]
+        document = errors.error_for_code("invalid_host").problem()
+        self.assertEqual(document["code"], "invalid_host")
+        self.assertEqual(document["title"], entry.title)
+        self.assertEqual(
+            (document["category"], document["retryable"], document["status"]),
+            (entry.category, entry.retryable, entry.status),
+        )
+        overridden = errors.error_for_code("invalid_host", status=422).problem()
+        self.assertEqual((overridden["status"], overridden["code"]), (422, "invalid_host"))
 
 
 class ProblemDocumentTest(unittest.TestCase):
@@ -214,6 +228,32 @@ class CliBoundaryTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Traceback", err)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc")
+    def test_proc_home_is_reported_without_a_traceback(self):
+        code, _, err = run_cli(["--home", "/proc/nope/x", "init"])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertRegex(err, r"trace: [0-9a-f]{32}")
+        self.assertNotIn("Traceback", err)
+        code, _, err = run_cli(["--home", "/proc/nope/x", "--debug", "init"])
+        self.assertEqual(code, 1)
+        self.assertIn("Traceback", err)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses modes")
+    def test_unwritable_home_parent_is_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw) / "locked"
+            parent.mkdir()
+            parent.chmod(0o500)
+            try:
+                code, _, err = run_cli(["--home", str(parent / "home"), "init"])
+            finally:
+                parent.chmod(0o700)
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertRegex(err, r"trace: [0-9a-f]{32}")
+        self.assertNotIn("Traceback", err)
+
 
 class HttpProblemTest(unittest.TestCase):
     def setUp(self):
@@ -230,11 +270,13 @@ class HttpProblemTest(unittest.TestCase):
         self.server.stop()
         self.tmp.cleanup()
 
-    def request_full(self, method, path, payload=None):
+    def request_full(self, method, path, payload=None, *, auth=True, headers=None):
         import urllib.error
         import urllib.request
 
-        headers = {"Authorization": "Bearer {}".format(self.token)}
+        headers = dict(headers or {})
+        if auth:
+            headers["Authorization"] = "Bearer {}".format(self.token)
         data = None
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -250,6 +292,93 @@ class HttpProblemTest(unittest.TestCase):
                 return response.status, json.loads(response.read()), dict(response.headers)
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read()), dict(exc.headers)
+
+    def assert_problem(self, result, expected_status, expected_code):
+        status, body, headers = result
+        self.assertEqual((status, body["status"]), (expected_status, expected_status))
+        self.assertEqual(body["code"], expected_code)
+        self.assertEqual(headers.get("Content-Type"), "application/problem+json; charset=utf-8")
+        for key in PROBLEM_FIELDS:
+            self.assertIn(key, body)
+
+    def test_every_converted_handler_boundary_speaks_problem_json(self):
+        for method, path, headers, auth, status, code in [
+            ("GET", "/v1/facts", None, False, 401, "unauthorized"),
+            ("GET", "/v1/no-such-route", None, True, 404, "not_found"),
+            ("GET", "/ui/approvals/nope", None, True, 405, "method_not_allowed"),
+            ("GET", "/v1/version", {"Host": "evil.example"}, True, 400, "invalid_host"),
+        ]:
+            result = self.request_full(method, path, auth=auth, headers=headers)
+            self.assert_problem(result, status, code)
+
+        conn = connect(self.db_path)
+        set_setting(conn, "api.rate_limit_per_minute", "1")
+        set_setting(conn, "api.ui_enabled", "0")
+        conn.close()
+        result = self.request_full("GET", "/v1/facts")
+        self.assert_problem(result, 429, "rate_limited")
+        self.assertEqual(result[2].get("Retry-After"), "60")
+        for path in ("/ui", "/ui/approvals", "/ui/approvals/nope"):
+            with self.subTest(path=path):
+                self.assert_problem(self.request_full("GET", path), 404, "not_found")
+
+    def test_every_webhook_error_branch_speaks_problem_json(self):
+        import http.client
+
+        conn = connect(self.db_path)
+        webhook.create_subscription(conn, self.home, "demo", secret="shared-secret")
+        webhook.create_subscription(conn, self.home, "rl", secret="shared-secret")
+        conn.close()
+
+        def deliver(source, body, signed=True):
+            import urllib.error
+            import urllib.request
+
+            headers = {"Content-Type": "application/json"}
+            if signed:
+                signed_headers = webhook.sign("shared-secret", body)
+                headers[webhook.TIMESTAMP_HEADER] = signed_headers["timestamp"]
+                headers[webhook.SIGNATURE_HEADER] = signed_headers["signature"]
+            request = urllib.request.Request(
+                "http://127.0.0.1:{}/v1/webhooks/{}".format(self.server.port, source),
+                data=body,
+                method="POST",
+                headers=headers,
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    return response.status, json.loads(response.read()), dict(response.headers)
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read()), dict(exc.headers)
+
+        self.assert_problem(deliver("bad@source", b"{}"), 400, "invalid_webhook_source")
+        self.assert_problem(deliver("missing", b"{}"), 401, "unauthorized")
+        self.assert_problem(deliver("demo", b'{"id": "x"}', signed=False), 401, "invalid_signature")
+        self.assert_problem(deliver("demo", b"not-json"), 400, "invalid_json")
+        self.assert_problem(deliver("demo", b"[]"), 400, "payload_must_be_object")
+
+        oversized = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=5)
+        oversized.putrequest("POST", "/v1/webhooks/demo")
+        oversized.putheader("Content-Length", "1048577")
+        oversized.endheaders()
+        response = oversized.getresponse()
+        self.assert_problem(
+            (response.status, json.loads(response.read()), dict(response.getheaders())),
+            400,
+            "invalid_json",
+        )
+        oversized.close()
+
+        conn = connect(self.db_path)
+        webhook.set_subscription_status(conn, "demo", "paused")
+        conn.close()
+        self.assert_problem(deliver("demo", b'{"id": "paused"}'), 403, "webhook_paused")
+
+        conn = connect(self.db_path)
+        set_setting(conn, "webhook.rate_limit_per_minute", "1")
+        conn.close()
+        self.assertIn(deliver("rl", b'{"id": "rl-1"}')[0], (200, 202))
+        self.assert_problem(deliver("rl", b'{"id": "rl-2"}'), 429, "rate_limited")
 
     def test_http_errors_are_problem_json(self):
         status, body, headers = self.request_full(

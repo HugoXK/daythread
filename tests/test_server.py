@@ -144,7 +144,7 @@ class ServerTest(unittest.TestCase):
             "GET", "/v1/runs/{}/receipt".format(run["id"]), auth=False
         )
         self.assertEqual(status, 401)
-        self.assertEqual(body["error"], "unauthorized")
+        self.assertEqual(body["code"], "unauthorized")
         self.assertNotIn("receipt", body)
 
     def test_receipt_endpoint_rejects_non_loopback_host(self):
@@ -155,7 +155,7 @@ class ServerTest(unittest.TestCase):
             headers={"Host": "evil.example"},
         )
         self.assertEqual(status, 400)
-        self.assertEqual(body["error"], "invalid_host")
+        self.assertEqual(body["code"], "invalid_host")
         self.assertNotIn("receipt", body)
 
     def test_receipt_endpoint_unknown_run_is_404_without_internals(self):

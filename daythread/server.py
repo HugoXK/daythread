@@ -226,18 +226,14 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 else:
                     migrations.migrate(conn)
                 if not self._host_allowed(conn):
-                    self._json(
-                        400,
-                        {"error": "invalid_host", "request_id": request_id},
-                        request_id,
-                    )
+                    self._problem(error_for_code("invalid_host"), request_id)
                     return
                 if path == "/v1/health":
                     self._json(200, {"ok": True, "version": __version__}, request_id)
                     return
                 if path == "/ui" and method == "GET":
                     if not _ui_enabled(conn):
-                        self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                        self._problem(error_for_code("not_found"), request_id)
                         return
                     page_nonce = ui.nonce()
                     self._html(
@@ -249,7 +245,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     return
                 if path == "/ui/approvals" and method == "GET":
                     if not _ui_enabled(conn):
-                        self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                        self._problem(error_for_code("not_found"), request_id)
                         return
                     page_nonce = ui.nonce()
                     self._html(
@@ -270,16 +266,15 @@ def _make_handler(home: Path, db_path: Path, token: str):
                     self._handle_webhook(path, conn, request_id)
                     return
                 if not self._authorized():
-                    self._json(401, {"error": "unauthorized", "request_id": request_id}, request_id)
+                    self._problem(error_for_code("unauthorized"), request_id)
                     return
                 try:
                     limit = int(get_setting(conn, "api.rate_limit_per_minute", "120") or 120)
                 except (TypeError, ValueError):
                     limit = 120
                 if not _rate_limit(conn, token, limit):
-                    self._json(
-                        429,
-                        {"error": "rate_limited", "request_id": request_id},
+                    self._problem(
+                        error_for_code("rate_limited"),
                         request_id,
                         extra_headers={"Retry-After": "60"},
                     )
@@ -519,7 +514,7 @@ def _make_handler(home: Path, db_path: Path, token: str):
                         return 200, webhook.set_subscription_status(conn, source, "paused")
                     if action == "resume":
                         return 200, webhook.set_subscription_status(conn, source, "active")
-            return 404, {"error": "not_found", "path": path}
+            raise error_for_code("not_found", path)
 
         def _host_allowed(self, conn) -> bool:
             header = self.headers.get("Host", "")
@@ -568,12 +563,11 @@ def _make_handler(home: Path, db_path: Path, token: str):
             self, path: str, method: str, conn, request_id: str
         ) -> None:
             if not _ui_enabled(conn):
-                self._json(404, {"error": "not_found", "request_id": request_id}, request_id)
+                self._problem(error_for_code("not_found"), request_id)
                 return
             if method != "POST":
-                self._json(
-                    405,
-                    {"error": "method_not_allowed", "request_id": request_id},
+                self._problem(
+                    error_for_code("method_not_allowed"),
                     request_id,
                     extra_headers={"Allow": "POST"},
                 )
@@ -632,29 +626,30 @@ def _make_handler(home: Path, db_path: Path, token: str):
         def _handle_webhook(self, path: str, conn, request_id: str) -> None:
             parts = path.split("/")
             if len(parts) != 4 or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", parts[3]):
-                self._json(400, {"error": "invalid_webhook_source", "request_id": request_id}, request_id)
+                self._problem(error_for_code("invalid_webhook_source"), request_id)
                 return
             source = parts[3]
             try:
                 secret = webhook.get_secret(conn, home, source)
             except KeyError:
-                self._json(401, {"error": "unauthorized", "request_id": request_id}, request_id)
+                self._problem(error_for_code("unauthorized"), request_id)
                 return
             try:
                 subscription = webhook.get_subscription(conn, source)
             except KeyError:
                 subscription = None
             if subscription and subscription.get("status") != "active":
-                self._json(
-                    403,
-                    {"error": "webhook_paused", "request_id": request_id},
-                    request_id,
+                # Catalog default is 409; the delivery wire has always been 403.
+                self._problem(
+                    error_for_code("webhook_paused", status=403), request_id
                 )
                 return
             try:
                 raw = self._read_raw()
-            except ValueError as exc:
-                self._json(400, {"error": str(exc), "request_id": request_id}, request_id)
+            except ValueError:
+                self._problem(
+                    error_for_code("invalid_json", "request body too large"), request_id
+                )
                 return
             max_age = int(get_setting(conn, "webhook.max_age_seconds", "300") or 300)
             mode = str(
@@ -669,13 +664,12 @@ def _make_handler(home: Path, db_path: Path, token: str):
             if not webhook.verify_request(
                 secret, raw, self.headers, mode=mode, max_age=max_age
             ):
-                self._json(401, {"error": "invalid_signature", "request_id": request_id}, request_id)
+                self._problem(error_for_code("invalid_signature"), request_id)
                 return
             limit = int(get_setting(conn, "webhook.rate_limit_per_minute", "120") or 120)
             if not _rate_limit(conn, "webhook:{}".format(source), limit):
-                self._json(
-                    429,
-                    {"error": "rate_limited", "request_id": request_id},
+                self._problem(
+                    error_for_code("rate_limited"),
                     request_id,
                     extra_headers={"Retry-After": "60"},
                 )
@@ -683,10 +677,10 @@ def _make_handler(home: Path, db_path: Path, token: str):
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
-                self._json(400, {"error": "invalid_json", "request_id": request_id}, request_id)
+                self._problem(error_for_code("invalid_json"), request_id)
                 return
             if not isinstance(payload, dict):
-                self._json(400, {"error": "payload_must_be_object", "request_id": request_id}, request_id)
+                self._problem(error_for_code("payload_must_be_object"), request_id)
                 return
             dedupe = (
                 payload.get("id")
@@ -741,13 +735,19 @@ def _make_handler(home: Path, db_path: Path, token: str):
                 page_nonce,
             )
 
-        def _problem(self, exc: DaythreadError, request_id: Optional[str] = None) -> None:
+        def _problem(
+            self,
+            exc: DaythreadError,
+            request_id: Optional[str] = None,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
             """RFC 9457 problem+json; the trace id is the error's, not the request id."""
             document = exc.problem()
             self._json(
                 document["status"],
                 document,
                 request_id,
+                extra_headers=extra_headers,
                 content_type=PROBLEM_CONTENT_TYPE,
             )
 

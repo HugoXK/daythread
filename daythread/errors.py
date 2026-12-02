@@ -327,6 +327,13 @@ def error_for_code(
     entry = CATALOG[code]
     cls = _error_class(code)
     exc = cls(detail or entry.title, trace_id=trace_id)
+    # Catalog-only codes have no dedicated class, and the base class carries
+    # ``internal_error``; bind the requested entry so the document cannot lie.
+    exc.code = entry.code
+    exc.category = entry.category
+    exc.retryable = entry.retryable
+    exc.remediation = entry.remediation
+    exc.title = entry.title
     exc.status = int(entry.status if status is None else status)
     return exc
 
