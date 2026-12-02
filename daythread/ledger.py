@@ -9,7 +9,7 @@ import os
 import sqlite3
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 from uuid import uuid4
 
 from .db import canonical, json_load, row_to_dict, utc_now
@@ -709,6 +709,12 @@ def verify_proof(
         result["errors"].append("proof.checkpoint_id must be a non-empty string")
     if result["errors"]:
         return result
+    # The field checks above have already returned for a wrong type; naming the
+    # narrowed types here keeps the checks below typed for the static gate.
+    leaf = cast(str, leaf)
+    root = cast(str, root)
+    checkpoint_id = cast(str, checkpoint_id)
+    seq = cast(int, seq)
     if not verify_inclusion(leaf, siblings or [], root):
         result["errors"].append(
             "proof root does not reconstruct from leaf and siblings"
@@ -978,10 +984,9 @@ def anchor_status(
             if run_id is not None and entry_run != run_id:
                 return "anchor-mismatch"
             if seq is not None:
-                try:
-                    start = int(entry.get("start_seq"))
-                    end = int(entry.get("end_seq"))
-                except (TypeError, ValueError):
+                start = entry.get("start_seq")
+                end = entry.get("end_seq")
+                if not isinstance(start, int) or not isinstance(end, int):
                     return "anchor-mismatch"
                 if not start <= int(seq) <= end:
                     return "anchor-mismatch"
