@@ -21,8 +21,14 @@ def append_event(
     kind: str,
     payload: Dict[str, Any],
     taint: str = "trusted",
+    commit: bool = True,
 ) -> Dict[str, Any]:
-    """Append an event to the global event chain."""
+    """Append an event to the global event chain.
+
+    ``commit=False`` lets a caller keep the append inside its own transaction
+    (a conflict resolution must not leave a ledger event for a rolled-back
+    change); the public default is unchanged.
+    """
     ts = utc_now()
     last = conn.execute("SELECT hash FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
     prev_hash = last["hash"] if last else ""
@@ -52,7 +58,8 @@ def append_event(
             event_hash,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return {
         "id": event_id,
         "ts": ts,

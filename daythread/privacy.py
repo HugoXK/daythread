@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 
 from . import memory, obs
 from .db import canonical, json_load, utc_now
@@ -20,6 +20,7 @@ def export_subject(conn: sqlite3.Connection, subject_id: str) -> Dict[str, Any]:
         include_deleted=True,
         include_superseded=True,
         include_sensitive=True,
+        include_archived=True,
     )
     history: List[Dict[str, Any]] = []
     for fact in facts:
@@ -45,6 +46,7 @@ def forget_subject(
         include_deleted=True,
         include_superseded=True,
         include_sensitive=True,
+        include_archived=True,
     )
     if not facts:
         return {"facts": 0, "history": 0, "events": 0}
@@ -65,12 +67,20 @@ def forget_subject(
 
     fact_ids = [fact["id"] for fact in facts]
     placeholders = ", ".join("?" for _ in fact_ids)
+    # Conflict resolutions keep a content fingerprint (and possibly a merged
+    # value or reason) in resolution_json.  A hard subject forget must remove
+    # those rows as well, otherwise the review workflow is a DSAR loophole.
+    conn.execute(
+        "DELETE FROM conflict_members WHERE fact_id IN ({})".format(placeholders),
+        fact_ids,
+    )
+    conn.execute("DELETE FROM conflict_clusters WHERE subject_id = ?", (subject_id,))
     history = conn.execute(
         "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders),
         fact_ids,
     ).rowcount
     conn.execute("DELETE FROM facts WHERE subject_id = ?", (subject_id,))
-    events = _delete_events_for_subject(conn, subject_id)
+    events = _delete_events_for_subject(conn, subject_id, fact_ids)
     conn.commit()
     obs.audit(
         conn,
@@ -112,11 +122,15 @@ def purge_tombstones(conn: sqlite3.Connection, older_than_days: int = 30) -> Dic
     return {"facts": len(ids), "history": history}
 
 
-def _delete_events_for_subject(conn: sqlite3.Connection, subject_id: str) -> int:
+def _delete_events_for_subject(
+    conn: sqlite3.Connection, subject_id: str, fact_ids: Sequence[str] = ()
+) -> int:
     removed = 0
+    needles = [subject_id] + [fact_id for fact_id in fact_ids if fact_id]
     for row in conn.execute("SELECT id, payload FROM events").fetchall():
         payload = json_load(row["payload"])
-        if subject_id in canonical(payload):
+        serialized = canonical(payload)
+        if any(needle in serialized for needle in needles):
             conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
             removed += 1
     return removed

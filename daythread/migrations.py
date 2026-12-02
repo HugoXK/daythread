@@ -1423,6 +1423,97 @@ def _migrate_v15(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v16(conn: sqlite3.Connection) -> None:
+    # Memory lifecycle (#74). ``decay_base`` is the un-decayed base score: each
+    # decay run recomputes ``base * factor * importance`` from it instead of
+    # compounding the stored score, so a replayed run is idempotent and a fact
+    # whose clock is unreadable keeps its last good score.
+    _add_column(conn, "facts", "pinned", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "facts", "importance", "REAL NOT NULL DEFAULT 0.5")
+    _add_column(conn, "facts", "archived_at", "TEXT")
+    _add_column(conn, "facts", "decay_exempt", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "facts", "last_decayed_at", "TEXT")
+    _add_column(conn, "facts", "last_decay_factor", "REAL")
+    _add_column(conn, "facts", "decay_base", "REAL NOT NULL DEFAULT 1.0")
+    # SQLite materializes an added NOT NULL DEFAULT column lazily; rows that
+    # predate the ALTER still read as NULL to integrity_check, which fails the
+    # migration on any non-empty database.  Rewriting the defaults fixes that.
+    conn.execute(
+        """
+        UPDATE facts SET
+            pinned = COALESCE(pinned, 0),
+            importance = COALESCE(importance, 0.5),
+            decay_exempt = COALESCE(decay_exempt, 0),
+            decay_base = COALESCE(decay_base, 1.0)
+        """
+    )
+    _exec_script(
+        conn,
+        """
+        CREATE INDEX IF NOT EXISTS idx_facts_archive
+            ON facts(archived_at, score);
+        """,
+    )
+
+
+def _migrate_v17(conn: sqlite3.Connection) -> None:
+    # Import audit (#76). Counts only: note content never lands in this table.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS import_runs (
+            id          TEXT PRIMARY KEY,
+            format      TEXT NOT NULL,
+            root        TEXT NOT NULL,
+            counts_json TEXT NOT NULL DEFAULT '{}',
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_import_runs_created
+            ON import_runs(created_at);
+        """,
+    )
+
+
+def _migrate_v18(conn: sqlite3.Connection) -> None:
+    # Conflict clusters and durable resolutions (#73). Members are recorded when
+    # a resolution is written; an open cluster is derived from active facts so a
+    # new variant appears without a write.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS conflict_clusters (
+            id              TEXT PRIMARY KEY,
+            subject_type    TEXT NOT NULL,
+            subject_id      TEXT NOT NULL,
+            predicate       TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'open'
+                            CHECK (status IN ('open', 'resolved', 'stale')),
+            created_at      TEXT NOT NULL,
+            resolved_at     TEXT,
+            resolution_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS conflict_members (
+            cluster_id TEXT NOT NULL,
+            fact_id    TEXT NOT NULL,
+            PRIMARY KEY (cluster_id, fact_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_conflict_clusters_status
+            ON conflict_clusters(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_conflict_clusters_key
+            ON conflict_clusters(subject_type, subject_id, predicate);
+        """,
+    )
+
+
+def _migrate_v1(conn: sqlite3.Connection) -> None:
+    # Local import: db imports this module lazily inside init_db().
+    from .db import SCHEMA
+
+    _exec_script(conn, SCHEMA)
+
+
+# The registry is append-only. Never edit, reorder, or reformat a released
+# entry: its source is hashed and stored in schema_migrations on first apply.
 MIGRATIONS: Tuple[Migration, ...] = (
     Migration(1, "base schema", _migrate_v1),
     Migration(2, "fact/run columns and core tables", _migrate_v2),
@@ -1439,6 +1530,9 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(13, "briefs, proactivity reports, commitments", _migrate_v13),
     Migration(14, "budget state, rate card, and cost ledger", _migrate_v14),
     Migration(15, "standing consent", _migrate_v15),
+    Migration(16, "memory lifecycle columns", _migrate_v16),
+    Migration(17, "markdown import runs", _migrate_v17),
+    Migration(18, "conflict clusters and resolutions", _migrate_v18),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
