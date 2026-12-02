@@ -948,7 +948,7 @@ class MigrationV12Test(unittest.TestCase):
                 (utc_now(), utc_now()),
             )
             conn.commit()
-            self.assertEqual(migrations.migrate(conn, snapshot=False), 12)
+            self.assertEqual(migrations.migrate(conn, snapshot=False), migrations.LATEST_VERSION)
 
             row = conn.execute("SELECT * FROM runs WHERE id = 'old'").fetchone()
             self.assertEqual(row["fencing_token"], 0)
@@ -958,7 +958,7 @@ class MigrationV12Test(unittest.TestCase):
                 for item in conn.execute("PRAGMA index_list('runs')").fetchall()
             }
             self.assertIn("idx_runs_state_lease", indexes)
-            self.assertEqual(migrations.migrate(conn, snapshot=False), 12)
+            self.assertEqual(migrations.migrate(conn, snapshot=False), migrations.LATEST_VERSION)
         finally:
             conn.close()
 
