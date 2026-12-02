@@ -60,7 +60,20 @@ from .errors import (
     ValidationError,
     coerce_error,
 )
-from .ledger import get_steps, verify_run
+from .ledger import (
+    DEFAULT_CHECKPOINT_EVERY,
+    LedgerProofError,
+    anchor_path,
+    build_proof,
+    checkpoint_run,
+    get_steps,
+    list_checkpoints,
+    load_anchor,
+    resolve_ledger_key,
+    verify_proof,
+    verify_run_detailed,
+    write_anchor,
+)
 from .server import ApiServer, ensure_token
 
 SUBJECT_TYPES = memory.SUBJECT_TYPES
@@ -443,9 +456,42 @@ def build_parser() -> argparse.ArgumentParser:
         command = sub.add_parser(name, help=help_text)
         command.add_argument("run_id")
 
-    ledger = sub.add_parser("ledger", help="show or verify a run ledger")
+    ledger = sub.add_parser("ledger", help="show, checkpoint, or verify a run ledger")
     ledger.add_argument("run_id")
     ledger.add_argument("--verify", action="store_true")
+    ledger.add_argument(
+        "--checkpoint",
+        action="store_true",
+        help="create the missing Merkle checkpoints for this run",
+    )
+    ledger.add_argument(
+        "--proof",
+        default=None,
+        metavar="SEQ|PATH",
+        help="with --verify: verify a proof JSON file; otherwise export the proof "
+        "for step SEQ",
+    )
+    ledger.add_argument(
+        "--out", default=None, metavar="PATH", help="write an exported proof to PATH"
+    )
+    ledger.add_argument(
+        "--anchor",
+        action="store_true",
+        help="write or refresh the signed ledger-anchor.json in the daythread home",
+    )
+    ledger.add_argument(
+        "--anchor-file",
+        default=None,
+        metavar="PATH",
+        help="anchor file to write with --anchor or read with --verify",
+    )
+    ledger.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=DEFAULT_CHECKPOINT_EVERY,
+        metavar="N",
+        help="steps per checkpoint window with --checkpoint (default 256)",
+    )
 
     receipt_p = sub.add_parser("receipt", help="export or verify a run receipt")
     receipt_p.add_argument("run_id", nargs="?")
@@ -1011,7 +1057,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "cancel":
         _print_run(runtime.cancel_run(conn, args.run_id), args.as_json, steps=True)
     elif cmd == "ledger":
-        _ledger(args, conn)
+        _ledger(args, conn, home)
     elif cmd == "receipt":
         _receipt(args, conn)
     elif cmd == "policy":
@@ -1583,16 +1629,78 @@ def _plan(args: argparse.Namespace, conn, home: Path) -> None:
         )
 
 
-def _ledger(args: argparse.Namespace, conn) -> None:
+def _ledger(args: argparse.Namespace, conn, home: Path) -> None:
     # Refuse unknown run ids before printing anything: an empty step list
     # otherwise "verifies" cleanly and reports a misleading ledger OK.
     runtime.get_run(conn, args.run_id)
+    anchor_file = (
+        Path(args.anchor_file).expanduser()
+        if args.anchor_file
+        else anchor_path(home)
+    )
+    if args.anchor:
+        try:
+            anchor = write_anchor(anchor_file, conn, run_ids=[args.run_id])
+        except LedgerProofError as exc:
+            raise ValueError(str(exc))
+        if args.as_json:
+            _print_json(
+                {
+                    "anchor_file": str(anchor_file),
+                    "format": anchor["format"],
+                    "checkpoints": len(anchor["checkpoints"]),
+                }
+            )
+            return
+        print(
+            "anchor {}: {} checkpoint(s), {}".format(
+                anchor_file, len(anchor["checkpoints"]), anchor["format"]
+            )
+        )
+        return
+    if args.verify and args.proof:
+        _verify_ledger_proof(args, conn, anchor_file)
+        return
+    if args.proof and not args.verify:
+        _export_ledger_proof(args, conn)
+        return
     steps = get_steps(conn, args.run_id)
+    if args.checkpoint:
+        try:
+            created = checkpoint_run(
+                conn, args.run_id, every=args.checkpoint_every, final=True
+            )
+        except LedgerProofError as exc:
+            raise ValueError(str(exc))
+        if args.as_json:
+            _print_json({"run_id": args.run_id, "created": created})
+        elif not created:
+            print("ledger {}: no new steps to checkpoint".format(args.run_id))
+        else:
+            for checkpoint in created:
+                print(
+                    "checkpoint {} seq {}-{} root {} {}".format(
+                        checkpoint["id"],
+                        checkpoint["start_seq"],
+                        checkpoint["end_seq"],
+                        checkpoint["root_hash"][:16],
+                        "signed" if checkpoint["signature"] else "unsigned",
+                    )
+                )
+        if not args.verify:
+            return
     if args.verify and not steps:
         # An empty chain is vacuously consistent: exit 0 without claiming OK.
         if args.as_json:
             _print_json(
-                {"run_id": args.run_id, "ok": True, "errors": [], "steps": steps}
+                {
+                    "run_id": args.run_id,
+                    "ok": True,
+                    "errors": [],
+                    "first_bad": None,
+                    "checkpoints": [],
+                    "steps": steps,
+                }
             )
             return
         print("no steps for run {}".format(args.run_id))
@@ -1600,9 +1708,21 @@ def _ledger(args: argparse.Namespace, conn) -> None:
     verify_errors = []
     verify_failed = False
     if args.verify:
-        ok, errors = verify_run(conn, args.run_id)
+        detailed = verify_run_detailed(conn, args.run_id)
+        ok = detailed["ok"]
+        errors = detailed["errors"]
+        checkpoints = list_checkpoints(conn, args.run_id)
         if args.as_json:
-            _print_json({"run_id": args.run_id, "ok": ok, "errors": errors, "steps": steps})
+            _print_json(
+                {
+                    "run_id": args.run_id,
+                    "ok": ok,
+                    "errors": errors,
+                    "first_bad": detailed["first_bad"],
+                    "checkpoints": checkpoints,
+                    "steps": steps,
+                }
+            )
             if not ok:
                 raise ValueError(
                     "ledger verification failed: {}".format(
@@ -1613,6 +1733,29 @@ def _ledger(args: argparse.Namespace, conn) -> None:
         print("ledger {}: {}".format("OK" if ok else "TAMPERED", args.run_id))
         for error in errors:
             print("  - {}".format(error))
+        first_bad = detailed["first_bad"]
+        if first_bad:
+            print(
+                "first bad step: seq {} ({}: expected {}, actual {})".format(
+                    first_bad["seq"],
+                    first_bad["kind"],
+                    first_bad["expected"],
+                    first_bad["actual"],
+                )
+            )
+        if checkpoints:
+            latest = checkpoints[-1]
+            print(
+                "checkpoints: {} (latest seq {}-{} root {} {})".format(
+                    len(checkpoints),
+                    latest["start_seq"],
+                    latest["end_seq"],
+                    latest["root_hash"][:16],
+                    "signed" if latest["signature"] else "unsigned",
+                )
+            )
+        else:
+            print("checkpoints: none (linear chain only)")
         print("")
         verify_errors = errors
         verify_failed = not ok
@@ -1634,6 +1777,89 @@ def _ledger(args: argparse.Namespace, conn) -> None:
         raise ValueError(
             "ledger verification failed: {}".format(
                 "; ".join(verify_errors[:3]) or "unknown error"
+            )
+        )
+
+
+def _export_ledger_proof(args: argparse.Namespace, conn) -> None:
+    try:
+        seq = int(args.proof)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "ledger --proof needs a step number; --verify PATH verifies a proof file"
+        )
+    try:
+        proof = build_proof(conn, args.run_id, seq, key=resolve_ledger_key())
+    except LedgerProofError as exc:
+        raise ValueError(str(exc))
+    text = json.dumps(proof, sort_keys=True, indent=2) + "\n"
+    if args.out:
+        target = Path(args.out).expanduser()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise ValueError("cannot write proof: {}".format(exc))
+        if args.as_json:
+            _print_json({"proof": proof, "out": str(target)})
+        else:
+            print(
+                "proof for run {} step {} -> {}".format(args.run_id, seq, target)
+            )
+        return
+    if args.as_json:
+        _print_json(proof)
+        return
+    print(text, end="")
+
+
+def _verify_ledger_proof(args: argparse.Namespace, conn, anchor_file: Path) -> None:
+    path = Path(args.proof).expanduser()
+    try:
+        proof = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError("proof file not found: {}".format(path))
+    except OSError as exc:
+        raise ValueError("cannot read proof file {}: {}".format(path, exc))
+    except ValueError as exc:
+        raise ValueError(
+            "proof file {} is not valid JSON: {}".format(path, exc)
+        )
+    anchor = None
+    if anchor_file.exists():
+        try:
+            anchor = load_anchor(anchor_file)
+        except LedgerProofError as exc:
+            raise ValueError(str(exc))
+    result = verify_proof(proof, conn=conn, anchor=anchor, key=resolve_ledger_key())
+    if isinstance(proof, dict) and proof.get("run_id") != args.run_id:
+        result["ok"] = False
+        result["errors"].append(
+            "proof is for run {}, not {}".format(proof.get("run_id"), args.run_id)
+        )
+    if args.as_json:
+        _print_json(result)
+        if not result["ok"]:
+            raise ValueError(
+                "proof verification failed: {}".format(
+                    "; ".join(result["errors"][:3]) or "unknown error"
+                )
+            )
+        return
+    print(
+        "proof {} step {}: {} ({})".format(
+            args.run_id,
+            result["seq"],
+            "OK" if result["ok"] else "FAILED",
+            result["anchored"],
+        )
+    )
+    for error in result["errors"]:
+        print("  - {}".format(error))
+    if not result["ok"]:
+        raise ValueError(
+            "proof verification failed: {}".format(
+                "; ".join(result["errors"][:3]) or "unknown error"
             )
         )
 
