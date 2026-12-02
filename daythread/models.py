@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from uuid import uuid4
 
 from . import __version__, crypto, net, obs
@@ -81,7 +82,13 @@ class EchoProvider:
             raw={"local": True},
         )
 
-    def stream(self, model, messages, temperature, max_tokens):
+    def stream(
+        self,
+        model: str,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: int,
+    ) -> Iterator[str]:
         text = "echo: {}".format(messages[-1]["content"] if messages else "")
         for word in text.split(" "):
             yield word + " "
@@ -152,7 +159,13 @@ class OpenAICompatibleProvider:
             raw=data,
         )
 
-    def stream(self, model, messages, temperature, max_tokens):
+    def stream(
+        self,
+        model: str,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: int,
+    ) -> Iterator[str]:
         payload = {
             "model": model,
             "messages": messages,
@@ -307,7 +320,7 @@ class ModelGateway:
         messages: List[Dict[str, str]],
         task: str = "chat",
         max_tokens: Optional[int] = None,
-    ):
+    ) -> Iterator[str]:
         normalized = _validate_messages(messages)
         config = self.config()
         input_chars = sum(len(item["content"]) for item in normalized)
@@ -537,7 +550,7 @@ class ModelGateway:
         self.conn.commit()
 
 
-def list_models(conn) -> Dict[str, Any]:
+def list_models(conn: sqlite3.Connection) -> Dict[str, Any]:
     gateway = ModelGateway(conn)
     config = gateway.config()
     usage = gateway.usage_today()
@@ -546,7 +559,7 @@ def list_models(conn) -> Dict[str, Any]:
 
 
 def ask(
-    conn,
+    conn: sqlite3.Connection,
     text: str,
     task: str = "chat",
     use_cache: bool = True,
@@ -565,11 +578,11 @@ def ask(
 
 
 def ask_stream(
-    conn,
+    conn: sqlite3.Connection,
     text: str,
     task: str = "chat",
     home: Optional[Path] = None,
-):
+) -> Iterator[str]:
     gateway = ModelGateway(conn, home=home)
     return gateway.stream([{"role": "user", "content": text}], task=task)
 

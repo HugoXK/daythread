@@ -1,7 +1,10 @@
-.PHONY: test ci lint coverage release attest icons app tauri tauri-bundle sidecar bench load docker demo install clean
+.PHONY: test typecheck ci lint coverage release attest icons app tauri tauri-bundle sidecar bench load docker demo install clean
 
 test:
 	python3 -m unittest discover -s tests -v
+
+typecheck:
+	python3 scripts/type_gate.py
 
 ci: lint test
 	python3 -m compileall -q daythread tests
@@ -52,4 +55,4 @@ install:
 	python3 -m pip install -e .
 
 clean:
-	rm -rf build dist *.egg-info daythread/__pycache__ tests/__pycache__
+	rm -rf build dist *.egg-info .mypy_cache daythread/__pycache__ tests/__pycache__

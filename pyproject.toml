@@ -20,7 +20,7 @@ dependencies = []
 
 [project.optional-dependencies]
 crypto = ["cryptography>=37"]
-dev = ["coverage>=7", "ruff>=0.6"]
+dev = ["coverage>=7", "mypy==1.19.1", "ruff>=0.6"]
 sidecar = ["pyinstaller>=6"]
 
 [project.scripts]
@@ -31,6 +31,32 @@ Design = "docs/DESIGN.md"
 
 [tool.setuptools.packages.find]
 include = ["daythread*"]
+
+[tool.mypy]
+python_version = "3.9"
+# Incremental gate: only the six core modules are reported. Imported modules are
+# still analysed (silent) so their stubs and signatures inform these checks.
+files = [
+    "daythread/memory.py",
+    "daythread/runtime.py",
+    "daythread/policy.py",
+    "daythread/ledger.py",
+    "daythread/server.py",
+    "daythread/models.py",
+]
+follow_imports = "silent"
+check_untyped_defs = true
+warn_unused_ignores = true
+show_error_codes = true
+show_column_numbers = false
+pretty = false
+
+# Per-module strictness: ledger already has no untyped definitions, so it can
+# enforce that today. The other modules start at the shared level above.
+[[tool.mypy.overrides]]
+module = "daythread.ledger"
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
 
 [tool.ruff]
 line-length = 100

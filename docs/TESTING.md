@@ -1,7 +1,37 @@
 # Testing
 
 `make test` runs the whole suite with the standard library. `make ci` adds lint
-and a byte-compile pass; `make coverage` writes the report.
+and a byte-compile pass; `make coverage` writes the report. `make typecheck`
+runs the incremental static type gate described below.
+
+## Static type gate (`make typecheck`)
+
+The six core modules — `memory`, `runtime`, `policy`, `ledger`, `server`, and
+`models` — are checked by mypy; the rest of the repository is not, yet. The
+checker is a dev-only dependency pinned to an exact version in `pyproject.toml`
+(`.[dev]`), and `[tool.mypy]` grows strictness per module: `ledger` already
+enforces `disallow_untyped_defs`, while the others start with
+`check_untyped_defs` and a checked-in baseline.
+
+```sh
+python3 -m pip install -e ".[crypto,dev]"
+make typecheck
+```
+
+`mypy-baseline.txt` records tolerated errors as
+`<file>:<line>:<error-code>  # owner=<login> issue=<issue>`. The gate
+(`scripts/type_gate.py`) fails in both directions: a reported error missing from
+the baseline is new, and a baseline entry that mypy no longer reports is stale.
+Type checking never replaces behavioral tests.
+
+To update the baseline:
+
+1. Fix the error and delete its line, **or** review a genuinely accepted error
+   and add `<file>:<line>:<error-code>  # owner=<login> issue=<issue>`.
+2. Run `make typecheck`. Because entries carry line numbers, an edit that moves
+   code can make an entry stale; move the line number in the same PR.
+3. Do not regenerate the file blindly or change the pinned mypy version without
+   reviewing the resulting diff — both would hide new errors.
 
 ## Seeded property tests (`tests/property/`)
 
