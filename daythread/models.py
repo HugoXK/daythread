@@ -224,6 +224,8 @@ class ModelGateway:
         task: str = "chat",
         use_cache: bool = True,
         max_tokens: Optional[int] = None,
+        run_id: Optional[str] = None,
+        step_id: Optional[str] = None,
     ) -> ModelResponse:
         normalized = _validate_messages(messages)
         config = self.config()
@@ -237,6 +239,7 @@ class ModelGateway:
             cached = self._get_cache(cache_key)
             if cached is not None:
                 self._record_usage(cached, task, ok=True, cached=True)
+                self._record_budget(cached, run_id, step_id)
                 obs.incr(self.conn, "model.cache_hits")
                 return cached
 
@@ -267,6 +270,9 @@ class ModelGateway:
                         )
                         response.latency_ms = (time.monotonic() - started) * 1000.0
                         self._record_usage(response, task, ok=True, cached=False)
+                        self._record_budget(
+                            response, run_id, step_id, provider=provider_name
+                        )
                         if use_cache:
                             self._set_cache(cache_key, response, config["cache_ttl_hours"])
                         obs.incr(self.conn, "model.calls")
@@ -472,6 +478,33 @@ class ModelGateway:
         )
         self.conn.commit()
 
+    def _record_budget(
+        self,
+        response: ModelResponse,
+        run_id: Optional[str],
+        step_id: Optional[str],
+        provider: Optional[str] = None,
+    ) -> None:
+        """Attribute measured tokens and cost to the run that spent them.
+
+        The rate comes from the cost table, never from the provider, and a run
+        without an attribution is left out of the per-run ledger rather than
+        guessed.
+        """
+        if not run_id:
+            return
+        from . import budgets
+
+        budgets.record_model_usage(
+            self.conn,
+            run_id,
+            step_id,
+            provider or response.provider,
+            response.model,
+            response.prompt_tokens,
+            response.completion_tokens,
+        )
+
     def _record_usage(
         self,
         response: ModelResponse,
@@ -518,9 +551,17 @@ def ask(
     task: str = "chat",
     use_cache: bool = True,
     home: Optional[Path] = None,
+    run_id: Optional[str] = None,
+    step_id: Optional[str] = None,
 ) -> ModelResponse:
     gateway = ModelGateway(conn, home=home)
-    return gateway.chat([{"role": "user", "content": text}], task=task, use_cache=use_cache)
+    return gateway.chat(
+        [{"role": "user", "content": text}],
+        task=task,
+        use_cache=use_cache,
+        run_id=run_id,
+        step_id=step_id,
+    )
 
 
 def ask_stream(

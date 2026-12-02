@@ -439,6 +439,90 @@ executed (its idempotency state is `started` or `failed`). Verify the external
 side effect first, inspect `dt show <id>` / `dt ledger <id> --verify`, and start
 a new run if a retry is needed; the failed run stays as an audit record.
 
+## Budgets and the cost ledger
+
+```bash
+dt budget show --run <id> [--json]     # limits, usage, remaining for one run
+dt budget show --day [--json]          # today's aggregate (UTC day window)
+dt budget set --run max_tokens=1000 [--day max_tool_calls=500] [--json]
+```
+
+The envelope has two scopes. The **run** scope is spent by one run; the **day**
+scope is the sum of every `cost_ledger` row in the current UTC day. Both exist
+for the same dimensions: `tokens`, `cost_usd`, `tool_calls`, `egress_bytes`,
+`steps`, and `seconds` (plus `retries`, which the runner does not charge yet).
+
+Limits live in `settings` as `budget.run.<dimension>` /
+`budget.day.<dimension>`. The older `budget.max_steps`, `budget.max_seconds`,
+and `budget.max_retries` keys still work and are read as run limits, so an
+existing `settings` row keeps its meaning after the upgrade.
+
+Enforcement is predictive, before the step runs: the runtime compares
+`used + worst-case estimate` with the limit and stops **before** exceeding it
+rather than discovering the overrun afterwards. The `seconds` dimension is also
+enforced inside the step: the runner caps the step's own timeout (and each
+retry's) at the smaller of its configured timeout and the time left in the
+tightest envelope. An isolated tool (the subprocess tools, `shell.run`
+included) is killed at that cap, so it stops within the kill overhead. An
+in-process tool is stopped at the cap only where the cap can be a signal: the
+runtime runs on the main thread in the CLI, and a server request runs it on a
+worker thread where a process-wide alarm is not safe, so there the timeout is
+not enforced and the step can run to its own duration. That excess is measured
+and charged against the same envelope, and the next step is refused, so at most
+one in-process step per run can exceed the cap: the bound is the cap plus that
+one step's measured excess, not a hard ceiling. The estimate comes from the
+tool's declared cost (`TOOL_ESTIMATES`) plus the model rate card; an unknown
+tool has no declared cost and is estimated high, which makes the proposal pause
+at the approval gate instead of silently overspending.
+`budgets.estimate_model` reports `requires_confirmation` for a model without a
+rate.
+
+Charges are measured, not claimed by the tool: the runtime counts one tool call,
+one step, and the wall-clock seconds around the step, including when the step
+raises or times out (a retried step is charged once, not per attempt); a model
+call attributes `tokens` and `cost_usd` through its `run_id`/`step_id`
+arguments. `cost_ledger`
+is append-only, and `runs.budget_state` keeps a high-water mark of what the run
+has already spent, so resuming a run or truncating the ledger cannot reset its
+budget. Reaching a limit fails the run with `budget_exceeded:<dimension>`, writes
+an audited `budget.exceeded` event, and increments
+`budget.exceeded.<dimension>`.
+
+## Standing consent
+
+```bash
+dt consent list [--active] [--json]
+dt consent grant --action message.send --resource maya@example.com \
+                 --expires-in 7d [--connector local] [--principal user] \
+                 [--device laptop] [--scopes send] [--note "deck review"] \
+                 [--allow-wildcard] [--allow-destructive]
+dt consent revoke <id> [--json]
+```
+
+A standing consent narrows the approval gate; it never widens it. It only turns
+an `ask` decision into `allow` for its own connector, action, and resource, so a
+`deny` rule always wins and the run is refused. A grant has one connector, one
+action, one resource pattern, an expiry, and the scopes it was approved for;
+`dt consent list` shows `active`, `revoked`, `expired`, or `invalidated` (the
+grant was made under a different policy version and must be re-approved).
+
+Patterns are glob-only (`fnmatch`): `notes/*` is fine, `*` is refused, and a
+wildcard needs `--allow-wildcard`; regex shapes (`(a|b)`, `\d+`, `^start$`) and
+URLs/paths where the tool expects an email, name, or relative path are refused.
+A destructive tool (`shell.run`) needs `--allow-destructive`, which is an
+explicit second decision, not a default. Device-bound grants only match when
+`device.id` is listed in `consent.trusted_devices`, so a copied database cannot
+reuse a laptop's grant.
+
+Revocation is immediate: `dt consent revoke` writes `revoked_at` and the next
+matching step asks again. Revoked and expired rows are retained for the audit
+record and can never be resurrected by replaying the same id. If the lookup
+itself fails (for example the consent table is unreadable), the gate **fails
+closed** (`ask`), rather than assuming consent. `dt approve <id> --standing
+'<json>'` grants and approves in one transaction: either the run is approved
+and the grant exists, or nothing is written and the run stays
+`pending_approval`.
+
 ## Policy documents
 
 `dt policy` reads and writes the risk gate; the document face is a versioned JSON

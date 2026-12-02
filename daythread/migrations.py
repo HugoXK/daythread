@@ -1342,6 +1342,87 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
 
 # The registry is append-only. Never edit, reorder, or reformat a released
 # entry: its source is hashed and stored in schema_migrations on first apply.
+
+
+def _migrate_v14(conn: sqlite3.Connection) -> None:
+    # Budgets and the cost ledger (#61). ``runs.budget_state`` is the resume-safe
+    # per-dimension high-water mark; the ledger is append-only so a daily
+    # aggregate is always exactly the sum of its rows.
+    _add_column(conn, "runs", "budget_state", "TEXT NOT NULL DEFAULT '{}'")
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS cost_rates (
+            provider      TEXT NOT NULL,
+            model         TEXT NOT NULL,
+            input_per_1k  REAL NOT NULL DEFAULT 0,
+            output_per_1k REAL NOT NULL DEFAULT 0,
+            updated_at    TEXT NOT NULL,
+            PRIMARY KEY (provider, model)
+        );
+        CREATE TABLE IF NOT EXISTS cost_ledger (
+            id         TEXT PRIMARY KEY,
+            run_id     TEXT,
+            step_id    TEXT,
+            dimension  TEXT NOT NULL
+                       CHECK (dimension IN ('tokens', 'cost_usd', 'tool_calls',
+                                            'egress_bytes', 'steps', 'seconds')),
+            amount     REAL NOT NULL CHECK (amount >= 0),
+            unit       TEXT NOT NULL,
+            provider   TEXT,
+            model      TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cost_ledger_run
+            ON cost_ledger(run_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_cost_ledger_day
+            ON cost_ledger(created_at, dimension);
+        """,
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    seed = (
+        ("local.echo", "echo-1", 0.0, 0.0),
+        ("openai.compatible", "gpt-4o-mini", 0.00015, 0.0006),
+        ("openai.compatible", "gpt-4o", 0.0025, 0.01),
+    )
+    for provider, model, input_per_1k, output_per_1k in seed:
+        conn.execute(
+            "INSERT OR IGNORE INTO cost_rates"
+            "(provider, model, input_per_1k, output_per_1k, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (provider, model, input_per_1k, output_per_1k, now),
+        )
+
+
+def _migrate_v15(conn: sqlite3.Connection) -> None:
+    # Standing consent (#52). Rows are retained after revocation and expiry so
+    # the audit trail can explain why a later proposal was not pre-approved.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS consents (
+            id             TEXT PRIMARY KEY,
+            principal      TEXT NOT NULL,
+            device_id      TEXT,
+            connector      TEXT NOT NULL,
+            action         TEXT NOT NULL,
+            resource       TEXT NOT NULL,
+            scopes         TEXT NOT NULL DEFAULT '[]',
+            note           TEXT,
+            policy_version INTEGER NOT NULL DEFAULT 1,
+            granted_at     TEXT NOT NULL,
+            expires_at     TEXT,
+            revoked_at     TEXT,
+            revoked_by     TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_consents_lookup
+            ON consents(connector, action, revoked_at);
+        CREATE INDEX IF NOT EXISTS idx_consents_expiry
+            ON consents(expires_at);
+        """,
+    )
+
+
 MIGRATIONS: Tuple[Migration, ...] = (
     Migration(1, "base schema", _migrate_v1),
     Migration(2, "fact/run columns and core tables", _migrate_v2),
@@ -1356,6 +1437,8 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(11, "circuit breaker probe lease", _migrate_v11),
     Migration(12, "run lease fencing and recovery", _migrate_v12),
     Migration(13, "briefs, proactivity reports, commitments", _migrate_v13),
+    Migration(14, "budget state, rate card, and cost ledger", _migrate_v14),
+    Migration(15, "standing consent", _migrate_v15),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

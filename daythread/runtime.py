@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
-from . import breakers, obs, planner, policy, sandbox
+from . import breakers, budgets, consent, obs, planner, policy, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .errors import (
+    BudgetExceededError,
     FencingRejectedError,
     LeaseLostError,
     RunConflictError,
@@ -426,13 +427,15 @@ def _update_checkpoint(
 
 
 def _default_budget(conn: sqlite3.Connection, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    budget = {
-        "max_steps": int(get_setting(conn, "budget.max_steps", "20") or 20),
-        "max_seconds": int(get_setting(conn, "budget.max_seconds", "120") or 120),
-        "max_retries": int(get_setting(conn, "budget.max_retries", "1") or 1),
-    }
+    budget = budgets.run_limits(conn)
     if override:
-        budget.update(override)
+        budget.update(
+            {
+                name: value
+                for name, value in override.items()
+                if name in budgets.LIMITS and value is not None
+            }
+        )
     return budget
 
 
@@ -471,17 +474,22 @@ def _decisions(
     for step in steps:
         request = policy_request(step, taint)
         verdict = policy.evaluate(rules, request)
-        items.append(
-            {
-                "id": step["id"],
-                "tool": step["tool"],
-                "risk": request.risk,
-                "decision": verdict.decision,
-                "rule_id": verdict.rule_id,
-                "reason": verdict.reason,
-                "specificity": verdict.specificity,
-            }
-        )
+        # A standing consent can only narrow an `ask`: policy `deny` is never
+        # consulted for consent, and an unmatched grant leaves the verdict as is.
+        decision, consent_id = consent.authorize(conn, step, verdict.decision)
+        item = {
+            "id": step["id"],
+            "tool": step["tool"],
+            "risk": request.risk,
+            "decision": decision,
+            "rule_id": verdict.rule_id,
+            "reason": verdict.reason,
+            "specificity": verdict.specificity,
+        }
+        if consent_id:
+            item["consent_id"] = consent_id
+            item["reason"] = "standing consent {}".format(consent_id)
+        items.append(item)
     return items
 
 
@@ -539,7 +547,9 @@ def propose_plan(
                 "state": "pending_approval",
                 "risk": aggregate["risk"],
             }
-    run_budget = _default_budget(conn, budget)
+    # Only the explicit override is stored; the rest of the envelope is read
+    # live at execution time so `dt budget set` affects the next run.
+    run_budget = dict(budget or {})
     run_id = uuid4().hex
     now = utc_now()
     trace_id = obs.new_trace_id()
@@ -600,6 +610,7 @@ def propose_plan(
             "risk": aggregate["risk"],
             "taint": taint,
             "steps": normalized if not single else None,
+            "consent_id": decisions[0].get("consent_id") if single else None,
         },
     )
     append_step(
@@ -728,13 +739,45 @@ def approve(
     home: Path,
     run_id: str,
     approver: str = "user",
+    standing: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] != "pending_approval":
         raise ValueError("run {} is {}, not pending_approval".format(run_id, run["state"]))
-    append_step(conn, run_id, "approval", {"approver": approver})
-    _update_state(conn, run_id, "approved")
-    obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"]}, trace_id=run.get("trace_id"))
+    approval_detail: Dict[str, Any] = {"approver": approver}
+    if standing is not None:
+        # The grant and the state change are written in one transaction: either
+        # the user approved and the consent exists, or neither happened. A bad
+        # standing request therefore leaves the run pending with no grant.
+        prepared = consent.prepare(
+            conn,
+            action=str(standing.get("action") or ""),
+            resource=str(standing.get("resource") or ""),
+            principal=str(standing.get("principal") or approver),
+            connector=str(standing.get("connector") or "local"),
+            scopes=standing.get("scopes"),
+            note=standing.get("note"),
+            expires_in=standing.get("expires_in"),
+            expires_at=standing.get("expires_at"),
+            allow_wildcard=bool(standing.get("allow_wildcard")),
+            allow_destructive=bool(standing.get("allow_destructive")),
+        )
+        consent.insert(conn, prepared)
+        cursor = conn.execute(
+            "UPDATE runs SET state = 'approved', updated_at = ?"
+            " WHERE id = ? AND state = 'pending_approval'",
+            (utc_now(), run_id),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            raise ValueError("run {} is not pending_approval".format(run_id))
+        conn.commit()
+        consent.announce(conn, prepared, actor=approver)
+        approval_detail["consent_id"] = prepared["id"]
+    else:
+        _update_state(conn, run_id, "approved")
+    append_step(conn, run_id, "approval", approval_detail)
+    obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"], **approval_detail}, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.approved")
     execute_run(conn, home, run_id)
     return get_run(conn, run_id)
@@ -777,7 +820,7 @@ def execute_run(
 
     checkpoint = run["checkpoint"] or {"completed": []}
     completed = set(checkpoint.get("completed", []))
-    budget = run["budget"] or _default_budget(conn)
+    budget = _default_budget(conn, run["budget"] or {})
     db_file = _db_file(conn)
     keeper: Optional[_LeaseKeeper] = None
     if db_file:
@@ -815,6 +858,17 @@ def execute_run(
                     "max_seconds budget exceeded",
                     fencing_token=fencing_token,
                 )
+            try:
+                budgets.check(conn, run, step)
+            except BudgetExceededError as exc:
+                budgets.record_exceeded(conn, run, exc)
+                dimension = (exc.details or {}).get("dimension", "unknown")
+                return _fail_run(
+                    conn,
+                    run_id,
+                    "budget_exceeded:{}: {}".format(dimension, exc),
+                    fencing_token=fencing_token,
+                )
             if get_run(conn, run_id)["state"] == "cancelled":
                 append_step(
                     conn,
@@ -825,6 +879,8 @@ def execute_run(
                 )
                 _release_lease(conn, run_id, fencing_token)
                 return get_run(conn, run_id)
+            started = time.monotonic()
+            charged = True
             try:
                 _execute_step(
                     conn,
@@ -841,6 +897,7 @@ def execute_run(
                 # Lease loser: do not write to the ledger/DB and do not clear a
                 # lease now held by the new owner. Leave the run "running" for
                 # that owner to pick up.
+                charged = False
                 raise
             except UncertainOutcomeError as exc:
                 _fail_run(
@@ -857,6 +914,13 @@ def execute_run(
                     "{}: {}".format(type(exc).__name__, exc),
                     fencing_token=fencing_token,
                 )
+            finally:
+                # Measured, not claimed: a step that raises or times out still
+                # spends a call, a step and its wall clock. Charging only on
+                # success let a marker-writing failure cost nothing while the
+                # documentation promised it was counted.
+                if charged:
+                    budgets.charge_step(conn, run, step, time.monotonic() - started)
             if keeper is not None:
                 keeper.check()
             completed.add(step["id"])
@@ -1019,6 +1083,12 @@ def _execute_step(
     fencing_token: Optional[int] = None,
 ) -> None:
     spec = get_tool(step["tool"])
+    # The seconds dimension is bounded during the step, not only before the
+    # next one: cap the step's own timeout at what is left in the tightest
+    # envelope. Without this a step could run arbitrarily past the cap and the
+    # overshoot would only surface as the next step's budget_exceeded.
+    allowance = budgets.remaining_seconds(conn, run)
+    deadline = None if allowance is None else time.monotonic() + allowance
     step_key = "{}:{}".format(run["id"], step["id"])
     if fencing_token is not None:
         _require_fence(conn, run["id"], fencing_token)
@@ -1110,6 +1180,15 @@ def _execute_step(
             # A retry sleep can outlive the lease; never start the side effect
             # under a token a newer claim has already replaced.
             _require_fence(conn, run["id"], fencing_token)
+        if deadline is not None and time.monotonic() >= deadline:
+            # No seconds left: another attempt would only start past the cap.
+            # Surface the attempt that exhausted the allowance instead of
+            # reporting a 0.1 s stub attempt as the failure.
+            if last_error is not None:
+                raise last_error
+            raise TimeoutError(
+                "budget: seconds allowance exhausted before the step could run"
+            )
         append_step(
             conn,
             run["id"],
@@ -1123,6 +1202,10 @@ def _execute_step(
             or get_setting(conn, "runtime.step_timeout_seconds", "60")
             or 60
         )
+        if deadline is not None:
+            # Each attempt (and each retry) gets the time still left, so retries
+            # cannot spend a fresh allowance past the same cap.
+            timeout = min(timeout, max(deadline - time.monotonic(), 0.1))
         # A half-open probe holds a lease; renew it while the call runs so a
         # tool budget larger than the lease cannot admit a second probe.  The
         # connection factory is only resolved when a probe was admitted, and it

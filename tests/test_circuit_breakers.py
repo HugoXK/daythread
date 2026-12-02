@@ -432,7 +432,7 @@ class BreakerMigrationTest(unittest.TestCase):
         v10 = [item for item in migrations.MIGRATIONS if item.version == 10][0]
         self.assertEqual(v10.checksum, self.V10_SHIPPED_CHECKSUM)
 
-    def test_a_database_at_the_shipped_v10_upgrades_to_v11(self):
+    def test_a_database_at_the_shipped_v10_upgrades_through_v11(self):
         from daythread import migrations
 
         conn = connect(self.path)
@@ -444,7 +444,9 @@ class BreakerMigrationTest(unittest.TestCase):
             }
             self.assertNotIn("probe_deadline", columns)
             self.assertNotIn("probe_owner", columns)
-            self.assertEqual(migrations.migrate(conn, target=11, snapshot=False), 11)
+            self.assertEqual(
+                migrations.migrate(conn, snapshot=False), migrations.LATEST_VERSION
+            )
             columns = {
                 item["name"]
                 for item in conn.execute("PRAGMA table_info(circuit_breakers)")
@@ -461,14 +463,14 @@ class BreakerMigrationTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_fresh_install_reaches_v11_with_the_table(self):
+    def test_fresh_install_reaches_the_latest_version_with_the_table(self):
         from daythread import migrations
 
         conn = connect(self.path)
         try:
             init_db(conn)
             self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
-            self.assertEqual(migrations.LATEST_VERSION, 13)
+            self.assertEqual(migrations.LATEST_VERSION, 15)
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='circuit_breakers'"
             ).fetchone()
