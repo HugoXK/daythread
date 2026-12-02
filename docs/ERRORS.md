@@ -25,6 +25,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 | [`invalid_signature`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_signature) | 401 | auth | no | Check the webhook secret configured for this subscription matches the sender. |
 | [`invalid_webhook_source`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#invalid_webhook_source) | 400 | usage | no | Register the sending provider with `dt webhook add` before delivering events. |
 | [`lease_lost`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#lease_lost) | 409 | conflict | yes | Another executor owns this run now; re-read the run and continue from its state. |
+| [`ledger_corrupt`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#ledger_corrupt) | 500 | internal | no | Restore the ledger from `dt db backup`; a corrupted step cannot be replayed. |
 | [`mcp_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#mcp_error) | 502 | network | yes | Restart the MCP server and retry; check `dt mcp list` for its status. |
 | [`method_not_allowed`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#method_not_allowed) | 405 | usage | no | Use the documented HTTP method for this path (`GET /v1/openapi.json`). |
 | [`migration_drift`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#migration_drift) | 409 | conflict | no | Restore the matching build or run `dt db migrate --accept-drift` deliberately. |
