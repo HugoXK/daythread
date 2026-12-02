@@ -473,7 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--anchor",
         default=None,
         metavar="PATH",
-        help="anchor file (default: <home>/ledger-anchor.json)",
+        help="anchor file for --checkpoint / --verify --proof (default: <home>/ledger-anchor.json)",
     )
     ledger.add_argument(
         "--interval",

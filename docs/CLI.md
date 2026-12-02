@@ -491,7 +491,7 @@ a new run if a retry is needed; the failed run stays as an audit record.
 ```bash
 dt ledger <id> --verify [--proof FILE] [--anchor PATH] [--interval N]
 dt ledger <id> --checkpoint [--anchor PATH] [--interval N]
-dt ledger <id> --proof <seq> [--anchor PATH] [--interval N]
+dt ledger <id> --proof <seq> [--interval N]
 ```
 
 The append-only chain in `run_steps` is the source of truth. A **checkpoint**
