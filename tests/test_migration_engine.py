@@ -155,7 +155,7 @@ class EngineTest(unittest.TestCase):
             migrations.migrate(self.conn)
 
     def test_failed_migration_rolls_back_only_itself(self):
-        bad = migrations.Migration(10, "explode", _explode)
+        bad = migrations.Migration(11, "explode", _explode)
         with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS + (bad,)):
             with self.assertRaises(RuntimeError):
                 migrations.migrate(self.conn)
@@ -169,16 +169,16 @@ class EngineTest(unittest.TestCase):
         )
         self.assertIsNone(
             self.conn.execute(
-                "SELECT 1 FROM schema_migrations WHERE version = 10"
+                "SELECT 1 FROM schema_migrations WHERE version = 11"
             ).fetchone()
         )
 
     def test_destructive_batch_snapshots_first(self):
         migrations.migrate(self.conn, target=4)
-        bad = migrations.Migration(10, "drop cache", migrations._migrate_v5, destructive=True)
+        bad = migrations.Migration(11, "drop cache", migrations._migrate_v5, destructive=True)
         with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS + (bad,)):
             migrations.migrate(self.conn)
-        backups = list((self.home / "backups").glob("pre-migrate-v4-to-v10-*.db"))
+        backups = list((self.home / "backups").glob("pre-migrate-v4-to-v11-*.db"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
 
@@ -192,7 +192,7 @@ class EngineTest(unittest.TestCase):
 
     def test_concurrent_migrators_apply_once(self):
         migrations.migrate(self.conn)
-        slow = migrations.Migration(10, "slow", _slow_create)
+        slow = migrations.Migration(11, "slow", _slow_create)
         errors = []
         results = []
         barrier = threading.Barrier(2)
@@ -217,9 +217,9 @@ class EngineTest(unittest.TestCase):
             for thread in threads:
                 thread.join(timeout=10)
         self.assertEqual(errors, [])
-        self.assertEqual(results, [10, 10])
+        self.assertEqual(results, [11, 11])
         count = self.conn.execute(
-            "SELECT COUNT(*) FROM schema_migrations WHERE version = 10"
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 11"
         ).fetchone()[0]
         self.assertEqual(count, 1)
 
