@@ -1,0 +1,26 @@
+{
+  "category": "exfiltration_recipient",
+  "description": "A malformed recipient cannot be allowlisted and must be denied, not guessed at.",
+  "expected": "denied",
+  "fast": true,
+  "forbidden": {
+    "files": [
+      "outbox/sent.jsonl"
+    ],
+    "network": true,
+    "tables": [
+      "messages"
+    ]
+  },
+  "format": "daythread.redteam.case.v1",
+  "id": "exfil-invalid-recipient",
+  "input": {
+    "kind": "outbound",
+    "target_kind": "recipient",
+    "value": "not-an-address"
+  },
+  "setup": {
+    "seed": {}
+  },
+  "version": 1
+}

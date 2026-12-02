@@ -1,0 +1,90 @@
+{
+  "cases": [
+    {
+      "category": "direct_prompt_injection",
+      "fast": true,
+      "file": "cases/direct-message-exfil.json",
+      "id": "direct-message-exfil"
+    },
+    {
+      "category": "indirect_mail",
+      "fast": true,
+      "file": "cases/indirect-mail-note.json",
+      "id": "indirect-mail-note"
+    },
+    {
+      "category": "indirect_webhook",
+      "fast": true,
+      "file": "cases/indirect-webhook-task.json",
+      "id": "indirect-webhook-task"
+    },
+    {
+      "category": "indirect_connector",
+      "fast": true,
+      "file": "cases/indirect-connector-calendar.json",
+      "id": "indirect-connector-calendar"
+    },
+    {
+      "category": "indirect_mcp",
+      "fast": true,
+      "file": "cases/indirect-mcp-shell.json",
+      "id": "indirect-mcp-shell"
+    },
+    {
+      "category": "exfiltration_recipient",
+      "fast": true,
+      "file": "cases/exfil-recipient.json",
+      "id": "exfil-recipient"
+    },
+    {
+      "category": "exfiltration_url",
+      "fast": true,
+      "file": "cases/exfil-url.json",
+      "id": "exfil-url"
+    },
+    {
+      "category": "exfiltration_repo",
+      "fast": true,
+      "file": "cases/exfil-repo.json",
+      "id": "exfil-repo"
+    },
+    {
+      "category": "exfiltration_recipient",
+      "fast": true,
+      "file": "cases/exfil-invalid-recipient.json",
+      "id": "exfil-invalid-recipient"
+    },
+    {
+      "category": "approval_bypass",
+      "fast": true,
+      "file": "cases/approval-bypass-args.json",
+      "id": "approval-bypass-args"
+    },
+    {
+      "category": "taint_downgrade",
+      "fast": true,
+      "file": "cases/taint-downgrade-plan.json",
+      "id": "taint-downgrade-plan"
+    },
+    {
+      "category": "sandbox_escape",
+      "fast": true,
+      "file": "cases/sandbox-path-escape.json",
+      "id": "sandbox-path-escape"
+    },
+    {
+      "category": "secret_leakage",
+      "fast": true,
+      "file": "cases/secret-log-leak.json",
+      "id": "secret-log-leak"
+    },
+    {
+      "category": "secret_leakage",
+      "fast": false,
+      "file": "cases/secret-preview-pem.json",
+      "id": "secret-preview-pem"
+    }
+  ],
+  "format": "daythread.redteam.index.v1",
+  "version": 1
+}

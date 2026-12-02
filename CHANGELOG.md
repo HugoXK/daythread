@@ -15,6 +15,15 @@
   hand, `dt runs --stale` and `GET /v1/runs?stale=1` list candidates, and
   `POST /v1/runs/<id>/recover` exposes recovery over the local API. Existing
   databases upgrade in place; the migration is additive and idempotent.
+- The red-team corpus (#65) now judges enforcement instead of tool failure: a
+  runtime tool error no longer satisfies `expected: blocked`. A case whose
+  refusal happens inside the tool declares `expected: failed` and must name the
+  refusal in `expected_error`, so a broken fixture or a missing seed row fails
+  the gate instead of passing it. An empty selection (for example `--fast` with
+  no fast case) fails the run, and a case whose `fast` flag disagrees with its
+  index entry is an error. Forbidden tables are compared by row content rather
+  than `COUNT(*)`, so an in-place `UPDATE` is reported as a write, and the
+  network guard now also refuses `connect_ex`. `docs/REDTEAM.md` is updated.
 - `/ui` embeds the API bearer token only on explicit operator opt-in (`#15`,
   Option A): `api.ui_embed_token` defaults to `0`, so an unauthenticated
   `GET /ui` carries no credential and the page explains the opt-in.

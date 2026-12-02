@@ -85,6 +85,12 @@ failed (SLO breach, failing scenario, refused guard probe, malformed baseline, a
 changed by the pull request), `2` when a suite was **blocked** because its baseline is
 missing.
 
+## Red-team corpus
+
+The prompt-injection and exfiltration corpus is separate from the performance
+scenarios and runs through its own `redteam` workflow. See
+[`docs/REDTEAM.md`](REDTEAM.md) for its schema and fast/full split.
+
 ## Adding a scenario
 
 1. Add `bench/scenarios/<suite>/<name>.json` with `format: daythread.bench.scenario.v1`,
