@@ -82,9 +82,11 @@ def prune(
         run_params,
     ).rowcount
 
+    # The audit table is deliberately absent here: deleting a row would break
+    # the v20 hash chain (seq gap) and `dt audit --verify` would fail. Retention
+    # needs an export/anchor gate and lands as a separate change (#57 follow-up).
     simple = (
         ("events", "ts"),
-        ("audit", "ts"),
         ("model_usage", "ts"),
         ("idempotency", "ts"),
         ("connector_items", "ts"),

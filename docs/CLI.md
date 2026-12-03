@@ -777,9 +777,50 @@ history or caches. Set `api.ui_embed_token=0` to return to the default.
 ```bash
 dt maintenance stats
 dt maintenance prune --older-than 90 --keep-runs 200 --vacuum
-dt audit | metrics | export [--format md|json] [--include-sensitive]
+dt audit [--limit N] [--since T] [--until T] [--actor A] [--action X]
+dt audit --verify
+dt audit export --format jsonl [--out PATH] [filters]
+dt metrics | export [--format md|json] [--include-sensitive]
 dt config show | set <key> <value>
 ```
+
+## Audit chain
+
+Migration v21 gives every `audit` row a `seq`, `prev_hash` and `hash`
+(`sha256` over the canonical row body, with sensitive keys redacted **before**
+hashing), plus a periodic `audit_checkpoints` table of Merkle roots built from
+the `#261` primitives. Rows that existed before v21 are hashed in `rowid` order
+and marked `legacy=1`; the chain covers them from the migration point, and a
+checkpoint over them is written during the migration.
+
+```bash
+dt audit --verify            # exit 1 on the first bad row; never rewrites
+dt audit export --format jsonl --out audit.jsonl
+dt audit export --format jsonl --actor agent --since 2026-12-01T00:00:00Z
+```
+
+`--since` and `--until` compare instants, not strings: `audit.ts` carries both
+`+00:00` and `Z` spellings, so both sides are parsed before comparison and
+either spelling of the same instant selects the same rows.
+
+`--verify` recomputes the chain and the checkpoint roots, stops at the first
+bad row, and reports its `seq` and reason. It reads the database and never
+repairs it. A successful verification appends an `audit.verified` row; a
+failure does not.
+
+`export` refuses to run when verification fails. Output is `daythread.audit.v1` JSONL: one header line `{"format","exported_at"}`, then one object per
+row with `seq, ts, actor, action, target, detail, trace_id, prev_hash, hash`.
+A file export is written to `<PATH>.partial`, fsynced and renamed only on
+success, so an interrupted export is visibly marked and never mistaken for a
+complete one. The export itself is audited as `audit.exported` with its row
+count and SHA-256.
+
+`--since/--until/--actor/--action` filter the listing and the export; `--verify`
+always checks the whole chain. Metrics: `audit.rows`, `audit.verify_ms`,
+`audit.export_rows` (the SIEM sink and `audit.sink_errors` are a follow-up).
+Audit retention is not enabled yet: `dt maintenance prune` leaves the audit
+table alone, because deleting rows before an export/anchor gate would break the
+chain. The last checkpoint and unexported rows are therefore never pruned.
 
 ## Environment
 

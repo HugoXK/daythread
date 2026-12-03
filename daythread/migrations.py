@@ -412,6 +412,22 @@ def _audit(conn: sqlite3.Connection, action: str, detail: Dict[str, Any]) -> Non
     ).fetchone()
     if exists is None:
         return
+    # ``snapshot`` can be a Path; normalize before the chain hashes the body.
+    safe_detail = json.loads(json.dumps(detail, sort_keys=True, default=str))
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit)")}
+    if {"seq", "prev_hash", "hash", "legacy"} <= columns:
+        # Inside the migration transaction: append without committing, so the
+        # audit row and the schema change that produced it land together.
+        from . import obs
+
+        obs.audit(
+            conn,
+            action,
+            actor="migration",
+            detail=safe_detail,
+            commit=False,
+        )
+        return
     conn.execute(
         "INSERT INTO audit(id, ts, actor, action, target, detail, trace_id) "
         "VALUES(?,?,?,?,?,?,?)",
@@ -421,7 +437,7 @@ def _audit(conn: sqlite3.Connection, action: str, detail: Dict[str, Any]) -> Non
             "migration",
             action,
             None,
-            json.dumps(detail, sort_keys=True, default=str),
+            json.dumps(safe_detail, sort_keys=True, default=str),
             None,
         ),
     )
@@ -1555,6 +1571,44 @@ def _migrate_v20(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v21(conn: sqlite3.Connection) -> None:
+    # Tamper-evident audit chain and Merkle checkpoints (#57). Existing rows are
+    # hashed in rowid order and marked legacy=1, so the chain starts at the
+    # migration point instead of pretending those rows were written by this code.
+    _add_column(conn, "audit", "seq", "INTEGER")
+    _add_column(conn, "audit", "prev_hash", "TEXT")
+    _add_column(conn, "audit", "hash", "TEXT")
+    _add_column(conn, "audit", "legacy", "INTEGER NOT NULL DEFAULT 0")
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS audit_checkpoints (
+            id                   TEXT PRIMARY KEY,
+            start_seq            INTEGER NOT NULL,
+            end_seq              INTEGER NOT NULL,
+            root_hash            TEXT NOT NULL,
+            prev_checkpoint_hash TEXT NOT NULL DEFAULT '',
+            signature            TEXT NOT NULL DEFAULT '',
+            created_at           TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_checkpoints_end
+            ON audit_checkpoints(end_seq);
+        """,
+    )
+    from . import obs
+
+    obs.backfill_audit_chain(conn)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_seq ON audit(seq)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action, ts)"
+    )
+    # A checkpoint over everything that exists today gives retention a floor and
+    # makes the pre-v20 rows provable from the migration point onward.
+    obs.checkpoint_audit(conn, final=True, commit=False)
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1585,6 +1639,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(18, "conflict clusters and resolutions", _migrate_v18),
     Migration(19, "ledger merkle checkpoints", _migrate_v19),
     Migration(20, "policy rules and versions", _migrate_v20),
+    Migration(21, "audit hash chain and checkpoints", _migrate_v21),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

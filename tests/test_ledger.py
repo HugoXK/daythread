@@ -279,11 +279,11 @@ class CheckpointTest(unittest.TestCase):
         )
 
     def test_migration_v19_creates_the_table(self):
-        self.assertEqual(LATEST_VERSION, 20)
+        self.assertEqual(LATEST_VERSION, 21)
         row = self.conn.execute(
-            "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
+            "SELECT version FROM schema_migrations WHERE version = 19"
         ).fetchone()
-        self.assertEqual(row["version"], 20)
+        self.assertIsNotNone(row)
         table = self.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
             " AND name='ledger_checkpoints'"

@@ -105,9 +105,10 @@ class PolicyStoreTest(unittest.TestCase):
             },
         )
 
-    def test_v19_database_upgrades_to_v20_and_keeps_legacy_rows(self):
+    def test_v19_database_upgrades_to_latest_and_keeps_legacy_rows(self):
         # Alpha upgrade path, not a fresh install: a v19 database already has
-        # `policy.<risk>` rows and must reach v20 without reading them differently.
+        # `policy.<risk>` rows and must reach the latest version without reading
+        # them differently (v20 is the policy document, v21 the audit chain).
         from daythread import migrations
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,7 +123,7 @@ class PolicyStoreTest(unittest.TestCase):
                     migrations.migrate(conn, target=migrations.LATEST_VERSION, snapshot=False),
                     migrations.LATEST_VERSION,
                 )
-                self.assertEqual(migrations.current_version(conn), 20)
+                self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
                 self.assertEqual(policy.load_policy(conn)["external"], "deny")
                 tables = {
                     row["name"]

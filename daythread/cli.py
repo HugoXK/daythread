@@ -628,8 +628,27 @@ def build_parser() -> argparse.ArgumentParser:
     skill_uninstall.add_argument("id")
 
     sub.add_parser("metrics", help="show local metrics")
-    audit = sub.add_parser("audit", help="show the audit log")
+    audit = sub.add_parser("audit", help="show, verify, or export the audit log")
     audit.add_argument("--limit", type=int, default=50)
+    audit.add_argument(
+        "--verify",
+        action="store_true",
+        help="recompute the hash chain and stop at the first bad row",
+    )
+    audit.add_argument("--since", default=None, help="only rows at or after this UTC timestamp")
+    audit.add_argument("--until", default=None, help="only rows at or before this UTC timestamp")
+    audit.add_argument("--actor", default=None, help="only rows written by this actor")
+    audit.add_argument("--action", default=None, help="only rows with this action")
+    audit_sub = audit.add_subparsers(dest="audit_cmd")
+    audit_export = audit_sub.add_parser("export", help="write a verified JSONL export")
+    audit_export.add_argument("--format", choices=("jsonl",), default="jsonl")
+    audit_export.add_argument("--out", default=None, help="write to PATH instead of stdout")
+    # SUPPRESS, not None: a filter written before the `export` subcommand must
+    # survive the subparser's defaults instead of being silently replaced.
+    audit_export.add_argument("--since", default=argparse.SUPPRESS)
+    audit_export.add_argument("--until", default=argparse.SUPPRESS)
+    audit_export.add_argument("--actor", default=argparse.SUPPRESS)
+    audit_export.add_argument("--action", default=argparse.SUPPRESS)
 
     exp = sub.add_parser("export", help="export memory and local state")
     exp.add_argument("--format", choices=("md", "json"), default="md")
@@ -1082,21 +1101,33 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "metrics":
         _print_json(obs.snapshot(conn))
     elif cmd == "audit":
-        entries = obs.audit_history(conn, limit=args.limit)
-        if args.as_json:
-            _print_json(entries)
+        if getattr(args, "verify", False):
+            _audit_verify(args, conn)
+        elif getattr(args, "audit_cmd", None) == "export":
+            _audit_export(args, conn)
         else:
-            for entry in entries:
-                print(
-                    "{}  {:<10} {:<22} {}".format(
-                        entry["ts"],
-                        entry["actor"],
-                        entry["action"],
-                        policy.field_name(entry["target"])
-                        if entry["target"]
-                        else "",
+            entries = obs.audit_history(
+                conn,
+                limit=args.limit,
+                since=args.since,
+                until=args.until,
+                actor=args.actor,
+                action=args.action,
+            )
+            if args.as_json:
+                _print_json(entries)
+            else:
+                for entry in entries:
+                    print(
+                        "{}  {:<10} {:<22} {}".format(
+                            entry["ts"],
+                            entry["actor"],
+                            entry["action"],
+                            policy.field_name(entry["target"])
+                            if entry["target"]
+                            else "",
+                        )
                     )
-                )
     elif cmd == "export":
         _export(args, conn)
     elif cmd == "ask":
@@ -1862,6 +1893,77 @@ def _verify_ledger_proof(args: argparse.Namespace, conn, anchor_file: Path) -> N
                 "; ".join(result["errors"][:3]) or "unknown error"
             )
         )
+
+
+def _audit_verify(args: argparse.Namespace, conn) -> None:
+    result = obs.verify_and_record(conn)
+    if args.as_json:
+        _print_json(result)
+        if not result["ok"]:
+            args.exit_code = 1
+        return
+    if result["ok"]:
+        print(
+            "audit chain OK: {} row(s), {} checkpoint(s) ({} ms)".format(
+                result["rows"], result["checkpoints"], result["verify_ms"]
+            )
+        )
+        return
+    bad = result["first_bad"]
+    if bad is None and result["checkpoint_errors"]:
+        bad = result["checkpoint_errors"][0]
+        print(
+            "audit checkpoints BROKEN: {} ({})".format(
+                bad.get("id"), bad.get("message")
+            ),
+            file=sys.stderr,
+        )
+    else:
+        detail = (bad or {}).get("message", "verification failed")
+        if bad is not None and "expected" in bad:
+            detail = "{} (expected {}, got {})".format(
+                detail, bad.get("expected"), bad.get("actual")
+            )
+        print(
+            "audit chain BROKEN at seq {} ({}): {}".format(
+                (bad or {}).get("seq"), (bad or {}).get("kind"), detail
+            ),
+            file=sys.stderr,
+        )
+    print(
+        "checked {} row(s); the chain was read, not rewritten".format(result["rows"]),
+        file=sys.stderr,
+    )
+    args.exit_code = 1
+
+
+def _audit_export(args: argparse.Namespace, conn) -> None:
+    result = obs.export_audit(
+        conn,
+        out=args.out,
+        since=args.since,
+        until=args.until,
+        actor=args.actor,
+        action=args.action,
+    )
+    if args.out is None:
+        sys.stdout.write(result["text"])
+        return
+    if args.as_json:
+        _print_json(
+            {
+                "format": result["format"],
+                "rows": result["rows"],
+                "path": result["path"],
+                "sha256": result["sha256"],
+            }
+        )
+        return
+    print(
+        "exported {} row(s) to {} (sha256 {})".format(
+            result["rows"], result["path"], result["sha256"]
+        )
+    )
 
 
 def _receipt(args: argparse.Namespace, conn) -> None:
