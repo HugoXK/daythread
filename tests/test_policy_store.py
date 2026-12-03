@@ -25,6 +25,25 @@ DOC = {
     ],
 }
 
+DOC_UNSORTED = {
+    "version": 1,
+    "rules": [
+        {
+            "id": "webhook.write",
+            "decision": "deny",
+            "match": {"principal": "webhook", "risk": "write"},
+            "reason": "webhook writes are denied",
+        },
+        {
+            "id": "mail.external",
+            "decision": "ask",
+            "priority": 10,
+            "match": {"capability": "mail.*", "recipient_domain": "!corp.example"},
+            "reason": "external mail asks",
+        },
+    ],
+}
+
 DOC_V2 = {
     "version": 1,
     "rules": [
@@ -231,6 +250,50 @@ class PolicyStoreTest(unittest.TestCase):
         self.assertEqual({row["version"] for row in rows}, {1})
         count = self.conn.execute("SELECT COUNT(*) FROM policy_versions").fetchone()[0]
         self.assertEqual(count, 1)
+
+    def test_unsorted_rule_ids_survive_activation_and_load(self):
+        # The table is read ORDER BY id while a document keeps authored order; a
+        # document whose ids are not ascending must still round-trip.
+        policy_store.activate(self.conn, DOC_UNSORTED)
+        version, rules = policy_store.load_active(self.conn)
+        self.assertEqual(version, 1)
+        self.assertEqual([rule.id for rule in rules], ["mail.external", "webhook.write"])
+        verdict = policy.evaluate(rules, policy.Request(principal="webhook", risk="write"))
+        self.assertEqual(verdict.decision, "deny")
+        self.assertEqual(verdict.rule_id, "webhook.write")
+
+    def test_per_rule_version_is_refused_rather_than_coerced(self):
+        with self.assertRaises(policy.PolicyRuleError) as raised:
+            policy.validate_document(
+                {
+                    "version": 1,
+                    "rules": [
+                        {
+                            "id": "r",
+                            "version": 2,
+                            "decision": "ask",
+                            "match": {"risk": "write"},
+                        }
+                    ],
+                }
+            )
+        self.assertIn("per-rule version 2 is not persisted", str(raised.exception))
+        with self.assertRaises(policy.PolicyRuleError):
+            policy_store.activate(
+                self.conn,
+                {
+                    "version": 1,
+                    "rules": [
+                        {
+                            "id": "r",
+                            "version": 3,
+                            "decision": "ask",
+                            "match": {"risk": "write"},
+                        }
+                    ],
+                },
+            )
+        self.assertIsNone(policy_store.active_version(self.conn))
 
     def test_document_validation_rejects_empty_match_and_regex(self):
         with self.assertRaises(policy.PolicyRuleError) as empty:

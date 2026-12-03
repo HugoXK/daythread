@@ -524,6 +524,14 @@ def validate_document(document: object) -> Tuple[int, Tuple[Rule, ...]]:
             raise PolicyRuleError(
                 "{}.match: a rule must constrain at least one dimension".format(path)
             )
+        if rule.version != 1:
+            # ``policy_rules`` has no per-rule version column yet, so a document that
+            # asks for one is refused here instead of being silently stored as 1 and
+            # then failing its own load check.
+            raise PolicyRuleError(
+                "{}.version: per-rule version {} is not persisted (only 1 is "
+                "supported)".format(path, rule.version)
+            )
         if rule.id in seen:
             raise PolicyRuleError("{}.id: duplicate rule id {!r}".format(path, rule.id))
         seen.add(rule.id)

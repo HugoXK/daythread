@@ -83,14 +83,21 @@ def load_version(conn: sqlite3.Connection, version: int) -> Tuple[str, Tuple[pol
         raise PolicyVersionError("policy version {} does not exist".format(version))
     stored = json.loads(row["document_json"])
     rules = _rules_for(conn, version)
-    # The rules table must be exactly what the stored document compiles to. If it is
-    # not, activation was not atomic and this version must not be served.
+    # The rules table must be exactly what the stored document compiles to, in the
+    # same canonical order: the table is read ORDER BY id, while a document keeps its
+    # authored order, so comparing the two tuples directly would refuse a perfectly
+    # valid document whose ids were not written in ascending order.
     _, expected_rules = policy.validate_document(stored)
-    if expected_rules != rules:
+    if _canonical(expected_rules) != _canonical(rules):
         raise PolicyVersionError(
             "policy version {} does not match its stored document".format(version)
         )
     return row["digest"], rules
+
+
+def _canonical(rules: Tuple[policy.Rule, ...]) -> Tuple[policy.Rule, ...]:
+    """Order-independent identity for a rule set: the order the table stores."""
+    return tuple(sorted(rules, key=lambda rule: rule.id))
 
 
 def _rules_for(conn: sqlite3.Connection, version: int) -> Tuple[policy.Rule, ...]:
