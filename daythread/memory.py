@@ -11,6 +11,7 @@ from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
+from . import evidence as evidence_graph
 from . import obs
 from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
 from .ledger import append_event
@@ -283,6 +284,33 @@ def add_fact(
             1.0,
         ),
     )
+    # Every fact gets evidence at creation time (#71). The snippet is the event
+    # payload this fact was born from, clipped; for a sensitive fact the readable
+    # snippet never leaves the fact table, only the hash and the source survive.
+    if sensitivity in ("secret", "health"):
+        snippet = "[redacted: sensitivity={}]".format(sensitivity)
+    else:
+        snippet = "{} = {}".format(predicate, canonical(value))
+    evidence_row = evidence_graph.add_evidence(
+        conn,
+        source=source,
+        kind="event",
+        snippet=snippet,
+        taint=taint,
+        ts=now,
+        metadata={
+            "event_id": event["id"],
+            "subject_id": subject_id,
+            "predicate": predicate,
+            "sensitivity": sensitivity,
+        },
+        commit=False,
+    )
+    evidence_graph.link(conn, fact_id, evidence_row["id"], commit=False)
+    conn.execute(
+        "UPDATE facts SET primary_evidence_id = ? WHERE id = ?",
+        (evidence_row["id"], fact_id),
+    )
     if commit:
         conn.commit()
     fact = get_fact(conn, fact_id)
@@ -456,6 +484,9 @@ def delete_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:
         "UPDATE facts SET deleted_at = ?, updated_at = ? WHERE id = ?",
         (now, now, fact_id),
     )
+    # A tombstone must not leave a readable snippet behind (#71): blank the
+    # snippets only this fact used, keep every content hash for the audit trail.
+    evidence_graph.redact_fact(conn, fact_id)
     conn.commit()
     after = get_fact(conn, fact_id)
     _append_history(conn, fact_id, event["id"], "delete", fact, after)
