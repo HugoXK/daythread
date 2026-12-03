@@ -86,6 +86,47 @@ class PolicyStoreTest(unittest.TestCase):
             },
         )
 
+    def test_v19_database_upgrades_to_v20_and_keeps_legacy_rows(self):
+        # Alpha upgrade path, not a fresh install: a v19 database already has
+        # `policy.<risk>` rows and must reach v20 without reading them differently.
+        from daythread import migrations
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "v19.sqlite")
+            try:
+                migrations.migrate(conn, target=19, snapshot=False)
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES('policy.external', 'deny')"
+                )
+                conn.commit()
+                self.assertEqual(
+                    migrations.migrate(conn, target=migrations.LATEST_VERSION, snapshot=False),
+                    migrations.LATEST_VERSION,
+                )
+                self.assertEqual(migrations.current_version(conn), 20)
+                self.assertEqual(policy.load_policy(conn)["external"], "deny")
+                tables = {
+                    row["name"]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                self.assertTrue({"policy_versions", "policy_rules"}.issubset(tables))
+                # The legacy path still decides exactly as it did at v19.
+                rules = policy.compile_legacy(policy.load_policy(conn))
+                self.assertEqual(
+                    policy.evaluate(rules, policy.Request(risk="external")).decision, "deny"
+                )
+                # Forward-only: a second run applies nothing.
+                before = conn.total_changes
+                migrations.migrate(conn, target=migrations.LATEST_VERSION, snapshot=False)
+                self.assertEqual(conn.total_changes, before)
+                self.assertEqual(
+                    conn.execute("PRAGMA integrity_check").fetchone()[0], "ok"
+                )
+            finally:
+                conn.close()
+
     def test_no_version_active_keeps_legacy_shape(self):
         self.assertIsNone(policy_store.active_version(self.conn))
         self.assertEqual(policy_store.load_active(self.conn), (None, ()))
