@@ -86,6 +86,31 @@ class SandboxProfileTest(unittest.TestCase):
         self.assertRefused({"max_processes": True}, "positive integer")
         self.assertRefused({"max_memory_mb": 1.5}, "positive integer")
 
+    def test_duplicate_json_keys_are_refused_by_name(self):
+        cases = (
+            ('{"fs_write": ["$TMP"], "fs_write": ["/"]}', "fs_write"),
+            (
+                '{"network_hosts": [], "network_hosts": ["evil.example.com"]}',
+                "network_hosts",
+            ),
+            (
+                '{"env_allow": [], "env_allow": ["AWS_SECRET_ACCESS_KEY"]}',
+                "env_allow",
+            ),
+        )
+        for raw, field in cases:
+            with self.assertRaises(ValidationError) as caught:
+                SandboxProfile.from_json(raw)
+            message = str(caught.exception)
+            self.assertIn("duplicate key", message)
+            self.assertIn(field, message)
+
+    def test_non_string_key_is_refused_by_type(self):
+        with self.assertRaises(ValidationError) as caught:
+            SandboxProfile.from_dict({1: "x"})
+        self.assertIn("field names must be strings", str(caught.exception))
+        self.assertIn("int", str(caught.exception))
+
     def test_duplicate_entries_are_collapsed(self):
         profile = SandboxProfile.from_dict(
             {"network_hosts": ["a.example.com", "a.example.com"]}

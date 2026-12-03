@@ -47,6 +47,19 @@ def _fail(message: str) -> None:
     raise ValidationError("sandbox profile: {}".format(message))
 
 
+def _unique_pairs(pairs: Any) -> Dict[str, Any]:
+    # ``json.loads`` is last-wins on a repeated key, so a manifest that declares
+    # ``"network_hosts": []`` once and repeats the key with a host would quietly
+    # turn its own deny into an allow.  Refuse the repeat by name instead: the
+    # declaration is the whole contract, so it may state each field only once.
+    seen: Dict[str, None] = {}
+    for key, _value in pairs:
+        if key in seen:
+            _fail("duplicate key {!r} must be declared once".format(key))
+        seen[key] = None
+    return dict(pairs)
+
+
 def _path(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         _fail("{} entries must be non-empty strings".format(field))
@@ -168,6 +181,14 @@ class SandboxProfile:
             data = {}
         if not isinstance(data, Mapping):
             _fail("profile must be a JSON object, got {}".format(type(data).__name__))
+        # A mapping may carry any hashable as a key; JSON always gives strings,
+        # but ``from_dict`` is public, so refuse a non-string key before the
+        # field-name check would trip over it with a bare TypeError.
+        for key in data:
+            if not isinstance(key, str):
+                _fail(
+                    "field names must be strings, got {}".format(type(key).__name__)
+                )
         unknown = sorted(set(data) - set(FIELDS))
         if unknown:
             _fail("unknown field(s): {}".format(", ".join(unknown)))
@@ -186,7 +207,11 @@ class SandboxProfile:
     @classmethod
     def from_json(cls, raw: str) -> "SandboxProfile":
         try:
-            data = json.loads(raw)
+            data = json.loads(raw, object_pairs_hook=_unique_pairs)
+        except ValidationError:
+            # A refusal raised by the hook is already phrased like the rest of
+            # this module; do not rewrap it as a JSON syntax error.
+            raise
         except (TypeError, ValueError) as exc:
             _fail("profile is not valid JSON: {}".format(exc))
         return cls.from_dict(data)
