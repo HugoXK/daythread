@@ -13,8 +13,8 @@ from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
+from . import entities, obs
 from . import evidence as evidence_graph
-from . import obs
 from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
 from .ledger import append_event
 
@@ -291,20 +291,28 @@ def add_fact(
     )
     fact_id = uuid4().hex
     now = utc_now()
+    # Resolve the subject to its entity in the same transaction as the fact
+    # (#69 slice B). Exact normalized match only: a new spelling creates a new
+    # entity that the merge slice can join later, so a fact is never silently
+    # filed under someone else's identity. ``subject_id`` stays as written.
+    entity = entities.resolve_or_create(
+        conn, subject_type, subject_id, source="write", commit=False
+    )
     conn.execute(
         """
         INSERT INTO facts(
-            id, subject_type, subject_id, predicate, object, confidence,
+            id, subject_type, subject_id, entity_id, predicate, object, confidence,
             provenance, valid_from, valid_to, superseded_by, created_by,
             deleted_at, updated_at, sensitivity, tags, metadata, score,
             last_accessed_at, supersedes, pinned, importance, archived_at,
             decay_exempt, last_decayed_at, last_decay_factor, decay_base
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
         """,
         (
             fact_id,
             subject_type,
             subject_id,
+            entity["id"],
             predicate,
             canonical(value),
             float(confidence),
