@@ -365,32 +365,25 @@ class TransactionTest(SearchTestCase):
 class ReadOnlySearchTest(SearchTestCase):
     """A handle that cannot write must still serve a search (B1-readonly)."""
 
-    def test_search_on_a_readonly_handle_returns_rows(self):
+    def test_search_on_a_readonly_handle_returns_rows_and_writes_nothing(self):
         fact = self.add(value="engineer")
+        self.conn.execute("DELETE FROM metrics")
         self.conn.commit()
         readonly = sqlite3.connect("file:{}?mode=ro".format(self.db_path), uri=True)
         readonly.row_factory = sqlite3.Row
         try:
             payload = memory.hybrid_search(readonly, "engineer", now=NOW)
+            self.assertEqual(0, readonly.total_changes, "the read-only handle was written")
         finally:
             readonly.close()
         self.assertEqual([fact["id"]], [item["id"] for item in payload["results"]])
-
-    def test_search_on_a_readonly_handle_writes_no_metric_row(self):
-        self.add(value="engineer")
-        self.conn.commit()
-        memory.hybrid_search(self.conn, "nothing-matches-this", now=NOW)
-        readonly = sqlite3.connect("file:{}?mode=ro".format(self.db_path), uri=True)
-        readonly.row_factory = sqlite3.Row
-        try:
-            memory.hybrid_search(readonly, "engineer", now=NOW)
-            memory.flush_search_metrics(self.db_path)
-            seen = readonly.execute(
+        # The rows never touched the read-only handle: the flush writes them later.
+        self.assertEqual(4, memory.flush_search_metrics(self.db_path))
+        self.assertIsNotNone(
+            self.conn.execute(
                 "SELECT value FROM metrics WHERE name = 'memory.search_ms'"
             ).fetchone()
-        finally:
-            readonly.close()
-        self.assertIsNotNone(seen)
+        )
 
 
 class SearchMetricsTest(SearchTestCase):
