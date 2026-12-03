@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 import os
 import sqlite3
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 from uuid import uuid4
 
 from .db import canonical, json_load, row_to_dict, utc_now
@@ -21,6 +23,7 @@ ANCHOR_FORMAT = "daythread.ledger.anchor.v1"
 DEFAULT_CHECKPOINT_EVERY = 256
 LEDGER_KEY_ENV = "DAYTHREAD_LEDGER_KEY"
 SIGNATURE_PREFIX = "hmac-sha256:"
+_CAPTURE = threading.local()
 
 
 def _sha256(text: str) -> str:
@@ -44,6 +47,29 @@ def _require_checkpoint_table(conn: sqlite3.Connection) -> None:
         )
 
 
+_EVENT_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def event_append_lock() -> Iterator[None]:
+    """Serialise the ``events`` chain: read last hash -> insert -> commit.
+
+    ``events`` is a single linked list with no database-level successor guard
+    (``audit`` has one, ``events`` does not), so two threads that read the same
+    last hash and then insert both forked it: four parallel ``memory.remember``
+    steps forked the chain in 17 of 20 runs.  One process-wide lock, held
+    across the caller's commit, keeps the chain linear.
+
+    ``append_event(commit=True)`` takes this lock itself.  A caller passing
+    ``commit=False`` owns the transaction, so it must hold this lock until its
+    own commit (``memory.add_fact`` and the conflict resolver do); otherwise the
+    commit lands outside the critical section and another thread can read the
+    same last hash in between.
+    """
+    with _EVENT_LOCK:
+        yield
+
+
 def append_event(
     conn: sqlite3.Connection,
     source: str,
@@ -58,46 +84,67 @@ def append_event(
     (a conflict resolution must not leave a ledger event for a rolled-back
     change); the public default is unchanged.
     """
-    ts = utc_now()
-    last = conn.execute("SELECT hash FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
-    prev_hash = last["hash"] if last else ""
-    body = {
-        "ts": ts,
-        "source": source,
-        "type": kind,
-        "payload": payload,
-        "taint": taint,
-        "prev_hash": prev_hash,
-    }
-    event_hash = _sha256(canonical(body))
-    event_id = uuid4().hex
-    conn.execute(
-        """
-        INSERT INTO events(id, ts, source, type, payload, taint, prev_hash, hash)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            event_id,
-            ts,
-            source,
-            kind,
-            canonical(payload),
-            taint,
-            prev_hash,
-            event_hash,
-        ),
-    )
-    if commit:
-        conn.commit()
-    return {
-        "id": event_id,
-        "ts": ts,
-        "source": source,
-        "type": kind,
-        "taint": taint,
-        "prev_hash": prev_hash,
-        "hash": event_hash,
-    }
+    with _EVENT_LOCK:
+        ts = utc_now()
+        last = conn.execute(
+            "SELECT hash FROM events ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = last["hash"] if last else ""
+        body = {
+            "ts": ts,
+            "source": source,
+            "type": kind,
+            "payload": payload,
+            "taint": taint,
+            "prev_hash": prev_hash,
+        }
+        event_hash = _sha256(canonical(body))
+        event_id = uuid4().hex
+        conn.execute(
+            """
+            INSERT INTO events(id, ts, source, type, payload, taint, prev_hash, hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                ts,
+                source,
+                kind,
+                canonical(payload),
+                taint,
+                prev_hash,
+                event_hash,
+            ),
+        )
+        if commit:
+            conn.commit()
+        return {
+            "id": event_id,
+            "ts": ts,
+            "source": source,
+            "type": kind,
+            "taint": taint,
+            "prev_hash": prev_hash,
+            "hash": event_hash,
+        }
+
+
+@contextlib.contextmanager
+def capture_appends() -> Iterator[List[Dict[str, Any]]]:
+    """Collect :func:`append_step` calls on this thread instead of writing them.
+
+    The parallel scheduler runs steps on worker connections, but the ledger is
+    a single hash chain: a worker must not append to it.  Each worker records
+    its events here, and the scheduler replays them on the owning connection in
+    canonical step order.  Nested captures restore the outer collector.
+    """
+    previous = getattr(_CAPTURE, "events", None)
+    events: List[Dict[str, Any]] = []
+    _CAPTURE.events = events
+    try:
+        yield events
+    finally:
+        _CAPTURE.events = previous
 
 
 def append_step(
@@ -123,6 +170,22 @@ def append_step(
     the window open rather than half-folded (``None`` disables the in-band
     checkpoint, and a database without the v19 table skips it).
     """
+    captured = getattr(_CAPTURE, "events", None)
+    if captured is not None:
+        # A worker step under the parallel scheduler: keep its order, write
+        # nothing on this connection.  The scheduler replays these events.
+        captured.append({"kind": kind, "payload": dict(payload)})
+        return {
+            "id": "",
+            "run_id": run_id,
+            "seq": -1,
+            "kind": kind,
+            "payload": payload,
+            "prev_hash": "",
+            "hash": "",
+            "created_at": "",
+            "captured": True,
+        }
     created_at = utc_now()
     last = conn.execute(
         "SELECT seq, hash FROM run_steps WHERE run_id = ? ORDER BY seq DESC LIMIT 1",

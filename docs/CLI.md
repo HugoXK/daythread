@@ -444,6 +444,37 @@ instead of committing a late result. The lease renews at `lease_ttl/3` from a
 heartbeat thread; if a renewal fails the executor stops before its next step
 with `409 lease_lost`.
 
+`runtime.max_parallel` (default 1, clamped to 1-8) runs independent steps
+concurrently: the executor starts up to that many ready steps and commits their
+ledger rows on the owning connection in topological order, with the step id
+breaking ties between steps that are ready together, so the chain is
+identical for the same plan whatever order the branches finish in. Each
+worker step uses its own connection and buffered ledger appends. Only
+file-backed databases parallelise; an in-memory database keeps the serial
+path. `runtime.failure_policy` is `fail_fast` (default: stop launching, let
+running steps finish, mark the rest skipped) or `continue` (record the failure
+and run the independent branches; steps that depend on a failed step are
+skipped). Per-step timeouts keep their documented worker-thread fallback;
+isolated tools still enforce the timeout in the sandbox subprocess.
+
+Determinism is promised for the run's own chain (`run_steps`) only: the
+global `events` chain is still appended by each worker as its step
+finishes, so in parallel mode it follows completion order, not the
+canonical order above. Those appends are serialised per process, so the
+chain stays linear instead of forking.
+
+A parallel run never returns with work in flight. A cancellation requested
+mid-run stops new launches, but the steps already running finish and commit
+their rows before the run closes as `cancelled`; a step that never started is
+recorded as `step.skipped` with reason `run cancelled`. The same holds when a
+budget exception stops the run: the steps that ran keep their `step.*` rows,
+and the run fails for the reason that stopped it rather than for a downstream
+bookkeeping symptom. The `max_steps` cap counts a step from the moment it
+launches, not only once it commits, so a wave cannot start past the cap and
+then close the run as completed. The checkpoint of a stopped parallel run
+carries `completed` and, when a step failed, `failed`; `running` maps each
+step still in flight to its fencing token and is emptied once the run stops.
+
 `dt run recover` is the manual form of the startup sweep that `dt serve`,
 `dt ui` and `dt daemon` run before accepting work. It takes over every
 `running` run whose `lease_until` has passed (or is unset), bumps the fencing
@@ -631,9 +662,20 @@ in-process tool is stopped at the cap only where the cap can be a signal: the
 runtime runs on the main thread in the CLI, and a server request runs it on a
 worker thread where a process-wide alarm is not safe, so there the timeout is
 not enforced and the step can run to its own duration. That excess is measured
-and charged against the same envelope, and the next step is refused, so at most
-one in-process step per run can exceed the cap: the bound is the cap plus that
-one step's measured excess, not a hard ceiling. The estimate comes from the
+and charged against the same envelope, and the next step is refused. The bound
+is the cap plus the measured excess of the step that crossed it, not a hard
+ceiling: serially one step can be in flight past the cap, and with
+`runtime.max_parallel > 1` up to `max_parallel` steps can be in flight when the
+cap is crossed, so the bound becomes the cap plus that many times the measured
+excess. The launch guard reserves the worst case of the already-launched steps
+for the dimensions `charge_step` bills at commit time (`tool_calls`,
+`egress_bytes`, `seconds`). `tokens` and `cost_usd` are deliberately not
+reserved: the model gateway writes them while the step is still running, so the
+guard cannot see them, and reserving an unknown tool's worst case would refuse
+a second launch that serial execution allows instead of fixing the overrun.
+Those two dimensions can therefore overshoot by the in-flight steps' actual
+spend, bounded by `max_parallel` steps in one wave; real in-flight token
+accounting is a known limitation tracked separately. The estimate comes from the
 tool's declared cost (`TOOL_ESTIMATES`) plus the model rate card; an unknown
 tool has no declared cost and is estimated high, which makes the proposal pause
 at the approval gate instead of silently overspending.

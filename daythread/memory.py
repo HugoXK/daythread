@@ -16,7 +16,7 @@ from uuid import uuid4
 from . import entities, obs
 from . import evidence as evidence_graph
 from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
-from .ledger import append_event
+from .ledger import append_event, event_append_lock
 
 SUBJECT_TYPES = ("self", "person", "project", "org", "routine", "goal")
 SENSITIVITIES = ("normal", "pii", "health", "secret")
@@ -274,105 +274,106 @@ def add_fact(
         if old["deleted_at"] or old["superseded_by"]:
             raise ValueError("cannot supersede an inactive fact: {}".format(supersedes))
 
-    event = append_event(
-        conn,
-        source=source,
-        kind="fact.added",
-        payload={
-            "subject_type": subject_type,
-            "subject_id": subject_id,
-            "predicate": predicate,
-            "value": value,
-            "sensitivity": sensitivity,
-            "supersedes": supersedes,
-        },
-        taint=taint,
-        commit=commit,
-    )
-    fact_id = uuid4().hex
-    now = utc_now()
-    # Resolve the subject to its entity in the same transaction as the fact
-    # (#69 slice B). Exact normalized match only: a new spelling creates a new
-    # entity that the merge slice can join later, so a fact is never silently
-    # filed under someone else's identity. ``subject_id`` stays as written.
-    entity = entities.resolve_or_create(
-        conn, subject_type, subject_id, source="write", commit=False
-    )
-    conn.execute(
-        """
-        INSERT INTO facts(
-            id, subject_type, subject_id, entity_id, predicate, object, confidence,
-            provenance, valid_from, valid_to, superseded_by, created_by,
-            deleted_at, updated_at, sensitivity, tags, metadata, score,
-            last_accessed_at, supersedes, pinned, importance, archived_at,
-            decay_exempt, last_decayed_at, last_decay_factor, decay_base
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
-        """,
-        (
-            fact_id,
-            subject_type,
-            subject_id,
-            entity["id"],
-            predicate,
-            canonical(value),
-            float(confidence),
-            canonical([event["id"]]),
-            valid_from or now,
-            created_by,
-            now,
-            sensitivity,
-            canonical(list(tags or [])),
-            canonical(dict(metadata or {})),
-            _score_for(1.0, None, 1.0, importance),
-            None,
-            supersedes,
-            1 if pinned else 0,
-            importance,
-            1 if decay_exempt else 0,
-            1.0,
-        ),
-    )
-    # Every fact gets evidence at creation time (#71). The snippet is the event
-    # payload this fact was born from, clipped; for a sensitive fact the readable
-    # snippet never leaves the fact table, only the hash and the source survive.
-    if sensitivity in ("secret", "health"):
-        snippet = "[redacted: sensitivity={}]".format(sensitivity)
-    else:
-        snippet = "{} = {}".format(predicate, canonical(value))
-    evidence_row = evidence_graph.add_evidence(
-        conn,
-        source=source,
-        kind="event",
-        snippet=snippet,
-        taint=taint,
-        ts=now,
-        metadata={
-            "event_id": event["id"],
-            "subject_id": subject_id,
-            "predicate": predicate,
-            "sensitivity": sensitivity,
-        },
-        commit=False,
-    )
-    evidence_graph.link(conn, fact_id, evidence_row["id"], commit=False)
-    conn.execute(
-        "UPDATE facts SET primary_evidence_id = ? WHERE id = ?",
-        (evidence_row["id"], fact_id),
-    )
-    if commit:
-        conn.commit()
-    fact = get_fact(conn, fact_id)
-
-    if old is not None:
-        conn.execute(
-            "UPDATE facts SET superseded_by = ?, valid_to = ?, updated_at = ? WHERE id = ?",
-            (fact_id, now, now, supersedes),
+    with event_append_lock():
+        event = append_event(
+            conn,
+            source=source,
+            kind="fact.added",
+            payload={
+                "subject_type": subject_type,
+                "subject_id": subject_id,
+                "predicate": predicate,
+                "value": value,
+                "sensitivity": sensitivity,
+                "supersedes": supersedes,
+            },
+            taint=taint,
+            commit=commit,
         )
-        _append_history(conn, supersedes, event["id"], "supersede", old, fact)
-    _append_history(conn, fact_id, event["id"], "add", None, fact)
-    if commit:
-        conn.commit()
-    return get_fact(conn, fact_id)
+        fact_id = uuid4().hex
+        now = utc_now()
+        # Resolve the subject to its entity in the same transaction as the fact
+        # (#69 slice B). Exact normalized match only: a new spelling creates a new
+        # entity that the merge slice can join later, so a fact is never silently
+        # filed under someone else's identity. ``subject_id`` stays as written.
+        entity = entities.resolve_or_create(
+            conn, subject_type, subject_id, source="write", commit=False
+        )
+        conn.execute(
+            """
+            INSERT INTO facts(
+                id, subject_type, subject_id, entity_id, predicate, object, confidence,
+                provenance, valid_from, valid_to, superseded_by, created_by,
+                deleted_at, updated_at, sensitivity, tags, metadata, score,
+                last_accessed_at, supersedes, pinned, importance, archived_at,
+                decay_exempt, last_decayed_at, last_decay_factor, decay_base
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
+            """,
+            (
+                fact_id,
+                subject_type,
+                subject_id,
+                entity["id"],
+                predicate,
+                canonical(value),
+                float(confidence),
+                canonical([event["id"]]),
+                valid_from or now,
+                created_by,
+                now,
+                sensitivity,
+                canonical(list(tags or [])),
+                canonical(dict(metadata or {})),
+                _score_for(1.0, None, 1.0, importance),
+                None,
+                supersedes,
+                1 if pinned else 0,
+                importance,
+                1 if decay_exempt else 0,
+                1.0,
+            ),
+        )
+        # Every fact gets evidence at creation time (#71). The snippet is the event
+        # payload this fact was born from, clipped; for a sensitive fact the readable
+        # snippet never leaves the fact table, only the hash and the source survive.
+        if sensitivity in ("secret", "health"):
+            snippet = "[redacted: sensitivity={}]".format(sensitivity)
+        else:
+            snippet = "{} = {}".format(predicate, canonical(value))
+        evidence_row = evidence_graph.add_evidence(
+            conn,
+            source=source,
+            kind="event",
+            snippet=snippet,
+            taint=taint,
+            ts=now,
+            metadata={
+                "event_id": event["id"],
+                "subject_id": subject_id,
+                "predicate": predicate,
+                "sensitivity": sensitivity,
+            },
+            commit=False,
+        )
+        evidence_graph.link(conn, fact_id, evidence_row["id"], commit=False)
+        conn.execute(
+            "UPDATE facts SET primary_evidence_id = ? WHERE id = ?",
+            (evidence_row["id"], fact_id),
+        )
+        if commit:
+            conn.commit()
+        fact = get_fact(conn, fact_id)
+
+        if old is not None:
+            conn.execute(
+                "UPDATE facts SET superseded_by = ?, valid_to = ?, updated_at = ? WHERE id = ?",
+                (fact_id, now, now, supersedes),
+            )
+            _append_history(conn, supersedes, event["id"], "supersede", old, fact)
+        _append_history(conn, fact_id, event["id"], "add", None, fact)
+        if commit:
+            conn.commit()
+        return get_fact(conn, fact_id)
 
 
 def get_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:
@@ -1529,7 +1530,7 @@ def resolve_conflict(
         )
         else "trusted"
     )
-    with transaction(conn):
+    with event_append_lock(), transaction(conn):
         event = append_event(
             conn,
             source="user",
