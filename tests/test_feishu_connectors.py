@@ -144,6 +144,25 @@ class TaskFeed:
         return json.dumps(page).encode("utf-8")
 
 
+def _paged_task_feed(pages, per_page=1, start=1795000000):
+    """A task feed with one page per entry and a next-page token on each."""
+    built = []
+    for page in range(pages):
+        items = [
+            _task(
+                "t{}".format(page * per_page + index),
+                updated_at=str(start + page * per_page + index),
+            )
+            for index in range(per_page)
+        ]
+        last = page == pages - 1
+        data = {"items": items, "has_more": not last}
+        if not last:
+            data["page_token"] = str(page + 1)
+        built.append({"data": data})
+    return TaskFeed(built)
+
+
 class FeishuConnectorTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -587,6 +606,55 @@ class FeishuConnectorTest(unittest.TestCase):
         }
         self.assertEqual(stored, {"t1", "t2", "t3"})
         self.assertEqual(run()["items"], 0)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_cap_hit_still_makes_progress(self):
+        # More pages than MAX_PAGES is a clean page-boundary stop, not a broken
+        # page: refusing to move the watermark there re-reads the same oldest
+        # slice on every sync and reports inserted=0 forever.
+        set_setting(self.conn, "connector.max_items", "2")
+        self.assertGreater(connectors.MAX_PAGES, 1)
+        feed = _paged_task_feed(connectors.MAX_PAGES + 1)
+        run = self._task_connector(feed)
+        results = [run() for _ in range(connectors.MAX_PAGES)]
+        inserted = [result["inserted"] for result in results]
+        # The first syncs store what the read prefix holds; the tail is only
+        # unreachable because of the cap, and that is reported.
+        self.assertEqual(inserted[:3], [2, 2, 1])
+        self.assertEqual(inserted[3:], [0, 0])
+        self.assertTrue(all(result["cap_hit"] for result in results))
+        self.assertEqual(
+            len(feed.requests), connectors.MAX_PAGES * len(results)
+        )
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        self.assertEqual(
+            stored,
+            {"t{}".format(index) for index in range(connectors.MAX_PAGES)},
+        )
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "{}|t{}".format(1795000000 + connectors.MAX_PAGES - 1, connectors.MAX_PAGES - 1),
+        )
+        # A provider-broken page is not a cap hit: it writes no watermark.
+        broken_feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("t1", updated_at="1795009000")],
+                        "has_more": True,
+                        "page_token": "1",
+                    }
+                },
+                {"data": ["not", "a", "mapping"]},
+            ]
+        )
+        broken = connectors.sync(
+            self.conn, "feishu.tasks", now=NOW, home=self.home, opener=broken_feed
+        )
+        self.assertFalse(broken["cap_hit"])
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_task_sync_incomplete_listing_keeps_cursor(self):

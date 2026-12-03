@@ -29,8 +29,14 @@
   the task `guid` as a tiebreak, so a second sync lists only changed tasks and a
   truncation cut inside a group of tasks sharing one stamp resumes instead of
   skipping the rest. The watermark is written after `connector.max_items`
-  truncation, only when the listing reached its last page, and never steps over
-  a task that was not stored. A provider `400` whose body says `invalid
+  truncation, only over a clean read prefix — the listing reached its last page,
+  or stopped at the `MAX_PAGES` page cap — and never steps over a task that was
+  not stored, so a feed longer than the cap keeps making progress instead of
+  re-reading the same oldest slice with `inserted=0` forever. A page cap stop is
+  reported as `cap_hit` in the sync result (and in `dt connector sync`, the
+  connector tool summary and the audit detail) so the cut is visible; a
+  malformed page or a missing next-page token still keeps the cursor where it
+  was. A provider `400` whose body says `invalid
   page_token` now raises `ProviderError` with the provider's message (redacted)
   and clears the watermark, re-listing from page 1 once inside the same sync;
   `5xx` leaves the stored cursor untouched. `dt connector reset feishu.tasks`

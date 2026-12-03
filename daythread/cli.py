@@ -2291,7 +2291,14 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
             connectors.clear_state(conn, args.id)
         result = connectors.sync(conn, args.id, home=home)
         _print_json(result) if args.as_json else print(
-            "synced {}: {} item(s), {} new".format(result["id"], result["items"], result["inserted"])
+            "synced {}: {} item(s), {} new{}".format(
+                result["id"],
+                result["items"],
+                result["inserted"],
+                " (page cap reached; the rest is listed on the next sync)"
+                if result.get("cap_hit")
+                else "",
+            )
         )
     elif args.connector_cmd == "state":
         state = connectors.get_state(conn, args.id)
