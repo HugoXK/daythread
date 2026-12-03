@@ -430,12 +430,23 @@ def check(
     conn: sqlite3.Connection,
     run: Mapping[str, Any],
     step: Mapping[str, Any],
+    reserved: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Any]:
-    """Stop before ``step`` when its worst case would exceed an envelope."""
+    """Stop before ``step`` when its worst case would exceed an envelope.
+
+    ``reserved`` is the worst case already committed by steps that are in
+    flight or whose outcome is captured but not yet replayed.  A parallel run
+    bills a step in ``charge_step`` when its ledger rows commit, not when it
+    launches, so without this every launch decision inside one wave read the
+    pre-wave total and the whole wave could pass a cap it was about to break by
+    a multiple.  Serial runs pass nothing here: their previous step is already
+    in the ledger.
+    """
     limits = envelope(conn, run)
     estimate = estimate_step(conn, step)
     spent_run = used(conn, run_id=str(run["id"]))
     spent_day = daily_totals(conn)
+    committed = dict(reserved or {})
     for scope, spent, caps in (
         ("run", spent_run, limits["run"]),
         ("day", spent_day, limits["day"]),
@@ -447,8 +458,9 @@ def check(
             if cap is None:
                 continue
             current = float(spent.get(dimension, 0.0))
-            projected = current + float(estimate.get(dimension, 0.0))
-            if current >= float(cap) or projected > float(cap):
+            in_flight = float(committed.get(dimension, 0.0))
+            projected = current + in_flight + float(estimate.get(dimension, 0.0))
+            if current + in_flight >= float(cap) or projected > float(cap):
                 raise BudgetExceededError(
                     "budget exceeded: {} {} used {:.6g}, this step estimates "
                     "{:.6g}, limit {:.6g} ({} scope)".format(
@@ -460,6 +472,7 @@ def check(
                         "scope": scope,
                         "limit": float(cap),
                         "used": current,
+                        "reserved": in_flight,
                         "estimate": float(estimate.get(dimension, 0.0)),
                     },
                 )

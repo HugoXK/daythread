@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -29,6 +30,7 @@ from .ledger import (
     LedgerProofError,
     _has_checkpoint_table,
     append_step,
+    capture_appends,
     checkpoint_run,
     get_steps,
     verify_run,
@@ -897,101 +899,122 @@ def execute_run(
             interval=max(_lease_seconds(conn) / 3.0, 0.5),
         ).start()
     try:
-        for step in steps:
-            if keeper is not None:
-                keeper.check()
-            if step["id"] in completed:
-                continue
-            if not set(step["depends_on"]).issubset(completed):
-                return _fail_run(
-                    conn,
-                    run_id,
-                    "dependency not satisfied for {}".format(step["id"]),
-                    fencing_token=fencing_token,
-                )
-            if len(completed) >= int(budget["max_steps"]):
-                return _fail_run(
-                    conn,
-                    run_id,
-                    "max_steps budget exceeded",
-                    fencing_token=fencing_token,
-                )
-            if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
-                return _fail_run(
-                    conn,
-                    run_id,
-                    "max_seconds budget exceeded",
-                    fencing_token=fencing_token,
-                )
-            try:
-                budgets.check(conn, run, step)
-            except BudgetExceededError as exc:
-                budgets.record_exceeded(conn, run, exc)
-                dimension = (exc.details or {}).get("dimension", "unknown")
-                return _fail_run(
-                    conn,
-                    run_id,
-                    "budget_exceeded:{}: {}".format(dimension, exc),
-                    fencing_token=fencing_token,
-                )
-            if get_run(conn, run_id)["state"] == "cancelled":
-                append_step(
-                    conn,
-                    run_id,
-                    "cancelled",
-                    {"reason": "between steps"},
-                    fencing_token=fencing_token,
-                )
-                _release_lease(conn, run_id, fencing_token)
-                return get_run(conn, run_id)
-            started = time.monotonic()
-            charged = True
-            try:
-                _execute_step(
-                    conn,
-                    home,
-                    run,
-                    step,
-                    single,
-                    budget,
-                    connect_factory=connect_factory,
-                    fencing_token=fencing_token,
-                )
-                _heartbeat(conn, run_id, owner, fencing_token)
-            except LeaseLostError:
-                # Lease loser: do not write to the ledger/DB and do not clear a
-                # lease now held by the new owner. Leave the run "running" for
-                # that owner to pick up.
-                charged = False
-                raise
-            except UncertainOutcomeError as exc:
-                _fail_run(
-                    conn,
-                    run_id,
-                    "{}: {}".format(type(exc).__name__, exc),
-                    fencing_token=fencing_token,
-                )
-                raise
-            except Exception as exc:  # noqa: BLE001 - record and stop the run
-                return _fail_run(
-                    conn,
-                    run_id,
-                    "{}: {}".format(type(exc).__name__, exc),
-                    fencing_token=fencing_token,
-                )
-            finally:
-                # Measured, not claimed: a step that raises or times out still
-                # spends a call, a step and its wall clock. Charging only on
-                # success let a marker-writing failure cost nothing while the
-                # documentation promised it was counted.
-                if charged:
-                    budgets.charge_step(conn, run, step, time.monotonic() - started)
-            if keeper is not None:
-                keeper.check()
-            completed.add(step["id"])
-            checkpoint["completed"] = sorted(completed)
-            _update_checkpoint(conn, run_id, checkpoint, fencing_token=fencing_token)
-
+        parallel = _max_parallel(conn)
+        pending_steps = [step for step in steps if step["id"] not in completed]
+        if parallel > 1 and db_file and len(pending_steps) > 1:
+            failure = _execute_parallel(
+                conn,
+                home,
+                run,
+                run_id,
+                steps,
+                completed,
+                checkpoint,
+                budget,
+                single,
+                connect_factory,
+                fencing_token,
+                keeper,
+                parallel,
+                _failure_policy(conn),
+            )
+            if failure is not None:
+                return failure
+        else:
+            for step in steps:
+                if keeper is not None:
+                    keeper.check()
+                if step["id"] in completed:
+                    continue
+                if not set(step["depends_on"]).issubset(completed):
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        "dependency not satisfied for {}".format(step["id"]),
+                        fencing_token=fencing_token,
+                    )
+                if len(completed) >= int(budget["max_steps"]):
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        "max_steps budget exceeded",
+                        fencing_token=fencing_token,
+                    )
+                if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        "max_seconds budget exceeded",
+                        fencing_token=fencing_token,
+                    )
+                try:
+                    budgets.check(conn, run, step)
+                except BudgetExceededError as exc:
+                    budgets.record_exceeded(conn, run, exc)
+                    dimension = (exc.details or {}).get("dimension", "unknown")
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        "budget_exceeded:{}: {}".format(dimension, exc),
+                        fencing_token=fencing_token,
+                    )
+                if get_run(conn, run_id)["state"] == "cancelled":
+                    append_step(
+                        conn,
+                        run_id,
+                        "cancelled",
+                        {"reason": "between steps"},
+                        fencing_token=fencing_token,
+                    )
+                    _release_lease(conn, run_id, fencing_token)
+                    return get_run(conn, run_id)
+                started = time.monotonic()
+                charged = True
+                try:
+                    _execute_step(
+                        conn,
+                        home,
+                        run,
+                        step,
+                        single,
+                        budget,
+                        connect_factory=connect_factory,
+                        fencing_token=fencing_token,
+                    )
+                    _heartbeat(conn, run_id, owner, fencing_token)
+                except LeaseLostError:
+                    # Lease loser: do not write to the ledger/DB and do not clear a
+                    # lease now held by the new owner. Leave the run "running" for
+                    # that owner to pick up.
+                    charged = False
+                    raise
+                except UncertainOutcomeError as exc:
+                    _fail_run(
+                        conn,
+                        run_id,
+                        "{}: {}".format(type(exc).__name__, exc),
+                        fencing_token=fencing_token,
+                    )
+                    raise
+                except Exception as exc:  # noqa: BLE001 - record and stop the run
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        "{}: {}".format(type(exc).__name__, exc),
+                        fencing_token=fencing_token,
+                    )
+                finally:
+                    # Measured, not claimed: a step that raises or times out still
+                    # spends a call, a step and its wall clock. Charging only on
+                    # success let a marker-writing failure cost nothing while the
+                    # documentation promised it was counted.
+                    if charged:
+                        budgets.charge_step(conn, run, step, time.monotonic() - started)
+                if keeper is not None:
+                    keeper.check()
+                completed.add(step["id"])
+                checkpoint["completed"] = sorted(completed)
+                _update_checkpoint(conn, run_id, checkpoint, fencing_token=fencing_token)
         if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
             return _fail_run(
                 conn,
@@ -1054,6 +1077,509 @@ def execute_run(
         if keeper is not None:
             keeper.stop()
 
+
+
+MAX_PARALLEL_CAP = 8
+FAILURE_POLICIES = ("fail_fast", "continue")
+
+
+def _warn(message: str) -> None:
+    sys.stderr.write("warning: {}\n".format(message))
+
+
+def _max_parallel(conn: sqlite3.Connection) -> int:
+    """Read ``runtime.max_parallel`` (default 1, clamped to 1..8)."""
+    raw = get_setting(conn, "runtime.max_parallel", "1")
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        _warn("runtime.max_parallel is not an integer; using 1")
+        return 1
+    if value < 1:
+        _warn("runtime.max_parallel {} is below 1; using 1".format(value))
+        return 1
+    if value > MAX_PARALLEL_CAP:
+        _warn(
+            "runtime.max_parallel {} exceeds {}; using {}".format(
+                value, MAX_PARALLEL_CAP, MAX_PARALLEL_CAP
+            )
+        )
+        return MAX_PARALLEL_CAP
+    return value
+
+
+def _failure_policy(conn: sqlite3.Connection) -> str:
+    """Read ``runtime.failure_policy`` (``fail_fast`` or ``continue``)."""
+    raw = (get_setting(conn, "runtime.failure_policy", "fail_fast") or "").strip()
+    if raw in FAILURE_POLICIES:
+        return raw
+    _warn(
+        "runtime.failure_policy {!r} is not one of {}; using fail_fast".format(
+            raw, ", ".join(FAILURE_POLICIES)
+        )
+    )
+    return "fail_fast"
+
+
+def _canonical_commit_order(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Topological commit order, the step id breaking ties.
+
+    The ledger order must be a function of the DAG and never of completion
+    order, but a flat id sort is not progressable: an id that sorts before its
+    own parent blocks the parent's replay, so the parent never completes and
+    the run fails with a dependency error that never existed.  Emitting the
+    ready set in id order keeps the order canonical and lets the executor
+    always make progress.
+    """
+    by_id = {step["id"]: step for step in steps}
+    placed: List[str] = []
+    done: set = set()
+    while len(placed) < len(by_id):
+        ready = sorted(
+            step_id
+            for step_id, step in by_id.items()
+            if step_id not in done and set(step["depends_on"]).issubset(done)
+        )
+        if not ready:  # defensive: a cycle, or a dependency outside the plan
+            ready = sorted(step_id for step_id in by_id if step_id not in done)
+        step_id = ready[0]
+        placed.append(step_id)
+        done.add(step_id)
+    return [by_id[step_id] for step_id in placed]
+
+
+def _execute_parallel(
+    conn: sqlite3.Connection,
+    home: Path,
+    run: Dict[str, Any],
+    run_id: str,
+    steps: List[Dict[str, Any]],
+    completed: set,
+    checkpoint: Dict[str, Any],
+    budget: Dict[str, Any],
+    single: bool,
+    connect_factory: Optional[Callable[[], sqlite3.Connection]],
+    fencing_token: Optional[int],
+    keeper: Optional["_LeaseKeeper"],
+    max_parallel: int,
+    failure_policy: str,
+) -> Optional[Dict[str, Any]]:
+    """Run ready-set steps concurrently and commit the ledger in canonical order.
+
+    Workers execute one step each on their own connection (``sqlite3``
+    connections are thread-affine) and *capture* the ledger appends they would
+    make; the owning connection replays those appends in canonical step-id
+    order once the step's commit turn arrives.  Completion order therefore
+    never reaches the chain: the same plan produces the same ledger order at
+    any parallelism.
+
+    Failure policy: ``fail_fast`` stops launching and lets running steps
+    finish; ``continue`` records the failure and proceeds on independent
+    branches.  Steps that depend on a failed or cancelled step are marked
+    skipped.  ``single`` is always false here (parallel needs more than one
+    pending step).
+
+    Only a file-backed database parallelises: an in-memory database has no
+    file for a worker connection to open, so ``execute_run`` keeps such a run
+    on the serial path.  Per-step timeouts keep their existing worker-thread
+    fallback (SIGALRM is process-wide, so a worker does not arm it); isolated
+    tools still enforce their timeout in the sandbox subprocess.
+    """
+    db_file = _db_file(conn)
+    if not db_file:
+        raise ValueError("parallel execution needs a file-backed database")
+    factory = connect_factory or (lambda: connect(Path(db_file)))
+    schedule = list(steps)
+    commit_order = _canonical_commit_order(steps)
+    pending = {step["id"] for step in steps if step["id"] not in completed}
+    depends_on = {step["id"]: list(step.get("depends_on") or []) for step in steps}
+    cancelled = threading.Event()
+    outcomes: Dict[str, Dict[str, Any]] = {}
+    scheduled_at: Dict[str, str] = {}
+    groups: Dict[str, int] = {}
+    failed: set = set()
+    skipped: set = set()
+    # Every step this run has ever launched, seeded from the checkpoint of the
+    # segment that stopped: ``completed`` and ``failed`` (which also covers a
+    # step with an uncertain outcome, see ``_fail_run``) plus the ids still in
+    # ``running``.  It never shrinks, unlike ``completed`` and ``running_ids``:
+    # a failed step leaves both of those after its replay, so a reservation
+    # built only from live sets emptied itself and let the next wave launch
+    # past ``max_steps`` (see ``guard``).  Seeding across segments matters just
+    # as much: ``resume_run`` re-queues every step that is not ``completed``, so
+    # seeding from ``completed`` alone handed each resume a fresh full cap and
+    # four failing steps under ``continue`` spent 4.0 against a cap of 2 after
+    # one resume.
+    launched: set = set(completed) | set(checkpoint.get("failed") or [])
+    launched |= set(checkpoint.get("running") or {})
+    failure_note: Dict[str, str] = {}
+    uncertain: Dict[str, BaseException] = {}
+    running: Dict[Any, Dict[str, Any]] = {}
+    running_ids: set = set()
+    commit_pos = 0
+    commit_seq = 0
+    wave = 0
+
+    def worker(step: Dict[str, Any]) -> Dict[str, Any]:
+        worker_conn = factory()
+        try:
+            with capture_appends() as events:
+                started_at = utc_now()
+                started = time.monotonic()
+                error: Optional[BaseException] = None
+                try:
+                    _execute_step(
+                        worker_conn,
+                        home,
+                        run,
+                        step,
+                        single,
+                        budget,
+                        connect_factory=factory,
+                        fencing_token=fencing_token,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - decision lives here
+                    error = exc
+                ended = time.monotonic()
+                ended_at = utc_now()
+        finally:
+            worker_conn.close()
+        return {
+            "events": events,
+            "error": error,
+            "started": started,
+            "ended": ended,
+            "started_at": started_at,
+            "ended_at": ended_at,
+        }
+
+    def replay(step: Dict[str, Any], outcome: Dict[str, Any]) -> None:
+        nonlocal commit_seq
+        meta = {
+            "scheduled_at": scheduled_at.get(step["id"]),
+            "started_at": outcome["started_at"],
+            "ended_at": outcome["ended_at"],
+            "parallel_group": groups.get(step["id"], 0),
+            "commit_seq": commit_seq,
+        }
+        for event in outcome["events"]:
+            payload = dict(event["payload"])
+            payload.update({key: value for key, value in meta.items() if value is not None})
+            append_step(
+                conn, run_id, event["kind"], payload, fencing_token=fencing_token
+            )
+            commit_seq += 1
+        budgets.charge_step(
+            conn, run, step, max(outcome["ended"] - outcome["started"], 0.0)
+        )
+
+    def commit_ready() -> None:
+        nonlocal commit_pos
+        while commit_pos < len(commit_order):
+            step = commit_order[commit_pos]
+            step_id = step["id"]
+            if step_id in skipped:
+                # The reason follows the step's own deps, not the policy: a
+                # step blocked by a failed dependency and a step that never
+                # launched because the run was cancelled are different audit
+                # facts even under the same policy.
+                blocked = bool(set(step["depends_on"]) & (failed | skipped))
+                append_step(
+                    conn,
+                    run_id,
+                    "step.skipped",
+                    {
+                        "step_id": step_id,
+                        "reason": "dependency failed" if blocked else "run cancelled",
+                        "fencing_token": fencing_token,
+                    },
+                    fencing_token=fencing_token,
+                )
+                commit_pos += 1
+                continue
+            if step_id in completed:
+                commit_pos += 1
+                continue
+            outcome = outcomes.pop(step_id, None)
+            if outcome is None:
+                break
+            replay(step, outcome)
+            if outcome["error"] is not None:
+                failed.add(step_id)
+                failure_note[step_id] = "{}: {}".format(
+                    type(outcome["error"]).__name__, outcome["error"]
+                )
+                if isinstance(outcome["error"], UncertainOutcomeError):
+                    uncertain[step_id] = outcome["error"]
+                checkpoint["failed"] = sorted(failed)
+            else:
+                completed.add(step_id)
+                checkpoint["completed"] = sorted(completed)
+            checkpoint["running"] = {
+                step["id"]: fencing_token for step in schedule if step["id"] in running_ids
+            }
+            _update_checkpoint(conn, run_id, checkpoint, fencing_token=fencing_token)
+            commit_pos += 1
+
+    def guard(step: Dict[str, Any]) -> Optional[str]:
+        """Return the reason that must stop launching new steps, or ``None``."""
+        # ``steps`` is the one dimension the predictive budget does not
+        # reserve (budgets.LEGACY_RUN_DIMENSIONS skips its run scope), so the
+        # guard has to reserve it here.  Counting only committed steps let a
+        # whole wave launch over the cap: the second and third step each saw
+        # ``len(completed)`` still below the limit and the run then finished
+        # "completed" with more steps than the envelope allows.  In-flight
+        # steps count against the cap exactly like serial ones.
+        #
+        # Captured-but-unreplayed outcomes count too.  The done batch removes a
+        # finished step from ``running_ids`` and parks its outcome in
+        # ``outcomes`` until ``commit_ready`` replays it, and the replay can
+        # stall behind an earlier step in commit order that has not finished.
+        # In that window the finished step is in neither ``completed`` nor
+        # ``running_ids``, so counting only those two launched one more step
+        # over the cap.
+        #
+        # A *failed* step is in none of the three live sets once it is replayed,
+        # so a reservation built from them emptied itself under
+        # ``failure_policy=continue`` and the next wave launched past the cap
+        # (four failing steps spent 4.0 against a cap of 2).  ``launched`` is
+        # monotonic on purpose: the cap counts every step that was launched and
+        # billed, whatever its outcome.
+        if len(launched) >= int(budget["max_steps"]):
+            return "max_steps budget exceeded"
+        if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
+            return "max_seconds budget exceeded"
+        # ``charge_step`` bills a parallel step when its rows replay, so every
+        # launch decision in a wave otherwise reads the pre-wave total and the
+        # whole wave can pass a cap it is about to break by a multiple (four
+        # independent steps under ``max_tool_calls=1`` all launched).  Reserve
+        # the worst case of the steps that are already launched and not yet
+        # billed.  Only the dimensions ``charge_step`` charges at commit time
+        # are reserved: tokens and cost are written by the model gateway while
+        # the step runs, so they are already in the ledger and reserving their
+        # worst case as well would make a parallel wave stricter than the same
+        # steps run serially.
+        in_flight: Dict[str, float] = {}
+        for item in schedule:
+            if item["id"] not in running_ids and item["id"] not in outcomes:
+                continue
+            estimate = budgets.estimate_step(conn, item)
+            for dimension in ("tool_calls", "egress_bytes", "seconds"):
+                in_flight[dimension] = in_flight.get(dimension, 0.0) + float(
+                    estimate.get(dimension, 0.0)
+                )
+        try:
+            budgets.check(conn, run, step, reserved=in_flight)
+        except BudgetExceededError as exc:
+            budgets.record_exceeded(conn, run, exc)
+            dimension = (exc.details or {}).get("dimension", "unknown")
+            return "budget_exceeded:{}: {}".format(dimension, exc)
+        return None
+
+    failure_reason: Optional[str] = None
+    cancel_reason: Optional[str] = None
+
+    with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+        while True:
+            if keeper is not None:
+                keeper.check()
+            commit_ready()
+            if cancel_reason is None and get_run(conn, run_id)["state"] == "cancelled":
+                # Stop launching, but keep draining: a step that is already
+                # running still produces its side effects, so its captured
+                # ledger events must reach the chain before the run closes as
+                # cancelled.  Returning here would drop them.
+                cancel_reason = "between steps"
+                cancelled.set()
+            changed = True
+            while changed:
+                changed = False
+                for step in schedule:
+                    step_id = step["id"]
+                    if (
+                        step_id in completed
+                        or step_id in skipped
+                        or step_id in outcomes
+                        or step_id in running_ids
+                    ):
+                        continue
+                    if set(step["depends_on"]) & (failed | skipped):
+                        skipped.add(step_id)
+                        # A skipped step must leave ``pending``, otherwise the
+                        # drain below reports "dependency not satisfied" and
+                        # buries the failure that actually stopped the run.
+                        pending.discard(step_id)
+                        changed = True
+            if cancelled.is_set() or failure_reason is not None:
+                for step_id in list(pending):
+                    if step_id not in running_ids:
+                        skipped.add(step_id)
+                        pending.discard(step_id)
+            if not pending and not running:
+                break
+            if failure_reason is None and not cancelled.is_set():
+                wave_started = False
+                while len(running) < max_parallel:
+                    ready = [
+                        step
+                        for step in schedule
+                        if step["id"] in pending
+                        and set(step["depends_on"]).issubset(completed)
+                    ]
+                    if not ready:
+                        break
+                    step = ready[0]
+                    reason = guard(step)
+                    if reason is not None:
+                        failure_reason = reason
+                        cancelled.set()
+                        break
+                    if not wave_started:
+                        wave += 1
+                        wave_started = True
+                    pending.discard(step["id"])
+                    launched.add(step["id"])
+                    scheduled_at[step["id"]] = utc_now()
+                    groups[step["id"]] = wave
+                    running_ids.add(step["id"])
+                    checkpoint["running"] = {
+                        item["id"]: fencing_token
+                        for item in schedule
+                        if item["id"] in running_ids
+                    }
+                    _update_checkpoint(
+                        conn, run_id, checkpoint, fencing_token=fencing_token
+                    )
+                    future = pool.submit(worker, step)
+                    running[future] = step
+            commit_ready()
+            if not running:
+                if failure_reason is not None:
+                    # The guard stopped the last launch (for example a
+                    # ``max_steps`` trip with nothing in flight).  ``pending``
+                    # still holds the step that was never launched, but its
+                    # dependency is fine: reporting "dependency not satisfied"
+                    # here would bury the budget failure that stopped the run.
+                    break
+                if pending:
+                    blocked = next(
+                        step["id"] for step in commit_order if step["id"] in pending
+                    )
+                    missing = [
+                        dep
+                        for dep in depends_on[blocked]
+                        if dep not in completed
+                    ]
+                    detail = (
+                        "dependency failed"
+                        if set(missing) & (failed | skipped)
+                        else "dependency not satisfied"
+                    )
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        "{} for {}".format(detail, blocked),
+                        completed=completed,
+                        failed=failed or None,
+                        fencing_token=fencing_token,
+                    )
+                break
+            done, _ = wait(
+                list(running), timeout=0.05, return_when=FIRST_COMPLETED
+            )
+            for future in done:
+                step = running.pop(future)
+                running_ids.discard(step["id"])
+                try:
+                    outcome = future.result()
+                except BaseException as exc:  # noqa: BLE001 - surfaced below
+                    outcome = {
+                        "events": [],
+                        "error": exc,
+                        "started": time.monotonic(),
+                        "ended": time.monotonic(),
+                        "started_at": utc_now(),
+                        "ended_at": utc_now(),
+                    }
+                if isinstance(outcome["error"], LeaseLostError):
+                    # Another owner holds the run: do not touch its ledger.
+                    raise outcome["error"]
+                outcomes[step["id"]] = outcome
+                if outcome["error"] is not None:
+                    failed.add(step["id"])
+                    if failure_policy == "fail_fast":
+                        cancelled.set()
+            commit_ready()
+
+    commit_ready()
+    if uncertain:
+        step_id = sorted(uncertain)[0]
+        uncertain_exc = uncertain[step_id]
+        _fail_run(
+            conn,
+            run_id,
+            failure_note.get(step_id, "uncertain outcome"),
+            completed=completed,
+            failed=failed,
+            fencing_token=fencing_token,
+        )
+        raise uncertain_exc
+    if failure_reason is not None:
+        return _fail_run(
+            conn,
+            run_id,
+            failure_reason,
+            completed=completed,
+            failed=failed,
+            fencing_token=fencing_token,
+        )
+    if failed:
+        step_id = sorted(failed)[0]
+        error = failure_note.get(step_id, "step failed: {}".format(step_id))
+        if cancelled.is_set() and failure_policy == "fail_fast":
+            error = "{} (fail_fast: {} step(s) not started)".format(
+                error, len(skipped)
+            )
+        return _fail_run(
+            conn,
+            run_id,
+            error,
+            completed=completed,
+            failed=failed,
+            fencing_token=fencing_token,
+        )
+    if cancel_reason is not None:
+        # The run stops here, so nothing is in flight any more: clear the
+        # checkpoint's ``running`` map instead of leaving the launch-time copy
+        # behind, and record what did complete before the cancel was observed.
+        _update_checkpoint(
+            conn,
+            run_id,
+            {"completed": sorted(completed), "running": {}},
+            fencing_token=fencing_token,
+        )
+        append_step(
+            conn,
+            run_id,
+            "cancelled",
+            {"reason": cancel_reason},
+            fencing_token=fencing_token,
+        )
+        _release_lease(conn, run_id, fencing_token)
+        return get_run(conn, run_id)
+    if len(completed) > int(budget["max_steps"]):
+        # Defensive re-check before the run is closed as completed: a resumed
+        # checkpoint can already carry more completed steps than the current
+        # envelope allows, and calling that "completed" would hide it.
+        return _fail_run(
+            conn,
+            run_id,
+            "max_steps budget exceeded",
+            completed=completed,
+            failed=failed,
+            fencing_token=fencing_token,
+        )
+    return None
 
 def _retry_delay(attempt: int, wait_hint: Optional[float]) -> float:
     """In-process retry sleep: full-jitter backoff, bounded by the hint cap.
@@ -1708,14 +2234,29 @@ def _fail_run(
     run_id: str,
     error: str,
     completed: Optional[set] = None,
+    failed: Optional[set] = None,
     fencing_token: Optional[int] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
-    if completed is not None:
+    if completed is not None or failed:
+        prior = run.get("checkpoint") or {}
+        checkpoint: Dict[str, Any] = {"running": {}}
+        if completed is not None:
+            checkpoint["completed"] = sorted(completed)
+        # A segment that stops without a failure of its own (the guard refused
+        # the next launch because the cap was already spent) must not erase the
+        # failed steps an earlier segment recorded: ``resume_run`` re-queues
+        # everything that is not ``completed``, and a launch set seeded from a
+        # checkpoint that lost ``failed`` hands the run a fresh cap again.
+        merged_failed = set(prior.get("failed") or [])
+        if failed:
+            merged_failed |= set(failed)
+        if merged_failed:
+            checkpoint["failed"] = sorted(merged_failed)
         _update_checkpoint(
             conn,
             run_id,
-            {"completed": sorted(completed)},
+            checkpoint,
             fencing_token=fencing_token,
         )
     _update_state(conn, run_id, "failed", error=error, fencing_token=fencing_token)
