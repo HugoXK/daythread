@@ -611,8 +611,21 @@ Clearing S2 needs all four:
 2. unresolved conflicts are deduplicated per `(entity_table, entity_id)` or keep
    only a hash, closing the one-row-per-write growth;
 3. `dt sync conflicts` carries no payload (or only a hash);
-4. regression: erase → peer writes again → plain cursor pull → full-database scan
-   0 hits, and still 0 after `purge_tombstones`.
+4. regression, in two halves, because they are not the same defect:
+    - **4a replay path (this PR).** erase → `forget_peer` or `pull --full` →
+      replay the peer's pre-erase bundle → full-database scan 0 hits, and still
+      0 after `purge_tombstones`. At base `d6f48da5` this reads
+      `stale 1 / 0 rows / 0 hits`; at `277d8276` it reads `conflicts 1` and one
+      hit in `sync_conflicts.payload_json` (`syncops.py:629-655`).
+    - **4b plain cursor path (pre-existing, already red at base).** erase → peer
+      writes again → ordinary cursor pull → 0 hits. The mechanism at
+      `d6f48da5` needs no reflected table: `sync_versions` keeps one
+      `last_version`/`payload_hash` per entity (`syncops.py:123-188`), the
+      erase's tombstone makes the entity v2 locally, the peer's v2 edit hits the
+      equal-version branch (`syncops.py:715-720`), and `_record_conflict`
+      (`syncops.py:585-612`) stores the payload. Condition 4 as originally
+      written was therefore never satisfiable at base; 4b gets its own card
+      after the freeze, not a line in this PR.
 
 Security re-rates to S1 and sets `security-block` if any of these appears: the
 erased value leaves the device through a bundle, a backup or the relay; the erased
