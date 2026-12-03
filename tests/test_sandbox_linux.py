@@ -1,8 +1,11 @@
+import json
+import os
 import platform
 import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -189,6 +192,197 @@ class SeccompTest(unittest.TestCase):
 
 
 @unittest.skipUnless(LINUX, "Landlock backend is Linux only")
+class AbiGateTest(unittest.TestCase):
+    """Below ABI 4 a declared no-egress profile cannot be enforced.
+
+    The backend must refuse the spawn instead of running it with an unenforced
+    promise; ABI 1-3 hosts are expected to configure the bwrap backend.
+    """
+
+    def test_validate_caps_refuses_below_abi_4(self):
+        with mock.patch.object(sandbox_linux, "landlock_abi", return_value=3):
+            with self.assertRaises(sandbox_linux.SandboxUnsupported) as caught:
+                sandbox_linux._validate_caps([], [], (), ())
+        self.assertIn("ABI 4", str(caught.exception))
+        self.assertIn("bwrap", str(caught.exception))
+
+    def test_run_confined_does_not_spawn_below_abi_4(self):
+        marker = Path(tempfile.mkdtemp()) / "spawned"
+        code = "open({!r}, 'w').write('x')".format(str(marker))
+        with mock.patch.object(sandbox_linux, "landlock_abi", return_value=1):
+            with self.assertRaises(sandbox_linux.SandboxUnsupported):
+                _run(code, _family_reads([]), [])
+        self.assertFalse(marker.exists())
+
+    def test_dimensions_report_the_refusal_below_abi_4(self):
+        with mock.patch.object(sandbox_linux, "landlock_abi", return_value=3):
+            dims = sandbox_linux.dimensions()
+        self.assertEqual(dims["fs"], "enforced")
+        self.assertIn("needs ABI 4", dims["network"])
+        self.assertIn("refused", dims["spawn"])
+        self.assertIn("unsupported", dims["hosts"])
+
+
+@unittest.skipUnless(LINUX, "Landlock backend is Linux only")
+class SeccompDenylistTest(unittest.TestCase):
+    """ptrace's siblings must be denied by number on both target arches."""
+
+    # name -> (x86_64 number, aarch64 number), from the kernel syscall tables.
+    SIBLINGS = {
+        "process_vm_readv": (310, 270),
+        "process_vm_writev": (311, 271),
+        "pidfd_open": (434, 434),
+        "pidfd_getfd": (438, 438),
+    }
+
+    def test_siblings_are_named_in_the_deny_list(self):
+        for name in self.SIBLINGS:
+            self.assertIn(name, sandbox_linux.DENIED_SYSCALLS)
+
+    def test_sibling_numbers_are_pinned_for_both_architectures(self):
+        for name, (x86_64, aarch64) in self.SIBLINGS.items():
+            self.assertEqual(
+                sandbox_linux._SYSCALL_NR["x86_64"][name], x86_64,
+                "x86_64 number for {}".format(name),
+            )
+            self.assertEqual(
+                sandbox_linux._SYSCALL_NR["aarch64"][name], aarch64,
+                "aarch64 number for {}".format(name),
+            )
+
+    def test_every_denied_name_has_a_number_on_every_architecture(self):
+        for arch, table in sandbox_linux._SYSCALL_NR.items():
+            for name in sandbox_linux.DENIED_SYSCALLS:
+                self.assertIn(name, table, "{} missing for {}".format(name, arch))
+
+    def test_emitted_filter_carries_the_sibling_numbers(self):
+        built = sandbox_linux._seccomp_filter("x86_64")
+        self.assertIsNotNone(built)
+        program, _ = built
+        numbers = [instruction.k for instruction in program]
+        for x86_64, _aarch64 in self.SIBLINGS.values():
+            self.assertIn(x86_64, numbers)
+
+
+@unittest.skipUnless(LINUX and ABI >= 4, "Landlock ABI 4+ required")
+class SetupDeadlineTest(unittest.TestCase):
+    def test_stalled_setup_helper_is_killed_and_refused(self):
+        """A helper that blocks before exec must not outlive setup_timeout."""
+        marker = Path(tempfile.mkdtemp()) / "spawned"
+        build = sandbox_linux._helper_argv
+
+        def _stalling_helper(argv, spec, report_fd):
+            built = build(argv, spec, report_fd)
+            # Index 2 is the program passed to ``python -c``: sleep before the
+            # profile is applied, i.e. exactly the setup stall this bounds.
+            built[2] = "import time\ntime.sleep(5.0)\n" + built[2]
+            return built
+
+        code = "open({!r}, 'w').write('x')".format(str(marker))
+        started = time.monotonic()
+        with mock.patch.object(sandbox_linux, "_helper_argv", _stalling_helper):
+            with self.assertRaises(sandbox_linux.SandboxUnsupported) as caught:
+                sandbox_linux.run_confined(
+                    _python(code),
+                    fs_read=_family_reads([]),
+                    timeout=30,
+                    setup_timeout=0.3,
+                )
+        elapsed = time.monotonic() - started
+        self.assertIn("did not report back", str(caught.exception))
+        # The exec never happened, so the child's first action never ran.
+        self.assertFalse(marker.exists())
+        # The setup deadline, not the 30s run timeout, ended it.
+        self.assertLess(elapsed, 4.0)
+
+
+@unittest.skipUnless(LINUX and ABI >= 4, "Landlock ABI 4+ required")
+class SetupFailureTest(unittest.TestCase):
+    def test_helper_setup_failure_is_reported_not_blamed_on_the_deadline(self):
+        marker = Path(tempfile.mkdtemp()) / "spawned"
+        build = sandbox_linux._helper_argv
+
+        def _failing_helper(argv, spec, report_fd):
+            built = build(argv, spec, report_fd)
+            built[2] = (
+                "import sys\n"
+                "sys.stderr.write({!r})\n"
+                "sys.exit({})\n"
+            ).format(
+                sandbox_linux._SETUP_FAILED + "deliberate failure\n",
+                sandbox_linux._HELPER_EXIT,
+            ) + built[2]
+            return built
+
+        code = "open({!r}, 'w').write('x')".format(str(marker))
+        with mock.patch.object(sandbox_linux, "_helper_argv", _failing_helper):
+            with self.assertRaises(sandbox_linux.SandboxUnsupported) as caught:
+                sandbox_linux.run_confined(
+                    _python(code), fs_read=_family_reads([]), timeout=30
+                )
+        self.assertIn("deliberate failure", str(caught.exception))
+        self.assertNotIn("did not report back", str(caught.exception))
+        self.assertFalse(marker.exists())
+
+
+@unittest.skipUnless(LINUX and ABI >= 4, "Landlock ABI 4+ required")
+class RunTimeoutTest(unittest.TestCase):
+    def test_timeout_is_distinct_from_unsupported_and_carries_output(self):
+        code = (
+            "import sys, time\n"
+            "sys.stdout.write('started\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(10)\n"
+        )
+        with self.assertRaises(sandbox_linux.SandboxTimeout) as caught:
+            sandbox_linux.run_confined(
+                _python(code), fs_read=_family_reads([]), timeout=0.5
+            )
+        error = caught.exception
+        self.assertEqual(error.timeout, 0.5)
+        self.assertIn("started", error.stdout)
+        self.assertNotIsInstance(error, sandbox_linux.SandboxUnsupported)
+
+
+@unittest.skipUnless(LINUX and ABI >= 4, "Landlock ABI 4+ required")
+class RunConfinedProfileTest(unittest.TestCase):
+    def test_profile_records_the_kernel_abi(self):
+        result = _run("print('ok')", _family_reads([]), [])
+        self.assertEqual(result.profile["abi"], ABI)
+        self.assertEqual(result.profile["backend"], "landlock")
+
+    def test_duplicate_ports_are_collapsed_preserving_order(self):
+        result = _run(
+            "print('ok')", _family_reads([]), [],
+            network_ports=[443, 443, 80, 443],
+        )
+        self.assertEqual(result.profile["ports"], [443, 80])
+
+    def test_env_replaces_the_child_environment(self):
+        code = (
+            "import json, os\n"
+            "print(json.dumps(dict(os.environ), sort_keys=True))\n"
+        )
+        result = sandbox_linux.run_confined(
+            _python(code),
+            fs_read=_family_reads([]),
+            timeout=30,
+            env={"DT_SANDBOX_ONLY": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        child_env = json.loads(result.stdout)
+        self.assertEqual(child_env.get("DT_SANDBOX_ONLY"), "1")
+        self.assertNotIn("HOME", child_env)
+        self.assertNotEqual(child_env, dict(os.environ))
+
+    def test_missing_executable_is_reported_as_unsupported(self):
+        with self.assertRaises(sandbox_linux.SandboxUnsupported):
+            sandbox_linux.run_confined(
+                ["/definitely/not/a/binary"], timeout=5,
+            )
+
+
+@unittest.skipUnless(LINUX, "Landlock backend is Linux only")
 class DimensionsTest(unittest.TestCase):
     def test_dimensions_match_what_the_kernel_enforces(self):
         dims = sandbox_linux.dimensions()
@@ -197,8 +391,17 @@ class DimensionsTest(unittest.TestCase):
             self.assertEqual(dims["fs"], "unsupported")
             return
         self.assertEqual(dims["fs"], "enforced")
-        self.assertEqual(dims["network"], "ports-only" if ABI >= 4 else "unsupported")
+        self.assertEqual(dims["seccomp"], "enforced (deny list)")
         self.assertIn("unsupported", dims["hosts"])
+        if ABI >= 4:
+            self.assertIn("tcp-connect", dims["network"])
+            # The promise is only about connect(); say so where it is printed.
+            self.assertIn("bind/listen", dims["network"])
+            self.assertIn("UDP", dims["network"])
+            self.assertNotIn("spawn", dims)
+        else:
+            self.assertIn("needs ABI 4", dims["network"])
+            self.assertIn("refused", dims["spawn"])
 
 
 if __name__ == "__main__":

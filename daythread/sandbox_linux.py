@@ -21,13 +21,16 @@ filter. Slice ``64e`` wires the backend into the run loop and the ledger.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import platform
+import select
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 BACKEND = "landlock"
 
@@ -119,6 +122,13 @@ DENIED_SYSCALLS: Tuple[str, ...] = (
     "swapon",
     "swapoff",
     "acct",
+    # ptrace's siblings: Landlock re-checks opens, not duplicated descriptors,
+    # so a stolen fd would sit outside the ruleset. Yama (ptrace_scope>=1) is a
+    # host policy, not part of this filter, so deny these here as well.
+    "process_vm_readv",
+    "process_vm_writev",
+    "pidfd_open",
+    "pidfd_getfd",
 )
 
 # Syscall numbers are literal data, transcribed from the kernel headers:
@@ -153,6 +163,10 @@ _SYSCALL_NR = {
         "swapon": 167,
         "swapoff": 168,
         "acct": 163,
+        "process_vm_readv": 310,
+        "process_vm_writev": 311,
+        "pidfd_open": 434,
+        "pidfd_getfd": 438,
     },
     "aarch64": {
         "ptrace": 117,
@@ -179,12 +193,32 @@ _SYSCALL_NR = {
         "swapon": 224,
         "swapoff": 225,
         "acct": 89,
+        "process_vm_readv": 270,
+        "process_vm_writev": 271,
+        "pidfd_open": 434,
+        "pidfd_getfd": 438,
     },
 }
 
 
 class SandboxUnsupported(RuntimeError):
     """The declared capability cannot be enforced on this kernel."""
+
+
+class SandboxTimeout(RuntimeError):
+    """A sandboxed command outlived its deadline.
+
+    Kept separate from :class:`SandboxUnsupported`: a slow tool is not an
+    unenforceable capability, and the output it did produce is attached for the
+    caller to record.
+    """
+
+    def __init__(self, message: str, *, timeout: Optional[float] = None,
+                 stdout: str = "", stderr: str = "") -> None:
+        super().__init__(message)
+        self.timeout = timeout
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 class _RulesetAttr(ctypes.Structure):
@@ -359,13 +393,20 @@ def _validate_caps(
             "a host allowlist needs a network namespace; declare ports instead "
             "(hosts requested: {})".format(", ".join(sorted(hosts)))
         )
-    ports = [int(port) for port in network_ports]
+    ports = list(dict.fromkeys(int(port) for port in network_ports))
     for port in ports:
         if not 0 < port < 65536:
             raise ValueError("network port out of range: {}".format(port))
-    if ports and abi < 4:
+    # Below ABI 4 this backend can neither deny egress nor allow the declared
+    # ports: Landlock network rules start at ABI 4. A manifest that declares no
+    # ports means "no egress", which is the stricter promise, so an unenforced
+    # run would be a silent downgrade. Refuse the spawn instead and let the
+    # configured bwrap backend handle the host.
+    if abi < 4:
         raise SandboxUnsupported(
-            "TCP egress rules need Landlock ABI 4 (kernel has {})".format(abi)
+            "the landlock backend needs Landlock ABI 4: on ABI {} a declared "
+            "no-egress profile (or its ports) cannot be enforced, so the run is "
+            "refused; configure the bwrap backend on this kernel".format(abi)
         )
     read_paths = [_check_path(path, "fs_read") for path in fs_read]
     write_paths = [_check_path(path, "fs_write") for path in fs_write]
@@ -436,7 +477,9 @@ def confine(
     )
     abi = landlock_abi()
     handled_fs = _fs_mask_for_abi(abi)
-    handled_net = _NET_CONNECT_TCP if abi >= 4 else 0
+    # _validate_caps refuses ABI < 4, so a network ruleset is always available
+    # here; keeping the flag explicit documents why.
+    handled_net = _NET_CONNECT_TCP
     attr = _RulesetAttr(handled_fs, handled_net, 0)
     fd = _LIBC.syscall(
         ctypes.c_long(_SYS_LANDLOCK_CREATE_RULESET),
@@ -490,11 +533,23 @@ def dimensions() -> Dict[str, str]:
     if abi < 1:
         return {"backend": BACKEND, "fs": "unsupported", "network": "unsupported",
                 "hosts": "unsupported", "seccomp": "unsupported"}
+    if abi < 4:
+        # fs rules would work, but a manifest's no-egress promise would not, so
+        # this backend refuses every spawn here. Say exactly that.
+        return {
+            "backend": BACKEND,
+            "abi": "v{}".format(abi),
+            "fs": "enforced",
+            "network": "unsupported (spawn refused, needs ABI 4)",
+            "hosts": "unsupported (spawn refused)",
+            "seccomp": "enforced (deny list)",
+            "spawn": "refused: no-egress cannot be enforced below Landlock ABI 4",
+        }
     return {
         "backend": BACKEND,
         "abi": "v{}".format(abi),
         "fs": "enforced",
-        "network": "ports-only" if abi >= 4 else "unsupported",
+        "network": "tcp-connect ports-only (bind/listen and UDP are not restricted)",
         "hosts": "unsupported (spawn refused)",
         "seccomp": "enforced (deny list)",
     }
@@ -525,6 +580,60 @@ class ConfinedRun:
         )
 
 
+# The confinement step runs in a helper *process*, not in ``preexec_fn``: a
+# preexec_fn that blocks (a hung mount, a slow path lookup) blocks Popen itself
+# while it waits on the child's error pipe, so no deadline on the parent side
+# can bound it, and ``subprocess`` already documents preexec_fn as unsafe when
+# the parent is threaded. The helper applies the profile, reports how long setup
+# took over a pipe, and only then execs the target; the parent can kill and
+# refuse it like any other child.
+_SETUP_FAILED = "daythread-sandbox: setup failed: "
+_EXEC_FAILED = "daythread-sandbox: exec failed: "
+_HELPER_EXIT = 125
+
+_HELPER_SOURCE = (
+    "import json, os, struct, sys, time\n"
+    "root, spec_json, report_fd = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "argv = sys.argv[4:]\n"
+    "sys.path.insert(0, root)\n"
+    "from daythread import sandbox_linux\n"
+    "spec = json.loads(spec_json)\n"
+    "started = time.monotonic()\n"
+    "try:\n"
+    "    sandbox_linux.confine(\n"
+    "        spec['read'], spec['write'],\n"
+    "        network_ports=spec['ports'], seccomp=spec['seccomp'])\n"
+    "except BaseException as exc:\n"
+    "    sys.stderr.write('%s%s\\n' % ('" + _SETUP_FAILED + "', exc))\n"
+    "    sys.stderr.flush()\n"
+    "    sys.exit(" + str(_HELPER_EXIT) + ")\n"
+    "os.write(int(report_fd), struct.pack('!d', (time.monotonic() - started) * 1000.0))\n"
+    "os.close(int(report_fd))\n"
+    "try:\n"
+    "    os.execvpe(argv[0], argv, os.environ)\n"
+    "except OSError as exc:\n"
+    "    sys.stderr.write('%s%s\\n' % ('" + _EXEC_FAILED + "', exc))\n"
+    "    sys.stderr.flush()\n"
+    "    sys.exit(" + str(_HELPER_EXIT) + ")\n"
+)
+
+
+def _package_root() -> str:
+    """Import root for the helper, so it needs no PYTHONPATH change."""
+    return str(Path(__file__).resolve().parent.parent)
+
+
+def _helper_argv(argv: Sequence[str], spec: str, report_fd: int) -> List[str]:
+    return [
+        sys.executable,
+        "-c",
+        _HELPER_SOURCE,
+        _package_root(),
+        spec,
+        str(report_fd),
+    ] + list(argv)
+
+
 def run_confined(
     argv: Sequence[str],
     *,
@@ -534,63 +643,107 @@ def run_confined(
     network_hosts: Sequence[str] = (),
     seccomp: bool = True,
     timeout: Optional[float] = 30.0,
+    setup_timeout: Optional[float] = 30.0,
     cwd: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> ConfinedRun:
-    """Run ``argv`` under the capability set; setup failure means no spawn."""
+    """Run ``argv`` under the capability set; setup failure means no spawn.
+
+    ``env`` replaces the child environment when given: without it the child
+    inherits the parent's, so a caller that injects secrets only through a list
+    must pass that list here. Confinement runs in a helper process that reports
+    its timing, so ``setup_timeout`` bounds setup itself; the target is exec'd
+    only after the profile is applied, and a helper that never reports back is
+    killed instead of kept waiting on ``timeout``.
+    """
     # Validate and resolve in the parent so a rejected profile never forks.
     read_paths, write_paths, ports = _validate_caps(
         fs_read, fs_write, network_ports, network_hosts
     )
+    if not argv:
+        raise SandboxUnsupported("sandboxed command is empty")
     profile = {
         "backend": BACKEND,
+        "abi": landlock_abi(),
         "read": [str(path) for path in read_paths],
         "write": [str(path) for path in write_paths],
         "ports": list(ports),
         "seccomp": bool(seccomp),
     }
+    spec = json.dumps(
+        {
+            "read": profile["read"],
+            "write": profile["write"],
+            "ports": profile["ports"],
+            "seccomp": profile["seccomp"],
+        }
+    )
     read_fd, write_fd = os.pipe()
-
-    def _preexec() -> None:  # pragma: no cover - runs in the forked child
-        os.close(read_fd)
-        started = time.monotonic()
-        confine(
-            read_paths,
-            write_paths,
-            network_ports=ports,
-            seccomp=seccomp,
-        )
-        elapsed = (time.monotonic() - started) * 1000.0
-        os.write(write_fd, struct.pack("!d", elapsed))
-        os.close(write_fd)
-
     try:
         process = subprocess.Popen(
-            list(argv),
+            _helper_argv(argv, spec, write_fd),
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             pass_fds=(write_fd,),
-            preexec_fn=_preexec,
+            env=dict(env) if env is not None else None,
         )
-    except subprocess.SubprocessError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         os.close(read_fd)
         os.close(write_fd)
         raise SandboxUnsupported("sandbox setup failed: {}".format(exc)) from exc
     os.close(write_fd)
+    # Bound the set-up read: the helper runs before exec, so a helper that
+    # blocks in confine() would otherwise hold the parent with no deadline.
+    payload = b""
+    limit = setup_timeout if setup_timeout is not None else 30.0
+    deadline = time.monotonic() + limit
     try:
-        payload = os.read(read_fd, 8)
+        while len(payload) < 8:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([read_fd], [], [], remaining)
+            if not ready:
+                break
+            chunk = os.read(read_fd, 8 - len(payload))
+            if not chunk:
+                break
+            payload += chunk
     finally:
         os.close(read_fd)
     if len(payload) != 8:
-        raise SandboxUnsupported("sandbox setup did not report back; refusing the run")
+        process.kill()
+        _stdout, stderr = process.communicate()
+        detail = (stderr or "").strip()
+        if detail:
+            # The helper reported an error (or died) instead of timing out: say
+            # what it said rather than blaming the deadline.
+            if _SETUP_FAILED in detail:
+                detail = detail.split(_SETUP_FAILED, 1)[1].strip()
+            raise SandboxUnsupported("sandbox setup failed: {}".format(detail))
+        raise SandboxUnsupported(
+            "sandbox setup did not report back within {}s; refused the run".format(limit)
+        )
     setup_ms = struct.unpack("!d", payload)[0]
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         process.kill()
         stdout, stderr = process.communicate()
+        raise SandboxTimeout(
+            "sandboxed command timed out after {}s".format(timeout),
+            timeout=timeout,
+            stdout=stdout or "",
+            stderr=stderr or "",
+        )
+    if process.returncode == _HELPER_EXIT and _EXEC_FAILED in (stderr or ""):
+        # The profile was applied but the target could not be exec'd; that is a
+        # setup failure, not a tool exit, so report it as unsupported.
         raise SandboxUnsupported(
-            "sandboxed command timed out after {}s".format(timeout)
+            "sandbox setup failed: {}".format(
+                stderr.split(_EXEC_FAILED, 1)[1].strip()
+            )
         )
     return ConfinedRun(list(argv), process.returncode, stdout, stderr, setup_ms, profile)
