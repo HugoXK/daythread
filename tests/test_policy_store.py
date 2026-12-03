@@ -59,6 +59,7 @@ DOC_V2 = {
 
 class PolicyStoreTest(unittest.TestCase):
     def setUp(self):
+        policy_store.clear_cache()
         self.tmp = tempfile.TemporaryDirectory()
         self.conn = connect(Path(self.tmp.name) / "db.sqlite")
         init_db(self.conn)
@@ -66,6 +67,7 @@ class PolicyStoreTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
         self.tmp.cleanup()
+        policy_store.clear_cache()
 
     def _events(self, kind):
         return self.conn.execute(
@@ -335,3 +337,147 @@ class PolicyStoreTest(unittest.TestCase):
             cli._lint_policy_document(
                 {"version": 1, "rules": [{"id": "all", "decision": "allow"}]}
             )
+
+    def test_rollback_reactivates_previous_version_from_stored_bytes(self):
+        policy_store.activate(self.conn, DOC)
+        first_bytes = self.conn.execute(
+            "SELECT document_json FROM policy_versions WHERE version = 1"
+        ).fetchone()["document_json"]
+        policy_store.activate(self.conn, DOC_V2)
+        result = policy_store.rollback(self.conn, created_by="test")
+        self.assertEqual(result["previous_version"], 2)
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(policy_store.active_version(self.conn), 1)
+        # Byte-for-byte: rollback restores the stored document, not a new dump.
+        after_bytes = self.conn.execute(
+            "SELECT document_json FROM policy_versions WHERE version = 1"
+        ).fetchone()["document_json"]
+        self.assertEqual(after_bytes, first_bytes)
+        version, rules = policy_store.load_active(self.conn)
+        self.assertEqual(version, 1)
+        self.assertEqual([rule.id for rule in rules], ["mail.external", "webhook.write"])
+
+    def test_rollback_writes_audit_event_inside_the_transaction(self):
+        policy_store.activate(self.conn, DOC)
+        policy_store.activate(self.conn, DOC_V2)
+        policy_store.rollback(self.conn, created_by="test")
+        events = self._events("policy.rollback")
+        self.assertEqual(len(events), 1)
+        payload = json.loads(events[0]["payload"])
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["previous_version"], 2)
+        self.assertEqual(payload["digest"], policy_store.document_digest(DOC))
+        self.assertEqual(payload["rule_count"], 2)
+        self.assertEqual(payload["created_by"], "test")
+
+    def test_rollback_to_an_explicit_older_version(self):
+        policy_store.activate(self.conn, DOC)
+        policy_store.activate(self.conn, DOC_V2)
+        result = policy_store.rollback(self.conn, version=1)
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(policy_store.active_version(self.conn), 1)
+
+    def test_rollback_without_a_previous_version_is_refused(self):
+        policy_store.activate(self.conn, DOC)
+        with self.assertRaises(policy_store.PolicyVersionError):
+            policy_store.rollback(self.conn)
+        self.assertEqual(policy_store.active_version(self.conn), 1)
+        self.assertEqual(self._events("policy.rollback"), [])
+
+    def test_rollback_to_an_already_active_version_is_refused(self):
+        policy_store.activate(self.conn, DOC)
+        with self.assertRaises(policy_store.PolicyVersionError):
+            policy_store.rollback(self.conn, version=1)
+
+    def test_rollback_refuses_a_version_that_disagrees_with_its_document(self):
+        policy_store.activate(self.conn, DOC)
+        policy_store.activate(self.conn, DOC_V2)
+        self.conn.execute("DELETE FROM policy_rules WHERE version = 1 AND id = 'webhook.write'")
+        self.conn.commit()
+        with self.assertRaises(policy_store.PolicyVersionError):
+            policy_store.rollback(self.conn)
+        self.assertEqual(policy_store.active_version(self.conn), 2)
+        self.assertEqual(self._events("policy.rollback"), [])
+
+    def test_failed_rollback_leaves_the_current_version_active(self):
+        policy_store.activate(self.conn, DOC)
+        policy_store.activate(self.conn, DOC_V2)
+        original = policy_store.ledger.append_event
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("crash before commit")
+
+        policy_store.ledger.append_event = explode
+        try:
+            with self.assertRaises(RuntimeError):
+                policy_store.rollback(self.conn)
+        finally:
+            policy_store.ledger.append_event = original
+        self.assertEqual(policy_store.active_version(self.conn), 2)
+        self.assertEqual(
+            [rule.id for rule in policy_store.load_active(self.conn)[1]], ["webhook.write"]
+        )
+
+    def test_cache_never_serves_a_different_active_version(self):
+        policy_store.activate(self.conn, DOC)
+        self.assertEqual(policy_store.load_active(self.conn)[0], 1)  # populate the cache
+        policy_store.activate(self.conn, DOC_V2)
+        # Switch behind the API's back, as another process would: the cache entry for
+        # version 1 must not be served for the now-current version 2.
+        self.conn.execute(
+            "UPDATE settings SET value = '1' WHERE key = ?", (policy_store.ACTIVE_VERSION_KEY,)
+        )
+        self.conn.commit()
+        version, rules = policy_store.load_active(self.conn)
+        self.assertEqual(version, 1)
+        self.assertEqual([rule.id for rule in rules], ["mail.external", "webhook.write"])
+        self.conn.execute(
+            "UPDATE settings SET value = '2' WHERE key = ?", (policy_store.ACTIVE_VERSION_KEY,)
+        )
+        self.conn.commit()
+        version, rules = policy_store.load_active(self.conn)
+        self.assertEqual(version, 2)
+        self.assertEqual([rule.id for rule in rules], ["webhook.write"])
+
+    def test_rollback_invalidates_the_cache(self):
+        policy_store.activate(self.conn, DOC)
+        policy_store.activate(self.conn, DOC_V2)
+        self.assertEqual(policy_store.load_active(self.conn)[0], 2)
+        policy_store.rollback(self.conn)
+        self.assertEqual(policy_store.load_active(self.conn)[0], 1)
+
+    def test_cache_is_scoped_to_one_database(self):
+        policy_store.activate(self.conn, DOC)
+        self.assertEqual(policy_store.load_active(self.conn)[0], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            other = connect(Path(tmp) / "other.sqlite")
+            try:
+                init_db(other)
+                policy_store.activate(other, DOC_V2)
+                version, rules = policy_store.load_active(other)
+                self.assertEqual(version, 1)
+                self.assertEqual([rule.id for rule in rules], ["webhook.write"])
+            finally:
+                other.close()
+        version, rules = policy_store.load_active(self.conn)
+        self.assertEqual(version, 1)
+        self.assertEqual([rule.id for rule in rules], ["mail.external", "webhook.write"])
+
+    def test_unreadable_active_version_raises_instead_of_falling_back(self):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+            (policy_store.ACTIVE_VERSION_KEY, "not-a-number"),
+        )
+        self.conn.commit()
+        with self.assertRaises(policy_store.PolicyVersionError):
+            policy_store.load_active(self.conn)
+
+    def test_active_version_pointing_at_a_missing_version_raises(self):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+            (policy_store.ACTIVE_VERSION_KEY, "99"),
+        )
+        self.conn.commit()
+        with self.assertRaises(policy_store.PolicyVersionError):
+            policy_store.load_active(self.conn)
+
