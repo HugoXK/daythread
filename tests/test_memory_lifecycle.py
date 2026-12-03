@@ -401,7 +401,7 @@ class MemoryLifecycleMigrationTest(unittest.TestCase):
                     migrations.migrate(
                         conn, target=migrations.LATEST_VERSION, snapshot=False
                     ),
-                    20,
+                    migrations.LATEST_VERSION,
                 )
                 columns = {
                     row["name"]

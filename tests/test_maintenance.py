@@ -96,8 +96,10 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM events WHERE id='evt-old'").fetchone()[0], 0
         )
+        # Audit retention is gated on export/anchoring: pruning an unchained
+        # row would leave a seq gap and break `dt audit --verify`.
         self.assertEqual(
-            self.conn.execute("SELECT COUNT(*) FROM audit WHERE id='audit-old'").fetchone()[0], 0
+            self.conn.execute("SELECT COUNT(*) FROM audit WHERE id='audit-old'").fetchone()[0], 1
         )
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM messages WHERE id='msg-old'").fetchone()[0], 0
