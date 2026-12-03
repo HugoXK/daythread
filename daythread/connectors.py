@@ -1649,9 +1649,6 @@ def sync(
         stamp = item.pop("_feishu_task_ts", None)
         if stamp is not None and (newest is None or stamp[0] > newest[0]):
             newest = stamp
-    if newest is not None:
-        _store_task_cursor(state, newest[1])
-    save_state(conn, connector_id, state)
     inserted = 0
     for item in items:
         kind = item["kind"]
@@ -1728,6 +1725,11 @@ def sync(
             )
             if inserted_task.rowcount:
                 syncops.record_row(conn, "tasks", item_id, "add")
+    if newest is not None:
+        _store_task_cursor(state, newest[1])
+    # Cursor and rows commit together: a watermark that moved past a row whose
+    # insert failed would skip that task forever.
+    save_state(conn, connector_id, state)
     conn.execute(
         "UPDATE connectors SET last_sync = ?, error = NULL WHERE id = ?",
         (utc_now(), connector_id),
