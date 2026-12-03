@@ -438,12 +438,18 @@ def _make_handler(
                     "yes",
                 )
                 if q:
-                    return 200, memory.search_facts(
+                    explain = query.get("explain", ["0"])[0] in ("1", "true", "yes")
+                    payload = memory.hybrid_search(
                         conn,
                         q,
+                        limit=limit,
                         include_sensitive=include_sensitive,
                         include_archived=include_archived,
+                        explain=explain,
                     )
+                    if explain:
+                        return 200, payload
+                    return 200, payload["results"]
                 return 200, memory.list_facts(
                     conn,
                     subject_type=query.get("type", [None])[0],

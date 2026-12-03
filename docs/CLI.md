@@ -331,6 +331,50 @@ approval-flow wiring is `#54` slice c.
 
 Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
 
+### Fact search ranking
+
+`dt fact search "<query>"` runs a deterministic hybrid ranker. The query is
+split into lexical terms (double quotes keep a phrase, and a `field:value`
+written inside the quotes stays a term rather than a filter) and `subject:`,
+`predicate:`, `tag:` filters; filters restrict every candidate list, and a
+repeated field is an AND. Candidates come from FTS5, from the structured filter
+list, and — only when they are already candidates — from recent facts, which
+break near-ties without inventing matches. The lists are fused with weighted
+reciprocal rank fusion (`k=60`, source weights lexical 1.0, filter 0.9, recent
+0.3), then each fact scores
+`0.55*rrf + 0.15*confidence + 0.15*recency + 0.10*access + 0.05*provenance`
+with every component bounded to `0..1` (recency and last-access use the
+`memory.half_life_days` exponential; access is half last-access freshness and
+half the bounded `decay_base` boost). Ordering is total: final score, then
+confidence, then `updated_at`, then fact id, so one query on one home always
+returns the same order. A per-subject cap (default 2,
+`memory.search_subject_cap`, clamped to `1..10`) keeps one project from filling
+the page. `--explain` prints candidate sources, component scores, the final
+score and the include/exclude reason for every candidate, and
+`--explain --json` returns the same payload (`format: daythread.fact_search.v1`);
+`GET /v1/facts?q=...&explain=1` serves it over HTTP. `--limit` defaults to 20.
+
+Sensitivity is filtered at the storage boundary before ranking, never after, so
+`secret`/`health` rows are absent from candidates, results and explain output
+unless `--include-sensitive` is passed. When the `facts_fts` table is missing
+the LIKE path runs instead and the payload is marked `degraded` with
+`fts_unavailable`; when FTS5 answers nothing while a substring exists the LIKE
+path answers and the payload is marked `degraded` with `fts_no_match`. A query
+with no hit anywhere is a normal empty result, not a degraded one. A corrupt
+candidate row is skipped and counted in `skipped_corrupt`; one bad row never
+fails the query. Search metrics are `memory.search_ms`,
+`memory.search_candidates`, `memory.search_degraded` and
+`memory.search_explain_ms`; `memory.search_explain_ms` is `0.0` unless
+`--explain` (or `explain=1`) asked for the payload. A search is a read path: a
+standalone search buffers its metrics and a later flush writes them on a
+separate connection, so the search itself never commits and also works on a
+read-only database handle; inside a caller's open transaction the rows join
+that transaction and roll back with it. The metric write is best-effort: if the
+database is read-only, locked, or already gone, the rows are dropped rather
+than failing the search.
+`scripts/evaluate_retrieval.py` measures nDCG@10, MRR and p95 on a throwaway
+home. Ranking itself stores nothing about the query.
+
 `score = base * 0.5^(age_days / half_life) * importance`, anchored on the later
 of `updated_at` and the last explicit access. Pinned, `decay_exempt` and archived
 facts keep their score. `memory.half_life_days` defaults to 30;
