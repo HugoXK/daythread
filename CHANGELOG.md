@@ -22,6 +22,15 @@
   parent directory — between two declared roots or between two subdirectories
   of one root — is refused `EXDEV`, because granting `_FS_REFER` would let a
   move land outside the profile and is documented as a residual.
+- Feishu/Lark task sync gets a durable watermark and recovers from an expired
+  page token (#131). `task_sync_token` stores the newest `updated_at`
+  (`completed_at`, then `created_at` as fallbacks) among the tasks actually
+  stored, so a second sync lists only changed tasks; the watermark is written
+  after `connector.max_items` truncation and never steps over a task that was
+  not stored. A provider `400` whose body says `invalid page_token` now raises
+  `ProviderError` with the provider's message (redacted) and clears the
+  watermark, re-listing from page 1 once inside the same sync; `5xx` leaves
+  the stored cursor untouched. `dt connector reset feishu` still drops it.
 - Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
   run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
   fails on new as well as stale entries; the checker lives in the `dev` extra

@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 
 from daythread import connectors, crypto, oauth
 from daythread.db import connect, init_db, set_setting
-from daythread.errors import ProviderError
+from daythread.errors import ProviderError, ValidationError
 
 NOW = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
 
@@ -21,7 +22,7 @@ def _event(event_id, summary="Event"):
     }
 
 
-def _task(guid, summary="Task", status=None, completed_at=None):
+def _task(guid, summary="Task", status=None, completed_at=None, **stamps):
     task = {
         "guid": guid,
         "summary": summary,
@@ -30,6 +31,7 @@ def _task(guid, summary="Task", status=None, completed_at=None):
     }
     if status:
         task["status"] = status
+    task.update(stamps)
     return task
 
 
@@ -109,6 +111,36 @@ class PaginatedFeishuOpener:
             page = self.task_pages[index]
             return json.dumps(page).encode("utf-8")
         return json.dumps({}).encode("utf-8")
+
+
+class TaskFeed:
+    """A Feishu task listing that can fail on a page and echo the token back."""
+
+    def __init__(self, pages, error=None, error_page=0, fail_once=False):
+        self.pages = list(pages)
+        self.requests = []
+        self.error = error
+        self.error_page = error_page
+        self.fail_once = fail_once
+        self._failed = False
+
+    def __call__(self, request):
+        self.requests.append(request)
+        url = request.full_url
+        index = 0
+        if "page_token=" in url:
+            token = url.split("page_token=")[1].split("&")[0]
+            index = int("".join(ch for ch in token if ch.isdigit()) or 0)
+        if self.error is not None and index >= self.error_page:
+            if not self.fail_once or not self._failed:
+                self._failed = True
+                status, body = self.error
+                raise urllib.error.HTTPError(
+                    url, status, "provider error", {},
+                    io.BytesIO(json.dumps(body).encode("utf-8")),
+                )
+        page = self.pages[min(index, len(self.pages) - 1)]
+        return json.dumps(page).encode("utf-8")
 
 
 class FeishuConnectorTest(unittest.TestCase):
@@ -371,6 +403,271 @@ class FeishuConnectorTest(unittest.TestCase):
         self.assertEqual(result["inserted"], 1)
         row = self.conn.execute("SELECT * FROM tasks").fetchone()
         self.assertEqual(row["title"], "Ship it")
+
+    def _task_connector(self, opener):
+        self.conn.execute(
+            "INSERT INTO connectors(id, version, status, scopes, connected_at) VALUES('feishu.tasks', '1.0.0', 'connected', '[]', '2026-01-01')"
+        )
+        self.conn.commit()
+        oauth.TokenStore(self.conn, self.home).save(
+            "feishu.tasks",
+            {
+                "access_token": "x",
+                "refresh_token": "r",
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "scope": "task:task:read task:task:write",
+            },
+        )
+
+        def run():
+            return connectors.sync(
+                self.conn, "feishu.tasks", now=NOW, home=self.home, opener=opener
+            )
+
+        return run
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_writes_durable_cursor(self):
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [
+                            _task("t1", updated_at="1795000000"),
+                            _task("t2", updated_at="1795003600"),
+                        ],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        run()
+        state = connectors.get_state(self.conn, "feishu.tasks")
+        self.assertEqual(state["task_sync_token"], "1795003600")
+        connectors.save_state(self.conn, "feishu.tasks", state)
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795003600",
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_skips_unchanged_and_emits_new(self):
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [
+                            _task("t1", updated_at="1795000000"),
+                            _task("t2", updated_at="1795003600"),
+                        ],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        self.assertEqual(run()["items"], 2)
+        second = run()
+        self.assertEqual(second["items"], 0)
+        self.assertEqual(second["inserted"], 0)
+        feed.pages = [
+            {
+                "data": {
+                    "items": [
+                        _task("t1", updated_at="1795000000"),
+                        _task("t2", updated_at="1795003600"),
+                        _task("t3", updated_at="1795007200"),
+                    ],
+                    "has_more": False,
+                }
+            }
+        ]
+        self.assertEqual(run()["items"], 1)
+        stored = [
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks ORDER BY external_id")
+        ]
+        self.assertEqual(stored, ["t1", "t2", "t3"])
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_cursor_never_skips_truncated_items(self):
+        set_setting(self.conn, "connector.max_items", "1")
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [
+                            _task("t1", updated_at="1795003600"),
+                            _task("t2", updated_at="1795000000"),
+                        ],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        self.assertEqual(run()["items"], 1)
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795000000",
+        )
+        self.assertEqual(run()["items"], 1)
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        self.assertEqual(stored, {"t1", "t2"})
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795003600",
+        )
+
+    def test_feishu_cursor_expired_detects_invalid_page_token(self):
+        expired = ProviderError(
+            "connector HTTP 400: invalid page_token (code 99991400)"
+        )
+        expired.provider_status = 400
+        self.assertTrue(connectors._feishu_cursor_expired(expired))
+        self.assertTrue(connectors._feishu_cursor_expired(ProviderError("connector HTTP 410")))
+        self.assertTrue(
+            connectors._feishu_cursor_expired(ProviderError("invalid sync token"))
+        )
+        server = ProviderError("connector HTTP 500: invalid page_token")
+        server.provider_status = 500
+        self.assertFalse(connectors._feishu_cursor_expired(server))
+        self.assertFalse(
+            connectors._feishu_cursor_expired(ProviderError("connector request failed: boom"))
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_restarts_on_invalid_page_token(self):
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("t1", updated_at="1795003600")],
+                        "has_more": True,
+                        "page_token": "p1",
+                    }
+                },
+                {
+                    "data": {
+                        "items": [_task("t2", updated_at="1795007200")],
+                        "has_more": False,
+                    }
+                },
+            ],
+            error=(400, {"code": 99991400, "msg": "invalid page_token"}),
+            error_page=1,
+            fail_once=True,
+        )
+        run = self._task_connector(feed)
+        connectors.save_state(self.conn, "feishu.tasks", {"task_sync_token": "1795000000"})
+        result = run()
+        self.assertEqual(result["inserted"], 2)
+        stored = [
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks ORDER BY external_id")
+        ]
+        self.assertEqual(stored, ["t1", "t2"])
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795007200",
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_failure_keeps_previous_cursor(self):
+        run = self._task_connector(TaskFeed([{"data": {"items": [], "has_more": False}}]))
+        run()
+        connectors.save_state(self.conn, "feishu.tasks", {"task_sync_token": "1795000000"})
+        failing = TaskFeed(
+            [{"data": {"items": [], "has_more": False}}],
+            error=(500, {"msg": "provider down"}),
+        )
+        with self.assertRaises(ProviderError) as raised:
+            connectors.sync(
+                self.conn, "feishu.tasks", now=NOW, home=self.home, opener=failing
+            )
+        self.assertEqual(raised.exception.provider_status, 500)
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795000000",
+        )
+
+    def test_provider_error_redacts_page_token(self):
+        url = (
+            "https://open.feishu.cn/open-apis/task/v2/tasks"
+            "?page_size=100&page_token=tp2-secret"
+        )
+
+        def opener(request):
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(
+                    json.dumps(
+                        {"code": 99991400, "msg": "invalid page_token: tp2-secret"}
+                    ).encode("utf-8")
+                ),
+            )
+
+        with self.assertRaises(ProviderError) as raised:
+            connectors._http_json(url, {"access_token": "secret-token"}, opener)
+        message = str(raised.exception)
+        self.assertIn("invalid page_token", message)
+        self.assertNotIn("tp2-secret", message)
+        self.assertNotIn("secret-token", message)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_connector_reset_clears_task_cursor(self):
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("t1", updated_at="1795003600")],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        run()
+        self.assertIn(
+            "task_sync_token", connectors.get_state(self.conn, "feishu.tasks")
+        )
+        connectors.clear_state(self.conn, "feishu.tasks")
+        self.assertNotIn(
+            "task_sync_token", connectors.get_state(self.conn, "feishu.tasks")
+        )
+        self.assertEqual(run()["items"], 1)
+
+    def test_task_cursor_ignores_bad_state_and_rejects_oversize(self):
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("t1", updated_at="1795003600")],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        items = connectors._feishu_task_sync("https://open.feishu.cn")(
+            NOW, {"access_token": "x"}, feed, {"task_sync_token": 1795000000}
+        )
+        self.assertEqual([item["external_id"] for item in items], ["t1"])
+        with self.assertRaises(ValidationError):
+            connectors._store_task_cursor({}, "1" * 129)
+
+    def test_task_sync_stops_on_malformed_page(self):
+        feed = TaskFeed([{"data": ["not", "a", "mapping"]}])
+        items = connectors._feishu_task_sync("https://open.feishu.cn")(
+            NOW, {"access_token": "x"}, feed
+        )
+        self.assertEqual(items, [])
 
     def test_registry_contains_feishu_and_lark(self):
         ids = {item["id"] for item in connectors.list_connectors(self.conn)}

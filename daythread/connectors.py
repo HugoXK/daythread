@@ -241,11 +241,61 @@ def _sync_google_gmail(
 TOKEN_QUERY_RE = re.compile(
     r"([?&](?:page_token|sync_token|access_token|refresh_token|code)=)[^&\s]+"
 )
+TOKEN_VALUE_RE = re.compile(
+    r"[?&](?:page_token|sync_token|access_token|refresh_token|code)=([^&\s]+)"
+)
 
 
-def _redact_tokens(message: str) -> str:
-    """Remove provider tokens from error text before it reaches logs or users."""
-    return TOKEN_QUERY_RE.sub(r"\1<redacted>", message)
+def _redact_tokens(message: str, url: str = "") -> str:
+    """Remove provider tokens from error text before it reaches logs or users.
+
+    Providers echo the token they rejected back in the error body ("invalid
+    page_token: <value>"), where it is not a query parameter any more. The
+    request URL is the only place that still knows the value, so any literal
+    occurrence of a token sent in ``url`` is scrubbed from the message too.
+    """
+    redacted = TOKEN_QUERY_RE.sub(r"\1<redacted>", message)
+    for value in TOKEN_VALUE_RE.findall(url or ""):
+        if value:
+            redacted = redacted.replace(value, "<redacted>")
+    return redacted
+
+
+def _provider_error_detail(exc: urllib.error.HTTPError, url: str) -> str:
+    """Summarise a provider error body as ``: <msg> (code <n>)``, redacted.
+
+    Feishu answers a bad cursor with ``{"code": ..., "msg": "invalid
+    page_token"}``; the plain status code threw that away, so the caller could
+    not tell an expired page token from any other 400.
+    """
+    try:
+        raw = exc.read()
+    except Exception:  # noqa: BLE001 - an unreadable body is just no detail
+        raw = b""
+    if isinstance(raw, bytes):
+        body = raw.decode("utf-8", "replace")
+    else:
+        body = str(raw or "")
+    code = None
+    message = ""
+    if body.strip():
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            code = parsed.get("code")
+            message = str(parsed.get("msg") or parsed.get("message") or "")
+        if not message:
+            message = body.strip()
+    message = _redact_tokens(message.strip(), url)[:200]
+    if not message and code in (None, ""):
+        return ""
+    if message and code not in (None, ""):
+        return ": {} (code {})".format(message, code)
+    if message:
+        return ": {}".format(message)
+    return " (code {})".format(code)
 
 
 def _http_json(
@@ -295,12 +345,20 @@ def _http_json(
                 delay = min(max(retry_after, HTTP_RETRY_BASE * (2 ** attempt)), 2.0)
                 time.sleep(delay)
                 continue
-            error = ProviderError("connector HTTP {}".format(exc.code))
+            error = ProviderError(
+                "connector HTTP {}{}".format(
+                    exc.code, _provider_error_detail(exc, url)
+                )
+            )
             error.provider_status = exc.code
             raise error
         except Exception as exc:  # noqa: BLE001 - normalized provider error
-            raise ProviderError("connector request failed: {}".format(_redact_tokens(str(exc))))
-    raise ProviderError("connector request failed: {}".format(_redact_tokens(str(last_error))))
+            raise ProviderError(
+                "connector request failed: {}".format(_redact_tokens(str(exc), url))
+            )
+    raise ProviderError(
+        "connector request failed: {}".format(_redact_tokens(str(last_error), url))
+    )
 
 
 
@@ -475,7 +533,16 @@ def _feishu_calendar_item(event: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _feishu_cursor_expired(exc: ProviderError) -> bool:
+    """True when the provider says the stored cursor can no longer be used.
+
+    Calendar changelog cursors expire with ``410``/``resync``. Task listings
+    have no server-side cursor, but a ``page_token`` minted mid-listing expires
+    too: Feishu answers ``400`` with ``msg: invalid page_token``. Both mean
+    "throw the cursor away and start over", so both are reported as expired.
+    """
     message = str(exc).lower()
+    if "invalid page_token" in message and getattr(exc, "provider_status", None) == 400:
+        return True
     return (
         "410" in message
         or "resync" in message
@@ -594,46 +661,159 @@ def _feishu_calendar_sync(base: str):
     return sync
 
 
+TASK_CURSOR_KEY = "task_sync_token"
+TASK_CURSOR_MAX = 128
+
+
+def _feishu_timestamp(value):
+    """Parse an epoch-second, epoch-millisecond or ISO-8601 value.
+
+    Returns ``(epoch_seconds, text)`` or ``None`` when the value cannot be
+    read as a time. The text is what goes into the cursor, so the stored value
+    stays exactly what the provider sent.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        number = None
+    if number is not None:
+        if number > 1e12:
+            number = number / 1000.0
+        try:
+            return int(number), text
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return int(parsed.timestamp()), text
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _feishu_task_cursor(state: Dict[str, str]):
+    """Read the persisted task watermark; anything but a string means absent."""
+    value = state.get(TASK_CURSOR_KEY)
+    if not isinstance(value, str):
+        return None
+    parsed = _feishu_timestamp(value)
+    return parsed[0] if parsed is not None else None
+
+
+def _store_task_cursor(state: Dict[str, str], text: str) -> None:
+    if not isinstance(text, str) or not text:
+        raise ValidationError("task_sync_token must be a non-empty string")
+    if len(text) > TASK_CURSOR_MAX:
+        raise ValidationError(
+            "task_sync_token is longer than {} characters".format(TASK_CURSOR_MAX)
+        )
+    state[TASK_CURSOR_KEY] = text
+
+
+def _feishu_task_list(base: str, token, opener) -> List[Dict[str, Any]]:
+    """Page the task list, stopping quietly on a malformed page."""
+    tasks: List[Dict[str, Any]] = []
+    page_token = ""
+    for _ in range(MAX_PAGES):
+        url = "{}/open-apis/task/v2/tasks?page_size=100".format(base)
+        if page_token:
+            url += "&page_token={}".format(quote(page_token))
+        payload = _http_json(url, token, opener)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            break
+        items = data.get("items")
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            break
+        tasks.extend(items)
+        if not data.get("has_more"):
+            break
+        next_token = data.get("page_token")
+        if not isinstance(next_token, str) or not next_token:
+            break
+        page_token = next_token
+    return tasks
+
+
+def _feishu_task_items(tasks: List[Any], cursor) -> List[Dict[str, Any]]:
+    """Turn provider tasks into connector items newer than ``cursor``.
+
+    The cursor is a local watermark, not a provider delta: everything at or
+    below it was already stored, so it is skipped. Items are returned oldest
+    first so that a caller that truncates to ``connector.max_items`` stores the
+    oldest unseen tasks first and the watermark can move without ever stepping
+    over a task that was not stored. Items with no readable timestamp cannot
+    be compared, so they are never skipped and are returned last.
+    """
+    result: List[Dict[str, Any]] = []
+    seen = set()
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        external_id = str(task.get("guid") or "")
+        if not external_id or external_id in seen:
+            continue
+        seen.add(external_id)
+        stamp = (
+            _feishu_timestamp(task.get("updated_at"))
+            or _feishu_timestamp(task.get("completed_at"))
+            or _feishu_timestamp(task.get("created_at"))
+        )
+        if stamp is not None and cursor is not None and stamp[0] <= cursor:
+            continue
+        due = task.get("due") or {}
+        due_ts = due.get("timestamp") if isinstance(due, dict) else None
+        status = str(task.get("status", "")).lower()
+        if status not in ("todo", "done"):
+            status = "done" if task.get("completed_at") else "todo"
+        item = {
+            "kind": "task",
+            "external_id": external_id,
+            "payload": {
+                "title": task.get("summary") or "(untitled)",
+                "status": "done" if status == "done" else "open",
+                "due": _iso_from_feishu(due_ts),
+            },
+        }
+        if stamp is not None:
+            item["_feishu_task_ts"] = stamp
+        result.append(item)
+    result.sort(
+        key=lambda item: (
+            item.get("_feishu_task_ts") is None,
+            item["_feishu_task_ts"][0] if item.get("_feishu_task_ts") else 0,
+        )
+    )
+    return result
+
+
 def _feishu_task_sync(base: str):
     def sync(now, token, opener=None, state=None):
-        tasks = []
-        page_token = ""
-        for _ in range(MAX_PAGES):
-            url = "{}/open-apis/task/v2/tasks?page_size=100".format(base)
-            if page_token:
-                url += "&page_token={}".format(quote(page_token))
-            payload = _http_json(url, token, opener)
-            data = payload.get("data") or {}
-            tasks.extend(data.get("items") or [])
-            if not data.get("has_more"):
-                break
-            page_token = str(data.get("page_token") or "")
-            if not page_token:
-                break
-        result = []
-        seen = set()
-        for task in tasks:
-            external_id = str(task.get("guid", ""))
-            if not external_id or external_id in seen:
-                continue
-            seen.add(external_id)
-            due = task.get("due") or {}
-            due_ts = due.get("timestamp") if isinstance(due, dict) else None
-            status = str(task.get("status", "")).lower()
-            if status not in ("todo", "done"):
-                status = "done" if task.get("completed_at") else "todo"
-            result.append(
-                {
-                    "kind": "task",
-                    "external_id": str(task.get("guid", "")),
-                    "payload": {
-                        "title": task.get("summary") or "(untitled)",
-                        "status": "done" if status == "done" else "open",
-                        "due": _iso_from_feishu(due_ts),
-                    },
-                }
-            )
-        return result
+        state = state if state is not None else {}
+        cursor = _feishu_task_cursor(state)
+        try:
+            tasks = _feishu_task_list(base, token, opener)
+        except ProviderError as exc:
+            if not _feishu_cursor_expired(exc):
+                raise
+            # The page cursor expired mid-listing: drop the watermark and list
+            # once more from page 1. Dedupe by guid turns the two halves into
+            # one union without repeating a task.
+            state.pop(TASK_CURSOR_KEY, None)
+            cursor = None
+            tasks = _feishu_task_list(base, token, opener)
+        return _feishu_task_items(tasks, cursor)
 
     return sync
 
@@ -1461,6 +1641,16 @@ def sync(
     limit = int(get_setting(conn, "connector.max_items", "100") or 100)
     state = get_state(conn, connector_id)
     items = spec.sync(moment, token, opener, state)[:limit]
+    # The task watermark may only advance over items that survived the limit:
+    # a cursor taken from the full page would step over tasks the caller never
+    # stored, and they would never be listed again.
+    newest = None
+    for item in items:
+        stamp = item.pop("_feishu_task_ts", None)
+        if stamp is not None and (newest is None or stamp[0] > newest[0]):
+            newest = stamp
+    if newest is not None:
+        _store_task_cursor(state, newest[1])
     save_state(conn, connector_id, state)
     inserted = 0
     for item in items:
