@@ -1521,6 +1521,40 @@ def _migrate_v19(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v20(conn: sqlite3.Connection) -> None:
+    # Persisted policy documents (#50 slice c). ``policy_rules`` is keyed by
+    # ``(version, id)`` rather than ``id`` alone: the same rule id is expected to
+    # survive several versions, and a rollback must be able to keep both. The
+    # document bytes live in ``policy_versions`` so a rollback restores what was
+    # activated instead of re-parsing today's text.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS policy_versions (
+            version       INTEGER PRIMARY KEY,
+            document_json TEXT NOT NULL,
+            digest        TEXT NOT NULL,
+            created_at    TEXT NOT NULL,
+            created_by    TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS policy_rules (
+            id         TEXT NOT NULL,
+            version    INTEGER NOT NULL,
+            priority   INTEGER NOT NULL DEFAULT 0,
+            enabled    INTEGER NOT NULL DEFAULT 1,
+            match_json TEXT NOT NULL DEFAULT '{}',
+            decision   TEXT NOT NULL,
+            reason     TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (version, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_policy_rules_version
+            ON policy_rules(version, enabled, priority);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1550,6 +1584,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(17, "markdown import runs", _migrate_v17),
     Migration(18, "conflict clusters and resolutions", _migrate_v18),
     Migration(19, "ledger merkle checkpoints", _migrate_v19),
+    Migration(20, "policy rules and versions", _migrate_v20),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

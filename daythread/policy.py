@@ -458,3 +458,74 @@ def evaluate(
         specificity=rule_specificity(winner),
         priority=winner.priority,
     )
+
+
+# --- Versioned documents (slice c of #50) -----------------------------------
+#
+# A document is the unit that is versioned, exported, imported and rolled back to.
+# Validation lives here rather than in ``cli.py`` so activation, import and lint
+# share one implementation: a document that cannot be linted cannot be activated.
+
+POLICY_DOCUMENT_VERSION = 1
+POLICY_DOCUMENT_FIELDS = ("version", "rules")
+
+# Characters that only mean something in a regex dialect: a glob that contains one
+# of them would otherwise be read as a pattern it is not.
+REGEX_ONLY_CHARACTERS = "^$()+{}|\\"
+
+
+def reject_regex(pattern: str, path: str) -> None:
+    offending = [character for character in REGEX_ONLY_CHARACTERS if character in pattern]
+    if offending:
+        raise PolicyRuleError(
+            "{}: regex-looking pattern {!r}; policy patterns are globs (*, ?, [abc]) "
+            "and {} are matched literally".format(
+                path, pattern, ", ".join(repr(character) for character in offending)
+            )
+        )
+
+
+def validate_document(document: object) -> Tuple[int, Tuple[Rule, ...]]:
+    """Compile one versioned document, or raise :class:`PolicyRuleError`.
+
+    Read-only. The returned rules are the exact ones an activation of this
+    document would persist, so a caller cannot activate something it did not
+    validate.
+    """
+    if not isinstance(document, dict):
+        raise PolicyRuleError("document: expected an object")
+    for key in document:
+        if key not in POLICY_DOCUMENT_FIELDS:
+            raise PolicyRuleError(
+                "document.{}: unknown field".format(field_name(key))
+            )
+    version = document.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise PolicyRuleError("document.version: expected an integer")
+    if version != POLICY_DOCUMENT_VERSION:
+        raise PolicyRuleError(
+            "document.version: unsupported version {} (expected {})".format(
+                version, POLICY_DOCUMENT_VERSION
+            )
+        )
+    entries = document.get("rules")
+    if not isinstance(entries, list):
+        raise PolicyRuleError("document.rules: expected a list")
+    compiled: List[Rule] = []
+    seen = set()
+    for index, entry in enumerate(entries):
+        path = "document.rules[{}]".format(index)
+        rule = Rule.from_mapping(entry, path)
+        for dimension, pattern in rule.match.items():
+            reject_regex(pattern, "{}.match.{}".format(path, dimension))
+        if not rule.match:
+            # A zero-constraint rule matches everything at specificity 0: it is the
+            # shadowing shape #50 exists to prevent, so a document may not carry one.
+            raise PolicyRuleError(
+                "{}.match: a rule must constrain at least one dimension".format(path)
+            )
+        if rule.id in seen:
+            raise PolicyRuleError("{}.id: duplicate rule id {!r}".format(path, rule.id))
+        seen.add(rule.id)
+        compiled.append(rule)
+    return version, tuple(compiled)

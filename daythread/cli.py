@@ -78,12 +78,12 @@ from .server import ApiServer, ensure_token
 
 SUBJECT_TYPES = memory.SUBJECT_TYPES
 
-POLICY_DOCUMENT_VERSION = 1
-POLICY_DOCUMENT_FIELDS = ("version", "rules")
+POLICY_DOCUMENT_VERSION = policy.POLICY_DOCUMENT_VERSION
+POLICY_DOCUMENT_FIELDS = policy.POLICY_DOCUMENT_FIELDS
 # Characters `fnmatch` gives no meaning to. A pattern carrying one is almost always a
 # regular expression copied from somewhere else, and the engine runs globs only, so
 # lint refuses it by name instead of letting it match literally and surprise its author.
-REGEX_ONLY_CHARACTERS = "^$()+{}|\\"
+REGEX_ONLY_CHARACTERS = policy.REGEX_ONLY_CHARACTERS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1919,50 +1919,18 @@ def _verify_receipt(args: argparse.Namespace, conn) -> None:
 
 
 def _lint_pattern(pattern: str, path: str) -> None:
-    offending = [character for character in REGEX_ONLY_CHARACTERS if character in pattern]
-    if offending:
-        raise policy.PolicyRuleError(
-            "{}: regex-looking pattern {!r}; policy patterns are globs (*, ?, [abc]) "
-            "and {} are matched literally".format(
-                path, pattern, ", ".join(repr(character) for character in offending)
-            )
-        )
+    policy.reject_regex(pattern, path)
 
 
 def _lint_policy_document(document: object) -> Dict[str, Any]:
     """Validate one policy document, naming the offending field on every refusal.
 
     Read-only: nothing here writes a file, a setting or a table, so a document that
-    lints clean still needs slice c's activation path to have any effect.
+    lints clean still needs activation to have any effect. The rules are compiled by
+    ``policy.validate_document`` — the same call activation makes — so lint cannot
+    accept a document that activation would refuse.
     """
-    if not isinstance(document, dict):
-        raise policy.PolicyRuleError("document: expected an object")
-    for key in document:
-        if key not in POLICY_DOCUMENT_FIELDS:
-            raise policy.PolicyRuleError(
-                "document.{}: unknown field".format(policy.field_name(key))
-            )
-    version = document.get("version")
-    if not isinstance(version, int) or isinstance(version, bool):
-        raise policy.PolicyRuleError("document.version: expected an integer")
-    if version != POLICY_DOCUMENT_VERSION:
-        raise policy.PolicyRuleError(
-            "document.version: unsupported version {} (expected {})".format(
-                version, POLICY_DOCUMENT_VERSION
-            )
-        )
-    rules = document.get("rules")
-    if not isinstance(rules, list):
-        raise policy.PolicyRuleError("document.rules: expected a list")
-    seen = set()
-    for index, entry in enumerate(rules):
-        path = "document.rules[{}]".format(index)
-        rule = policy.Rule.from_mapping(entry, path)
-        for dimension, pattern in rule.match.items():
-            _lint_pattern(pattern, "{}.match.{}".format(path, dimension))
-        if rule.id in seen:
-            raise policy.PolicyRuleError("{}.id: duplicate rule id {!r}".format(path, rule.id))
-        seen.add(rule.id)
+    version, rules = policy.validate_document(document)
     return {"version": version, "rule_count": len(rules)}
 
 
