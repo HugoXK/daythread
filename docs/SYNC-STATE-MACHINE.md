@@ -149,11 +149,11 @@ never reached, because the facts row is gone (`:101`) and the purge selects from
   payload — the S02 merge workflow needs the rival bytes to show a human what
   collided, and the existing whole-database scan test
   (`tests/test_sync_ops.py:608-653`) proves the erase removes them.
-- **C2.** For an entity with an erased-marker: **no peer bytes, ever.** An
-  `erased` skip either records nothing (option B of Q1) or exactly one typed
-  row with `payload_json = NULL` (option A); in both cases the payload never
-  reaches the database, the bundle stays the only copy, and the peer's bytes
-  are not written to any column.
+- **C2.** For an entity with an erased-marker: **no peer bytes, ever.** The
+  erased arrival records exactly one typed row with `payload_json = NULL`,
+  `reason = 'erased'` (Q1 = A); the payload never reaches the database, the
+  bundle stays the only copy, and the peer's bytes are not written to any
+  column.
 - **C3.** The typed record, when one is written, carries exactly: `id`,
   `entity_table`, `entity_id`, `op_id` (the peer's random uuid, not derived from
   the value), `device_id`, `base_version`, `local_version`, `remote_version`,
@@ -165,9 +165,14 @@ never reached, because the facts row is gone (`:101`) and the purge selects from
   confirmation oracle for a low-entropy value (an address, an email), so
   storing one would defeat the erase as effectively as storing the bytes. The
   versions and the random op id are the only per-event facts kept.
-- **C4.** `dt sync conflicts` must render a no-bytes row as
-  `payload: withheld (entity erased)` and `dt sync resolve` must accept it
-  (there is nothing to merge; the only resolution is `dismissed`).
+- **C4.** Default `dt sync conflicts` output — **both** the human text and
+  `--json` — carries no `payload_json` bytes for **any** row, live rival or
+  erased; bytes are available only with an explicit `--show-payload`, and never
+  for `reason = 'erased'`, which renders as `payload: withheld (entity erased)`.
+  `dt sync resolve` accepts a no-bytes row (there is nothing to merge; the only
+  resolution is `dismissed`). The acceptance test runs the CLI against a database
+  holding the erased value and asserts the value appears in no stdout of either
+  mode.
 - **C5.** The marker is the proof of erasure; the row itself is the audit that
   an erasure collided with a peer write. The row must never become a way to
   reconstruct the value: no `resolution_json` copy, no merged value, no
@@ -367,127 +372,48 @@ assertion does not satisfy the invariant.
 
 ## Schema and upgrade
 
-The state machine adds objects (`sync_erased`, `sync_conflicts.reason`, and
-optionally `sync_conflicts.payload_hash`). Where they go and what happens to databases
-built by an earlier build of this branch is part of the contract, not a
-footnote.
+The state machine adds objects: `sync_erased`, `sync_conflicts.reason`, and
+optionally `sync_conflicts.payload_hash`. Where they go is part of the contract.
 
-### S1. A new migration entry, never an edit to v25
+### S1. All four objects in the single new v25 entry
 
-The objects belong in a **new registry entry, v26**, registered in
-`MIGRATIONS` (`daythread/migrations.py:1831`, and see the append-only rule at
-`:1829-1830`). Editing `_migrate_v25` is refused because the registry stores
-each entry's source checksum on first apply (`:295-311`), and a changed released
-entry is exactly the drift this tip already triggers:
+`main`'s registry ends at `Migration(24, "entity canonical name key for
+write-time resolution", _migrate_v24)` (`daythread/migrations.py:1766`) and
+`LATEST_VERSION = MIGRATIONS[-1].version` (`:1769`). v25 exists only on this
+branch (`_migrate_v25` at `:1733`, registered at `:1856`, with `sync_reflected`
+at `:1788`), so it ships whole for the first time when this PR merges: **one**
+entry carrying `sync_reflected`, `sync_erased`, `sync_conflicts.reason` and any
+digest column. No second entry, no backfill, no change to `migrations.apply`,
+and no edit of an entry that was ever released.
 
-- A database created by the `d6f48da5` build and opened with the `277d8276`
-  code raises `MigrationDriftError` at `migrations.py:747`:
-  "refusing to migrate: migration v25 (entity delta sync op log, cursors, and
-  conflicts) changed after it was applied; restore the pre-migration snapshot or
-  re-baseline with `dt db migrate --accept-drift` after review".
-- `migrate(conn, accept_drift=True)` returns `25`, leaves the database at
-  `user_version 0`, still has no `sync_reflected`, re-stamps v25 with
-  `legacy = 1` (`_rebaseline`, `:717-732`) and then the first
-  `syncops.record_row` raises `sqlite3.OperationalError: no such table:
-  sync_reflected`.
+There is nothing to backfill. A database created by `main` `3e17ce5e` has no
+`sync_versions`, `sync_ops`, `sync_reflected` or `sync_conflicts` at all; the
+only databases that hold such rows are branch-era probe fixtures, which are
+rebuilt rather than migrated. A fixture left behind by an earlier branch build
+is not a shipped database.
 
-That is the branch's own recovery command moving a drifted database into a
-schema the code cannot write; seat 1 measured the same table-missing failure
-(review `6177089284`).
+The append-only/checksum rule (`:295-311`, `:1829-1830`) still binds the merged
+v25 from the moment it lands: after that, any edit is drift and needs its own
+entry.
 
-An idempotent start-up DDL path outside the registry is also refused: it would
-be invisible to `dt db verify`/`schema_migrations`, absent from the migration
-chain and its checksum, untested by the migration engine, and racy against a
-concurrent open. The registry is the only place a schema change is recorded.
+### S2. `--accept-drift` and schema completeness — a separate card
 
-v26 is the only entry that may carry the state machine's schema, and it also
-carries the **backfill**, because a database migrated by this branch before the
-state machine existed can already hold conflict rows with erased bytes:
+`--accept-drift` may re-stamp a changed entry's checksum without checking that
+the entry's declared objects exist (`_rebaseline`, `:717-732` from
+`apply(..., accept_drift=True)`, `:735-754`; CLI flag `daythread/cli.py:123-125`,
+gated `:2659`, passed `:2669`). That is a real hole and it is **not this card**:
+with v25 unreleased, the only databases it can damage are branch fixtures. It
+goes to Product as a post-freeze engine card, where the v1 precedent
+(`_refuse_unrepaired_v1_drift`, `:690-714`) is the shape to generalise.
 
-1. Add `sync_erased` with the columns from 3.2.
-2. Add `sync_conflicts.reason TEXT`; backfill existing rows with
-   `reason = 'legacy_rival'`. Do not add a payload digest: the rows that will
-   be nulled in the next step must not gain a new value-derived fingerprint.
-3. For every `(entity_table, entity_id)` that has a `sync_versions` row, no row
-   in the entity table, and only `tombstone = 1` rows in `sync_ops`, insert a
-   `sync_erased` row (`reason = 'privacy.forget'` is unknowable — use
-   `'migrated_erase'`) and set `payload_json = NULL`, `reason = 'erased'` and
-   `payload_hash = NULL` on its conflict rows.
-   This is the same shape the erase paths leave (`daythread/privacy.py:98-101`,
-   `daythread/syncops.py:1006-1010`), so the backfill cannot invent a state the
-   runtime never produces.
+### S3. The one upgrade test that matters after merge
 
-The backfill is idempotent on re-run (marker by primary key; `UPDATE ... SET
-payload_json = NULL` is a no-op when already NULL) and is pinned by
-`test_v26_backfill_marks_entities_erased_before_the_migration` (S4).
-
-### S2. What a drifted v25 database must do when opened by the new code
-
-Expected: **open, reconcile, continue.** `init_db`
-(`daythread/db.py:179-189`) calls `migrate(conn)` with default arguments
-(`:189`); a checksum-only drift on an entry whose declared objects are missing
-must be reconciled inside `migrations.apply` (`:735-755`) before it can reach
-`:747`:
-
-1. Detect the drift (existing `plan` output, `:295-311`).
-2. Compute the objects the changed entry declares that are absent — for this
-   card, `sync_reflected` and its columns; the check is `sqlite_master` /
-   `PRAGMA table_info`, the same mechanism `missing_schema_tables` already uses
-   for v1 (`_refuse_unrepaired_v1_drift`, `:690-714`).
-3. Create them with the entry's own idempotent DDL (`CREATE TABLE IF NOT
-   EXISTS`, `_add_column`), inside the migrate transaction, and only then
-   re-stamp the checksum / mark `legacy = 1`.
-4. Audit `schema.drift_reconciled` with the object names, and print one line:
-   `schema drift reconciled: v25 created sync_reflected`.
-5. If step 2 finds an object with the wrong shape (table exists, column
-   missing), refuse with a typed `MigrationDriftError` naming table and column
-   and leave the registry untouched.
-
-Why reconcile instead of blanket-refuse: the drifted databases here are every
-database created by an earlier build of this same branch, including the
-reviewers' probe fixtures; refusing bricks them with no repair path, and
-`--accept-drift` currently makes them unwritable (measured above). The
-alternative, refuse-and-repair-only-by-restore, is refused for that reason, not
-because re-stamping is safe.
-
-### S3. `--accept-drift` may never leave a schema incomplete
-
-Rule: `--accept-drift` may re-stamp a changed entry's checksum **only after**
-every object that entry declares exists and matches; otherwise it raises
-`MigrationDriftError` naming what is missing and does not write the registry.
-The re-stamp path is `_rebaseline` (`:717-732`) reached from
-`apply(..., accept_drift=True)` (`:735-754`); the CLI flag is
-`daythread/cli.py:123-125`, gated at `:2659`, passed at `:2669`. The v1 special
-case (`:700-714`) is the precedent: it already refuses to clear a drift alarm
-whose objects are absent; v25 gets the same guarantee, generalised to any
-changed entry.
-
-### S4. Acceptance tests for the upgrade
-
-- `test_drifted_v25_database_opens_and_writes` — build a database with the
-  previous build's v25 DDL (v25 as applied, without `sync_reflected`; registry
-  row checksum from that text), open with the new code: `init_db` returns
-  without raising, `sync_reflected` exists, one local write succeeds
-  (`syncops.record_row`), and `SELECT payload_json FROM sync_ops` contains the
-  written value. Today red on both probes above.
-- `test_accept_drift_reconciles_objects_added_by_a_changed_entry` — same
-  fixture, `migrate(conn, accept_drift=True)`; afterwards the table exists, the
-  baseline write succeeds, and `migrations.verify` reports no drift.
-  Currently red: `migrate(...)` returns 25, table absent, write raises.
-- `test_accept_drift_refuses_when_reconciliation_is_impossible` — fixture whose
-  `sync_reflected` exists with a missing `payload_hash` column;
-  `MigrationDriftError` names the column and `schema_migrations` keeps the old
-  checksum.
-- `test_migration_v25_checksum_matches_the_merged_tree` — guard against a
-  future edit; red today only in the sense that v25 has already moved once in
-  this branch, so the test must pin the merged text and fail on any later edit
-  (`test_base_schema_edit_after_migrating_is_drift`,
-  `tests/test_migration_engine.py:273`, is the model).
-- `test_v26_backfill_marks_entities_erased_before_the_migration` — a database
-  migrated to v25 that already holds a hard-erased entity with a conflict row
-  carrying the value: after v26, `sync_erased` has the row, the conflict's
-  `payload_json` is NULL, `reason = 'migrated_erase'`, and `dbfull_hits`
-  returns `[]`. Red today (no v26, and the row keeps the value).
+Fresh database, no prior schema, current code: `init_db` applies v25 →
+`sync_reflected`, `sync_erased` and `sync_conflicts` exist with the columns
+declared in 3.2 and C3 → one local write (`syncops.record_row`) lands → reopen →
+`migrations.verify` reports no drift and no unexpected entry. That is
+`test_v25_creates_every_declared_object_and_writes`, and it is the only upgrade
+test in the acceptance table.
 
 ## Acceptance tests
 
@@ -525,6 +451,11 @@ by this head for late arrivals**; what the tip adds is the replay-path PII row
 (R), where `stale 1 conflicts 0` became `conflicts 1` with the value
 attached. Both readings are red against the invariant.
 
+Amendment 1 (`7390344799`) removes the migration probes M1/M2 from this card:
+they measure branch-fixture drift, and the `--accept-drift` hole is a separate
+post-freeze engine card. They stay in the record as that card's evidence, not as
+acceptance here.
+
 Named tests, with the exact expected reading; the last column says whether the
 tip already satisfies it:
 
@@ -538,9 +469,8 @@ tip already satisfies it:
 | `test_purge_tombstones_clears_late_arrivals_by_the_erased_set` | purge after P1 removes the row and the scan; `{'facts': 0, 'erased': 1}` | red (`{'facts': 0}`, hit remains) |
 | `test_second_replay_counts_the_skip_once` | replay 1 `erased 1`; replay 2 without `forget_peer` `skipped 1`; rows 0 | red (conflicts appear instead) |
 | `test_typed_conflict_for_a_live_rival_still_carries_no_reason_change` | `reason == 'rival_live'`, payload present | red (no columns yet) |
-| `test_accept_drift_reconciles_objects_added_by_a_changed_entry` | table exists, write succeeds, verify clean | red (M2) |
-| `test_drifted_v25_database_opens_and_writes` | `init_db` ok, one write ok | red (M1) |
-| `test_accept_drift_refuses_when_reconciliation_is_impossible` | typed error names the column; checksum unchanged | red (no reconcile step) |
+| `test_v25_creates_every_declared_object_and_writes` | fresh DB → `init_db`; `sync_reflected`, `sync_erased`, `sync_conflicts.reason` present with the declared columns; one `record_row` lands; reopen → `migrations.verify` clean | red (`sync_erased` and `reason` absent) |
+| `test_conflicts_cli_never_prints_payload_bytes` | text and `--json` stdout for the whole database contain no erased value; `--show-payload` prints bytes for a live rival and never for `reason = 'erased'` | red (`--json` prints `payload_json`) |
 | `test_second_pull_full_is_idempotent_after_erase` | both pulls `erased == ops`, conflicts 0, scan `[]` | red |
 | `test_delete_of_a_row_with_no_logged_op_reaches_the_peer` (D1) | one `delete` op, peer `deleted_at` set, `conflicts 0`; red on the `tools.py:865` mutant | green |
 | `test_hard_erase_of_a_row_with_no_logged_op_reaches_the_peer` (D2) | one delete op, peer tombstone; green on the mutant too (the privacy path logs independently) | green |
@@ -587,55 +517,74 @@ device-local ruling, §8 the raw-insert test (which is section 6 above). Where t
 addendum and the ruling disagree, the ruling wins; it is quoted rather than
 paraphrased.
 
-### §6 Schema — v26, never an edit of v25
+### §6 Schema — one new v25 entry, not a second one
 
-`Schema and upgrade` above is the detailed contract. In one line: the marker
-table, `sync_conflicts.reason` and any optional digest column arrive in a **new
-idempotent v26 entry with the backfill**; an applied entry is never edited; a
-database built by any earlier v25 build must open, reconcile and continue; and
-`--accept-drift` may never re-stamp a schema whose declared objects are missing.
-Acceptance: previous-build database → new code → `init_db` succeeds,
-`sync_reflected` exists, one local write lands
-(`test_drifted_v25_database_opens_and_writes`), and
-`test_accept_drift_refuses_when_reconciliation_is_impossible` keeps the refusal
-path typed.
+`Schema and upgrade` above is the detailed contract. In one line: `main` ends at
+`Migration(24, …)` (`migrations.py:1766`, `LATEST_VERSION` at `:1769`), v25 exists
+only on this branch, and it has never been released — so **all four objects ship
+in that single new v25 entry**: `sync_reflected` (already there, `:1788`),
+`sync_erased`, `sync_conflicts.reason`, and any digest column. No v26, no
+backfill, no change to `migrations.apply`; the only databases a v25 edit could
+strand are branch probe fixtures, and those are rebuilt, not migrated.
+
+Acceptance: fresh database → current code → `init_db` applies v25 → every
+declared object exists with its declared columns → one local write lands →
+reopen → `migrations.verify` clean
+(`test_v25_creates_every_declared_object_and_writes`).
+
+`--accept-drift` re-stamping an incomplete schema is a real hole and a
+**separate post-freeze engine card**: with v25 unreleased it can only damage
+branch fixtures, and generalising the v1 refusal
+(`_refuse_unrepaired_v1_drift`, `:690-714`) to any changed entry is not this PR.
 
 ### §7 Security's clearance conditions (`7390069208`, rating S2)
 
 The rating at `277d8276` is S2 and `CLEAR` stands as that head's review record.
-Clearing S2 needs all four:
+Security's four conditions are mapped one-to-one onto named contracts, so the
+implementation cannot pass while leaving one out:
 
-1. `_record_conflict` stores no payload for an entity that has no live row (only
-   hash/metadata), or the scrubbed version's reflected evidence is kept so a
-   replay is a stale skip;
-2. unresolved conflicts are deduplicated per `(entity_table, entity_id)` or keep
-   only a hash, closing the one-row-per-write growth;
-3. `dt sync conflicts` carries no payload (or only a hash);
-4. regression, in two halves, because they are not the same defect:
-    - **4a replay path (this PR).** erase → `forget_peer` or `pull --full` →
-      replay the peer's pre-erase bundle → full-database scan 0 hits, and still
-      0 after `purge_tombstones`. At base `d6f48da5` this reads
-      `stale 1 / 0 rows / 0 hits`; at `277d8276` it reads `conflicts 1` and one
-      hit in `sync_conflicts.payload_json` (`syncops.py:629-655`).
-    - **4b plain cursor path (pre-existing, already red at base).** erase → peer
-      writes again → ordinary cursor pull → 0 hits. The mechanism at
-      `d6f48da5` needs no reflected table: `sync_versions` keeps one
-      `last_version`/`payload_hash` per entity (`syncops.py:123-188`), the
-      erase's tombstone makes the entity v2 locally, the peer's v2 edit hits the
-      equal-version branch (`syncops.py:715-720`), and `_record_conflict`
-      (`syncops.py:585-612`) stores the payload. Condition 4 as originally
-      written was therefore never satisfiable at base; 4b gets its own card
-      after the freeze, not a line in this PR.
+| Security condition | contract | acceptance |
+| --- | --- | --- |
+| 1. no payload for an entity with no live row, or the scrubbed version's reflected evidence is kept so a replay is a stale skip | C2, C3a, §1.3 | `test_pre_erase_bundle_replay_after_forget_peer_is_an_erased_skip` |
+| 2. unresolved conflicts deduplicated per `(entity_table, entity_id)`, closing one-row-per-write growth | C3, §3.3: **at most one unresolved `reason = 'erased'` row per `(entity_table, entity_id)`**; later arrivals increment `counts["erased"]` and write nothing | `test_two_later_peer_writes_after_erase_report_two_skips` |
+| 3. `dt sync conflicts` carries no payload | C4: no bytes for **any** row by default, `--show-payload` opt-in, never for `erased` | `test_conflicts_cli_never_prints_payload_bytes` |
+| 4. four-step regression | 4a and 4b below, both in this PR | `test_hard_erase_leaves_the_value_nowhere_in_the_database` |
+
+Condition 2 cannot be met by op-id dedup: `_conflict_exists`
+(`daythread/syncops.py:622-627`) keys on `op_id`, and every later peer edit is a
+fresh op, so rows grow without bound. The key has to be the entity.
+
+Condition 3 is measured at the tip: `dt sync conflicts --json` prints the whole
+row (`daythread/cli.py:3154-3157` over `SELECT *`, `daythread/syncops.py:917-924`),
+so `payload_json` is emitted verbatim; two rows carried 2,019 bytes in Security's
+probe. The JSON surface, not the human line, is the leak, so the test scans the
+CLI's stdout against the whole database, not the database itself.
+
+Condition 4 splits because the two halves are not the same defect, and **both are
+in scope for the single fix**:
+
+- **4a replay path (introduced by this head).** erase → `forget_peer` or
+  `pull --full` → replay the peer's pre-erase bundle → full-database scan 0 hits,
+  still 0 after `purge_tombstones`. Base `d6f48da5`: `stale 1 / 0 rows / 0 hits`;
+  `277d8276`: `conflicts 1`, one hit in `sync_conflicts.payload_json`.
+- **4b plain cursor path (pre-existing, already red at base).** erase → peer
+  writes again → ordinary cursor pull → 0 hits. At base it needs no reflected
+  table: `sync_versions` keeps one `last_version`/`payload_hash` per entity
+  (`syncops.py:123-188`), the tombstone makes the entity v2 locally, the peer's
+  v2 edit hits the equal-version branch (`:715-720`) and `_record_conflict`
+  (`:585-612`) stores the payload. Security measured both trees and confirmed it
+  is pre-existing.
+
+Both paths need the same thing — the `sync_erased` marker, consulted before any
+version comparison — so covering 4b costs no extra mechanism; a replay-only fix
+would have to exclude the plain path on purpose. The fix's own note states the
+attribution: 4a is this head's regression, 4b reproduces at `d6f48da5`, so the
+P1/P2 tests are required in this PR's acceptance table.
 
 Security re-rates to S1 and sets `security-block` if any of these appears: the
 erased value leaves the device through a bundle, a backup or the relay; the erased
 entity becomes a live row again; or the same conflict rows can be produced on a
 database without sync enabled.
-
-Condition 3 is measured at the tip: `dt sync conflicts --json` prints the whole
-row (`daythread/cli.py:3154-3157` over `SELECT *`, `daythread/syncops.py:917-924`),
-so `payload_json` is emitted verbatim; two rows carried 2,019 bytes in Security's
-probe. The JSON surface, not the human line, is the leak.
 
 ### §C The erase is device-local (ruling `7390150741`)
 
@@ -672,22 +621,19 @@ Section 6 above is that requirement:
 `daythread/tools.py:865`, which must fail it. The remember path cannot stand in
 for it — `scrub_entity` rewrites the existing `add` op and masks the missing call.
 
-## Open questions
+## Decisions taken at spec review (`7390344799`)
 
-- **Q1 — keep a typed row, or only count?** After an erase, a peer op can be
-  recorded as a no-bytes `reason = 'erased'` conflict row (option A, recommended:
-  the audit shows that an erasure collided with a peer write, and `dt sync
-  conflicts` can explain it) or deleted immediately and reported only as a
-  counter (option B, fewer moving parts, but `dt sync resolve` never sees the
-  event). Option A needs the `reason` column from `Schema and upgrade` and a
-  `dt sync resolve` that accepts a no-bytes row; option B needs neither.
-  The S02 merge-policy owner should pick.
-- **Q2 — marker lifetime across a v1 restore.** Option A (recommended): a v1
-  import clears `sync_erased` together with `sync_versions` and
-  `sync_reflected` (`daythread/syncops.py:499-505`, called from
-  `daythread/sync.py:264`), because a restore is a whole-database replacement
-  and the sanctioned resurrection. Option B: keep markers for entities absent
-  from the restored payload, which requires diffing the restore payload against
-  `sync_erased` and guarantees an erased value cannot return through an old
-  backup. The difference is observable in one test: restore a pre-erase backup,
-  then pull the erased entity's later op — A applies the peer op, B skips it.
+- **Q1 = A — one typed row per entity.** An erased arrival records exactly one
+  `reason = 'erased'` row per `(entity_table, entity_id)`, with `payload_json`
+  NULL and any digest NULL, resolution `dismissed` only; later arrivals
+  increment `counts["erased"]` and add no row. This gives `dt sync conflicts`
+  something to explain and `dt sync resolve` a no-bytes row to accept. S02 is
+  informed, not asked.
+- **Q2 = A — a restore clears the markers.** A v1 restore clears `sync_erased`
+  in the same transaction as `sync_versions` and `sync_reflected`
+  (`syncops.py:499-505`, called from `sync.py:264`) and audits the counts: a
+  restore is a whole-database replacement and the sanctioned resurrection.
+- **`_was_reflected` fallback is deleted.** The `reflected is None` branch
+  (`syncops.py:186-193`) exists for branch databases without the table; with v25
+  shipping whole, no shipped database can take it, so the implementation removes
+  it and the existing tests must still pass.
