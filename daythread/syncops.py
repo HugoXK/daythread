@@ -45,6 +45,7 @@ LOCAL_ONLY_TABLES: Tuple[str, ...] = (
     "sync_cursors",
     "sync_devices",
     "sync_ops",
+    "sync_reflected",
     "sync_state",
     "sync_versions",
 )
@@ -148,6 +149,49 @@ def _set_entity_version(
         """,
         (table, entity_id, int(version), payload_hash),
     )
+    if payload_hash is not None:
+        # The latest version alone cannot tell a replay of an older op from a
+        # divergent edit, and ``forget_peer`` wipes the applied ids. Keep the
+        # version+hash pairs this database actually reflected: this is the
+        # evidence "already reflected" is answered from after a ``pull --full``.
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO sync_reflected(
+                entity_table, entity_id, version, payload_hash
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (table, entity_id, int(version), payload_hash),
+        )
+
+
+def reflected_version_hash(
+    conn: sqlite3.Connection, table: str, entity_id: str, version: int
+) -> Optional[str]:
+    """Hash this database reflected for one entity at one version, if any."""
+    row = conn.execute(
+        "SELECT payload_hash FROM sync_reflected "
+        "WHERE entity_table = ? AND entity_id = ? AND version = ?",
+        (table, entity_id, int(version)),
+    ).fetchone()
+    return row["payload_hash"] if row is not None else None
+
+
+def _was_reflected(
+    conn: sqlite3.Connection,
+    table: str,
+    entity_id: str,
+    version: int,
+    payload_hash: str,
+) -> bool:
+    """Whether this exact version+payload was written or applied here before."""
+    reflected = reflected_version_hash(conn, table, entity_id, version)
+    if reflected is None:
+        # Databases seeded before sync_reflected existed only carry the latest
+        # pair; accept it for the current version so an upgrade never replays.
+        reflected = reflected_hash(conn, table, entity_id) if (
+            version == latest_version(conn, table, entity_id)
+        ) else None
+    return reflected == payload_hash
 
 
 def reflected_hash(
@@ -631,6 +675,25 @@ def _validate_op(op: Any) -> Dict[str, Any]:
             raise BackupError("sync op {} has an invalid {}".format(op_id, field))
     if int(op["version"]) < 1:
         raise BackupError("sync op {} has version 0".format(op_id))
+    # ``base_version`` is the version the writer saw before this write, so it is
+    # strictly older than ``version``. An op that claims otherwise cannot be
+    # placed in a history: the conflict test would treat it as "built on our
+    # current version" and apply its bytes over ours.
+    if int(op["base_version"]) >= int(op["version"]):
+        raise BackupError(
+            "sync op {} has base_version {} not older than version {}".format(
+                op_id, int(op["base_version"]), int(op["version"])
+            )
+        )
+    # A baseline is only ever v1/base0. An ``add`` of a row this device has
+    # never seen legitimately carries base 0 at any version (the table counter
+    # is shared), but an update or delete claiming base 0 at version 2 cannot
+    # be placed in any history.
+    if int(op["base_version"]) == 0 and int(op["version"]) > 1 and op["op"] != "add":
+        raise BackupError(
+            "sync op {} has base_version 0 at version {}: only a v1 baseline "
+            "may have base 0".format(op_id, int(op["version"]))
+        )
     text = op.get("payload_json")
     if not isinstance(text, str):
         raise BackupError("sync op {} has no payload".format(op_id))
@@ -705,30 +768,47 @@ def apply_ops(
         local_version = latest_version(conn, table, entity_id)
         base = op["base_version"]
         # An op this database already reflected must never overwrite what it
-        # reflected later. ``pull --full`` forgets the applied ids but keeps the
-        # version counters, so a replay arrives with an older version whose
-        # payload was already superseded here: applying it would move the row
-        # backwards and the replay's own newer op would then conflict against
-        # the payload it just restored. Same version + same payload is the same
-        # op again (skip); same version + a different payload is a real rival
-        # and still goes to the conflict path.
+        # reflected later. ``pull --full`` forgets the applied ids, so the
+        # evidence is the version+hash pairs in ``sync_reflected`` (written on
+        # every local write and every applied op, and not wiped by forget_peer).
+        # Order matters:
+        #   1. already reflected (this version, this payload) -> stale skip;
+        #   2. version <= local, base 0 and version < local on a live row ->
+        #      bootstrap catch-up from an upgraded peer -> stale skip;
+        #   3. any other op at or below the local version -> conflict + skip:
+        #      same version with different bytes (two v24 upgrades, or a real
+        #      rival), and an older non-zero base this database never applied
+        #      (a divergent edit on a branch we never saw). Neither may be
+        #      applied, and neither may be silently dropped as stale.
         if local_version != 0 and op["version"] <= local_version:
-            already_reflected = (
-                op["version"] == local_version
-                and op["payload_hash"] == reflected_hash(conn, table, entity_id)
-            )
-            if already_reflected or op["version"] < local_version:
+            if _was_reflected(
+                conn, table, entity_id, op["version"], op["payload_hash"]
+            ):
                 counts["stale"] += 1
                 mark_applied(conn, op["id"], device)
                 if peer:
                     set_cursor(conn, peer, table, op["version"])
                 continue
-        # ``base_version == 0`` means "I never had this row". On a row this
-        # database does have history for, that is a bootstrap collision -- two
-        # devices upgraded from v24 each seed their own version 1 from the same
-        # local rows -- not a newer truth, so the local row wins. Counting it as
-        # a conflict would put every shared row on both upgraded devices into
-        # the conflict list on their first sync.
+            if (
+                base == 0
+                and op["version"] < local_version
+                and _row_exists(conn, table, entity_id)
+            ):
+                counts["stale"] += 1
+                mark_applied(conn, op["id"], device)
+                if peer:
+                    set_cursor(conn, peer, table, op["version"])
+                continue
+            _record_conflict(conn, op, local_version)
+            counts["conflicts"] += 1
+            mark_applied(conn, op["id"], device)
+            if peer:
+                set_cursor(conn, peer, table, op["version"])
+            continue
+        # ``base_version == 0`` means "I never had this row". A base-0 op that
+        # claims a *newer* version on a row this database has live local history
+        # for is the v24 upgrade bootstrap arriving one version later, not a
+        # newer truth, so the local row wins.
         elif base == 0 and local_version != 0 and _row_exists(conn, table, entity_id):
             counts["stale"] += 1
             mark_applied(conn, op["id"], device)
@@ -844,16 +924,34 @@ def conflicts(
     return [row_to_dict(row) for row in conn.execute(sql)]
 
 
-def push_slot(conn: sqlite3.Connection) -> str:
-    """The relay slot this database last uploaded under.
+PUSH_SLOT_KEY = "sync_push_slot"
 
-    ``push`` keys its cursor by the relay device name, not by the internal
-    device id, so a status read keyed by the internal id always reports 0.
+
+def remember_push_slot(conn: sqlite3.Connection, slot: str) -> None:
+    """Remember the relay slot this database last uploaded under.
+
+    ``sync_devices`` also holds every peer seen during a pull, so "most
+    recently seen device" is the peer, not our slot: a status read from it
+    reported the peer's cursor (#277 N1). The slot used for the PUT is the only
+    correct key, and a device that never pushed has no record.
     """
+    conn.execute(
+        """
+        INSERT INTO meta(key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (PUSH_SLOT_KEY, slot),
+    )
+
+
+def push_slot(conn: sqlite3.Connection) -> str:
+    """The relay slot this database last uploaded under, else its device id."""
     row = conn.execute(
-        "SELECT device_id FROM sync_devices ORDER BY last_seen DESC, device_id LIMIT 1"
+        "SELECT value FROM meta WHERE key = ?", (PUSH_SLOT_KEY,)
     ).fetchone()
-    return str(row["device_id"]) if row is not None else device_id(conn)
+    if row is not None and row["value"]:
+        return str(row["value"])
+    return device_id(conn)
 
 
 def status(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -910,6 +1008,23 @@ def scrub_entity(conn: sqlite3.Connection, table: str, entity_id: str) -> int:
         "payload_hash = ? WHERE entity_table = ? AND entity_id = ?",
         (text, digest, table, entity_id),
     ).rowcount
+    # The scrubbed bytes are what this database now reflects: without moving
+    # the evidence too, a replay of the rewritten bundle looks like a brand-new
+    # rival at the same version and records a spurious conflict (#277 R3).
+    conn.execute(
+        "DELETE FROM sync_reflected WHERE entity_table = ? AND entity_id = ?",
+        (table, entity_id),
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO sync_reflected(
+            entity_table, entity_id, version, payload_hash
+        )
+        SELECT entity_table, entity_id, version, ?
+        FROM sync_ops WHERE entity_table = ? AND entity_id = ?
+        """,
+        (digest, table, entity_id),
+    )
     _set_entity_version(conn, table, entity_id, int(rows["version"]), digest)
     return int(changed)
 
@@ -935,6 +1050,7 @@ def seed_baseline(conn: sqlite3.Connection) -> int:
                 else row_to_dict(row)
             )
             text = canonical(payload)
+            digest = _hash_payload(text)
             conn.execute(
                 """
                 INSERT INTO sync_ops(
@@ -948,11 +1064,11 @@ def seed_baseline(conn: sqlite3.Connection) -> int:
                     payload["id"],
                     owner,
                     utc_now(),
-                    _hash_payload(text),
+                    digest,
                     text,
                 ),
             )
-            _set_entity_version(conn, table, payload["id"], 1)
+            _set_entity_version(conn, table, payload["id"], 1, digest)
             seeded += 1
         if rows:
             # The counter must sit on the newest version that exists, or the

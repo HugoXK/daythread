@@ -1785,6 +1785,13 @@ def _migrate_v25(conn: sqlite3.Connection) -> None:
             device_id  TEXT NOT NULL,
             applied_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS sync_reflected (
+            entity_table TEXT NOT NULL,
+            entity_id    TEXT NOT NULL,
+            version      INTEGER NOT NULL,
+            payload_hash TEXT NOT NULL,
+            PRIMARY KEY (entity_table, entity_id, version)
+        );
         CREATE TABLE IF NOT EXISTS sync_conflicts (
             id             TEXT PRIMARY KEY,
             entity_table   TEXT NOT NULL,

@@ -75,6 +75,14 @@ def forget_subject(
         fact_ids,
     )
     conn.execute("DELETE FROM conflict_clusters WHERE subject_id = ?", (subject_id,))
+    # A recorded sync conflict carries a copy of the peer's payload: it is part
+    # of the export's surface, so the erase must remove it too (same DSAR rule
+    # as the cluster rows above and the sync_ops scrub below).
+    conn.execute(
+        "DELETE FROM sync_conflicts WHERE entity_table = 'facts' "
+        "AND entity_id IN ({})".format(placeholders),
+        fact_ids,
+    )
     history = conn.execute(
         "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders),
         fact_ids,
@@ -121,6 +129,13 @@ def purge_tombstones(conn: sqlite3.Connection, older_than_days: int = 30) -> Dic
         "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders), ids
     ).rowcount
     evidence.purge_facts(conn, ids)
+    # A purged tombstone must take its recorded conflicts with it: they hold a
+    # copy of the peer's payload, which may be the value being forgotten.
+    conn.execute(
+        "DELETE FROM sync_conflicts WHERE entity_table = 'facts' "
+        "AND entity_id IN ({})".format(placeholders),
+        ids,
+    )
     # The row is already tombstoned, but its earlier ops (the add that carried
     # the value) are still in the log until compaction: scrub them here.
     for fact_id in ids:

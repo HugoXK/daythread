@@ -356,6 +356,10 @@ def push(
         for table, version in advance.items():
             syncops.set_cursor(conn, target, table, int(version))
         syncops.register_device(conn, target)
+    # The status command must read the cursor of the slot this PUT wrote, not
+    # whichever peer was seen last; ``audit`` commits the shared meta row.
+    syncops.remember_push_slot(conn, target)
+    if not full:
         conn.commit()
     obs.audit(
         conn,

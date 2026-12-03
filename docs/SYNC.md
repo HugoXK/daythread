@@ -177,7 +177,9 @@ a slow device still needs.
 - `dt sync conflicts [--all] [--json]` — conflicts recorded, never overwritten.
 - `dt sync push --full` — uploads the v1 full payload (bootstrap or recovery).
 - `dt sync pull --full` — forgets this peer's cursors and applied ids, then
-  re-applies its bundle (recovery after a restore).
+  re-reads its bundle. Ops this database already reflected are skipped as
+  stale; only ops newer than the local version are applied (recovery after a
+  restore, not a re-import).
 
 **Undo recipe.** Sync writes are ordinary rows, so reverting is:
 

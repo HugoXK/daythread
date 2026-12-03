@@ -144,7 +144,8 @@ class DeltaSyncTest(unittest.TestCase):
         # the row stays at the bundle's newest payload (F1).
         again = self.pull(self.conn_b, self.home_b, full=True)
         self.assertEqual(again["applied"], {})
-        self.assertEqual(again["op_count" if "op_count" in again else "ops"], again["ops"])
+        self.assertEqual(again["stale"], again["ops"])
+        self.assertEqual(again["conflicts"], 0)
         self.assertEqual(len(memory.list_facts(self.conn_b)), 1)
 
     def test_delta_bundle_stays_under_five_percent_of_a_full_bundle(self):

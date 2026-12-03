@@ -843,7 +843,8 @@ rejected at create with a validation error.
 
 ```bash
 dt sync export|import|verify|push|pull|devices [--passphrase-env ENV]
-dt sync push|pull --relay URL --device ID [--since auto|VECTOR] [--full]
+dt sync push --relay URL --device ID [--since auto|VECTOR] [--full]
+dt sync pull --relay URL --device ID [--full]
 dt sync push --if-match ETAG [--on-conflict fail|pull]
 dt sync status [--json]
 dt sync conflicts [--all] [--json]
@@ -860,10 +861,12 @@ keep working unchanged.
 
 `--since auto` (the default for `push`) resumes from the cursor of the relay
 slot being written, so a retried push uploads only what the last successful one
-did not. `--since '{"facts": 12}'` starts after that vector instead. `pull`
-keeps a cursor per peer device and per table, because two devices have
-independent version counters; `--full` ignores both cursors and re-reads the
-whole bundle.
+did not. `--since '{"facts": 12}'` starts after that vector instead. It is a
+push option: `dt sync pull --since` exits non-zero with a repair hint instead of
+being accepted and ignored. `pull` keeps a cursor per peer device and per table,
+because two devices have independent version counters; `--full` ignores both
+cursors and re-reads the whole bundle, skipping ops this database already
+reflected so only newer ops are applied.
 
 `sync status` prints per-table version and op count, the push cursor, the number
 of known devices, applied ops and unresolved conflicts. `sync conflicts` lists
