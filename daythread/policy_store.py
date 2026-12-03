@@ -13,9 +13,11 @@ Activation is one transaction over the new version's rows, the ``policy_versions
 row and the ``policy.active_version`` setting, so a crash leaves either the old
 version or the new one active and never a mixture.
 
-This slice does not wire the active version into ``runtime._decisions()`` yet (that is
-d2), adds no CLI surface, and has no rollback or process cache (both are c2): the
-functions here are the storage contract those callers will use.
+This module also holds slice c2: ``rollback()`` re-activates a stored version from its
+stored bytes, ``load_active()`` caches the active version by version id, and an
+unreadable active version raises instead of falling back to legacy. The active version
+is not wired into ``runtime._decisions()`` yet (that is d2) and there is still no CLI
+surface (that is b2).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
@@ -30,6 +33,27 @@ from . import ledger, policy
 
 ACTIVE_VERSION_KEY = "policy.active_version"
 SETTINGS_TABLE = "settings"
+
+# One entry is enough: evaluation always asks for the active version, and a change of
+# ``policy.active_version`` must never be served from this cache. The database
+# identity is part of the key because one process can point at several databases
+# (tests, and the CLI does exactly that).
+_cached_lock = threading.Lock()
+_cached: Optional[Tuple[object, int, Tuple[policy.Rule, ...]]] = None
+
+
+def _database_id(conn: sqlite3.Connection) -> object:
+    row = conn.execute("PRAGMA database_list").fetchone()
+    path = row[2] if row is not None else ""
+    return path or ("connection", id(conn))
+
+
+def clear_cache() -> None:
+    """Drop the process cache. Activation and rollback do this themselves."""
+    global _cached
+    with _cached_lock:
+        _cached = None
+
 
 class PolicyVersionError(policy.PolicyRuleError):
     """A stored version could not be activated, loaded or rolled back."""
@@ -129,11 +153,25 @@ def _rules_for(conn: sqlite3.Connection, version: int) -> Tuple[policy.Rule, ...
 
 
 def load_active(conn: sqlite3.Connection) -> Tuple[Optional[int], Tuple[policy.Rule, ...]]:
-    """``(version, rules)`` for the active document, or ``(None, ())``."""
+    """``(version, rules)`` for the active document, or ``(None, ())``.
+
+    An unreadable active version raises ``PolicyVersionError``: a caller that cannot
+    establish the active document must fail closed, not fall back to legacy settings.
+    The cache is keyed by the version read from settings, so a version switch by
+    another connection or process can never be served from a stale entry.
+    """
+    global _cached
     version = active_version(conn)
     if version is None:
         return None, ()
+    database = _database_id(conn)
+    with _cached_lock:
+        cached = _cached
+    if cached is not None and cached[0] == database and cached[1] == version:
+        return version, cached[2]
     _, rules = load_version(conn, version)
+    with _cached_lock:
+        _cached = (database, version, rules)
     return version, rules
 
 
@@ -212,7 +250,73 @@ def activate(
     except Exception:
         conn.rollback()
         raise
+    finally:
+        clear_cache()
     return {"version": version, "digest": digest, "rule_count": len(rules)}
+
+
+def rollback(
+    conn: sqlite3.Connection,
+    version: Optional[int] = None,
+    *,
+    created_by: str = "cli",
+    source: str = "policy.rollback",
+) -> Dict[str, Any]:
+    """Re-activate a stored version, by default the one before the active version.
+
+    Rollback never re-parses the currently active document: the target is loaded from
+    its own stored ``document_json`` and its materialized rules must agree with it, or
+    the rollback is refused and the current active version is left untouched. The
+    pointer switch and the audit event happen in one transaction.
+    """
+    _begin(conn)
+    try:
+        current = active_version(conn)
+        if version is None:
+            if current is None:
+                raise PolicyVersionError("no active policy version to roll back from")
+            row = conn.execute(
+                "SELECT MAX(version) FROM policy_versions WHERE version < ?", (current,)
+            ).fetchone()
+            if row is None or row[0] is None:
+                raise PolicyVersionError(
+                    "policy version {} has no earlier version to roll back to".format(current)
+                )
+            target = int(row[0])
+        else:
+            target = int(version)
+        if current is not None and target == current:
+            raise PolicyVersionError("policy version {} is already active".format(target))
+        digest, rules = load_version(conn, target)
+        conn.execute(
+            "INSERT OR REPLACE INTO {} (key, value) VALUES (?, ?)".format(SETTINGS_TABLE),
+            (ACTIVE_VERSION_KEY, str(target)),
+        )
+        ledger.append_event(
+            conn,
+            "policy",
+            source,
+            {
+                "version": target,
+                "digest": digest,
+                "rule_count": len(rules),
+                "created_by": created_by,
+                "previous_version": current,
+            },
+            commit=False,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        clear_cache()
+    return {
+        "version": target,
+        "digest": digest,
+        "rule_count": len(rules),
+        "previous_version": current,
+    }
 
 
 def versions(conn: sqlite3.Connection) -> Tuple[Dict[str, Any], ...]:
