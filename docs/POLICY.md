@@ -36,6 +36,8 @@ needs its own review, because it silently changes which rule is recorded in the 
 - **Unknown dimension, non-glob pattern, empty `match`.** Rejected at validation, so `dt policy lint`
   and activation refuse the same documents. A rule with no constraint matches everything at
   specificity 0 — the shadowing shape this design exists to prevent — so a document may not carry one.
+  A wildcard-only match such as `{"capability": "*"}` is still accepted: it pins no units, so it
+  loses to any explicit rule and cannot outvote a matched deny.
 - **Evaluation or load error.** If the active version cannot be read, or evaluation raises, the step
   decides `deny` and the failure is audited. A policy engine that cannot answer is not a permission.
 

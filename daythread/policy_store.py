@@ -82,6 +82,13 @@ def load_version(conn: sqlite3.Connection, version: int) -> Tuple[str, Tuple[pol
     if row is None:
         raise PolicyVersionError("policy version {} does not exist".format(version))
     stored = json.loads(row["document_json"])
+    # The stored bytes are what the digest attests. Recompute it here so a version id
+    # can never vouch for bytes rewritten out of band: migration v20 has no
+    # immutability trigger, and rollback, export and the ledger all quote this digest.
+    if document_digest(stored) != row["digest"]:
+        raise PolicyVersionError(
+            "policy version {} does not match its stored digest".format(version)
+        )
     rules = _rules_for(conn, version)
     # The rules table must be exactly what the stored document compiles to, in the
     # same canonical order: the table is read ORDER BY id, while a document keeps its

@@ -232,6 +232,24 @@ class PolicyStoreTest(unittest.TestCase):
         with self.assertRaises(policy_store.PolicyVersionError):
             policy_store.load_active(self.conn)
 
+    def test_out_of_band_document_rewrite_is_refused_by_digest(self):
+        # v20 has no immutability trigger: rewrite the document and its rule rows
+        # consistently, so only the stored digest can catch the change.
+        policy_store.activate(self.conn, DOC)
+        rewritten = json.loads(json.dumps(DOC))
+        rewritten["rules"][0]["reason"] = "tampered out of band"
+        self.conn.execute(
+            "UPDATE policy_versions SET document_json = ? WHERE version = 1",
+            (policy_store.canonical_document(rewritten),),
+        )
+        self.conn.execute(
+            "UPDATE policy_rules SET reason = 'tampered out of band' WHERE id = 'mail.external'"
+        )
+        self.conn.commit()
+        with self.assertRaises(policy_store.PolicyVersionError) as raised:
+            policy_store.load_active(self.conn)
+        self.assertIn("stored digest", str(raised.exception))
+
     def test_failed_activation_leaves_no_partial_rows(self):
         policy_store.activate(self.conn, DOC)
         original = policy_store.ledger.append_event
