@@ -13,6 +13,7 @@ otherwise, so nDCG@10 prefers the status row but still rewards every match.
 import argparse
 import json
 import math
+import os
 import platform
 import sys
 import tempfile
@@ -26,6 +27,19 @@ from daythread.db import connect, init_db
 
 PREDICATES = ("status", "owner", "deadline", "note")
 SUBJECT_TYPES = ("project", "person", "org")
+
+
+def _loadavg():
+    """1/5/15-minute load, so a latency number carries its host pressure."""
+    try:
+        return [round(value, 2) for value in os.getloadavg()]
+    except (OSError, AttributeError):
+        return None
+
+
+def _no_metrics(*args, **kwargs):
+    """Paired measurement: run the same corpus without the metric write."""
+    return None
 
 
 def _p95(values):
@@ -109,8 +123,11 @@ def baseline_ranked(conn, keyword, limit=10):
     return [row["id"] for row in rows]
 
 
-def evaluate(facts=10000, queries=200, limit=10):
+def evaluate(facts=10000, queries=200, limit=10, metrics=True):
     conn, _home = _db()
+    record = memory._record_search_metrics
+    if not metrics:
+        memory._record_search_metrics = _no_metrics
     try:
         started = time.perf_counter()
         corpus = build_corpus(conn, facts, queries)
@@ -155,12 +172,16 @@ def evaluate(facts=10000, queries=200, limit=10):
             "degraded_queries": degraded,
             "subject_cap_exclusions": capped,
             "sensitive_leaks": leaks,
+            "metrics": metrics,
+            "loadavg": _loadavg(),
             "host": {
                 "python": platform.python_version(),
                 "platform": platform.platform(),
+                "cpu_count": os.cpu_count(),
             },
         }
     finally:
+        memory._record_search_metrics = record
         conn.close()
     return result
 
@@ -171,10 +192,20 @@ def main(argv=None):
     parser.add_argument("--queries", type=int, default=200)
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument(
+        "--no-metrics",
+        action="store_true",
+        help="run with the search metric write stubbed (paired latency number)",
+    )
     args = parser.parse_args(argv)
     facts = max(args.facts, 1)
     queries = max(min(args.queries, facts), 1)
-    result = evaluate(facts=facts, queries=queries, limit=max(args.limit, 1))
+    result = evaluate(
+        facts=facts,
+        queries=queries,
+        limit=max(args.limit, 1),
+        metrics=not args.no_metrics,
+    )
     if args.as_json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
@@ -182,6 +213,8 @@ def main(argv=None):
                     "search_ms_mean", "search_ms_p95", "degraded_queries",
                     "subject_cap_exclusions", "sensitive_leaks"):
             print("{}: {}".format(key, result[key]))
+        print("loadavg: {}".format(result["loadavg"]))
+        print("metrics: {}".format(result["metrics"]))
     return 0
 
 

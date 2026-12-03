@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Sequence
 
-from . import memory, obs
+from . import evidence, memory, obs
 from .db import canonical, json_load, utc_now
 from .errors import ValidationError
 
@@ -79,6 +79,10 @@ def forget_subject(
         "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders),
         fact_ids,
     ).rowcount
+    # The evidence graph is part of the subject's record: a hard erase that leaves
+    # the snippet behind is not an erase. Evidence shared with another subject's live
+    # fact is kept by purge_facts().
+    evidence.purge_facts(conn, fact_ids)
     conn.execute("DELETE FROM facts WHERE subject_id = ?", (subject_id,))
     events = _delete_events_for_subject(conn, subject_id, fact_ids)
     conn.commit()
@@ -109,6 +113,7 @@ def purge_tombstones(conn: sqlite3.Connection, older_than_days: int = 30) -> Dic
     history = conn.execute(
         "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders), ids
     ).rowcount
+    evidence.purge_facts(conn, ids)
     conn.execute(
         "DELETE FROM facts WHERE id IN ({})".format(placeholders), ids
     )

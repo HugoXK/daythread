@@ -445,6 +445,7 @@ def _make_handler(
                         limit=limit,
                         include_sensitive=include_sensitive,
                         include_archived=include_archived,
+                        explain=explain,
                     )
                     if explain:
                         return 200, payload

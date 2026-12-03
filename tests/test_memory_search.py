@@ -295,5 +295,118 @@ class SearchCliTest(SearchTestCase):
         self.assertEqual(len(json.loads(out)), 2)
 
 
+class TransactionTest(SearchTestCase):
+    """A search is a read path: it must never commit the caller's open work.
+
+    The two counterexample cases are adopted from Daythread Test's verified red
+    test at /tmp/test269/verify/test_269_b1.py (Test wrote it against
+    ``2770a245``; it failed there with 2 failures) and only re-homed onto the
+    shared fixture. The metrics case is the other half of ruling 7368000347.
+    """
+
+    def test_hybrid_search_does_not_commit_the_open_transaction(self):
+        self.add(value="tea")
+        self.conn.execute("BEGIN")
+        self.add(predicate="uncommitted", value="x", commit=False)
+        self.assertTrue(self.conn.in_transaction)
+        memory.hybrid_search(self.conn, "tea", now=NOW)
+        self.assertTrue(
+            self.conn.in_transaction, "search committed the caller's transaction"
+        )
+        self.conn.execute("ROLLBACK")
+        self.assertEqual(
+            0,
+            self.conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE predicate='uncommitted'"
+            ).fetchone()[0],
+        )
+
+    def test_empty_query_search_does_not_commit_either(self):
+        self.conn.execute("BEGIN")
+        self.add(predicate="uncommitted", value="y", commit=False)
+        memory.hybrid_search(self.conn, "", now=NOW)
+        self.assertTrue(self.conn.in_transaction, "empty-query search committed")
+        self.conn.execute("ROLLBACK")
+
+    def test_standalone_search_persists_its_metrics(self):
+        self.add(value="engineer")
+        self.conn.execute("DELETE FROM metrics")
+        self.conn.commit()
+        memory.hybrid_search(self.conn, "engineer", now=NOW)
+        row = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'memory.search_ms'"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertGreaterEqual(row[0], 0.0)
+
+
+class SearchMetricsTest(SearchTestCase):
+    def metric(self, name):
+        row = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = ?", (name,)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def test_explain_ms_is_zero_without_explain(self):
+        self.add(value="engineer")
+        memory.hybrid_search(self.conn, "engineer", now=NOW)
+        self.assertEqual(self.metric("memory.search_explain_ms"), 0.0)
+
+    def test_explain_ms_is_written_when_requested(self):
+        self.add(value="engineer")
+        memory.hybrid_search(self.conn, "engineer", now=NOW, explain=True)
+        value = self.metric("memory.search_explain_ms")
+        self.assertIsNotNone(value)
+        self.assertGreaterEqual(value, 0.0)
+
+
+class DegradedSemanticsTest(SearchTestCase):
+    def test_query_with_no_hit_anywhere_is_not_degraded(self):
+        self.add(value="engineer")
+        payload = memory.hybrid_search(self.conn, "zzz-no-such-token-anywhere", now=NOW)
+        self.assertFalse(payload["degraded"])
+        self.assertIsNone(payload["degraded_reason"])
+        self.assertEqual(payload["results"], [])
+        row = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'memory.search_degraded'"
+        ).fetchone()
+        self.assertEqual(row[0], 0.0)
+
+
+class FilteredLexicalTest(SearchTestCase):
+    def test_filter_and_term_run_on_fts_without_a_false_degraded_flag(self):
+        maya = self.add(subject_id="maya", value="engineer", tags=["core"])
+        self.add(subject_id="sam", value="engineer", tags=["ops"])
+        payload = memory.hybrid_search(self.conn, "engineer subject:maya", now=NOW)
+        self.assertFalse(payload["degraded"])
+        self.assertIsNone(payload["degraded_reason"])
+        self.assertEqual([item["id"] for item in payload["results"]], [maya["id"]])
+        entry = next(
+            item for item in payload["candidates"] if item["fact_id"] == maya["id"]
+        )
+        self.assertIn("lexical", [source["source"] for source in entry["sources"]])
+
+    def test_tag_and_predicate_filters_also_avoid_the_ambiguous_join(self):
+        fact = self.add(subject_id="maya", value="engineer", tags=["core"])
+        payload = memory.hybrid_search(
+            self.conn, "engineer predicate:role tag:core", now=NOW
+        )
+        self.assertFalse(payload["degraded"])
+        self.assertIsNone(payload["degraded_reason"])
+        self.assertEqual([item["id"] for item in payload["results"]], [fact["id"]])
+
+
+class QuotedFilterGrammarTest(SearchTestCase):
+    def test_quoted_field_prefix_stays_a_term(self):
+        parsed = memory.parse_search_query('"subject:maya"')
+        self.assertEqual(parsed["terms"], ["subject:maya"])
+        self.assertEqual(parsed["filters"]["subject"], [])
+
+    def test_quoted_value_after_an_unquoted_prefix_is_still_a_filter(self):
+        parsed = memory.parse_search_query('subject:"maya ross"')
+        self.assertEqual(parsed["filters"]["subject"], ["maya ross"])
+        self.assertEqual(parsed["terms"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

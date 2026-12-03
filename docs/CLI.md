@@ -334,7 +334,8 @@ Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
 ### Fact search ranking
 
 `dt fact search "<query>"` runs a deterministic hybrid ranker. The query is
-split into lexical terms (double quotes keep a phrase) and `subject:`,
+split into lexical terms (double quotes keep a phrase, and a `field:value`
+written inside the quotes stays a term rather than a filter) and `subject:`,
 `predicate:`, `tag:` filters; filters restrict every candidate list, and a
 repeated field is an AND. Candidates come from FTS5, from the structured filter
 list, and — only when they are already candidates — from recent facts, which
@@ -355,12 +356,18 @@ score and the include/exclude reason for every candidate, and
 
 Sensitivity is filtered at the storage boundary before ranking, never after, so
 `secret`/`health` rows are absent from candidates, results and explain output
-unless `--include-sensitive` is passed. When FTS5 is unavailable — or a match
-misses while a substring exists — the LIKE path runs instead and the payload is
-marked `degraded` with `fts_unavailable` or `fts_no_match`. A corrupt candidate
-row is skipped and counted in `skipped_corrupt`; one bad row never fails the
-query. Search metrics are `memory.search_ms`, `memory.search_candidates`,
-`memory.search_degraded` and `memory.search_explain_ms`;
+unless `--include-sensitive` is passed. When the `facts_fts` table is missing
+the LIKE path runs instead and the payload is marked `degraded` with
+`fts_unavailable`; when FTS5 answers nothing while a substring exists the LIKE
+path answers and the payload is marked `degraded` with `fts_no_match`. A query
+with no hit anywhere is a normal empty result, not a degraded one. A corrupt
+candidate row is skipped and counted in `skipped_corrupt`; one bad row never
+fails the query. Search metrics are `memory.search_ms`,
+`memory.search_candidates`, `memory.search_degraded` and
+`memory.search_explain_ms`; `memory.search_explain_ms` is `0.0` unless
+`--explain` (or `explain=1`) asked for the payload. A search is a read path: it
+writes its metrics but never commits, so inside a caller's open transaction the
+rows join that transaction and roll back with it.
 `scripts/evaluate_retrieval.py` measures nDCG@10, MRR and p95 on a throwaway
 home. Ranking itself stores nothing about the query.
 

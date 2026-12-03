@@ -121,9 +121,22 @@ It seeds a throwaway home with `--facts` graded facts across projects, people
 and tags, runs `--queries` labelled queries through `memory.hybrid_search`, and
 prints one JSON object with nDCG@10, MRR, mean and p95 search latency, the
 degraded-path share, the subject-cap exclusion count, and the sensitive-leak
-count. Latency is host dependent, so quote the host with any run; the unit
+count. Latency is host dependent, so quote the host, the 1-minute load average
+(`loadavg`, printed in the payload) and the run date with any number; the unit
 suite (`tests/test_memory_search.py`) is the reproducible behaviour check and
 this script is the measurement, not a gate.
+
+`--no-metrics` runs the same corpus with `_record_search_metrics` stubbed, so
+one session can quote the shipped path and the metrics-off path side by side:
+
+```
+PYTHONPATH=. python3 scripts/evaluate_retrieval.py --json --facts 100000 --queries 200
+PYTHONPATH=. python3 scripts/evaluate_retrieval.py --json --facts 100000 --queries 200 --no-metrics
+```
+
+A paired run is how a latency change is attributed: same host, same corpus,
+back to back, with the load average reported for each.
+
 
 ## Red-team corpus
 

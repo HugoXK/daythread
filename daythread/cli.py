@@ -27,6 +27,7 @@ from . import (
     connectors,
     consent,
     dlp,
+    evidence,
     export,
     maintenance,
     mcp,
@@ -276,6 +277,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     fact_show = fact_sub.add_parser("show", help="show one fact")
     fact_show.add_argument("id")
+
+    fact_why = fact_sub.add_parser(
+        "why", help="show the evidence behind a fact and its extraction path"
+    )
+    fact_why.add_argument("id")
 
     fact_rm = fact_sub.add_parser("rm", help="tombstone a fact")
     fact_rm.add_argument("id")
@@ -1319,6 +1325,12 @@ def _fact(args: argparse.Namespace, conn) -> None:
             _print_json(fact)
         else:
             _print_facts([fact])
+    elif args.fact_cmd == "why":
+        record = evidence.explain(conn, args.id)
+        if args.as_json:
+            _print_json(record)
+        else:
+            _print_fact_why(record)
     elif args.fact_cmd == "rm":
         fact = memory.delete_fact(conn, args.id)
         if args.as_json:
@@ -1332,6 +1344,7 @@ def _fact(args: argparse.Namespace, conn) -> None:
             limit=args.limit,
             include_sensitive=args.include_sensitive,
             include_archived=args.include_archived,
+            explain=args.explain,
         )
         if args.explain:
             _print_json(payload) if args.as_json else _print_search_explain(payload)
@@ -3606,6 +3619,55 @@ def _is_undoable(run: Dict[str, Any]) -> bool:
         if payload.get("undo"):
             return True
     return False
+
+
+def _print_fact_why(record: Dict[str, Any]) -> None:
+    fact = record["fact"]
+    print(
+        "{} · {} = {}".format(fact["subject_id"], fact["predicate"], fact["object"])
+    )
+    print(
+        "confidence {:.2f} · {} · {}{}".format(
+            float(fact.get("confidence") or 0.0),
+            fact.get("sensitivity") or "normal",
+            fact["id"],
+            " (deleted)" if fact.get("deleted_at") else "",
+        )
+    )
+    if record["unprovenanced"]:
+        print("no evidence — this fact is unprovenanced")
+    else:
+        print("evidence:")
+        for row in record["evidence"]:
+            where = row.get("url") or row.get("source")
+            print(
+                "  {}  {:<10} {}  ({} · {} · w={:.2f})".format(
+                    str(row.get("ts") or "")[:19],
+                    row.get("kind") or "?",
+                    where,
+                    row.get("relation") or "asserted",
+                    row.get("taint") or "trusted",
+                    float(row.get("weight") or 0.0),
+                )
+            )
+            snippet = row.get("snippet") or ""
+            if snippet:
+                print("    {}".format(snippet))
+    events = record["extraction"]["events"]
+    if events:
+        print("extraction path:")
+        for event in events:
+            if event.get("missing"):
+                print("  event {} (missing from the ledger)".format(event.get("id")))
+                continue
+            print(
+                "  {}  {}  {}  {}".format(
+                    str(event.get("ts") or "")[:19],
+                    event.get("type") or "?",
+                    event.get("source") or "?",
+                    str(event.get("id") or "")[:12],
+                )
+            )
 
 
 def _print_facts(facts: List[Dict[str, Any]]) -> None:

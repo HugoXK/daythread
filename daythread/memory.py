@@ -11,6 +11,7 @@ from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
+from . import evidence as evidence_graph
 from . import obs
 from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
 from .ledger import append_event
@@ -321,6 +322,33 @@ def add_fact(
             1.0,
         ),
     )
+    # Every fact gets evidence at creation time (#71). The snippet is the event
+    # payload this fact was born from, clipped; for a sensitive fact the readable
+    # snippet never leaves the fact table, only the hash and the source survive.
+    if sensitivity in ("secret", "health"):
+        snippet = "[redacted: sensitivity={}]".format(sensitivity)
+    else:
+        snippet = "{} = {}".format(predicate, canonical(value))
+    evidence_row = evidence_graph.add_evidence(
+        conn,
+        source=source,
+        kind="event",
+        snippet=snippet,
+        taint=taint,
+        ts=now,
+        metadata={
+            "event_id": event["id"],
+            "subject_id": subject_id,
+            "predicate": predicate,
+            "sensitivity": sensitivity,
+        },
+        commit=False,
+    )
+    evidence_graph.link(conn, fact_id, evidence_row["id"], commit=False)
+    conn.execute(
+        "UPDATE facts SET primary_evidence_id = ? WHERE id = ?",
+        (evidence_row["id"], fact_id),
+    )
     if commit:
         conn.commit()
     fact = get_fact(conn, fact_id)
@@ -494,6 +522,9 @@ def delete_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:
         "UPDATE facts SET deleted_at = ?, updated_at = ? WHERE id = ?",
         (now, now, fact_id),
     )
+    # A tombstone must not leave a readable snippet behind (#71): blank the
+    # snippets only this fact used, keep every content hash for the audit trail.
+    evidence_graph.redact_fact(conn, fact_id)
     conn.commit()
     after = get_fact(conn, fact_id)
     _append_history(conn, fact_id, event["id"], "delete", fact, after)
@@ -1674,15 +1705,19 @@ def parse_search_query(text: str) -> Dict[str, Any]:
 
     Double quotes keep a phrase together; an unbalanced quote runs to the end of
     the input instead of raising. Only the three documented fields are filters,
-    so a term such as ``http:`` stays lexical.
+    so a term such as ``http:`` stays lexical, and a ``field:value`` written
+    inside double quotes stays a term because its prefix is quoted.
     """
     raw = text or ""
     terms: List[str] = []
     filters: Dict[str, List[str]] = {"subject": [], "predicate": [], "tag": []}
 
-    def consume(token: str) -> None:
+    def consume(token: str, quoted_prefix: bool) -> None:
         value = token.strip()
         if not value:
+            return
+        if quoted_prefix:
+            terms.append(value)
             return
         lowered = value.lower()
         for field in ("subject", "predicate", "tag"):
@@ -1694,16 +1729,20 @@ def parse_search_query(text: str) -> Dict[str, Any]:
 
     token: List[str] = []
     quoted = False
+    quoted_prefix = False
     for char in raw:
         if char == '"':
             quoted = not quoted
             continue
         if char.isspace() and not quoted:
-            consume("".join(token))
+            consume("".join(token), quoted_prefix)
             token = []
+            quoted_prefix = False
             continue
+        if not token:
+            quoted_prefix = quoted
         token.append(char)
-    consume("".join(token))
+    consume("".join(token), quoted_prefix)
     return {"raw": raw, "terms": terms, "filters": filters}
 
 
@@ -1719,20 +1758,20 @@ def _search_where(
     Sensitivity is enforced here, before any candidate exists: a filtered row is
     never scored, so no ranker, cutoff, or explain output can leak it.
     """
-    clauses = ["deleted_at IS NULL", "superseded_by IS NULL"]
+    clauses = ["facts.deleted_at IS NULL", "facts.superseded_by IS NULL"]
     params: List[Any] = []
     if not include_archived:
-        clauses.append("archived_at IS NULL")
+        clauses.append("facts.archived_at IS NULL")
     if not include_sensitive:
-        clauses.append("sensitivity NOT IN ('secret', 'health')")
+        clauses.append("facts.sensitivity NOT IN ('secret', 'health')")
     for value in filters.get("subject", []):
-        clauses.append("subject_id = ?")
+        clauses.append("facts.subject_id = ?")
         params.append(value)
     for value in filters.get("predicate", []):
-        clauses.append("predicate = ?")
+        clauses.append("facts.predicate = ?")
         params.append(value)
     for value in filters.get("tag", []):
-        clauses.append("tags LIKE ? ESCAPE '\\'")
+        clauses.append("facts.tags LIKE ? ESCAPE '\\'")
         params.append("%" + _like_escape(canonical(value)) + "%")
     return " AND ".join(clauses), params
 
@@ -1842,24 +1881,31 @@ def _gather_candidates(
             try:
                 ids = _fetch_fact_rows(
                     conn,
-                    "SELECT f.* FROM facts f JOIN facts_fts ON facts_fts.rowid = f.rowid"
+                    "SELECT facts.* FROM facts JOIN facts_fts"
+                    " ON facts_fts.rowid = facts.rowid"
                     " WHERE facts_fts MATCH ? AND " + where +
-                    " ORDER BY bm25(facts_fts), julianday(f.updated_at) DESC, f.id ASC LIMIT ?",
+                    " ORDER BY bm25(facts_fts), julianday(facts.updated_at) DESC,"
+                    " facts.id ASC LIMIT ?",
                     [match] + list(params) + [limit],
                     facts,
                     skipped,
                 )
             except sqlite3.OperationalError:
+                # A missing FTS table is unavailability; any other error is a
+                # broken statement, which must surface instead of masquerading
+                # as a degraded index (B3).
+                if _fts_available(conn):
+                    raise
                 fts_ready = False
                 ids = []
         if ids:
             lists["lexical"] = ids
         else:
-            degraded = True
-            reason = "fts_unavailable" if not fts_ready else "fts_no_match"
             like_where = " OR ".join(
-                "(subject_id LIKE ? ESCAPE '\\' OR predicate LIKE ? ESCAPE '\\'"
-                " OR object LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')"
+                "(facts.subject_id LIKE ? ESCAPE '\\'"
+                " OR facts.predicate LIKE ? ESCAPE '\\'"
+                " OR facts.object LIKE ? ESCAPE '\\'"
+                " OR facts.tags LIKE ? ESCAPE '\\')"
                 for _ in terms
             )
             like_params: List[Any] = []
@@ -1869,13 +1915,21 @@ def _gather_candidates(
             ids = _fetch_fact_rows(
                 conn,
                 "SELECT * FROM facts WHERE " + where + " AND (" + like_where + ")"
-                " ORDER BY julianday(updated_at) DESC, id ASC LIMIT ?",
+                " ORDER BY julianday(facts.updated_at) DESC, facts.id ASC LIMIT ?",
                 list(params) + like_params + [limit],
                 facts,
                 skipped,
             )
             if ids:
                 lists["lexical"] = ids
+            if not fts_ready:
+                degraded = True
+                reason = "fts_unavailable"
+            elif ids:
+                # FTS missed but the substring exists: the LIKE path answered.
+                degraded = True
+                reason = "fts_no_match"
+            # No FTS hit and no substring anywhere is a normal empty result.
 
     filtered = any(parsed["filters"].get(field) for field in ("subject", "predicate", "tag"))
     if filtered:
@@ -1910,17 +1964,34 @@ def _gather_candidates(
 
 
 def _record_search_metrics(
-    conn: sqlite3.Connection, started: float, candidates: int, degraded: bool, explain_ms: float
+    conn: sqlite3.Connection,
+    started: float,
+    candidates: int,
+    degraded: bool,
+    explain_ms: float,
+    owned_transaction: bool = True,
 ) -> None:
-    obs.set_metrics(
-        conn,
-        {
-            "memory.search_ms": round((perf_counter() - started) * 1000.0, 3),
-            "memory.search_candidates": float(candidates),
-            "memory.search_degraded": 1.0 if degraded else 0.0,
-            "memory.search_explain_ms": round(explain_ms, 3),
-        },
-    )
+    """Record search metrics without ever committing the caller's open work.
+
+    ``obs.set_metrics`` commits, which is right for a standalone search and
+    wrong inside a caller's transaction. When the search did not open the
+    transaction itself the rows are written into it instead, so they roll back
+    with the caller's work rather than committing it (B1).
+    """
+    values = {
+        "memory.search_ms": round((perf_counter() - started) * 1000.0, 3),
+        "memory.search_candidates": float(candidates),
+        "memory.search_degraded": 1.0 if degraded else 0.0,
+        "memory.search_explain_ms": round(explain_ms, 3),
+    }
+    if not owned_transaction:
+        now = utc_now()
+        conn.executemany(
+            "INSERT OR REPLACE INTO metrics(name, value, updated_at) VALUES(?, ?, ?)",
+            [(name, float(value), now) for name, value in values.items()],
+        )
+        return
+    obs.set_metrics(conn, values)
 
 
 def hybrid_search(
@@ -1931,9 +2002,11 @@ def hybrid_search(
     include_archived: bool = False,
     now: Optional[datetime] = None,
     subject_cap: Optional[int] = None,
+    explain: bool = False,
 ) -> Dict[str, Any]:
     """Rank facts from lexical, structured and recency sources, and explain every row."""
     started = perf_counter()
+    owned_transaction = not conn.in_transaction
     parsed = parse_search_query(query)
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
@@ -1971,7 +2044,7 @@ def hybrid_search(
         "candidates": [],
     }
     if not parsed["terms"] and not any(parsed["filters"].values()):
-        _record_search_metrics(conn, started, 0, False, 0.0)
+        _record_search_metrics(conn, started, 0, False, 0.0, owned_transaction)
         return payload
     where, params = _search_where(include_sensitive, include_archived, parsed["filters"])
     lists, facts, skipped, degraded, reason = _gather_candidates(
@@ -2052,8 +2125,9 @@ def hybrid_search(
         selected.append(entry)
     payload["candidates"] = entries
     payload["results"] = [facts[entry["fact_id"]] for entry in selected]
+    explain_ms = (perf_counter() - started) * 1000.0 if explain else 0.0
     _record_search_metrics(
-        conn, started, len(entries), degraded, (perf_counter() - started) * 1000.0
+        conn, started, len(entries), degraded, explain_ms, owned_transaction
     )
     return payload
 
