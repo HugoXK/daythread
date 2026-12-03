@@ -145,13 +145,21 @@ class TaskFeed:
 
 
 def _paged_task_feed(pages, per_page=1, start=1795000000):
-    """A task feed with one page per entry and a next-page token on each."""
+    """A task feed in the provider's newest-first order.
+
+    Page 0 holds the newest tasks and the last page the oldest, which is how the
+    Feishu task list pages. Building the fixture the other way round let a capped
+    sync look correct while it stepped over rows it had never stored, so this is
+    the order the acceptance tests have to use.
+    """
+    total = pages * per_page
     built = []
     for page in range(pages):
+        offset = total - (page + 1) * per_page
         items = [
             _task(
-                "t{}".format(page * per_page + index),
-                updated_at=str(start + page * per_page + index),
+                "t{}".format(offset + index),
+                updated_at=str(start + offset + index),
             )
             for index in range(per_page)
         ]
@@ -160,6 +168,36 @@ def _paged_task_feed(pages, per_page=1, start=1795000000):
         if not last:
             data["page_token"] = str(page + 1)
         built.append({"data": data})
+    return TaskFeed(built)
+
+
+def _tie_task_feed(total, per_page=100, stamp="1795003600", prefix="g"):
+    """A feed whose tasks all share one ``updated_at`` and split across pages.
+
+    Request order (page by page) is deliberately unrelated to the listing order
+    the connector sorts by: ``(milliseconds, guid)`` orders ``g10`` before
+    ``g2``, so a cut made on the sorted list lands on a different page than the
+    rows it leaves behind.
+    """
+    built = []
+    page = 0
+    remaining = total
+    while remaining > 0:
+        size = min(per_page, remaining)
+        items = [
+            _task(
+                "{}{}".format(prefix, page * per_page + index),
+                updated_at=stamp,
+            )
+            for index in range(size)
+        ]
+        remaining -= size
+        last = remaining <= 0
+        data = {"items": items, "has_more": not last}
+        if not last:
+            data["page_token"] = str(page + 1)
+        built.append({"data": data})
+        page += 1
     return TaskFeed(built)
 
 
@@ -528,20 +566,21 @@ class FeishuConnectorTest(unittest.TestCase):
         )
         run = self._task_connector(feed)
         self.assertEqual(run()["items"], 1)
-        self.assertEqual(
-            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
-            "1795000000|t2",
-        )
+        state = connectors.get_state(self.conn, "feishu.tasks")
+        # The watermark is the newest row stored, not the last one read: t2 is
+        # still below it and the floor is what keeps it reachable. A watermark
+        # at t2's stamp would step over every row cut off in the same pass.
+        self.assertEqual(state["task_sync_token"], "1795003600|t1")
+        self.assertEqual(state[connectors.TASK_FLOOR_KEY], "1795003600|t1")
         self.assertEqual(run()["items"], 1)
         stored = {
             row["external_id"]
             for row in self.conn.execute("SELECT external_id FROM tasks")
         }
         self.assertEqual(stored, {"t1", "t2"})
-        self.assertEqual(
-            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
-            "1795003600|t1",
-        )
+        state = connectors.get_state(self.conn, "feishu.tasks")
+        self.assertEqual(state["task_sync_token"], "1795003600|t1")
+        self.assertNotIn(connectors.TASK_FLOOR_KEY, state)
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_task_cursor_never_skips_same_stamp_truncation(self):
@@ -669,6 +708,109 @@ class FeishuConnectorTest(unittest.TestCase):
         )
         self.assertFalse(broken["cap_hit"])
         self.assertEqual(connectors.get_state(self.conn, "feishu.tasks"), before)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_cap_stop_keeps_the_oldest_page(self):
+        # The seat-1 repro: 30 tasks over six newest-first pages, max_items=7,
+        # so the page cap stops the first sync after five pages with 23 rows
+        # waiting. The old shape stored the oldest rows, advanced its watermark
+        # on the cap and reported the last sync as a success with inserted=0
+        # while t0..t4 were still missing.
+        set_setting(self.conn, "connector.max_items", "7")
+        feed = _paged_task_feed(6, per_page=5)
+        run = self._task_connector(feed)
+        result = None
+        for _ in range(10):
+            result = run()
+            stored = self.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            if stored == 30:
+                break
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        self.assertEqual(
+            stored, {"t{}".format(index) for index in range(30)}
+        )
+        # The sync that finished the feed had nothing left to promise.
+        self.assertFalse(result["cap_hit"])
+        state = connectors.get_state(self.conn, "feishu.tasks")
+        self.assertNotIn(connectors.TASK_PAGE_KEY, state)
+        self.assertNotIn(connectors.TASK_FLOOR_KEY, state)
+        self.assertEqual(state["task_sync_token"], "1795000029|t29")
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_tie_feed_loses_nothing_across_page_boundaries(self):
+        # 251 tasks share one updated_at and split over three pages, while the
+        # listing sorts them by guid. The cut at max_items therefore falls on a
+        # page unrelated to the rows left behind; resuming from that page used
+        # to skip an earlier page, move the watermark past the rows it never
+        # read, and drop them for good (250/251 at 5f041b8c).
+        feed = _tie_task_feed(251, per_page=100)
+        run = self._task_connector(feed)
+        for _ in range(8):
+            run()
+            stored = self.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            if stored == 251:
+                break
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        expected = {"g{}".format(index) for index in range(251)}
+        self.assertEqual(expected - stored, set())
+        self.assertEqual(stored, expected)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_one_stamp_feed_past_the_page_cap_completes(self):
+        # 600 tasks, one updated_at, six pages, max_items=1000: the cap stops the
+        # first sync after five pages. The resume page has to bring the sixth
+        # page in, and the whole feed has to land.
+        set_setting(self.conn, "connector.max_items", "1000")
+        feed = _tie_task_feed(600, per_page=100)
+        run = self._task_connector(feed)
+        run()
+        run()
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        expected = {"g{}".format(index) for index in range(600)}
+        self.assertEqual(expected - stored, set())
+        self.assertEqual(stored, expected)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_missing_next_token_is_not_a_clean_cap_stop(self):
+        # A page that says has_more but carries no page_token is broken, not a
+        # boundary: the unread pages sit below any watermark taken here, so no
+        # resume page and no cursor may be written, and the next sync retries
+        # page one instead of jumping past the tail.
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("t1", updated_at="1795005000")],
+                        "has_more": True,
+                    }
+                },
+                {
+                    "data": {
+                        "items": [_task("t0", updated_at="1795000000")],
+                        "has_more": False,
+                    }
+                },
+            ]
+        )
+        run = self._task_connector(feed)
+        result = run()
+        self.assertFalse(result["cap_hit"])
+        self.assertEqual(len(feed.requests), 1)
+        state = connectors.get_state(self.conn, "feishu.tasks")
+        self.assertNotIn(connectors.TASK_CURSOR_KEY, state)
+        self.assertNotIn(connectors.TASK_PAGE_KEY, state)
+        run()
+        self.assertEqual(len(feed.requests), 2)
+        self.assertNotIn("page_token=", feed.requests[1].full_url)
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_task_sync_cut_inside_a_page_resumes_from_that_page(self):

@@ -26,27 +26,29 @@
   page token (#131). `task_sync_token` stores the newest `updated_at`
   (`completed_at`, then `created_at` as fallbacks) among the tasks actually
   stored, at the precision the provider sent (milliseconds kept), together with
-  the task `guid` as a tiebreak, so a second sync lists only changed tasks and a
-  truncation cut inside a group of tasks sharing one stamp resumes instead of
-  skipping the rest. `task_sync_page` stores the page the next listing resumes
-  from: a sync that stops at the `MAX_PAGES` cap, or that truncates the read
-  prefix at `connector.max_items`, continues at that page next time instead of
-  re-reading pages one to `MAX_PAGES` and never reaching the tail, and a cut
-  inside a page resumes from that page's first row so nothing above the cut is
-  skipped. The watermark is written after `connector.max_items`
-  truncation, only over a clean read prefix — the listing reached its last page,
-  or stopped at the `MAX_PAGES` page cap — and never steps over a task that was
-  not stored, so a feed longer than the cap keeps making progress instead of
-  re-reading the same oldest slice with `inserted=0` forever. A page cap stop is
-  reported as `cap_hit` in the sync result (and in `dt connector sync`, the
-  connector tool summary and the audit detail) so the cut is visible; a
-  malformed page or a missing next-page token still keeps the cursor and the
-  resume page where they were. A provider `400` whose body says `invalid
-  page_token` now raises `ProviderError` with the provider's message (redacted)
-  and clears the watermark and the resume page, re-listing from page 1 once
-  inside the same sync;
-  `5xx` leaves the stored cursor untouched. `dt connector reset feishu.tasks`
-  still drops it.
+  the task `guid` as a tiebreak, so a second sync lists only changed tasks.
+  Pages are handled in the order the provider returns them, newest first, and a
+  listing is never re-sorted: a task list can hand out hundreds of tasks that
+  share one `updated_at`, and a `(milliseconds, guid)` order is then unrelated
+  to the page order — sorting the window made a `connector.max_items` cut land
+  on a page that held none of the rows it left behind, and the drain skipped
+  them for good. `task_sync_page` stores the page the next listing continues
+  from and `task_sync_floor` stores the last row already stored: the next sync
+  re-reads that page, drops the rows up to the floor and drains everything
+  after it, so a cut inside a page and a `MAX_PAGES` page-cap stop both keep
+  making progress instead of leaving the tail unread. The watermark is advanced
+  only on a clean pass — the listing reached its last page, or the page-one
+  pass stored the feed's newest row and the floor keeps the rest reachable —
+  and never over a page that was not read. `cap_hit` in the sync result (and in
+  `dt connector sync`, the connector tool summary and the audit detail) is
+  reported only when rows were actually left for the next sync, so an idle pass
+  no longer promises "the rest is listed on the next sync". A malformed page or
+  a missing next-page token keeps the watermark, the page and the floor where
+  they were. A provider `400` whose body says `invalid page_token` now raises
+  `ProviderError` with the provider's message (redacted) and clears the
+  watermark, the page and the floor, re-listing from page 1 once inside the
+  same sync; `5xx` leaves the stored cursor untouched.
+  `dt connector reset feishu.tasks` still drops it.
 - Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
   run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
   fails on new as well as stale entries; the checker lives in the `dev` extra

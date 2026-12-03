@@ -666,6 +666,8 @@ TASK_CURSOR_MAX = 128
 TASK_CURSOR_SEP = "|"
 TASK_PAGE_KEY = "task_sync_page"
 TASK_PAGE_MAX = 1024
+TASK_FLOOR_KEY = "task_sync_floor"
+TASK_FLOOR_MAX = 128
 
 
 def _feishu_task_page(state: Dict[str, str]) -> str:
@@ -694,6 +696,42 @@ def _store_task_page(state: Dict[str, str], token: str) -> None:
             "task_sync_page is longer than {} characters".format(TASK_PAGE_MAX)
         )
     state[TASK_PAGE_KEY] = token
+
+
+def _feishu_task_floor(state: Dict[str, str]):
+    """Read the drain floor as ``(milliseconds, guid)``.
+
+    Pages are read newest-first, so a listing is drained from its newest end:
+    the floor is the oldest task already stored by the current drain, and the
+    next pass keeps only rows strictly older than it. A ``None`` floor means the
+    drain is finished and the watermark is the boundary. A value without the
+    guid half reads as ``(milliseconds, "")``, which only makes the walk longer,
+    never shorter.
+    """
+    value = state.get(TASK_FLOOR_KEY)
+    if not isinstance(value, str):
+        return None
+    text, _, guid = value.partition(TASK_CURSOR_SEP)
+    parsed = _feishu_timestamp(text)
+    if parsed is None:
+        return None
+    return parsed[0], guid
+
+
+def _store_task_floor(state: Dict[str, str], stamp) -> None:
+    """Persist (or clear) the floor of the current newest-first drain."""
+    if stamp is None:
+        state.pop(TASK_FLOOR_KEY, None)
+        return
+    millis, text, guid = stamp
+    if not isinstance(text, str) or not text:
+        raise ValidationError("task_sync_floor must be a non-empty string")
+    value = "{}{}{}".format(text, TASK_CURSOR_SEP, guid) if guid else text
+    if len(value) > TASK_FLOOR_MAX:
+        raise ValidationError(
+            "task_sync_floor is longer than {} characters".format(TASK_FLOOR_MAX)
+        )
+    state[TASK_FLOOR_KEY] = value
 
 
 def _feishu_timestamp(value):
@@ -767,10 +805,13 @@ def _store_task_cursor(state: Dict[str, str], text: str, guid: str = "") -> None
 
 def _feishu_task_list(
     base: str, token, opener, start_token: str = ""
-) -> Tuple[List[Dict[str, Any]], bool, bool, str]:
+) -> Tuple[List[Dict[str, Any]], bool, bool, str, List[str]]:
     """Page the task list, stopping quietly on a malformed page.
 
-    Returns ``(tasks, complete, capped, next_token)``. ``complete`` is True only
+    Returns ``(tasks, complete, capped, next_token, page_order)``. ``page_order``
+    lists the token each requested page was fetched with, in request order, so a
+    caller can tell which page comes first instead of trusting the token string.
+    ``complete`` is True only
     when the provider said there was no next page. ``capped`` is True when the
     page cap stopped the listing with more pages still advertised; that is a
     clean prefix of the feed, not a broken response. Both are False when a page
@@ -791,11 +832,13 @@ def _feishu_task_list(
     complete = False
     capped = False
     next_token = ""
+    page_order: List[str] = []
     for _ in range(MAX_PAGES):
         url = "{}/open-apis/task/v2/tasks?page_size=100".format(base)
         if page_token:
             url += "&page_token={}".format(quote(page_token))
         page_start = page_token
+        page_order.append(page_start)
         payload = _http_json(url, token, opener)
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
@@ -827,27 +870,37 @@ def _feishu_task_list(
         # page-boundary stop, not a broken page, and the last token we saw is
         # where the next sync must continue.
         capped = True
-    return tasks, complete, capped, next_token
+    return tasks, complete, capped, next_token, page_order
 
 
-def _feishu_task_items(tasks: List[Any], cursor) -> List[Dict[str, Any]]:
-    """Turn provider tasks into connector items newer than ``cursor``.
+def _feishu_task_items(
+    tasks: List[Any], cursor, floor=None
+) -> List[Dict[str, Any]]:
+    """Turn the provider's newest-first window into connector items.
 
-    The cursor is a local watermark, not a provider delta: it is the
-    ``(milliseconds, guid)`` pair of the newest task already stored, and every
-    task at or below that pair is skipped. Both halves matter. A timestamp alone
-    is not a total order, so two tasks updated inside the same millisecond would
-    compare equal and a truncation cut between them would drop one forever; the
-    guid makes the order total so the next listing resumes after the stored task
-    instead of re-reading the same page.
+    The order is the provider's, never a re-sort: a task list can hand out
+    hundreds of tasks that share one ``updated_at``, and ``(milliseconds, guid)``
+    is then unrelated to the order the pages arrive in. Sorting re-ordered the
+    rows, so a cut made on the sorted list landed on a page that held none of the
+    rows it left behind, and the drain skipped them for good.
 
-    Items are returned oldest first so that a caller that truncates to
-    ``connector.max_items`` stores the oldest unseen tasks first and the
-    watermark can move without ever stepping over a task that was not stored.
-    Items with no readable timestamp cannot be compared, so they are never
+    Two boundaries select rows:
+
+    * ``floor`` (a drain in progress): the last row stored by the previous pass,
+      as ``(milliseconds, guid)``. Its row is found by guid and everything after
+      it in provider order is the drain's work, so a tie group is never cut by
+      guid. When the row is not in this window — the drain resumed on a later
+      page, or the task is gone — every row is a candidate: re-emitting a stored
+      row costs one ignored insert, skipping one loses it for good.
+    * ``cursor`` (no drain): the ``(milliseconds, guid)`` of the newest task
+      already stored; every row at or below it is skipped. A legacy cursor
+      without a guid only re-emits rows, it never skips one.
+
+    Rows with no readable timestamp cannot be compared, so they are never
     skipped and are returned last.
     """
-    result: List[Dict[str, Any]] = []
+    stamped: List[Dict[str, Any]] = []
+    unstamped: List[Dict[str, Any]] = []
     seen = set()
     for task in tasks:
         if not isinstance(task, dict):
@@ -863,8 +916,6 @@ def _feishu_task_items(tasks: List[Any], cursor) -> List[Dict[str, Any]]:
         )
         if stamp is not None:
             stamp = (stamp[0], stamp[1], external_id)
-            if cursor is not None and (stamp[0], stamp[2]) <= cursor:
-                continue
         due = task.get("due") or {}
         due_ts = due.get("timestamp") if isinstance(due, dict) else None
         status = str(task.get("status", "")).lower()
@@ -884,19 +935,29 @@ def _feishu_task_items(tasks: List[Any], cursor) -> List[Dict[str, Any]]:
         page = task.get("_feishu_task_page")
         if isinstance(page, str):
             item["_feishu_task_page"] = page
-        result.append(item)
-    result.sort(
-        key=lambda item: (
-            item.get("_feishu_task_ts") is None,
-            item["_feishu_task_ts"][0] if item.get("_feishu_task_ts") else 0,
-            item["_feishu_task_ts"][2] if item.get("_feishu_task_ts") else "",
-        )
-    )
-    return result
+        (stamped if stamp is not None else unstamped).append(item)
+    ordered = stamped + unstamped
+    if floor is None:
+        if cursor is None:
+            return ordered
+        kept: List[Dict[str, Any]] = []
+        for item in ordered:
+            stamp = item.get("_feishu_task_ts")
+            if stamp is not None and (stamp[0], stamp[2]) <= cursor:
+                continue
+            kept.append(item)
+        return kept
+    target = floor[-1]
+    for index, item in enumerate(ordered):
+        if item["external_id"] == target:
+            return ordered[index + 1 :]
+    # The row the drain stopped on is not in this window: the drain resumed on a
+    # later page, or the task was deleted. Everything here then sits after it.
+    return ordered
 
 
 class _TaskListing(list):
-    """Sync result that also says whether the listing reached the end."""
+    """Sync result that also carries where the newest-first walk stands."""
 
     def __init__(
         self,
@@ -904,69 +965,95 @@ class _TaskListing(list):
         complete: bool,
         capped: bool = False,
         next_token: str = "",
+        page_order: Optional[List[str]] = None,
     ) -> None:
         super(_TaskListing, self).__init__(items)
         self.complete = complete
         self.capped = capped
         self.next_token = next_token
+        self.page_order = list(page_order or [])
+        self.floor = None
+        self.cursor = None
 
 
-def _task_resume_page(listing: "_TaskListing", limit: int) -> str:
+def _task_resume_page(
+    listing: "_TaskListing", limit: int, floor_next
+) -> str:
     """The page token the next sync should continue from.
 
-    * The ``limit`` cut left rows of this listing unstored: resume from the page
-      that holds the first unstored row, because its rows above the watermark
-      are still unheard.
-    * The whole listing was read (``complete``): return "" so the next sync
-      starts at page one, where the watermark filter makes it a no-op.
-    * The page cap stopped a listing that still had pages: resume exactly at
-      ``next_token`` instead of re-reading pages one to ``MAX_PAGES`` and never
-      reaching the tail.
+    ``listing`` is already the candidate window in provider order, so the rows
+    below the cut are exactly ``listing[limit:]``; they are the drain's work and
+    the next pass must start on the earliest page that holds one. The page comes
+    from ``_feishu_task_page`` on the row, matched against the tokens the listing
+    was fetched with, so a pending row on an earlier page is not skipped by
+    resuming from a later one.
 
-    A listing that broke on a malformed page keeps the page it started from, so
-    the next sync retries that page rather than jumping past it.
+    * Nothing is pending inside the window and the page cap stopped the listing:
+      resume at ``next_token`` so the pages past the cap are actually requested.
+    * Nothing is pending and the listing reached its last page: return ``None``
+      so the caller clears the page and the floor; the next sync is a fresh pass.
+    * A listing that broke on a malformed page keeps the page it started from,
+      so the next sync retries that page rather than jumping past it.
     """
-    if limit < len(listing):
-        first = listing[limit]
-        token = first.get("_feishu_task_page") if isinstance(first, dict) else ""
+    pending = list(listing[limit:])
+    if pending:
+        pages = set()
+        for item in pending:
+            token = item.get("_feishu_task_page")
+            if isinstance(token, str):
+                pages.add(token)
+        for token in getattr(listing, "page_order", ()) or ():
+            if token in pages:
+                return token
+        token = pending[0].get("_feishu_task_page")
         return token if isinstance(token, str) else ""
-    if listing.complete:
-        return ""
     if listing.capped:
         token = listing.next_token
         return token if isinstance(token, str) else ""
+    if listing.complete:
+        # Nothing pending and the listing reached its last page: the caller
+        # clears the page and the floor (``None`` means "no drain").
+        return None
     return getattr(listing, "resume_from", "") or ""
 
 
 def _feishu_task_sync(base: str):
     def sync(now, token, opener=None, state=None):
         state = state if state is not None else {}
+        floor = _feishu_task_floor(state)
         cursor = _feishu_task_cursor(state)
         start = _feishu_task_page(state)
         try:
-            tasks, complete, capped, next_token = _feishu_task_list(
+            tasks, complete, capped, next_token, page_order = _feishu_task_list(
                 base, token, opener, start
             )
         except ProviderError as exc:
             if not _feishu_cursor_expired(exc):
                 raise
-            # The page cursor expired mid-listing: drop the watermark and the
-            # resume page, and list once more from page 1. Dedupe by guid turns
-            # the two halves into one union without repeating a task. The
-            # recomputed watermark can move backwards (it is the newest of the
-            # slice that survives max_items), which only re-lists work; it can
-            # never move forward past a task that was not stored.
+            # The page token expired mid-listing: drop the watermark, the floor
+            # and the resume page, and list once more from page 1. Dedupe by guid
+            # turns the two halves into one union without repeating a task. The
+            # recomputed watermark can move backwards, which only re-lists work;
+            # it can never move forward past a task that was not stored.
             state.pop(TASK_CURSOR_KEY, None)
             state.pop(TASK_PAGE_KEY, None)
+            state.pop(TASK_FLOOR_KEY, None)
+            floor = None
             cursor = None
             start = ""
-            tasks, complete, capped, next_token = _feishu_task_list(
+            tasks, complete, capped, next_token, page_order = _feishu_task_list(
                 base, token, opener, start
             )
         listing = _TaskListing(
-            _feishu_task_items(tasks, cursor), complete, capped, next_token
+            _feishu_task_items(tasks, cursor, floor),
+            complete,
+            capped,
+            next_token,
+            page_order,
         )
         listing.resume_from = start
+        listing.floor = floor
+        listing.cursor = cursor
         return listing
 
     return sync
@@ -1796,20 +1883,24 @@ def sync(
     state = get_state(conn, connector_id)
     listing = spec.sync(moment, token, opener, state)
     items = listing[:limit]
-    # The task watermark may only advance over items that survived the limit:
-    # a cursor taken from the full page would step over tasks the caller never
-    # stored, and they would never be listed again. It may also only advance
-    # over a listing whose read prefix is clean (the last page, or a page-cap
-    # stop at a boundary): a page that broke held tasks below the watermark.
+    # Tasks are listed newest-first, so ``items`` is the newest slice of the
+    # window and ``oldest`` is the floor for the rows still waiting below it.
     complete = bool(getattr(listing, "complete", True))
     capped = bool(getattr(listing, "capped", False))
     newest = None
+    oldest = None
     for item in items:
         stamp = item.pop("_feishu_task_ts", None)
-        if stamp is not None and (
-            newest is None or (stamp[0], stamp[2]) > (newest[0], newest[2])
-        ):
+        if stamp is None:
+            continue
+        if newest is None or (stamp[0], stamp[2]) > (newest[0], newest[2]):
             newest = stamp
+        # The window is in provider order, so the last stamped row stored is the
+        # floor: everything after it in provider order is the drain's work. The
+        # minima by ``(milliseconds, guid)`` would not do — with hundreds of
+        # tasks sharing one ``updated_at`` the guid order has nothing to do with
+        # the page order.
+        oldest = stamp
     inserted = 0
     for item in items:
         kind = item["kind"]
@@ -1886,23 +1977,55 @@ def sync(
             )
             if inserted_task.rowcount:
                 syncops.record_row(conn, "tasks", item_id, "add")
-    # A page-cap hit is a clean prefix of the feed, not a broken page: the
-    # pages that were read are contiguous, so every task at or below the newest
-    # stored one has been seen, and the strictly-greater filter can resume from
-    # it without stepping over a stored row. Refusing to advance here would
-    # re-read the same prefix and report ``inserted=0`` forever, so the watermark
-    # moves and the cut is reported as ``cap_hit``. A malformed page or a
-    # next-page token that went missing is different: the unread pages sit below
-    # this watermark, so the cursor stays put.
-    if newest is not None and (complete or capped):
-        _store_task_cursor(state, newest[1], newest[2])
-    # Where the next sync continues reading. Without this the pages past the cap
-    # are never requested again and the tail starves behind a message that says
-    # it arrives "on the next sync". A cut inside a page resumes from that
-    # page's token: the rows after the cut are above the watermark, so the
-    # strictly-greater filter drops only the rows already stored.
+    # A task listing that failed its own page walk reports no clean boundary and
+    # only advances the watermark on the page-one pass it did complete.
+    start = getattr(listing, "resume_from", "")
+    # The watermark is the newest stored row, and every row above it was stored
+    # by this pass, so moving it forward cannot hide anything: rows below it are
+    # the drain's job, and the floor keys are what keep them reachable. A
+    # malformed page is different: the pass took no boundary, so neither the
+    # floor nor the page token is rewritten (the drain state stays where the
+    # last clean pass left it).
+    if newest is not None and (complete or (capped and not start)):
+        # A page-one pass stores the feed's newest row, so the watermark may move
+        # to it; every row above it is stored and the rows below it are reachable
+        # through the persisted floor. A drain pass (a non-empty start) never
+        # moves the watermark: its rows are older than the one already stored,
+        # and a malformed page never moves it either, because the rows it could
+        # not read sit below the value it would write.
+        stored_cursor = _feishu_task_cursor(state)
+        if stored_cursor is None or (newest[0], newest[2]) > stored_cursor:
+            _store_task_cursor(state, newest[1], newest[2])
+    cap_hit = False
     if isinstance(listing, _TaskListing):
-        _store_task_page(state, _task_resume_page(listing, limit))
+        # Only a row this pass actually stored can become the next floor; a pass
+        # that stored nothing keeps the floor the drain came in with.
+        floor_next = oldest
+        floor_seen = floor_next if floor_next is not None else getattr(listing, "floor", None)
+        page_token = _task_resume_page(listing, limit, floor_seen)
+        left = len(listing) - len(items)
+        if not complete and not capped:
+            # A malformed page is not a boundary: the pages past it were never
+            # read and sit after every row of this window, so neither the floor
+            # nor the page token may be rewritten.
+            cap_hit = False
+        elif page_token is None:
+            # The drain reached the oldest page with nothing left waiting: the
+            # next sync starts a fresh newest-first pass at page one.
+            _store_task_page(state, "")
+            _store_task_floor(state, None)
+        else:
+            # "" is page one, not "no page": the floor says the drain continues,
+            # so the next pass asks for that page again and skips the rows it
+            # already has with the floor filter.
+            _store_task_page(state, page_token)
+            if floor_next is not None:
+                _store_task_floor(state, floor_next)
+        # A page cap is worth reporting only when rows are actually left for the
+        # next sync; a pass that stored nothing has no rest to promise.
+        cap_hit = bool(inserted) and (
+            left > 0 or (capped and page_token is not None)
+        )
     # Cursor and rows commit together: a watermark that moved past a row whose
     # insert failed would skip that task forever.
     save_state(conn, connector_id, state)
@@ -1917,13 +2040,13 @@ def sync(
         "connector.synced",
         actor="agent",
         target=connector_id,
-        detail={"items": inserted, "cap_hit": capped},
+        detail={"items": inserted, "cap_hit": cap_hit},
     )
     return {
         "id": connector_id,
         "items": len(items),
         "inserted": inserted,
-        "cap_hit": capped,
+        "cap_hit": cap_hit,
     }
 
 
