@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
-from . import breakers, budgets, consent, obs, planner, policy, sandbox
+from . import breakers, budgets, consent, obs, planner, policy, policy_store, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .errors import (
     BudgetExceededError,
@@ -468,18 +468,67 @@ def policy_request(step: Dict[str, Any], taint: str) -> policy.Request:
     )
 
 
+def _policy_rules(
+    conn: sqlite3.Connection,
+) -> "tuple[tuple[policy.Rule, ...], Optional[int], Optional[str]]":
+    """Rules the gate must use, or a fail-closed error instead of a fallback.
+
+    An active persisted version replaces the legacy ``policy.<risk>`` rules; with no
+    active version the legacy rules are compiled exactly as before. Anything that
+    prevents reading the active version — a version-store error, a document that no
+    longer validates, or unreadable JSON — is an error, never a reason to silently
+    evaluate legacy settings. A missing ``policy.active_version`` pointer with stored
+    versions still present is exactly that case: the pointer was deleted, so falling
+    back to legacy would widen the gate while the activated documents sit untouched.
+    """
+    try:
+        version, rules = policy_store.load_active(conn)
+        stored = None
+        if version is None:
+            # Probe inside the same try: a missing ``policy_versions`` table must
+            # land in the deny path, never in the legacy fallback.
+            stored = conn.execute("SELECT 1 FROM policy_versions LIMIT 1").fetchone()
+    except (ValueError, sqlite3.Error) as exc:
+        return (), None, str(exc)
+    if version is not None:
+        return rules, version, None
+    if stored is not None:
+        return (
+            (),
+            None,
+            "policy.active_version is unset but stored policy versions exist",
+        )
+    # Outside the except: a genuine legacy install, and a ValueError from compiling
+    # legacy rules is a bug to surface, not a policy load failure to blame.
+    return policy.compile_legacy(policy.load_policy(conn)), None, None
+
+
 def _decisions(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
     taint: str = "trusted",
 ) -> List[Dict[str, Any]]:
-    # Rules come from the legacy `policy.<risk>` settings only: persisted rule
-    # documents are slice c and stay inert until they land, so today's verdicts are
-    # exactly the ones `policy.decide()` produced before this slice.
-    rules = policy.compile_legacy(policy.load_policy(conn))
+    rules, policy_version, policy_error = _policy_rules(conn)
     items = []
     for step in steps:
         request = policy_request(step, taint)
+        if policy_error is not None:
+            # The policy engine could not answer. A gate that cannot read its rules
+            # denies: it never falls back to an older, less restricted view.
+            items.append(
+                {
+                    "id": step["id"],
+                    "tool": step["tool"],
+                    "risk": request.risk,
+                    "decision": "deny",
+                    "rule_id": None,
+                    "reason": "policy unavailable: {}".format(policy_error),
+                    "specificity": 0,
+                    "policy_version": policy_version,
+                    "policy_error": policy_error,
+                }
+            )
+            continue
         verdict = policy.evaluate(rules, request)
         # A standing consent can only narrow an `ask`: policy `deny` is never
         # consulted for consent, and an unmatched grant leaves the verdict as is.
@@ -492,6 +541,7 @@ def _decisions(
             "rule_id": verdict.rule_id,
             "reason": verdict.reason,
             "specificity": verdict.specificity,
+            "policy_version": policy_version,
         }
         if consent_id:
             item["consent_id"] = consent_id
@@ -630,6 +680,14 @@ def propose_plan(
             "decisions": decisions,
             "principal": POLICY_PRINCIPAL,
             "context": {"taint": taint},
+            "policy_version": decisions[0].get("policy_version") if decisions else None,
+            "rule_ids": list(
+                dict.fromkeys(item["rule_id"] for item in decisions if item.get("rule_id"))
+            ),
+            # Without this a fail-closed deny and a legacy deny look identical at
+            # step level (no version, no rule ids) — the indistinguishability that
+            # the Security seat cited.
+            "policy_error": decisions[0].get("policy_error") if decisions else None,
             "summary": _policy_summary(decisions, aggregate["decision"]),
         },
     )

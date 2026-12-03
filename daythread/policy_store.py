@@ -15,9 +15,10 @@ version or the new one active and never a mixture.
 
 This module also holds slice c2: ``rollback()`` re-activates a stored version from its
 stored bytes, ``load_active()`` caches the active version by version id, and an
-unreadable active version raises instead of falling back to legacy. The active version
-is not wired into ``runtime._decisions()`` yet (that is d2) and there is still no CLI
-surface (that is b2).
+unreadable active version raises instead of falling back to legacy. Slice d2 wires the
+active version into ``runtime._decisions()``, which also treats a missing
+``policy.active_version`` pointer next to stored versions as an error rather than a
+legacy fallback; there is still no CLI surface (that is b2).
 """
 
 from __future__ import annotations
