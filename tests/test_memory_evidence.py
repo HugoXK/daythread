@@ -1,0 +1,188 @@
+"""Evidence graph and ``dt fact why`` (#71)."""
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from daythread import cli, evidence, memory
+from daythread.db import connect, init_db
+
+
+def run_cli(home, *argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(["--home", str(home), *argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+class EvidenceGraphTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _add(self, value="co-founder", **kwargs):
+        return memory.add_fact(
+            self.conn, "person", "maya", "role", value, **kwargs
+        )
+
+    def test_a_new_fact_carries_evidence_and_a_primary_link(self):
+        fact = self._add()
+        rows = evidence.for_fact(self.conn, fact["id"])
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["kind"], "event")
+        self.assertEqual(row["source"], "user")
+        self.assertIn("role", row["snippet"])
+        self.assertIn("co-founder", row["snippet"])
+        self.assertEqual(row["relation"], "asserted")
+        self.assertEqual(row["taint"], "trusted")
+        primary = self.conn.execute(
+            "SELECT primary_evidence_id FROM facts WHERE id = ?", (fact["id"],)
+        ).fetchone()[0]
+        self.assertEqual(primary, row["id"])
+
+    def test_a_secret_fact_never_writes_its_value_into_evidence(self):
+        fact = self._add(value="sk-live-abcdef0123456789", sensitivity="secret")
+        rows = evidence.for_fact(self.conn, fact["id"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["snippet"], "[redacted: sensitivity=secret]")
+        self.assertNotIn("sk-live", rows[0]["snippet"])
+        stored = self.conn.execute(
+            "SELECT COUNT(*) FROM evidence WHERE snippet LIKE '%sk-live%'"
+        ).fetchone()[0]
+        self.assertEqual(stored, 0)
+
+    def test_url_credentials_are_stripped_before_storage(self):
+        clean = evidence.sanitize_url(
+            "https://example.com/page?page=2&access_token=abc123&sig=deadbeef#frag"
+        )
+        self.assertEqual(clean, "https://example.com/page?page=2")
+        opaque = evidence.sanitize_url(
+            "https://example.com/page?q=" + "a1b2c3d4e5" * 4
+        )
+        self.assertNotIn("a1b2c3d4e5", opaque)
+        self.assertIsNone(evidence.sanitize_url(""))
+        row = evidence.add_evidence(
+            self.conn,
+            source="web",
+            kind="url",
+            snippet="doc",
+            url="https://example.com/x?token=supersecret&page=1",
+        )
+        self.assertNotIn("supersecret", row["url"])
+        self.assertIn("page=1", row["url"])
+
+    def test_evidence_links_many_to_many_and_relinking_updates_weight(self):
+        first = self._add()
+        second = memory.add_fact(
+            self.conn, "person", "maya", "employer", "acme"
+        )
+        shared = evidence.add_evidence(
+            self.conn, source="doc:notes.md", kind="document", snippet="maya is at acme"
+        )
+        evidence.link(self.conn, first["id"], shared["id"], relation="supports", weight=0.5)
+        evidence.link(self.conn, second["id"], shared["id"])
+        self.assertEqual(len(evidence.for_fact(self.conn, first["id"])), 2)
+        # the second fact keeps its own creation evidence plus the shared row
+        second_rows = evidence.for_fact(self.conn, second["id"])
+        self.assertEqual(len(second_rows), 2)
+        self.assertEqual(sum(1 for row in second_rows if row["id"] == shared["id"]), 1)
+        # strongest link first, and the shared row is one row, not a copy
+        rows = evidence.for_fact(self.conn, first["id"])
+        self.assertEqual(rows[0]["relation"], "asserted")
+        evidence.link(
+            self.conn, first["id"], shared["id"], relation="supports", weight=0.9
+        )
+        again = [row for row in evidence.for_fact(self.conn, first["id"]) if row["id"] == shared["id"]]
+        self.assertEqual(len(again), 1)
+        self.assertAlmostEqual(again[0]["weight"], 0.9)
+
+    def test_explain_reports_an_unprovenanced_fact_without_fabricating(self):
+        fact = self._add()
+        self.conn.execute("DELETE FROM fact_evidence WHERE fact_id = ?", (fact["id"],))
+        self.conn.execute(
+            "UPDATE facts SET primary_evidence_id = NULL WHERE id = ?", (fact["id"],)
+        )
+        self.conn.commit()
+        record = evidence.explain(self.conn, fact["id"])
+        self.assertTrue(record["unprovenanced"])
+        self.assertEqual(record["evidence"], [])
+        # the ledger path is still reported even when the citation was lost
+        self.assertEqual(len(record["extraction"]["events"]), 1)
+        self.assertFalse(record["extraction"]["events"][0].get("missing"))
+
+    def test_backfill_rebuilds_citations_from_provenance_and_is_idempotent(self):
+        fact = self._add()
+        # Simulate a v21 database: facts with provenance, no evidence tables rows.
+        self.conn.execute("DELETE FROM fact_evidence")
+        self.conn.execute("DELETE FROM evidence")
+        self.conn.execute("UPDATE facts SET primary_evidence_id = NULL")
+        self.conn.commit()
+        first = evidence.backfill(self.conn)
+        self.assertGreaterEqual(first["created"], 1)
+        rows = evidence.for_fact(self.conn, fact["id"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "event")
+        self.assertIn("role", rows[0]["snippet"])
+        primary = self.conn.execute(
+            "SELECT primary_evidence_id FROM facts WHERE id = ?", (fact["id"],)
+        ).fetchone()[0]
+        self.assertEqual(primary, rows[0]["id"])
+        second = evidence.backfill(self.conn)
+        self.assertEqual(second["created"], 0)
+        self.assertEqual(len(evidence.for_fact(self.conn, fact["id"])), 1)
+
+    def test_deleting_a_fact_redacts_its_snippet_and_keeps_the_hash(self):
+        fact = self._add(sensitivity="secret")
+        row = evidence.for_fact(self.conn, fact["id"])[0]
+        digest = row["content_hash"]
+        memory.delete_fact(self.conn, fact["id"])
+        after = evidence.get_evidence(self.conn, row["id"])
+        self.assertEqual(after["snippet"], evidence.REDACTED_SNIPPET)
+        self.assertEqual(after["content_hash"], digest)
+
+    def test_deleting_a_fact_keeps_evidence_shared_with_a_live_fact(self):
+        shared = evidence.add_evidence(
+            self.conn, source="doc:shared.md", kind="document", snippet="shared fact"
+        )
+        first = self._add()
+        second = memory.add_fact(self.conn, "person", "maya", "city", "lisbon")
+        evidence.link(self.conn, first["id"], shared["id"])
+        evidence.link(self.conn, second["id"], shared["id"])
+        memory.delete_fact(self.conn, first["id"])
+        self.assertEqual(evidence.get_evidence(self.conn, shared["id"])["snippet"], "shared fact")
+
+    def test_cli_fact_why_prints_evidence_and_extraction_path(self):
+        fact = self._add()
+        code, out, err = run_cli(self.home, "fact", "why", fact["id"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("evidence:", out)
+        self.assertIn("extraction path:", out)
+        code, out, err = run_cli(self.home, "--json", "fact", "why", fact["id"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["fact"]["id"], fact["id"])
+        self.assertEqual(len(payload["evidence"]), 1)
+        self.assertFalse(payload["unprovenanced"])
+
+    def test_cli_fact_why_says_unprovenanced(self):
+        fact = self._add()
+        self.conn.execute("DELETE FROM fact_evidence WHERE fact_id = ?", (fact["id"],))
+        self.conn.commit()
+        code, out, err = run_cli(self.home, "fact", "why", fact["id"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("unprovenanced", out)
+        self.assertNotIn("evidence:", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

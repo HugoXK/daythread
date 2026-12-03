@@ -54,8 +54,12 @@ class AuditChainTest(unittest.TestCase):
         for previous, current in zip(rows, rows[1:]):
             self.assertEqual(current["prev_hash"], previous["hash"])
         others = [row for row in rows if row["id"] not in ids]
-        # Only the v21 migration's own audit row is appended after the backfill.
-        self.assertEqual([row["legacy"] for row in others].count(0), 1)
+        # One chain-audit row per migration that runs after the chain starts,
+        # i.e. v21 and every version added on top of it.
+        self.assertEqual(
+            [row["legacy"] for row in others].count(0),
+            migrations.LATEST_VERSION - 20,
+        )
         self.assertTrue(all(row["legacy"] == 0 for row in rows if row["id"] in ids))
         verdict = obs.verify_audit(self.conn)
         self.assertTrue(verdict["ok"], verdict)
@@ -194,10 +198,17 @@ class AuditChainTest(unittest.TestCase):
         covered = obs.list_checkpoints(self.conn)[-1]["end_seq"]
         start = covered + 1
         checkpoints = obs.checkpoint_audit(self.conn, every=2, final=True)
-        self.assertEqual(len(checkpoints), 3)
+        # The pending range grows with each migration, so derive the expected
+        # roots from it instead of pinning a literal count.
+        expected = []
+        cursor = start
+        while cursor + 1 <= highest:
+            expected.append((cursor, cursor + 1))
+            cursor += 2
+        if cursor <= highest:
+            expected.append((cursor, highest))
         self.assertEqual(
-            [(c["start_seq"], c["end_seq"]) for c in checkpoints],
-            [(start, start + 1), (start + 2, start + 3), (start + 4, highest)],
+            [(c["start_seq"], c["end_seq"]) for c in checkpoints], expected
         )
         verdict = obs.verify_audit(self.conn)
         self.assertTrue(verdict["ok"], verdict)
@@ -235,7 +246,7 @@ class AuditBackfillTest(unittest.TestCase):
                 ("legacy-{}".format(index), ts, "user", "old.event", '{"n": %d}' % index),
             )
         self.conn.commit()
-        self.assertEqual(migrations.migrate(self.conn), 21)
+        self.assertEqual(migrations.migrate(self.conn, target=21), 21)
         rows = self.conn.execute("SELECT * FROM audit ORDER BY seq").fetchall()
         by_id = {row["id"]: row for row in rows}
         self.assertLess(by_id["legacy-0"]["seq"], by_id["legacy-1"]["seq"])
@@ -378,7 +389,7 @@ class AuditTimeFilterTest(unittest.TestCase):
                 (row_id, ts, "legacy", "legacy." + row_id, "{}"),
             )
         self.conn.commit()
-        self.assertEqual(migrations.migrate(self.conn), 21)
+        self.assertEqual(migrations.migrate(self.conn, target=21), 21)
 
     def tearDown(self):
         self.conn.close()

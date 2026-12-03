@@ -1609,6 +1609,49 @@ def _migrate_v21(conn: sqlite3.Connection) -> None:
     obs.checkpoint_audit(conn, final=True, commit=False)
 
 
+def _migrate_v22(conn: sqlite3.Connection) -> None:
+    # Evidence graph and citations (#71). ``evidence`` holds one row per source
+    # (ledger event, document, URL, import, synthetic); ``fact_evidence`` is the
+    # many-to-many link; ``facts.primary_evidence_id`` is what a list view shows
+    # without a join. Existing facts are backfilled from the event ids already in
+    # ``facts.provenance``, so gaining a table never loses provenance, and a fact
+    # whose event is gone gets a synthetic row instead of a made-up snippet.
+    _add_column(conn, "facts", "primary_evidence_id", "TEXT")
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS evidence (
+            id           TEXT PRIMARY KEY,
+            source       TEXT NOT NULL,
+            kind         TEXT NOT NULL,
+            snippet      TEXT NOT NULL DEFAULT '',
+            url          TEXT,
+            content_hash TEXT NOT NULL,
+            ts           TEXT NOT NULL,
+            taint        TEXT NOT NULL DEFAULT 'trusted',
+            metadata     TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_evidence_content_hash
+            ON evidence(content_hash);
+        CREATE TABLE IF NOT EXISTS fact_evidence (
+            fact_id     TEXT NOT NULL,
+            evidence_id TEXT NOT NULL,
+            relation    TEXT NOT NULL DEFAULT 'asserted',
+            weight      REAL NOT NULL DEFAULT 1.0,
+            created_at  TEXT NOT NULL,
+            PRIMARY KEY (fact_id, evidence_id, relation)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fact_evidence_fact
+            ON fact_evidence(fact_id);
+        CREATE INDEX IF NOT EXISTS idx_fact_evidence_evidence
+            ON fact_evidence(evidence_id);
+        """,
+    )
+    from . import evidence
+
+    evidence.backfill(conn)
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1640,6 +1683,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(19, "ledger merkle checkpoints", _migrate_v19),
     Migration(20, "policy rules and versions", _migrate_v20),
     Migration(21, "audit hash chain and checkpoints", _migrate_v21),
+    Migration(22, "fact evidence graph and citations", _migrate_v22),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
