@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from .db import canonical, utc_now
+from .sandbox_profile import DEFAULT_PROFILE, SandboxProfile
 
 UNDO_TABLES = ("tasks", "calendar_events", "messages")
 UNDO_FIELDS = {
@@ -82,6 +83,9 @@ class ToolSpec:
     provides_undo: bool = False
     irreversible: bool = False
     irreversible_reason: str = ""
+    # Declared confinement (sandbox v2, #64). Defaults are deny-network and
+    # home/temp-only writes; backends consume this in 64b-64e, not here.
+    sandbox_profile: SandboxProfile = DEFAULT_PROFILE
 
 
 def _det_id(seed: str, length: int = 32) -> str:
@@ -632,6 +636,10 @@ def _check_undo_contract(registry: Optional[Dict[str, ToolSpec]] = None) -> None
     """
     tools = TOOLS if registry is None else registry
     for spec in tools.values():
+        # A declared sandbox profile is part of the safety contract: refuse the
+        # registry at import time if a tool's manifest cannot be enforced as
+        # written (unknown fields, escaping paths, '*' hosts, bad limits).
+        spec.sandbox_profile.validate(tool=spec.name)
         reason = spec.irreversible_reason.strip()
         if spec.provides_undo and spec.irreversible:
             raise ValueError(

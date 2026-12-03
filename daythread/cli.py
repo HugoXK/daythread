@@ -2905,6 +2905,16 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     print("writable:    {}".format(os.access(home, os.W_OK)))
     print("api_token:   {}".format((home / "api_token").exists()))
     print("sandbox:     {}".format(get_setting(conn, "sandbox.backend", "none")))
+    from .sandbox_profile import DEFAULT_PROFILE
+    from .tools import TOOLS
+
+    isolated = [spec for spec in TOOLS.values() if spec.isolated]
+    declared = [spec for spec in isolated if spec.sandbox_profile != DEFAULT_PROFILE]
+    print(
+        "sandbox_tools: {} tools, {} isolated, {} declare a profile".format(
+            len(TOOLS), len(isolated), len(declared)
+        )
+    )
     print("model_egress:{}".format(get_setting(conn, "model.egress", "allow")))
     subscriptions = webhook.list_subscriptions(conn)
     active = [item for item in subscriptions if item.get("status") == "active"]
