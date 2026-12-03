@@ -403,8 +403,15 @@ def purge_facts(conn: sqlite3.Connection, fact_ids: Sequence[str]) -> Dict[str, 
     """Remove the evidence a set of erased facts brought in.
 
     This is the hard-erasure counterpart of ``redact_fact()``: rows are deleted, not
-    blanked. Evidence still linked to a fact outside ``fact_ids`` is kept, so erasing
-    one subject cannot delete another subject's citation.
+    blanked. Evidence still held by a fact outside ``fact_ids`` is kept, so erasing
+    one subject cannot delete another subject's citation. A citation is held two
+    ways: by a ``fact_evidence`` row, or by a live fact's ``primary_evidence_id``
+    (a fact whose only citation is the pointer has no link row at all).
+
+    Call order is fixed by the callers: ``privacy.forget_subject()``,
+    ``privacy.purge_tombstones()`` and ``tools.apply_undo()`` call this *before*
+    deleting the ``facts`` rows named in ``fact_ids``, because the survivor test
+    reads ``facts``. The ``id NOT IN`` clause keeps the reversed order correct too.
     """
     ids = [fact_id for fact_id in fact_ids if fact_id]
     if not ids:
@@ -428,6 +435,15 @@ def purge_facts(conn: sqlite3.Connection, fact_ids: Sequence[str]) -> Dict[str, 
             "SELECT COUNT(*) FROM fact_evidence WHERE evidence_id = ?", (evidence_id,)
         ).fetchone()[0]
         if remaining:
+            continue
+        # No link row left, but a live fact may still name this row as its primary
+        # citation; deleting it would leave that fact citing nothing.
+        survivor = conn.execute(
+            "SELECT 1 FROM facts WHERE primary_evidence_id = ? "
+            "AND deleted_at IS NULL AND id NOT IN ({}) LIMIT 1".format(placeholders),
+            [evidence_id, *ids],
+        ).fetchone()
+        if survivor is not None:
             continue
         removed += conn.execute(
             "DELETE FROM evidence WHERE id = ?", (evidence_id,)

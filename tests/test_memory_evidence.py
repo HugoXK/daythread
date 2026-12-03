@@ -262,6 +262,77 @@ class EvidenceGraphTest(unittest.TestCase):
             0,
         )
 
+    def test_hard_forget_keeps_evidence_a_live_fact_holds_as_its_primary(self):
+        shared = evidence.add_evidence(
+            self.conn, source="doc:shared.md", kind="document", snippet="shared doc"
+        )
+        gone = memory.add_fact(self.conn, "person", "dave", "email", "dave@example.com")
+        keeper = memory.add_fact(self.conn, "person", "maya", "city", "lisbon")
+        evidence.link(self.conn, gone["id"], shared["id"])
+        # keeper's only citation of the shared row is the pointer, no link row
+        self.conn.execute(
+            "UPDATE facts SET primary_evidence_id = ? WHERE id = ?",
+            (shared["id"], keeper["id"]),
+        )
+        self.conn.execute(
+            "DELETE FROM fact_evidence WHERE fact_id = ? AND evidence_id = ?",
+            (keeper["id"], shared["id"]),
+        )
+        self.conn.commit()
+        privacy.forget_subject(self.conn, "dave", hard=True)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM evidence WHERE id = ?", (shared["id"],)
+            ).fetchone()[0],
+            1,
+        )
+        # and the keeper's pointer still resolves
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT primary_evidence_id FROM facts WHERE id = ?", (keeper["id"],)
+            ).fetchone()[0],
+            shared["id"],
+        )
+
+    def test_hard_forget_keeps_evidence_two_facts_linked_and_drops_only_its_link(self):
+        shared = evidence.add_evidence(
+            self.conn, source="doc:shared.md", kind="document", snippet="shared doc"
+        )
+        gone = memory.add_fact(self.conn, "person", "dave", "email", "dave@example.com")
+        keeper = memory.add_fact(self.conn, "person", "maya", "city", "lisbon")
+        evidence.link(self.conn, gone["id"], shared["id"])
+        evidence.link(self.conn, keeper["id"], shared["id"])
+        privacy.forget_subject(self.conn, "dave", hard=True)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM evidence WHERE id = ?", (shared["id"],)
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM fact_evidence WHERE fact_id = ?", (gone["id"],)
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM fact_evidence WHERE fact_id = ? AND evidence_id = ?",
+                (keeper["id"], shared["id"]),
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_hard_forget_leaves_no_evidence_carrying_the_value(self):
+        memory.add_fact(self.conn, "person", "dave", "email", "dave@example.com")
+        privacy.forget_subject(self.conn, "dave", hard=True)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM evidence WHERE snippet LIKE '%dave@example.com%'"
+            ).fetchone()[0],
+            0,
+        )
+
 
 class MigrationRedactionTest(unittest.TestCase):
     """A v21 database that already holds a secret must migrate to a marker.
