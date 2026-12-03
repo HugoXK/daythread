@@ -144,6 +144,15 @@ recreate a row this database deleted — an upgraded peer's baseline and a stale
 resurrect are indistinguishable, and resurrection loses to the tombstone until
 a human resolves the recorded conflict.
 
+**Erased entities.** A conflict record copies the peer's payload, which is the
+wrong outcome for a value the user hard-erased: the erase has to win over an op
+the peer wrote before it learned about the erase. The apply/evidence state
+machine — the durable erased-entity marker, what a conflict record may carry,
+and the full-database invariant — is specified in
+[SYNC-STATE-MACHINE.md](SYNC-STATE-MACHINE.md). That file is a post-freeze
+design record: this head implements the four-rule split it describes but not
+yet the erased-entity rules.
+
 ## Compaction (deliberately deferred)
 
 Acknowledged compaction — folding old ops into a snapshot after every known
