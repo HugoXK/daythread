@@ -197,6 +197,7 @@ def apply_delta(
         "stale": counts.get("stale", 0),
         "missing_rows": counts.get("missing_rows", 0),
         "conflicts": counts["conflicts"],
+        "erased": counts.get("erased", 0),
     }
     # Keep the v1 shape callers already read ({"facts": n, ...}) next to the
     # delta counters, so a pull's human output stays comparable across formats.
@@ -262,12 +263,25 @@ def import_bundle(
     payload = decrypt_bundle(bundle, passphrase)
     counts = backup.restore_payload(conn, payload, replace=replace)
     forgotten = syncops.reset_cursors(conn)
+    # A restore is the one sanctioned resurrection (section 3.4): the table
+    # contents it writes replace the ones the reflected pairs and the erased
+    # markers described. Keeping them would make the restored value look stale
+    # on the first pull, and a stale marker would skip every op for that entity
+    # forever. Both deletes belong in this same transaction as the restore.
+    reflected_forgotten = conn.execute("DELETE FROM sync_reflected").rowcount
+    erased_forgotten = conn.execute("DELETE FROM sync_erased").rowcount
     conn.commit()
     obs.audit(
         conn,
         "sync.imported",
         actor="user",
-        detail={"format": FORMAT, "applied_ops_forgotten": forgotten, **counts},
+        detail={
+            "format": FORMAT,
+            "applied_ops_forgotten": forgotten,
+            "reflected_forgotten": reflected_forgotten,
+            "erased_forgotten": erased_forgotten,
+            **counts,
+        },
     )
     return counts
 

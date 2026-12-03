@@ -44,6 +44,7 @@ LOCAL_ONLY_TABLES: Tuple[str, ...] = (
     "sync_conflicts",
     "sync_cursors",
     "sync_devices",
+    "sync_erased",
     "sync_ops",
     "sync_reflected",
     "sync_state",
@@ -184,14 +185,12 @@ def _was_reflected(
     payload_hash: str,
 ) -> bool:
     """Whether this exact version+payload was written or applied here before."""
-    reflected = reflected_version_hash(conn, table, entity_id, version)
-    if reflected is None:
-        # Databases seeded before sync_reflected existed only carry the latest
-        # pair; accept it for the current version so an upgrade never replays.
-        reflected = reflected_hash(conn, table, entity_id) if (
-            version == latest_version(conn, table, entity_id)
-        ) else None
-    return reflected == payload_hash
+    # No latest-pair fallback: it accepted an unreflected (version, payload)
+    # pair whenever the versions matched, which is exactly what a replay of a
+    # pre-erase bundle looks like after the entity was erased. A pair that was
+    # never reflected here is not evidence that this database saw it, so it
+    # falls through to the conflict path instead of being swallowed as stale.
+    return reflected_version_hash(conn, table, entity_id, version) == payload_hash
 
 
 def reflected_hash(
@@ -630,15 +629,31 @@ def _record_conflict(
     conn: sqlite3.Connection,
     op: Mapping[str, Any],
     local_version: int,
+    *,
+    reason: str = "rival_live",
 ) -> None:
+    """Record a typed divergence, deduplicated by op id.
+
+    ``reason`` is ``rival_live`` for a real collision between two live writers
+    (C1: the S02 merge workflow needs the rival bytes) or ``missing_row``. The
+    ``erased`` reason is written by :func:`_record_erased_skip`, which stores no
+    bytes and no digest at all (C2/C3a).
+    """
     if _conflict_exists(conn, str(op["id"])):
         return
+    payload = op.get("payload_json")
+    digest = (
+        None
+        if payload is None
+        else hashlib.sha256(str(payload).encode("utf-8")).hexdigest()
+    )
     conn.execute(
         """
         INSERT INTO sync_conflicts(
             id, entity_table, entity_id, op_id, device_id, base_version,
-            local_version, remote_version, payload_json, created_at, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            local_version, remote_version, payload_json, payload_hash, reason,
+            created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         """,
         (
             uuid4().hex,
@@ -649,8 +664,51 @@ def _record_conflict(
             int(op.get("base_version") or 0),
             int(local_version),
             int(op["version"]),
-            op.get("payload_json"),
+            payload,
+            digest,
+            reason,
             utc_now(),
+        ),
+    )
+
+
+def _record_erased_skip(conn: sqlite3.Connection, op: Mapping[str, Any]) -> None:
+    """Record one value-free row per erased entity; later arrivals write none.
+
+    C2: the row is the audit that a peer write collided with an erasure, not a
+    copy of the write. ``payload_json`` and every digest stay NULL (C3a: a
+    sha256 over a low-entropy value is a confirmation oracle), and the row is
+    created ``dismissed`` so it never enters the unresolved conflict count.
+    """
+    table = str(op["entity_table"])
+    entity_id = str(op["entity_id"])
+    existing = conn.execute(
+        "SELECT 1 FROM sync_conflicts "
+        "WHERE entity_table = ? AND entity_id = ? AND reason = 'erased'",
+        (table, entity_id),
+    ).fetchone()
+    if existing is not None:
+        return
+    stamp = utc_now()
+    conn.execute(
+        """
+        INSERT INTO sync_conflicts(
+            id, entity_table, entity_id, op_id, device_id, base_version,
+            local_version, remote_version, payload_json, payload_hash, reason,
+            created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'erased', ?, ?)
+        """,
+        (
+            uuid4().hex,
+            table,
+            entity_id,
+            op["id"],
+            op.get("device_id") or "",
+            int(op.get("base_version") or 0),
+            int(latest_version(conn, table, entity_id)),
+            int(op["version"]),
+            stamp,
+            stamp,
         ),
     )
 
@@ -743,6 +801,7 @@ def apply_ops(
     counts: Dict[str, Any] = {
         "applied": {},
         "deleted": {},
+        "erased": 0,
         "skipped": 0,
         "stale": 0,
         "missing_rows": 0,
@@ -765,6 +824,19 @@ def apply_ops(
             continue
         table = op["entity_table"]
         entity_id = op["entity_id"]
+        # Step 2 of the classification order (docs/SYNC-STATE-MACHINE.md 1.4):
+        # the marker is consulted before every version comparison, because an
+        # erased entity has no history left to compare against. Both a replay
+        # of a pre-erase op and a genuinely newer rival are erased skips; a
+        # marker outranks version arithmetic, and resurrection loses to the
+        # tombstone that docs/SYNC.md promises.
+        if is_erased(conn, table, entity_id):
+            counts["erased"] += 1
+            _record_erased_skip(conn, op)
+            mark_applied(conn, op["id"], device)
+            if peer:
+                set_cursor(conn, peer, table, op["version"])
+            continue
         local_version = latest_version(conn, table, entity_id)
         base = op["base_version"]
         # An op this database already reflected must never overwrite what it
@@ -919,7 +991,10 @@ def conflicts(
 ) -> List[Dict[str, Any]]:
     sql = "SELECT * FROM sync_conflicts"
     if unresolved_only:
-        sql += " WHERE resolved_at IS NULL"
+        # An erased row is created ``dismissed`` and is never an unresolved
+        # conflict; keeping it out of this query is what makes an erased skip
+        # report ``erased`` instead of inflating ``conflicts`` (C2, section 4).
+        sql += " WHERE resolved_at IS NULL AND reason != 'erased'"
     sql += " ORDER BY created_at, id"
     return [row_to_dict(row) for row in conn.execute(sql)]
 
@@ -980,10 +1055,65 @@ def status(conn: sqlite3.Connection) -> Dict[str, Any]:
             conn.execute("SELECT COUNT(*) FROM sync_applied").fetchone()[0]
         ),
         "conflicts": len(conflicts(conn)),
+        # The erased skips never reach the conflict count above; they are
+        # surfaced under their own typed key instead (section 4).
+        "erased": int(
+            conn.execute("SELECT COUNT(*) FROM sync_erased").fetchone()[0]
+        ),
     }
 
 
-def scrub_entity(conn: sqlite3.Connection, table: str, entity_id: str) -> int:
+def is_erased(conn: sqlite3.Connection, table: str, entity_id: str) -> bool:
+    """Whether this entity carries a durable erased marker (C2).
+
+    The marker is the proof of erasure and the only lasting record that a value
+    must never come back; it outlives pulls, pushes, ``pull --full``, conflict
+    resolution and any later erase, and only a v1 restore clears it (section
+    3.4).
+    """
+    row = conn.execute(
+        "SELECT 1 FROM sync_erased WHERE entity_table = ? AND entity_id = ?",
+        (table, entity_id),
+    ).fetchone()
+    return row is not None
+
+
+def _mark_erased(
+    conn: sqlite3.Connection,
+    table: str,
+    entity_id: str,
+    reason: str,
+    *,
+    version: int,
+    tombstone_hash: str,
+) -> None:
+    """Write the durable marker inside the caller's transaction (section 3.2).
+
+    One writer: every erase path reaches this through :func:`scrub_entity`, so
+    there is no second place that can get the bookkeeping wrong.
+    """
+    conn.execute(
+        """
+        INSERT INTO sync_erased(
+            entity_table, entity_id, erased_at, erase_version, tombstone_hash, reason
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(entity_table, entity_id) DO UPDATE SET
+            erased_at = excluded.erased_at,
+            erase_version = excluded.erase_version,
+            tombstone_hash = excluded.tombstone_hash,
+            reason = excluded.reason
+        """,
+        (table, entity_id, utc_now(), int(version), tombstone_hash, reason),
+    )
+
+
+def scrub_entity(
+    conn: sqlite3.Connection,
+    table: str,
+    entity_id: str,
+    *,
+    erase_reason: Optional[str] = None,
+) -> int:
     """Rewrite one entity's logged ops as value-free tombstones.
 
     A hard erase (privacy, undo of a remember) deletes the row, but the change
@@ -998,11 +1128,28 @@ def scrub_entity(conn: sqlite3.Connection, table: str, entity_id: str) -> int:
         "WHERE entity_table = ? AND entity_id = ?",
         (table, entity_id),
     ).fetchone()
-    if rows is None or rows["version"] is None:
-        return 0
     stamp = utc_now()
     text = canonical({"id": entity_id, "deleted_at": stamp})
     digest = _hash_payload(text)
+    if erase_reason:
+        # Reached from privacy.purge_tombstones for rows whose op log is
+        # already empty, so the marker cannot live behind the early return
+        # below: that zero-op escape is exactly the path that left late
+        # arrivals unguarded.
+        _mark_erased(
+            conn,
+            table,
+            entity_id,
+            erase_reason,
+            version=(
+                int(rows["version"])
+                if rows is not None and rows["version"] is not None
+                else int(latest_version(conn, table, entity_id))
+            ),
+            tombstone_hash=digest,
+        )
+    if rows is None or rows["version"] is None:
+        return 0
     changed = conn.execute(
         "UPDATE sync_ops SET op = 'delete', tombstone = 1, payload_json = ?, "
         "payload_hash = ? WHERE entity_table = ? AND entity_id = ?",

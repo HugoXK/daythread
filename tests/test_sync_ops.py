@@ -792,6 +792,9 @@ class SyncEdgeTest(SyncOpsTest):
     def test_replaying_the_rewritten_bundle_after_an_erase_records_no_conflict(self):
         # Every version scrub_entity rewrites must move its reflected hash too,
         # or the replay reads as a brand-new rival at the same version (R3).
+        # After the fix the marker outranks version arithmetic, so the replay is
+        # an erased skip; the one typed row is the audit that the erasure met a
+        # write, not a conflict, and it carries no peer bytes (C2/C3a).
         memory.add_fact(self.conn, "person", "maya", "email", "alice@example.com")
         self.conn.commit()
         privacy.forget_subject(self.conn, "maya", hard=True)
@@ -800,9 +803,13 @@ class SyncEdgeTest(SyncOpsTest):
         syncops.forget_peer(self.conn, bundle["device_id"])
         result = sync.apply_delta(self.conn, bundle, PASSPHRASE)
         self.assertEqual(result["conflicts"], 0)
-        self.assertEqual(
-            self.conn.execute("SELECT COUNT(*) FROM sync_conflicts").fetchone()[0], 0
-        )
+        self.assertEqual(result["erased"], 2)
+        rows = self.conn.execute("SELECT * FROM sync_conflicts").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reason"], "erased")
+        self.assertIsNone(rows[0]["payload_json"])
+        self.assertIsNone(rows[0]["payload_hash"])
+        self.assertIsNotNone(rows[0]["resolved_at"], "created dismissed (C2)")
 
     def test_peer_that_already_pulled_the_value_converges_to_deleted(self):
         peer = self.new_db()

@@ -97,7 +97,9 @@ def forget_subject(
     # scrub the payloads, which keeps the op ids and versions valid.
     for fact_id in fact_ids:
         syncops.record_tombstone(conn, "facts", fact_id)
-        syncops.scrub_entity(conn, "facts", fact_id)
+        syncops.scrub_entity(
+            conn, "facts", fact_id, erase_reason="privacy.forget"
+        )
     conn.execute("DELETE FROM facts WHERE subject_id = ?", (subject_id,))
     events = _delete_events_for_subject(conn, subject_id, fact_ids)
     conn.commit()
@@ -122,35 +124,75 @@ def purge_tombstones(conn: sqlite3.Connection, older_than_days: int = 30) -> Dic
         (cutoff,),
     ).fetchall()
     ids = [row["id"] for row in rows]
-    if not ids:
-        return {"facts": 0, "history": 0}
-    placeholders = ", ".join("?" for _ in ids)
-    history = conn.execute(
-        "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders), ids
-    ).rowcount
-    evidence.purge_facts(conn, ids)
-    # A purged tombstone must take its recorded conflicts with it: they hold a
-    # copy of the peer's payload, which may be the value being forgotten.
-    conn.execute(
-        "DELETE FROM sync_conflicts WHERE entity_table = 'facts' "
-        "AND entity_id IN ({})".format(placeholders),
-        ids,
-    )
-    # The row is already tombstoned, but its earlier ops (the add that carried
-    # the value) are still in the log until compaction: scrub them here.
-    for fact_id in ids:
-        syncops.scrub_entity(conn, "facts", fact_id)
-    conn.execute(
-        "DELETE FROM facts WHERE id IN ({})".format(placeholders), ids
-    )
+    # Second selection source (section 3.3): the durable erased set. The fact
+    # row and its history are already gone for these entities, so the query
+    # above can never reach the conflict rows a late peer write produced. Take
+    # the markers whose newest conflict row is older than the cutoff; a fresher
+    # collision is worth one more look before it is dropped.
+    erased_rows = conn.execute(
+        """
+        SELECT e.entity_table AS entity_table, e.entity_id AS entity_id
+        FROM sync_erased AS e
+        WHERE NOT EXISTS (
+            SELECT 1 FROM sync_conflicts AS c
+            WHERE c.entity_table = e.entity_table
+              AND c.entity_id = e.entity_id
+              AND c.created_at > ?
+        )
+        """,
+        (cutoff,),
+    ).fetchall()
+    erased_ids = [(row["entity_table"], row["entity_id"]) for row in erased_rows]
+    if not ids and not erased_ids:
+        return {"facts": 0, "history": 0, "erased": 0}
+    history = 0
+    if ids:
+        placeholders = ", ".join("?" for _ in ids)
+        history = conn.execute(
+            "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders), ids
+        ).rowcount
+        evidence.purge_facts(conn, ids)
+        # A purged tombstone must take its recorded conflicts with it: they hold
+        # a copy of the peer's payload, which may be the value being forgotten.
+        conn.execute(
+            "DELETE FROM sync_conflicts WHERE entity_table = 'facts' "
+            "AND entity_id IN ({})".format(placeholders),
+            ids,
+        )
+        # The row is already tombstoned, but its earlier ops (the add that
+        # carried the value) are still in the log until compaction: scrub them.
+        for fact_id in ids:
+            syncops.scrub_entity(
+                conn, "facts", fact_id, erase_reason="privacy.purge"
+            )
+        conn.execute(
+            "DELETE FROM facts WHERE id IN ({})".format(placeholders), ids
+        )
+    # Every conflict row for an erased entity goes, whatever its reason: the
+    # single `reason = 'erased'` audit row is in that set, so a purged entity
+    # ends at 0 conflict rows and 0 payload bytes. The marker is kept -- it is
+    # not garbage, it is the only lasting record that the value must not return.
+    for entity_table, entity_id in erased_ids:
+        conn.execute(
+            "DELETE FROM sync_conflicts WHERE entity_table = ? AND entity_id = ?",
+            (entity_table, entity_id),
+        )
+        syncops.scrub_entity(
+            conn, entity_table, entity_id, erase_reason="privacy.purge"
+        )
     conn.commit()
     obs.audit(
         conn,
         "privacy.purge",
         actor="user",
-        detail={"facts": len(ids), "history": history, "older_than_days": older_than_days},
+        detail={
+            "facts": len(ids),
+            "history": history,
+            "erased": len(erased_ids),
+            "older_than_days": older_than_days,
+        },
     )
-    return {"facts": len(ids), "history": history}
+    return {"facts": len(ids), "history": history, "erased": len(erased_ids)}
 
 
 def _delete_events_for_subject(

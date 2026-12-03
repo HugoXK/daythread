@@ -849,6 +849,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sync_conflicts.add_argument("--all", action="store_true", help="include resolved")
     sync_conflicts.add_argument("--json", action="store_true")
+    sync_conflicts.add_argument(
+        "--show-payload",
+        action="store_true",
+        help=(
+            "print the recorded peer payload; never available for a row whose "
+            "entity was erased"
+        ),
+    )
 
     webhook_p = sub.add_parser("webhook", help="signed webhook ingestion")
     webhook_sub = webhook_p.add_subparsers(dest="webhook_cmd", required=True)
@@ -3135,6 +3143,39 @@ def _sync_since(value: str):
     return parsed
 
 
+def _conflict_view(row, show_payload: bool):
+    """The public shape of one recorded conflict (C4).
+
+    No payload bytes for any row by default, in text and in ``--json`` alike: a
+    conflict record is a review surface, not an export. ``--show-payload`` is
+    the only opt-in, and it is never honoured for ``reason = 'erased'`` -- the
+    audit row that a peer write collided with an erasure must not become a way
+    to read the erased value back.
+    """
+    view = {
+        "id": row["id"],
+        "entity_table": row["entity_table"],
+        "entity_id": row["entity_id"],
+        "op_id": row["op_id"],
+        "device_id": row["device_id"],
+        "base_version": row["base_version"],
+        "local_version": row["local_version"],
+        "remote_version": row["remote_version"],
+        "reason": row.get("reason") or "rival_live",
+        # Dismissed is a state, not a stored column: the erased row is created
+        # resolved (C2), so the public shape reports it without a v25 column
+        # that C3 does not declare.
+        "resolution": "dismissed" if row["resolved_at"] else "unresolved",
+        "created_at": row["created_at"],
+        "resolved_at": row["resolved_at"],
+    }
+    if view["reason"] == "erased":
+        view["payload"] = "withheld (entity erased)"
+    elif show_payload:
+        view["payload"] = row.get("payload_json")
+    return view
+
+
 def _sync(args: argparse.Namespace, conn, home: Path) -> None:
     if args.sync_cmd == "status":
         data = syncops.status(conn)
@@ -3151,19 +3192,25 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
             print("applied ops: {}".format(data["applied_ops"]))
             print("devices: {}".format(len(data["devices"])))
             print("conflicts: {}".format(data["conflicts"]))
+            print("erased: {}".format(data["erased"]))
         return
     if args.sync_cmd == "conflicts":
         rows = syncops.conflicts(conn, unresolved_only=not args.all)
+        show_payload = bool(getattr(args, "show_payload", False))
+        views = [_conflict_view(row, show_payload) for row in rows]
         if args.json:
-            _print_json(rows)
-        elif not rows:
+            _print_json(views)
+        elif not views:
             print("no sync conflicts")
         else:
-            for row in rows:
+            for row in views:
                 print(
                     "{entity_table} {entity_id}: local v{local_version} vs "
-                    "remote v{remote_version} (base {base_version}) op {op_id}".format(**row)
+                    "remote v{remote_version} (base {base_version}) "
+                    "reason {reason} op {op_id}".format(**row)
                 )
+                if "payload" in row:
+                    print("  payload: {}".format(row["payload"]))
         return
     if args.sync_cmd == "devices":
         data = sync.list_remote(args.relay, _relay_token(args), conn)

@@ -1792,6 +1792,15 @@ def _migrate_v25(conn: sqlite3.Connection) -> None:
             payload_hash TEXT NOT NULL,
             PRIMARY KEY (entity_table, entity_id, version)
         );
+        CREATE TABLE IF NOT EXISTS sync_erased (
+            entity_table   TEXT NOT NULL,
+            entity_id      TEXT NOT NULL,
+            erased_at      TEXT NOT NULL,
+            erase_version  INTEGER NOT NULL,
+            tombstone_hash TEXT NOT NULL,
+            reason         TEXT NOT NULL,
+            PRIMARY KEY (entity_table, entity_id)
+        );
         CREATE TABLE IF NOT EXISTS sync_conflicts (
             id             TEXT PRIMARY KEY,
             entity_table   TEXT NOT NULL,
@@ -1802,6 +1811,8 @@ def _migrate_v25(conn: sqlite3.Connection) -> None:
             local_version  INTEGER NOT NULL DEFAULT 0,
             remote_version INTEGER NOT NULL DEFAULT 0,
             payload_json   TEXT,
+            payload_hash   TEXT,
+            reason         TEXT NOT NULL DEFAULT 'rival_live',
             created_at     TEXT NOT NULL,
             resolved_at    TEXT
         );

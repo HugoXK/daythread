@@ -863,7 +863,9 @@ def apply_undo(ctx: ToolContext, undo: Dict[str, Any]) -> str:
                 # peers: a bare DELETE leaves a tombstone-less absence that the
                 # next delta cannot describe.
                 syncops.record_tombstone(ctx.conn, "facts", fact_id)
-                syncops.scrub_entity(ctx.conn, "facts", fact_id)
+                syncops.scrub_entity(
+                    ctx.conn, "facts", fact_id, erase_reason="undo.facts.delete"
+                )
                 ctx.conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
             ctx.conn.commit()
             return "deleted {} facts".format(len(ids))
