@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote
-from uuid import uuid4
 
-from . import backup, crypto, migrations, net, obs
-from .db import canonical, get_setting, set_setting, utc_now
+from . import backup, crypto, migrations, net, obs, syncops
+from .db import canonical, utc_now
 from .errors import BackupError, DaythreadError, ProviderError
 
 FORMAT = "daythread.sync.v1"
+FORMAT_V2 = "daythread.sync.v2"
+DELTA_FORMAT = "daythread.sync.v2.delta"
 
 
 def build_bundle(conn, passphrase: str) -> Dict[str, Any]:
@@ -48,6 +51,158 @@ def decrypt_bundle(bundle: Dict[str, Any], passphrase: str) -> Dict[str, Any]:
     if int(payload.get("schema_version", 0)) > migrations.LATEST_VERSION:
         raise BackupError("sync bundle was created by a newer schema")
     return payload
+
+
+def build_delta_bundle(
+    conn,
+    passphrase: str,
+    since: Optional[Dict[str, int]] = None,
+    full: bool = False,
+    want_advance: bool = False,
+) -> Any:
+    """Build a ``daythread.sync.v2`` bundle of ops after ``since``.
+
+    ``since`` maps a syncable table to the version the peer already has. With
+    ``since=None`` the push cursor of this device is used: what was already
+    uploaded to the relay is not uploaded again, so the bundle is the delta,
+    not a full copy of the database. ``full=True`` sends every op from version
+    zero (the bootstrap case and the recovery path after a restore).
+
+    ``want_advance=True`` returns the bundle together with the per-table cursor
+    to advance to after the relay accepts it: the highest version actually in
+    the bundle. That is exact rather than approximate - a write that lands while
+    the request is in flight keeps a version above the returned cursor and is
+    sent by the next push instead of being skipped.
+    """
+    if not passphrase:
+        raise ValueError("passphrase is required")
+    owner = syncops.device_id(conn)
+    cursor = {} if full else dict(since if since is not None else syncops.cursors(conn, owner))
+    ops = syncops.ops_since(conn, cursor)
+    vector = syncops.vector(conn)
+    counts: Dict[str, int] = {}
+    for op in ops:
+        table = str(op["entity_table"])
+        counts[table] = counts.get(table, 0) + 1
+    payload = {
+        "format": DELTA_FORMAT,
+        "device_id": owner,
+        "schema_version": migrations.current_version(conn),
+        "created_at": utc_now(),
+        "since": cursor,
+        "vector": vector,
+        "ops": ops,
+        "counts": counts,
+    }
+    plaintext = canonical(payload).encode("utf-8")
+    envelope = crypto.encrypt(passphrase, plaintext)
+    # The header carries only what verification and the audit line need. The
+    # per-table counts and the vector stay inside the ciphertext: the relay sees
+    # a blob and a size, not which tables this device edited or how much of each.
+    bundle = {
+        "format": FORMAT_V2,
+        "kdf": "scrypt",
+        "cipher": "aes-256-gcm",
+        "created_at": payload["created_at"],
+        "device_id": owner,
+        "checksum": hashlib.sha256(plaintext).hexdigest(),
+        "op_count": len(ops),
+        **envelope,
+    }
+    if not want_advance:
+        return bundle
+    advance: Dict[str, int] = {}
+    for op in ops:
+        table = str(op["entity_table"])
+        advance[table] = max(advance.get(table, 0), int(op["version"]))
+    return bundle, advance
+
+
+def decrypt_delta_bundle(bundle: Dict[str, Any], passphrase: str) -> Dict[str, Any]:
+    """Decrypt and verify a v2 bundle without touching the database.
+
+    Three independent checks: the AEAD tag (ciphertext not altered), the
+    plaintext checksum (the header the relay can see matches what we encrypted),
+    and the device binding (a bundle cannot claim another device's id, #77 D5).
+    """
+    if not passphrase:
+        raise ValueError("passphrase is required")
+    if bundle.get("format") != FORMAT_V2:
+        raise BackupError("unsupported sync format")
+    plaintext = crypto.decrypt(passphrase, bundle)
+    stored = str(bundle.get("checksum") or "")
+    if not hmac.compare_digest(hashlib.sha256(plaintext).hexdigest(), stored):
+        raise BackupError("sync bundle checksum mismatch")
+    try:
+        payload = json.loads(plaintext.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise BackupError("sync payload is not valid JSON")
+    if not isinstance(payload, dict) or payload.get("format") != DELTA_FORMAT:
+        raise BackupError("invalid sync payload")
+    if payload.get("device_id") != bundle.get("device_id"):
+        raise BackupError("sync bundle claims another device id")
+    if int(payload.get("schema_version", 0)) > migrations.LATEST_VERSION:
+        raise BackupError("sync bundle was created by a newer schema")
+    if not isinstance(payload.get("ops"), list):
+        raise BackupError("sync bundle has no op list")
+    payload["vector"] = payload.get("vector") or {}
+    return payload
+
+
+def apply_delta(
+    conn, bundle: Dict[str, Any], passphrase: str
+) -> Dict[str, Any]:
+    """Apply a v2 bundle in one transaction.
+
+    Everything or nothing: if any op is malformed the transaction rolls back,
+    so a cursor can never advance past an op that was skipped. Conflicts are
+    recorded for S02 and counted, never resolved by overwriting local data.
+    """
+    payload = decrypt_delta_bundle(bundle, passphrase)
+    peer = str(payload["device_id"])
+    try:
+        with conn:
+            counts = syncops.apply_ops(
+                conn,
+                payload["ops"],
+                peer,
+                peer=peer,
+                bundle_vector=payload.get("vector") or {},
+            )
+            syncops.register_device(conn, peer)
+    except BackupError:
+        raise
+    obs.incr(conn, "sync.ops", counts["ops"])
+    obs.incr(conn, "sync.pulled", counts["ops"])
+    if counts["conflicts"]:
+        obs.incr(conn, "sync.conflicts", counts["conflicts"])
+    obs.audit(
+        conn,
+        "sync.pulled",
+        actor="user",
+        target=peer,
+        detail={
+            "ops": counts["ops"],
+            "conflicts": counts["conflicts"],
+            "skipped": counts["skipped"],
+        },
+    )
+    result = {
+        "format": FORMAT_V2,
+        "device_id": peer,
+        "ops": counts["ops"],
+        "applied": counts["applied"],
+        "deleted": counts["deleted"],
+        "skipped": counts["skipped"],
+        "conflicts": counts["conflicts"],
+    }
+    # Keep the v1 shape callers already read ({"facts": n, ...}) next to the
+    # delta counters, so a pull's human output stays comparable across formats.
+    for table in ("entities", "facts", "tasks", "commitments"):
+        result[table] = int(counts["applied"].get(table, 0))
+    if counts.get("cursor_ahead"):
+        result["cursor_ahead"] = counts["cursor_ahead"]
+    return result
 
 
 def export_sync(
@@ -93,10 +248,25 @@ def import_bundle(
     bundle: Dict[str, Any],
     passphrase: str,
     replace: bool = False,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
+    """Import either a v1 full payload or a v2 delta bundle.
+
+    v1 keeps working unchanged (#77 D8); a v1 import replaces table contents, so
+    every cursor is cleared afterwards: a cursor that outlives the rows it
+    counted would skip ops forever.
+    """
+    if isinstance(bundle, dict) and bundle.get("format") == FORMAT_V2:
+        return apply_delta(conn, bundle, passphrase)
     payload = decrypt_bundle(bundle, passphrase)
     counts = backup.restore_payload(conn, payload, replace=replace)
-    obs.audit(conn, "sync.imported", actor="user", detail=counts)
+    forgotten = syncops.reset_cursors(conn)
+    conn.commit()
+    obs.audit(
+        conn,
+        "sync.imported",
+        actor="user",
+        detail={"format": FORMAT, "applied_ops_forgotten": forgotten, **counts},
+    )
     return counts
 
 
@@ -115,11 +285,8 @@ def import_sync(
 
 
 def device_id(conn) -> str:
-    value = get_setting(conn, "device.id", "") or ""
-    if not value:
-        value = uuid4().hex
-        set_setting(conn, "device.id", value)
-    return value
+    """This database's device id; the change log issues it once (#77)."""
+    return syncops.device_id(conn)
 
 
 def push(
@@ -131,11 +298,34 @@ def push(
     remote_device: Optional[str] = None,
     if_match: Optional[str] = None,
     on_conflict: str = "fail",
+    since: Any = "auto",
+    full: bool = False,
 ) -> Dict[str, Any]:
+    """Upload this device's bundle, delta by default.
+
+    ``since="auto"`` uses the push cursor (what this device already uploaded);
+    a dict sends exactly the ops after that vector; ``full=True`` uploads the v1
+    full payload. The cursor only advances after the relay accepted the bundle,
+    so an interrupted push re-sends the same ops instead of losing them.
+    """
     if on_conflict not in ("fail", "pull"):
         raise ValueError("on_conflict must be fail or pull")
+    if since not in ("auto", None) and not isinstance(since, dict):
+        raise ValueError("since must be 'auto' or a version vector")
     target = remote_device or device_id(conn)
-    bundle = build_bundle(conn, passphrase)
+
+    def build() -> Tuple[Dict[str, Any], Dict[str, int]]:
+        if full:
+            return build_bundle(conn, passphrase), {}
+        # The cursor belongs to the bundle slot that is being written
+        # (``target``), not the database's internal device id: a push under a
+        # relay device name must resume from what that name already uploaded.
+        cursor = syncops.cursors(conn, target) if since in ("auto", None) else since
+        return build_delta_bundle(
+            conn, passphrase, since=cursor, want_advance=True
+        )
+
+    bundle, advance = build()
     url = "{}/v1/bundles/{}".format(relay_url.rstrip("/"), quote(target, safe=""))
     headers = {"If-Match": if_match} if if_match else None
     try:
@@ -155,12 +345,27 @@ def push(
             remote_device=target,
             replace=False,
         )
-        bundle = build_bundle(conn, passphrase)
+        bundle, advance = build()
         with net.bind(conn):
             result = _relay_request(
                 "PUT", url, relay_token, payload=bundle, headers=None
             )
-    obs.audit(conn, "sync.pushed", actor="user", target=target)
+    if not full:
+        for table, version in advance.items():
+            syncops.set_cursor(conn, target, table, int(version))
+        syncops.register_device(conn, target)
+        conn.commit()
+    obs.audit(
+        conn,
+        "sync.pushed",
+        actor="user",
+        target=target,
+        detail={
+            "format": bundle.get("format"),
+            "ops": bundle.get("op_count", 0),
+            "full": full,
+        },
+    )
     return result
 
 
@@ -172,7 +377,14 @@ def pull(
     relay_token: str,
     remote_device: Optional[str] = None,
     replace: bool = False,
-) -> Dict[str, int]:
+    full: bool = False,
+) -> Dict[str, Any]:
+    """Download this device's bundle and apply it.
+
+    ``full=True`` forgets this peer's cursors and applied-op ids first, so the
+    bundle is re-applied from the top; the relay still serves one bundle per
+    device, so recovery cannot invent ops the peer never uploaded.
+    """
     target = remote_device or device_id(conn)
     with net.bind(conn):
         bundle = _relay_request(
@@ -180,8 +392,21 @@ def pull(
             "{}/v1/bundles/{}".format(relay_url.rstrip("/"), quote(target, safe="")),
             relay_token,
         )
+    if full:
+        # Cursors and applied ids are keyed by the peer's *device id*, not by the
+        # relay slot name: forgetting the slot would leave the real cursors in
+        # place and the re-apply would skip every op as already seen.
+        peer = str(bundle.get("device_id") or target)
+        syncops.forget_peer(conn, peer)
+        conn.commit()
     counts = import_bundle(conn, bundle, passphrase, replace=replace)
-    obs.audit(conn, "sync.pulled", actor="user", target=target, detail=counts)
+    obs.audit(
+        conn,
+        "sync.pulled",
+        actor="user",
+        target=target,
+        detail={"full": full, "ops": counts.get("ops", 0)},
+    )
     return counts
 
 

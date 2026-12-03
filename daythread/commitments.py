@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import obs, runtime
+from . import obs, runtime, syncops
 from .db import canonical, json_load, row_to_dict, utc_now
 from .errors import PolicyDeniedError, ValidationError
 
@@ -137,6 +137,7 @@ def propose(
             stamp,
         ),
     )
+    syncops.record_row(conn, "commitments", commitment_id, "add")
     conn.commit()
     obs.incr(conn, "commitments.proposed")
     return _get(conn, commitment_id)
@@ -183,6 +184,7 @@ def confirm(
         """,
         (stored_due, utc_now(), utc_now(), commitment_id),
     )
+    syncops.record_row(conn, "commitments", commitment_id)
     conn.commit()
     obs.audit(conn, "commitment.confirm", target=commitment_id, detail={"status": "active"})
     obs.incr(conn, "commitments.confirmed")
@@ -223,6 +225,7 @@ def snooze(
         "UPDATE commitments SET status = 'snoozed', snoozed_until = ?, updated_at = ? WHERE id = ?",
         (parsed.isoformat(), utc_now(), commitment_id),
     )
+    syncops.record_row(conn, "commitments", commitment_id)
     conn.commit()
     obs.audit(conn, "commitment.snooze", target=commitment_id, detail={"status": "snoozed"})
     obs.incr(conn, "commitments.snoozed")
@@ -254,6 +257,7 @@ def wake(
             "UPDATE commitments SET status = 'active', snoozed_until = NULL, updated_at = ? WHERE id = ?",
             (utc_now(), row["id"]),
         )
+        syncops.record_row(conn, "commitments", row["id"])
         woken += 1
     if woken:
         conn.commit()
@@ -272,6 +276,7 @@ def drop(
         "UPDATE commitments SET status = 'dropped', updated_at = ? WHERE id = ?",
         (utc_now(), commitment_id),
     )
+    syncops.record_row(conn, "commitments", commitment_id)
     conn.commit()
     obs.audit(conn, "commitment.drop", target=commitment_id, detail={"status": "dropped"})
     obs.incr(conn, "commitments.dropped")
@@ -309,6 +314,7 @@ def complete(
             "UPDATE commitments SET status = 'needs_review', review_reason = ?, updated_at = ? WHERE id = ?",
             (reason, utc_now(), commitment_id),
         )
+        syncops.record_row(conn, "commitments", commitment_id)
         conn.commit()
         obs.audit(conn, "commitment.needs_review", target=commitment_id, detail={"source": source})
         obs.incr(conn, "commitments.needs_review")
@@ -323,6 +329,7 @@ def complete(
             "UPDATE commitments SET status = 'needs_review', review_reason = ?, updated_at = ? WHERE id = ?",
             (reason, utc_now(), commitment_id),
         )
+        syncops.record_row(conn, "commitments", commitment_id)
         conn.commit()
         obs.audit(conn, "commitment.needs_review", target=commitment_id)
         obs.incr(conn, "commitments.needs_review")
@@ -336,6 +343,7 @@ def complete(
         """,
         (evidence_id, str(source), utc_now(), utc_now(), commitment_id),
     )
+    syncops.record_row(conn, "commitments", commitment_id)
     conn.commit()
     obs.audit(conn, "commitment.complete", target=commitment_id, detail={"status": "done"})
     obs.incr(conn, "commitments.completed")

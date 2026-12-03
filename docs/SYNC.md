@@ -1,0 +1,158 @@
+# Delta sync: change log, cursors, tombstones (`daythread.sync.v2`)
+
+This document is the contract for entity-level delta sync. It is the design
+record for issue #77; the ADR-lite lives on the issue itself.
+
+## What moves, and what stays local
+
+`daythread/syncops.py` names the split explicitly:
+
+- **Synced tables** — `entities`, `facts`, `tasks`, `commitments`. These are
+  user state: a second device should converge to the same rows.
+- **Device-local tables** — `runs`, `run_steps`, `events`, `audit`,
+  `model_usage`, `settings`, and every `sync_*` table. These describe what one
+  machine did; replaying another machine's ledger on top of this one would be a
+  lie, and the audit chain is per-database by construction.
+
+A test enumerates the synced tables and mutates each through its public API,
+then asserts that exactly one op per write exists. Adding a synced table without
+a writer therefore fails the suite instead of silently not syncing.
+
+## The change log
+
+Every write to a synced table appends one row to `sync_ops` **inside the same
+transaction**:
+
+| column | meaning |
+| --- | --- |
+| `id` | op id (uuid), the dedupe key |
+| `entity_table`, `entity_id` | what changed |
+| `op` | `add`, `update`, or `delete` |
+| `version` | per-table monotonic version from `sync_state.last_version` |
+| `base_version` | the version the writer saw before the write |
+| `device_id` | device that wrote the row |
+| `ts` | wall-clock stamp (ordering uses `version`, never `ts`) |
+| `payload_hash` | sha256 of `payload_json` |
+| `payload_json` | the row (adds) or the changed columns (updates) |
+| `tombstone` | 1 for deletes |
+
+There are **no triggers**. A trigger that fires on an unexpected path is
+invisible until the data diverges, so the call sites are explicit:
+`memory.add_fact/edit_fact/delete_fact/_record_lifecycle`,
+`entities.create_entity/add_alias`, `tools.task_create/task_done/task_update`,
+the connector task importer, and the `commitments` writers.
+
+`version` is handed out by `sync_state` and never reused. Imported ops move the
+counter forward (`MAX(last_version, op.version)`), so a device that just applied
+version 5 writes version 6 next instead of colliding with an edit it already
+has. `sync_versions` remembers the newest version per entity from both local
+writes and imports; that is what `base_version` is compared against.
+
+## Cursors
+
+- `sync_state(entity_table, last_version)` — the version counter for writes
+  made in this database.
+- `sync_cursors(peer_device, entity_table, last_version)` — the highest version
+  applied from (or uploaded to) one peer, per table. Cursors are per peer
+  because two devices have independent version spaces; comparing them directly
+  is how a delta sync loses a delete.
+- `--since auto` on `push` resumes from the push cursor of the relay slot being
+  written. An explicit `--since '{"facts": 12}'` sends exactly the ops after
+  that vector.
+- A cursor ahead of the bundle's own vector (restored backup, rolled-back relay)
+  is clamped back and reported in `cursor_ahead` instead of stalling: the device
+  re-reads the bundle from the peer's vector.
+
+## Tombstones
+
+A delete is an op (`op=delete`, `tombstone=1`) carrying enough metadata to
+remove the row locally. "Missing from the payload" never means "deleted".
+
+- Facts are soft-deleted: the row keeps `deleted_at` and the evidence snippets
+  stay redacted.
+- Entities drop their aliases with the row.
+- A stale `add`/`update` whose `base_version` is not the local version is
+  recorded as a conflict and skipped — it cannot resurrect a tombstone.
+
+## Bundle format
+
+`daythread.sync.v2` is the same opaque shape the relay already stores: a
+plaintext header plus an encrypted payload.
+
+```json
+{
+  "format": "daythread.sync.v2",
+  "kdf": "scrypt", "cipher": "aes-256-gcm",
+  "device_id": "<device>",
+  "created_at": "...",
+  "checksum": "<sha256 of the canonical plaintext>",
+  "op_count": 12,
+  "salt": "...", "nonce": "...", "ciphertext": "..."
+}
+```
+The header deliberately carries no per-table counts and no vector clock: the
+relay sees the device name, an op count and a size, not which tables this device
+edited or how much of each. Those fields live inside the ciphertext.
+
+The plaintext carries `format: daythread.sync.v2.delta`, `device_id`, `since`,
+`vector`, `ops`, `counts`, `schema_version`, and `created_at`.
+
+Three checks run before anything is written:
+
+1. AEAD tag — the ciphertext was not altered.
+2. `checksum` — the header a relay can see matches what was encrypted.
+3. Device binding — `bundle.device_id == payload.device_id`, and every op's
+   `device_id` matches the bundle. A bundle cannot claim another device's id.
+
+Then every op is validated (known table, known op, parsed JSON payload, payload
+hash) before it is applied. A malformed op raises naming the op id and the whole
+bundle rolls back: a cursor must never advance past an op that was skipped.
+
+`daythread.sync.v1` keeps importing unchanged. A v1 import replaces table
+contents, so all cursors and applied-op ids are cleared afterwards; a cursor that
+outlives the rows it counted would skip ops forever.
+
+## Conflicts
+
+When an op's `base_version` is neither 0 nor the local version for that entity,
+the op is not applied. It is recorded in `sync_conflicts` (with the payload) and
+counted in the result. `dt sync conflicts` lists them. The merge policy is S02's
+decision — this release never resolves a conflict by arrival order, and no
+"last write wins" path exists in the import code.
+
+`base_version == 0` on a row with no local history is a bootstrap, not a
+conflict: two unknown histories cannot be compared. A base of 0 does **not**
+recreate a row this database deleted — an upgraded peer's baseline and a stale
+resurrect are indistinguishable, and resurrection loses to the tombstone until
+a human resolves the recorded conflict.
+
+## Compaction (deliberately deferred)
+
+Acknowledged compaction — folding old ops into a snapshot after every known
+device acks, with a retention window and a lock that serializes it against
+pulls — is **not** implemented in this slice. `sync_devices.last_ack_version`
+exists and is written, but nothing compacts on it yet. This is stated in the PR
+body as a limitation, not faked with a timer: a timed compaction would drop ops
+a slow device still needs.
+
+## Operation and recovery
+
+- `dt sync status [--json]` — per-table version, op count, push cursor, device
+  count, applied ops, conflicts.
+- `dt sync conflicts [--all] [--json]` — conflicts recorded, never overwritten.
+- `dt sync push --full` — uploads the v1 full payload (bootstrap or recovery).
+- `dt sync pull --full` — forgets this peer's cursors and applied ids, then
+  re-applies its bundle (recovery after a restore).
+
+**Undo recipe.** Sync writes are ordinary rows, so reverting is:
+
+1. `dt backup` before the first pull if you want a point to return to.
+2. To undo one import: `DELETE FROM sync_applied WHERE device_id = '<peer>';
+   DELETE FROM sync_cursors WHERE peer_device = '<peer>';` then re-import the
+   bundle — rows are upserted, not appended.
+3. To stop syncing entirely: `dt sync status` records the cursors; deleting the
+   `sync_cursors` rows makes the next pull a full re-read. `sync_ops` can be
+   truncated only after every device has acked, or devices will miss deletes;
+   the supported reset is `dt sync pull --full` on each device first.
+4. Nothing in `sync_ops` or `sync_conflicts` is destroyed by a pull; a failed
+   bundle leaves the database exactly as it was.

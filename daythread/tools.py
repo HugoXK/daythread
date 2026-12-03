@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
+from . import syncops
 from .db import canonical, utc_now
 from .sandbox_profile import DEFAULT_PROFILE, SandboxProfile
 
@@ -140,6 +141,9 @@ def task_create(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         """,
         (task_id, title, args.get("due"), ctx.run_id, now, now),
     )
+    if cursor.rowcount:
+        # A task is syncable user data (#77); the op rides the same commit.
+        syncops.record_row(ctx.conn, "tasks", task_id, "add")
     ctx.conn.commit()
     if cursor.rowcount == 0:
         return ToolResult(
@@ -167,6 +171,7 @@ def task_done(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         "UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
         (utc_now(), task_id),
     )
+    syncops.record_row(ctx.conn, "tasks", task_id)
     ctx.conn.commit()
     return ToolResult(
         summary="completed task: {}".format(row["title"]),
@@ -200,6 +205,7 @@ def task_update(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     ctx.conn.execute(
         "UPDATE tasks SET {}, updated_at = ? WHERE id = ?".format(sets), params
     )
+    syncops.record_row(ctx.conn, "tasks", task_id)
     ctx.conn.commit()
     return ToolResult(
         summary="updated task {}".format(task_id[:8]),

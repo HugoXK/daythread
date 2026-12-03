@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
-from . import net, obs
+from . import net, obs, syncops
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import ProviderError, ValidationError
 
@@ -1518,7 +1518,7 @@ def sync(
                 ),
             )
         elif kind == "task":
-            conn.execute(
+            inserted_task = conn.execute(
                 """
                 INSERT OR IGNORE INTO tasks(
                     id, title, status, due, source_run, created_at, updated_at,
@@ -1536,6 +1536,8 @@ def sync(
                     connector_id,
                 ),
             )
+            if inserted_task.rowcount:
+                syncops.record_row(conn, "tasks", item_id, "add")
     conn.execute(
         "UPDATE connectors SET last_sync = ?, error = NULL WHERE id = ?",
         (utc_now(), connector_id),

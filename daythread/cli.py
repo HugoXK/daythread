@@ -51,6 +51,7 @@ from . import (
     scheduler,
     skills,
     sync,
+    syncops,
     webhook,
 )
 from .crypto import SecretVault
@@ -828,6 +829,26 @@ def build_parser() -> argparse.ArgumentParser:
     sync_pull.add_argument("--replace", action="store_true")
     sync_push.add_argument("--if-match", default=None)
     sync_push.add_argument("--on-conflict", choices=("fail", "pull"), default="fail")
+    for command in (sync_push, sync_pull):
+        command.add_argument(
+            "--since",
+            default="auto",
+            help="version vector as JSON, or 'auto' for the push cursor",
+        )
+        command.add_argument(
+            "--full",
+            action="store_true",
+            help="push the full v1 payload / re-apply the relay bundle from scratch",
+        )
+    sync_status = sync_sub.add_parser(
+        "status", help="show the change log, cursors, and conflict count"
+    )
+    sync_status.add_argument("--json", action="store_true")
+    sync_conflicts = sync_sub.add_parser(
+        "conflicts", help="list conflicts recorded instead of overwritten"
+    )
+    sync_conflicts.add_argument("--all", action="store_true", help="include resolved")
+    sync_conflicts.add_argument("--json", action="store_true")
 
     webhook_p = sub.add_parser("webhook", help="signed webhook ingestion")
     webhook_sub = webhook_p.add_subparsers(dest="webhook_cmd", required=True)
@@ -3098,7 +3119,52 @@ def _passphrase(args: argparse.Namespace) -> str:
     )
 
 
+def _sync_since(value: str):
+    """Parse ``--since``: 'auto' or a JSON version vector."""
+    if value == "auto":
+        return "auto"
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        raise ValueError("--since must be 'auto' or a JSON object of table: version")
+    if not isinstance(parsed, dict) or not all(
+        isinstance(key, str) and isinstance(version, int) and not isinstance(version, bool)
+        for key, version in parsed.items()
+    ):
+        raise ValueError("--since must be 'auto' or a JSON object of table: version")
+    return parsed
+
+
 def _sync(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.sync_cmd == "status":
+        data = syncops.status(conn)
+        if args.json:
+            _print_json(data)
+        else:
+            for table, info in data["tables"].items():
+                print(
+                    "{}: version {} ({} op(s), push cursor {})".format(
+                        table, info["version"], info["ops"], info["push_cursor"]
+                    )
+                )
+            print("device: {}".format(data["device_id"]))
+            print("applied ops: {}".format(data["applied_ops"]))
+            print("devices: {}".format(len(data["devices"])))
+            print("conflicts: {}".format(data["conflicts"]))
+        return
+    if args.sync_cmd == "conflicts":
+        rows = syncops.conflicts(conn, unresolved_only=not args.all)
+        if args.json:
+            _print_json(rows)
+        elif not rows:
+            print("no sync conflicts")
+        else:
+            for row in rows:
+                print(
+                    "{entity_table} {entity_id}: local v{local_version} vs "
+                    "remote v{remote_version} (base {base_version}) op {op_id}".format(**row)
+                )
+        return
     if args.sync_cmd == "devices":
         data = sync.list_remote(args.relay, _relay_token(args), conn)
         _print_json(data) if args.as_json else print(
@@ -3116,6 +3182,8 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
             remote_device=args.device,
             if_match=args.if_match,
             on_conflict=args.on_conflict,
+            since=_sync_since(args.since),
+            full=args.full,
         )
         _print_json(result) if args.as_json else print(
             "pushed {} ({} bytes)".format(result["device_id"], result["size"])
@@ -3129,6 +3197,7 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
             _relay_token(args),
             remote_device=args.device,
             replace=args.replace,
+            full=args.full,
         )
         _print_json(counts) if args.as_json else print(
             "pulled: {}".format(json.dumps(counts, sort_keys=True))

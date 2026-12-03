@@ -13,7 +13,7 @@ from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
-from . import entities, obs
+from . import entities, obs, syncops
 from . import evidence as evidence_graph
 from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
 from .ledger import append_event, event_append_lock
@@ -360,6 +360,9 @@ def add_fact(
             "UPDATE facts SET primary_evidence_id = ? WHERE id = ?",
             (evidence_row["id"], fact_id),
         )
+        # One durable op per mutation (#77), in this same transaction: a fact
+        # that lands without its op is invisible to every other device.
+        syncops.record_row(conn, "facts", fact_id, "add", base_version=0)
         if commit:
             conn.commit()
         fact = get_fact(conn, fact_id)
@@ -369,6 +372,7 @@ def add_fact(
                 "UPDATE facts SET superseded_by = ?, valid_to = ?, updated_at = ? WHERE id = ?",
                 (fact_id, now, now, supersedes),
             )
+            syncops.record_row(conn, "facts", old["id"], "update")
             _append_history(conn, supersedes, event["id"], "supersede", old, fact)
         _append_history(conn, fact_id, event["id"], "add", None, fact)
         if commit:
@@ -511,6 +515,7 @@ def edit_fact(
     conn.execute(
         "UPDATE facts SET {} WHERE id = ?".format(", ".join(updates)), params
     )
+    syncops.record_row(conn, "facts", fact_id, "update", previous=before)
     conn.commit()
     after = get_fact(conn, fact_id)
     _append_history(conn, fact_id, event["id"], "update", before, after)
@@ -536,6 +541,10 @@ def delete_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:
     # A tombstone must not leave a readable snippet behind (#71): blank the
     # snippets only this fact used, keep every content hash for the audit trail.
     evidence_graph.redact_fact(conn, fact_id)
+    # A delete travels as an op with a version, never as "missing from the
+    # payload": omission cannot outrank a tombstone, and a stale re-add loses
+    # to it until it carries a strictly newer base version.
+    syncops.record_tombstone(conn, "facts", fact_id, {"id": fact_id, "deleted_at": now})
     conn.commit()
     after = get_fact(conn, fact_id)
     _append_history(conn, fact_id, event["id"], "delete", fact, after)
@@ -586,6 +595,7 @@ def _record_lifecycle(
         payload={"fact_id": fact["id"]},
     )
     _append_history(conn, fact["id"], event["id"], action, before, fact)
+    syncops.record_row(conn, "facts", fact["id"], "update")
     conn.commit()
     if audit:
         obs.audit(

@@ -22,6 +22,9 @@ from .db import utc_now
 MAX_BODY = 8 * 1024 * 1024
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 BUNDLE_FORMAT = "daythread.sync.v1"
+# v2 delta bundles are the same opaque envelope: header plus encrypted payload,
+# so the relay keeps seeing ciphertext only (#77).
+BUNDLE_FORMATS = (BUNDLE_FORMAT, "daythread.sync.v2")
 
 
 class RelayServer:
@@ -163,7 +166,7 @@ def _make_handler(owner: "RelayServer"):
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
                 return
-            if bundle.get("format") != BUNDLE_FORMAT:
+            if bundle.get("format") not in BUNDLE_FORMATS:
                 self._json(400, {"error": "unsupported bundle format"})
                 return
             for key in ("salt", "nonce", "ciphertext"):
