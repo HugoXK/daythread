@@ -385,6 +385,27 @@ class ReadOnlySearchTest(SearchTestCase):
             ).fetchone()
         )
 
+    def test_search_inside_a_transaction_on_a_readonly_handle_still_returns_rows(self):
+        fact = self.add(value="engineer")
+        self.conn.execute("DELETE FROM metrics")
+        self.conn.commit()
+        readonly = sqlite3.connect("file:{}?mode=ro".format(self.db_path), uri=True)
+        readonly.row_factory = sqlite3.Row
+        try:
+            readonly.execute("BEGIN")
+            payload = memory.hybrid_search(readonly, "engineer", now=NOW)
+            self.assertEqual(0, readonly.total_changes, "the read-only handle was written")
+        finally:
+            readonly.rollback()
+            readonly.close()
+        self.assertEqual([fact["id"]], [item["id"] for item in payload["results"]])
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT value FROM metrics WHERE name = 'memory.search_ms'"
+            ).fetchone(),
+            "a search inside a rolled-back read transaction left a metric row",
+        )
+
 
 class SearchMetricsTest(SearchTestCase):
     def metric(self, name):

@@ -2046,10 +2046,14 @@ def _record_search_metrics(
     }
     if not owned_transaction:
         now = utc_now()
-        conn.executemany(
-            "INSERT OR REPLACE INTO metrics(name, value, updated_at) VALUES(?, ?, ?)",
-            [(name, float(value), now) for name, value in values.items()],
-        )
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO metrics(name, value, updated_at) VALUES(?, ?, ?)",
+                [(name, float(value), now) for name, value in values.items()],
+            )
+        except sqlite3.Error:
+            # Best-effort, per the docstring: a read-only caller drops the rows.
+            pass
         return
     path = _search_metric_db_path(conn)
     if path is None:
