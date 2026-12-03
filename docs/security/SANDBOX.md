@@ -66,3 +66,40 @@ because they hide what is actually reached.
 A capability the platform cannot enforce is reported as `unsupported`, not
 silently dropped. This document is updated with the per-platform matrix when
 `64e`/`64f` land.
+
+## Supported dimensions per backend
+
+| backend | platform | fs read/write | network | hosts allowlist | seccomp | status |
+|---|---|---|---|---|---|---|
+| `landlock` | Linux ≥ 5.13 (ABI 1+) | **enforced** | **ports only** (ABI 4+, default deny) | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
+| `bwrap` | Linux | enforced by bind mounts | namespace-level | unsupported (falls back to whole-network toggles) | not applied | existing fallback, kept behind the backend setting |
+| `docker` | Linux | read-only mounts | network policy | per-container policy | host-level | slice `64e` |
+| `sandbox-exec` | macOS | enforced by seatbelt profile | per-host rules | per-host rules | not applied | slice `64c` |
+| Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
+
+The Linux `landlock` row is deliberately narrow: Landlock network rules can
+restrict `connect()` by **port**, not by destination address. Enforcing a host
+allowlist therefore needs a network namespace plus a firewall, which requires
+privilege the core does not take. Per D3, declaring `network_hosts` on this
+backend is an *unsupported capability* and the spawn is refused, rather than
+silently downgrading to a port filter.
+
+## Checking a host
+
+```console
+$ dt config set sandbox.backend landlock
+$ dt doctor
+...
+sandbox:     landlock
+sandbox_linux: abi=v7 backend=landlock fs=enforced hosts=unsupported (spawn refused) network=ports-only seccomp=enforced (deny list)
+```
+
+`dt doctor` reports what this kernel actually enforces; `unsupported` means a
+manifest that declares that dimension will be refused at spawn time.
+
+## What is recorded
+
+`run_confined()` returns the effective profile (backend, ABI, resolved read and
+write paths, allowed ports, whether seccomp was installed) and `setup_ms`
+measured inside the child. Slice `64e` writes that profile into the step
+payload so the ledger records what actually ran, not what the manifest wished.

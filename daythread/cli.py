@@ -2904,7 +2904,15 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     print("integrity:   {}".format(integrity))
     print("writable:    {}".format(os.access(home, os.W_OK)))
     print("api_token:   {}".format((home / "api_token").exists()))
-    print("sandbox:     {}".format(get_setting(conn, "sandbox.backend", "none")))
+    sandbox_backend = get_setting(conn, "sandbox.backend", "none")
+    print("sandbox:     {}".format(sandbox_backend))
+    if sandbox_backend == "landlock":
+        from . import sandbox_linux
+
+        dims = sandbox_linux.dimensions()
+        print("sandbox_linux: {}".format(" ".join(
+            "{}={}".format(key, dims[key]) for key in sorted(dims)
+        )))
     from .sandbox_profile import DEFAULT_PROFILE
     from .tools import TOOLS
 

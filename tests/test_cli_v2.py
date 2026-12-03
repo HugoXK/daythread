@@ -114,6 +114,12 @@ class CliV2Test(unittest.TestCase):
         code, out, _ = run_cli(["--home", self.home, "doctor"])
         self.assertEqual(code, 0)
         self.assertIn("integrity", out)
+        code, _, _ = run_cli(["--home", self.home, "config", "set", "sandbox.backend", "landlock"])
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", self.home, "doctor"])
+        self.assertEqual(code, 0)
+        self.assertIn("sandbox_linux:", out)
+        self.assertIn("hosts=unsupported", out)
 
 
 if __name__ == "__main__":
