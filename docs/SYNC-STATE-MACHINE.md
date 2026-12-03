@@ -82,8 +82,8 @@ reflected", and broken precisely where the bytes were promised gone.
 - **R3.** The erased entity is recorded durably and distinctly from "never
   seen" and from "soft-deleted" (section 3). While that record exists, an op for
   the entity is classified `erased`, counted once, and **skipped**: it is not
-  applied, and it adds no conflict carrying the value (see Q1 for the optional
-  typed audit row).
+  applied, and it adds no row carrying the value. The one typed audit row it
+  may leave is governed by C2: no bytes and no digest.
 - **R4.** A genuine rival that arrives *after* the erase is indistinguishable
   from a pre-erase op without reading its payload bytes. Reading them is exactly
   what the erase forbids, so both are `erased` skips. This is a deliberate,
@@ -150,10 +150,14 @@ never reached, because the facts row is gone (`:101`) and the purge selects from
   collided, and the existing whole-database scan test
   (`tests/test_sync_ops.py:608-653`) proves the erase removes them.
 - **C2.** For an entity with an erased-marker: **no peer bytes, ever.** The
-  erased arrival records exactly one typed row with `payload_json = NULL`,
-  `reason = 'erased'` (Q1 = A); the payload never reaches the database, the
-  bundle stays the only copy, and the peer's bytes are not written to any
-  column.
+  erased arrival records **one** typed row per `(entity_table, entity_id)`:
+  `reason = 'erased'`, `payload_json = NULL` **and `payload_hash = NULL`**,
+  `resolution = 'dismissed'` from creation, so it never enters the unresolved
+  list. Every later arrival for that entity increments `counts["erased"]` and
+  writes nothing; it never adds a second row. The payload never reaches the
+  database, the bundle stays the only copy, and the peer's bytes are written to
+  no column. One row per entity is what makes §4 and §7 condition 2 agree: an
+  erased skip increments the erased count, never the conflict count.
 - **C3.** The typed record, when one is written, carries exactly: `id`,
   `entity_table`, `entity_id`, `op_id` (the peer's random uuid, not derived from
   the value), `device_id`, `base_version`, `local_version`, `remote_version`,
@@ -243,8 +247,10 @@ For every such id: delete `sync_conflicts` scoped by `(entity_table,
 entity_id)` (still never table-wide, keeping
 `test_erase_keeps_other_entities_conflict_rows`, `tests/test_sync_ops.py:655`),
 re-scrub `sync_ops` via `scrub_entity` (idempotent, `:1006-1010`), and keep the
-marker. The return value gains `{"erased": n}`; `facts`/`history` counts keep
-their current meaning.
+marker. The delete selects by entity id and takes **every** row for it,
+whatever its `reason`: the single `reason = 'erased'` audit row is in that set,
+so a purged entity ends at 0 conflict rows and 0 payload bytes. The return value
+gains `{"erased": n}`; `facts`/`history` counts keep their current meaning.
 
 ### 3.4 The one sanctioned resurrection
 
@@ -273,8 +279,12 @@ user read:
   (`daythread/sync.py:190-200`), so `erased` must be added there or it silently
   disappears from the CLI JSON.
 - `status()` (`daythread/syncops.py:957-984`) reports `conflicts` as the count
-  of unresolved rows (`:917-928`); erased skips are not conflicts and must not
-  inflate it. A separate `erased` count belongs in the same object.
+  of unresolved rows (`:917-928`). Both that count and the default `conflicts()`
+  listing **exclude `reason = 'erased'`**: the erased row is created
+  `dismissed`, it is not an unresolved conflict, and an erased skip must never
+  inflate the count. The skip is surfaced instead under its own typed key,
+  `erased`, carrying `counts["erased"]` in the same object. That is what keeps
+  this section and §7 condition 2 from contradicting each other.
 - `push_slot()`/`remember_push_slot()` (`:930-955`) are unchanged by this card;
   they were fixed for N1 in the tip.
 
@@ -293,7 +303,7 @@ user read:
   keep the counts from growing (one count per pull, never a duplicate row).
 - **A genuinely newer op after the erase** (v3 on an entity erased at v2) is
   also an `erased` skip, not an apply: resurrection loses to the tombstone,
-  which `docs/SYNC.md:141-145` already promises. When a person restores the
+  which `docs/SYNC.md:146-150` already promises. When a person restores the
   value, it is a v1 backup restore (3.4) or a fresh local write under a new id.
 - **Undo:** `tools.apply_undo` for `facts.delete` (`daythread/tools.py:851-869`)
   is an erase, so it writes the same marker; the undo of a *sync conflict* is
@@ -378,8 +388,10 @@ optionally `sync_conflicts.payload_hash`. Where they go is part of the contract.
 ### S1. All four objects in the single new v25 entry
 
 `main`'s registry ends at `Migration(24, "entity canonical name key for
-write-time resolution", _migrate_v24)` (`daythread/migrations.py:1766`) and
-`LATEST_VERSION = MIGRATIONS[-1].version` (`:1769`). v25 exists only on this
+write-time resolution", _migrate_v24)` — `daythread/migrations.py:1855` at this
+tip (`:1766` on the `main` tree `3e17ce5e`) — and
+`LATEST_VERSION = MIGRATIONS[-1].version` (`:1859` here, `:1769` on `main`;
+`:1766` at this tip sits inside `_migrate_v25`'s DDL). v25 exists only on this
 branch (`_migrate_v25` at `:1733`, registered at `:1856`, with `sync_reflected`
 at `:1788`), so it ships whole for the first time when this PR merges: **one**
 entry carrying `sync_reflected`, `sync_erased`, `sync_conflicts.reason` and any
@@ -462,12 +474,12 @@ tip already satisfies it:
 | test | reading asserted | tip |
 | --- | --- | --- |
 | `test_hard_erase_leaves_the_value_nowhere_in_the_database` (`tests/test_sync_ops.py:608`) | `hits == []`, facts 0 | green |
-| `test_pre_erase_bundle_replay_after_forget_peer_is_an_erased_skip` | `applied {} stale 0 conflicts 0 erased 1 skipped 0`; facts 0; conflict rows 0; scan `[]` | red (R: `conflicts 1`, 1 hit) |
+| `test_pre_erase_bundle_replay_after_forget_peer_is_an_erased_skip` | `applied {} stale 0 conflicts 0 erased 1 skipped 0`; facts 0; **erased rows 1, unresolved conflicts 0, 0 payload bytes anywhere in the database**; scan `[]` | red (R: `conflicts 1`, 1 hit) |
 | `test_pull_full_after_erase_keeps_the_value_out_of_sync_conflicts` | same reading through `sync.pull(full=True)`; scan `[]` | red (R) |
-| `test_plain_cursor_pull_after_a_peer_write_on_an_erased_entity_records_a_typed_skip` | `conflicts 0 erased 1`; facts 0; conflict rows 0 with `payload_json` NULL; scan `[]` | red (P1: `conflicts 1`, payload holds the value) |
-| `test_two_later_peer_writes_after_erase_report_two_skips` | `erased 2 conflicts 0`; scan `[]`; `purge_tombstones` keeps 0 | red (P2: `conflicts 2`, 2 hits) |
+| `test_plain_cursor_pull_after_a_peer_write_on_an_erased_entity_records_a_typed_skip` | `conflicts 0 erased 1`; facts 0; erased rows 1 (`payload_json` and `payload_hash` NULL, `resolution = 'dismissed'`), unresolved conflicts 0; scan `[]` | red (P1: `conflicts 1`, payload holds the value) |
+| `test_two_later_peer_writes_after_erase_report_two_skips` | `erased 2 conflicts 0`; erased rows 1 with `counts["erased"] = 2`; scan `[]`; `purge_tombstones` keeps 0 | red (P2: `conflicts 2`, 2 hits) |
 | `test_purge_tombstones_clears_late_arrivals_by_the_erased_set` | purge after P1 removes the row and the scan; `{'facts': 0, 'erased': 1}` | red (`{'facts': 0}`, hit remains) |
-| `test_second_replay_counts_the_skip_once` | replay 1 `erased 1`; replay 2 without `forget_peer` `skipped 1`; rows 0 | red (conflicts appear instead) |
+| `test_second_replay_counts_the_skip_once` | replay 1 `erased 1`; replay 2 without `forget_peer` `skipped 1`; erased rows 1, no second row | red (conflicts appear instead) |
 | `test_typed_conflict_for_a_live_rival_still_carries_no_reason_change` | `reason == 'rival_live'`, payload present | red (no columns yet) |
 | `test_v25_creates_every_declared_object_and_writes` | fresh DB → `init_db`; `sync_reflected`, `sync_erased`, `sync_conflicts.reason` present with the declared columns; one `record_row` lands; reopen → `migrations.verify` clean | red (`sync_erased` and `reason` absent) |
 | `test_conflicts_cli_never_prints_payload_bytes` | text and `--json` stdout for the whole database contain no erased value; `--show-payload` prints bytes for a live rival and never for `reason = 'erased'` | red (`--json` prints `payload_json`) |
@@ -520,7 +532,8 @@ paraphrased.
 ### §6 Schema — one new v25 entry, not a second one
 
 `Schema and upgrade` above is the detailed contract. In one line: `main` ends at
-`Migration(24, …)` (`migrations.py:1766`, `LATEST_VERSION` at `:1769`), v25 exists
+`Migration(24, …)` (`migrations.py:1855` at this tip, `:1766` on `main`;
+`LATEST_VERSION` at `:1859`/`:1769`), v25 exists
 only on this branch, and it has never been released — so **all four objects ship
 in that single new v25 entry**: `sync_reflected` (already there, `:1788`),
 `sync_erased`, `sync_conflicts.reason`, and any digest column. No v26, no
@@ -546,7 +559,7 @@ implementation cannot pass while leaving one out:
 | Security condition | contract | acceptance |
 | --- | --- | --- |
 | 1. no payload for an entity with no live row, or the scrubbed version's reflected evidence is kept so a replay is a stale skip | C2, C3a, §1.3 | `test_pre_erase_bundle_replay_after_forget_peer_is_an_erased_skip` |
-| 2. unresolved conflicts deduplicated per `(entity_table, entity_id)`, closing one-row-per-write growth | C3, §3.3: **at most one unresolved `reason = 'erased'` row per `(entity_table, entity_id)`**; later arrivals increment `counts["erased"]` and write nothing | `test_two_later_peer_writes_after_erase_report_two_skips` |
+| 2. unresolved conflicts deduplicated per `(entity_table, entity_id)`, closing one-row-per-write growth | C2, §3.3, §4: **exactly one `reason = 'erased'` row per `(entity_table, entity_id)`, created `dismissed`**, so it is never an unresolved conflict; later arrivals increment `counts["erased"]` and write no row; `status()` and the default `conflicts()` listing exclude it | `test_two_later_peer_writes_after_erase_report_two_skips` |
 | 3. `dt sync conflicts` carries no payload | C4: no bytes for **any** row by default, `--show-payload` opt-in, never for `erased` | `test_conflicts_cli_never_prints_payload_bytes` |
 | 4. four-step regression | 4a and 4b below, both in this PR | `test_hard_erase_leaves_the_value_nowhere_in_the_database` |
 
@@ -631,10 +644,11 @@ for it — `scrub_entity` rewrites the existing `add` op and masks the missing c
 
 - **Q1 = A — one typed row per entity.** An erased arrival records exactly one
   `reason = 'erased'` row per `(entity_table, entity_id)`, with `payload_json`
-  NULL and any digest NULL, resolution `dismissed` only; later arrivals
-  increment `counts["erased"]` and add no row. This gives `dt sync conflicts`
-  something to explain and `dt sync resolve` a no-bytes row to accept. S02 is
-  informed, not asked.
+  NULL and any digest NULL, `resolution` `dismissed` from creation — so it never
+  counts as an unresolved conflict — and later arrivals increment
+  `counts["erased"]` and add no row. This gives `dt sync conflicts` something to
+  explain and `dt sync resolve` a no-bytes row to accept. S02 is informed, not
+  asked.
 - **Q2 = A — a restore clears the markers.** A v1 restore clears `sync_erased`
   in the same transaction as `sync_versions` and `sync_reflected`
   (`syncops.py:499-505`, called from `sync.py:264`) and audits the counts: a
@@ -643,3 +657,10 @@ for it — `scrub_entity` rewrites the existing `add` op and masks the missing c
   (`syncops.py:186-193`) exists for branch databases without the table; with v25
   shipping whole, no shipped database can take it, so the implementation removes
   it and the existing tests must still pass.
+- **The erased row does not inflate the conflict count (ruling `7391070948`,
+  option (a)).** One `reason = 'erased'` row per `(entity_table, entity_id)`,
+  `payload_json` and `payload_hash` NULL, `resolution = 'dismissed'` from
+  creation; later arrivals increment `counts["erased"]` and write no row.
+  `status()` and the default `conflicts()` listing exclude `reason = 'erased'`
+  from the unresolved count and surface the skip under the typed `erased` key,
+  which is what makes §4 and §7 condition 2 the same statement.
