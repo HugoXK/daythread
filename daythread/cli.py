@@ -969,6 +969,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _fail(coerce_error(exc, debug=bool(getattr(args, "debug", False))), args)
     finally:
         if conn is not None:
+            # Search metrics are buffered so a search never pays a commit; the
+            # command boundary is where the CLI persists them, once (B2-AC).
+            memory.flush_search_metrics()
             conn.close()
     return exit_code if "exit_code" in dir() else 0
 

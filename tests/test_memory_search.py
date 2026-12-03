@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -27,6 +28,7 @@ class SearchTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        self.db_path = str(self.home / "db.sqlite")
         self.conn = connect(self.home / "db.sqlite")
         init_db(self.conn)
 
@@ -333,11 +335,62 @@ class TransactionTest(SearchTestCase):
         self.conn.execute("DELETE FROM metrics")
         self.conn.commit()
         memory.hybrid_search(self.conn, "engineer", now=NOW)
+        memory.flush_search_metrics(self.db_path)
         row = self.conn.execute(
             "SELECT value FROM metrics WHERE name = 'memory.search_ms'"
         ).fetchone()
         self.assertIsNotNone(row)
         self.assertGreaterEqual(row[0], 0.0)
+
+    def test_standalone_search_defers_its_metric_write(self):
+        """The search itself must not write or commit a metric row (B2-AC)."""
+        self.add(value="engineer")
+        self.conn.execute("DELETE FROM metrics")
+        self.conn.commit()
+        memory.hybrid_search(self.conn, "engineer", now=NOW)
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT value FROM metrics WHERE name = 'memory.search_ms'"
+            ).fetchone(),
+            "the search committed its metric row on the search connection",
+        )
+        self.assertEqual(4, memory.flush_search_metrics(self.db_path))
+        self.assertIsNotNone(
+            self.conn.execute(
+                "SELECT value FROM metrics WHERE name = 'memory.search_ms'"
+            ).fetchone()
+        )
+
+
+class ReadOnlySearchTest(SearchTestCase):
+    """A handle that cannot write must still serve a search (B1-readonly)."""
+
+    def test_search_on_a_readonly_handle_returns_rows(self):
+        fact = self.add(value="engineer")
+        self.conn.commit()
+        readonly = sqlite3.connect("file:{}?mode=ro".format(self.db_path), uri=True)
+        readonly.row_factory = sqlite3.Row
+        try:
+            payload = memory.hybrid_search(readonly, "engineer", now=NOW)
+        finally:
+            readonly.close()
+        self.assertEqual([fact["id"]], [item["id"] for item in payload["results"]])
+
+    def test_search_on_a_readonly_handle_writes_no_metric_row(self):
+        self.add(value="engineer")
+        self.conn.commit()
+        memory.hybrid_search(self.conn, "nothing-matches-this", now=NOW)
+        readonly = sqlite3.connect("file:{}?mode=ro".format(self.db_path), uri=True)
+        readonly.row_factory = sqlite3.Row
+        try:
+            memory.hybrid_search(readonly, "engineer", now=NOW)
+            memory.flush_search_metrics(self.db_path)
+            seen = readonly.execute(
+                "SELECT value FROM metrics WHERE name = 'memory.search_ms'"
+            ).fetchone()
+        finally:
+            readonly.close()
+        self.assertIsNotNone(seen)
 
 
 class SearchMetricsTest(SearchTestCase):
@@ -350,11 +403,13 @@ class SearchMetricsTest(SearchTestCase):
     def test_explain_ms_is_zero_without_explain(self):
         self.add(value="engineer")
         memory.hybrid_search(self.conn, "engineer", now=NOW)
+        memory.flush_search_metrics(self.db_path)
         self.assertEqual(self.metric("memory.search_explain_ms"), 0.0)
 
     def test_explain_ms_is_written_when_requested(self):
         self.add(value="engineer")
         memory.hybrid_search(self.conn, "engineer", now=NOW, explain=True)
+        memory.flush_search_metrics(self.db_path)
         value = self.metric("memory.search_explain_ms")
         self.assertIsNotNone(value)
         self.assertGreaterEqual(value, 0.0)
@@ -367,6 +422,7 @@ class DegradedSemanticsTest(SearchTestCase):
         self.assertFalse(payload["degraded"])
         self.assertIsNone(payload["degraded_reason"])
         self.assertEqual(payload["results"], [])
+        memory.flush_search_metrics(self.db_path)
         row = self.conn.execute(
             "SELECT value FROM metrics WHERE name = 'memory.search_degraded'"
         ).fetchone()

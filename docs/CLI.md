@@ -365,9 +365,13 @@ candidate row is skipped and counted in `skipped_corrupt`; one bad row never
 fails the query. Search metrics are `memory.search_ms`,
 `memory.search_candidates`, `memory.search_degraded` and
 `memory.search_explain_ms`; `memory.search_explain_ms` is `0.0` unless
-`--explain` (or `explain=1`) asked for the payload. A search is a read path: it
-writes its metrics but never commits, so inside a caller's open transaction the
-rows join that transaction and roll back with it.
+`--explain` (or `explain=1`) asked for the payload. A search is a read path: a
+standalone search buffers its metrics and a later flush writes them on a
+separate connection, so the search itself never commits and also works on a
+read-only database handle; inside a caller's open transaction the rows join
+that transaction and roll back with it. The metric write is best-effort: if the
+database is read-only, locked, or already gone, the rows are dropped rather
+than failing the search.
 `scripts/evaluate_retrieval.py` measures nDCG@10, MRR and p95 on a throwaway
 home. Ranking itself stores nothing about the query.
 

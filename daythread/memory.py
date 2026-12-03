@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import math
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -1963,6 +1965,61 @@ def _gather_candidates(
     return lists, facts, skipped, degraded, reason
 
 
+# Search is a read path, so its four metric rows are buffered and written by
+# ``flush_search_metrics`` on a separate connection: a read-only handle cannot
+# write them at all (B1-readonly), and a commit per search is what pushed the
+# shipped CLI path over the 50 ms AC at 100k facts (B2-AC).
+_SEARCH_METRIC_BUFFER: Dict[str, List[Tuple[float, str, float]]] = {}
+_SEARCH_METRIC_FLUSH_ROWS = 40
+_SEARCH_METRIC_FLUSH_AGE = 5.0
+
+
+def _search_metric_db_path(conn: sqlite3.Connection) -> Optional[str]:
+    """Return the file behind ``conn``'s main database, or None when in memory."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        if row[1] == "main":
+            return row[2] or None
+    return None
+
+
+def flush_search_metrics(path: Optional[str] = None) -> int:
+    """Persist buffered search metrics; returns how many rows were written.
+
+    Deferred so that a search never commits the connection it read from. The
+    write is best-effort: a read-only, locked or already-removed database drops
+    the buffered rows instead of failing the search that produced them.
+    """
+    keys = [path] if path is not None else list(_SEARCH_METRIC_BUFFER)
+    written = 0
+    now = utc_now()
+    for key in keys:
+        pending = _SEARCH_METRIC_BUFFER.pop(key, [])
+        if not pending or not os.path.exists(key):
+            continue
+        try:
+            target = sqlite3.connect(key, timeout=5.0)
+            try:
+                target.executemany(
+                    "INSERT OR REPLACE INTO metrics(name, value, updated_at) "
+                    "VALUES(?, ?, ?)",
+                    [(name, value, now) for _stamp, name, value in pending],
+                )
+                target.commit()
+            finally:
+                target.close()
+        except sqlite3.Error:
+            continue
+        written += len(pending)
+    return written
+
+
+atexit.register(flush_search_metrics)
+
+
 def _record_search_metrics(
     conn: sqlite3.Connection,
     started: float,
@@ -1971,12 +2028,15 @@ def _record_search_metrics(
     explain_ms: float,
     owned_transaction: bool = True,
 ) -> None:
-    """Record search metrics without ever committing the caller's open work.
+    """Record search metrics without committing the caller's connection.
 
-    ``obs.set_metrics`` commits, which is right for a standalone search and
-    wrong inside a caller's transaction. When the search did not open the
-    transaction itself the rows are written into it instead, so they roll back
-    with the caller's work rather than committing it (B1).
+    When the caller already owns a transaction the rows are written into it, so
+    they roll back with the caller's work instead of committing it (B1). When
+    the search is standalone they are buffered and written later by
+    :func:`flush_search_metrics` on a separate connection: the search itself
+    takes no write lock, so a read-only handle serves the query (B1-readonly)
+    and the shipped CLI path does not pay a commit per search (B2-AC). The
+    write is best-effort and never fails the search.
     """
     values = {
         "memory.search_ms": round((perf_counter() - started) * 1000.0, 3),
@@ -1991,7 +2051,19 @@ def _record_search_metrics(
             [(name, float(value), now) for name, value in values.items()],
         )
         return
-    obs.set_metrics(conn, values)
+    path = _search_metric_db_path(conn)
+    if path is None:
+        # An in-memory database has no file to defer to and commits nothing.
+        obs.set_metrics(conn, values)
+        return
+    pending = _SEARCH_METRIC_BUFFER.setdefault(path, [])
+    stamp = perf_counter()
+    pending.extend((stamp, name, float(value)) for name, value in values.items())
+    if (
+        len(pending) >= _SEARCH_METRIC_FLUSH_ROWS
+        or stamp - pending[0][0] >= _SEARCH_METRIC_FLUSH_AGE
+    ):
+        flush_search_metrics(path)
 
 
 def hybrid_search(
