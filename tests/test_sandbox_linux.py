@@ -106,6 +106,72 @@ class FilesystemConfinementTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((Path(tmp) / "evil.txt").exists())
 
+    def test_write_path_can_overwrite_and_truncate_an_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            writable = Path(tmp) / "writable"
+            writable.mkdir()
+            target = writable / "keep.txt"
+            target.write_text("original")
+            code = (
+                "import os\n"
+                "path = {!r}\n"
+                "with open(path, 'w') as handle:\n"
+                "    handle.write('redacted')\n"
+                "os.truncate(path, 3)\n"
+                "print(open(path).read())\n".format(str(target))
+            )
+            result = _run(code, _family_reads([writable]), [writable])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "red")
+            self.assertEqual(target.read_text(), "red")
+
+    def test_rename_inside_a_declared_path_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            writable = Path(tmp) / "writable"
+            writable.mkdir()
+            (writable / "old.txt").write_text("moved")
+            code = (
+                "import os\n"
+                "os.rename({!r}, {!r})\n"
+                "print(open({!r}).read())\n".format(
+                    str(writable / "old.txt"),
+                    str(writable / "new.txt"),
+                    str(writable / "new.txt"),
+                )
+            )
+            result = _run(code, _family_reads([writable]), [writable])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "moved")
+            self.assertFalse((writable / "old.txt").exists())
+
+    def test_rename_across_declared_paths_is_denied(self):
+        # Documented residual: the write rule does not grant _FS_REFER, so a
+        # move between two declared writable roots is refused even though both
+        # sides are inside the profile. Keeping it narrow beats a rename that
+        # lands outside the profile.
+        with tempfile.TemporaryDirectory() as tmp:
+            left = Path(tmp) / "left"
+            right = Path(tmp) / "right"
+            left.mkdir()
+            right.mkdir()
+            (left / "keep.txt").write_text("keep")
+            code = (
+                "import errno,os,sys\n"
+                "try:\n"
+                "    os.rename({!r}, {!r})\n"
+                "except OSError as exc:\n"
+                "    sys.exit(0 if exc.errno in (errno.EXDEV, errno.EACCES, errno.EPERM) else 4)\n"
+                "sys.exit(3)\n".format(
+                    str(left / "keep.txt"), str(right / "keep.txt")
+                )
+            )
+            result = _run(code, _family_reads([left, right]), [left, right])
+            # Landlock reports a denied _FS_REFER as EXDEV, so an allowed move
+            # (exit 3) is the only failure this asserts against.
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((left / "keep.txt").exists())
+            self.assertFalse((right / "keep.txt").exists())
+
     def test_missing_read_path_is_rejected_before_spawn(self):
         marker = Path(tempfile.mkdtemp()) / "spawned"
         code = "open({!r}, 'w').write('x')".format(str(marker))

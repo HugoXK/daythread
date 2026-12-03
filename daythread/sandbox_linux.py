@@ -294,6 +294,24 @@ def _fs_mask_for_abi(abi: int) -> int:
     return mask
 
 
+def _fs_write_mask(abi: int) -> int:
+    """Access a declared writable root gets.
+
+    ``_FS_WRITE`` covers create/overwrite/remove inside the root. Truncating an
+    existing file (``open(..., "w")``, ``os.truncate``) is a separate access
+    right from ABI 3 on; it is part of the handled mask there, so without
+    granting it the kernel denies the call instead of letting it fall through.
+    This backend refuses every spawn below ABI 4, so the bit is always defined
+    when a rule is built; the guard keeps the rule EINVAL-free if that changes.
+    Renames stay inside one root on purpose: ``_FS_REFER`` is not granted, so
+    moving a file between two declared roots is denied (see SANDBOX.md).
+    """
+    mask = _FS_WRITE
+    if abi >= 3:
+        mask |= _FS_TRUNCATE
+    return mask
+
+
 def _ruleset_size(abi: int) -> int:
     if abi >= 6:
         return ctypes.sizeof(_RulesetAttr)
@@ -494,8 +512,9 @@ def confine(
     try:
         for path in read_paths:
             _add_path_rule(int(fd), path, _FS_READ | _FS_EXECUTE)
+        write_access = _FS_READ | _fs_write_mask(abi) | _FS_EXECUTE
         for path in write_paths:
-            _add_path_rule(int(fd), path, _FS_READ | _FS_WRITE | _FS_EXECUTE)
+            _add_path_rule(int(fd), path, write_access)
         for port in ports:
             _add_port_rule(int(fd), port)
         if _LIBC.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:

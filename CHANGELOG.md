@@ -15,7 +15,11 @@
   `preexec_fn`, so `setup_timeout` actually bounds it, `SandboxTimeout` is a
   distinct error carrying partial output, a missing executable is reported as
   `SandboxUnsupported`, and `run_confined(env=...)` replaces the child
-  environment for callers that inject secrets explicitly.
+  environment for callers that inject secrets explicitly. A declared `fs_write`
+  root now also grants `_FS_TRUNCATE` (Landlock ABI 3+), so overwriting or
+  truncating an existing file inside the root works instead of failing with
+  `EACCES`; renames stay inside one root, because granting `_FS_REFER` would
+  let a move land outside the profile and is documented as a residual.
 - Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
   run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
   fails on new as well as stale entries; the checker lives in the `dev` extra
