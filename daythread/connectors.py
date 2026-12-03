@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from . import net, obs, syncops
@@ -663,14 +663,17 @@ def _feishu_calendar_sync(base: str):
 
 TASK_CURSOR_KEY = "task_sync_token"
 TASK_CURSOR_MAX = 128
+TASK_CURSOR_SEP = "|"
 
 
 def _feishu_timestamp(value):
     """Parse an epoch-second, epoch-millisecond or ISO-8601 value.
 
-    Returns ``(epoch_seconds, text)`` or ``None`` when the value cannot be
-    read as a time. The text is what goes into the cursor, so the stored value
-    stays exactly what the provider sent.
+    Returns ``(epoch_milliseconds, text)`` or ``None`` when the value cannot be
+    read as a time. Milliseconds are kept on purpose: two tasks updated inside
+    the same second must stay distinguishable, or a truncation cut inside that
+    second loses one of them permanently. The text is what goes into the
+    cursor, so the stored value stays exactly what the provider sent.
     """
     if value is None or isinstance(value, bool):
         return None
@@ -682,10 +685,10 @@ def _feishu_timestamp(value):
     except (TypeError, ValueError):
         number = None
     if number is not None:
-        if number > 1e12:
-            number = number / 1000.0
         try:
-            return int(number), text
+            if number > 1e11:  # already epoch milliseconds
+                return int(number), text
+            return int(round(number * 1000.0)), text  # epoch seconds
         except (OverflowError, OSError, ValueError):
             return None
     try:
@@ -695,34 +698,55 @@ def _feishu_timestamp(value):
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     try:
-        return int(parsed.timestamp()), text
+        return int(round(parsed.timestamp() * 1000.0)), text
     except (OverflowError, OSError, ValueError):
         return None
 
 
 def _feishu_task_cursor(state: Dict[str, str]):
-    """Read the persisted task watermark; anything but a string means absent."""
+    """Read the persisted task watermark as ``(milliseconds, guid)``.
+
+    The stored value is ``<provider timestamp text>|<guid>``: a timestamp alone
+    is not a total order, because two tasks can share it, so the guid breaks the
+    tie and a cut inside a same-stamp group can resume instead of re-reading the
+    same first page forever. A value without the guid part (state written before
+    the tiebreak existed) reads as ``(milliseconds, "")``, which can only make
+    the next listing re-emit tasks, never skip one. Anything but a string means
+    the watermark is absent.
+    """
     value = state.get(TASK_CURSOR_KEY)
     if not isinstance(value, str):
         return None
-    parsed = _feishu_timestamp(value)
-    return parsed[0] if parsed is not None else None
+    text, _, guid = value.partition(TASK_CURSOR_SEP)
+    parsed = _feishu_timestamp(text)
+    if parsed is None:
+        return None
+    return parsed[0], guid
 
 
-def _store_task_cursor(state: Dict[str, str], text: str) -> None:
+def _store_task_cursor(state: Dict[str, str], text: str, guid: str = "") -> None:
     if not isinstance(text, str) or not text:
         raise ValidationError("task_sync_token must be a non-empty string")
-    if len(text) > TASK_CURSOR_MAX:
+    value = "{}{}{}".format(text, TASK_CURSOR_SEP, guid) if guid else text
+    if len(value) > TASK_CURSOR_MAX:
         raise ValidationError(
             "task_sync_token is longer than {} characters".format(TASK_CURSOR_MAX)
         )
-    state[TASK_CURSOR_KEY] = text
+    state[TASK_CURSOR_KEY] = value
 
 
-def _feishu_task_list(base: str, token, opener) -> List[Dict[str, Any]]:
-    """Page the task list, stopping quietly on a malformed page."""
+def _feishu_task_list(base: str, token, opener) -> Tuple[List[Dict[str, Any]], bool]:
+    """Page the task list, stopping quietly on a malformed page.
+
+    Returns ``(tasks, complete)``. ``complete`` is False when the listing
+    stopped before the provider said there was no more: a malformed page, a
+    missing next-page token, or the page cap. The caller must not move the
+    watermark on an incomplete listing, because the pages it never read hold
+    tasks below that watermark which would then never be listed again.
+    """
     tasks: List[Dict[str, Any]] = []
     page_token = ""
+    complete = False
     for _ in range(MAX_PAGES):
         url = "{}/open-apis/task/v2/tasks?page_size=100".format(base)
         if page_token:
@@ -738,23 +762,31 @@ def _feishu_task_list(base: str, token, opener) -> List[Dict[str, Any]]:
             break
         tasks.extend(items)
         if not data.get("has_more"):
+            complete = True
             break
         next_token = data.get("page_token")
         if not isinstance(next_token, str) or not next_token:
             break
         page_token = next_token
-    return tasks
+    return tasks, complete
 
 
 def _feishu_task_items(tasks: List[Any], cursor) -> List[Dict[str, Any]]:
     """Turn provider tasks into connector items newer than ``cursor``.
 
-    The cursor is a local watermark, not a provider delta: everything at or
-    below it was already stored, so it is skipped. Items are returned oldest
-    first so that a caller that truncates to ``connector.max_items`` stores the
-    oldest unseen tasks first and the watermark can move without ever stepping
-    over a task that was not stored. Items with no readable timestamp cannot
-    be compared, so they are never skipped and are returned last.
+    The cursor is a local watermark, not a provider delta: it is the
+    ``(milliseconds, guid)`` pair of the newest task already stored, and every
+    task at or below that pair is skipped. Both halves matter. A timestamp alone
+    is not a total order, so two tasks updated inside the same millisecond would
+    compare equal and a truncation cut between them would drop one forever; the
+    guid makes the order total so the next listing resumes after the stored task
+    instead of re-reading the same page.
+
+    Items are returned oldest first so that a caller that truncates to
+    ``connector.max_items`` stores the oldest unseen tasks first and the
+    watermark can move without ever stepping over a task that was not stored.
+    Items with no readable timestamp cannot be compared, so they are never
+    skipped and are returned last.
     """
     result: List[Dict[str, Any]] = []
     seen = set()
@@ -770,8 +802,10 @@ def _feishu_task_items(tasks: List[Any], cursor) -> List[Dict[str, Any]]:
             or _feishu_timestamp(task.get("completed_at"))
             or _feishu_timestamp(task.get("created_at"))
         )
-        if stamp is not None and cursor is not None and stamp[0] <= cursor:
-            continue
+        if stamp is not None:
+            stamp = (stamp[0], stamp[1], external_id)
+            if cursor is not None and (stamp[0], stamp[2]) <= cursor:
+                continue
         due = task.get("due") or {}
         due_ts = due.get("timestamp") if isinstance(due, dict) else None
         status = str(task.get("status", "")).lower()
@@ -793,9 +827,18 @@ def _feishu_task_items(tasks: List[Any], cursor) -> List[Dict[str, Any]]:
         key=lambda item: (
             item.get("_feishu_task_ts") is None,
             item["_feishu_task_ts"][0] if item.get("_feishu_task_ts") else 0,
+            item["_feishu_task_ts"][2] if item.get("_feishu_task_ts") else "",
         )
     )
     return result
+
+
+class _TaskListing(list):
+    """Sync result that also says whether the listing reached the end."""
+
+    def __init__(self, items: List[Dict[str, Any]], complete: bool) -> None:
+        super(_TaskListing, self).__init__(items)
+        self.complete = complete
 
 
 def _feishu_task_sync(base: str):
@@ -803,17 +846,20 @@ def _feishu_task_sync(base: str):
         state = state if state is not None else {}
         cursor = _feishu_task_cursor(state)
         try:
-            tasks = _feishu_task_list(base, token, opener)
+            tasks, complete = _feishu_task_list(base, token, opener)
         except ProviderError as exc:
             if not _feishu_cursor_expired(exc):
                 raise
             # The page cursor expired mid-listing: drop the watermark and list
             # once more from page 1. Dedupe by guid turns the two halves into
-            # one union without repeating a task.
+            # one union without repeating a task. The recomputed watermark can
+            # move backwards (it is the newest of the slice that survives
+            # max_items), which only re-lists work; it can never move forward
+            # past a task that was not stored.
             state.pop(TASK_CURSOR_KEY, None)
             cursor = None
-            tasks = _feishu_task_list(base, token, opener)
-        return _feishu_task_items(tasks, cursor)
+            tasks, complete = _feishu_task_list(base, token, opener)
+        return _TaskListing(_feishu_task_items(tasks, cursor), complete)
 
     return sync
 
@@ -1640,14 +1686,21 @@ def sync(
 
     limit = int(get_setting(conn, "connector.max_items", "100") or 100)
     state = get_state(conn, connector_id)
-    items = spec.sync(moment, token, opener, state)[:limit]
+    listing = spec.sync(moment, token, opener, state)
+    items = listing[:limit]
     # The task watermark may only advance over items that survived the limit:
     # a cursor taken from the full page would step over tasks the caller never
-    # stored, and they would never be listed again.
+    # stored, and they would never be listed again. It may also only advance
+    # over a listing that reached the last page: pages that were never read
+    # hold tasks below the watermark, and those would be skipped just as
+    # permanently.
+    complete = bool(getattr(listing, "complete", True))
     newest = None
     for item in items:
         stamp = item.pop("_feishu_task_ts", None)
-        if stamp is not None and (newest is None or stamp[0] > newest[0]):
+        if stamp is not None and (
+            newest is None or (stamp[0], stamp[2]) > (newest[0], newest[2])
+        ):
             newest = stamp
     inserted = 0
     for item in items:
@@ -1725,8 +1778,8 @@ def sync(
             )
             if inserted_task.rowcount:
                 syncops.record_row(conn, "tasks", item_id, "add")
-    if newest is not None:
-        _store_task_cursor(state, newest[1])
+    if newest is not None and complete:
+        _store_task_cursor(state, newest[1], newest[2])
     # Cursor and rows commit together: a watermark that moved past a row whose
     # insert failed would skip that task forever.
     save_state(conn, connector_id, state)

@@ -25,12 +25,16 @@
 - Feishu/Lark task sync gets a durable watermark and recovers from an expired
   page token (#131). `task_sync_token` stores the newest `updated_at`
   (`completed_at`, then `created_at` as fallbacks) among the tasks actually
-  stored, so a second sync lists only changed tasks; the watermark is written
-  after `connector.max_items` truncation and never steps over a task that was
-  not stored. A provider `400` whose body says `invalid page_token` now raises
-  `ProviderError` with the provider's message (redacted) and clears the
-  watermark, re-listing from page 1 once inside the same sync; `5xx` leaves
-  the stored cursor untouched. `dt connector reset feishu` still drops it.
+  stored, at the precision the provider sent (milliseconds kept), together with
+  the task `guid` as a tiebreak, so a second sync lists only changed tasks and a
+  truncation cut inside a group of tasks sharing one stamp resumes instead of
+  skipping the rest. The watermark is written after `connector.max_items`
+  truncation, only when the listing reached its last page, and never steps over
+  a task that was not stored. A provider `400` whose body says `invalid
+  page_token` now raises `ProviderError` with the provider's message (redacted)
+  and clears the watermark, re-listing from page 1 once inside the same sync;
+  `5xx` leaves the stored cursor untouched. `dt connector reset feishu.tasks`
+  still drops it.
 - Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
   run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
   fails on new as well as stale entries; the checker lives in the `dev` extra

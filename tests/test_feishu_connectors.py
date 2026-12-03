@@ -1,5 +1,6 @@
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 import urllib.error
@@ -444,11 +445,11 @@ class FeishuConnectorTest(unittest.TestCase):
         run = self._task_connector(feed)
         run()
         state = connectors.get_state(self.conn, "feishu.tasks")
-        self.assertEqual(state["task_sync_token"], "1795003600")
+        self.assertEqual(state["task_sync_token"], "1795003600|t2")
         connectors.save_state(self.conn, "feishu.tasks", state)
         self.assertEqual(
             connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
-            "1795003600",
+            "1795003600|t2",
         )
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
@@ -510,7 +511,7 @@ class FeishuConnectorTest(unittest.TestCase):
         self.assertEqual(run()["items"], 1)
         self.assertEqual(
             connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
-            "1795000000",
+            "1795000000|t2",
         )
         self.assertEqual(run()["items"], 1)
         stored = {
@@ -520,7 +521,135 @@ class FeishuConnectorTest(unittest.TestCase):
         self.assertEqual(stored, {"t1", "t2"})
         self.assertEqual(
             connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
-            "1795003600",
+            "1795003600|t1",
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_cursor_never_skips_same_stamp_truncation(self):
+        # Two tasks that share the newest stamp are one watermark value to a
+        # timestamp-only cursor, so a cut between them dropped the second one
+        # permanently. The guid tiebreak has to keep progress inside the group.
+        for stamps in (
+            ("1795003600", "1795003600"),          # same epoch second
+            ("1795003600123", "1795003600999"),    # same second, different ms
+        ):
+            self.tearDown()
+            self.setUp()
+            set_setting(self.conn, "connector.max_items", "1")
+            feed = TaskFeed(
+                [
+                    {
+                        "data": {
+                            "items": [
+                                _task("t1", updated_at=stamps[0]),
+                                _task("t2", updated_at=stamps[1]),
+                            ],
+                            "has_more": False,
+                        }
+                    }
+                ]
+            )
+            run = self._task_connector(feed)
+            self.assertEqual(run()["items"], 1)
+            self.assertEqual(run()["items"], 1)
+            stored = {
+                row["external_id"]
+                for row in self.conn.execute("SELECT external_id FROM tasks")
+            }
+            self.assertEqual(stored, {"t1", "t2"})
+            self.assertEqual(run()["items"], 0)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_cursor_same_stamp_group_larger_than_limit(self):
+        # Strictly-below comparison without the guid tiebreak re-reads the same
+        # first page forever once the group is bigger than the limit.
+        set_setting(self.conn, "connector.max_items", "2")
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [
+                            _task("t1", updated_at="1795003600"),
+                            _task("t2", updated_at="1795003600"),
+                            _task("t3", updated_at="1795003600"),
+                        ],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        self.assertEqual(run()["items"], 2)
+        self.assertEqual(run()["items"], 1)
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        self.assertEqual(stored, {"t1", "t2", "t3"})
+        self.assertEqual(run()["items"], 0)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_incomplete_listing_keeps_cursor(self):
+        # Page 2 is malformed, so the pages after it were never read. Advancing
+        # the watermark here would put their tasks below it for good.
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("t1", updated_at="1795003600")],
+                        "has_more": True,
+                        "page_token": "p1",
+                    }
+                },
+                {"data": ["not", "a", "mapping"]},
+            ]
+        )
+        run = self._task_connector(feed)
+        connectors.save_state(
+            self.conn, "feishu.tasks", {"task_sync_token": "1795000000"}
+        )
+        result = run()
+        self.assertEqual(result["items"], 1)
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795000000",
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_failed_insert_keeps_cursor(self):
+        # cursor and rows commit together: an insert that fails must leave the
+        # previous watermark in place, or the task below it is lost.
+        self.conn.execute(
+            """
+            CREATE TRIGGER fail_t2 BEFORE INSERT ON tasks
+            WHEN NEW.external_id = 't2'
+            BEGIN SELECT RAISE(ABORT, 'boom'); END
+            """
+        )
+        self.conn.commit()
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [
+                            _task("t1", updated_at="1795000000"),
+                            _task("t2", updated_at="1795003600"),
+                        ],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        with self.assertRaises(sqlite3.DatabaseError):
+            run()
+        self.conn.rollback()
+        self.assertNotIn(
+            "task_sync_token", connectors.get_state(self.conn, "feishu.tasks")
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"], 0
         )
 
     def test_feishu_cursor_expired_detects_invalid_page_token(self):
@@ -573,7 +702,7 @@ class FeishuConnectorTest(unittest.TestCase):
         self.assertEqual(stored, ["t1", "t2"])
         self.assertEqual(
             connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
-            "1795007200",
+            "1795007200|t2",
         )
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
