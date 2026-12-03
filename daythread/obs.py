@@ -714,6 +714,18 @@ def set_metric(conn: sqlite3.Connection, name: str, value: float) -> None:
     conn.commit()
 
 
+def set_metrics(conn: sqlite3.Connection, values: Dict[str, float]) -> None:
+    """Write several metrics in one transaction; a search must not pay per metric."""
+    if not values:
+        return
+    now = utc_now()
+    conn.executemany(
+        "INSERT OR REPLACE INTO metrics(name, value, updated_at) VALUES(?, ?, ?)",
+        [(name, float(value), now) for name, value in values.items()],
+    )
+    conn.commit()
+
+
 def snapshot(conn: sqlite3.Connection) -> Dict[str, float]:
     return {
         row["name"]: float(row["value"])

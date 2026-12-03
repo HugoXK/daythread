@@ -35,6 +35,37 @@ ARCHIVE_AFTER_BOUNDS = (0.0, 3650.0)
 MIN_SCORE = 0.01
 MAX_SCORE = 2.0
 
+# Hybrid retrieval (#67). Every weight is a bounded constant: no fact value,
+# tag, or caller input can push a component outside 0..1, so a malicious fact
+# cannot boost itself.
+SEARCH_FORMAT = "daythread.fact_search.v1"
+RRF_K = 60
+SEARCH_CANDIDATE_LIMIT = 200
+SEARCH_LIMIT_DEFAULT = 20
+SEARCH_RECENT_BACKFILL_MIN = 5
+SEARCH_RECENT_LIMIT = 20
+SUBJECT_CAP_DEFAULT = 2
+SUBJECT_CAP_BOUNDS = (1.0, 10.0)
+SEARCH_SUBJECT_CAP_SETTING = "memory.search_subject_cap"
+SEARCH_SOURCE_WEIGHTS = {"lexical": 1.0, "filter": 0.9, "recent": 0.3}
+SEARCH_SOURCES = ("lexical", "filter", "recent")
+SEARCH_WEIGHTS = {
+    "rrf": 0.55,
+    "confidence": 0.15,
+    "recency": 0.15,
+    "access": 0.10,
+    "provenance": 0.05,
+}
+# Provenance quality is a bounded creator prior, not a content signal.
+PROVENANCE_QUALITY = {
+    "user": 1.0,
+    "cli": 1.0,
+    "import": 0.6,
+    "tool": 0.6,
+    "extractor": 0.5,
+    "mcp": 0.5,
+}
+
 CONFLICT_MODES = ("keep", "merge", "time_range")
 
 
@@ -149,6 +180,13 @@ def _setting_float(
         value = default
     low, high = bounds
     return min(max(value, low), high)
+
+
+def _setting_bool(conn: sqlite3.Connection, key: str, default: bool = False) -> bool:
+    raw = get_setting(conn, key)
+    if raw is None:
+        return bool(default)
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _clamped_override(
@@ -1657,48 +1695,459 @@ def history(conn: sqlite3.Connection, fact_id: str) -> List[Dict[str, Any]]:
     return entries
 
 
+# --------------------------------------------------------------------------- #
+# Hybrid retrieval (#67): parse, fuse, rank, explain
+# --------------------------------------------------------------------------- #
+
+
+def parse_search_query(text: str) -> Dict[str, Any]:
+    """Split a query into lexical terms and ``subject:``/``predicate:``/``tag:`` filters.
+
+    Double quotes keep a phrase together; an unbalanced quote runs to the end of
+    the input instead of raising. Only the three documented fields are filters,
+    so a term such as ``http:`` stays lexical, and a ``field:value`` written
+    inside double quotes stays a term because its prefix is quoted.
+    """
+    raw = text or ""
+    terms: List[str] = []
+    filters: Dict[str, List[str]] = {"subject": [], "predicate": [], "tag": []}
+
+    def consume(token: str, quoted_prefix: bool) -> None:
+        value = token.strip()
+        if not value:
+            return
+        if quoted_prefix:
+            terms.append(value)
+            return
+        lowered = value.lower()
+        for field in ("subject", "predicate", "tag"):
+            prefix = field + ":"
+            if lowered.startswith(prefix) and len(value) > len(prefix):
+                filters[field].append(value[len(prefix):].strip())
+                return
+        terms.append(value)
+
+    token: List[str] = []
+    quoted = False
+    quoted_prefix = False
+    for char in raw:
+        if char == '"':
+            quoted = not quoted
+            continue
+        if char.isspace() and not quoted:
+            consume("".join(token), quoted_prefix)
+            token = []
+            quoted_prefix = False
+            continue
+        if not token:
+            quoted_prefix = quoted
+        token.append(char)
+    consume("".join(token), quoted_prefix)
+    return {"raw": raw, "terms": terms, "filters": filters}
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _search_where(
+    include_sensitive: bool, include_archived: bool, filters: Dict[str, List[str]]
+) -> Tuple[str, List[Any]]:
+    """Base restriction shared by every candidate list, filters included.
+
+    Sensitivity is enforced here, before any candidate exists: a filtered row is
+    never scored, so no ranker, cutoff, or explain output can leak it.
+    """
+    clauses = ["facts.deleted_at IS NULL", "facts.superseded_by IS NULL"]
+    params: List[Any] = []
+    if not include_archived:
+        clauses.append("facts.archived_at IS NULL")
+    if not include_sensitive:
+        clauses.append("facts.sensitivity NOT IN ('secret', 'health')")
+    for value in filters.get("subject", []):
+        clauses.append("facts.subject_id = ?")
+        params.append(value)
+    for value in filters.get("predicate", []):
+        clauses.append("facts.predicate = ?")
+        params.append(value)
+    for value in filters.get("tag", []):
+        clauses.append("facts.tags LIKE ? ESCAPE '\\'")
+        params.append("%" + _like_escape(canonical(value)) + "%")
+    return " AND ".join(clauses), params
+
+
+def _rrf_scores(source_lists: Dict[str, List[str]]) -> Dict[str, float]:
+    """Weighted reciprocal rank fusion; identical inputs always give identical scores."""
+    scores: Dict[str, float] = {}
+    for source, ids in source_lists.items():
+        weight = SEARCH_SOURCE_WEIGHTS.get(source, 0.0)
+        for rank, fact_id in enumerate(ids, start=1):
+            scores[fact_id] = scores.get(fact_id, 0.0) + weight / (RRF_K + rank)
+    return scores
+
+
+def _clamp01(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return min(max(number, 0.0), 1.0)
+
+
+def _recency(
+    updated_at: Any, now: datetime, half_life: float
+) -> Tuple[float, Optional[float]]:
+    age = _age_days(updated_at, now)
+    if age is None:
+        return 0.0, None
+    return _clamp01(0.5 ** (max(age, 0.0) / half_life)), age
+
+
+def _access(
+    fact: Dict[str, Any], now: datetime, half_life: float
+) -> Tuple[float, Optional[float], float]:
+    """Half last-access freshness, half accumulated access boost (``decay_base``)."""
+    freshness = 0.0
+    access_age: Optional[float] = None
+    if fact.get("last_accessed_at"):
+        freshness, access_age = _recency(fact["last_accessed_at"], now, half_life)
+    try:
+        boost = _clamp01(float(fact.get("decay_base") or 1.0) - 1.0)
+    except (TypeError, ValueError):
+        boost = 0.0
+    return _clamp01(0.5 * freshness + 0.5 * boost), access_age, boost
+
+
+def _provenance_quality(fact: Dict[str, Any]) -> float:
+    created = str(fact.get("created_by") or "")
+    return _clamp01(PROVENANCE_QUALITY.get(created, 0.5))
+
+
+def _candidate_sort_key(entry: Dict[str, Any]) -> Tuple[float, float, float, str]:
+    """Score, then confidence, then ``updated_at``, then fact id: fully deterministic."""
+    stamp = _parse_ts(entry.get("updated_at"))
+    epoch = stamp.timestamp() if stamp is not None else float("-inf")
+    return (
+        -float(entry["score"]),
+        -float(entry["confidence"]),
+        -epoch,
+        str(entry["fact_id"]),
+    )
+
+
+def _fetch_fact_rows(
+    conn: sqlite3.Connection,
+    sql: str,
+    params: Sequence[Any],
+    facts: Dict[str, Dict[str, Any]],
+    skipped: set,
+) -> List[str]:
+    """Run one candidate query; a corrupt row is skipped and counted, never fatal."""
+    ids: List[str] = []
+    for row in conn.execute(sql, list(params)).fetchall():
+        try:
+            fact = _row_to_fact(row)
+        except (TypeError, ValueError, KeyError):
+            row_id = row["id"] if "id" in row.keys() else None
+            if row_id is not None:
+                skipped.add(row_id)
+            continue
+        facts[fact["id"]] = fact
+        ids.append(fact["id"])
+    return ids
+
+
+def _gather_candidates(
+    conn: sqlite3.Connection,
+    parsed: Dict[str, Any],
+    where: str,
+    params: Sequence[Any],
+    limit: int,
+) -> Tuple[Dict[str, List[str]], Dict[str, Dict[str, Any]], set, bool, Optional[str]]:
+    facts: Dict[str, Dict[str, Any]] = {}
+    skipped: set = set()
+    lists: Dict[str, List[str]] = {}
+    degraded = False
+    reason: Optional[str] = None
+    terms: List[str] = parsed["terms"]
+
+    if terms:
+        fts_ready = _fts_available(conn)
+        ids: List[str] = []
+        if fts_ready:
+            match = " AND ".join(_fts_query(term) for term in terms)
+            try:
+                ids = _fetch_fact_rows(
+                    conn,
+                    "SELECT facts.* FROM facts JOIN facts_fts"
+                    " ON facts_fts.rowid = facts.rowid"
+                    " WHERE facts_fts MATCH ? AND " + where +
+                    " ORDER BY bm25(facts_fts), julianday(facts.updated_at) DESC,"
+                    " facts.id ASC LIMIT ?",
+                    [match] + list(params) + [limit],
+                    facts,
+                    skipped,
+                )
+            except sqlite3.OperationalError:
+                # A missing FTS table is unavailability; any other error is a
+                # broken statement, which must surface instead of masquerading
+                # as a degraded index (B3).
+                if _fts_available(conn):
+                    raise
+                fts_ready = False
+                ids = []
+        if ids:
+            lists["lexical"] = ids
+        else:
+            like_where = " OR ".join(
+                "(facts.subject_id LIKE ? ESCAPE '\\'"
+                " OR facts.predicate LIKE ? ESCAPE '\\'"
+                " OR facts.object LIKE ? ESCAPE '\\'"
+                " OR facts.tags LIKE ? ESCAPE '\\')"
+                for _ in terms
+            )
+            like_params: List[Any] = []
+            for term in terms:
+                pattern = "%" + _like_escape(term) + "%"
+                like_params.extend([pattern] * 4)
+            ids = _fetch_fact_rows(
+                conn,
+                "SELECT * FROM facts WHERE " + where + " AND (" + like_where + ")"
+                " ORDER BY julianday(facts.updated_at) DESC, facts.id ASC LIMIT ?",
+                list(params) + like_params + [limit],
+                facts,
+                skipped,
+            )
+            if ids:
+                lists["lexical"] = ids
+            if not fts_ready:
+                degraded = True
+                reason = "fts_unavailable"
+            elif ids:
+                # FTS missed but the substring exists: the LIKE path answered.
+                degraded = True
+                reason = "fts_no_match"
+            # No FTS hit and no substring anywhere is a normal empty result.
+
+    filtered = any(parsed["filters"].get(field) for field in ("subject", "predicate", "tag"))
+    if filtered:
+        ids = _fetch_fact_rows(
+            conn,
+            "SELECT * FROM facts WHERE " + where +
+            " ORDER BY confidence DESC, julianday(updated_at) DESC, id ASC LIMIT ?",
+            list(params) + [limit],
+            facts,
+            skipped,
+        )
+        if ids:
+            lists["filter"] = ids
+
+    if facts and len(facts) < SEARCH_RECENT_BACKFILL_MIN:
+        # Recency only re-ranks facts another source already produced. Letting it
+        # invent candidates would fill every sparse query with unrelated memory.
+        known = set(facts)
+        recent_ids = _fetch_fact_rows(
+            conn,
+            "SELECT * FROM facts WHERE " + where +
+            " ORDER BY julianday(updated_at) DESC, id ASC LIMIT ?",
+            list(params) + [SEARCH_RECENT_LIMIT],
+            facts,
+            skipped,
+        )
+        carried = [fact_id for fact_id in recent_ids if fact_id in known]
+        if carried:
+            lists["recent"] = carried
+
+    return lists, facts, skipped, degraded, reason
+
+
+def _record_search_metrics(
+    conn: sqlite3.Connection,
+    started: float,
+    candidates: int,
+    degraded: bool,
+    explain_ms: float,
+    owned_transaction: bool = True,
+) -> None:
+    """Record search metrics without ever committing the caller's open work.
+
+    ``obs.set_metrics`` commits, which is right for a standalone search and
+    wrong inside a caller's transaction. When the search did not open the
+    transaction itself the rows are written into it instead, so they roll back
+    with the caller's work rather than committing it (B1).
+    """
+    values = {
+        "memory.search_ms": round((perf_counter() - started) * 1000.0, 3),
+        "memory.search_candidates": float(candidates),
+        "memory.search_degraded": 1.0 if degraded else 0.0,
+        "memory.search_explain_ms": round(explain_ms, 3),
+    }
+    if not owned_transaction:
+        now = utc_now()
+        conn.executemany(
+            "INSERT OR REPLACE INTO metrics(name, value, updated_at) VALUES(?, ?, ?)",
+            [(name, float(value), now) for name, value in values.items()],
+        )
+        return
+    obs.set_metrics(conn, values)
+
+
+def hybrid_search(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int = SEARCH_LIMIT_DEFAULT,
+    include_sensitive: bool = False,
+    include_archived: bool = False,
+    now: Optional[datetime] = None,
+    subject_cap: Optional[int] = None,
+    explain: bool = False,
+) -> Dict[str, Any]:
+    """Rank facts from lexical, structured and recency sources, and explain every row."""
+    started = perf_counter()
+    owned_transaction = not conn.in_transaction
+    parsed = parse_search_query(query)
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    half_life = _half_life(conn, None)
+    try:
+        limit = max(int(limit), 0)
+    except (TypeError, ValueError):
+        limit = SEARCH_LIMIT_DEFAULT
+    if subject_cap is None:
+        subject_cap = int(
+            _setting_float(
+                conn,
+                SEARCH_SUBJECT_CAP_SETTING,
+                float(SUBJECT_CAP_DEFAULT),
+                SUBJECT_CAP_BOUNDS,
+            )
+        )
+    else:
+        subject_cap = max(1, int(subject_cap))
+    payload: Dict[str, Any] = {
+        "format": SEARCH_FORMAT,
+        "query": parsed["raw"],
+        "parsed": {
+            "terms": list(parsed["terms"]),
+            "filters": {field: list(values) for field, values in parsed["filters"].items()},
+        },
+        "weights": dict(SEARCH_WEIGHTS),
+        "source_weights": dict(SEARCH_SOURCE_WEIGHTS),
+        "subject_cap": subject_cap,
+        "degraded": False,
+        "degraded_reason": None,
+        "skipped_corrupt": 0,
+        "results": [],
+        "candidates": [],
+    }
+    if not parsed["terms"] and not any(parsed["filters"].values()):
+        _record_search_metrics(conn, started, 0, False, 0.0, owned_transaction)
+        return payload
+    where, params = _search_where(include_sensitive, include_archived, parsed["filters"])
+    lists, facts, skipped, degraded, reason = _gather_candidates(
+        conn, parsed, where, params, SEARCH_CANDIDATE_LIMIT
+    )
+    payload["degraded"] = degraded
+    payload["degraded_reason"] = reason
+    payload["skipped_corrupt"] = len(skipped)
+    candidate_ids: set = set()
+    for ids in lists.values():
+        candidate_ids.update(ids)
+    scores = _rrf_scores(lists)
+    best = max(scores.values()) if scores else 0.0
+    entries: List[Dict[str, Any]] = []
+    for fact_id in candidate_ids:
+        fact = facts[fact_id]
+        recency, age_days = _recency(fact.get("updated_at"), moment, half_life)
+        access, access_age, access_boost = _access(fact, moment, half_life)
+        components = {
+            "rrf": _clamp01(scores.get(fact_id, 0.0) / best) if best > 0 else 0.0,
+            "confidence": _clamp01(fact.get("confidence")),
+            "recency": recency,
+            "access": access,
+            "provenance": _provenance_quality(fact),
+        }
+        entries.append(
+            {
+                "fact_id": fact_id,
+                "subject": "{}:{}".format(fact.get("subject_type"), fact.get("subject_id")),
+                "subject_key": fact.get("subject_id"),
+                "predicate": fact.get("predicate"),
+                "value": fact.get("object"),
+                "sources": [
+                    {"source": source, "rank": lists[source].index(fact_id) + 1}
+                    for source in SEARCH_SOURCES
+                    if fact_id in lists.get(source, [])
+                ],
+                "components": {name: round(value, 6) for name, value in components.items()},
+                "details": {
+                    "rrf_raw": round(scores.get(fact_id, 0.0), 6),
+                    "age_days": None if age_days is None else round(age_days, 3),
+                    "last_access_age_days": (
+                        None if access_age is None else round(access_age, 3)
+                    ),
+                    "access_boost": round(access_boost, 6),
+                    "created_by": fact.get("created_by"),
+                    "updated_at": fact.get("updated_at"),
+                },
+                "score": round(
+                    sum(SEARCH_WEIGHTS[name] * components[name] for name in SEARCH_WEIGHTS),
+                    6,
+                ),
+                "confidence": float(fact.get("confidence") or 0.0),
+                "updated_at": fact.get("updated_at"),
+                "included": False,
+                "rank": None,
+                "reason": "",
+            }
+        )
+    entries.sort(key=_candidate_sort_key)
+    selected: List[Dict[str, Any]] = []
+    per_subject: Dict[str, int] = {}
+    for position, entry in enumerate(entries, start=1):
+        used = per_subject.get(entry["subject_key"], 0)
+        if used >= subject_cap:
+            entry["reason"] = "diversity: subject cap reached ({} per subject)".format(
+                subject_cap
+            )
+            continue
+        if len(selected) >= limit:
+            entry["reason"] = "below cutoff: rank {} > limit {}".format(position, limit)
+            continue
+        per_subject[entry["subject_key"]] = used + 1
+        entry["included"] = True
+        entry["rank"] = len(selected) + 1
+        names = "+".join(source["source"] for source in entry["sources"]) or "none"
+        entry["reason"] = "included: matched {}".format(names)
+        selected.append(entry)
+    payload["candidates"] = entries
+    payload["results"] = [facts[entry["fact_id"]] for entry in selected]
+    explain_ms = (perf_counter() - started) * 1000.0 if explain else 0.0
+    _record_search_metrics(
+        conn, started, len(entries), degraded, explain_ms, owned_transaction
+    )
+    return payload
+
+
 def search_facts(
     conn: sqlite3.Connection,
     query: str,
     include_sensitive: bool = False,
     include_archived: bool = False,
+    limit: int = 50,
 ) -> List[Dict[str, Any]]:
-    if not query.strip():
-        return []
-    sensitive_clause = "" if include_sensitive else " AND f.sensitivity NOT IN ('secret', 'health')"
-    archived_clause = "" if include_archived else " AND f.archived_at IS NULL"
-    if _fts_available(conn):
-        try:
-            rows = conn.execute(
-                """
-                SELECT f.* FROM facts f
-                JOIN facts_fts ON facts_fts.rowid = f.rowid
-                WHERE facts_fts MATCH ?
-                  AND f.deleted_at IS NULL AND f.superseded_by IS NULL
-                  {}{}
-                ORDER BY bm25(facts_fts) LIMIT 50
-                """.format(sensitive_clause, archived_clause),
-                (_fts_query(query),),
-            ).fetchall()
-            if rows:
-                return [_row_to_fact(row) for row in rows]
-        except sqlite3.OperationalError:
-            pass
-    like = "%{}%".format(query.strip())
-    rows = conn.execute(
-        """
-        SELECT * FROM facts
-        WHERE deleted_at IS NULL AND superseded_by IS NULL
-          AND (subject_id LIKE ? OR predicate LIKE ? OR object LIKE ? OR tags LIKE ?)
-          {}{}
-        ORDER BY score DESC, updated_at DESC
-        """.format(
-            "" if include_sensitive else "AND sensitivity NOT IN ('secret', 'health')",
-            "" if include_archived else "AND archived_at IS NULL",
-        ),
-        (like, like, like, like),
-    ).fetchall()
-    return [_row_to_fact(row) for row in rows]
+    """Ranked search results, without the per-candidate explanation."""
+    payload = hybrid_search(
+        conn,
+        query,
+        limit=limit,
+        include_sensitive=include_sensitive,
+        include_archived=include_archived,
+    )
+    return payload["results"]
 
 
 def _fts_available(conn: sqlite3.Connection) -> bool:
