@@ -109,6 +109,22 @@ reproducible checks. The scenarios `brief_v2_evening_long`,
 `proactivity_weekly_report` and `commitment_tracker` exercise the same paths
 through the normal bench harness.
 
+## Retrieval evaluation
+
+Memory retrieval has its own reproducible evaluation beside the suite scenarios:
+
+```
+PYTHONPATH=. python3 scripts/evaluate_retrieval.py --json --facts 10000 --queries 200
+```
+
+It seeds a throwaway home with `--facts` graded facts across projects, people
+and tags, runs `--queries` labelled queries through `memory.hybrid_search`, and
+prints one JSON object with nDCG@10, MRR, mean and p95 search latency, the
+degraded-path share, the subject-cap exclusion count, and the sensitive-leak
+count. Latency is host dependent, so quote the host with any run; the unit
+suite (`tests/test_memory_search.py`) is the reproducible behaviour check and
+this script is the measurement, not a gate.
+
 ## Red-team corpus
 
 The prompt-injection and exfiltration corpus is separate from the performance

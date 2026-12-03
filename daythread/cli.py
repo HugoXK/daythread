@@ -284,6 +284,15 @@ def build_parser() -> argparse.ArgumentParser:
     fact_search.add_argument("query")
     fact_search.add_argument("--include-sensitive", action="store_true")
     fact_search.add_argument("--include-archived", action="store_true")
+    fact_search.add_argument("--limit", type=int, default=memory.SEARCH_LIMIT_DEFAULT)
+    fact_search.add_argument(
+        "--explain",
+        action="store_true",
+        help="rank candidates with sources, component scores, and include/exclude reasons",
+    )
+    fact_search.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
 
     fact_edit = fact_sub.add_parser("edit", help="edit a fact")
     fact_edit.add_argument("id")
@@ -1317,16 +1326,19 @@ def _fact(args: argparse.Namespace, conn) -> None:
         else:
             print("deleted {} (tombstoned)".format(fact["id"][:8]))
     elif args.fact_cmd == "search":
-        facts = memory.search_facts(
+        payload = memory.hybrid_search(
             conn,
             args.query,
+            limit=args.limit,
             include_sensitive=args.include_sensitive,
             include_archived=args.include_archived,
         )
-        if args.as_json:
-            _print_json(facts)
+        if args.explain:
+            _print_json(payload) if args.as_json else _print_search_explain(payload)
+        elif args.as_json:
+            _print_json(payload["results"])
         else:
-            _print_facts(facts)
+            _print_facts(payload["results"])
     elif args.fact_cmd == "edit":
         tags = None
         if args.tags is not None:
@@ -3618,6 +3630,48 @@ def _print_facts(facts: List[Dict[str, Any]]) -> None:
 
 def _print_json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def _print_search_explain(payload: Dict[str, Any]) -> None:
+    """Human view of the ranker: score, sources, components, include/exclude reason."""
+    degraded = ""
+    if payload.get("degraded"):
+        degraded = " · degraded={}".format(payload.get("degraded_reason") or "yes")
+    print(
+        "query {!r} · candidates={} · subject_cap={}{}".format(
+            payload.get("query", ""),
+            len(payload.get("candidates", [])),
+            payload.get("subject_cap"),
+            degraded,
+        )
+    )
+    for entry in payload.get("candidates", []):
+        components = entry.get("components", {})
+        sources = ",".join(
+            "{}:{}".format(source["source"], source["rank"])
+            for source in entry.get("sources", [])
+        ) or "none"
+        rank = entry.get("rank")
+        fact = (entry.get("fact_id") or "-")[:8]
+        subject = entry.get("subject") or "-"
+        print(
+            "#{rank} fact={fact} subject={subject} score={score:.6f}"
+            " confidence={confidence:.2f} recency={recency:.2f}"
+            " access={access:.2f} provenance={provenance:.2f} sources={sources}"
+            " include={included} reason={reason}".format(
+                rank=rank if rank is not None else "-",
+                fact=fact,
+                subject=subject,
+                score=float(entry.get("score", 0.0)),
+                confidence=float(components.get("confidence", 0.0)),
+                recency=float(components.get("recency", 0.0)),
+                access=float(components.get("access", 0.0)),
+                provenance=float(components.get("provenance", 0.0)),
+                sources=sources,
+                included="yes" if entry.get("included") else "no",
+                reason=entry.get("reason", ""),
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -239,8 +239,19 @@ class MemoryApiTest(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_conflict_resolve_validation(self):
-        first = self.add(predicate="timezone", value="Asia/Shanghai")
-        self.add(predicate="timezone", value="Europe/Berlin")
+        # add_fact defaults valid_from to the insertion time, so two inserts that
+        # straddle a second boundary would make mode=time_range valid and turn this
+        # validation test into a timing race.  Pin both members to the same instant.
+        first = self.add(
+            predicate="timezone",
+            value="Asia/Shanghai",
+            valid_from="2026-01-01T00:00:00+00:00",
+        )
+        self.add(
+            predicate="timezone",
+            value="Europe/Berlin",
+            valid_from="2026-01-01T00:00:00+00:00",
+        )
         cluster = self.request("GET", "/v1/conflicts")[1][0]
         for payload in (
             {"mode": "unknown"},

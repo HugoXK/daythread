@@ -39,7 +39,7 @@ written.
 | GET | `/v1/version` | version |
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
-| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`) |
+| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`); `q` runs hybrid ranking, `q`+`explain=1` returns the `daythread.fact_search.v1` payload |
 | GET/DELETE | `/v1/facts/{id}` | get/tombstone |
 | GET | `/v1/facts/{id}/score?half_life=N` | deterministic, content-free score breakdown |
 | POST | `/v1/facts/{id}/pin\|unpin\|archive\|restore\|importance` | lifecycle actions |
