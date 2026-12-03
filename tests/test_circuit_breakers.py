@@ -470,7 +470,7 @@ class BreakerMigrationTest(unittest.TestCase):
         try:
             init_db(conn)
             self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
-            self.assertEqual(migrations.LATEST_VERSION, 22)
+            self.assertEqual(migrations.LATEST_VERSION, 23)
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='circuit_breakers'"
             ).fetchone()
