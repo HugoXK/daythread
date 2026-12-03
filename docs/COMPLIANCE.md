@@ -45,8 +45,8 @@ dt privacy purge --older-than 30                   # purge old tombstones
 
 Limitations: hard forget removes local facts/history and events containing the
 subject id. It does not reach provider-side data at Google/Microsoft/Feishu/Lark,
-model providers, or previously exported backups. Those must be handled at the
-provider/backup level.
+model providers, another device paired through sync, or previously exported
+backups. Those must be handled at the provider/backup level.
 
 ## 4. Retention
 

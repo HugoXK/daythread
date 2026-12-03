@@ -87,7 +87,9 @@ are erases, not soft deletes, so they write a tombstone op for every affected
 fact and then scrub that fact's logged payloads: the op ids and versions stay
 (peers that already applied them are unaffected and validation still passes,
 because `payload_hash` is recomputed with the new bytes), while `payload_json`
-becomes an id-and-timestamp tombstone. What this does **not** remove: the
+becomes an id-and-timestamp tombstone. An erase is device-local: it erases this
+device's copies and its exports, and it does not reach another device's database.
+What this does **not** remove: the
 erased value may still exist in copies already pulled by another device, in a
 bundle sitting on the relay, and in local backups taken before the erase. A
 hard erase is "stops travelling from here on", not "recalls what already left".

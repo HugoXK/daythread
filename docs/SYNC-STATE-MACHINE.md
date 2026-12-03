@@ -579,6 +579,86 @@ line of this table green **and** the four-rule pins of #277
   remote device's row on the next pull would require the bundle to be treated
   as an erase order, which is a merge-policy decision (S02), not this spec.
 
+## Dev Lead addendum — Lead ruling `7390150741`, Security `7390069208`
+
+Added by the Dev Lead lane after the Lead's §C ruling. The subsections map to the
+ruling's requirements: §6 schema, §7 Security's clearance conditions, §C the
+device-local ruling, §8 the raw-insert test (which is section 6 above). Where this
+addendum and the ruling disagree, the ruling wins; it is quoted rather than
+paraphrased.
+
+### §6 Schema — v26, never an edit of v25
+
+`Schema and upgrade` above is the detailed contract. In one line: the marker
+table, `sync_conflicts.reason` and any optional digest column arrive in a **new
+idempotent v26 entry with the backfill**; an applied entry is never edited; a
+database built by any earlier v25 build must open, reconcile and continue; and
+`--accept-drift` may never re-stamp a schema whose declared objects are missing.
+Acceptance: previous-build database → new code → `init_db` succeeds,
+`sync_reflected` exists, one local write lands
+(`test_drifted_v25_database_opens_and_writes`), and
+`test_accept_drift_refuses_when_reconciliation_is_impossible` keeps the refusal
+path typed.
+
+### §7 Security's clearance conditions (`7390069208`, rating S2)
+
+The rating at `277d8276` is S2 and `CLEAR` stands as that head's review record.
+Clearing S2 needs all four:
+
+1. `_record_conflict` stores no payload for an entity that has no live row (only
+   hash/metadata), or the scrubbed version's reflected evidence is kept so a
+   replay is a stale skip;
+2. unresolved conflicts are deduplicated per `(entity_table, entity_id)` or keep
+   only a hash, closing the one-row-per-write growth;
+3. `dt sync conflicts` carries no payload (or only a hash);
+4. regression: erase → peer writes again → plain cursor pull → full-database scan
+   0 hits, and still 0 after `purge_tombstones`.
+
+Security re-rates to S1 and sets `security-block` if any of these appears: the
+erased value leaves the device through a bundle, a backup or the relay; the erased
+entity becomes a live row again; or the same conflict rows can be produced on a
+database without sync enabled.
+
+Condition 3 is measured at the tip: `dt sync conflicts --json` prints the whole
+row (`daythread/cli.py:3154-3157` over `SELECT *`, `daythread/syncops.py:917-924`),
+so `payload_json` is emitted verbatim; two rows carried 2,019 bytes in Security's
+probe. The JSON surface, not the human line, is the leak.
+
+### §C The erase is device-local (ruling `7390150741`)
+
+Quoted from the ruling:
+
+> **The promise is local.** `forget_subject(hard=True)` erases this device's
+> copies and its exports (ops, reflected, conflicts); it does not reach into
+> another device's database, and the docs must say so in one plain sentence.
+
+> **A delete op stays a tombstone.** No scrub instruction inside the op, no typed
+> erase op in this PR.
+
+A typed erase op is therefore not part of this state machine; it goes to Product
+after the freeze with its own threat model (which device may force it, whether it
+can be replayed, and what undo means when none exists).
+
+Receiver-scan acceptance, quoted from the same ruling:
+
+> on the receiving device after it applies the erase's delete op, the only
+> permitted hits for the erased value are its own `facts` tombstoned row and
+> `sync_ops`/history rows that predate the erase; `sync_conflicts` must be 0 for
+> that entity, and a replay of the peer's later write must not resurrect it. On
+> the erasing device the requirement is unchanged: 0 hits everywhere, before and
+> after `purge_tombstones`.
+
+The documentation sentence ships in this PR: `docs/SYNC.md` (Hard erase) and
+`docs/COMPLIANCE.md` (Limitations) now say the erase is device-local and does not
+reach a paired device's database.
+
+### §8 Raw-insert test
+
+Section 6 above is that requirement:
+`test_delete_of_a_row_with_no_logged_op_reaches_the_peer` plus the mutation at
+`daythread/tools.py:865`, which must fail it. The remember path cannot stand in
+for it — `scrub_entity` rewrites the existing `add` op and masks the missing call.
+
 ## Open questions
 
 - **Q1 — keep a typed row, or only count?** After an erase, a peer op can be
