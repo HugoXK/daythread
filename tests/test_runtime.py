@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import cli, policy, runtime
+from daythread import cli, policy, policy_store, runtime
 from daythread.db import connect, init_db
 
 
@@ -125,6 +125,7 @@ class PolicyRequestWiringTest(unittest.TestCase):
     """Slice d1 of #50: the gate passes a Request and records the winning rule."""
 
     def setUp(self):
+        policy_store.clear_cache()
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.conn = connect(self.home / "db.sqlite")
@@ -133,6 +134,7 @@ class PolicyRequestWiringTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
         self.tmp.cleanup()
+        policy_store.clear_cache()
 
     def _step(self, tool, step_id="1"):
         return {"id": step_id, "tool": tool, "args": {}, "depends_on": []}
@@ -175,6 +177,92 @@ class PolicyRequestWiringTest(unittest.TestCase):
         self.assertEqual(item["reason"], "legacy policy.external")
         self.assertGreater(item["specificity"], 0)
         self.assertIn("legacy.external", policy_step["payload"]["summary"])
+        # No active document: the legacy compiler is named as such in the payload.
+        self.assertIsNone(policy_step["payload"]["policy_version"])
+        self.assertEqual(policy_step["payload"]["rule_ids"], ["legacy.external"])
+
+    def test_active_document_replaces_legacy_rules_and_is_recorded(self):
+        policy.set_policy(self.conn, "external", "allow")
+        policy_store.activate(
+            self.conn,
+            {
+                "version": 1,
+                "rules": [
+                    {
+                        "id": "active.no.external",
+                        "decision": "deny",
+                        "match": {"risk": "external"},
+                        "reason": "active document denies external",
+                    }
+                ],
+            },
+        )
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck"},
+        )
+        self.assertEqual(run["state"], "denied")
+        self.assertFalse((self.home / "outbox" / "sent.jsonl").exists())
+        policy_step = [s for s in run["steps"] if s["kind"] == "policy"][0]
+        item = policy_step["payload"]["decisions"][0]
+        self.assertEqual(item["rule_id"], "active.no.external")
+        self.assertEqual(item["policy_version"], 1)
+        self.assertEqual(policy_step["payload"]["policy_version"], 1)
+        self.assertEqual(policy_step["payload"]["rule_ids"], ["active.no.external"])
+
+    def test_unreadable_active_version_denies_instead_of_falling_back(self):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('policy.active_version', '99')"
+        )
+        self.conn.commit()
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "a.md", "content": "x"},
+        )
+        self.assertEqual(run["state"], "denied")
+        self.assertFalse((self.home / "notes" / "a.md").exists())
+        policy_step = [s for s in run["steps"] if s["kind"] == "policy"][0]
+        item = policy_step["payload"]["decisions"][0]
+        self.assertEqual(item["decision"], "deny")
+        self.assertIsNone(item["rule_id"])
+        self.assertIn("policy unavailable", item["reason"])
+        self.assertIn("does not exist", item["policy_error"])
+        self.assertIsNone(policy_step["payload"]["policy_version"])
+        self.assertEqual(policy_step["payload"]["rule_ids"], [])
+
+    def test_corrupted_active_document_denies(self):
+        policy_store.activate(
+            self.conn,
+            {
+                "version": 1,
+                "rules": [
+                    {
+                        "id": "allow.note",
+                        "decision": "allow",
+                        "match": {"tool": "note.write"},
+                        "reason": "notes are allowed",
+                    }
+                ],
+            },
+        )
+        self.conn.execute("UPDATE policy_versions SET document_json = 'not json'")
+        self.conn.commit()
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "a.md", "content": "x"},
+        )
+        self.assertEqual(run["state"], "denied")
+        self.assertFalse((self.home / "notes" / "a.md").exists())
+        policy_step = [s for s in run["steps"] if s["kind"] == "policy"][0]
+        item = policy_step["payload"]["decisions"][0]
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("policy unavailable", item["reason"])
 
     def test_untrusted_taint_reaches_the_request_context(self):
         run = runtime.propose(
