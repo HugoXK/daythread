@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Linux confinement backend (#64 slice b): `daythread.sandbox_linux` applies
+  Landlock filesystem rules and a seccomp deny list to a child before `exec`,
+  and reports the effective profile (backend, ABI, resolved paths, ports,
+  seccomp) for the ledger. Egress rules are TCP `connect()` by port on Landlock
+  ABI 4+ only; below ABI 4 a no-egress profile cannot be enforced, so the
+  backend refuses every spawn instead of downgrading, `dt doctor` prints the
+  same refusal, and `bwrap` is the configured fallback on such hosts. A declared
+  host allowlist is unsupported and refuses the spawn. The deny list now also
+  kills ptrace's siblings (`process_vm_readv`/`process_vm_writev`,
+  `pidfd_open`/`pidfd_getfd`). Setup runs in a helper process rather than
+  `preexec_fn`, so `setup_timeout` actually bounds it, `SandboxTimeout` is a
+  distinct error carrying partial output, a missing executable is reported as
+  `SandboxUnsupported`, and `run_confined(env=...)` replaces the child
+  environment for callers that inject secrets explicitly. A declared `fs_write`
+  root now also grants `_FS_TRUNCATE` (Landlock ABI 3+), so overwriting or
+  truncating an existing file inside the root works instead of failing with
+  `EACCES`; rename stays inside a single directory, and a move that changes the
+  parent directory — between two declared roots or between two subdirectories
+  of one root — is refused `EXDEV`, because granting `_FS_REFER` would let a
+  move land outside the profile and is documented as a residual.
 - Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
   run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
   fails on new as well as stale entries; the checker lives in the `dev` extra
