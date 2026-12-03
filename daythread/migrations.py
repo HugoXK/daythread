@@ -1703,6 +1703,33 @@ def _migrate_v23(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v24(conn: sqlite3.Connection) -> None:
+    # Entity graph slice B (#69): resolution at write time matches a subject on
+    # an alias row or on a canonical name, so the canonical spelling needs a
+    # normalized lookup key. ``name_key`` is that key (NFKC, zero-width deleted,
+    # whitespace collapsed, case-folded) and is filled here for the entities
+    # slice A created through create_entity. It is indexed, not unique: two
+    # entities sharing a key is a decision for the merge slice, not a reason to
+    # refuse an upgrade.
+    from . import entities
+
+    _add_column(conn, "entities", "name_key", "TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_entities_name_key ON entities(type, name_key)"
+    )
+    rows = conn.execute(
+        "SELECT id, canonical_name FROM entities WHERE name_key IS NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            key = entities.normalize_alias(row["canonical_name"])
+        except ValueError:
+            # A name made only of invisible characters has no lookup key; keep
+            # the row readable and let the merge slice decide what it becomes.
+            key = row["canonical_name"].casefold()
+        conn.execute("UPDATE entities SET name_key = ? WHERE id = ?", (key, row["id"]))
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1736,6 +1763,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(21, "audit hash chain and checkpoints", _migrate_v21),
     Migration(22, "fact evidence graph and citations", _migrate_v22),
     Migration(23, "entity graph and alias resolution", _migrate_v23),
+    Migration(24, "entity canonical name key for write-time resolution", _migrate_v24),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

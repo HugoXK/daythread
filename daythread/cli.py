@@ -27,6 +27,7 @@ from . import (
     connectors,
     consent,
     dlp,
+    entities,
     evidence,
     export,
     maintenance,
@@ -2921,6 +2922,13 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     ))
     print("ui:          {}".format(get_setting(conn, "api.ui_enabled", "1")))
     print("policy:      {}".format(json.dumps(policy.load_policy(conn), sort_keys=True)))
+    aliases = conn.execute("SELECT COUNT(*) FROM entity_aliases").fetchone()[0]
+    unnormalized = len(entities.audit_aliases(conn))
+    print("entities:    {} aliases, {} unnormalized{}".format(
+        aliases,
+        unnormalized,
+        " (write aliases through entities.add_alias)" if unnormalized else "",
+    ))
     print("counts:      {}".format(json.dumps(counts, sort_keys=True)))
 
 

@@ -18,6 +18,11 @@ from .errors import BackupError
 FORMAT = "daythread.backup.v1"
 ENC_FORMAT = "daythread.backup.enc.v1"
 TABLES = (
+    # Parent rows first: restore inserts in this order, so ``facts.entity_id``
+    # and the alias/merge foreign keys resolve (#69 slice B).
+    "entities",
+    "entity_merges",
+    "entity_aliases",
     "facts",
     "fact_history",
     "tasks",
