@@ -143,7 +143,15 @@
 - Markdown/Obsidian import (#76): migration v17 adds `import_runs`.
   `dt fact import <vault> --format markdown` parses YAML/TOML frontmatter,
   headings, bullets, wiki-links, tags and dates; every fact records
-  `source_path`, `line` and a content hash in `metadata.evidence`. Re-import is
+  `source_path`, `line` and a content hash in `metadata.evidence`, and every
+  imported line becomes an `import` row in the evidence graph (`dt fact why`)
+  with source `<vault>:<path>`, the note line as snippet (redacted for a
+  `health`/`secret` note), and `path`/`line`/`vault`/`import_id` metadata.
+  Re-import reuses the row for an unchanged line and re-points
+  `primary_evidence_id` when the line moves or changes. `tests/test_import_bench.py`
+  imports a generated 1,000-note vault and pins dry-run < 2s, import < 10s,
+  re-import < 2s, with no duplicate fact and one evidence row per line.
+  Re-import is
   idempotent (same evidence is skipped, new evidence is merged), `--dry-run`
   reports the diff and writes nothing, and symlink/path escapes are reported
   and abort with `--strict`. Secret-looking bullets (`password: ...`,

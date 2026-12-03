@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import memory, memory_import, obs
+from daythread import evidence, memory, memory_import, obs
 from daythread.db import canonical, connect, init_db
 from daythread.errors import ValidationError
 
@@ -211,6 +211,110 @@ class MemoryImportTest(unittest.TestCase):
         self.assertEqual(len(facts), 1)
         self.assertEqual(facts[0]["object"], "CEO")
         self.assertEqual(len(facts[0]["metadata"]["evidence"]), 3)
+
+    def test_import_writes_an_evidence_graph_row_with_path_and_line(self):
+        self.write("maya.md", "# Maya\n- role: founder\n")
+        self.import_vault(vault_name="personal")
+        fact = memory.list_facts(self.conn)[0]
+        rows = [
+            row
+            for row in evidence.for_fact(self.conn, fact["id"])
+            if row["kind"] == "import"
+        ]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["source"], "personal:maya.md")
+        self.assertEqual(row["snippet"], "role: founder")
+        self.assertEqual(row["metadata"]["path"], "maya.md")
+        self.assertEqual(row["metadata"]["line"], 2)
+        self.assertEqual(row["metadata"]["vault"], "personal")
+        self.assertEqual(row["metadata"]["format"], "markdown")
+        self.assertEqual(row["metadata"]["import_id"], fact["metadata"]["import_id"])
+        self.assertEqual(fact["primary_evidence_id"], row["id"])
+        explained = evidence.explain(self.conn, fact["id"])
+        self.assertEqual(explained["primary_evidence_id"], row["id"])
+        self.assertIn("import", {item["kind"] for item in explained["evidence"]})
+        self.assertFalse(explained["unprovenanced"])
+
+    def test_reimport_is_idempotent_in_the_evidence_graph(self):
+        self.write("maya.md", "# Maya\n- role: founder\n")
+        self.import_vault(vault_name="personal")
+        fact = memory.list_facts(self.conn)[0]
+        first = [
+            row
+            for row in evidence.for_fact(self.conn, fact["id"])
+            if row["kind"] == "import"
+        ]
+        second = memory_import.import_markdown(
+            self.conn, str(self.vault), vault_name="personal"
+        )
+        self.assertEqual(second["counts"]["skipped"], 1)
+        rows = [
+            row
+            for row in evidence.for_fact(self.conn, fact["id"])
+            if row["kind"] == "import"
+        ]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual([row["id"] for row in rows], [row["id"] for row in first])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM evidence WHERE kind = 'import'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_a_moved_line_points_primary_evidence_at_the_new_line(self):
+        self.write("maya.md", "# Maya\n- role: founder\n")
+        self.import_vault(vault_name="personal")
+        fact = memory.list_facts(self.conn)[0]
+        (self.vault / "maya.md").write_text(
+            "# Maya\n\n- role: founder\n", encoding="utf-8"
+        )
+        result = self.import_vault(vault_name="personal")
+        self.assertEqual(result["counts"]["updated"], 1)
+        rows = [
+            row
+            for row in evidence.for_fact(self.conn, fact["id"])
+            if row["kind"] == "import"
+        ]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["metadata"]["line"] for row in rows}, {2, 3})
+        refreshed = memory.get_fact(self.conn, fact["id"])
+        primary = evidence.get_evidence(
+            self.conn, refreshed["primary_evidence_id"]
+        )
+        self.assertEqual(primary["metadata"]["line"], 3)
+
+    def test_a_health_note_never_puts_its_value_in_evidence(self):
+        self.write(
+            "maya.md",
+            "---\nsensitivity: health\n---\n# Maya\n- condition: diabetes\n",
+        )
+        self.import_vault()
+        fact = memory.list_facts(self.conn, include_sensitive=True)[0]
+        rows = [
+            row
+            for row in evidence.for_fact(self.conn, fact["id"])
+            if row["kind"] == "import"
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["snippet"], "[redacted: sensitivity=health]")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM evidence WHERE snippet LIKE '%diabetes%'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_dry_run_writes_no_evidence_rows(self):
+        self.write("maya.md", "# Maya\n- role: founder\n")
+        self.import_vault(dry_run=True)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM fact_evidence").fetchone()[0], 0
+        )
 
     def test_reimport_keeps_a_locally_confirmed_value(self):
         path = self.write("maya.md", "# Maya\n- role: founder\n")
