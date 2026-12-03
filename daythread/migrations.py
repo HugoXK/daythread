@@ -1652,6 +1652,57 @@ def _migrate_v22(conn: sqlite3.Connection) -> None:
     evidence.backfill(conn)
 
 
+def _migrate_v23(conn: sqlite3.Connection) -> None:
+    # Entity graph slice A (#69). ``entities``/``entity_aliases`` are the
+    # canonical object and its lookup spellings; ``entity_merges`` is the audit
+    # row the merge/split slice fills in. ``facts.entity_id`` stays NULL for
+    # existing rows: the lazy backfill belongs to the resolution-at-write slice,
+    # and ``subject_id`` remains readable for compatibility.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS entities (
+            id             TEXT PRIMARY KEY,
+            type           TEXT NOT NULL,
+            canonical_name TEXT NOT NULL,
+            created_at     TEXT NOT NULL,
+            updated_at     TEXT NOT NULL,
+            merged_into    TEXT REFERENCES entities(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entities_type
+            ON entities(type);
+        CREATE INDEX IF NOT EXISTS idx_entities_merged_into
+            ON entities(merged_into);
+        CREATE TABLE IF NOT EXISTS entity_aliases (
+            alias      TEXT PRIMARY KEY,
+            entity_id  TEXT NOT NULL REFERENCES entities(id),
+            source     TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity
+            ON entity_aliases(entity_id);
+        CREATE TABLE IF NOT EXISTS entity_merges (
+            id          TEXT PRIMARY KEY,
+            from_entity TEXT NOT NULL REFERENCES entities(id),
+            to_entity   TEXT NOT NULL REFERENCES entities(id),
+            merged_at   TEXT NOT NULL,
+            actor       TEXT NOT NULL,
+            reason      TEXT NOT NULL DEFAULT '',
+            reversible  INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_entity_merges_from
+            ON entity_merges(from_entity);
+        CREATE INDEX IF NOT EXISTS idx_entity_merges_to
+            ON entity_merges(to_entity);
+        """,
+    )
+    _add_column(conn, "facts", "entity_id", "TEXT REFERENCES entities(id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(entity_id)"
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1684,6 +1735,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(20, "policy rules and versions", _migrate_v20),
     Migration(21, "audit hash chain and checkpoints", _migrate_v21),
     Migration(22, "fact evidence graph and citations", _migrate_v22),
+    Migration(23, "entity graph and alias resolution", _migrate_v23),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

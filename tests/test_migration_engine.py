@@ -50,8 +50,9 @@ class RegistryTest(unittest.TestCase):
     def test_registry_is_contiguous_and_ordered(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
-        # v22 adds the evidence graph (``evidence``/``fact_evidence``).
-        self.assertEqual(migrations.LATEST_VERSION, 22)
+        # v22 adds the evidence graph (``evidence``/``fact_evidence``); v23 adds
+        # the entity graph (``entities``/``entity_aliases``/``entity_merges``).
+        self.assertEqual(migrations.LATEST_VERSION, 23)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)
