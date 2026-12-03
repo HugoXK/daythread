@@ -14,7 +14,7 @@ are frozen at that sha; anything I could not read there is marked *unverified*.
 
 The subject is one question: **what evidence does a device keep for "I already
 have this", what happens to that evidence when the value is erased, and which
-ops count as rivals after the erase.** Sections 1–5 answer it; `Invariant`,
+ops count as rivals after the erase.** Sections 1–6 answer it; `Invariant`,
 `Schema and upgrade`, `Acceptance tests` and `Out of scope` make it testable.
 
 ## 1. Reflected evidence, and what an erase does to it
@@ -294,6 +294,62 @@ user read:
   is an erase, so it writes the same marker; the undo of a *sync conflict* is
   `dt sync resolve`, not an undo record.
 
+## 6. Deletion propagation and the receiving device
+
+The invariant says what must not remain here. It does not say that a deletion
+*travels*, and a device that keeps the value out of every table but never logs
+the delete still fails the feature: the peer keeps a live copy, and only
+omission separates the two.
+
+### 6.1 A delete must be logged even when the entity has no prior op
+
+`sync_ops` is the only description a delta bundle has of a deletion, so an
+entity that was never logged has nothing to rewrite. Measured on `277d8276`
+with `/tmp/dl-delete-unlogged.py` (raw fact row, no `sync_ops` row, then the
+`facts.delete` undo path, `daythread/tools.py:851-866`):
+
+```
+tip     : sync_ops [(1, 'delete', 1)] | peer apply deleted {'facts': 1} | peer deleted_at <ts>
+mutant  : sync_ops []                 | peer apply ops 0              | peer deleted_at NULL
+```
+
+The mutant deletes `syncops.record_tombstone` at `daythread/tools.py:865` (one
+line, same sha). The peer's row stays live and no conflict is recorded, so the
+divergence is silent.
+
+`scrub_entity` is not a substitute (`daythread/syncops.py:986-1029`): it rewrites
+ops that already exist and returns `0` when there are none. On the ordinary
+remember path the `add` op exists, so the mutant is **masked** — `scrub_entity`
+rewrites the add into a delete tombstone and the peer still deletes (`deleted
+{'facts': 1}`, measured on the same mutant). A test built on the remember path
+alone cannot pin this guard; the fixture has to be an entity with no logged op.
+
+The hard-erase path is independent: `privacy.forget_subject(hard=True)` logs its
+own tombstone (`daythread/privacy.py:99`), so the same raw-row probe yields
+`[(1, 'delete', 1)]` and a peer tombstone on both the tip and the mutant.
+
+### 6.2 What the receiving device keeps
+
+`_apply_delete` (`daythread/syncops.py:587-599`) is a soft delete for facts: it
+sets `deleted_at`/`updated_at` and leaves every value column. Measured: a peer
+holding `object = "erase-me"` that applies the erase's delete op ends with
+`deleted_at` set and `object` unchanged. That is the `Out of scope` decision
+below — the erase binds the device that runs it — not a second contract; this
+section pins only that the receiver gets a tombstone and never a resurrection.
+
+### 6.3 Acceptance tests
+
+- `test_delete_of_a_row_with_no_logged_op_reaches_the_peer` — raw fact row, undo
+  path; assert one `delete` op for the entity, peer `deleted_at` set,
+  `conflicts 0`. Must fail with the `daythread/tools.py:865` call removed.
+- `test_hard_erase_of_a_row_with_no_logged_op_reaches_the_peer` — same fixture,
+  `forget_subject(hard=True)`; assert one delete op and the peer tombstone. Green
+  on the tip and on the mutant, because `privacy.py:99` logs independently; the
+  test pins that independence.
+- `test_receiving_device_tombstones_without_resurrecting` — peer applies the
+  bundle twice: `deleted_at` set, `conflicts 0`, no live row, and the second
+  pull reads `skipped`/`stale`, never an apply.
+
 ## Invariant
 
 > After `forget_subject(hard=True)`: no command sequence — pre-erase bundle
@@ -486,6 +542,8 @@ tip already satisfies it:
 | `test_drifted_v25_database_opens_and_writes` | `init_db` ok, one write ok | red (M1) |
 | `test_accept_drift_refuses_when_reconciliation_is_impossible` | typed error names the column; checksum unchanged | red (no reconcile step) |
 | `test_second_pull_full_is_idempotent_after_erase` | both pulls `erased == ops`, conflicts 0, scan `[]` | red |
+| `test_delete_of_a_row_with_no_logged_op_reaches_the_peer` (D1) | one `delete` op, peer `deleted_at` set, `conflicts 0`; red on the `tools.py:865` mutant | green |
+| `test_hard_erase_of_a_row_with_no_logged_op_reaches_the_peer` (D2) | one delete op, peer tombstone; green on the mutant too (the privacy path logs independently) | green |
 
 An implementation card is done only when the rewrite of the guard keeps every
 line of this table green **and** the four-rule pins of #277
