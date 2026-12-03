@@ -836,7 +836,12 @@ def apply_undo(ctx: ToolContext, undo: Dict[str, Any]) -> str:
         return "restored {}".format(rel)
     if kind in ("row.delete", "facts.delete"):
         if kind == "facts.delete":
+            from . import evidence
+
             ids = undo.get("ids", [])
+            # Undoing a remember is an erase: its evidence goes with the facts, or the
+            # snippet outlives the audit record it was cited for (#71).
+            evidence.purge_facts(ctx.conn, ids)
             for fact_id in ids:
                 ctx.conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
             ctx.conn.commit()

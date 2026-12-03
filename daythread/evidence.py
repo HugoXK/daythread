@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -89,6 +89,18 @@ def sanitize_url(url: Optional[str]) -> Optional[str]:
         return url.split("?", 1)[0]
     if not parts.scheme and not parts.netloc:
         return parts.path.split("?", 1)[0]
+    netloc = parts.netloc
+    if parts.username is not None or parts.password is not None:
+        # Credentials in the authority are the one credential position the query
+        # checks below never see, so they are dropped, not masked.
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = "[{}]".format(host)
+        netloc = host if port is None else "{}:{}".format(host, port)
     kept = []
     for name, value in parse_qsl(parts.query, keep_blank_values=True):
         lowered = name.lower()
@@ -98,7 +110,7 @@ def sanitize_url(url: Optional[str]) -> Optional[str]:
             continue
         kept.append((name, value))
     query = urlencode(kept)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
 def content_hash(snippet: str, url: Optional[str] = None, extra: Any = None) -> str:
@@ -319,7 +331,7 @@ def backfill(conn: sqlite3.Connection) -> Dict[str, int]:
                 taint = "trusted"
                 ts = utc_now()
                 kind = "legacy"
-            body = clip(snippet)
+            body = _backfill_snippet(fact, snippet)
             digest = content_hash(body, None)
             conn.execute(
                 """
@@ -342,7 +354,9 @@ def backfill(conn: sqlite3.Connection) -> Dict[str, int]:
             first_id = first_id or evidence_id
         if first_id is None:
             first_id = uuid4().hex
-            snippet = "{} = {}".format(fact["predicate"], clip(str(fact["object"])))
+            snippet = _backfill_snippet(
+                fact, "{} = {}".format(fact["predicate"], clip(str(fact["object"])))
+            )
             conn.execute(
                 """
                 INSERT INTO evidence(
@@ -367,6 +381,58 @@ def backfill(conn: sqlite3.Connection) -> Dict[str, int]:
             (first_id, fact["id"]),
         )
     return {"created": created, "linked": linked, "synthetic": synthetic}
+
+
+def _backfill_snippet(fact: sqlite3.Row, snippet: str) -> str:
+    """What the migration may store for one carried-over fact.
+
+    ``add_fact()`` already refuses to copy a secret or health value into evidence;
+    the migration walks rows that predate the evidence tables, so it has to make the
+    same decision from ``facts.sensitivity`` and from the tombstone flag. A tombstone
+    keeps its hash and its source, never a readable value.
+    """
+    sensitivity = fact["sensitivity"] or "normal"
+    if sensitivity in ("secret", "health"):
+        return "[redacted: sensitivity={}]".format(sensitivity)
+    if fact["deleted_at"]:
+        return "[redacted: deleted]"
+    return clip(snippet)
+
+
+def purge_facts(conn: sqlite3.Connection, fact_ids: Sequence[str]) -> Dict[str, int]:
+    """Remove the evidence a set of erased facts brought in.
+
+    This is the hard-erasure counterpart of ``redact_fact()``: rows are deleted, not
+    blanked. Evidence still linked to a fact outside ``fact_ids`` is kept, so erasing
+    one subject cannot delete another subject's citation.
+    """
+    ids = [fact_id for fact_id in fact_ids if fact_id]
+    if not ids:
+        return {"links": 0, "evidence": 0}
+    placeholders = ", ".join("?" for _ in ids)
+    evidence_ids = [
+        row["evidence_id"]
+        for row in conn.execute(
+            "SELECT DISTINCT evidence_id FROM fact_evidence WHERE fact_id IN ({})".format(
+                placeholders
+            ),
+            ids,
+        )
+    ]
+    links = conn.execute(
+        "DELETE FROM fact_evidence WHERE fact_id IN ({})".format(placeholders), ids
+    ).rowcount
+    removed = 0
+    for evidence_id in evidence_ids:
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM fact_evidence WHERE evidence_id = ?", (evidence_id,)
+        ).fetchone()[0]
+        if remaining:
+            continue
+        removed += conn.execute(
+            "DELETE FROM evidence WHERE id = ?", (evidence_id,)
+        ).rowcount
+    return {"links": links, "evidence": removed}
 
 
 def redact_fact(conn: sqlite3.Connection, fact_id: str) -> int:
