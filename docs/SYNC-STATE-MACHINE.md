@@ -575,11 +575,17 @@ in scope for the single fix**:
   (`:585-612`) stores the payload. Security measured both trees and confirmed it
   is pre-existing.
 
-Both paths need the same thing — the `sync_erased` marker, consulted before any
-version comparison — so covering 4b costs no extra mechanism; a replay-only fix
-would have to exclude the plain path on purpose. The fix's own note states the
-attribution: 4a is this head's regression, 4b reproduces at `d6f48da5`, so the
-P1/P2 tests are required in this PR's acceptance table.
+**Scope vs record.** Both paths are implemented here because the fix is one
+marker consulted before any version comparison; a replay-only fix would have to
+exclude the plain path on purpose. 4b is not this head's regression — it is red
+at `d6f48da5`. A post-freeze card records the pre-existing S2 and closes on its
+own evidence against the merged tree; this PR's fix note neither claims 4b as its
+regression nor presents itself as 4b's fix vehicle. After merge the plain-cursor
+probe is green because the shared marker covers it — a measured result, not a
+claim of authorship. The device-local ruling `7390150741` is not a wontfix for
+4b: the rows 4b leaks are minted on the erasing device itself.
+
+The P1/P2 tests stay required in this PR's acceptance table.
 
 Security re-rates to S1 and sets `security-block` if any of these appears: the
 erased value leaves the device through a bundle, a backup or the relay; the erased
