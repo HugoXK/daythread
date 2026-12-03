@@ -455,5 +455,88 @@ class RequestValidationTest(unittest.TestCase):
         )
 
 
+class PolicyPrecedencePropertyTest(unittest.TestCase):
+    """Random rule sets over the real evaluator: the contract must never bend.
+
+    Seeds are fixed so a failure is reproducible; the property is about every rule
+    set, not about a handful of hand-written ones.
+    """
+
+    def _random_rule(self, rng, index):
+        dimensions = ["capability", "principal", "risk", "tool"]
+        dimension = rng.choice(dimensions)
+        values = {
+            "capability": ["mail.*", "mail.send", "calendar.write", "*"],
+            "principal": ["user", "webhook", "agent", "*"],
+            "risk": ["read", "write", "external", "destructive"],
+            "tool": ["shell.run", "mail.send", "*"],
+        }[dimension]
+        return policy.Rule(
+            id="r{:02d}".format(index),
+            decision=rng.choice(["allow", "ask", "deny"]),
+            priority=rng.randint(-5, 5),
+            match={dimension: rng.choice(values)},
+        )
+
+    def test_deny_always_wins_when_a_deny_matches(self):
+        import random
+
+        rng = random.Random(20261203)
+        for _ in range(200):
+            rules = [self._random_rule(rng, index) for index in range(rng.randint(2, 6))]
+            request = policy.Request(
+                principal=rng.choice(["user", "webhook", "agent"]),
+                capability=rng.choice(["mail.send", "calendar.write"]),
+                tool=rng.choice(["shell.run", "mail.send"]),
+                risk=rng.choice(["read", "write", "external", "destructive"]),
+            )
+            verdict = policy.evaluate(rules, request)
+            matched_denies = [
+                rule
+                for rule in rules
+                if rule.enabled and policy._matches(rule, request) and rule.decision == "deny"
+            ]
+            if matched_denies:
+                self.assertEqual(verdict.decision, "deny")
+
+    def test_destructive_is_never_allowed_without_an_explicit_rule(self):
+        import random
+
+        rng = random.Random(20261204)
+        for _ in range(200):
+            rules = [self._random_rule(rng, index) for index in range(rng.randint(1, 6))]
+            explicit = any(
+                rule.decision == "allow" and policy._explicit_destructive(rule)
+                for rule in rules
+            )
+            verdict = policy.evaluate(rules, policy.Request(risk="destructive"))
+            if verdict.decision == "allow":
+                self.assertTrue(
+                    explicit,
+                    "destructive allowed without an explicit destructive rule: "
+                    + repr([rule._asdict() for rule in rules]),
+                )
+
+    def test_evaluation_is_independent_of_rule_order(self):
+        import random
+
+        rng = random.Random(20261205)
+        for _ in range(200):
+            rules = [self._random_rule(rng, index) for index in range(rng.randint(2, 6))]
+            request = policy.Request(
+                principal=rng.choice(["user", "webhook"]),
+                capability="mail.send",
+                risk=rng.choice(["write", "external", "destructive"]),
+            )
+            first = policy.evaluate(rules, request)
+            shuffled = list(rules)
+            rng.shuffle(shuffled)
+            second = policy.evaluate(shuffled, request)
+            self.assertEqual(
+                (first.decision, first.rule_id, first.specificity, first.priority),
+                (second.decision, second.rule_id, second.specificity, second.priority),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

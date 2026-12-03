@@ -648,8 +648,8 @@ dt policy lint -                    # read the document from stdin
 
 A document is `{"version": 1, "rules": [...]}`; each rule is `id`, `decision`
 (`allow` / `ask` / `deny`), `match` (dimension → glob), `priority`, `enabled`,
-`reason`, and `version`. Lint checks the shape and every rule, and names the
-offending field:
+`reason`, and `version` (per-rule `version` is accepted only as `1` today). Lint checks the
+shape and every rule, and names the offending field:
 
 ```bash
 $ dt policy lint bad.json
