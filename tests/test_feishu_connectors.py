@@ -609,36 +609,49 @@ class FeishuConnectorTest(unittest.TestCase):
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_task_sync_cap_hit_still_makes_progress(self):
-        # More pages than MAX_PAGES is a clean page-boundary stop, not a broken
-        # page: refusing to move the watermark there re-reads the same oldest
-        # slice on every sync and reports inserted=0 forever.
+        # More pages than MAX_PAGES is a clean stop at a page boundary, not a
+        # broken page: the sync stores what it read and remembers the page it
+        # stopped on, so the next sync continues into the tail instead of
+        # re-reading pages one to MAX_PAGES and never reaching the last task.
         set_setting(self.conn, "connector.max_items", "2")
         self.assertGreater(connectors.MAX_PAGES, 1)
-        feed = _paged_task_feed(connectors.MAX_PAGES + 1)
+        pages = connectors.MAX_PAGES + 1
+        feed = _paged_task_feed(pages)
         run = self._task_connector(feed)
-        results = [run() for _ in range(connectors.MAX_PAGES)]
+        results = [run() for _ in range(3)]
         inserted = [result["inserted"] for result in results]
-        # The first syncs store what the read prefix holds; the tail is only
-        # unreachable because of the cap, and that is reported.
-        self.assertEqual(inserted[:3], [2, 2, 1])
-        self.assertEqual(inserted[3:], [0, 0])
-        self.assertTrue(all(result["cap_hit"] for result in results))
-        self.assertEqual(
-            len(feed.requests), connectors.MAX_PAGES * len(results)
-        )
+        # Six one-task pages, two tasks per sync: every sync before the end
+        # makes progress and the whole feed lands, tail included.
+        self.assertEqual(inserted, [2, 2, 2])
+        self.assertTrue(results[0]["cap_hit"])
+        self.assertFalse(results[-1]["cap_hit"])
         stored = {
             row["external_id"]
             for row in self.conn.execute("SELECT external_id FROM tasks")
         }
         self.assertEqual(
-            stored,
-            {"t{}".format(index) for index in range(connectors.MAX_PAGES)},
+            stored, {"t{}".format(index) for index in range(pages)}
         )
+        # Page 6 had to be requested for the tail to land: the resume token is
+        # what makes it reachable.
+        self.assertTrue(
+            any("page_token={}".format(pages - 1) in request.full_url
+                for request in feed.requests)
+        )
+        self.assertLessEqual(
+            len(feed.requests), connectors.MAX_PAGES + pages
+        )
+        # Drained: the resume page is cleared and a further sync is a no-op.
+        state = connectors.get_state(self.conn, "feishu.tasks")
+        self.assertNotIn(connectors.TASK_PAGE_KEY, state)
         self.assertEqual(
-            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
-            "{}|t{}".format(1795000000 + connectors.MAX_PAGES - 1, connectors.MAX_PAGES - 1),
+            state["task_sync_token"],
+            "{}|t{}".format(1795000000 + pages - 1, pages - 1),
         )
-        # A provider-broken page is not a cap hit: it writes no watermark.
+        self.assertEqual(run()["inserted"], 0)
+        # A provider-broken page is not a cap hit: it writes no watermark and
+        # leaves the resume point alone.
+        before = connectors.get_state(self.conn, "feishu.tasks")
         broken_feed = TaskFeed(
             [
                 {
@@ -655,6 +668,54 @@ class FeishuConnectorTest(unittest.TestCase):
             self.conn, "feishu.tasks", now=NOW, home=self.home, opener=broken_feed
         )
         self.assertFalse(broken["cap_hit"])
+        self.assertEqual(connectors.get_state(self.conn, "feishu.tasks"), before)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_cut_inside_a_page_resumes_from_that_page(self):
+        # Five tasks on one page with max_items=2: the cut falls inside the
+        # page, so the next sync has to re-read it. The strictly-greater filter
+        # drops the two rows already stored and the rest still lands.
+        set_setting(self.conn, "connector.max_items", "2")
+        feed = _paged_task_feed(1, per_page=5)
+        run = self._task_connector(feed)
+        inserted = [run()["inserted"] for _ in range(4)]
+        self.assertEqual(inserted[:3], [2, 2, 1])
+        self.assertEqual(inserted[3], 0)
+        stored = [
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks ORDER BY external_id")
+        ]
+        self.assertEqual(stored, ["t0", "t1", "t2", "t3", "t4"])
+        self.assertNotIn(
+            connectors.TASK_PAGE_KEY, connectors.get_state(self.conn, "feishu.tasks")
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_expired_resume_page_restarts_without_losing_rows(self):
+        # The page token remembered from a capped sync can expire. The connector
+        # drops it (and the watermark) and lists from page one again, and the
+        # tail still converges instead of sticking on the expired token.
+        set_setting(self.conn, "connector.max_items", "2")
+        pages = connectors.MAX_PAGES + 1
+        first = self._task_connector(_paged_task_feed(pages))
+        first()
+        state = connectors.get_state(self.conn, "feishu.tasks")
+        self.assertEqual(state.get(connectors.TASK_PAGE_KEY), "2")
+        expiring = _paged_task_feed(pages)
+        expiring.error = (400, {"code": 99991400, "msg": "invalid page_token"})
+        expiring.error_page = 2
+        expiring.fail_once = True
+        for _ in range(pages):
+            connectors.sync(
+                self.conn, "feishu.tasks", now=NOW, home=self.home, opener=expiring
+            )
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        self.assertEqual(
+            stored, {"t{}".format(index) for index in range(pages)}
+        )
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_task_sync_incomplete_listing_keeps_cursor(self):
