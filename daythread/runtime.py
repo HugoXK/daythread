@@ -477,14 +477,29 @@ def _policy_rules(
     active version the legacy rules are compiled exactly as before. Anything that
     prevents reading the active version — a version-store error, a document that no
     longer validates, or unreadable JSON — is an error, never a reason to silently
-    evaluate legacy settings.
+    evaluate legacy settings. A missing ``policy.active_version`` pointer with stored
+    versions still present is exactly that case: the pointer was deleted, so falling
+    back to legacy would widen the gate while the activated documents sit untouched.
     """
     try:
         version, rules = policy_store.load_active(conn)
-    except (policy.PolicyRuleError, ValueError) as exc:
+        stored = None
+        if version is None:
+            # Probe inside the same try: a missing ``policy_versions`` table must
+            # land in the deny path, never in the legacy fallback.
+            stored = conn.execute("SELECT 1 FROM policy_versions LIMIT 1").fetchone()
+    except (ValueError, sqlite3.Error) as exc:
         return (), None, str(exc)
     if version is not None:
         return rules, version, None
+    if stored is not None:
+        return (
+            (),
+            None,
+            "policy.active_version is unset but stored policy versions exist",
+        )
+    # Outside the except: a genuine legacy install, and a ValueError from compiling
+    # legacy rules is a bug to surface, not a policy load failure to blame.
     return policy.compile_legacy(policy.load_policy(conn)), None, None
 
 
@@ -669,6 +684,10 @@ def propose_plan(
             "rule_ids": list(
                 dict.fromkeys(item["rule_id"] for item in decisions if item.get("rule_id"))
             ),
+            # Without this a fail-closed deny and a legacy deny look identical at
+            # step level (no version, no rule ids) — the indistinguishability that
+            # the Security seat cited.
+            "policy_error": decisions[0].get("policy_error") if decisions else None,
             "summary": _policy_summary(decisions, aggregate["decision"]),
         },
     )
