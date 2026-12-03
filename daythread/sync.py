@@ -194,6 +194,8 @@ def apply_delta(
         "applied": counts["applied"],
         "deleted": counts["deleted"],
         "skipped": counts["skipped"],
+        "stale": counts.get("stale", 0),
+        "missing_rows": counts.get("missing_rows", 0),
         "conflicts": counts["conflicts"],
     }
     # Keep the v1 shape callers already read ({"facts": n, ...}) next to the

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Entity-level delta sync (#77): migration v25 adds `sync_ops`,
+  `sync_versions`, `sync_cursors`, `sync_applied`, `sync_conflicts` and the
+  device registry. Every write to entities, facts, tasks and commitments
+  appends one op in the same transaction as the row, deletes travel as
+  tombstones, and `daythread.sync.v2` bundles carry only ops after a per-table
+  cursor (`dt sync push|pull --since auto`, `--full` for a full payload). A
+  replay can never move a row backwards, a base-0 baseline cannot overwrite a
+  row with local history, and a changed-columns op for an unknown row either
+  records a conflict (deleted here) or fails closed with a `dt sync push
+  --full` repair hint (add never arrived). Hard erase writes tombstones and
+  scrubs the erased payloads from the log. Compaction and delta-aware relay
+  accumulation are deferred.
 - Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
   run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
   fails on new as well as stale entries; the checker lives in the `dev` extra

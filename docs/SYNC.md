@@ -48,6 +48,12 @@ version 5 writes version 6 next instead of colliding with an edit it already
 has. `sync_versions` remembers the newest version per entity from both local
 writes and imports; that is what `base_version` is compared against.
 
+Aliases travel inside the entity's payload as a set, and the applier replaces
+the entity's alias rows with that set. `entity_aliases.alias` is globally
+unique, so a spelling that already names a different entity on this device is
+dropped silently by `INSERT OR IGNORE` rather than aborting the import: the
+canonical row still syncs, the colliding spelling stays with its owner.
+
 ## Cursors
 
 - `sync_state(entity_table, last_version)` — the version counter for writes
@@ -73,6 +79,18 @@ remove the row locally. "Missing from the payload" never means "deleted".
 - Entities drop their aliases with the row.
 - A stale `add`/`update` whose `base_version` is not the local version is
   recorded as a conflict and skipped — it cannot resurrect a tombstone.
+
+### Hard erase
+
+`privacy.forget_subject(hard=True)` and the `facts.delete` undo of a remember
+are erases, not soft deletes, so they write a tombstone op for every affected
+fact and then scrub that fact's logged payloads: the op ids and versions stay
+(peers that already applied them are unaffected and validation still passes,
+because `payload_hash` is recomputed with the new bytes), while `payload_json`
+becomes an id-and-timestamp tombstone. What this does **not** remove: the
+erased value may still exist in copies already pulled by another device, in a
+bundle sitting on the relay, and in local backups taken before the erase. A
+hard erase is "stops travelling from here on", not "recalls what already left".
 
 ## Bundle format
 
@@ -134,6 +152,23 @@ pulls — is **not** implemented in this slice. `sync_devices.last_ack_version`
 exists and is written, but nothing compacts on it yet. This is stated in the PR
 body as a limitation, not faked with a timer: a timed compaction would drop ops
 a slow device still needs.
+
+## Known limitations
+
+- **One bundle per device on the relay.** The relay stores a single
+  `<slot>.json` per device, so each push replaces the previous bundle. A device
+  must pull a peer's bundle before that peer pushes again; a quiet push (no new
+  ops) replaces the bundle with an empty one, and a device that then pulls gets
+  nothing. After a missed push the peer's next bundle only carries the columns
+  that changed, and this device fails closed with an explicit repair message
+  (`dt sync push --full` on the source). Accumulating bundles and an ack
+  protocol are the deliberate follow-up; nothing in this head pretends to solve
+  them.
+- **`dt sync pull --since` is rejected.** `--since` selects what a push sends;
+  a pull applies the bundle the relay holds and cannot ask the peer for a
+  vector. The command exits non-zero instead of ignoring the flag.
+- `dt sync status` reports the push cursor of the relay slot this database last
+  uploaded under; a device that never pushed reports the internal device id.
 
 ## Operation and recovery
 

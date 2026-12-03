@@ -856,7 +856,14 @@ def apply_undo(ctx: ToolContext, undo: Dict[str, Any]) -> str:
             # Undoing a remember is an erase: its evidence goes with the facts, or the
             # snippet outlives the audit record it was cited for (#71).
             evidence.purge_facts(ctx.conn, ids)
+            from . import syncops
+
             for fact_id in ids:
+                # Undoing a remember is an erase, and an erase has to reach the
+                # peers: a bare DELETE leaves a tombstone-less absence that the
+                # next delta cannot describe.
+                syncops.record_tombstone(ctx.conn, "facts", fact_id)
+                syncops.scrub_entity(ctx.conn, "facts", fact_id)
                 ctx.conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
             ctx.conn.commit()
             return "deleted {} facts".format(len(ids))

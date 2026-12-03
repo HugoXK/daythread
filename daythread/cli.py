@@ -3189,6 +3189,13 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
             "pushed {} ({} bytes)".format(result["device_id"], result["size"])
         )
     elif args.sync_cmd == "pull":
+        if args.since != "auto":
+            raise ValidationError(
+                "dt sync pull: --since is not supported on pull; a pull applies the "
+                "bundle the relay holds, it cannot ask the peer for a version vector. "
+                "Use --full to drop the cursors and re-apply from the top, or push "
+                "from the source with --since."
+            )
         counts = sync.pull(
             conn,
             home,

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from daythread import commitments, crypto, entities, memory, sync, syncops, tools
+from daythread import commitments, crypto, entities, memory, privacy, sync, syncops, tools
 from daythread.db import canonical, connect, init_db, utc_now
 from daythread.errors import BackupError
 
@@ -278,3 +278,200 @@ class SyncOpsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAS_CRYPTO, "cryptography is not installed")
+class SyncEdgeTest(SyncOpsTest):
+    """Edges the first head got wrong: replay, baseline collision, tx order."""
+
+    def test_replay_after_forget_peer_keeps_the_newest_payload(self):
+        # `dt sync pull --full` forgets the peer's cursors and applied ids but
+        # keeps the version counters. Re-applying the same bundle must land on
+        # the bundle's newest payload; an older op must never win by arriving
+        # again (R1/R3 B1).
+        peer = self.new_db()
+        fact = memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        memory.edit_fact(self.conn, fact["id"], value="cto")
+        bundle = sync.build_delta_bundle(self.conn, PASSPHRASE, since={})
+        first = sync.apply_delta(peer, bundle, PASSPHRASE)
+        self.assertEqual(first["conflicts"], 0)
+        self.assertEqual(memory.get_fact(peer, fact["id"])["object"], "cto")
+
+        syncops.forget_peer(peer, syncops.device_id(self.conn))
+        replay = sync.apply_delta(peer, bundle, PASSPHRASE)
+        self.assertEqual(memory.get_fact(peer, fact["id"])["object"], "cto")
+        self.assertEqual(replay["conflicts"], 0)
+        self.assertEqual(replay["applied"], {})
+        self.assertEqual(replay["stale"], first["ops"])
+
+    def test_base_zero_baseline_does_not_overwrite_a_row_with_history(self):
+        # Two devices upgraded from v24 each seed their own version 1 from the
+        # same rows, so the second one's baseline arrives as base_version 0 on a
+        # row the first device already has history for. Skip it as stale instead
+        # of overwriting: a conflict per shared row would flood both devices on
+        # their first sync (R3 B2).
+        peer = self.new_db()
+        fact = memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        sync.apply_delta(
+            peer, sync.build_delta_bundle(self.conn, PASSPHRASE, since={}), PASSPHRASE
+        )
+        memory.edit_fact(peer, fact["id"], value="edited on peer")
+        self.assertEqual(syncops.latest_version(peer, "facts", fact["id"]), 2)
+        row = dict(
+            peer.execute("SELECT * FROM facts WHERE id = ?", (fact["id"],)).fetchone()
+        )
+        row["object"] = json.dumps("stale baseline")
+
+        # The seeded v1 baseline as it actually arrives from the other device.
+        baseline = make_op(
+            "facts", fact["id"], 1, base_version=0, payload=dict(row), device="device-c"
+        )
+        result = sync.apply_delta(
+            peer, make_bundle(delta_payload("device-c", [baseline])), PASSPHRASE
+        )
+        self.assertEqual(memory.get_fact(peer, fact["id"])["object"], "edited on peer")
+        self.assertEqual(result["conflicts"], 0)
+        self.assertEqual(result["stale"], 1)
+
+        # A base-0 op that claims to be newer than the local history is the same
+        # bootstrap collision one version later: still stale, never an overwrite.
+        newer = make_op(
+            "facts", fact["id"], 3, base_version=0, payload=dict(row), device="device-c"
+        )
+        again = sync.apply_delta(
+            peer, make_bundle(delta_payload("device-c", [newer])), PASSPHRASE
+        )
+        self.assertEqual(memory.get_fact(peer, fact["id"])["object"], "edited on peer")
+        self.assertEqual(again["conflicts"], 0)
+        self.assertEqual(again["stale"], 1)
+
+    def test_peer_edit_after_a_local_hard_delete_is_a_conflict_not_an_abort(self):
+        # A erased the row, B never saw the tombstone and edited it. A records
+        # the divergence and skips the op: no NOT NULL error, no bundle abort,
+        # and the cursor still moves past it (B3).
+        fact = memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        self.conn.execute("DELETE FROM facts WHERE id = ?", (fact["id"],))
+        self.conn.commit()
+        version = syncops.latest_version(self.conn, "facts", fact["id"])
+        edit = make_op(
+            "facts",
+            fact["id"],
+            version + 1,
+            base_version=version,
+            op="update",
+            payload={"id": fact["id"], "object": json.dumps("from the peer")},
+            device="device-b",
+        )
+        result = sync.apply_delta(
+            self.conn,
+            make_bundle(
+                delta_payload("device-b", [edit], vector={"facts": version + 1})
+            ),
+            PASSPHRASE,
+        )
+        self.assertEqual(result["conflicts"], 1)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE id = ?", (fact["id"],)
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(syncops.cursors(self.conn, "device-b").get("facts"), version + 1)
+
+    def test_partial_update_for_an_unknown_entity_fails_loudly(self):
+        # No local history at all: the add never arrived, so the pull refuses
+        # instead of silently dropping the write (repair: source push --full).
+        stranger = make_op(
+            "facts",
+            "never-seen",
+            2,
+            base_version=1,
+            op="update",
+            payload={"id": "never-seen", "object": json.dumps("x")},
+            device="device-b",
+        )
+        with self.assertRaises(BackupError) as caught:
+            sync.apply_delta(
+                self.conn, make_bundle(delta_payload("device-b", [stranger])), PASSPHRASE
+            )
+        message = str(caught.exception)
+        self.assertIn("never-seen", message)
+        self.assertIn("dt sync push --full", message)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0], 0)
+        self.assertEqual(syncops.cursors(self.conn, "device-b"), {})
+
+    def test_hard_erase_scrubs_the_log_so_a_fresh_device_cannot_recreate_it(self):
+        fact = memory.add_fact(
+            self.conn, "person", "maya", "email", "alice@example.com"
+        )
+        privacy.forget_subject(self.conn, "maya", hard=True)
+        rows = self.conn.execute(
+            "SELECT payload_json FROM sync_ops WHERE entity_id = ?", (fact["id"],)
+        ).fetchall()
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertNotIn("alice@example.com", row["payload_json"])
+        fresh = self.new_db()
+        sync.apply_delta(
+            fresh, sync.build_delta_bundle(self.conn, PASSPHRASE, since={}), PASSPHRASE
+        )
+        self.assertEqual(fresh.execute("SELECT COUNT(*) FROM facts").fetchone()[0], 0)
+
+    def test_peer_that_already_pulled_the_value_converges_to_deleted(self):
+        peer = self.new_db()
+        fact = memory.add_fact(
+            self.conn, "person", "maya", "email", "alice@example.com"
+        )
+        sync.apply_delta(
+            peer, sync.build_delta_bundle(self.conn, PASSPHRASE, since={}), PASSPHRASE
+        )
+        self.assertEqual(memory.get_fact(peer, fact["id"])["object"], "alice@example.com")
+        privacy.forget_subject(self.conn, "maya", hard=True)
+        replay = sync.apply_delta(
+            peer, sync.build_delta_bundle(self.conn, PASSPHRASE, since={}), PASSPHRASE
+        )
+        self.assertEqual(replay["conflicts"], 0)
+        self.assertIsNotNone(memory.get_fact(peer, fact["id"])["deleted_at"])
+
+    def test_resolve_conflict_logs_one_op_per_written_row(self):
+        winner = memory.add_fact(self.conn, "person", "maya", "timezone", "UTC")
+        loser = memory.add_fact(self.conn, "person", "maya", "timezone", "Europe/Berlin")
+        cluster = memory.list_conflict_clusters(self.conn)[0]
+        memory.resolve_conflict(
+            self.conn, cluster["id"], "keep", fact_id=winner["id"], reason="verified"
+        )
+        rows = self.conn.execute(
+            "SELECT * FROM sync_ops WHERE entity_table = 'facts' AND entity_id = ? "
+            "AND op = 'update' ORDER BY version",
+            (loser["id"],),
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        payload = json.loads(rows[0]["payload_json"])
+        self.assertEqual(payload["superseded_by"], winner["id"])
+        self.assertIn("valid_to", payload)
+
+    def test_lifecycle_write_rolls_the_row_back_when_the_op_fails(self):
+        # The row and its op share one transaction: a log write that fails must
+        # not leave the fact pinned (R3 B4).
+        fact = memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        self.conn.commit()
+        original = syncops.record_row
+
+        def boom(*args, **kwargs):
+            raise BackupError("op log is unavailable")
+
+        syncops.record_row = boom
+        try:
+            with self.assertRaises(BackupError):
+                memory.pin_fact(self.conn, fact["id"], True)
+        finally:
+            syncops.record_row = original
+        self.conn.rollback()
+        self.assertEqual(memory.get_fact(self.conn, fact["id"])["pinned"], 0)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM sync_ops WHERE entity_id = ? AND op = 'update'",
+                (fact["id"],),
+            ).fetchone()[0],
+            0,
+        )

@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from daythread import crypto, memory, relay, sync, syncops
+from daythread import crypto, memory, relay, sync, syncops, tools
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ProviderError
@@ -138,10 +138,13 @@ class DeltaSyncTest(unittest.TestCase):
         self.assertEqual(syncops.cursors(self.conn_b, peer)["facts"], 1)
         skipped = self.pull(self.conn_b, self.home_b)
         self.assertEqual(skipped["applied"], {})
-        # A full pull forgets the real peer, so the ops are applied again rather
-        # than skipped as already seen (the relay slot name must not be used).
+        # A full pull forgets the real peer, so the ops are re-read instead of
+        # being skipped as already seen. They must not be applied again: the
+        # versions this database reflected are kept, so the replay is stale and
+        # the row stays at the bundle's newest payload (F1).
         again = self.pull(self.conn_b, self.home_b, full=True)
-        self.assertEqual(again["applied"]["facts"], 1)
+        self.assertEqual(again["applied"], {})
+        self.assertEqual(again["op_count" if "op_count" in again else "ops"], again["ops"])
         self.assertEqual(len(memory.list_facts(self.conn_b)), 1)
 
     def test_delta_bundle_stays_under_five_percent_of_a_full_bundle(self):
@@ -189,6 +192,86 @@ class DeltaSyncTest(unittest.TestCase):
         self.assertEqual(data["tables"]["facts"]["ops"], 1)
         self.assertEqual(data["conflicts"], 0)
         self.assertEqual(data["applied_ops"], 0)
+
+    def test_pull_fails_closed_when_the_add_was_missed(self):
+        fact = memory.add_fact(self.conn_a, "person", "maya", "role", "co-founder")
+        self.push(self.conn_a, self.home_a)  # bundle 1 carries the add
+        memory.edit_fact(self.conn_a, fact["id"], value="cto")
+        self.push(self.conn_a, self.home_a)  # bundle 2 replaces it: update only
+        code, out, err = run_cli(
+            [
+                "--home", str(self.home_b),
+                "--db", str(self.home_b / "db.sqlite"),
+                "sync", "pull",
+                "--relay", self.server.url,
+                "--token", "relay-token",
+                "--passphrase", PASSPHRASE,
+                "--device", "device-a",
+            ]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn(fact["id"], err)
+        self.assertIn("dt sync push --full", err)
+        self.assertEqual(syncops.cursors(self.conn_b, "device-a"), {})
+
+    def test_peer_edit_after_a_hard_delete_is_a_recorded_conflict(self):
+        fact = memory.add_fact(self.conn_a, "person", "maya", "role", "co-founder")
+        self.push(self.conn_a, self.home_a)
+        self.pull(self.conn_b, self.home_b)
+        ctx = tools.ToolContext(conn=self.conn_a, home=self.home_a, run_id="r1")
+        tools.apply_undo(ctx, {"kind": "facts.delete", "ids": [fact["id"]]})
+        self.conn_a.commit()
+        memory.edit_fact(self.conn_b, fact["id"], value="from B")
+        self.push(self.conn_b, self.home_b)
+        counts = self.pull(self.conn_a, self.home_a)
+        self.assertEqual(counts["conflicts"], 1)
+        self.assertEqual(
+            self.conn_a.execute(
+                "SELECT COUNT(*) FROM facts WHERE id = ?", (fact["id"],)
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_cli_sync_status_reports_the_push_cursor(self):
+        memory.add_fact(self.conn_a, "person", "maya", "role", "co-founder")
+        self.push(self.conn_a, self.home_a)
+        code, out, _ = run_cli(
+            [
+                "--home", str(self.home_a),
+                "--db", str(self.home_a / "db.sqlite"),
+                "sync", "status", "--json",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["tables"]["facts"]["push_cursor"], 1)
+
+    def test_cli_pull_rejects_since(self):
+        # `--since` is a push option; pull applies the bundle the relay holds.
+        # Accepting it and ignoring it would silently do something else than
+        # asked (F5).
+        code, out, err = run_cli(
+            [
+                "--home",
+                str(self.home_b),
+                "--db",
+                str(self.home_b / "db.sqlite"),
+                "sync",
+                "pull",
+                "--relay",
+                self.server.url,
+                "--token",
+                "relay-token",
+                "--passphrase",
+                PASSPHRASE,
+                "--device",
+                "device-a",
+                "--since",
+                '{"facts": 1}',
+            ]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("not supported on pull", err)
+        self.assertEqual(out, "")
 
     def test_cli_push_and_pull_use_the_cursor(self):
         memory.add_fact(self.conn_a, "person", "maya", "role", "co-founder")

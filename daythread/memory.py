@@ -588,11 +588,15 @@ def _record_lifecycle(
     actor: str = "user",
     audit: bool = True,
 ) -> None:
+    # commit=False keeps the row write, the event, the history row and the sync
+    # op in one transaction: a lifecycle change that reaches the database
+    # without its op is invisible to every peer and never travels in a delta.
     event = append_event(
         conn,
         source=actor,
         kind=event_kind,
         payload={"fact_id": fact["id"]},
+        commit=False,
     )
     _append_history(conn, fact["id"], event["id"], action, before, fact)
     syncops.record_row(conn, "facts", fact["id"], "update")
@@ -617,7 +621,6 @@ def pin_fact(conn: sqlite3.Connection, fact_id: str, pinned: bool = True) -> Dic
         return fact
     before = fact
     conn.execute("UPDATE facts SET pinned = ? WHERE id = ?", (1 if pinned else 0, fact_id))
-    conn.commit()
     after = get_fact(conn, fact_id)
     _record_lifecycle(
         conn,
@@ -646,7 +649,6 @@ def set_decay_exempt(
     conn.execute(
         "UPDATE facts SET decay_exempt = ? WHERE id = ?", (1 if exempt else 0, fact_id)
     )
-    conn.commit()
     after = get_fact(conn, fact_id)
     _record_lifecycle(
         conn,
@@ -678,7 +680,6 @@ def set_importance(
         "UPDATE facts SET importance = ?, score = ? WHERE id = ?",
         (value, score, fact_id),
     )
-    conn.commit()
     after = get_fact(conn, fact_id)
     _record_lifecycle(
         conn,
@@ -702,7 +703,6 @@ def archive_fact(
         return fact
     before = fact
     conn.execute("UPDATE facts SET archived_at = ? WHERE id = ?", (utc_now(), fact_id))
-    conn.commit()
     after = get_fact(conn, fact_id)
     _record_lifecycle(
         conn,
@@ -734,7 +734,6 @@ def restore_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:
         """,
         (now, round(score, 6), fact_id),
     )
-    conn.commit()
     after = get_fact(conn, fact_id)
     _record_lifecycle(
         conn,
@@ -872,7 +871,6 @@ def archive_stale(
             held += 1
             continue
         conn.execute("UPDATE facts SET archived_at = ? WHERE id = ?", (stamp, fact["id"]))
-        conn.commit()
         after = get_fact(conn, fact["id"])
         _record_lifecycle(
             conn,
@@ -1601,6 +1599,7 @@ def resolve_conflict(
                     "UPDATE facts SET valid_to = ?, updated_at = ? WHERE id = ?",
                     (boundary, stamp, fact["id"]),
                 )
+                syncops.record_row(conn, "facts", fact["id"], "update", previous=before)
                 after = get_fact(conn, fact["id"])
                 _append_history(conn, fact["id"], event["id"], "resolve", before, after)
             resolution["valid_to"] = boundaries
@@ -1617,6 +1616,7 @@ def resolve_conflict(
                     "UPDATE facts SET superseded_by = ?, valid_to = ?, updated_at = ? WHERE id = ?",
                     (winner["id"], stamp, stamp, fact["id"]),
                 )
+                syncops.record_row(conn, "facts", fact["id"], "update", previous=before)
                 after = get_fact(conn, fact["id"])
                 _append_history(conn, fact["id"], event["id"], "resolve", before, after)
             resolution["superseded_ids"] = superseded

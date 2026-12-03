@@ -1777,6 +1777,7 @@ def _migrate_v25(conn: sqlite3.Connection) -> None:
             entity_table TEXT NOT NULL,
             entity_id    TEXT NOT NULL,
             last_version INTEGER NOT NULL DEFAULT 0,
+            payload_hash TEXT,
             PRIMARY KEY (entity_table, entity_id)
         );
         CREATE TABLE IF NOT EXISTS sync_applied (

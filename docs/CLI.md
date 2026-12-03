@@ -916,7 +916,7 @@ dt audit export --format jsonl --out audit.jsonl
 dt audit export --format jsonl --actor agent --since 2026-12-01T00:00:00Z
 ```
 
-`--since` and `--until` compare instants, not strings: `audit.ts` carries both
+`--since` (push only; `pull --since` exits non-zero with a repair hint) and `--until` compare instants, not strings: `audit.ts` carries both
 `+00:00` and `Z` spellings, so both sides are parsed before comparison and
 either spelling of the same instant selects the same rows.
 
