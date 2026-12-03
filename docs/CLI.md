@@ -366,7 +366,14 @@ left in the note. An AWS secret is recognised by its shape too: exactly 40
 characters of the AWS base64 alphabet, with or without `/` or `+`, unless the
 value is a 40-character hex hash (a git or sha1 id, which a note may carry).
 `--strict` therefore still succeeds for a vault that merely contains such a
-bullet.
+bullet. Every imported fact also gets an `import` row in the evidence graph that
+`dt fact why` reads: its source is `<vault>:<relative path>`, its snippet is the
+note line (a `health`/`secret` note stores `[redacted: sensitivity=…]` instead),
+and its metadata carries `path`, `line`, `vault` and `import_id`. A re-import of
+an unchanged line reuses the row; a moved or edited line adds one and re-points
+`primary_evidence_id`, keeping the older row linked as history. The 1k-note
+acceptance suite (`tests/test_import_bench.py`) pins dry-run < 2s, import < 10s,
+re-import < 2s, and zero duplicate facts.
 
 ## Plans, runs, approvals
 

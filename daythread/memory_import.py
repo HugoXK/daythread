@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
+from . import evidence as evidence_graph
 from . import memory, obs
 from .db import canonical, utc_now
 from .errors import ValidationError
@@ -239,6 +240,96 @@ def _evidence_hash(path: str, line: int, text: str) -> str:
     return hashlib.sha256(
         canonical({"path": path, "line": line, "text": text}).encode("utf-8")
     ).hexdigest()
+
+
+def _evidence_source(vault: Optional[str], relative: str) -> str:
+    """A vault name is part of the source identity.
+
+    Two vaults may hold the same relative path; their lines must never collapse
+    into one evidence row just because the file name matches.
+    """
+    return "{}:{}".format(vault, relative) if vault else relative
+
+
+def _import_snippet(candidate: Dict[str, Any]) -> str:
+    """The note line as quoted provenance, never a credential.
+
+    Imported secret-looking lines are already refused, so the only redaction
+    left is the frontmatter ``sensitivity`` marker: a ``health`` note must not
+    become readable just because it was imported instead of typed.
+    """
+    if candidate.get("sensitivity") in ("secret", "health"):
+        return "[redacted: sensitivity={}]".format(candidate["sensitivity"])
+    text = candidate.get("snippet")
+    if not text:
+        text = "{} = {}".format(candidate["predicate"], candidate["value"])
+    return evidence_graph.clip(_display_links(str(text)))
+
+
+def _sync_import_evidence(
+    conn: sqlite3.Connection,
+    fact_id: str,
+    candidate: Dict[str, Any],
+    taint: str,
+    run_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Attach a note line to the M05 evidence graph, idempotently (#76).
+
+    ``facts.metadata.evidence`` is the importer's own re-import index; the
+    graph is what ``dt fact why`` reads. Both carry the same ``path``/``line``.
+    A re-import of an unchanged line finds the existing row by source, content
+    hash and line and only re-points ``primary_evidence_id``; a changed line
+    adds one row and keeps the older row linked as history.
+    """
+    vault = candidate["metadata"].get("vault")
+    relative = candidate["path"]
+    line = int(candidate["line"])
+    source = _evidence_source(vault, relative)
+    body = _import_snippet(candidate)
+    digest = evidence_graph.content_hash(body, None)
+    row = None
+    for item in evidence_graph.for_fact(conn, fact_id):
+        metadata = item.get("metadata") or {}
+        if (
+            item.get("kind") == "import"
+            and item.get("source") == source
+            and item.get("content_hash") == digest
+            and metadata.get("path") == relative
+            and int(metadata.get("line") or -1) == line
+            and metadata.get("vault") == vault
+        ):
+            row = item
+            break
+    if row is None:
+        row = evidence_graph.add_evidence(
+            conn,
+            source=source,
+            kind="import",
+            snippet=body,
+            taint=taint,
+            metadata={
+                "vault": vault,
+                "path": relative,
+                "line": line,
+                "format": "markdown",
+                "import_id": run_id,
+            },
+            commit=False,
+        )
+        evidence_graph.link(conn, fact_id, row["id"], commit=False)
+    else:
+        current = conn.execute(
+            "SELECT primary_evidence_id FROM facts WHERE id = ?", (fact_id,)
+        ).fetchone()
+        if current is not None and current[0] == row["id"]:
+            # Re-import of an unchanged line: the graph already says this.
+            return row
+    conn.execute(
+        "UPDATE facts SET primary_evidence_id = ? WHERE id = ?",
+        (row["id"], fact_id),
+    )
+    conn.commit()
+    return row
 
 
 def _display_links(text: str) -> str:
@@ -475,6 +566,10 @@ def _parse_file(
                 ),
                 "path": relative,
                 "line": line_number,
+                # Kept out of ``metadata`` on purpose: this is the quoted
+                # source line for the evidence row, not a second copy of the
+                # note that would live on the fact forever.
+                "snippet": _display_links(raw_content),
             }
         )
     return candidates, link_targets, titles, secret_skips
@@ -836,6 +931,9 @@ def import_markdown(
                     taint=new_taint,
                     confirmed=False,
                 )
+                _sync_import_evidence(
+                    conn, updated["id"], candidate, new_taint, run_id
+                )
                 by_location[location_key] = updated
                 location = updated
             else:
@@ -883,6 +981,18 @@ def import_markdown(
             ):
                 counts["skipped"] += 1
                 items.append({**candidate, "status": "skipped"})
+                if not dry_run:
+                    # The metadata index already matched, but an import made
+                    # before the evidence graph existed has no row. Re-sync so
+                    # a re-import repairs provenance without duplicating it.
+                    _sync_import_evidence(
+                        conn,
+                        duplicate["id"],
+                        candidate,
+                        (duplicate.get("metadata") or {}).get("taint")
+                        or metadata["taint"],
+                        run_id,
+                    )
                 continue
             counts["updated"] += 1
             items.append({**candidate, "status": "updated"})
@@ -901,6 +1011,13 @@ def import_markdown(
                     metadata=updated_metadata,
                     taint=updated_metadata["taint"],
                     confirmed=False,
+                )
+                _sync_import_evidence(
+                    conn,
+                    duplicate["id"],
+                    candidate,
+                    updated_metadata["taint"],
+                    run_id,
                 )
                 duplicate["metadata"] = updated_metadata
             continue
@@ -944,6 +1061,9 @@ def import_markdown(
             tags=candidate["tags"],
             metadata=metadata,
             taint=metadata["taint"],
+        )
+        _sync_import_evidence(
+            conn, fact["id"], candidate, metadata["taint"], run_id
         )
         index[key] = fact
         by_predicate.setdefault(base_key, []).append(fact)
