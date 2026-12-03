@@ -88,12 +88,15 @@ rather than a silent downgrade:
   and listen, and UDP to an undeclared port is not blocked; if inbound
   exposure or UDP matters, that is a network-namespace concern and `64e`'s
   job, not a promise of this backend.
-- A `fs_write` root grants create, overwrite, truncate, remove and rename
-  *inside* that root, and nothing outside it. Renaming or linking a file
-  between two declared roots is refused even though both sides are in the
-  profile: `_FS_REFER` is not granted, so the kernel answers `EXDEV`. That is
-  deliberate — a refer right is what lets a move land outside the profile, and
-  `64e` can revisit it if a tool genuinely needs cross-root moves.
+- A `fs_write` root grants create, overwrite, truncate and remove *inside*
+  that root, and nothing outside it; it grants rename only **within a single
+  directory**. A rename that changes the parent directory needs `_FS_REFER`,
+  which no rule grants, so the kernel answers `EXDEV` — including a move
+  between two subdirectories of the *same* declared root. Linking is refused
+  the same way, and so is a move between two declared roots even though both
+  sides are in the profile. That is deliberate: a refer right is what lets a
+  move land outside the profile, and `64e` can revisit it if a tool genuinely
+  needs cross-directory moves.
 - Landlock network rules start at **ABI 4**. On ABI 1–3 (Ubuntu 22.04 ships
   5.15, which is ABI 1) a no-egress manifest cannot be enforced, so the
   backend **refuses every spawn** and `dt doctor` says so on that host instead

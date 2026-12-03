@@ -18,8 +18,10 @@
   environment for callers that inject secrets explicitly. A declared `fs_write`
   root now also grants `_FS_TRUNCATE` (Landlock ABI 3+), so overwriting or
   truncating an existing file inside the root works instead of failing with
-  `EACCES`; renames stay inside one root, because granting `_FS_REFER` would
-  let a move land outside the profile and is documented as a residual.
+  `EACCES`; rename stays inside a single directory, and a move that changes the
+  parent directory — between two declared roots or between two subdirectories
+  of one root — is refused `EXDEV`, because granting `_FS_REFER` would let a
+  move land outside the profile and is documented as a residual.
 - Incremental static type gate (#66): `make typecheck` and a `typecheck` CI job
   run a pinned mypy over the six core modules against `mypy-baseline.txt`, which
   fails on new as well as stale entries; the checker lives in the `dev` extra

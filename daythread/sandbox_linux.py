@@ -303,8 +303,10 @@ def _fs_write_mask(abi: int) -> int:
     granting it the kernel denies the call instead of letting it fall through.
     This backend refuses every spawn below ABI 4, so the bit is always defined
     when a rule is built; the guard keeps the rule EINVAL-free if that changes.
-    Renames stay inside one root on purpose: ``_FS_REFER`` is not granted, so
-    moving a file between two declared roots is denied (see SANDBOX.md).
+    Renames stay inside a single directory on purpose: ``_FS_REFER`` is not
+    granted, so any move that changes the parent directory is denied, whether
+    it crosses two declared roots or two subdirectories of the same root.
+    Same-directory renames still work (see SANDBOX.md).
     """
     mask = _FS_WRITE
     if abi >= 3:

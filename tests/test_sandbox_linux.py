@@ -160,17 +160,44 @@ class FilesystemConfinementTest(unittest.TestCase):
                 "try:\n"
                 "    os.rename({!r}, {!r})\n"
                 "except OSError as exc:\n"
-                "    sys.exit(0 if exc.errno in (errno.EXDEV, errno.EACCES, errno.EPERM) else 4)\n"
+                "    sys.exit(0 if exc.errno == errno.EXDEV else 4)\n"
                 "sys.exit(3)\n".format(
                     str(left / "keep.txt"), str(right / "keep.txt")
                 )
             )
             result = _run(code, _family_reads([left, right]), [left, right])
             # Landlock reports a denied _FS_REFER as EXDEV, so an allowed move
-            # (exit 3) is the only failure this asserts against.
+            # (exit 3) or any other errno is a failure of this contract.
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((left / "keep.txt").exists())
             self.assertFalse((right / "keep.txt").exists())
+
+    def test_rename_between_subdirectories_of_one_root_is_denied(self):
+        # Rename is directory-relative, not root-relative: without _FS_REFER a
+        # move between two directories is refused even when both sit under the
+        # same declared fs_write root. The doc sentence promises rename only
+        # inside one directory, so pin that here instead of leaving it implied.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            source = root / "sub1"
+            target = root / "sub2"
+            source.mkdir(parents=True)
+            target.mkdir()
+            (source / "keep.txt").write_text("keep")
+            code = (
+                "import errno,os,sys\n"
+                "try:\n"
+                "    os.rename({!r}, {!r})\n"
+                "except OSError as exc:\n"
+                "    sys.exit(0 if exc.errno == errno.EXDEV else 4)\n"
+                "sys.exit(3)\n".format(
+                    str(source / "keep.txt"), str(target / "keep.txt")
+                )
+            )
+            result = _run(code, _family_reads([root]), [root])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((source / "keep.txt").exists())
+            self.assertFalse((target / "keep.txt").exists())
 
     def test_missing_read_path_is_rejected_before_spawn(self):
         marker = Path(tempfile.mkdtemp()) / "spawned"
