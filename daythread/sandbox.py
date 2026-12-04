@@ -509,17 +509,21 @@ def docker_args(
         "--network",
         network,
         "--read-only",
-        "--tmpfs",
-        "/tmp",
-        "--entrypoint",
-        "",
     ]
+    # ``/tmp`` cannot be declared: ``resolve_paths`` refuses any path outside
+    # ``$HOME``/``$TMP``.  So the tmpfs is part of the legacy write surface
+    # only: an undeclared ``fs_write`` keeps today's writable ``/tmp``, while a
+    # declared write surface gets exactly the mounts it named (the same surface
+    # the landlock and seatbelt backends enforce) and nothing more.
+    if profile.fs_write == sandbox_profile.DEFAULT_FS_WRITE:
+        args += ["--tmpfs", "/tmp"]
+    args += ["--entrypoint", ""]
     for path in resolve_paths(profile.fs_read, home, temp, "fs_read"):
         args += ["-v", "{}:{}:ro".format(path, path)]
     writes = _fold_nested([
         path
         for path in resolve_paths(profile.fs_write, home, temp, "fs_write")
-        # Already the read-write tmpfs above; a second mount would shadow it.
+        # ``$HOME`` may itself be ``/tmp``; that mount would shadow the tmpfs.
         if str(path) != "/tmp"
     ])
     for path in writes:

@@ -41,8 +41,9 @@
   asserted on Linux CI, so their shape is reviewable without a Mac or a daemon.
   The seatbelt base moves from `(allow default)` to `(deny default)`: every
   capability is re-allowed by name (process, sysctl-read, the system read
-  allowlist plus `fs_read`), so a declaration this backend cannot express fails
-  closed here instead of being granted by a broad base. Docker's own mounts come
+  allowlist plus `fs_read` and the folded `fs_write` roots), so a declaration
+  this backend cannot express fails closed here instead of being granted by a
+  broad base. Docker's own mounts come
   from the profile (read-only for `fs_read`, read-write for `fs_write`, a nested
   grant mounted once) alongside the `--memory`/`--pids-limit`/`-e NAME` flags
   `#299` carries; a declared `max_cpu_seconds` stays refused because it is not a

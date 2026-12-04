@@ -91,15 +91,20 @@ run home writable, package tree read-only), so a declaration that narrows it —
 an empty `fs_write` (no writes), a grant of one subdirectory, or any `fs_read` —
 is refused by name before a child exists. `sandbox-exec` and `docker` enforce a
 narrowed declaration instead: the seatbelt policy is `(deny default)` over the
-system read allowlist ∪ `fs_read` and over `fs_write`, and Docker mounts
+system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable)
+and over `fs_write`, and Docker mounts
 `fs_read` read-only and `fs_write` read-write (a grant nested inside another,
 `$TMP` under the default `$HOME`, is mounted once as the parent). A path
 declared outside `$HOME`/`$TMP` is a `validation_error` on every backend, so a
 mistaken token cannot become a grant.
 
-A bare `fs_write=()` grants no home mount at all on Docker, so a step that
-tries to write fails with the platform's own error instead of a named refusal;
-that is the fail-closed direction, and the grant to add is a declared path.
+A bare `fs_write=()` grants no home mount at all on Docker, and no `/tmp`
+either: the writable `/tmp` tmpfs belongs to the undeclared (legacy) argv, and
+any declared `fs_write` replaces it with exactly the mounts it names — the same
+surface landlock and seatbelt enforce. A step that tries to write then fails
+with the platform's own error instead of a named refusal; that is the
+fail-closed direction, and the grant to add is a declared path. (`/tmp` itself
+cannot be declared: a path outside `$HOME`/`$TMP` is refused, per above.)
 
 On Docker, `max_memory_mb` and `max_processes` become `--memory {mb}m` and
 `--pids-limit`, `env_allow` becomes one `-e NAME` per name (never a value, which
@@ -117,7 +122,7 @@ environment.
 |---|---|---|---|---|---|---|
 | `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced** | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
 | `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
-| `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); the undeclared profile keeps the home mount | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
+| `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
 | `sandbox-exec` | macOS | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write` | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
 | Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
 

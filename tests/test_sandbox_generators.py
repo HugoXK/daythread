@@ -172,6 +172,28 @@ class GeneratorTest(unittest.TestCase):
         ]
         self.assertIn("{}:{}".format(self.step, self.step), mounts)
 
+    def test_docker_tmpfs_is_only_the_undeclared_argv(self):
+        """A declared write surface gets no ``/tmp`` that it did not ask for.
+
+        ``/tmp`` cannot itself be declared: ``resolve_paths`` refuses any path
+        outside ``$HOME``/``$TMP``.  So the writable ``/tmp`` tmpfs belongs to
+        the undeclared (legacy) argv only; a declared profile gets exactly the
+        mounts it named, which is what the landlock and seatbelt backends do.
+        """
+        self.assertIn("--tmpfs", self._docker(profile_undeclared()))
+        # A declared limit or network does not narrow the write surface, so
+        # the legacy ``/tmp`` stays; a declared ``fs_write`` replaces it.
+        self.assertIn("--tmpfs", self._docker(profile_empty_network()))
+        for profile in (
+            SandboxProfile(fs_write=()),
+            SandboxProfile(fs_write=("$HOME/out",)),
+            SandboxProfile(fs_read=("$HOME/read",), fs_write=("$HOME/write",)),
+        ):
+            args = self._docker(profile)
+            self.assertNotIn("--tmpfs", args, args)
+            # The read-only root stays: no write surface replaces the tmpfs.
+            self.assertIn("--read-only", args)
+
     def test_docker_network_matrix(self):
         undeclared = self._docker(profile_undeclared())
         self.assertEqual(undeclared[undeclared.index("--network") + 1], "bridge")
