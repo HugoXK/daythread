@@ -691,8 +691,11 @@ card's price. `egress_bytes` is the value a tool reports in its result as
 `data["bytes_out"]`, and otherwise the `TOOL_ESTIMATES` figure for the tool,
 recorded as an estimate rather than a measurement. `cost_ledger` is append-only
 and each row carries that `estimated` flag, so `dt budget show` reports both
-`measured` and `estimated` totals per dimension and an operator can tell what a
-tool actually sent from what the table guessed; caps still count both.
+`measured` and `estimated` totals per dimension -- the text table has
+`MEASURED` and `ESTIMATED` columns and `--json` has `measured`/`estimated`
+maps -- and an operator can tell what a tool actually sent from what the table
+guessed. The `day` scope splits its total over the same UTC window it sums, so
+`measured` plus `estimated` equals `used` there too, and caps still count both.
 `runs.budget_state` keeps a high-water mark of what the run has already spent,
 so resuming a run or truncating the ledger cannot reset its budget. Reaching a
 limit fails the run with `budget_exceeded:<dimension>`, writes an audited

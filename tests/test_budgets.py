@@ -571,6 +571,80 @@ class BudgetTest(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(rows, 1)
 
+    def test_the_day_split_sums_only_todays_rows(self):
+        # day.used is windowed to today, so day.measured/estimated must be too:
+        # otherwise the split sums rows from earlier days and, just after a UTC
+        # midnight, day.measured alone can exceed day.used (#294 review).
+        budgets.record_usage(
+            self.conn, None, None, "egress_bytes", 15_000_000, estimated=False
+        )
+        self.conn.execute(
+            "UPDATE cost_ledger SET created_at = '2000-01-01T00:00:00+00:00'"
+            " WHERE dimension = 'egress_bytes'"
+        )
+        self.conn.commit()
+        budgets.record_usage(
+            self.conn, None, None, "egress_bytes", 5_000_000, estimated=False
+        )
+        state = budgets.state(self.conn)
+        self.assertEqual(state["day"]["used"]["egress_bytes"], 5_000_000.0)
+        self.assertEqual(state["day"]["measured"]["egress_bytes"], 5_000_000.0)
+        self.assertEqual(state["day"]["estimated"]["egress_bytes"], 0.0)
+        self.assertEqual(
+            state["day"]["used"]["egress_bytes"],
+            state["day"]["measured"]["egress_bytes"]
+            + state["day"]["estimated"]["egress_bytes"],
+        )
+
+    def test_an_infinite_report_falls_back_to_the_estimate(self):
+        # inf passes a bare ">= 0" check and then fails the charge with a
+        # validation error; it has to be treated as "not reported" instead.
+        budgets.TOOL_ESTIMATES["test.infinite"] = {
+            "tool_calls": 1,
+            "egress_bytes": 1_000_000,
+            "seconds": 0.1,
+            "tokens": 0,
+        }
+
+        def report(ctx, args):
+            return ToolResult("sent", data={"bytes_out": float("inf")})
+
+        TOOLS["test.infinite"] = ToolSpec(
+            "test.infinite", "write", "reports infinity", report, "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.infinite", None)
+        self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.infinite", None)
+        run = self._plan({"id": "s1", "tool": "test.infinite", "args": {}})
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "completed", result["error"])
+        row = self.conn.execute(
+            "SELECT amount, estimated FROM cost_ledger"
+            " WHERE run_id = ? AND dimension = 'egress_bytes'",
+            (run["id"],),
+        ).fetchone()
+        self.assertEqual(row["amount"], 1_000_000.0)
+        self.assertEqual(row["estimated"], 1)
+
+    def test_the_text_table_shows_the_measured_estimate_split(self):
+        budgets.record_usage(
+            self.conn, None, None, "egress_bytes", 5000, estimated=False
+        )
+        budgets.record_usage(
+            self.conn, None, None, "egress_bytes", 1_000_000, estimated=True
+        )
+        code, out, err = run_cli(
+            ["--home", str(self.home), "budget", "show", "--day"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("MEASURED", out)
+        self.assertIn("ESTIMATED", out)
+        row = [
+            line for line in out.splitlines() if line.strip().startswith("egress_bytes")
+        ]
+        self.assertEqual(len(row), 1, out)
+        self.assertIn("5000", row[0])
+        self.assertIn("1e+06", row[0])
+
     # -- configuration ------------------------------------------------------
 
     def test_set_rejects_unknown_dimensions_and_negative_values(self):

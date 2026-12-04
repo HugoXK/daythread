@@ -2599,13 +2599,21 @@ def _budget(args: argparse.Namespace, conn) -> None:
         print("{} budget".format(scope))
         if block.get("id"):
             print("  run: {}".format(block["id"]))
-        print("  {:<14} {:>12} {:>12} {:>12}".format("DIMENSION", "LIMIT", "USED", "REMAINING"))
+        # MEASURED/ESTIMATED are the split budgets.state() reports (#279): a
+        # total is either a tool's own count or the worst-case table figure.
+        print(
+            "  {:<14} {:>12} {:>12} {:>12} {:>12} {:>12}".format(
+                "DIMENSION", "LIMIT", "USED", "MEASURED", "ESTIMATED", "REMAINING"
+            )
+        )
         for dimension, cap in block["limits"].items():
             print(
-                "  {:<14} {:>12} {:>12} {:>12}".format(
+                "  {:<14} {:>12} {:>12} {:>12} {:>12} {:>12}".format(
                     dimension,
                     "-" if cap is None else "{:.6g}".format(cap),
                     "{:.6g}".format(block["used"][dimension]),
+                    "{:.6g}".format(block["measured"][dimension]),
+                    "{:.6g}".format(block["estimated"][dimension]),
                     "-" if block["remaining"][dimension] is None
                     else "{:.6g}".format(block["remaining"][dimension]),
                 )

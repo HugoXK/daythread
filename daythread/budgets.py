@@ -378,21 +378,33 @@ def _ledger_totals(conn: sqlite3.Connection, run_id: Optional[str] = None) -> Di
 
 
 def _ledger_split(
-    conn: sqlite3.Connection, run_id: Optional[str] = None
+    conn: sqlite3.Connection,
+    run_id: Optional[str] = None,
+    since: Optional[str] = None,
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
     """The ledger's per-dimension totals split into measured and estimated.
 
     ``used``/``daily_totals`` deliberately sum both kinds, because a cap has to
     stop on what was spent whatever the bookkeeping; this split is only for
     reporting, so an operator can see how much of a total is a guess (#279).
+
+    ``since`` is the same window ``daily_totals`` uses. Passing it for the day
+    scope is what keeps ``measured + estimated == used``: without it the day
+    split summed every row ever written and could exceed ``day.used`` (#294).
     """
     sql = (
         "SELECT dimension, estimated, SUM(amount) AS total FROM cost_ledger"
     )
-    params: tuple = ()
+    clauses: List[str] = []
+    params: List[Any] = []
     if run_id is not None:
-        sql += " WHERE run_id = ?"
-        params = (run_id,)
+        clauses.append("run_id = ?")
+        params.append(run_id)
+    if since is not None:
+        clauses.append("created_at >= ?")
+        params.append(since)
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
     sql += " GROUP BY dimension, estimated"
     measured: Dict[str, float] = {}
     estimated: Dict[str, float] = {}
@@ -614,8 +626,10 @@ def state(conn: sqlite3.Connection, run_id: Optional[str] = None) -> Dict[str, A
         caps = limits["run"]
         payload["run"] = _scope_payload(spent, caps, measured, estimated)
         payload["run"]["id"] = run_id
-    spent_day = daily_totals(conn)
-    measured_day, estimated_day = _ledger_split(conn)
+    now = datetime.now(timezone.utc)
+    spent_day = daily_totals(conn, now=now)
+    # Same window as spent_day, so the split can never disagree with the total.
+    measured_day, estimated_day = _ledger_split(conn, since=_day_start(now))
     payload["day"] = _scope_payload(spent_day, limits["day"], measured_day, estimated_day)
     return payload
 

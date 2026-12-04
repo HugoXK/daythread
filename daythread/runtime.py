@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -1802,9 +1803,11 @@ def _measured_egress(data: Any) -> Optional[float]:
     """The byte count a tool reported for itself, or ``None`` if it did not.
 
     ``data["bytes_out"]`` is the only channel a tool has into the egress
-    dimension (#279). Anything that is not a non-negative number is treated as
-    "not reported" so the ledger falls back to the worst-case table instead of
-    trusting a malformed figure.
+    dimension (#279). Anything that is not a finite, non-negative number is
+    treated as "not reported" so the ledger falls back to the worst-case table
+    instead of trusting a malformed figure. ``math.isfinite`` is part of that
+    guard: ``inf`` would pass ``>= 0`` and then fail the charge with a
+    validation error instead of falling back (#294).
     """
     if not isinstance(data, dict):
         return None
@@ -1812,7 +1815,7 @@ def _measured_egress(data: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     amount = float(value)
-    if not amount >= 0:
+    if not math.isfinite(amount) or amount < 0:
         return None
     return amount
 
