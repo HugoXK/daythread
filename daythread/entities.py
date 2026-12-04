@@ -237,12 +237,16 @@ def resolve_alias(
     """Return the canonical entity for ``alias``, or ``None`` when unmapped.
 
     A row whose entity is gone is corruption, not a miss: it raises instead of
-    pretending the alias is unknown. An alias that points at a *merged* entity
+    pretending the alias is unknown. An alias that points to a *merged* entity
     resolves to the canonical one, with ``requested_entity_id`` recording where
-    the spelling actually pointed. A stored spelling that is not its own
-    normalized form means something wrote ``entity_aliases`` directly instead of
-    calling :func:`add_alias`; that also raises, because a silently unmatchable
-    row is a lost fact waiting to happen.
+    the spelling actually pointed.
+
+    The lookup is by the *normalized* spelling (``WHERE a.alias = ?``), so any
+    row it returns already has that normalized form and the equality check below
+    is defensive, not a detector: it cannot fire on a row this query could
+    return. A stored spelling that is not its own normalized form — a writer that
+    bypassed :func:`add_alias` — is invisible to lookups instead, and
+    :func:`audit_aliases` (run by ``dt doctor``) is what reports those rows.
     """
     normalized = normalize_alias(alias)
     row = conn.execute(
@@ -266,6 +270,8 @@ def resolve_alias(
                 normalized, data["alias_entity_id"]
             )
         )
+    # Defensive only: the row was looked up by the normalized spelling above, so
+    # this cannot fire. `audit_aliases` is the detector for unnormalized rows.
     if data["alias"] != normalized:
         raise ValueError(
             "stored alias {!r} is not normalized ({!r}); write aliases through "

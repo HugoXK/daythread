@@ -186,6 +186,8 @@ def restore_payload(
         if table == "mcp_servers":
             rows = [_restore_env(row) for row in rows]
         counts[table] = _insert_rows(conn, table, rows, statement)
+        if table == "entities" and counts[table]:
+            _backfill_entity_name_keys(conn, rows)
     conn.commit()
     obs.audit(conn, "backup.restored", actor="user", target=data.get("created_at"), detail=counts)
     return counts
@@ -204,6 +206,56 @@ def verify_backup(
         "counts": data.get("counts", {}),
         "encrypted": passphrase is not None,
     }
+
+
+def _backfill_entity_name_keys(
+    conn: sqlite3.Connection, rows: List[Dict[str, Any]]
+) -> None:
+    """Fill ``entities.name_key`` for restored rows a pre-v24 payload left NULL.
+
+    Migration v24 added the canonical lookup key (``entities.normalize_alias``
+    over ``canonical_name``) and backfilled the rows that existed when it ran.
+    A payload written before v24 has no ``name_key`` column at all, so
+    :func:`_insert_rows` filters it out and the restored rows come back with
+    ``NULL``. The key never gets a second chance: v24 already applied, and the
+    version check accepts older payloads by design. The write-time resolver
+    matches on ``(type, name_key)``, so a NULL key can never hit and the next
+    write creates a second entity for the same thing.
+
+    The repair lives here rather than in a v26 data migration because the rows
+    are the ones this restore is writing: it touches only ids named in the
+    payload, only where the key is still NULL, so it is idempotent and it cannot
+    rewrite a row an operator already repaired. A payload that carries the
+    column (v24 and later) is left exactly as it was.
+    """
+    from . import entities
+
+    ids = [
+        row.get("id")
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row.get("id")
+    ]
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        pending = conn.execute(
+            """
+            SELECT id, canonical_name FROM entities
+            WHERE id IN ({}) AND name_key IS NULL
+            """.format(marks),
+            chunk,
+        ).fetchall()
+        for row in pending:
+            try:
+                key = entities.normalize_alias(row["canonical_name"])
+            except ValueError:
+                # A name made only of invisible characters has no lookup key;
+                # keep the row readable, exactly as migration 24 does.
+                key = str(row["canonical_name"]).casefold()
+            conn.execute(
+                "UPDATE entities SET name_key = ? WHERE id = ? AND name_key IS NULL",
+                (key, row["id"]),
+            )
 
 
 def _insert_rows(
