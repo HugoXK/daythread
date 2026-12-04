@@ -9,6 +9,12 @@ card, and pins that a second import adds no fact and no duplicate.
 Bounds are generous on purpose: they are acceptance ceilings from the card, not
 a benchmark of this host, so the suite stays honest on a slow CI runner without
 weakening the contract.
+
+The import leg is also checked against the dry run measured in the same process
+(#285): a loaded runner slows both legs, so a wall-clock-only assertion failed
+on runner load while the code was unchanged (15.4 s observed against the old
+10 s bound).  The relative bound keeps the regression signal -- an import that
+grows slower than the dry run still fails -- without pinning runner speed.
 """
 
 import tempfile
@@ -21,7 +27,11 @@ from daythread.db import connect, init_db
 
 NOTES = 1000
 DRY_RUN_SECONDS = 2.0
-IMPORT_SECONDS = 10.0
+IMPORT_SECONDS = 30.0
+# The import leg costs roughly 30x the dry run on a quiet host (the dry run
+# writes nothing); 80x leaves room for runner load while still catching an
+# import that regressed against the dry run.
+IMPORT_DRY_RUN_RATIO = 80
 REIMPORT_SECONDS = 2.0
 
 
@@ -67,6 +77,13 @@ class ImportBenchTest(unittest.TestCase):
             import_seconds,
             IMPORT_SECONDS,
             "import took {:.3f}s for {} notes".format(import_seconds, NOTES),
+        )
+        self.assertLessEqual(
+            import_seconds,
+            max(dry_seconds, 0.001) * IMPORT_DRY_RUN_RATIO,
+            "import took {:.3f}s against a {:.3f}s dry run for {} notes".format(
+                import_seconds, dry_seconds, NOTES
+            ),
         )
 
         reimport_seconds, second = self._timed()
