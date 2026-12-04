@@ -1,8 +1,8 @@
 """The run path uses the declared profile (#299).
 
-Nothing here needs a Mac or a Docker daemon: the argv the run path would spawn
-is asserted directly, and the one test needing a kernel feature (landlock)
-skips with a reason rather than mocking it.
+Everything here runs without a Mac or a Docker daemon: the argv the run path
+would spawn is asserted directly, and the one test that needs a kernel feature
+(the landlock backend) skips with a reason rather than mocking it.
 """
 
 import json
@@ -63,13 +63,17 @@ class SandboxWiringTest(unittest.TestCase):
         docker = list(self._plan("docker").argv)
         expected = [
             "/usr/bin/docker", "run", "--rm",
-            "--security-opt", "no-new-privileges", "--network", "bridge",
+            "--security-opt", "no-new-privileges",
+            "--network", "bridge",
             "--read-only", "--tmpfs", "/tmp", "--entrypoint", "",
             "-v", "{}:{}".format(self.home, self.home),
             "-v", "{}:{}:ro".format(PACKAGE_ROOT, PACKAGE_ROOT),
-            "-w", PACKAGE_ROOT, "-e", "DAYTHREAD_HOME={}".format(self.home),
-            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONPATH={}".format(PACKAGE_ROOT),
-            "-e", "HOME={}".format(self.home), "-e", "USER=daythread",
+            "-w", PACKAGE_ROOT,
+            "-e", "DAYTHREAD_HOME={}".format(self.home),
+            "-e", "PYTHONDONTWRITEBYTECODE=1",
+            "-e", "PYTHONPATH={}".format(PACKAGE_ROOT),
+            "-e", "HOME={}".format(self.home),
+            "-e", "USER=daythread",
             "daythread:latest", "echo", "hi",
         ]
         if hasattr(os, "getuid"):
@@ -87,10 +91,20 @@ class SandboxWiringTest(unittest.TestCase):
         seatbelt = list(self._plan("sandbox-exec").argv)
         policy = seatbelt[2]
         self.assertEqual(seatbelt[1], "-p")
-        # Undeclared keeps today's allow-by-default base and its egress; only a
-        # declared profile may narrow it, and this slice adds no new base.
-        self.assertIn("(allow default)", policy)
+        # Today's undeclared command has egress; the rewrite keeps that
+        # decision and states it explicitly under the new deny-by-default base.
         self.assertNotIn("(deny network*)", policy)
+        self.assertIn("(allow network-outbound)", policy)
+
+    def test_wrap_still_returns_the_plan_argv(self):
+        set_setting(self.conn, "sandbox.backend", "bwrap")
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/bwrap"):
+            self.assertEqual(
+                sandbox.wrap(["echo", "hi"], self.conn, self.home),
+                ["/usr/bin/bwrap", "--die-with-parent", "--ro-bind", "/", "/",
+                 "--bind", str(self.home), str(self.home), "--dev", "/dev",
+                 "--proc", "/proc", "--tmpfs", "/tmp", "echo", "hi"],
+            )
 
     def test_declared_empty_hosts_denies_egress(self):
         declared = SandboxProfile(network_hosts=())
@@ -99,7 +113,7 @@ class SandboxWiringTest(unittest.TestCase):
         bwrap = list(self._plan("bwrap", profile=declared).argv)
         self.assertIn("--unshare-net", bwrap)
         seatbelt = self._plan("sandbox-exec", profile=declared).argv[2]
-        self.assertIn("(deny network*)", seatbelt)
+        self.assertNotIn("(allow network-outbound)", seatbelt)
         spec = json.loads(self._plan("landlock", profile=declared).argv[4])
         self.assertEqual(spec["ports"], [])
 
@@ -109,7 +123,7 @@ class SandboxWiringTest(unittest.TestCase):
         docker = list(self._plan("docker", profile=hosts, allow_network=False).argv)
         self.assertEqual(docker[docker.index("--network") + 1], "none")
         seatbelt = self._plan("sandbox-exec", profile=hosts, allow_network=False).argv[2]
-        self.assertIn("(deny network*)", seatbelt)
+        self.assertNotIn("(allow network-outbound)", seatbelt)
         spec = json.loads(
             self._plan("landlock", profile=hosts, allow_network=False).argv[4])
         self.assertEqual(spec["ports"], [])
@@ -168,42 +182,38 @@ class SandboxWiringTest(unittest.TestCase):
             SandboxProfile.from_dict({"network_hosts": ["*"]})
 
     def test_env_is_base_names_plus_env_allow_only(self):
-        # Docker refuses ``env_allow`` by name (see below), so the allow-list
-        # surface is asserted on the backend that really carries it.
         profile = SandboxProfile(env_allow=("DT_TOKEN",))
         with mock.patch.dict(os.environ, {"DT_TOKEN": "s3cret", "DT_CANARY": "no"}, clear=False):
             plan = self._plan("sandbox-exec", profile=profile)
+            docker = self._plan("docker", profile=profile)
         env = plan.environment()
         self.assertEqual(env["HOME"], str(self.home))
         self.assertEqual(env["DT_TOKEN"], "s3cret")
         self.assertNotIn("DT_CANARY", env)
         self.assertIn("PATH", env)
+        # Docker gets the value through the plan's child environment and the
+        # container only ever sees the name (``-e DT_TOKEN``), never the value.
+        self.assertIn("DT_TOKEN", docker.argv)
+        self.assertFalse([item for item in docker.argv
+                          if item.startswith("DT_TOKEN=")])
         # The legacy backend keeps inheriting the parent environment.
         self.assertIsNone(self._plan("none").env)
 
-    def test_docker_refuses_every_declaration_it_would_not_enforce(self):
-        # #300 owns the Docker flags, so this slice refuses each declaration by
-        # name instead of spawning a step with a limit or an ``-e`` it drops.
-        cases = {
-            "max_memory_mb": SandboxProfile(max_memory_mb=256),
-            "max_cpu_seconds": SandboxProfile(max_cpu_seconds=30),
-            "max_processes": SandboxProfile(max_processes=16),
-            "env_allow": SandboxProfile(env_allow=("DT_TOKEN",)),
-        }
-        for field, profile in cases.items():
-            with self.subTest(field=field):
-                self.assertEqual(sandbox.enforceability(profile, "docker"),
-                                 "docker cannot enforce {}".format(field))
-                with self.assertRaises(SandboxUnsupported) as caught:
-                    self._plan("docker", profile=profile)
-                self.assertIn(field, str(caught.exception))
-                self.assertIn("refused", str(caught.exception))
-        # The undeclared profile still runs, and its argv carries no limits.
-        docker = list(self._plan("docker").argv)
-        for flag in ("--memory", "--pids-limit", "--cpus"):
-            self.assertNotIn(flag, docker)
-        self.assertFalse([item for item in docker
-                          if item.startswith("DT_TOKEN")])
+    def test_docker_emits_the_declared_limits_and_env_names(self):
+        # #300: the declarations #299 refused on Docker are now real flags, so
+        # a profile that asks for 256MB/16 procs/one name gets exactly that.
+        profile = SandboxProfile(max_memory_mb=256, max_processes=16,
+                                 env_allow=("DT_TOKEN",))
+        docker = list(self._plan("docker", profile=profile).argv)
+        self.assertEqual(docker[docker.index("--memory") + 1], "256m")
+        self.assertEqual(docker[docker.index("--pids-limit") + 1], "16")
+        self.assertEqual(docker[docker.index("--env") + 1], "DT_TOKEN")
+        self.assertFalse([item for item in docker if item.startswith("DT_TOKEN=")])
+        self.assertNotIn("--cpus", docker)
+        # The undeclared profile still carries none of them.
+        plain = list(self._plan("docker").argv)
+        for flag in ("--memory", "--pids-limit", "--cpus", "--env"):
+            self.assertNotIn(flag, plain)
 
     def test_docker_refuses_the_limit_it_cannot_express(self):
         profile = SandboxProfile(max_cpu_seconds=30)
@@ -213,14 +223,16 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIn("max_cpu_seconds", sandbox.enforceability(profile, "docker"))
 
     def test_docker_client_keeps_its_daemon_connection(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
         with mock.patch.dict(os.environ, {"DOCKER_HOST": "unix:///run/d.sock",
                                           "DOCKER_CONFIG": "/run/docker-cfg",
                                           "DOCKER_CERT_PATH": "/run/docker-cert",
                                           "DOCKER_TLS_VERIFY": "1",
                                           "XDG_RUNTIME_DIR": "/run/user/1000",
+                                          "DT_TOKEN": "s3cret",
                                           "DT_CANARY": "no"}):
-            docker = self._plan("docker")
-            direct = self._plan("sandbox-exec")
+            docker = self._plan("docker", profile=profile)
+            direct = self._plan("sandbox-exec", profile=profile)
         env = docker.environment()
         for name in sandbox._DOCKER_CLIENT_ENV:
             self.assertIn(name, env)
@@ -228,6 +240,7 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertNotIn("DT_CANARY", env)
         # The container env is the argv's -e set; the client keeps only its
         # own daemon connection, so a direct-spawn backend gets neither.
+        self.assertIn("DT_TOKEN", docker.argv)
         self.assertNotIn("DOCKER_HOST", docker.argv)
         self.assertNotIn("DOCKER_HOST", direct.environment())
 
@@ -283,7 +296,9 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIsNone(sandbox.enforceability(DEFAULT_PROFILE, "docker"))
         self.assertIn("host allowlist", sandbox.enforceability(hosts, "docker"))
         self.assertIn("max_memory_mb", sandbox.enforceability(limits, "bwrap"))
-        self.assertIn("max_memory_mb", sandbox.enforceability(limits, "docker"))
+        self.assertIn("max_cpu_seconds", sandbox.enforceability(
+            SandboxProfile(max_cpu_seconds=5), "docker"))
+        self.assertIsNone(sandbox.enforceability(limits, "docker"))
         self.assertIn("unknown sandbox backend",
                       sandbox.enforceability(DEFAULT_PROFILE, "bogus"))
         self.assertIsNone(sandbox.enforceability(hosts, "none"))
@@ -306,11 +321,12 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("ran", completed.stdout)
         self.assertEqual(target.read_text(), "inside")
-        # A read outside the allowlist proves the ruleset reached the child:
-        # the same command reads this file fine without confinement.
-        probe = [sys.executable, "-c", "print(open('/etc/passwd').read())"]
+        # A read outside the allowlist is what proves the ruleset reached the
+        # child: the same command reads this file fine without confinement.
         denied = subprocess.run(
-            list(sandbox.wrap_plan(probe, self.conn, self.home).argv),
+            list(sandbox.wrap_plan(
+                [sys.executable, "-c", "print(open('/etc/passwd').read())"],
+                self.conn, self.home).argv),
             capture_output=True, text=True, timeout=120, cwd=PACKAGE_ROOT,
             env=plan.environment())
         self.assertNotEqual(denied.returncode, 0)

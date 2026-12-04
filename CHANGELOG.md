@@ -11,10 +11,22 @@
   fork and exec, with no network ruleset undeclared and a deny-all one for `[]`.
   The child environment is `PATH`/`HOME`/`LANG` plus `env_allow`, and each step
   gets its own temp directory (`$HOME/tmp/steps/<step>`) as `TMPDIR` and `$TMP`
-  instead of inheriting one from the environment. Docker still refuses every
-  declared limit and `env_allow` by name (#300 owns `--memory`/`--pids-limit`);
-  its client keeps `DOCKER_HOST` and friends, the container gets none of them. `dt doctor` prints one `sandbox_tool:` line per declared
-  profile, and `effective_sandbox.network_hosts` records `null` rather than a count.
+  instead of inheriting one from the environment. Docker's client keeps
+  `DOCKER_HOST` and friends while the container gets none of them; the
+  declarations it used to refuse become real flags in #300 below. `dt doctor`
+  prints one `sandbox_tool:` line per declared profile, and
+  `effective_sandbox.network_hosts` records `null` rather than a count.
+
+- The seatbelt and Docker backends are generated from the same profile (#300):
+  `sandbox.seatbelt_profile()` and `sandbox.docker_args()` are pure functions
+  asserted on Linux CI, so their shape is reviewable without a Mac or a daemon.
+  The seatbelt base moves from `(allow default)` to `(deny default)`: every
+  capability is re-allowed by name (process, sysctl-read, the system read
+  allowlist plus `fs_read`), so a declaration this backend cannot express fails
+  closed here instead of being granted by a broad base. Docker gains the
+  declared read-only/read-write mounts, `--memory` and `--pids-limit`, and an
+  `--env NAME` pass-through for `env_allow` (names only, never values); a
+  declared `max_cpu_seconds` is refused because it is not a `--cpus` cap.
 
 - External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per
   (run, step, adapter) for connector and MCP calls and for external-facing

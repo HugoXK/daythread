@@ -7,8 +7,8 @@ seatbelt on macOS, Job Objects on Windows, bwrap as a configured fallback).
 
 Status: **the run path consumes the profile** (slices `64a`-`64e` of `#64`).
 `dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock>` selects
-the backend; the precedence rule below is resolved before a child exists, and a
-declaration the backend cannot express refuses the run.
+the backend; the generators and the precedence rule below are enforced before a
+child exists, and a declaration the backend cannot express refuses the run.
 
 ## Shape
 
@@ -54,7 +54,7 @@ profile can narrow it, never widen it.
 |---|---|---|
 | `False` | any | **deny** — the legacy floor wins; no refusal, the declaration is simply unused |
 | `True` | undeclared (`null`/absent) | **today's command, byte for byte**: Docker `--network {sandbox.docker_network or bridge}`, no network rule under seatbelt, no landlock network filter |
-| `True` | `[]` declared | **no egress**: Docker `--network none`, seatbelt gains `(deny network*)`, landlock network ruleset with no allowed port |
+| `True` | `[]` declared | **no egress**: Docker `--network none`, seatbelt keeps `(deny default)` without `network-outbound`, landlock network ruleset with no allowed port |
 | `True` | non-empty declared | **refused before spawn** (`sandbox_unsupported`): no backend here can pin a destination, and bridge/broad egress would widen the declaration |
 
 `DEFAULT_PROFILE` therefore declares nothing, so every tool that exists today
@@ -85,18 +85,36 @@ means no egress; nothing is inferred.
 | Windows | Job Object limits, AppContainer/restricted token where available | `64d` |
 | Docker | read-only mounts + network policy; never `--privileged`, never the Docker socket | `64e` |
 
-Every backend reads the same resolved profile and refuses what it cannot
-express before the spawn. On `sandbox-exec` and `docker` the file surface is
-still the legacy one (home writable, package read-only), which is narrower than
-a declaration, never wider; a path declared outside `$HOME`/`$TMP` is a
+The seatbelt and Docker outputs are two pure generators (`seatbelt_profile`,
+`docker_args`) asserted on Linux CI, so their shape is reviewable without a Mac
+or a daemon. What each backend can express:
+
+| declared | `sandbox-exec` | `docker` | `bwrap` | `landlock` |
+|---|---|---|---|---|
+| `fs_read` | system allowlist ∪ declaration | read-only bind mounts | whole root read-only | system allowlist ∪ declaration |
+| `fs_write` | declaration only | read-write bind mounts | `$HOME` bind | declaration only |
+| `network_hosts` | tri-state (above) | tri-state (above) | namespace only (`--unshare-net` for a declared no-egress) | TCP ports only |
+| `env_allow` | caller's env scrub | `--env NAME` pass-through | **refused** | caller's env scrub |
+| `max_memory_mb` | **refused** | `--memory` | **refused** | **refused** |
+| `max_processes` | **refused** | `--pids-limit` | **refused** | **refused** |
+| `max_cpu_seconds` | **refused** | **refused** | **refused** | **refused** |
+
+`refused` is `sandbox_unsupported` raised before the spawn; it is never a
+silent drop and never a reason to run the step unwrapped. The seatbelt rewrite
+also narrows reads: `(allow default)` is gone, reads are the system allowlist
+plus `fs_read`, and `network-outbound` is re-allowed only for the undeclared
+case that keeps today's behaviour. A path declared outside `$HOME`/`$TMP` is a
 `validation_error` on every backend, so a mistaken token cannot become a grant.
 
-On Docker the two resource limits are not applied yet: `max_memory_mb`,
-`max_cpu_seconds`, `max_processes` and `env_allow` refuse the run by name, like
-`bwrap`, so a declared limit is never silently dropped (#300 owns the flags).
-The docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
-`DOCKER_TLS_VERIFY` and `XDG_RUNTIME_DIR` so a rootless or remote daemon can
-start; the container is given none of the client's environment.
+On Docker, `max_memory_mb` and `max_processes` become `--memory {mb}m` and
+`--pids-limit`, `env_allow` becomes one `--env NAME` per name (never a value,
+which the container reads from the plan's child environment), and a declared
+`max_cpu_seconds` refuses the run because a CPU-time cap is not `--cpus`. A
+write grant nested inside another one (`$TMP` under the default `$HOME`) is
+mounted once, as the parent, rather than twice. The docker *client* keeps
+`DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY` and
+`XDG_RUNTIME_DIR` so a rootless or remote daemon can start; the container is
+given none of the client's environment.
 
 ## Supported dimensions per backend
 
