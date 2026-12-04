@@ -219,5 +219,24 @@ class ChangelogTest(unittest.TestCase):
         self.assertIn("dt net", unreleased)
 
 
+class ConnectorSyncDocsTest(unittest.TestCase):
+    """#296: the connector sync state and `cap_hit` are in the CLI reference."""
+
+    def _connector_section(self):
+        text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+        return text.split("## Connectors and skills", 1)[1].split("\n## ", 1)[0]
+
+    def test_connector_section_documents_the_task_sync_state(self):
+        section = self._connector_section()
+        for token in ("task_sync_token", "task_sync_page", "task_sync_floor"):
+            self.assertIn(token, section)
+
+    def test_connector_section_defines_cap_hit(self):
+        self.assertIn("cap_hit", self._connector_section())
+
+    def test_connector_section_says_reset_clears_the_whole_sync_state(self):
+        self.assertIn("clears the whole stored sync state", self._connector_section())
+
+
 if __name__ == "__main__":
     unittest.main()
