@@ -17,6 +17,14 @@
   gets none of them. `dt doctor` prints one `sandbox_tool:` line per declared
   profile, and `effective_sandbox.network_hosts` records `null` rather than a count.
 
+- External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per
+  (run, step, adapter) for connector and MCP calls and for external-facing
+  file/SQLite steps. The `model` and `clock` adapters are declared for the replay
+  modes in #249/#250; no runtime tool routes to them yet, so this slice writes no
+  model or clock row. A retry upserts instead of adding a row, a response that still
+  looks like a credential after key-based redaction is refused as `recording_error`
+  and the step carries the marker instead of aborting the run, and recordings stay
+  out of sync and of the default export.
 - A restore of a pre-v24 payload backfills `entities.name_key` (#292): the key is
   computed exactly as the v24 migration computes it (`normalize_alias` on the
   canonical name, same fallback for an invisible-only name), inside the restore's
