@@ -5,21 +5,90 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  # One publish per tag: a second dispatch queues behind the first instead of
+  # cancelling it, so no run can leave a half-written Release behind.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.11"
+
+      - name: Validate the release ref
+        # A typo tag must fail here, before any Release object exists.
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            *)
+              echo "::error::release runs on a v* tag, not $GITHUB_REF"
+              exit 1
+              ;;
+          esac
+          version="${GITHUB_REF_NAME#v}"
+          python3 - "$version" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          want = sys.argv[1]
+
+
+          def first(pattern, path):
+              match = re.search(pattern, pathlib.Path(path).read_text(encoding="utf-8"), re.M)
+              if not match:
+                  sys.exit("no version line in " + path)
+              return match.group(1)
+
+
+          for path, pattern in (
+              ("pyproject.toml", r'^version\s*=\s*"([^"]+)"'),
+              ("daythread/__init__.py", r'^__version__\s*=\s*"([^"]+)"'),
+          ):
+              found = first(pattern, path)
+              if found != want:
+                  sys.exit("::error::%s says %s, the tag says %s" % (path, found, want))
+          PY
+
+      - name: Check for an existing Release
+        # A re-run on a tag that already has a Release must be a no-op that
+        # exits 0, not a duplicate and not a red build.
+        id: release_state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $GITHUB_REF_NAME already exists; this run publishes nothing."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install
+        if: steps.release_state.outputs.exists != 'true'
         run: python -m pip install -e ".[crypto,dev]"
+
       - name: Lint
+        if: steps.release_state.outputs.exists != 'true'
         run: python -m ruff check daythread tests scripts .github/scripts
+
       - name: Tests
+        if: steps.release_state.outputs.exists != 'true'
         run: python -m unittest discover -s tests -v
+
       - name: Build and sign
+        if: steps.release_state.outputs.exists != 'true'
         env:
           DAYTHREAD_SIGNING_KEY: ${{ secrets.DAYTHREAD_SIGNING_KEY }}
         run: |
@@ -30,7 +99,17 @@ jobs:
           else
             python scripts/release.py --build
           fi
-      - uses: actions/upload-artifact@v4
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: steps.release_state.outputs.exists != 'true'
         with:
           name: daythread-dist
           path: dist
+
+      - name: Publish the GitHub Release
+        if: steps.release_state.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes dist/*

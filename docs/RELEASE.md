@@ -59,6 +59,12 @@ target triple. The app still honors `DAYTHREAD_BIN` for development.
 
 ## CI
 
-`.github/workflows/release.yml` builds, tests, packages, and uploads `dist/` on
-tags. Set the `DAYTHREAD_SIGNING_KEY` secret to a base64-encoded `release.pem`
-to enable Ed25519 signing and attestation in CI.
+`.github/workflows/release.yml` builds, tests, packages, uploads `dist/`, and
+publishes the GitHub Release for the dispatched tag
+(`gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes dist/*`).
+A ref that is not a `v*` tag, or a tree whose `pyproject.toml` /
+`daythread/__init__.py` version disagrees with the tag, fails before any Release
+exists; a re-run on a tag that already has a Release exits 0 and publishes
+nothing, so the weekly planner always sees a published tag. Set the
+`DAYTHREAD_SIGNING_KEY` secret to a base64-encoded `release.pem` to enable
+Ed25519 signing and attestation in CI.
