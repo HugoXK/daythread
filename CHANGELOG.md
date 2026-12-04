@@ -11,10 +11,9 @@
   fork and exec, with no network ruleset undeclared and a deny-all one for `[]`.
   The child environment is `PATH`/`HOME`/`LANG` plus `env_allow`, and each step
   gets its own temp directory (`$HOME/tmp/steps/<step>`) as `TMPDIR` and `$TMP`
-  instead of inheriting one from the environment. Docker emits `--memory`,
-  `--pids-limit` and one `-e NAME` per allow-listed name, and refuses a declared
-  `max_cpu_seconds`; its client keeps `DOCKER_HOST` and friends, the container
-  gets none of them. `dt doctor` prints one `sandbox_tool:` line per declared
+  instead of inheriting one from the environment. Docker still refuses every
+  declared limit and `env_allow` by name (#300 owns `--memory`/`--pids-limit`);
+  its client keeps `DOCKER_HOST` and friends, the container gets none of them. `dt doctor` prints one `sandbox_tool:` line per declared
   profile, and `effective_sandbox.network_hosts` records `null` rather than a count.
 
 - External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per

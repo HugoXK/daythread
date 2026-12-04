@@ -91,11 +91,10 @@ still the legacy one (home writable, package read-only), which is narrower than
 a declaration, never wider; a path declared outside `$HOME`/`$TMP` is a
 `validation_error` on every backend, so a mistaken token cannot become a grant.
 
-On Docker, `max_memory_mb` and `max_processes` become `--memory {mb}m` and
-`--pids-limit`, `env_allow` becomes one `-e NAME` per name (never a value, which
-the container reads from the plan's child environment), and a declared
-`max_cpu_seconds` refuses the run because a CPU-time cap is not `--cpus`. The
-docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
+On Docker the two resource limits are not applied yet: `max_memory_mb`,
+`max_cpu_seconds`, `max_processes` and `env_allow` refuse the run by name, like
+`bwrap`, so a declared limit is never silently dropped (#300 owns the flags).
+The docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
 `DOCKER_TLS_VERIFY` and `XDG_RUNTIME_DIR` so a rootless or remote daemon can
 start; the container is given none of the client's environment.
 

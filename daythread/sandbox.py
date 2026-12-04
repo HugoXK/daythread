@@ -130,13 +130,13 @@ def enforceability(
     limits = declared_limits(profile)
     if name in ("sandbox-exec", "landlock") and limits:
         return "{} cannot enforce {}".format(name, ", ".join(limits))
-    if name == "docker" and "max_cpu_seconds" in limits:
-        # The other two limits map to ``--memory``/``--pids-limit``.
-        return "docker cannot enforce max_cpu_seconds"
-    if name == "bwrap":
+    if name in ("bwrap", "docker"):
+        # ``--memory``/``--pids-limit``/``--cpus`` are #300's slice; until they
+        # land, the declarations are refused by name like the other backends so
+        # nothing runs with a limit (or an ``-e``) that was never applied.
         unless = limits + (["env_allow"] if profile.env_allow else [])
         if unless:
-            return "bwrap cannot enforce {}".format(", ".join(unless))
+            return "{} cannot enforce {}".format(name, ", ".join(unless))
     return None
 
 
@@ -405,22 +405,16 @@ def _docker(
             "sandbox.docker_network=host would share the host network stack; "
             "the run is refused"
         )
-    if "max_cpu_seconds" in declared_limits(profile):
-        # A CPU-time cap is not ``--cpus`` (a share of a core); refuse rather
-        # than run the step unbounded and record a limit that never applied.
+    limits = declared_limits(profile)
+    if limits or profile.env_allow:
+        declared = limits + (["env_allow"] if profile.env_allow else [])
+        # The flags exist (``--memory``/``--pids-limit``, one ``-e`` per name)
+        # but they belong to #300; running the step with a declaration this
+        # slice never applies is exactly what the review refused.
         raise SandboxUnsupported(
-            "docker cannot enforce max_cpu_seconds; the run is refused rather "
-            "than run unbounded"
+            "docker cannot enforce {}; the run is refused rather than run "
+            "unenforced".format(", ".join(declared))
         )
-    limits_args: List[str] = []
-    if profile.max_memory_mb is not None:
-        limits_args += ["--memory", "{}m".format(profile.max_memory_mb)]
-    if profile.max_processes is not None:
-        limits_args += ["--pids-limit", str(profile.max_processes)]
-    for name in profile.env_allow:
-        # Names only, never ``NAME=value``: the container reads the value from
-        # the client environment the plan passes down.
-        limits_args += ["-e", name]
     package_root = Path(__file__).resolve().parent.parent
     wrapped = list(command)
     if wrapped and wrapped[0] == sys.executable:
@@ -458,7 +452,7 @@ def _docker(
         "HOME={}".format(home),
         "-e",
         "USER=daythread",
-    ] + limits_args + [
+    ] + [
         image,
     ] + wrapped
 
