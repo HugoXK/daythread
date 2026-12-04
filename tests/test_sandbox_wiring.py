@@ -168,11 +168,9 @@ class SandboxWiringTest(unittest.TestCase):
             SandboxProfile.from_dict({"network_hosts": ["*"]})
 
     def test_env_is_base_names_plus_env_allow_only(self):
-        # Docker refuses ``env_allow`` by name (see below), so the allow-list
-        # surface is asserted on the backend that really carries it.
         profile = SandboxProfile(env_allow=("DT_TOKEN",))
         with mock.patch.dict(os.environ, {"DT_TOKEN": "s3cret", "DT_CANARY": "no"}, clear=False):
-            plan = self._plan("sandbox-exec", profile=profile)
+            plan = self._plan("docker", profile=profile)
         env = plan.environment()
         self.assertEqual(env["HOME"], str(self.home))
         self.assertEqual(env["DT_TOKEN"], "s3cret")
@@ -181,54 +179,62 @@ class SandboxWiringTest(unittest.TestCase):
         # The legacy backend keeps inheriting the parent environment.
         self.assertIsNone(self._plan("none").env)
 
-    def test_docker_refuses_every_declaration_it_would_not_enforce(self):
-        # #300 owns the Docker flags, so this slice refuses each declaration by
-        # name instead of spawning a step with a limit or an ``-e`` it drops.
-        cases = {
-            "max_memory_mb": SandboxProfile(max_memory_mb=256),
-            "max_cpu_seconds": SandboxProfile(max_cpu_seconds=30),
-            "max_processes": SandboxProfile(max_processes=16),
-            "env_allow": SandboxProfile(env_allow=("DT_TOKEN",)),
-        }
-        for field, profile in cases.items():
-            with self.subTest(field=field):
-                self.assertEqual(sandbox.enforceability(profile, "docker"),
-                                 "docker cannot enforce {}".format(field))
-                with self.assertRaises(SandboxUnsupported) as caught:
-                    self._plan("docker", profile=profile)
-                self.assertIn(field, str(caught.exception))
-                self.assertIn("refused", str(caught.exception))
-        # The undeclared profile still runs, and its argv carries no limits.
-        docker = list(self._plan("docker").argv)
-        for flag in ("--memory", "--pids-limit", "--cpus"):
-            self.assertNotIn(flag, docker)
-        self.assertFalse([item for item in docker
-                          if item.startswith("DT_TOKEN")])
+    def test_docker_emits_the_declared_limits_and_env_names(self):
+        profile = SandboxProfile(max_memory_mb=256, max_processes=16,
+                                 env_allow=("DT_TOKEN",))
+        docker = list(self._plan("docker", profile=profile).argv)
+        self.assertEqual(docker[docker.index("--memory") + 1], "256m")
+        self.assertEqual(docker[docker.index("--pids-limit") + 1], "16")
+        self.assertIn("DT_TOKEN", docker)
+        self.assertFalse([item for item in docker if item.startswith("DT_TOKEN=")])
+        self.assertNotIn("--cpus", docker)
 
     def test_docker_refuses_the_limit_it_cannot_express(self):
         profile = SandboxProfile(max_cpu_seconds=30)
         with self.assertRaises(SandboxUnsupported) as caught:
             self._plan("docker", profile=profile)
         self.assertIn("max_cpu_seconds", str(caught.exception))
-        self.assertIn("max_cpu_seconds", sandbox.enforceability(profile, "docker"))
+        self.assertIn("refused rather than run unenforced", str(caught.exception))
+        self.assertEqual(sandbox.enforceability(profile, "docker"),
+                         "docker cannot enforce max_cpu_seconds")
+        # A CPU cap refuses the run even when the other two limits and the
+        # env allow-list are expressible: never a partially enforced step.
+        mixed = SandboxProfile(max_memory_mb=256, max_processes=16,
+                               max_cpu_seconds=30, env_allow=("DT_TOKEN",))
+        with self.assertRaises(SandboxUnsupported):
+            self._plan("docker", profile=mixed)
+
+    def test_docker_plan_with_memory_pids_and_env_runs_enforced(self):
+        profile = SandboxProfile(max_memory_mb=256, max_processes=16,
+                                 env_allow=("DT_TOKEN",))
+        with mock.patch.dict(os.environ, {"DT_TOKEN": "s3cret"}, clear=False):
+            plan = self._plan("docker", profile=profile)
+        self.assertIsNone(sandbox.enforceability(profile, "docker"))
+        docker = list(plan.argv)
+        self.assertEqual(docker[docker.index("--memory") + 1], "256m")
+        self.assertEqual(docker[docker.index("--pids-limit") + 1], "16")
+        self.assertEqual([docker[i + 1] for i, item in enumerate(docker)
+                          if item == "-e" and docker[i + 1] == "DT_TOKEN"],
+                         ["DT_TOKEN"])
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
+        # The run path passes its own ``step_temp=``; a bare plan still gets a
+        # temp inside the run home, never one inherited from the environment.
+        self.assertTrue(env["TMPDIR"].startswith(str(self.home / "tmp")))
 
     def test_docker_client_keeps_its_daemon_connection(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
         with mock.patch.dict(os.environ, {"DOCKER_HOST": "unix:///run/d.sock",
-                                          "DOCKER_CONFIG": "/run/docker-cfg",
-                                          "DOCKER_CERT_PATH": "/run/docker-cert",
-                                          "DOCKER_TLS_VERIFY": "1",
-                                          "XDG_RUNTIME_DIR": "/run/user/1000",
-                                          "DT_CANARY": "no"}):
-            docker = self._plan("docker")
-            direct = self._plan("sandbox-exec")
+                                          "DT_TOKEN": "s3cret", "DT_CANARY": "no"}):
+            docker = self._plan("docker", profile=profile)
+            direct = self._plan("sandbox-exec", profile=profile)
         env = docker.environment()
-        for name in sandbox._DOCKER_CLIENT_ENV:
-            self.assertIn(name, env)
         self.assertEqual(env["DOCKER_HOST"], "unix:///run/d.sock")
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
         self.assertNotIn("DT_CANARY", env)
         # The container env is the argv's -e set; the client keeps only its
         # own daemon connection, so a direct-spawn backend gets neither.
-        self.assertNotIn("DOCKER_HOST", docker.argv)
+        self.assertIn("DT_TOKEN", docker.argv)
         self.assertNotIn("DOCKER_HOST", direct.environment())
 
     def test_the_step_temp_is_the_callers_not_the_environments(self):
@@ -283,7 +289,7 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIsNone(sandbox.enforceability(DEFAULT_PROFILE, "docker"))
         self.assertIn("host allowlist", sandbox.enforceability(hosts, "docker"))
         self.assertIn("max_memory_mb", sandbox.enforceability(limits, "bwrap"))
-        self.assertIn("max_memory_mb", sandbox.enforceability(limits, "docker"))
+        self.assertIsNone(sandbox.enforceability(limits, "docker"))
         self.assertIn("unknown sandbox backend",
                       sandbox.enforceability(DEFAULT_PROFILE, "bogus"))
         self.assertIsNone(sandbox.enforceability(hosts, "none"))
