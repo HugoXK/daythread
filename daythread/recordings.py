@@ -4,7 +4,10 @@ Replay cannot invent an external result, so this module stores what a
 cross-boundary adapter call returned: one redacted, bounded row per
 ``(run_id, step_id, adapter)``. Local-only steps are re-executed by the dry-run
 and need no recording; a file/SQLite call is stored only when its step is
-external-facing. Connector, MCP and model calls are always recorded.
+external-facing. Connector and MCP calls are always recorded. ``model`` and
+``clock`` are part of the closed adapter set the replay modes (#249/#250)
+consume, but no runtime tool routes to them in this slice, so no model or clock
+row is written here.
 
 Redaction happens before the row exists. A value that still looks like a
 credential after key-based redaction cannot be stored safely, so the writer
@@ -140,11 +143,11 @@ def record(
         text = canonical(
             {"truncated": True, "original_bytes": size, "preview": preview}
         )
-    request_hash = hashlib.sha256(
-        canonical(request if request is not None else {}).encode("utf-8")
-    ).hexdigest()
     created_at = utc_now()
     try:
+        request_hash = hashlib.sha256(
+            canonical(request if request is not None else {}).encode("utf-8")
+        ).hexdigest()
         conn.execute(
             """
             INSERT INTO run_recordings(run_id, step_id, adapter, request_hash,
@@ -158,6 +161,13 @@ def record(
             (run_id, step_id, adapter, request_hash, text, created_at),
         )
         conn.commit()
+    except (TypeError, ValueError) as exc:
+        # Same class of escape as a DB failure: an unhashable or non-JSON request
+        # must come back as the marker, not as a TypeError out of the hook.
+        raise RecordingError(
+            "request is not JSON-serialisable",
+            details={"run_id": run_id, "step_id": step_id, "adapter": adapter},
+        ) from exc
     except sqlite3.Error as exc:
         # A full disk, a locked DB or a missing table must not abort the step the
         # recording describes: the evidence is lost, the run is not.
@@ -224,7 +234,12 @@ def _secret_found(value: Any) -> bool:
     if isinstance(value, str):
         return any(shape.search(value) for shape in _SECRET_SHAPES)
     if isinstance(value, dict):
-        return any(_secret_found(item) for item in value.values())
+        # Keys too: a response keyed by a credential (per-tenant API keys are a
+        # plausible connector shape) would otherwise be stored verbatim, since
+        # ``redact`` only masks values under sensitive keys (#247 review).
+        return any(
+            _secret_found(key) or _secret_found(item) for key, item in value.items()
+        )
     if isinstance(value, list):
         return any(_secret_found(item) for item in value)
     return False

@@ -154,6 +154,24 @@ class RedactionTest(Base):
         )
 
 
+    def test_a_token_as_a_map_key_writes_no_row(self):
+        token = "ghp_" + "A" * 36
+        response = json.dumps({"items": [{"ok": True}], token: {"value": "x"}})
+        with self.assertRaises(RecordingError):
+            recordings.record(
+                self.conn, "run-1", "s1", "mcp", request={}, response_json=response
+            )
+        self.assertEqual(self.count(), 0)
+        marker = recordings.record_step(
+            self.conn, "run-1", "s1", "mcp.call", "external",
+            {"tool": "search"}, {"items": [{"ok": True}], token: {"value": "x"}},
+        )
+        self.assertEqual(marker["code"], "recording_error")
+        for row in self.conn.execute("SELECT * FROM run_recordings").fetchall():
+            for column in row:
+                self.assertNotIn(token, str(column))
+
+
 class BoundsTest(Base):
     def test_oversized_response_is_marked_truncated(self):
         big = "x" * (recordings.MAX_RESPONSE_BYTES + 1024)
@@ -202,6 +220,20 @@ class BoundsTest(Base):
 
 
 class FailureIsolationTest(Base):
+    def test_non_serialisable_request_returns_marker(self):
+        marker = recordings.record_step(
+            self.conn, "run-1", "s1", "message.send", "external",
+            {"blob": b"x"}, {"ok": True},
+        )
+        self.assertEqual(marker["code"], "recording_error")
+        self.assertIn("not JSON-serialisable", marker["message"])
+        with self.assertRaises(RecordingError):
+            recordings.record(
+                self.conn, "run-1", "s1", "mcp",
+                request={"blob": b"x"}, response_json="{}",
+            )
+        self.assertEqual(self.count(), 0)
+
     def test_db_write_failure_sets_recording_error_and_step_continues(self):
         # A real SQLite failure, not a mock: the table is gone, so the INSERT
         # raises sqlite3.OperationalError inside record().
