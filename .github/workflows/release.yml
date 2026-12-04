@@ -193,7 +193,12 @@ jobs:
             printf '%s\n' "UNSIGNED — built without DAYTHREAD_SIGNING_KEY; cryptographic provenance (attestation) is not available for this release." > release-notes.md
             notes=(--notes-file release-notes.md)
           fi
-          gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --generate-notes "${notes[@]}" "${assets[@]}"
+          # `--repo` is not decoration: outside a clone `gh` has no repository
+          # context and dies with "fatal: not a git repository" (rc=1), which is
+          # exactly the situation inside a workflow checkout that has no remote.
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --generate-notes "${notes[@]}" "${assets[@]}"
           release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" --jq .id)
           expected=$(find dist -maxdepth 1 -type f | wc -l)
           actual=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets" --jq length)

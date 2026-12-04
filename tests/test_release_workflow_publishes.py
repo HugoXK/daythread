@@ -250,6 +250,15 @@ if [ "${1:-}" = "release" ] && [ "${2:-}" = "view" ]; then
   exit 0
 fi
 if [ "${1:-}" = "release" ] && [ "${2:-}" = "create" ]; then
+  # Real `gh` outside a clone prints this and exits 1 unless --repo or GH_REPO
+  # names the repository, so the step must pass one of them explicitly.
+  case " $* " in
+    *" --repo "*) ;;
+    *) [ -n "${GH_REPO:-}" ] || {
+         echo "fatal: not a git repository (or any of the parent directories): .git" >&2
+         exit 1
+       } ;;
+  esac
   exit 0
 fi
 case "$*" in
@@ -619,6 +628,14 @@ class PublishTest(unittest.TestCase):
         self.assertIn("--verify-tag", created[0])
         self.assertIn("--generate-notes", created[0])
         self.assertIn(TAG, created[0])
+
+    def test_the_release_names_the_repository_explicitly(self):
+        # Outside a clone `gh` has no repo context: `release create` dies with
+        # "fatal: not a git repository" (rc=1) unless the step passes --repo.
+        sandbox, result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        created = [call for call in sandbox.calls() if call.startswith("release create")][0]
+        self.assertIn("--repo " + REPO, created)
 
     def test_every_file_in_dist_is_attached(self):
         sandbox, result = self.publish()
