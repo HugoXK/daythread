@@ -67,7 +67,6 @@ from .ledger import (
     DEFAULT_CHECKPOINT_EVERY,
     LedgerProofError,
     anchor_path,
-    anchor_report,
     build_proof,
     checkpoint_run,
     get_steps,
@@ -75,7 +74,6 @@ from .ledger import (
     load_anchor,
     resolve_ledger_key,
     verify_proof,
-    verify_proof_offline,
     verify_run_detailed,
     write_anchor,
 )
@@ -523,24 +521,6 @@ def build_parser() -> argparse.ArgumentParser:
                            help="verify a JSON receipt exported with `dt --json receipt "
                                 "<run_id> --out <path>` instead of a local run")
 
-    proof_p = sub.add_parser(
-        "proof", help="verify an exported proof file without a database"
-    )
-    proof_sub = proof_p.add_subparsers(dest="proof_cmd", required=True)
-    proof_verify = proof_sub.add_parser(
-        "verify", help="verify a proof JSON file offline (no database, no network)"
-    )
-    proof_verify.add_argument("path", metavar="PROOF", help="proof JSON file")
-    proof_verify.add_argument(
-        "--anchor",
-        default=None,
-        metavar="PATH",
-        help="anchor file to check the proof against (optional)",
-    )
-    proof_verify.add_argument(
-        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
-    )
-
     pol = sub.add_parser("policy", help="show or change risk policy")
     pol_sub = pol.add_subparsers(dest="policy_cmd", required=True)
     pol_sub.add_parser("show", help="show the current policy")
@@ -965,10 +945,6 @@ def _refuse_symlinked_home(raw_home: str) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    # Offline proof verification is the one command that must not open (or
-    # create) a database: it runs before the home/db boundary below (#278).
-    if args.cmd == "proof":
-        return _proof_offline(args)
 
     conn = None
     try:
@@ -1975,76 +1951,6 @@ def _verify_ledger_proof(args: argparse.Namespace, conn, anchor_file: Path) -> N
                 "; ".join(result["errors"][:3]) or "unknown error"
             )
         )
-
-
-def _proof_offline(args: argparse.Namespace) -> int:
-    """Verify a stored proof (and anchor) with no database and no network."""
-    try:
-        path = Path(args.path).expanduser()
-        try:
-            proof = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raise ValueError("proof file not found: {}".format(path))
-        except OSError as exc:
-            raise ValueError("cannot read proof file {}: {}".format(path, exc))
-        except ValueError as exc:
-            raise ValueError("proof file {} is not valid JSON: {}".format(path, exc))
-        anchor = None
-        anchor_file: Optional[Path] = None
-        if args.anchor:
-            anchor_file = Path(args.anchor).expanduser()
-            try:
-                anchor = load_anchor(anchor_file)
-            except FileNotFoundError:
-                raise ValueError("anchor file not found: {}".format(anchor_file))
-            except LedgerProofError as exc:
-                raise ValueError(str(exc))
-        key = resolve_ledger_key()
-        result = verify_proof_offline(proof, key=key, anchor=anchor)
-        result["anchor_file"] = None if anchor_file is None else str(anchor_file)
-        # Offline there are no rows, so the anchor is the only authority; report
-        # its checkpoints by name instead of a bare boolean (#278 AC8).
-        result["checkpoints"] = anchor_report(anchor, key)
-        if args.as_json:
-            _print_json(result)
-        else:
-            print(
-                "proof {} step {}: {} (anchored {}, signature {})".format(
-                    result["run_id"],
-                    result["seq"],
-                    "OK" if result["ok"] else "FAILED",
-                    result["anchored"],
-                    result["signature"],
-                )
-            )
-            bad = result["first_bad"]
-            if bad:
-                print(
-                    "  first bad: {} at step {} (expected {}, got {})".format(
-                        bad["kind"], bad["seq"], bad["expected"], bad["actual"]
-                    )
-                )
-            for checkpoint in result["checkpoints"]:
-                print(
-                    "  checkpoint {}: {}".format(
-                        checkpoint["checkpoint_id"], checkpoint["status"]
-                    )
-                )
-            if anchor_file is None:
-                print("  anchor: unanchored")
-            for error in result["errors"]:
-                print("  - {}".format(error))
-        if not result["ok"]:
-            raise ValueError(
-                "proof verification failed: {}".format(
-                    "; ".join(result["errors"][:3]) or "unknown error"
-                )
-            )
-        return 0
-    except DaythreadError as exc:
-        return _fail(exc, args)
-    except (KeyError, ValueError) as exc:
-        return _fail(coerce_error(exc), args)
 
 
 def _audit_verify(args: argparse.Namespace, conn) -> None:
