@@ -188,7 +188,7 @@ class ErasedSyncTest(SyncOpsTest):
         self.assertIsNotNone(row["payload_json"], "S02 needs the rival bytes")
         self.assertEqual(syncops.status(self.conn)["conflicts"], 1)
 
-    def test_v25_creates_every_declared_object_and_writes(self):
+    def test_latest_creates_every_declared_object_and_writes(self):
         path = Path(self.tmp.name) / uuid4().hex / "db.sqlite"
         conn = connect(path)
         init_db(conn)
@@ -219,8 +219,10 @@ class ErasedSyncTest(SyncOpsTest):
         init_db(reopened)
         try:
             state = migrations.status(reopened)
-            self.assertEqual(state["current"], 25)
-            self.assertEqual(state["latest"], 25)
+            # Assert against LATEST_VERSION, not a literal: this test checks
+            # that a fresh database is current, not which version that is.
+            self.assertEqual(state["current"], migrations.LATEST_VERSION)
+            self.assertEqual(state["latest"], migrations.LATEST_VERSION)
             self.assertEqual(state["drift"], [])
             self.assertEqual(state["pending"], [])
         finally:
