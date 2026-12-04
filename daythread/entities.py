@@ -17,6 +17,7 @@ import unicodedata
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
+from . import syncops
 from .db import row_to_dict, utc_now
 
 # Kept in step with ``memory.SUBJECT_TYPES`` (a test asserts the parity) without
@@ -131,6 +132,8 @@ def create_entity(
         )
     except sqlite3.IntegrityError as exc:
         raise ValueError("entity id already exists: {}".format(entity_id)) from exc
+    # One durable op per mutation (#77), in the same transaction as the row.
+    syncops.record_entity(conn, entity_id, "add")
     if commit:
         conn.commit()
     return get_entity(conn, entity_id)
@@ -189,6 +192,8 @@ def add_alias(
                 normalized, entity_id
             )
         ) from exc
+    # An alias is entity state, so the entity row is re-logged with its alias set.
+    syncops.record_entity(conn, entity_id, "update")
     if commit:
         conn.commit()
     return row_to_dict(

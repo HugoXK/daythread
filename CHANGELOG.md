@@ -310,6 +310,19 @@
   bundles with sidecars on `main` pushes, tags, pull requests that touch the
   desktop tree, and manual dispatch, uploading artifacts.
 
+- Entity-level delta sync (#77): migration v25 adds `sync_ops`,
+  `sync_versions`, `sync_cursors`, `sync_applied`, `sync_conflicts` and the
+  device registry. Every write to entities, facts, tasks and commitments
+  appends one op in the same transaction as the row, deletes travel as
+  tombstones, and `daythread.sync.v2` bundles carry only ops after a per-table
+  cursor (`dt sync push|pull --since auto`, `--full` for a full payload). A
+  replay can never move a row backwards, a base-0 baseline cannot overwrite a
+  row with local history, and a changed-columns op for an unknown row either
+  records a conflict (deleted here) or fails closed with a `dt sync push
+  --full` repair hint (add never arrived). Hard erase writes tombstones and
+  scrubs the erased payloads from the log. Compaction and delta-aware relay
+  accumulation are deferred.
+
 ## 0.24.0 — brand and UI redesign
 
 - New Daythread / 朝夕 identity: dawn-to-dusk thread mark, warm/cool gradient,

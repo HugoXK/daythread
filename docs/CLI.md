@@ -843,12 +843,39 @@ rejected at create with a validation error.
 
 ```bash
 dt sync export|import|verify|push|pull|devices [--passphrase-env ENV]
-dt sync push --relay URL --device ID [--if-match ETAG] [--on-conflict fail|pull]
+dt sync push --relay URL --device ID [--since auto|VECTOR] [--full]
+dt sync pull --relay URL --device ID [--full]
+dt sync push --if-match ETAG [--on-conflict fail|pull]
+dt sync status [--json]
+dt sync conflicts [--all] [--json]
 dt relay serve [--port 8788] [--certfile cert --keyfile key] [--devices FILE]
 dt relay devices add|list|remove [--file PATH]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
 dt restore <file> [--verify] [--replace] [--trust]
 ```
+
+`push` and `pull` exchange `daythread.sync.v2` bundles: a plaintext header
+(device id, op count, checksum) around an encrypted payload of ops, so the relay
+never sees per-table volume. The relay still sees only an opaque blob, and `--if-match`/`--on-conflict`
+keep working unchanged.
+
+`--since auto` (the default for `push`) resumes from the cursor of the relay
+slot being written, so a retried push uploads only what the last successful one
+did not. `--since '{"facts": 12}'` starts after that vector instead. It is a
+push option: `dt sync pull --since` exits non-zero with a repair hint instead of
+being accepted and ignored. `pull` keeps a cursor per peer device and per table,
+because two devices have independent version counters; `--full` ignores both
+cursors and re-reads the whole bundle, skipping ops this database already
+reflected so only newer ops are applied.
+
+`sync status` prints per-table version and op count, the push cursor, the number
+of known devices, applied ops and unresolved conflicts. `sync conflicts` lists
+the ops that arrived with a `base_version` that does not match local state; they
+are recorded and skipped, never overwritten by arrival order. `sync status --json`
+is stable for scripts and `doctor`/metrics probes.
+
+Full contract — table split, tombstones, checks, conflict rules, the deferred
+compaction, and the undo recipe — is in [SYNC.md](SYNC.md).
 
 ## MCP and HTTP
 
@@ -892,7 +919,7 @@ dt audit export --format jsonl --out audit.jsonl
 dt audit export --format jsonl --actor agent --since 2026-12-01T00:00:00Z
 ```
 
-`--since` and `--until` compare instants, not strings: `audit.ts` carries both
+`--since` (push only; `pull --since` exits non-zero with a repair hint) and `--until` compare instants, not strings: `audit.ts` carries both
 `+00:00` and `Z` spellings, so both sides are parsed before comparison and
 either spelling of the same instant selects the same rows.
 

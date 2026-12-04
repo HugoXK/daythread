@@ -7,14 +7,22 @@
 # (stale).  Fix the error and delete its line; do not renumber lines blindly.
 # mypy==1.19.1 is pinned in the dev extra because line numbers and codes are
 # part of this file.
+#
+# 2026-12-04 (#77): the memory.py entries are the same six pre-existing errors,
+# renumbered after the delta-sync hooks inserted lines above them; the messages
+# are unchanged (see git diff of this file for the old numbers).
+#
+# 2026-12-04 (#77, fixup): three of those lines moved up by one or two after
+# the lifecycle writers stopped committing early (805->804, 1532->1530,
+# 1586->1584). Same errors, same owner.
 daythread/policy.py:192:override  # owner=HugoXK issue=#66
 daythread/policy.py:211:call-arg  # owner=HugoXK issue=#66
-daythread/memory.py:372:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:795:var-annotated  # owner=HugoXK issue=#66
-daythread/memory.py:1522:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1522:return-value  # owner=HugoXK issue=#66
-daythread/memory.py:1576:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1576:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:376:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:804:var-annotated  # owner=HugoXK issue=#66
+daythread/memory.py:1530:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1530:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:1584:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1584:return-value  # owner=HugoXK issue=#66
 daythread/server.py:857:assignment  # owner=HugoXK issue=#66
 daythread/server.py:861:arg-type  # owner=HugoXK issue=#66
 daythread/server.py:870:assignment  # owner=HugoXK issue=#66

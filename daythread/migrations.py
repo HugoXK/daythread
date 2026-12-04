@@ -1730,6 +1730,106 @@ def _migrate_v24(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE entities SET name_key = ? WHERE id = ?", (key, row["id"]))
 
 
+def _migrate_v25(conn: sqlite3.Connection) -> None:
+    # Entity-level delta sync (#77): a durable op log, per-table version
+    # counters, per-peer cursors, and conflict records. Existing rows are
+    # seeded at version 1 so a delta bundle from an upgraded database starts
+    # from the real contents instead of empty tables. Execution logs (runs,
+    # events, audit) stay device-local; see daythread/syncops.py.
+    from . import syncops
+
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS sync_ops (
+            id           TEXT PRIMARY KEY,
+            entity_table TEXT NOT NULL,
+            entity_id    TEXT NOT NULL,
+            op           TEXT NOT NULL,
+            version      INTEGER NOT NULL,
+            base_version INTEGER NOT NULL DEFAULT 0,
+            device_id    TEXT NOT NULL,
+            ts           TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            payload_json TEXT,
+            tombstone    INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_sync_ops_table_version
+            ON sync_ops(entity_table, version);
+        CREATE INDEX IF NOT EXISTS idx_sync_ops_device_version
+            ON sync_ops(device_id, version);
+        CREATE TABLE IF NOT EXISTS sync_state (
+            entity_table TEXT PRIMARY KEY,
+            last_version INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS sync_devices (
+            device_id        TEXT PRIMARY KEY,
+            last_seen        TEXT,
+            last_ack_version INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS sync_cursors (
+            peer_device  TEXT NOT NULL,
+            entity_table TEXT NOT NULL,
+            last_version INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (peer_device, entity_table)
+        );
+        CREATE TABLE IF NOT EXISTS sync_versions (
+            entity_table TEXT NOT NULL,
+            entity_id    TEXT NOT NULL,
+            last_version INTEGER NOT NULL DEFAULT 0,
+            payload_hash TEXT,
+            PRIMARY KEY (entity_table, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS sync_applied (
+            op_id      TEXT PRIMARY KEY,
+            device_id  TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_reflected (
+            entity_table TEXT NOT NULL,
+            entity_id    TEXT NOT NULL,
+            version      INTEGER NOT NULL,
+            payload_hash TEXT NOT NULL,
+            PRIMARY KEY (entity_table, entity_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS sync_erased (
+            entity_table   TEXT NOT NULL,
+            entity_id      TEXT NOT NULL,
+            erased_at      TEXT NOT NULL,
+            erase_version  INTEGER NOT NULL,
+            tombstone_hash TEXT NOT NULL,
+            reason         TEXT NOT NULL,
+            PRIMARY KEY (entity_table, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS sync_conflicts (
+            id             TEXT PRIMARY KEY,
+            entity_table   TEXT NOT NULL,
+            entity_id      TEXT NOT NULL,
+            op_id          TEXT NOT NULL,
+            device_id      TEXT NOT NULL DEFAULT '',
+            base_version   INTEGER NOT NULL DEFAULT 0,
+            local_version  INTEGER NOT NULL DEFAULT 0,
+            remote_version INTEGER NOT NULL DEFAULT 0,
+            payload_json   TEXT,
+            payload_hash   TEXT,
+            reason         TEXT NOT NULL DEFAULT 'rival_live',
+            created_at     TEXT NOT NULL,
+            resolved_at    TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_sync_conflicts_entity
+            ON sync_conflicts(entity_table, entity_id);
+        """,
+    )
+    # Version 1 is reserved for the seeded baseline, so the first write after
+    # the upgrade is version 2: a version number is never handed out twice.
+    for table in syncops.SYNCABLE_TABLES:
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_state(entity_table, last_version) VALUES (?, 0)",
+            (table,),
+        )
+    syncops.seed_baseline(conn)
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1764,6 +1864,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(22, "fact evidence graph and citations", _migrate_v22),
     Migration(23, "entity graph and alias resolution", _migrate_v23),
     Migration(24, "entity canonical name key for write-time resolution", _migrate_v24),
+    Migration(25, "entity delta sync op log, cursors, and conflicts", _migrate_v25),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

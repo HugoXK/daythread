@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
+from . import syncops
 from .db import canonical, utc_now
 from .sandbox_profile import DEFAULT_PROFILE, SandboxProfile
 
@@ -140,6 +141,9 @@ def task_create(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         """,
         (task_id, title, args.get("due"), ctx.run_id, now, now),
     )
+    if cursor.rowcount:
+        # A task is syncable user data (#77); the op rides the same commit.
+        syncops.record_row(ctx.conn, "tasks", task_id, "add")
     ctx.conn.commit()
     if cursor.rowcount == 0:
         return ToolResult(
@@ -167,6 +171,7 @@ def task_done(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         "UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
         (utc_now(), task_id),
     )
+    syncops.record_row(ctx.conn, "tasks", task_id)
     ctx.conn.commit()
     return ToolResult(
         summary="completed task: {}".format(row["title"]),
@@ -200,6 +205,7 @@ def task_update(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     ctx.conn.execute(
         "UPDATE tasks SET {}, updated_at = ? WHERE id = ?".format(sets), params
     )
+    syncops.record_row(ctx.conn, "tasks", task_id)
     ctx.conn.commit()
     return ToolResult(
         summary="updated task {}".format(task_id[:8]),
@@ -850,7 +856,16 @@ def apply_undo(ctx: ToolContext, undo: Dict[str, Any]) -> str:
             # Undoing a remember is an erase: its evidence goes with the facts, or the
             # snippet outlives the audit record it was cited for (#71).
             evidence.purge_facts(ctx.conn, ids)
+            from . import syncops
+
             for fact_id in ids:
+                # Undoing a remember is an erase, and an erase has to reach the
+                # peers: a bare DELETE leaves a tombstone-less absence that the
+                # next delta cannot describe.
+                syncops.record_tombstone(ctx.conn, "facts", fact_id)
+                syncops.scrub_entity(
+                    ctx.conn, "facts", fact_id, erase_reason="undo.facts.delete"
+                )
                 ctx.conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
             ctx.conn.commit()
             return "deleted {} facts".format(len(ids))
