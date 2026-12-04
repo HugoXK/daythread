@@ -874,7 +874,7 @@ def _feishu_task_list(
 
 
 def _feishu_task_items(
-    tasks: List[Any], cursor, floor=None
+    tasks: List[Any], floor=None
 ) -> List[Dict[str, Any]]:
     """Turn the provider's newest-first window into connector items.
 
@@ -884,7 +884,7 @@ def _feishu_task_items(
     rows, so a cut made on the sorted list landed on a page that held none of the
     rows it left behind, and the drain skipped them for good.
 
-    Two boundaries select rows:
+    One boundary selects rows:
 
     * ``floor`` (a drain in progress): the last row stored by the previous pass,
       as ``(milliseconds, guid)``. Its row is found by guid and everything after
@@ -892,9 +892,12 @@ def _feishu_task_items(
       guid. When the row is not in this window — the drain resumed on a later
       page, or the task is gone — every row is a candidate: re-emitting a stored
       row costs one ignored insert, skipping one loses it for good.
-    * ``cursor`` (no drain): the ``(milliseconds, guid)`` of the newest task
-      already stored; every row at or below it is skipped. A legacy cursor
-      without a guid only re-emits rows, it never skips one.
+
+    The steady-state watermark (no floor) is applied by the caller, against the
+    rows the connector already stores: see :func:`_drop_stored_task_rows`.
+    A guid-only filter here would drop a task created in the watermark's second
+    whose guid sorts below the stored row, and the provider does not order a
+    same-second group by guid.
 
     Rows with no readable timestamp cannot be compared, so they are never
     skipped and are returned last.
@@ -938,15 +941,7 @@ def _feishu_task_items(
         (stamped if stamp is not None else unstamped).append(item)
     ordered = stamped + unstamped
     if floor is None:
-        if cursor is None:
-            return ordered
-        kept: List[Dict[str, Any]] = []
-        for item in ordered:
-            stamp = item.get("_feishu_task_ts")
-            if stamp is not None and (stamp[0], stamp[2]) <= cursor:
-                continue
-            kept.append(item)
-        return kept
+        return ordered
     target = floor[-1]
     for index, item in enumerate(ordered):
         if item["external_id"] == target:
@@ -1045,7 +1040,7 @@ def _feishu_task_sync(base: str):
                 base, token, opener, start
             )
         listing = _TaskListing(
-            _feishu_task_items(tasks, cursor, floor),
+            _feishu_task_items(tasks, floor),
             complete,
             capped,
             next_token,
@@ -1865,6 +1860,78 @@ def call_action(
     }
 
 
+def _drop_stored_task_rows(
+    conn: sqlite3.Connection,
+    connector_id: str,
+    listing: "_TaskListing",
+    cursor,
+    floor,
+) -> "_TaskListing":
+    """Drop the task rows the connector has already stored at or below the watermark.
+
+    ``cursor`` is the persisted ``(milliseconds, guid)`` watermark and ``floor``
+    the drain floor read before this pass. A drain is already ordered by the
+    provider, so only a steady-state pass is filtered here.
+
+    The guid half of the watermark can only order rows that are already stored:
+    the provider hands a same-second group out in an order unrelated to guid, so
+    a task created in the watermark's second can sort *below* the row that set
+    it. Filtering on guid alone therefore drops such a task on every
+    steady-state pass, silently and for good. Applying the comparison against
+    the connector's own rows keeps both properties: a stored row in the
+    watermark's second is skipped, which is what lets a same-second group larger
+    than ``max_items`` make progress instead of re-reading its first page
+    forever, while a row in that second that is not stored yet is always kept.
+    Rows strictly older than the watermark stay out, as before: they are the
+    drain's work, not the steady-state pass's.
+    """
+    if cursor is None or floor is not None:
+        return listing
+    candidates = [
+        item["external_id"]
+        for item in listing
+        if item.get("_feishu_task_ts") is not None
+    ]
+    stored = set()
+    for start in range(0, len(candidates), 500):
+        chunk = candidates[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            """
+            SELECT external_id FROM connector_items
+            WHERE connector = ? AND kind = 'task' AND external_id IN ({})
+            """.format(marks),
+            [connector_id] + chunk,
+        ).fetchall()
+        stored.update(row["external_id"] for row in rows)
+    kept = []
+    for item in listing:
+        stamp = item.get("_feishu_task_ts")
+        if stamp is not None:
+            # Strictly older than the watermark: the drain's work, not this pass.
+            if stamp[0] < cursor[0]:
+                continue
+            # Inside the watermark's second only the rows already stored are
+            # skipped; an unseen row there is a task created after the pass that
+            # set the watermark and must be ingested.
+            if stamp[0] == cursor[0] and item["external_id"] in stored:
+                continue
+        kept.append(item)
+    if len(kept) == len(listing):
+        return listing
+    filtered = _TaskListing(
+        kept,
+        listing.complete,
+        listing.capped,
+        listing.next_token,
+        listing.page_order,
+    )
+    filtered.resume_from = getattr(listing, "resume_from", "")
+    filtered.floor = getattr(listing, "floor", None)
+    filtered.cursor = getattr(listing, "cursor", None)
+    return filtered
+
+
 def sync(
     conn: sqlite3.Connection,
     connector_id: str,
@@ -1881,7 +1948,17 @@ def sync(
 
     limit = int(get_setting(conn, "connector.max_items", "100") or 100)
     state = get_state(conn, connector_id)
+    # The steady-state watermark is applied against the rows this connector
+    # already stores, so a task created in the watermark's second but never
+    # stored is not mistaken for an already-seen row. Read both before the sync
+    # runs, because an expired page token makes the connector rewrite its state.
+    task_cursor = _feishu_task_cursor(state)
+    task_floor = _feishu_task_floor(state)
     listing = spec.sync(moment, token, opener, state)
+    if connector_id == "feishu.tasks":
+        listing = _drop_stored_task_rows(
+            conn, connector_id, listing, task_cursor, task_floor
+        )
     items = listing[:limit]
     # Tasks are listed newest-first, so ``items`` is the newest slice of the
     # window and ``oldest`` is the floor for the rows still waiting below it.

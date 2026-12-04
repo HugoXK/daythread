@@ -762,6 +762,59 @@ class FeishuConnectorTest(unittest.TestCase):
         self.assertEqual(stored, expected)
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_task_sync_same_second_new_task_with_a_lower_guid_is_ingested(self):
+        # The watermark ends as "<second>|b". A task created in that same second
+        # with guid "a" sorts below "b" in (milliseconds, guid), and the provider
+        # does not order a same-second group by guid at all. The old filter
+        # compared the guid half too, so "a" was skipped on every steady-state
+        # pass and stayed missing until it was edited in a later second. Only
+        # rows strictly older than the watermark second may be skipped.
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("b", updated_at="1795003600")],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        first = run()
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795003600|b",
+        )
+        # "a" is a new task in the watermark's second and sorts below "b".
+        feed.pages[0]["data"]["items"] = [
+            _task("b", updated_at="1795003600"),
+            _task("a", updated_at="1795003600"),
+        ]
+        for _ in range(3):
+            result = run()
+        stored = {
+            row["external_id"]
+            for row in self.conn.execute("SELECT external_id FROM tasks")
+        }
+        self.assertEqual(stored, {"a", "b"})
+        self.assertEqual(result["inserted"], 0)
+        # An older row is still stale and stays out.
+        feed.pages[0]["data"]["items"] = [
+            _task("b", updated_at="1795003600"),
+            _task("z", updated_at="1795003599"),
+        ]
+        result = run()
+        self.assertEqual(result["inserted"], 0)
+        self.assertEqual(
+            {
+                row["external_id"]
+                for row in self.conn.execute("SELECT external_id FROM tasks")
+            },
+            {"a", "b"},
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_task_sync_one_stamp_feed_past_the_page_cap_completes(self):
         # 600 tasks, one updated_at, six pages, max_items=1000: the cap stops the
         # first sync after five pages. The resume page has to bring the sixth
