@@ -77,6 +77,17 @@ then asserts that the number of assets equals the number of regular files in
 `gh api -X PATCH .../releases/<id> -F draft=false`. A failure at any point
 leaves a draft, never a public Release with missing or partial assets.
 
+**The draft id comes from the release list, not from the tag.** `publish` asks
+`gh api --paginate .../releases?per_page=100 --jq '.[] | [.id, .tag_name, .draft] | @tsv'`
+and `.github/scripts/release_draft_id.py` picks the one entry whose `tag_name` is
+the tag **and** whose `draft` is `true`, refusing on zero or two matches. The
+obvious endpoint, `GET /releases/tags/<tag>`, resolves published releases only,
+so it returns 404 for the draft the step created one line earlier: that 404 was
+the whole reason a `v*` tag could never publish (#332). `--paginate` is
+load-bearing (past 100 releases a single page misses the draft) and the parser
+is unit-tested in `tests/test_release_draft_id.py`, because a mocked endpoint
+cannot prove what the real API does.
+
 **Three states, fail closed.** The existence check refuses rather than
 self-heals:
 

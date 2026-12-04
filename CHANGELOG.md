@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A `v*` tag can publish again (#332): the publish job asked
+  `GET /releases/tags/<tag>` for the id of the draft it had created one line
+  earlier, and that endpoint resolves published releases only, so the call 404'd
+  under `set -euo pipefail`, the step failed and the draft stayed behind for
+  every later run to refuse. The id now comes from the paginated release list,
+  matched on `tag_name` **and** `draft` with exactly one match or a fail-closed
+  error naming the count, via `.github/scripts/release_draft_id.py` (unit-tested
+  for 1/0/2 matches, a published-only tag, a malformed line and an unreadable
+  file). Proven end-to-end in a scratch private repo: the run printed
+  `Published v0.26.1 as release 469814040 with 4 assets.`, then
+  `GET /releases/tags/v0.26.1` returned 200 with the `UNSIGNED — …` marker
+  leading the body, and a pre-existing draft of another tag was still refused
+  with its recover command.
 - Replay gains the `dry-run` mode (#249): `replay.dry_run(conn, run_id)`
   re-executes a run's local-only steps in a fresh home and a fresh database,
   takes every cross-boundary step from its recording without calling it, and
