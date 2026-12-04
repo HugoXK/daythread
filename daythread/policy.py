@@ -6,7 +6,7 @@ import fnmatch
 import sqlite3
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 RISKS = ("read", "write", "external", "destructive")
 DECISIONS = ("allow", "ask", "deny")
@@ -458,6 +458,37 @@ def evaluate(
         specificity=rule_specificity(winner),
         priority=winner.priority,
     )
+
+
+def explain(
+    rules: Iterable[Rule],
+    request: Request,
+    *,
+    legacy: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """The ordered match chain and the winner behind one ``evaluate`` call.
+
+    The chain is precedence order (specificity, priority, rule id); the verdict
+    is deny-first, so ``selected`` marks the deciding rule even when a more
+    specific allow matched first.
+    """
+    compiled = list(rules)
+    if legacy is not None:
+        compiled.extend(compile_legacy(legacy))
+    verdict = evaluate(compiled, request)
+    matched = [rule for rule in compiled if rule.enabled and _matches(rule, request)]
+    ordered = sorted(matched, key=_order_key)
+    return {
+        "decision": verdict.decision,
+        "rule_id": verdict.rule_id,
+        "reason": verdict.reason,
+        "chain": [
+            {"rule_id": rule.id, "decision": rule.decision,
+             "specificity": rule_specificity(rule), "priority": rule.priority,
+             "reason": rule.reason, "selected": rule.id == verdict.rule_id}
+            for rule in ordered
+        ],
+    }
 
 
 # --- Versioned documents (slice c of #50) -----------------------------------

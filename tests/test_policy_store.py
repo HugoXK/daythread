@@ -464,6 +464,25 @@ class PolicyStoreTest(unittest.TestCase):
         self.assertEqual(version, 1)
         self.assertEqual([rule.id for rule in rules], ["mail.external", "webhook.write"])
 
+    def test_load_document_returns_the_stored_bytes_and_version(self):
+        policy_store.activate(self.conn, DOC)
+        record = policy_store.load_document(self.conn)
+        self.assertEqual(record["version"], 1)
+        self.assertEqual(record["digest"], policy_store.document_digest(DOC))
+        self.assertEqual(record["document"], DOC)
+
+    def test_load_document_refuses_bytes_that_do_not_match_the_digest(self):
+        policy_store.activate(self.conn, DOC)
+        self.conn.execute("UPDATE policy_versions SET document_json = ? WHERE version = 1",
+                          (json.dumps({"version": 1, "rules": []}),))
+        self.conn.commit()
+        with self.assertRaises(policy_store.PolicyVersionError):
+            policy_store.load_document(self.conn)
+
+    def test_load_document_with_no_active_version_raises(self):
+        with self.assertRaises(policy_store.PolicyVersionError):
+            policy_store.load_document(self.conn)
+
     def test_unreadable_active_version_raises_instead_of_falling_back(self):
         self.conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",

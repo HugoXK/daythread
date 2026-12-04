@@ -1477,6 +1477,26 @@ def resolve_conflict(
 
     Nothing here runs automatically: every mode is a user-initiated choice
     recorded with its ledger event, fact history, resolution row and audit.
+
+    ``time_range`` takes no boundaries from the caller: it keeps every variant in
+    its own range, in the order of the members' **stored** ``valid_from`` values,
+    which is what the writer's clock produced at ``add_fact`` time. That order is
+    the contract, not an inference made from this request: two identical requests
+    can only differ here when the stored rows differ. The rules are stated so a
+    caller can predict the answer from ``GET /v1/conflicts/{id}``:
+
+    * every member must carry a readable ``valid_from``;
+    * the starts must be pairwise distinct — two variants that start at the same
+      instant cannot be split, so the resolve is refused as ``validation_error``
+      (HTTP 400) — a bad request, not the 409 race category — rather than pick an
+      order neither row supports;
+    * a member that already has a ``valid_to`` keeps it, a missing end becomes the
+      next member's start, and the last member's open end stays open.
+
+    The recorded resolution carries ``order`` (the applied order) and
+    ``boundaries`` (``{fact_id: {"from": stored start, "to": end applied}}``), so
+    the response says which boundaries were used instead of leaving the caller to
+    re-derive them.
     """
     if mode not in CONFLICT_MODES:
         raise ValueError(
@@ -1603,6 +1623,13 @@ def resolve_conflict(
                 after = get_fact(conn, fact["id"])
                 _append_history(conn, fact["id"], event["id"], "resolve", before, after)
             resolution["valid_to"] = boundaries
+            resolution["boundaries"] = {
+                fact["id"]: {
+                    "from": fact["valid_from"],
+                    "to": boundaries.get(fact["id"]),
+                }
+                for fact in ordered
+            }
         else:
             winner = chosen
             assert winner is not None

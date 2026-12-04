@@ -42,6 +42,7 @@ from . import (
     outbound,
     planner,
     policy,
+    policy_store,
     privacy,
     proactivity,
     receipt,
@@ -52,6 +53,7 @@ from . import (
     skills,
     sync,
     syncops,
+    tools,
     webhook,
 )
 from .crypto import SecretVault
@@ -529,6 +531,15 @@ def build_parser() -> argparse.ArgumentParser:
     pol_set.add_argument("decision", choices=policy.DECISIONS)
     pol_lint = pol_sub.add_parser("lint", help="validate a policy document")
     pol_lint.add_argument("path", metavar="PATH", help="JSON policy document, or - for stdin")
+    pol_explain = pol_sub.add_parser("explain", help="explain which rule decides one tool call")
+    pol_explain.add_argument("--tool", required=True, metavar="NAME")
+    pol_explain.add_argument("--args", default=None, metavar="JSON", help="arguments, printed redacted")
+    pol_explain.add_argument("--principal", default=None, metavar="NAME")
+    pol_explain.add_argument("--risk", choices=policy.RISKS, default=None)
+    pol_export = pol_sub.add_parser("export", help="write the active policy document to a file")
+    pol_export.add_argument("--out", required=True, metavar="PATH")
+    pol_import = pol_sub.add_parser("import", help="validate a policy document, then activate it")
+    pol_import.add_argument("path", metavar="PATH", help="JSON document, or - for stdin")
 
     signal = sub.add_parser("signal", help="ingest and list proactivity signals")
     signal_sub = signal.add_subparsers(dest="signal_cmd", required=True)
@@ -618,11 +629,17 @@ def build_parser() -> argparse.ArgumentParser:
     connector_sync = connector_sub.add_parser("sync", help="sync a connected connector")
     connector_sync.add_argument("id")
     connector_sync.add_argument(
-        "--reset", action="store_true", help="clear the whole sync state before sync"
+        "--reset",
+        action="store_true",
+        help="clear the whole stored sync state before syncing",
     )
-    connector_state = connector_sub.add_parser("state", help="show connector sync state")
+    connector_state = connector_sub.add_parser(
+        "state", help="show a connector's stored sync state"
+    )
     connector_state.add_argument("id")
-    connector_reset = connector_sub.add_parser("reset", help="clear a connector's sync state")
+    connector_reset = connector_sub.add_parser(
+        "reset", help="clear the whole stored sync state for a connector"
+    )
     connector_reset.add_argument("id")
     connector_call = connector_sub.add_parser("call", help="propose a connector action")
     connector_call.add_argument("id")
@@ -2116,6 +2133,12 @@ def _policy(args: argparse.Namespace, conn) -> None:
     elif args.policy_cmd == "set":
         policy.set_policy(conn, args.risk, args.decision)
         print("policy {} = {}".format(args.risk, args.decision))
+    elif args.policy_cmd == "explain":
+        _policy_explain(args, conn)
+    elif args.policy_cmd == "export":
+        _policy_export(args, conn)
+    elif args.policy_cmd == "import":
+        _policy_import(args, conn)
     elif args.policy_cmd == "lint":
         text = _read_policy_document(args.path)
         try:
@@ -2131,6 +2154,159 @@ def _policy(args: argparse.Namespace, conn) -> None:
                     summary["version"], summary["rule_count"]
                 )
             )
+
+
+POLICY_EXPORT_FORMAT = "daythread.policy-export.v1"
+
+
+def _policy_usage(args: argparse.Namespace, message: str) -> None:
+    """A malformed invocation or unreadable path: exit 2, nothing activated."""
+    print("error: {}".format(message), file=sys.stderr)
+    args.exit_code = 2
+
+
+def _policy_explain(args: argparse.Namespace, conn) -> None:
+    try:
+        spec = tools.get_tool(args.tool)
+    except KeyError:
+        _policy_usage(args, "unknown tool: {} (see `dt doctor --json`)".format(args.tool))
+        return
+    context: Dict[str, str] = {}
+    rendered: Dict[str, Any] = {}
+    if args.args is not None:
+        try:
+            arguments = json.loads(args.args)
+        except ValueError as exc:
+            _policy_usage(args, "arguments must be valid JSON: {}".format(exc))
+            return
+        if not isinstance(arguments, dict):
+            _policy_usage(args, "--args must be a JSON object")
+            return
+        rendered = obs.redact(arguments)
+        for dimension in policy.CONTEXT_DIMENSIONS:
+            if arguments.get(dimension) is None:
+                continue
+            if not isinstance(arguments[dimension], str):
+                _policy_usage(args, "argument {!r} must be a string".format(dimension))
+                return
+            context[dimension] = arguments[dimension]
+    request = policy.Request(
+        principal=args.principal or runtime.POLICY_PRINCIPAL,
+        capability=spec.capability, tool=args.tool, risk=args.risk or spec.risk,
+        resource=None, context=context,
+    )
+    try:
+        version, rules = policy_store.load_active(conn)
+    except policy_store.PolicyVersionError as exc:
+        # An explanation from rules the gate would not use is a false answer.
+        raise ValueError("policy is unavailable: {}".format(exc))
+    legacy = policy.load_policy(conn) if version is None else None
+    result = policy.explain(rules, request, legacy=legacy)
+    result.update(
+        {
+            "request": {
+                "principal": request.principal, "capability": request.capability,
+                "tool": request.tool, "risk": request.risk, "resource": request.resource,
+                "context": dict(request.context),
+            },
+            "args": rendered,
+            "policy_version": version,
+            "source": "legacy settings" if version is None else "policy version {}".format(version),
+        }
+    )
+    if args.as_json:
+        _print_json(result)
+        return
+    print("request: {}".format(json.dumps(result["request"], sort_keys=True)))
+    print("args: {}".format(json.dumps(rendered, sort_keys=True)))
+    print("policy: {}".format(result["source"]))
+    if not result["chain"]:
+        print("chain: (no rule matched)")
+    for index, item in enumerate(result["chain"], start=1):
+        print("chain {}: {} {} specificity={} priority={} {} {}".format(
+            index, item["rule_id"], item["decision"], item["specificity"],
+            item["priority"], item["reason"], "<- selected" if item["selected"] else ""))
+    print("decision: {} via {} ({})".format(
+        result["decision"], result["rule_id"] or "no rule", result["reason"]))
+
+
+def _policy_export(args: argparse.Namespace, conn) -> None:
+    try:
+        record = policy_store.load_document(conn)
+    except policy_store.PolicyVersionError as exc:
+        raise ValueError(str(exc))
+    _, rules = policy.validate_document(record["document"])
+    summary = {"version": record["version"], "digest": record["digest"],
+               "rule_count": len(rules)}
+    payload = dict(summary, format=POLICY_EXPORT_FORMAT, document=record["document"])
+    target = Path(args.out).expanduser()
+    temporary = target.with_name(target.name + ".tmp")
+    try:
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temporary, target)
+    except OSError as exc:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        _policy_usage(args, "cannot write policy document {}: {}".format(args.out, exc))
+        return
+    if args.as_json:
+        _print_json(dict(summary, ok=True, path=str(target)))
+        return
+    print("exported policy version {} ({} rule(s), digest {}) to {}".format(
+        record["version"], len(rules), record["digest"][:12], target))
+
+
+def _unwrap_export(payload: Dict[str, Any]) -> Any:
+    """A bare document, or an export wrapper whose digest is checked on its bytes."""
+    if not isinstance(payload, dict) or "document" not in payload:
+        return payload
+    unknown = sorted(set(payload) - {"format", "version", "digest", "rule_count", "document"})
+    if unknown:
+        raise policy.PolicyRuleError("import: unknown field(s): {}".format(", ".join(unknown)))
+    if payload.get("format") not in (None, POLICY_EXPORT_FORMAT):
+        raise policy.PolicyRuleError("import: bad export format {!r}".format(payload.get("format")))
+    version, recorded = payload.get("version"), payload.get("digest")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise policy.PolicyRuleError("import: the export has no version")
+    if not isinstance(recorded, str) or not recorded:
+        raise policy.PolicyRuleError("import: the export has no digest")
+    actual = policy_store.document_digest(payload["document"])
+    if actual != recorded:
+        raise policy.PolicyRuleError(
+            "import: document digest {} does not match the digest recorded for "
+            "version {}".format(actual, version))
+    return payload["document"]
+
+
+def _policy_import(args: argparse.Namespace, conn) -> None:
+    try:
+        text = _read_policy_document(args.path)
+    except ValueError as exc:
+        _policy_usage(args, str(exc))
+        return
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        _policy_usage(args, "policy document is not valid JSON: {}".format(exc))
+        return
+    document = _unwrap_export(payload)
+    _, rules = policy.validate_document(document)
+    digest = policy_store.document_digest(document)
+    current = policy_store.active_version(conn)
+    if current is not None and policy_store.load_version(conn, current)[0] == digest:
+        if args.as_json:
+            _print_json({"ok": True, "changed": False, "version": current, "digest": digest})
+        else:
+            print("policy document already active: version {} (no change)".format(current))
+        return
+    result = policy_store.activate(conn, document, created_by="cli", source="policy.import")
+    if args.as_json:
+        _print_json({"ok": True, "changed": True, **result})
+        return
+    print("imported policy version {} ({} rule(s), digest {})".format(
+        result["version"], result["rule_count"], result["digest"][:12]))
 
 
 def _signal(args: argparse.Namespace, conn) -> None:
@@ -3768,12 +3944,26 @@ def _print_run(
             print("  next:   dt ledger {} --verify".format(run["id"]))
     if steps:
         for step in run.get("steps", []):
+            payload = step.get("payload") or {}
             if verbose:
-                detail = json.dumps(step["payload"], ensure_ascii=False)
+                detail = json.dumps(payload, ensure_ascii=False)
             else:
-                payload = step.get("payload") or {}
                 detail = payload.get("summary", "") if isinstance(payload, dict) else ""
             print("  [{:>2}] {:<18} {}".format(step["seq"], step["kind"], detail))
+            if isinstance(payload, dict) and payload.get("effective_sandbox"):
+                print("        {}".format(_render_sandbox(payload["effective_sandbox"])))
+
+
+def _render_sandbox(record: Dict[str, Any]) -> str:
+    """One evidence line per step: backend, profile hash prefix, capabilities."""
+    limits = record.get("limits") or {}
+    limit_text = ",".join("{}={}".format(key, value) for key, value in sorted(limits.items())
+                          if value is not None)
+    parts = [record.get("backend"), str(record.get("profile_sha256") or "")[:12],
+             record.get("fs_read"), record.get("fs_write"), record.get("network_hosts"),
+             limit_text or "-"]
+    return ("sandbox: backend={} profile={} fs_read={} fs_write={} network_hosts={} "
+            "limits={}").format(*parts)
 
 
 def _is_undoable(run: Dict[str, Any]) -> bool:

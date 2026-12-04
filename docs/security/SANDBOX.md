@@ -141,7 +141,30 @@ manifest that declares that dimension will be refused at spawn time.
 
 ## What is recorded
 
-`run_confined()` returns the effective profile (backend, ABI, resolved read and
-write paths, allowed ports, whether seccomp was installed) and `setup_ms`
-measured inside the child. Slice `64e` writes that profile into the step
-payload so the ledger records what actually ran, not what the manifest wished.
+Every isolated step that ran through a resolved plan carries one
+`effective_sandbox` block in its executed step payload:
+
+| key | value |
+|---|---|
+| `backend` | the backend that actually ran: `none` (unwrapped), `sandbox-exec`, `docker`, `bwrap` |
+| `profile_sha256` | sha256 over canonical `{"backend": ..., "profile": {...}}`, so no two backends or declarations share a hash |
+| `fs_read`, `fs_write`, `network_hosts` | counts of the resolved declaration — never the paths or hosts |
+| `limits` | `max_memory_mb`, `max_cpu_seconds`, `max_processes` (`null` when unset) |
+
+The block is the **plan**, not a claim that a backend enforced every dimension:
+`backend: none` means the child ran unwrapped, and the counts describe what
+`sandbox_profile.effective` resolved. The three legacy backends do not consume
+declared profiles yet (`#299`); until then read the backend name as the
+enforcement statement and the counts as the declaration. `run_confined()` still
+returns the landlock profile it applied plus `setup_ms`.
+
+`dt run show <id>` prints one `sandbox:` line per step carrying the block, and
+`--json` exposes it verbatim; a non-isolated step has no key at all (absence, not
+`null`), and an in-process fallback does not get one either.
+
+`sandbox.starts.<backend>` counts isolated children actually spawned. A
+fail-closed refusal (unknown or unavailable backend) increments
+`sandbox.denials.unsupported` and writes one chained `sandbox.unsupported` audit
+row naming the backend, tool and refusal — never a start, and no executed step.
+Backends do not classify their own denials yet, so no `sandbox.violation` row is
+written today: a child they stop surfaces as a failed step with their error.

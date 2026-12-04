@@ -393,8 +393,15 @@ a cluster resolved a second time keeps the earlier decision under
 printed on its own diff line in the text output (`taint untrusted`) and appears
 as a `taint` cell in `/ui/conflicts` and as a JSON field, and
 `archive-stale` never archives a row that belongs to an open conflict — the
-cluster stays reviewable instead of disappearing. `time_range` fills only a
-`valid_to` that is empty; an end that is already set is left alone.
+cluster stays reviewable instead of disappearing. `time_range` takes no
+boundaries from the caller: it orders the variants by their stored `valid_from`
+(the writer's clock, whole seconds), fills only a `valid_to` that is empty, and
+leaves an end that is already set alone; the last variant's open end stays open.
+Every member needs a readable `valid_from` and the starts must be distinct — a tie
+is refused as `validation_error` (the API answers HTTP 400 with
+`time_range requires distinct valid_from timestamps`) instead of being ordered
+arbitrarily, and nothing is written. The recorded resolution states `order` and
+the `boundaries` it applied.
 Imported Markdown is `untrusted` by default (pass `--trusted` to mark a vault
 trusted); re-import skips identical evidence and appends new evidence instead
 of creating a duplicate fact, keeps a deleted or superseded row dead rather
@@ -430,13 +437,16 @@ dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
 dt approve <id> | reject <id> | undo <id> | resume <id> | cancel <id>
-dt policy show | set <risk> <allow|ask|deny> | lint <file>
+dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
 ```
 
 `taint=untrusted` forces approval for every non-read step.
 
 `dt run show` adds the lease to the run view: `lease_owner`, `lease_until` and
-`fencing_token`. The token is monotonic per run: every claim increments it, and
+`fencing_token`. An isolated step that ran through a resolved sandbox plan adds
+one `sandbox:` line (backend, profile hash prefix, capability counts) under its
+step row; see [SANDBOX.md](security/SANDBOX.md#what-is-recorded). The token is
+monotonic per run: every claim increments it, and
 a ledger or idempotency write is accepted only while the writer's token still
 matches `runs.fencing_token`. An executor whose lease was taken over gets
 `409 fencing_rejected` (`conflict`, not retryable) on its next write and stops
@@ -779,9 +789,60 @@ error: document.rules[0].match.url_host: regex-looking pattern '^api\\.example\\
 Duplicate rule ids are refused too (`document.rules[1].id: duplicate rule id ...`).
 Lint writes no policy state: no policy file, setting, table or run, but it still
 opens the database like every command, so a fresh `--home` gets the empty
-database every command creates, and a document that lints clean is **not active** — loading
-and activating a policy document is slice c. Exit codes: `0` valid, `1` invalid
+database every command creates, and a document that lints clean is **not
+active** — activation is `dt policy import`. Exit codes: `0` valid, `1` invalid
 (or unreadable).
+
+### Explaining a decision
+
+```bash
+dt policy explain --tool message.send
+dt policy explain --tool connector.call --args '{"taint": "untrusted"}'
+dt --json policy explain --tool message.send --principal agent
+```
+
+`explain` evaluates the tool's declared capability and risk against the exact
+rules the gate would use — the active policy version when there is one, the
+compiled `legacy.<risk>` settings otherwise — and prints the match chain in
+precedence order with the winning rule marked `<- selected`; the verdict is
+deny-first, so a deny wins even when a more specific allow matched first.
+
+`--args` must be a JSON object. Keys naming a policy context dimension (`taint`,
+`source`, `recipient_domain`, `url_host`, `repo`, `time_window`, `budget_state`)
+feed the request; the object is printed with secret-shaped keys (`token`,
+`secret`, `password`, `authorization`, `api_key`, `cookie`, nested too) replaced
+by `[REDACTED]`. `--risk` and `--principal` override the registry.
+
+`--json` returns `request`, `args`, `policy_version`, `source`, the ordered
+`chain` (`rule_id`, `decision`, `specificity`, `priority`, `reason`, `selected`)
+and the winning `rule_id`, `decision`, `reason`; a legacy install reports
+`policy_version: null`. Exit codes: `0` explained, `2` malformed invocation
+(unknown tool, `--args` not a JSON object or a non-string context value), `1`
+when the active policy cannot be read — rules the gate would not use are never
+explained.
+
+### Exporting and importing
+
+```bash
+dt policy export --out policy.json
+dt policy import policy.json
+dt policy import -            # read from stdin
+```
+
+`export` writes the active document as versioned JSON (activation `version`,
+`digest` of its canonical bytes, `rule_count`, `document`) atomically: a
+temporary file is renamed over the target. A settings-only install has no active
+version and is refused (exit `1`, nothing written).
+
+`import` accepts that export or a bare `{"version": 1, "rules": [...]}` document
+and validates before touching state: an unreadable path, invalid JSON or a
+non-string context value is exit `2` and activates nothing; an unknown match
+dimension, a malformed rule, an unknown export field or a `digest` that does not
+match is exit `1` and the active version is unchanged. Activation is one
+transaction, so a document is fully active or not at all. Importing the active
+document is a successful no-op (`policy document already active: version N (no
+change)`), so the history does not fork; bytes already stored under an older
+version re-activate that version instead of duplicating it.
 
 ## Connectors and skills
 
@@ -793,44 +854,35 @@ dt connector items <id>
 dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 ```
 
-### Connector task sync (Feishu/Lark)
+### Connector sync state (Feishu/Lark tasks)
 
-`dt connector sync feishu.tasks` keeps three `task_sync_*` keys per connector.
-They are **Feishu/Lark task-sync** keys, not generic connector state:
+`feishu.tasks` keeps its place between passes in three state keys, shown by
+`dt connector state feishu.tasks`:
 
-- `task_sync_token` — the watermark: the newest `updated_at` among the tasks
-  actually stored, at the precision the provider sent (milliseconds kept), with
-  the task `guid` as tiebreak; `completed_at`, then `created_at`, are the
-  fallbacks when a task carries no `updated_at` at all. A steady-state pass
-  lists only tasks at or above it, and a task created in the watermark's second
-  that was not stored yet is still ingested.
-- `task_sync_page` — the page the next listing continues from.
-- `task_sync_floor` — the last row the previous pass stored. The next pass
-  re-reads `task_sync_page`, drops the rows up to the floor and drains
-  everything after it, so both a cut inside one page (the `connector.max_items`
-  slice) and a page-cap stop keep making progress.
+- `task_sync_token` - the steady-state watermark: the newest stored task's
+  provider `updated_at` at the provider's own precision, with the task `guid` as
+  a tiebreak (falling back to `completed_at`, then `created_at`, when a task has
+  no `updated_at`). Rows strictly older than it are the drain's work.
+- `task_sync_page` - the page the next listing continues from, when a pass was
+  cut inside a page or stopped at the page cap.
+- `task_sync_floor` - the row the last pass stopped on, as its provider stamp:
+  the next pass drains the rows after it in provider order instead of skipping
+  them.
 
-`cap_hit` in the sync result (also printed by `dt connector sync`, in the
-connector tool summary and in the audit detail) means rows were actually left
-for the next sync. An idle pass stores nothing and does not promise more.
+The sync result's `cap_hit` (also the parenthetical in `dt connector sync`) means
+rows really were left for the next sync; a pass that stored nothing promises no
+more. A malformed page, or a page with no next-page token, leaves the watermark,
+the page and the floor untouched.
 
-A malformed page or a missing next-page token is not a clean boundary: the pass
-leaves the watermark, the page and the floor exactly where the last clean pass
-wrote them, and the next sync retries that page. The watermark only moves
-forward on a clean pass and never over a page that was not read.
+Retention (`dt maintenance prune`) never deletes a stored task whose
+`provider_ts` equals the watermark's stamp: that row is what the next pass
+compares against, so it survives until the watermark moves past it. The same
+tasks are stored with `provider_ts` in their `connector_items` payload, which is
+how retention recognises them.
 
-`dt connector sync <id> --reset` and `dt connector reset <id>` clear the whole
-stored sync state for that connector — watermark, page and floor — not just a
-cursor. There is no exactly-once delivery: clearing the state (or an expired
-page token, which drops it too) re-lists work, and the stored rows stay single
-because the item id is derived from the connector and `external_id`.
-
-Retention and the task sync own the same `connector_items` rows on two different
-clocks. A connector that holds a `task_sync_token` keeps its `connector_items`
-rows through `dt maintenance prune`, because the steady-state filter decides
-"already seen" by finding the row in the watermark's second; every other
-connector's rows are pruned by age as before. `dt maintenance prune` still
-reports `connector_items` only when it removed rows.
+`dt connector reset <id>` clears the whole stored sync state of the connector -
+watermark, page and floor - and `dt connector sync <id> --reset` does the same
+before syncing.
 
 `dt connector call` is registered as an external tool whose spec-level fallback
 is `irreversible`: only actions that declare a per-action undo recipe (today

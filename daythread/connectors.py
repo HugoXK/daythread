@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 from . import net, obs, syncops
@@ -924,14 +924,21 @@ def _feishu_task_items(
         status = str(task.get("status", "")).lower()
         if status not in ("todo", "done"):
             status = "done" if task.get("completed_at") else "todo"
+        payload = {
+            "title": task.get("summary") or "(untitled)",
+            "status": "done" if status == "done" else "open",
+            "due": _iso_from_feishu(due_ts),
+        }
+        if stamp is not None:
+            # The provider timestamp the watermark is taken from belongs to
+            # the row: retention pins the rows inside the watermark's own
+            # stamp by reading it back (`task_rows_pinned_by_retention`), and
+            # the stored payload is the only place it survives the listing.
+            payload["provider_ts"] = stamp[1]
         item = {
             "kind": "task",
             "external_id": external_id,
-            "payload": {
-                "title": task.get("summary") or "(untitled)",
-                "status": "done" if status == "done" else "open",
-                "due": _iso_from_feishu(due_ts),
-            },
+            "payload": payload,
         }
         if stamp is not None:
             item["_feishu_task_ts"] = stamp
@@ -1923,6 +1930,49 @@ def _drop_stored_task_rows(
     filtered.resume_from = getattr(listing, "resume_from", "")
     filtered.floor = getattr(listing, "floor", None)
     return filtered
+
+
+def task_rows_pinned_by_retention(
+    conn: sqlite3.Connection, cutoff: str
+) -> Set[str]:
+    """The ``connector_items`` ids retention must keep for a task watermark.
+
+    The steady-state filter (:func:`_drop_stored_task_rows`) decides "already
+    stored" for a row inside the watermark's own stamp by looking that row up in
+    ``connector_items``. Retention deletes rows by *storage* time and knows
+    nothing about that stamp, so a prune that outlives the second makes the next
+    pass re-ingest a row it had already stored (#295).
+
+    A row is pinned when the ``provider_ts`` written at store time equals the
+    watermark's stamp - exactly the rows the filter consults, and nothing more.
+    Rows without that value (written before it existed, or unreadable) are not
+    pinned: they prune as before and only cost the ignored re-insert the defect
+    was about. A connector with no readable watermark pins nothing.
+    """
+    pinned: Set[str] = set()
+    rows = conn.execute(
+        "SELECT connector, value FROM connector_state WHERE key = ?",
+        (TASK_CURSOR_KEY,),
+    ).fetchall()
+    for row in rows:
+        watermark = _feishu_task_cursor({TASK_CURSOR_KEY: row["value"]})
+        if watermark is None:
+            continue
+        for item in conn.execute(
+            "SELECT id, payload FROM connector_items "
+            "WHERE connector = ? AND kind = 'task' AND ts < ?",
+            (row["connector"], cutoff),
+        ).fetchall():
+            try:
+                payload = json.loads(item["payload"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            parsed = _feishu_timestamp(payload.get("provider_ts"))
+            if parsed is not None and parsed[0] == watermark[0]:
+                pinned.add(item["id"])
+    return pinned
 
 
 def sync(

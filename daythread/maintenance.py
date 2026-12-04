@@ -5,7 +5,9 @@ from __future__ import annotations
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Set
+from typing import Any, Dict
+
+from . import connectors
 
 FINAL_RUN_STATES = (
     "completed",
@@ -49,22 +51,6 @@ def stats(conn: sqlite3.Connection) -> Dict[str, Any]:
     }
 
 
-def _task_watermarked_connectors(conn: sqlite3.Connection) -> Set[str]:
-    """Connectors whose ``connector_items`` rows are live task-sync state.
-
-    The marker is ``connectors.TASK_CURSOR_KEY``: while a connector holds it,
-    the steady-state task filter finds "already seen" rows in
-    ``connector_items``, so those rows are state, not history (#295).
-    """
-    from .connectors import TASK_CURSOR_KEY
-
-    rows = conn.execute(
-        "SELECT connector FROM connector_state WHERE key = ?",
-        (TASK_CURSOR_KEY,),
-    ).fetchall()
-    return {row["connector"] for row in rows}
-
-
 def prune(
     conn: sqlite3.Connection,
     older_than_days: int = 90,
@@ -101,13 +87,6 @@ def prune(
     # The audit table is deliberately absent here: deleting a row would break
     # the v20 hash chain (seq gap) and `dt audit --verify` would fail. Retention
     # needs an export/anchor gate and lands as a separate change (#57 follow-up).
-    #
-    # ``connector_items`` is handled on its own: the Feishu task sync decides
-    # "already seen" by finding the row in the watermark's second, so a
-    # connector that holds a ``task_sync_token`` needs its rows to outlive the
-    # retention window (#295). Pruning them made the next pass treat the task as
-    # unseen and store it again, so those rows are kept and the rest pruned.
-    watermarked = _task_watermarked_connectors(conn)
     simple = (
         ("events", "ts"),
         ("model_usage", "ts"),
@@ -127,13 +106,30 @@ def prune(
             "DELETE FROM {} WHERE {} < ?".format(table, column), (cutoff,)
         ).rowcount
 
-    if watermarked:
+    # `connector_items` is pruned by storage time, but a task watermark still
+    # compares the rows inside its own stamp against this table to decide
+    # "already stored" (`connectors._drop_stored_task_rows`). Pruning that
+    # stamp makes the next pass re-ingest a row it already had (#295), so the
+    # rows the watermark still consults are pinned; a connector without a
+    # readable watermark prunes exactly as before.
+    pinned = connectors.task_rows_pinned_by_retention(conn, cutoff)
+    if pinned:
+        # The pinned ids travel in a temp table: `NOT IN (?,?,...)` would hit
+        # SQLite's bound-variable limit when one provider second holds a bulk
+        # import, and batching that list would delete the rows in every other
+        # batch.
+        conn.execute("DROP TABLE IF EXISTS temp.pinned_connector_items")
+        conn.execute("CREATE TEMP TABLE pinned_connector_items(id TEXT PRIMARY KEY)")
+        conn.executemany(
+            "INSERT INTO pinned_connector_items(id) VALUES(?)",
+            [(item_id,) for item_id in sorted(pinned)],
+        )
         removed["connector_items"] = conn.execute(
-            "DELETE FROM connector_items WHERE ts < ? AND connector NOT IN ({})".format(
-                ", ".join("?" for _ in watermarked)
-            ),
-            [cutoff] + sorted(watermarked),
+            "DELETE FROM connector_items WHERE ts < ? AND id NOT IN "
+            "(SELECT id FROM pinned_connector_items)",
+            (cutoff,),
         ).rowcount
+        conn.execute("DROP TABLE pinned_connector_items")
     else:
         removed["connector_items"] = conn.execute(
             "DELETE FROM connector_items WHERE ts < ?", (cutoff,)

@@ -2,26 +2,21 @@
 
 ## Unreleased
 
-- Restoring a pre-v24 backup fills the entity lookup key in (#292).
-  `restore_payload` accepts any payload at or below the current schema and
-  inserts only the columns that payload carries, so a v23-era payload restored
-  `entities` rows with `name_key` NULL while the v24 migration could not re-run
-  on an already-upgraded database. The write-time resolver compares `name_key`,
-  so the next write for that person created a second entity. The restore path
-  now backfills the key for the rows it wrote (same normalization as the
-  migration, NULL rows only, idempotent), `resolve_alias`'s docstring stops
-  promising a raise it cannot perform and points at `entities.audit_aliases`
-  instead, and `docs/ENTITIES.md` is linked from the README docs list.
-- Retention no longer prunes the `connector_items` rows a task watermark still
-  depends on (#295). The Feishu task filter decides "already seen" by finding
-  the row in the watermark's second, so pruning those rows made the next
-  steady-state pass treat the task as unseen, read the feed again and store the
-  row that had just been deleted, every time a retention run outlived the
-  watermark's second. A connector that holds a `task_sync_token` now keeps its
-  `connector_items` rows; every other connector's rows are pruned by age as
-  before, `dt maintenance prune` keeps its return shape, and `docs/CLI.md`
-  states the rule (the connector task-sync state, the resume page and the floor,
-  and `cap_hit` are documented there too).
+- A restore of a pre-v24 payload backfills `entities.name_key` (#292): the key is
+  computed exactly as the v24 migration computes it (`normalize_alias` on the
+  canonical name, same fallback for an invisible-only name), inside the restore's
+  own transaction and only for rows that are still NULL, so a later write resolves
+  a restored entity instead of creating a second one. `resolve_alias`'s docstring
+  now names `audit_aliases` as the detector of a stored spelling that is not its
+  own normalized form instead of promising a raise it cannot perform, and
+  `docs/ENTITIES.md` is linked from the README docs list.
+- Retention no longer prunes the connector task row a watermark still compares
+  against (#295): a `feishu.tasks` item stores the provider stamp it was listed
+  with, `dt maintenance prune` keeps the rows whose stamp equals the
+  watermark's second (so the next sync sees them as stored instead of
+  re-ingesting them), and a connector without a readable watermark prunes as
+  before. `docs/CLI.md` documents the three task-sync state keys, `cap_hit`, the
+  pin and what the two reset commands clear (#296).
 - The in-step `seconds` cap (#282): when the budget caps a step's own timeout and
   that cap kills a step that had already started, the run now fails as
   `budget_exceeded:seconds` (allowance and elapsed named) instead of a plain
@@ -56,6 +51,18 @@
   parent directory — between two declared roots or between two subdirectories
   of one root — is refused `EXDEV`, because granting `_FS_REFER` would let a
   move land outside the profile and is documented as a residual.
+- Isolated steps record their sandbox plan (#301): an executed step gains an
+  `effective_sandbox` block with the backend that ran, a sha256 over
+  `{backend, profile}` and the counts and limits of the resolved declaration,
+  never paths or hosts. `dt run show` prints one `sandbox:` line per step and
+  `--json` exposes the block. `sandbox.starts.<backend>` counts spawned children;
+  a fail-closed refusal counts `sandbox.denials.unsupported` and writes one
+  `sandbox.unsupported` audit row, never a start.
+- Policy documents get `dt policy explain`, `export` and `import` (#302):
+  `explain` prints the match chain in precedence order with the winning rule,
+  `export` writes the active document (version, digest, rule count) atomically,
+  and `import` validates first then activates in one transaction: a refusal
+  leaves the active version untouched and re-importing it is a no-op.
 - Feishu/Lark task sync gets a durable watermark and recovers from an expired
   page token (#131). `task_sync_token` stores the newest `updated_at`
   (`completed_at`, then `created_at` as fallbacks) among the tasks actually

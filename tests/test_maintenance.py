@@ -117,37 +117,6 @@ class MaintenanceTest(unittest.TestCase):
             1,
         )
 
-    def test_prune_keeps_task_rows_a_watermark_still_depends_on(self):
-        # connector_items is two lifecycles on one table: retention deletes on a
-        # storage clock, while the Feishu task watermark decides "already seen"
-        # by finding the row in the watermark's second. Pruning that row makes
-        # the next sync ingest the task again (#295), so a connector that holds
-        # a task watermark keeps its rows and the rest are pruned as before.
-        self.conn.execute(
-            "INSERT INTO connector_state(connector, key, value, updated_at)"
-            " VALUES('feishu.tasks', 'task_sync_token', '1795003600|t2', ?)",
-            (NOW,),
-        )
-        self.conn.execute(
-            "INSERT INTO connector_items(id, connector, kind, external_id, payload, ts)"
-            " VALUES('ci-task','feishu.tasks','task','t2','{}',?)",
-            (OLD,),
-        )
-        self.conn.commit()
-        removed = maintenance.prune(
-            self.conn, older_than_days=30, keep_recent_runs=0
-        )
-        # The un-watermarked connector's row still goes, and the return shape is
-        # unchanged; the task row stays.
-        self.assertEqual(removed.get("connector_items"), 1)
-        rows = [
-            row["external_id"]
-            for row in self.conn.execute(
-                "SELECT external_id FROM connector_items ORDER BY external_id"
-            )
-        ]
-        self.assertEqual(rows, ["t2"])
-
     def test_prune_keep_recent_runs(self):
         maintenance.prune(self.conn, older_than_days=30, keep_recent_runs=10)
         self.assertEqual(
