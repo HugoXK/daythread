@@ -1979,8 +1979,12 @@ def _execute_step(
     budget: Dict[str, Any],
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     fencing_token: Optional[int] = None,
-) -> Optional[float]:
-    """Run one step and return the bytes it reported sending, if any."""
+) -> _StepCharge:
+    """Run one step and return what it measured, so the caller charges it once.
+
+    The charge carries the egress the tool reported, the wall clock of the
+    attempt that did the work, and whether that duration is an estimate (#280).
+    """
     spec = get_tool(step["tool"])
     # The seconds dimension is bounded during the step, not only before the
     # next one: cap the step's own timeout at what is left in the tightest
