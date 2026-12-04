@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from . import breakers, budgets, consent, obs, planner, policy, policy_store, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
+from .determinism import Clock, IdSource, uninjected_sources
 from .errors import (
     BudgetChargeFailedError,
     BudgetExceededError,
@@ -628,6 +629,8 @@ def propose_plan(
     parent_run: Optional[str] = None,
     force_approval: bool = False,
     taint: str = "trusted",
+    id_source: Optional[IdSource] = None,
+    clock: Optional[Clock] = None,
 ) -> Dict[str, Any]:
     normalized = planner.validate(steps)
     if taint not in ("trusted", "untrusted"):
@@ -652,9 +655,13 @@ def propose_plan(
     # Only the explicit override is stored; the rest of the envelope is read
     # live at execution time so `dt budget set` affects the next run.
     run_budget = dict(budget or {})
-    run_id = uuid4().hex
-    now = utc_now()
-    trace_id = obs.new_trace_id()
+    # #284: every id and timestamp this row records comes from a source the
+    # caller can replace; what was not replaced is stored on the run so a later
+    # inspect can say why the ledger is not replayable byte for byte.
+    run_id = (id_source or IdSource()).run_id()
+    trace_id = (id_source or IdSource()).trace_id()
+    now = (clock or Clock()).now()
+    not_replayable = canonical(uninjected_sources(id_source, clock))
     single = len(normalized) == 1
     tool_name = normalized[0]["tool"] if single else "plan"
     args = normalized[0]["args"] if single else {"steps": normalized}
@@ -670,8 +677,9 @@ def propose_plan(
             """
             INSERT INTO runs(
                 id, intent, tool, args, state, risk, decision, created_at, updated_at,
-                plan, budget, checkpoint, trace_id, idempotency_key, parent_run, taint
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                plan, budget, checkpoint, trace_id, idempotency_key, parent_run, taint,
+                not_replayable
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -690,6 +698,7 @@ def propose_plan(
                 idempotency_key,
                 parent_run,
                 taint,
+                not_replayable,
             ),
         )
         conn.commit()
@@ -909,7 +918,11 @@ def execute_run(
     home: Path,
     run_id: str,
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
+    clock: Optional[Clock] = None,
 ) -> Dict[str, Any]:
+    # #284: step timing reads this clock instead of the wall clock directly, so
+    # an injected clock makes the recorded step timestamps reproducible.
+    clock = clock or Clock()
     run = get_run(conn, run_id)
     if run["state"] not in ("approved", "running"):
         raise ValueError("run {} is {}, not executable".format(run_id, run["state"]))
@@ -960,6 +973,7 @@ def execute_run(
                 keeper,
                 parallel,
                 _failure_policy(conn),
+                clock,
             )
             if failure is not None:
                 return failure
@@ -1296,6 +1310,7 @@ def _execute_parallel(
     keeper: Optional["_LeaseKeeper"],
     max_parallel: int,
     failure_policy: str,
+    clock: Optional[Clock] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run ready-set steps concurrently and commit the ledger in canonical order.
 
@@ -1357,6 +1372,7 @@ def _execute_parallel(
     # step already finished, so the run is failed once the drain is done instead
     # of aborted mid-commit: raising here would drop the remaining canonical
     # commits and leave the run "running" with its lease held.
+    clock = clock or Clock()
     charge_failure: Optional[BaseException] = None
     charge_failed_step = False
 
@@ -1364,7 +1380,7 @@ def _execute_parallel(
         worker_conn = factory()
         try:
             with capture_appends() as events:
-                started_at = utc_now()
+                started_at = clock.now()
                 started = time.monotonic()
                 error: Optional[BaseException] = None
                 charge = _StepCharge()
@@ -1382,7 +1398,7 @@ def _execute_parallel(
                 except BaseException as exc:  # noqa: BLE001 - decision lives here
                     error = exc
                 ended = time.monotonic()
-                ended_at = utc_now()
+                ended_at = clock.now()
         finally:
             worker_conn.close()
         return {
@@ -1616,7 +1632,7 @@ def _execute_parallel(
                         wave_started = True
                     pending.discard(step["id"])
                     launched.add(step["id"])
-                    scheduled_at[step["id"]] = utc_now()
+                    scheduled_at[step["id"]] = clock.now()
                     groups[step["id"]] = wave
                     running_ids.add(step["id"])
                     checkpoint["running"] = {
@@ -1681,8 +1697,8 @@ def _execute_parallel(
                         "error": exc,
                         "started": time.monotonic(),
                         "ended": time.monotonic(),
-                        "started_at": utc_now(),
-                        "ended_at": utc_now(),
+                        "started_at": clock.now(),
+                        "ended_at": clock.now(),
                     }
                 if isinstance(outcome["error"], LeaseLostError):
                     # Another owner holds the run: do not touch its ledger.

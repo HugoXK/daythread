@@ -1838,6 +1838,12 @@ def _migrate_v26(conn: sqlite3.Connection) -> None:
     _add_column(conn, "cost_ledger", "estimated", "INTEGER NOT NULL DEFAULT 0")
 
 
+def _migrate_v27(conn: sqlite3.Connection) -> None:
+    # Which sources a run could not inject, for replay detection (#284).
+    # NULL means the run predates the column: "marker absent", not "replayable".
+    _add_column(conn, "runs", "not_replayable", "TEXT")
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1874,6 +1880,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(24, "entity canonical name key for write-time resolution", _migrate_v24),
     Migration(25, "entity delta sync op log, cursors, and conflicts", _migrate_v25),
     Migration(26, "measured vs estimated cost ledger rows", _migrate_v26),
+    Migration(27, "not_replayable marker on runs", _migrate_v27),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

@@ -13,6 +13,7 @@ diff two replays later depends on.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Any, Dict, List
 
@@ -23,6 +24,20 @@ MAX_RUN_ID_LENGTH = 128
 EXECUTED_KINDS = ("executed", "step.succeeded")
 FAILED_KINDS = ("execution_failed", "step.failed")
 DENIED_KINDS = ("denied",)
+
+
+def _not_replayable(run: Dict[str, Any]) -> Dict[str, Any]:
+    """The run's recorded sources-it-could-not-inject marker (#284)."""
+    raw = run.get("not_replayable")
+    if raw is None:
+        return {"recorded": False, "sources": None}
+    try:
+        sources = json.loads(raw)
+    except (TypeError, ValueError):
+        sources = []
+    if not isinstance(sources, list):
+        sources = []
+    return {"recorded": True, "sources": [str(name) for name in sources]}
 
 
 def _checked_run_id(run_id: Any) -> str:
@@ -97,7 +112,11 @@ def _failed(payload: Dict[str, Any]) -> Dict[str, Any]:
 def inspect_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
     """Reconstruct one run's plan, inputs, policy decisions and outputs.
 
-    Reads ``runs`` and ``run_steps`` only. A run that does not exist raises
+    Reads ``runs`` and ``run_steps`` only. ``not_replayable`` is the run's
+    recorded marker as ``{"recorded": bool, "sources": [...] | None}``: a run
+    written before the marker existed has ``recorded=False`` (unlike a run that
+    injected every source, which has ``recorded=True`` and ``sources=[]``).  A
+    run that does not exist raises
     :class:`~daythread.errors.NotFoundError`; a step whose payload is not the
     object it was written as raises :class:`~daythread.errors.LedgerCorruptError`
     naming the sequence number instead of silently rendering a skinned trace.
@@ -163,4 +182,5 @@ def inspect_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
         "trace": trace,
         "tool_calls": 0,
         "ledger_steps": len(steps),
+        "not_replayable": _not_replayable(run),
     }
