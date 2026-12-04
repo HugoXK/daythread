@@ -7,7 +7,7 @@ import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
-from daythread import connectors, crypto, oauth
+from daythread import connectors, crypto, maintenance, oauth
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ProviderError, ValidationError
 
@@ -813,6 +813,54 @@ class FeishuConnectorTest(unittest.TestCase):
             },
             {"a", "b"},
         )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_retention_does_not_make_the_watermark_second_replay(self):
+        # The steady-state filter decides "already seen" by looking the row up in
+        # connector_items, and retention owns the same rows on a storage clock.
+        # Once retention pruned the row the watermark's second refers to, the
+        # next pass found nothing, kept the task as unseen and stored it again
+        # (#295): a redundant provider read and a row that had just been pruned
+        # coming back.
+        feed = TaskFeed(
+            [
+                {
+                    "data": {
+                        "items": [_task("t2", updated_at="1795003600")],
+                        "has_more": False,
+                    }
+                }
+            ]
+        )
+        run = self._task_connector(feed)
+        self.assertEqual(run()["inserted"], 1)
+        self.assertEqual(
+            connectors.get_state(self.conn, "feishu.tasks")["task_sync_token"],
+            "1795003600|t2",
+        )
+        # Age the stored row past the retention window. Its provider stamp is the
+        # watermark, so it is exactly the row the next pass must still find.
+        self.conn.execute(
+            "UPDATE connector_items SET ts = '2000-01-01T00:00:00+00:00'"
+            " WHERE external_id = 't2'"
+        )
+        self.conn.commit()
+        removed = maintenance.prune(
+            self.conn, older_than_days=30, keep_recent_runs=0
+        )
+        before = len(feed.requests)
+        second = run()
+        self.assertEqual(second["inserted"], 0)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM connector_items"
+                " WHERE connector='feishu.tasks' AND external_id='t2'"
+            ).fetchone()[0],
+            1,
+        )
+        # The pass still reads the feed once; the replay added no request either.
+        self.assertEqual(len(feed.requests) - before, 1)
+        self.assertEqual(removed.get("connector_items", 0), 0)
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_task_sync_one_stamp_feed_past_the_page_cap_completes(self):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Set
 
 FINAL_RUN_STATES = (
     "completed",
@@ -49,6 +49,22 @@ def stats(conn: sqlite3.Connection) -> Dict[str, Any]:
     }
 
 
+def _task_watermarked_connectors(conn: sqlite3.Connection) -> Set[str]:
+    """Connectors whose ``connector_items`` rows are live task-sync state.
+
+    The marker is ``connectors.TASK_CURSOR_KEY``: while a connector holds it,
+    the steady-state task filter finds "already seen" rows in
+    ``connector_items``, so those rows are state, not history (#295).
+    """
+    from .connectors import TASK_CURSOR_KEY
+
+    rows = conn.execute(
+        "SELECT connector FROM connector_state WHERE key = ?",
+        (TASK_CURSOR_KEY,),
+    ).fetchall()
+    return {row["connector"] for row in rows}
+
+
 def prune(
     conn: sqlite3.Connection,
     older_than_days: int = 90,
@@ -85,11 +101,17 @@ def prune(
     # The audit table is deliberately absent here: deleting a row would break
     # the v20 hash chain (seq gap) and `dt audit --verify` would fail. Retention
     # needs an export/anchor gate and lands as a separate change (#57 follow-up).
+    #
+    # ``connector_items`` is handled on its own: the Feishu task sync decides
+    # "already seen" by finding the row in the watermark's second, so a
+    # connector that holds a ``task_sync_token`` needs its rows to outlive the
+    # retention window (#295). Pruning them made the next pass treat the task as
+    # unseen and store it again, so those rows are kept and the rest pruned.
+    watermarked = _task_watermarked_connectors(conn)
     simple = (
         ("events", "ts"),
         ("model_usage", "ts"),
         ("idempotency", "ts"),
-        ("connector_items", "ts"),
         ("messages", "ts"),
         ("candidates", "created_at"),
         ("signals", "ts"),
@@ -103,6 +125,18 @@ def prune(
     for table, column in simple:
         removed[table] = conn.execute(
             "DELETE FROM {} WHERE {} < ?".format(table, column), (cutoff,)
+        ).rowcount
+
+    if watermarked:
+        removed["connector_items"] = conn.execute(
+            "DELETE FROM connector_items WHERE ts < ? AND connector NOT IN ({})".format(
+                ", ".join("?" for _ in watermarked)
+            ),
+            [cutoff] + sorted(watermarked),
+        ).rowcount
+    else:
+        removed["connector_items"] = conn.execute(
+            "DELETE FROM connector_items WHERE ts < ?", (cutoff,)
         ).rowcount
 
     old_window = int(time.time()) - 2 * 86400

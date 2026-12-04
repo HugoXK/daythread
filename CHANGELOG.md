@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Restoring a pre-v24 backup fills the entity lookup key in (#292).
+  `restore_payload` accepts any payload at or below the current schema and
+  inserts only the columns that payload carries, so a v23-era payload restored
+  `entities` rows with `name_key` NULL while the v24 migration could not re-run
+  on an already-upgraded database. The write-time resolver compares `name_key`,
+  so the next write for that person created a second entity. The restore path
+  now backfills the key for the rows it wrote (same normalization as the
+  migration, NULL rows only, idempotent), `resolve_alias`'s docstring stops
+  promising a raise it cannot perform and points at `entities.audit_aliases`
+  instead, and `docs/ENTITIES.md` is linked from the README docs list.
+- Retention no longer prunes the `connector_items` rows a task watermark still
+  depends on (#295). The Feishu task filter decides "already seen" by finding
+  the row in the watermark's second, so pruning those rows made the next
+  steady-state pass treat the task as unseen, read the feed again and store the
+  row that had just been deleted, every time a retention run outlived the
+  watermark's second. A connector that holds a `task_sync_token` now keeps its
+  `connector_items` rows; every other connector's rows are pruned by age as
+  before, `dt maintenance prune` keeps its return shape, and `docs/CLI.md`
+  states the rule (the connector task-sync state, the resume page and the floor,
+  and `cap_hit` are documented there too).
 - The in-step `seconds` cap (#282): when the budget caps a step's own timeout and
   that cap kills a step that had already started, the run now fails as
   `budget_exceeded:seconds` (allowance and elapsed named) instead of a plain

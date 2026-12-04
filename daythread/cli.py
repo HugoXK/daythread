@@ -617,10 +617,12 @@ def build_parser() -> argparse.ArgumentParser:
     connector_revoke.add_argument("id")
     connector_sync = connector_sub.add_parser("sync", help="sync a connected connector")
     connector_sync.add_argument("id")
-    connector_sync.add_argument("--reset", action="store_true", help="clear cursor before sync")
-    connector_state = connector_sub.add_parser("state", help="show connector sync cursor")
+    connector_sync.add_argument(
+        "--reset", action="store_true", help="clear the whole sync state before sync"
+    )
+    connector_state = connector_sub.add_parser("state", help="show connector sync state")
     connector_state.add_argument("id")
-    connector_reset = connector_sub.add_parser("reset", help="clear a connector sync cursor")
+    connector_reset = connector_sub.add_parser("reset", help="clear a connector's sync state")
     connector_reset.add_argument("id")
     connector_call = connector_sub.add_parser("call", help="propose a connector action")
     connector_call.add_argument("id")

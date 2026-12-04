@@ -40,9 +40,21 @@ alias stays where it was claimed.
 ## Integrity
 
 Every alias must be stored in its normalized form. A row that is not (a
-hand-run import that wrote `entity_aliases` directly) is invisible to lookups,
-so `dt doctor` counts unnormalized aliases and names the fix: write through
+hand-run import that wrote `entity_aliases` directly) is invisible to lookups:
+`resolve_alias` compares the normalized spelling, so such a row simply never
+matches and cannot raise. `entities.audit_aliases` is the detector — it returns
+those rows, `dt doctor` reports what it found, and the fix is to write through
 `entities.add_alias`. They are never silently repaired or dropped.
+
+## Restoring a backup
+
+`restore_payload` accepts a payload at or below the current schema and inserts
+only the columns that payload carries, so a backup taken before v24 restores
+`entities` rows without `name_key`. A data migration cannot repair that after
+the fact — it only runs while the schema is below its version — so the restore
+path itself backfills the key for the rows it wrote, using the same
+normalization as the migration. Rows that already carry a key are untouched, so
+a restore into an upgraded database (or a second restore) is idempotent.
 
 Not in this slice: merge/split (`entity_merges`), sensitivity consent on merge,
 and alias expansion in retrieval — those are the next two slices of `#69`.

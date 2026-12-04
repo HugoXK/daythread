@@ -968,12 +968,9 @@ class _TaskListing(list):
         self.next_token = next_token
         self.page_order = list(page_order or [])
         self.floor = None
-        self.cursor = None
 
 
-def _task_resume_page(
-    listing: "_TaskListing", limit: int, floor_next
-) -> str:
+def _task_resume_page(listing: "_TaskListing", limit: int) -> str:
     """The page token the next sync should continue from.
 
     ``listing`` is already the candidate window in provider order, so the rows
@@ -1016,7 +1013,6 @@ def _feishu_task_sync(base: str):
     def sync(now, token, opener=None, state=None):
         state = state if state is not None else {}
         floor = _feishu_task_floor(state)
-        cursor = _feishu_task_cursor(state)
         start = _feishu_task_page(state)
         try:
             tasks, complete, capped, next_token, page_order = _feishu_task_list(
@@ -1034,7 +1030,6 @@ def _feishu_task_sync(base: str):
             state.pop(TASK_PAGE_KEY, None)
             state.pop(TASK_FLOOR_KEY, None)
             floor = None
-            cursor = None
             start = ""
             tasks, complete, capped, next_token, page_order = _feishu_task_list(
                 base, token, opener, start
@@ -1048,7 +1043,6 @@ def _feishu_task_sync(base: str):
         )
         listing.resume_from = start
         listing.floor = floor
-        listing.cursor = cursor
         return listing
 
     return sync
@@ -1928,7 +1922,6 @@ def _drop_stored_task_rows(
     )
     filtered.resume_from = getattr(listing, "resume_from", "")
     filtered.floor = getattr(listing, "floor", None)
-    filtered.cursor = getattr(listing, "cursor", None)
     return filtered
 
 
@@ -2078,8 +2071,7 @@ def sync(
         # Only a row this pass actually stored can become the next floor; a pass
         # that stored nothing keeps the floor the drain came in with.
         floor_next = oldest
-        floor_seen = floor_next if floor_next is not None else getattr(listing, "floor", None)
-        page_token = _task_resume_page(listing, limit, floor_seen)
+        page_token = _task_resume_page(listing, limit)
         left = len(listing) - len(items)
         if not complete and not capped:
             # A malformed page is not a boundary: the pages past it were never

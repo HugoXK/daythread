@@ -793,6 +793,45 @@ dt connector items <id>
 dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 ```
 
+### Connector task sync (Feishu/Lark)
+
+`dt connector sync feishu.tasks` keeps three `task_sync_*` keys per connector.
+They are **Feishu/Lark task-sync** keys, not generic connector state:
+
+- `task_sync_token` — the watermark: the newest `updated_at` among the tasks
+  actually stored, at the precision the provider sent (milliseconds kept), with
+  the task `guid` as tiebreak; `completed_at`, then `created_at`, are the
+  fallbacks when a task carries no `updated_at` at all. A steady-state pass
+  lists only tasks at or above it, and a task created in the watermark's second
+  that was not stored yet is still ingested.
+- `task_sync_page` — the page the next listing continues from.
+- `task_sync_floor` — the last row the previous pass stored. The next pass
+  re-reads `task_sync_page`, drops the rows up to the floor and drains
+  everything after it, so both a cut inside one page (the `connector.max_items`
+  slice) and a page-cap stop keep making progress.
+
+`cap_hit` in the sync result (also printed by `dt connector sync`, in the
+connector tool summary and in the audit detail) means rows were actually left
+for the next sync. An idle pass stores nothing and does not promise more.
+
+A malformed page or a missing next-page token is not a clean boundary: the pass
+leaves the watermark, the page and the floor exactly where the last clean pass
+wrote them, and the next sync retries that page. The watermark only moves
+forward on a clean pass and never over a page that was not read.
+
+`dt connector sync <id> --reset` and `dt connector reset <id>` clear the whole
+stored sync state for that connector — watermark, page and floor — not just a
+cursor. There is no exactly-once delivery: clearing the state (or an expired
+page token, which drops it too) re-lists work, and the stored rows stay single
+because the item id is derived from the connector and `external_id`.
+
+Retention and the task sync own the same `connector_items` rows on two different
+clocks. A connector that holds a `task_sync_token` keeps its `connector_items`
+rows through `dt maintenance prune`, because the steady-state filter decides
+"already seen" by finding the row in the watermark's second; every other
+connector's rows are pruned by age as before. `dt maintenance prune` still
+reports `connector_items` only when it removed rows.
+
 `dt connector call` is registered as an external tool whose spec-level fallback
 is `irreversible`: only actions that declare a per-action undo recipe (today
 `google.calendar create_event`) produce an executable `connector.delete` recipe

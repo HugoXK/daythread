@@ -186,6 +186,14 @@ def restore_payload(
         if table == "mcp_servers":
             rows = [_restore_env(row) for row in rows]
         counts[table] = _insert_rows(conn, table, rows, statement)
+    # A payload at or below the current schema may predate a column the live
+    # table now has: ``_insert_rows`` keeps only the columns the payload carries
+    # and a data migration will not re-run on a database that is already past
+    # it, so ``entities.name_key`` (v24) would stay NULL after restoring a
+    # pre-v24 payload and the write-time resolver could never match those rows.
+    # This fills the key in for the rows the restore just wrote, and only for
+    # rows that are still NULL, so it is idempotent.
+    _backfill_entity_name_keys(conn)
     conn.commit()
     obs.audit(conn, "backup.restored", actor="user", target=data.get("created_at"), detail=counts)
     return counts
@@ -233,6 +241,31 @@ def _insert_rows(
         if cursor.rowcount:
             inserted += 1
     return inserted
+
+
+def _backfill_entity_name_keys(conn: sqlite3.Connection) -> None:
+    """Give restored ``entities`` rows the normalized key v24 introduced.
+
+    The key is computed the way the migration computes it (``normalize_alias`` on
+    the canonical name, with the same fallback for a name made only of invisible
+    characters), so a restored pre-v24 payload resolves exactly like an upgraded
+    database. Rows that already carry a key are left alone: a writer that set one
+    knows better than this backfill does.
+    """
+    from . import entities
+
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(entities)")}
+    if "name_key" not in columns:
+        return
+    rows = conn.execute(
+        "SELECT id, canonical_name FROM entities WHERE name_key IS NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            key = entities.normalize_alias(row["canonical_name"])
+        except ValueError:
+            key = str(row["canonical_name"]).casefold()
+        conn.execute("UPDATE entities SET name_key = ? WHERE id = ?", (key, row["id"]))
 
 
 def _checksum(data: Dict[str, Any]) -> str:
