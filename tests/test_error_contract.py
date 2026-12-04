@@ -465,3 +465,18 @@ class SchedulerBoundaryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChargeFailureContractTest(unittest.TestCase):
+    def test_a_charge_failure_has_a_typed_error(self):
+        entry = CATALOG["budget_charge_failed"]
+        self.assertEqual(entry.status, 500)
+        self.assertEqual(entry.category, "budget")
+        self.assertFalse(entry.retryable)
+        error = errors.BudgetChargeFailedError("ledger write failed")
+        document = error.problem()
+        # The CLI --json form and the HTTP problem document both carry the code,
+        # so a failed ledger write is never reported as a bare sqlite error.
+        self.assertEqual(document["code"], "budget_charge_failed")
+        self.assertIn("budget_charge_failed", document["type"])
+        self.assertIn("budget.charge_failed", document["remediation"])

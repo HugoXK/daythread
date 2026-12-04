@@ -13,6 +13,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 | [`backup_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#backup_error) | 400 | internal | no | Check the backup path and free space, then run `dt backup create` again. |
 | [`bench_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#bench_error) | 500 | internal | no | Fix the failing bench scenario; `dt bench --json` names the case. |
 | [`breaker_open`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#breaker_open) | 503 | network | yes | Wait for the probe window or `dt breaker reset <key>` after the upstream recovers. |
+| [`budget_charge_failed`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#budget_charge_failed) | 500 | budget | no | The step's own outcome stands; inspect the run and the `budget.charge_failed` audit row, clear disk or lock pressure, then resume the run. |
 | [`budget_exceeded`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#budget_exceeded) | 429 | budget | no | Raise the budget for this run or wait for the window to reset, then retry. |
 | [`conflict`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#conflict) | 409 | conflict | no | Re-read the object; it changed since it was loaded. |
 | [`crypto_unavailable`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#crypto_unavailable) | 501 | usage | no | Install the optional dependency: pip install 'daythread[crypto]'. |

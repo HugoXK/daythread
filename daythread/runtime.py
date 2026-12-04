@@ -20,6 +20,7 @@ from uuid import uuid4
 from . import breakers, budgets, consent, obs, planner, policy, policy_store, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .errors import (
+    BudgetChargeFailedError,
     BudgetExceededError,
     FencingRejectedError,
     LeaseLostError,
@@ -978,6 +979,12 @@ def execute_run(
                     return get_run(conn, run_id)
                 started = time.monotonic()
                 charged = True
+                # Which outcome already stands, so the guarded charge below knows
+                # whether a ledger failure is the whole story or must step aside:
+                # ``step_failed`` means this block is returning ``_fail_run``'s
+                # result, ``step_raised`` means an exception is propagating.
+                step_failed = False
+                step_raised = False
                 try:
                     _execute_step(
                         conn,
@@ -1003,6 +1010,7 @@ def execute_run(
                         "{}: {}".format(type(exc).__name__, exc),
                         fencing_token=fencing_token,
                     )
+                    step_raised = True
                     raise
                 except BudgetExceededError as exc:
                     # The in-step seconds cap killed a step that had started.
@@ -1011,6 +1019,7 @@ def execute_run(
                     # the step in the ``finally`` below.
                     budgets.record_exceeded(conn, run, exc)
                     dimension = (exc.details or {}).get("dimension", "unknown")
+                    step_failed = True
                     return _fail_run(
                         conn,
                         run_id,
@@ -1018,6 +1027,7 @@ def execute_run(
                         fencing_token=fencing_token,
                     )
                 except Exception as exc:  # noqa: BLE001 - record and stop the run
+                    step_failed = True
                     return _fail_run(
                         conn,
                         run_id,
@@ -1030,7 +1040,24 @@ def execute_run(
                     # success let a marker-writing failure cost nothing while the
                     # documentation promised it was counted.
                     if charged:
-                        budgets.charge_step(conn, run, step, time.monotonic() - started)
+                        try:
+                            budgets.charge_step(
+                                conn, run, step, time.monotonic() - started
+                            )
+                        except Exception as charge_exc:  # noqa: BLE001
+                            # The ledger write must never replace the step's own
+                            # outcome (#281): a failed step keeps its error and a
+                            # raised exception keeps propagating. Only a step that
+                            # actually succeeded is failed by the charge, so the run
+                            # ends terminal instead of stranding in "running".
+                            _record_charge_failure(conn, run, step, charge_exc)
+                            if not step_failed and not step_raised:
+                                return _fail_run(
+                                    conn,
+                                    run_id,
+                                    _charge_failure_text(charge_exc),
+                                    fencing_token=fencing_token,
+                                )
                 if keeper is not None:
                     keeper.check()
                 completed.add(step["id"])
@@ -2292,6 +2319,56 @@ def undo_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, Any
     obs.incr(conn, "runs.undone")
     obs.audit(conn, "run.undone", actor="user", target=run_id, detail={"steps": undone}, trace_id=run.get("trace_id"))
     return get_run(conn, run_id)
+
+
+def _charge_failure_text(exc: BaseException) -> str:
+    """Run error text for a failed ledger write: stable code, then the cause."""
+    return "{}: {}: {}".format(
+        BudgetChargeFailedError.code, type(exc).__name__, exc
+    )
+
+
+def _record_charge_failure(
+    conn: sqlite3.Connection,
+    run: Dict[str, Any],
+    step: Dict[str, Any],
+    exc: BaseException,
+) -> None:
+    """Record a ledger write failure without letting the record replace it.
+
+    The audit row and the metric are the only record of a charge that could not
+    be booked.  Each write is guarded on its own: the same broken database that
+    refused the charge (a full disk, a locked file) must not turn the record
+    into a second exception that hides the step's real outcome.
+    """
+    run_id = str(run.get("id") or "")
+    detail = {
+        "step_id": str(step.get("id") or ""),
+        "error": type(exc).__name__,
+    }
+    writes = (
+        lambda: obs.audit(
+            conn,
+            "budget.charge_failed",
+            actor="agent",
+            target=run_id,
+            detail=detail,
+            trace_id=run.get("trace_id"),
+        ),
+        lambda: obs.incr(conn, "budget.charge_failed"),
+    )
+    try:
+        # A failed ``record_usage`` can leave an open transaction behind; clearing
+        # it keeps the record writes from failing on a transaction that was never
+        # committed.
+        conn.rollback()
+    except Exception:  # noqa: BLE001 - the step's outcome outranks the record
+        pass
+    for write in writes:
+        try:
+            write()
+        except Exception:  # noqa: BLE001 - the step's outcome outranks the record
+            pass
 
 
 def _fail_run(

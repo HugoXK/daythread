@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import budgets, models, runtime
 from daythread.db import connect, get_setting, init_db, set_setting
@@ -375,6 +376,89 @@ class BudgetTest(unittest.TestCase):
             "SELECT value FROM metrics WHERE name = 'budget.exceeded.seconds'"
         ).fetchone()
         self.assertIsNone(metric)
+
+    # -- a ledger write must not replace the step's outcome (#281) ----------
+
+    def test_a_charge_failure_does_not_replace_the_step_error(self):
+        def boom(ctx, args):
+            raise ValueError("tool boom")
+
+        TOOLS["test.tool_boom"] = ToolSpec(
+            "test.tool_boom", "write", "raises", boom, "test"
+        )
+        self.addCleanup(TOOLS.pop, "test.tool_boom", None)
+        run = self._plan({"id": "s1", "tool": "test.tool_boom", "args": {}})
+        with mock.patch.object(
+            budgets, "charge_step", side_effect=RuntimeError("ledger boom")
+        ):
+            result = runtime.approve(self.conn, self.home, run["id"])
+        # The step's own error is what the caller sees and what the run records;
+        # the charge failure never replaces it.
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("ValueError", result["error"])
+        self.assertIn("tool boom", result["error"])
+        self.assertNotIn("ledger boom", result["error"])
+        self.assertEqual(runtime.get_run(self.conn, run["id"])["state"], "failed")
+        self.assertIn("ValueError", runtime.get_run(self.conn, run["id"])["error"])
+        # The charge failure is recorded separately: one audit row carrying the
+        # step id and the exception class, plus one metric.
+        audits = self.conn.execute(
+            "SELECT target, detail FROM audit WHERE action = 'budget.charge_failed'"
+        ).fetchall()
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["target"], run["id"])
+        detail = json.loads(audits[0]["detail"])
+        self.assertEqual(detail["step_id"], "s1")
+        self.assertEqual(detail["error"], "RuntimeError")
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.charge_failed'"
+        ).fetchone()
+        self.assertEqual(metric["value"], 1.0)
+
+    def test_a_charge_failure_after_success_ends_the_run(self):
+        run = self._plan(
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "a.md", "content": "x"},
+            }
+        )
+        with mock.patch.object(
+            budgets, "charge_step", side_effect=RuntimeError("ledger boom")
+        ):
+            result = runtime.approve(self.conn, self.home, run["id"])
+        # A successful step whose charge could not be booked still ends terminal,
+        # never "running" with a held lease, and approve() returns instead of
+        # raising the ledger error out of the API.
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("budget_charge_failed", result["error"])
+        self.assertIn("RuntimeError", result["error"])
+        row = runtime.get_run(self.conn, run["id"])
+        self.assertEqual(row["state"], "failed")
+        self.assertIsNone(row["lease_owner"])
+
+    def test_a_charge_failure_leaves_a_claimable_run(self):
+        run = self._plan(
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "b.md", "content": "x"},
+            }
+        )
+        with mock.patch.object(
+            budgets, "charge_step", side_effect=RuntimeError("ledger boom")
+        ):
+            runtime.approve(self.conn, self.home, run["id"])
+        row = runtime.get_run(self.conn, run["id"])
+        # No manual SQL: the run is terminal with its lease released, so the one
+        # supported claim path refuses it cleanly instead of handing out a lease
+        # the old owner still holds.
+        self.assertEqual(row["state"], "failed")
+        self.assertIsNone(row["lease_owner"])
+        self.assertIsNone(runtime._claim_run(self.conn, run["id"], "owner-b"))
+        # And the supported resume path re-queues it without a state edit.
+        resumed = runtime.resume_run(self.conn, self.home, run["id"])
+        self.assertEqual(resumed["state"], "completed")
 
     # -- configuration ------------------------------------------------------
 
