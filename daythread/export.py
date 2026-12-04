@@ -44,19 +44,29 @@ def export_json(
         # Replay evidence travels only on an explicit request: a recording
         # describes what an external adapter returned to one device, so it is
         # not part of the default export surface (#247).
-        document["run_recordings"] = [
-            {
-                "run_id": row["run_id"],
-                "step_id": row["step_id"],
-                "adapter": row["adapter"],
-                "request_hash": row["request_hash"],
-                "response": json_load(row["response_json"]),
-                "created_at": row["created_at"],
-            }
-            for row in conn.execute(
-                "SELECT * FROM run_recordings ORDER BY run_id, step_id, adapter"
-            ).fetchall()
-        ]
+        entries = []
+        for row in conn.execute(
+            "SELECT * FROM run_recordings ORDER BY run_id, step_id, adapter"
+        ).fetchall():
+            try:
+                response = json.loads(row["response_json"])
+                corrupt = False
+            except (TypeError, ValueError):
+                # Same shape as ``get_recording``: a row whose JSON no longer
+                # parses exports as ``corrupt`` instead of a bare string (#247).
+                response, corrupt = None, True
+            entries.append(
+                {
+                    "run_id": row["run_id"],
+                    "step_id": row["step_id"],
+                    "adapter": row["adapter"],
+                    "request_hash": row["request_hash"],
+                    "response": response,
+                    "corrupt": corrupt,
+                    "created_at": row["created_at"],
+                }
+            )
+        document["run_recordings"] = entries
     return document
 
 

@@ -26,7 +26,11 @@ from .obs import redact
 
 #: The adapter set is a constant, never a free-string column.
 ADAPTERS = ("file", "sqlite", "connector", "mcp", "model", "clock")
-#: Adapters whose effects cross the run's boundary: always recorded.
+#: Adapters whose effects cross the run's boundary: always recorded whenever a
+#: tool routes to them. ``model`` and ``clock`` are part of the closed adapter
+#: set for the replay surface (#249/#250) but no runtime tool maps to them yet,
+#: so this slice writes no ``model``/``clock`` row: ``TOOL_ADAPTERS`` below is
+#: the routing table and it names the four adapters the runtime can reach today.
 ALWAYS_RECORDED = ("connector", "mcp", "model")
 #: Adapters the replay home reproduces: recorded only for an external-facing step.
 LOCAL_ADAPTERS = ("file", "sqlite")
@@ -39,6 +43,7 @@ TOOL_ADAPTERS: Dict[str, str] = {
 MAX_RUN_ID_LENGTH = 128
 MAX_STEP_ID_LENGTH = 128
 MAX_RESPONSE_BYTES = 256 * 1024
+#: Bytes of UTF-8 kept inside a truncated envelope's ``preview`` (not characters).
 PREVIEW_BYTES = 1024
 
 # Credential shapes key-based redaction cannot reach. A match after redaction
@@ -129,8 +134,11 @@ def record(
     size = len(text.encode("utf-8"))
     truncated = size > MAX_RESPONSE_BYTES
     if truncated:
+        # Slice bytes, not characters: 1024 non-ASCII characters used to keep
+        # up to ~4 KiB in a field documented as 1 KiB (#247 review).
+        preview = text.encode("utf-8")[:PREVIEW_BYTES].decode("utf-8", "ignore")
         text = canonical(
-            {"truncated": True, "original_bytes": size, "preview": text[:PREVIEW_BYTES]}
+            {"truncated": True, "original_bytes": size, "preview": preview}
         )
     request_hash = hashlib.sha256(
         canonical(request if request is not None else {}).encode("utf-8")

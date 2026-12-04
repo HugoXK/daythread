@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import export, ledger, migrations, recordings, runtime, syncops
+from daythread import backup, export, ledger, migrations, recordings, runtime, syncops
 from daythread.db import connect, init_db
 from daythread.errors import RecordingError
 
@@ -165,6 +165,18 @@ class BoundsTest(Base):
         self.assertGreater(stored["original_bytes"], recordings.MAX_RESPONSE_BYTES)
         self.assertLessEqual(len(stored["preview"]), recordings.PREVIEW_BYTES)
 
+    def test_truncated_preview_is_bounded_in_bytes_not_characters(self):
+        # 1024 characters of 2-byte UTF-8 would keep ~2 KiB if sliced by char.
+        big = "\u00e9" * (recordings.MAX_RESPONSE_BYTES + 1024)
+        recordings.record_step(
+            self.conn, "run-1", "s1", "mcp.call", "external", {"tool": "search"}, {"body": big}
+        )
+        stored = json.loads(self.row()["response_json"])
+        self.assertTrue(stored["truncated"])
+        self.assertLessEqual(
+            len(stored["preview"].encode("utf-8")), recordings.PREVIEW_BYTES
+        )
+
     def test_unknown_adapter_is_refused(self):
         with self.assertRaises(RecordingError) as raised:
             recordings.record(
@@ -218,6 +230,29 @@ class FailureIsolationTest(Base):
         self.assertIn("could not be stored", executed[0]["payload"]["recording_error"]["message"])
 
 
+class AdapterRoutingTest(Base):
+    def test_routing_covers_the_four_reachable_adapters(self):
+        self.assertEqual(
+            set(recordings.TOOL_ADAPTERS.values()), {"file", "connector", "mcp"}
+        )
+        # ``model``/``clock`` stay in the closed adapter set the replay surface
+        # (#249/#250) uses; no runtime tool routes to them in this slice, so no
+        # row is claimed for a model or clock call here.
+        for tool in ("brief.generate", "clock.now"):
+            self.assertIsNone(recordings.adapter_for_tool(tool, "read"))
+
+
+class BackupTest(Base):
+    def test_backup_payload_carries_recordings(self):
+        recordings.record_step(
+            self.conn, "run-1", "s1", "mcp.call", "external", {"tool": "search"},
+            {"items": ["a"]},
+        )
+        payload = backup.build_payload(self.conn)
+        self.assertIn("run_recordings", payload["tables"])
+        self.assertEqual([r["run_id"] for r in payload["tables"]["run_recordings"]], ["run-1"])
+
+
 class LookupTest(Base):
     def test_absent_and_corrupt_recordings_never_raise(self):
         self.assertIsNone(recordings.get_recording(self.conn, "run-x", "s1", "mcp"))
@@ -244,6 +279,19 @@ class SyncTest(Base):
         self.assertNotIn("run_recordings", export.export_json(self.conn))
         explicit = export.export_json(self.conn, include_recordings=True)
         self.assertEqual(explicit["run_recordings"][0]["adapter"], "mcp")
+
+    def test_export_marks_corrupt_recording_instead_of_raising(self):
+        self.conn.execute(
+            "INSERT INTO run_recordings(run_id, step_id, adapter, request_hash,"
+            " response_json, created_at) VALUES(?,?,?,?,?,?)",
+            ("run-1", "s1", "mcp", "0" * 64, "{not json", "2026-01-01T00:00:00Z"),
+        )
+        self.conn.commit()
+        exported = export.export_json(self.conn, include_recordings=True)
+        entry = exported["run_recordings"][0]
+        self.assertTrue(entry["corrupt"])
+        self.assertIsNone(entry["response"])
+        self.assertTrue(recordings.get_recording(self.conn, "run-1", "s1", "mcp")["corrupt"])
 
 
 if __name__ == "__main__":
