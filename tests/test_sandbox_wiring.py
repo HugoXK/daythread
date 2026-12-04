@@ -59,7 +59,11 @@ class SandboxWiringTest(unittest.TestCase):
             return sandbox.wrap_plan(list(command), self.conn, self.home, **kwargs)
 
     def test_network_true_undeclared_matches_today_argv(self):
-        """The case that breaks if the profile is read naively."""
+        """The network half that breaks if the profile is read naively.
+
+        The one addition is the step temp (``TMPDIR``), which every backend now
+        gets; the network flag, mounts and daemon flags are today's.
+        """
         docker = list(self._plan("docker").argv)
         expected = [
             "/usr/bin/docker", "run", "--rm",
@@ -70,6 +74,7 @@ class SandboxWiringTest(unittest.TestCase):
             "-w", PACKAGE_ROOT, "-e", "DAYTHREAD_HOME={}".format(self.home),
             "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONPATH={}".format(PACKAGE_ROOT),
             "-e", "HOME={}".format(self.home), "-e", "USER=daythread",
+            "-e", "TMPDIR={}".format(self.home / "tmp"),
             "daythread:latest", "echo", "hi",
         ]
         if hasattr(os, "getuid"):
@@ -293,6 +298,52 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIn("unknown sandbox backend",
                       sandbox.enforceability(DEFAULT_PROFILE, "bogus"))
         self.assertIsNone(sandbox.enforceability(hosts, "none"))
+
+    def test_a_file_surface_narrower_than_home_is_refused_by_name(self):
+        """A home-wide surface cannot honour a narrower declaration.
+
+        ``sandbox-exec``/``docker``/``bwrap`` hand the child the whole run home
+        read-write, so a declared no-write, a subdirectory grant or any read
+        root would be widened instead of enforced. The refusal is the same
+        string ``enforceability`` prints and the plan raises.
+        """
+        cases = (
+            (SandboxProfile(fs_write=()), "fs_write"),
+            (SandboxProfile(fs_write=("$HOME/out",)), "fs_write"),
+            (SandboxProfile(fs_read=("$HOME/notes",)), "fs_read"),
+        )
+        for backend in ("docker", "bwrap", "sandbox-exec"):
+            for profile, field in cases:
+                with self.subTest(backend=backend, field=field):
+                    reason = sandbox.enforceability(profile, backend)
+                    self.assertIn(field, reason)
+                    self.assertIn("refused rather than run unenforced", reason)
+                    with self.assertRaises(SandboxUnsupported) as caught:
+                        self._plan(backend, profile=profile)
+                    self.assertIn(field, str(caught.exception))
+        # The declared default is the legacy surface, and landlock really does
+        # enforce a narrowed declaration, so neither is refused.
+        self.assertIsNone(sandbox.enforceability(DEFAULT_PROFILE, "docker"))
+        self.assertIsNone(
+            sandbox.enforceability(SandboxProfile(fs_write=("$HOME/out",)), "landlock"))
+
+    def test_env_allow_cannot_take_over_a_plan_name(self):
+        for name in ("DAYTHREAD_HOME", "HOME", "PYTHONPATH", "TMPDIR", "USER"):
+            with self.subTest(name=name):
+                with self.assertRaises(ValidationError) as caught:
+                    SandboxProfile(env_allow=(name,))
+                self.assertIn("env_allow", str(caught.exception))
+                self.assertIn(name, str(caught.exception))
+
+    def test_docker_gives_the_container_its_step_temp(self):
+        step = self.home / "step-temp"
+        step.mkdir()
+        docker = list(self._plan("docker", step_temp=step).argv)
+        values = [docker[i + 1] for i, item in enumerate(docker) if item == "-e"]
+        self.assertIn("TMPDIR={}".format(step), values)
+        # The step temp lives under the home mount, so the container can write
+        # to it without a second mount or the host environment's TMPDIR.
+        self.assertTrue(str(step).startswith(str(self.home) + os.sep))
 
     @unittest.skipUnless(LINUX and ABI >= 1, "landlock ABI 1+ required")
     def test_landlock_backend_is_selectable_and_confines(self):

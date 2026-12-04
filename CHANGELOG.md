@@ -9,12 +9,18 @@
   declared no-egress, a list is an allowlist every backend refuses rather than
   widens. `landlock` is selectable: a helper applies Landlock + seccomp between
   fork and exec, with no network ruleset undeclared and a deny-all one for `[]`.
-  The child environment is `PATH`/`HOME`/`LANG` plus `env_allow`, and each step
+  The child environment is `PATH`/`HOME`/`LANG` plus `env_allow` (`HOME`, `TMPDIR`,
+  `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME` and `USER` are refused
+  as allow-list entries because the plan sets them itself), and each step
   gets its own temp directory (`$HOME/tmp/steps/<step>`) as `TMPDIR` and `$TMP`
-  instead of inheriting one from the environment. Docker emits `--memory`,
+  instead of inheriting one from the environment; Docker passes that directory to
+  the container as `TMPDIR`. Docker emits `--memory`,
   `--pids-limit` and one `-e NAME` per allow-listed name, and refuses a declared
   `max_cpu_seconds` (mounts and CPU-time accounting stay #300); its client keeps
-  `DOCKER_HOST` and friends, the container gets none of them. `dt doctor` prints one `sandbox_tool:` line per declared
+  `DOCKER_HOST` and friends, the container gets none of them. A file declaration
+  the legacy surface would widen — an empty or subdirectory `fs_write`, or any
+  `fs_read` — is refused by name on `sandbox-exec`/`docker`/`bwrap` rather than
+  run wider than declared. `dt doctor` prints one `sandbox_tool:` line per declared
   profile, and `effective_sandbox.network_hosts` records `null` rather than a count.
 
 - External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per

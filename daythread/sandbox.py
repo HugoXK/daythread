@@ -45,6 +45,13 @@ _SYSTEM_READ: Tuple[str, ...] = (
 
 _LIMITS: Tuple[str, ...] = ("max_memory_mb", "max_cpu_seconds", "max_processes")
 
+# These backends still hand the child the whole run home read-write and the
+# package tree read-only. A declaration that narrows either dimension would be
+# widened by that surface, so the run is refused by name instead of pretending
+# the declaration was applied (see ``docs/security/SANDBOX.md``: "declared is
+# enforced", never "silently wider").
+_LEGACY_FILE_BACKENDS: Tuple[str, ...] = ("sandbox-exec", "docker", "bwrap")
+
 
 def backend(conn) -> str:
     return str(get_setting(conn, "sandbox.backend", "none") or "none")
@@ -112,6 +119,33 @@ def declared_limits(profile: sandbox_profile.SandboxProfile) -> List[str]:
     return [name for name in _LIMITS if getattr(profile, name) is not None]
 
 
+def _legacy_file_refusal(
+    profile: sandbox_profile.SandboxProfile, name: str
+) -> Optional[str]:
+    """Why a home-wide file surface cannot honour this declaration.
+
+    ``sandbox-exec``/``docker``/``bwrap`` give the child the whole run home
+    read-write and the package tree read-only. A declaration is narrower than
+    that surface when it adds a read root (the child could read everything) or
+    leaves ``$HOME`` out of ``fs_write`` (``[]`` means "no writes" and any
+    subdirectory is a narrower grant). Those backends then enforce the opposite
+    of what was declared, so the run is refused by name instead of recording a
+    limit that never applied.
+    """
+    narrowed: List[str] = []
+    if profile.fs_read:
+        narrowed.append("fs_read")
+    roots = {str(entry).rstrip("/") for entry in profile.fs_write}
+    if "$HOME" not in roots:
+        narrowed.append("fs_write")
+    if not narrowed:
+        return None
+    return (
+        "{} cannot enforce {} narrower than the run home; the run is refused "
+        "rather than run unenforced".format(name, ", ".join(narrowed))
+    )
+
+
 def enforceability(
     profile: sandbox_profile.SandboxProfile, backend_name: str
 ) -> Optional[str]:
@@ -137,6 +171,8 @@ def enforceability(
         unless = limits + (["env_allow"] if profile.env_allow else [])
         if unless:
             return "bwrap cannot enforce {}".format(", ".join(unless))
+    if name in _LEGACY_FILE_BACKENDS:
+        return _legacy_file_refusal(profile, name)
     return None
 
 
@@ -304,7 +340,8 @@ def wrap_plan(
         argv = tuple(_sandbox_exec(command, home_path, resolved, allow_network))
         env = _child_env(resolved, home_path, name, temp_path)
     elif name == "docker":
-        argv = tuple(_docker(command, conn, home_path, resolved, allow_network))
+        argv = tuple(_docker(
+            command, conn, home_path, resolved, allow_network, temp_path))
         env = _child_env(resolved, home_path, name, temp_path)
     elif name == "bwrap":
         argv = tuple(_bwrap(command, home_path, resolved, allow_network))
@@ -353,6 +390,9 @@ def _sandbox_exec(
             "sandbox-exec cannot enforce resource limits (declared: {}); the "
             "run is refused rather than run unbounded".format(", ".join(limits))
         )
+    refusal = _legacy_file_refusal(profile, "sandbox-exec")
+    if refusal:
+        raise SandboxUnsupported(refusal)
     home_path = json.dumps(str(Path(home).resolve()))
     lines = [
         "(version 1)",
@@ -385,6 +425,7 @@ def _docker(
     home: Path,
     profile: sandbox_profile.SandboxProfile,
     allow_network: bool,
+    step_temp: Path,
 ) -> List[str]:
     executable = shutil.which("docker")
     if not executable:
@@ -415,6 +456,10 @@ def _docker(
             "docker cannot enforce max_cpu_seconds; the run is refused rather "
             "than run unenforced"
         )
+    refusal = _legacy_file_refusal(profile, "docker")
+    if refusal:
+        raise SandboxUnsupported(refusal)
+    temp = str(Path(step_temp).resolve())
     limits_args: List[str] = []
     if profile.max_memory_mb is not None:
         limits_args += ["--memory", "{}m".format(profile.max_memory_mb)]
@@ -461,6 +506,8 @@ def _docker(
         "HOME={}".format(home),
         "-e",
         "USER=daythread",
+        "-e",
+        "TMPDIR={}".format(temp),
     ] + limits_args + [
         image,
     ] + wrapped
@@ -482,6 +529,9 @@ def _bwrap(
             "bwrap cannot express {}; the run is refused rather than silently "
             "unbounded".format(", ".join(declared))
         )
+    refusal = _legacy_file_refusal(profile, "bwrap")
+    if refusal:
+        raise SandboxUnsupported(refusal)
     home = Path(home).resolve()
     wrapped = [
         executable,

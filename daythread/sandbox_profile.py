@@ -40,6 +40,19 @@ FIELDS: Tuple[str, ...] = (
 PATH_TOKENS: Tuple[str, ...] = ("$HOME", "$TMP")
 DEFAULT_FS_WRITE: Tuple[str, ...] = ("$HOME", "$TMP")
 
+# Names the plan itself sets in an isolated child (``daythread.sandbox``).
+# ``-e NAME`` forwards the *client* environment's value, so an allow-listed name
+# here would override the plan's own value; refuse it as a declaration error
+# instead of discovering the override at the spawn.
+RESERVED_ENV: Tuple[str, ...] = (
+    "DAYTHREAD_HOME",
+    "HOME",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONPATH",
+    "TMPDIR",
+    "USER",
+)
+
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOST = re.compile(r"^(?:{label}\.)*{label}$".format(label=_LABEL))
@@ -106,6 +119,10 @@ def _host(value: Any, field: str) -> str:
 def _env(value: Any, field: str) -> str:
     if not isinstance(value, str) or not _ENV_NAME.match(value):
         _fail("{} entry {!r} is not an environment variable name".format(field, value))
+    if value in RESERVED_ENV:
+        _fail(
+            "{} entry {!r} is set by the sandbox plan itself".format(field, value)
+        )
     return value
 
 
@@ -243,6 +260,7 @@ __all__ = [
     "DEFAULT_PROFILE",
     "FIELDS",
     "PATH_TOKENS",
+    "RESERVED_ENV",
     "SandboxProfile",
     "effective",
 ]
