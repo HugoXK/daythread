@@ -263,15 +263,32 @@ class FailureIsolationTest(Base):
 
 
 class AdapterRoutingTest(Base):
-    def test_routing_covers_the_four_reachable_adapters(self):
+    def test_routing_covers_the_reachable_adapters(self):
+        # ``model`` became reachable when #249's dry-run started reading a
+        # model-mediated step from its recording instead of calling a provider.
         self.assertEqual(
-            set(recordings.TOOL_ADAPTERS.values()), {"file", "connector", "mcp"}
+            set(recordings.TOOL_ADAPTERS.values()), {"file", "connector", "mcp", "model"}
         )
-        # ``model``/``clock`` stay in the closed adapter set the replay surface
-        # (#249/#250) uses; no runtime tool routes to them in this slice, so no
-        # row is claimed for a model or clock call here.
-        for tool in ("brief.generate", "clock.now"):
-            self.assertIsNone(recordings.adapter_for_tool(tool, "read"))
+        self.assertEqual(recordings.adapter_for_tool("brief.generate", "read"), "model")
+        # ``clock`` has no step boundary to record: time is a determinism source
+        # stored on the run, not an adapter response.
+        self.assertIsNone(recordings.adapter_for_tool("clock.now", "read"))
+        self.assertIsNone(recordings.adapter_for_tool("note.write", "read"))
+
+    def test_model_mediated_step_writes_a_model_row(self):
+        # Row-level: a model step is recorded even though its risk is ``read``,
+        # because ``model`` is an always-recorded boundary.
+        self.assertIsNone(
+            recordings.record_step(
+                self.conn, "run-1", "s1", "brief.generate", "read", {},
+                {"brief": {"kind": "morning", "items": ["mail"]}},
+            )
+        )
+        found = recordings.get_recording(self.conn, "run-1", "s1", "model")
+        self.assertFalse(found["corrupt"])
+        self.assertEqual(found["response"]["brief"]["kind"], "morning")
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(self.row()["adapter"], "model")
 
 
 class BackupTest(Base):

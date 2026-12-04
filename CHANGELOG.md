@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Replay gains the `dry-run` mode (#249): `replay.dry_run(conn, run_id)`
+  re-executes a run's local-only steps in a fresh home and a fresh database,
+  takes every cross-boundary step from its recording without calling it, and
+  returns a side-effect diff of files (path, sha256, added/changed/removed),
+  user-table rows (table, pk, insert/delete/update) and suppressed outbound
+  attempts (`attempted: false`). `brief.generate` now routes to the `model`
+  adapter, so a model-mediated brief is recorded and read back on replay instead
+  of re-calling a provider. A missing, corrupt or truncated recording stops
+  the replay at that step; a run whose clock or uuid source was not injected is
+  refused before anything executes; the temporary home is removed on every path
+  and the source run and database are never mutated. `docs/REPLAY.md` documents
+  the contract.
 - Isolated steps now run under the profile they declare (#299): the backend is
   selected once (`sandbox.wrap_plan`) and refuses before a child exists when it
   cannot express a declaration. `network_hosts` is tri-state — `null`/absent is
@@ -26,8 +38,9 @@
 - External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per
   (run, step, adapter) for connector and MCP calls and for external-facing
   file/SQLite steps. The `model` and `clock` adapters are declared for the replay
-  modes in #249/#250; no runtime tool routes to them yet, so this slice writes no
-  model or clock row. A retry upserts instead of adding a row, a response that still
+  modes in #249/#250; `model` became reachable in #249 (below), and `clock` stays
+  storage-only because time is a determinism source recorded on the run, not a
+  step boundary. A retry upserts instead of adding a row, a response that still
   looks like a credential after key-based redaction is refused as `recording_error`
   and the step carries the marker instead of aborting the run, and recordings stay
   out of sync and of the default export.
