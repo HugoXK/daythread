@@ -36,6 +36,18 @@
   parent directory — between two declared roots or between two subdirectories
   of one root — is refused `EXDEV`, because granting `_FS_REFER` would let a
   move land outside the profile and is documented as a residual.
+- Isolated steps record their sandbox plan (#301): an executed step gains an
+  `effective_sandbox` block with the backend that ran, a sha256 over
+  `{backend, profile}` and the counts and limits of the resolved declaration,
+  never paths or hosts. `dt run show` prints one `sandbox:` line per step and
+  `--json` exposes the block. `sandbox.starts.<backend>` counts spawned children;
+  a fail-closed refusal counts `sandbox.denials.unsupported` and writes one
+  `sandbox.unsupported` audit row, never a start.
+- Policy documents get `dt policy explain`, `export` and `import` (#302):
+  `explain` prints the match chain in precedence order with the winning rule,
+  `export` writes the active document (version, digest, rule count) atomically,
+  and `import` validates first then activates in one transaction: a refusal
+  leaves the active version untouched and re-importing it is a no-op.
 - Feishu/Lark task sync gets a durable watermark and recovers from an expired
   page token (#131). `task_sync_token` stores the newest `updated_at`
   (`completed_at`, then `created_at` as fallbacks) among the tasks actually

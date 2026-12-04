@@ -430,13 +430,16 @@ dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
 dt approve <id> | reject <id> | undo <id> | resume <id> | cancel <id>
-dt policy show | set <risk> <allow|ask|deny> | lint <file>
+dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
 ```
 
 `taint=untrusted` forces approval for every non-read step.
 
 `dt run show` adds the lease to the run view: `lease_owner`, `lease_until` and
-`fencing_token`. The token is monotonic per run: every claim increments it, and
+`fencing_token`. An isolated step that ran through a resolved sandbox plan adds
+one `sandbox:` line (backend, profile hash prefix, capability counts) under its
+step row; see [SANDBOX.md](security/SANDBOX.md#what-is-recorded). The token is
+monotonic per run: every claim increments it, and
 a ledger or idempotency write is accepted only while the writer's token still
 matches `runs.fencing_token`. An executor whose lease was taken over gets
 `409 fencing_rejected` (`conflict`, not retryable) on its next write and stops
@@ -779,9 +782,60 @@ error: document.rules[0].match.url_host: regex-looking pattern '^api\\.example\\
 Duplicate rule ids are refused too (`document.rules[1].id: duplicate rule id ...`).
 Lint writes no policy state: no policy file, setting, table or run, but it still
 opens the database like every command, so a fresh `--home` gets the empty
-database every command creates, and a document that lints clean is **not active** — loading
-and activating a policy document is slice c. Exit codes: `0` valid, `1` invalid
+database every command creates, and a document that lints clean is **not
+active** — activation is `dt policy import`. Exit codes: `0` valid, `1` invalid
 (or unreadable).
+
+### Explaining a decision
+
+```bash
+dt policy explain --tool message.send
+dt policy explain --tool connector.call --args '{"taint": "untrusted"}'
+dt --json policy explain --tool message.send --principal agent
+```
+
+`explain` evaluates the tool's declared capability and risk against the exact
+rules the gate would use — the active policy version when there is one, the
+compiled `legacy.<risk>` settings otherwise — and prints the match chain in
+precedence order with the winning rule marked `<- selected`; the verdict is
+deny-first, so a deny wins even when a more specific allow matched first.
+
+`--args` must be a JSON object. Keys naming a policy context dimension (`taint`,
+`source`, `recipient_domain`, `url_host`, `repo`, `time_window`, `budget_state`)
+feed the request; the object is printed with secret-shaped keys (`token`,
+`secret`, `password`, `authorization`, `api_key`, `cookie`, nested too) replaced
+by `[REDACTED]`. `--risk` and `--principal` override the registry.
+
+`--json` returns `request`, `args`, `policy_version`, `source`, the ordered
+`chain` (`rule_id`, `decision`, `specificity`, `priority`, `reason`, `selected`)
+and the winning `rule_id`, `decision`, `reason`; a legacy install reports
+`policy_version: null`. Exit codes: `0` explained, `2` malformed invocation
+(unknown tool, `--args` not a JSON object or a non-string context value), `1`
+when the active policy cannot be read — rules the gate would not use are never
+explained.
+
+### Exporting and importing
+
+```bash
+dt policy export --out policy.json
+dt policy import policy.json
+dt policy import -            # read from stdin
+```
+
+`export` writes the active document as versioned JSON (activation `version`,
+`digest` of its canonical bytes, `rule_count`, `document`) atomically: a
+temporary file is renamed over the target. A settings-only install has no active
+version and is refused (exit `1`, nothing written).
+
+`import` accepts that export or a bare `{"version": 1, "rules": [...]}` document
+and validates before touching state: an unreadable path, invalid JSON or a
+non-string context value is exit `2` and activates nothing; an unknown match
+dimension, a malformed rule, an unknown export field or a `digest` that does not
+match is exit `1` and the active version is unchanged. Activation is one
+transaction, so a document is fully active or not at all. Importing the active
+document is a successful no-op (`policy document already active: version N (no
+change)`), so the history does not fork; bytes already stored under an older
+version re-activate that version instead of duplicating it.
 
 ## Connectors and skills
 
