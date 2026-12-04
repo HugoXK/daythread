@@ -691,7 +691,13 @@ is append-only, and `runs.budget_state` keeps a high-water mark of what the run
 has already spent, so resuming a run or truncating the ledger cannot reset its
 budget. Reaching a limit fails the run with `budget_exceeded:<dimension>`, writes
 an audited `budget.exceeded` event, and increments
-`budget.exceeded.<dimension>`.
+`budget.exceeded.<dimension>`. Both `seconds` branches report that way and stay
+distinguishable: a pre-step estimate denial refuses the step before it runs and
+records once, leaving the run's ledger empty, while an in-step cap kill stops a
+step that had already started, names the allowance and the elapsed time in the
+audit detail and in the run error, and still charges that step's wall clock. A
+plain step timeout with no cap in play stays a `TimeoutError` and records no
+budget event.
 
 ## Standing consent
 
