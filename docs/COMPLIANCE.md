@@ -84,7 +84,7 @@ pruned. Facts are user data and are not pruned automatically.
 - Audit log: `dt audit`, local SQLite.
 - Metrics: `dt metrics` and Prometheus `/metrics`; Grafana starter dashboard in
   `deploy/grafana/`.
-- Run ledger: `dt ledger <run> --verify` detects tampering.
+- Run ledger: `dt ledger <run> --verify` detects tampering; `dt proof verify <proof.json> [--anchor FILE]` re-verifies an exported proof offline with no database, checking the checkpoint signature only when `DAYTHREAD_LEDGER_KEY` is set.
 - Structured logging is opt-in via `DAYTHREAD_LOG_LEVEL`.
 
 ## 8. SOC 2-style control mapping

@@ -15,6 +15,7 @@ from daythread.cli import main
 from daythread.db import canonical, connect, init_db
 from daythread.ledger import (
     ANCHOR_FORMAT,
+    CHECKPOINT_FORMAT,
     LEDGER_KEY_ENV,
     PROOF_FORMAT,
     LedgerProofError,
@@ -24,6 +25,8 @@ from daythread.ledger import (
     checkpoint_digest,
     checkpoint_for_seq,
     checkpoint_run,
+    checkpoint_signature,
+    checkpoint_signature_valid,
     create_checkpoint,
     get_steps,
     leaf_hash,
@@ -33,10 +36,12 @@ from daythread.ledger import (
     merkle_root,
     merkle_siblings,
     sibling_path_positions,
+    sign_checkpoint,
     verify_anchor,
     verify_checkpoint_signature,
     verify_inclusion,
     verify_proof,
+    verify_proof_offline,
     verify_run,
     verify_run_detailed,
     write_anchor,
@@ -386,6 +391,7 @@ class ProofTest(unittest.TestCase):
             "root_hash",
             "checkpoint_id",
             "signature",
+            "checkpoint",
         }
         steps = get_steps(self.conn, self.run["id"])
         for step in steps:
@@ -625,6 +631,340 @@ class AnchorTest(unittest.TestCase):
                 )
                 relabels += 1
         self.assertGreater(relabels, 0)
+
+
+class OfflineProofTest(unittest.TestCase):
+    """#278 AC1-AC4: a stored proof alone is verifiable and localizes its defect."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "offline.md", "content": "offline"},
+            intent="test",
+        )
+        self.anchor_path = self.home / "ledger-anchor.json"
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _keyed(self, seq=0):
+        # The runtime closes a finished run with an unsigned checkpoint; a
+        # device that configured a key re-checkpoints the same window signed.
+        self.conn.execute(
+            "DELETE FROM ledger_checkpoints WHERE run_id = ?", (self.run["id"],)
+        )
+        self.conn.commit()
+        checkpoint_run(self.conn, self.run["id"], key="device", final=True)
+        write_anchor(
+            self.anchor_path, self.conn, key="device", run_ids=[self.run["id"]]
+        )
+        return build_proof(self.conn, self.run["id"], seq, key="device")
+
+    def test_offline_verification_needs_no_connection(self):
+        proof = self._keyed()
+        result = verify_proof_offline(proof, key="device")
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["format"], PROOF_FORMAT)
+        self.assertEqual(result["run_id"], self.run["id"])
+        self.assertEqual(result["seq"], 0)
+        self.assertEqual(result["anchored"], "unanchored")
+        self.assertEqual(result["signature"], "valid")
+        self.assertIsNone(result["first_bad"])
+        for field in (
+            "ok", "format", "run_id", "seq", "checkpoint_id",
+            "anchored", "signature", "errors", "first_bad",
+        ):
+            self.assertIn(field, result)
+
+    def test_a_closed_database_changes_nothing(self):
+        proof = self._keyed()
+        self.conn.close()
+        result = verify_proof_offline(proof, key="device")
+        self.assertTrue(result["ok"], result["errors"])
+
+    def test_a_proof_without_a_checkpoint_document_is_never_valid(self):
+        proof = self._keyed()
+        del proof["checkpoint"]
+        result = verify_proof_offline(proof, key="device")
+        self.assertEqual(result["signature"], "unverified-no-key")
+        self.assertNotEqual(result["signature"], "valid")
+        # Old proofs still verify as they did: inclusion only.
+        self.assertTrue(result["ok"], result["errors"])
+
+    def test_no_key_never_claims_a_valid_signature(self):
+        proof = self._keyed()
+        with patch.dict(os.environ, {LEDGER_KEY_ENV: ""}):
+            result = verify_proof_offline(proof)
+        self.assertEqual(result["signature"], "unverified-no-key")
+        self.assertNotEqual(result["signature"], "valid")
+
+    def test_the_checkpoint_document_is_the_signed_body(self):
+        proof = self._keyed()
+        document = proof["checkpoint"]
+        self.assertEqual(document["format"], CHECKPOINT_FORMAT)
+        self.assertEqual(
+            set(document),
+            {
+                "format", "run_id", "start_seq", "end_seq",
+                "root_hash", "prev_checkpoint_hash", "signature",
+            },
+        )
+        stored = list_checkpoints(self.conn, self.run["id"])[-1]
+        self.assertEqual(checkpoint_digest(document), checkpoint_digest(stored))
+        self.assertEqual(
+            document["signature"],
+            sign_checkpoint(checkpoint_digest(document), "device"),
+        )
+        self.assertTrue(checkpoint_signature_valid(document, "device"))
+
+    def test_a_wrong_key_is_localized_to_the_signature(self):
+        proof = self._keyed()
+        result = verify_proof_offline(proof, key="other")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["signature"], "invalid")
+        self.assertEqual(result["first_bad"]["kind"], "signature")
+        self.assertEqual(result["first_bad"]["seq"], proof["seq"])
+
+    def test_leaf_damage_is_localized_to_the_step(self):
+        proof = self._keyed()
+        proof["leaf_hash"] = "00" * 32
+        result = verify_proof_offline(proof, key="device")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["first_bad"]["kind"], "leaf")
+        self.assertEqual(result["first_bad"]["seq"], proof["seq"])
+
+    def test_a_relabelled_path_is_localized(self):
+        runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "second.md", "content": "second"},
+            intent="test",
+        )
+        proof = self._keyed(seq=1)
+        self.assertTrue(proof["siblings"], "need a multi-leaf window")
+        flipped = json.loads(json.dumps(proof))
+        for sibling in flipped["siblings"]:
+            sibling["position"] = (
+                "right" if sibling["position"] == "left" else "left"
+            )
+        result = verify_proof_offline(flipped, key="device")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["first_bad"]["kind"], "path", result["errors"])
+
+    def test_a_window_that_does_not_cover_the_step_is_localized(self):
+        proof = self._keyed()
+        proof["checkpoint"]["start_seq"] += 5
+        proof["checkpoint"]["end_seq"] += 5
+        result = verify_proof_offline(proof, key="device")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["first_bad"]["kind"], "coverage")
+        self.assertEqual(
+            result["first_bad"]["seq"], proof["checkpoint"]["start_seq"]
+        )
+
+    def test_a_checkpoint_document_that_does_not_match_the_proof_is_refused(self):
+        proof = self._keyed()
+        # The leaf still reconstructs the claimed root; only the embedded
+        # document's binding is wrong, so the binding check must catch it.
+        proof["checkpoint"]["run_id"] = "run-somewhere-else"
+        result = verify_proof_offline(proof, key="device")
+        self.assertFalse(result["ok"])
+        self.assertIn("proof.checkpoint run_id", "; ".join(result["errors"]))
+
+    def test_a_proof_with_a_tampered_checkpoint_root_is_refused(self):
+        proof = self._keyed()
+        proof["checkpoint"]["root_hash"] = "00" * 32
+        result = verify_proof_offline(proof, key="device")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["signature"], "invalid")
+
+
+class CheckpointSignatureTest(unittest.TestCase):
+    """#278 AC5/AC6: a checkpoint document is checkable on its own."""
+
+    def setUp(self):
+        self.body = {
+            "format": CHECKPOINT_FORMAT,
+            "run_id": "run-1",
+            "start_seq": 0,
+            "end_seq": 3,
+            "root_hash": "ab" * 32,
+            "prev_checkpoint_hash": "cd" * 32,
+        }
+
+    def _signed(self, body=None, key="device"):
+        body = body or self.body
+        return dict(body, signature=checkpoint_signature(body, key))
+
+    def test_roundtrip_matches_sign_checkpoint(self):
+        document = self._signed()
+        self.assertTrue(checkpoint_signature_valid(document, "device"))
+        self.assertEqual(
+            document["signature"],
+            sign_checkpoint(checkpoint_digest(self.body), "device"),
+        )
+        self.assertEqual(checkpoint_signature(self.body, "device"),
+                         document["signature"])
+
+    def test_wrong_key_is_false(self):
+        self.assertFalse(checkpoint_signature_valid(self._signed(), "other"))
+
+    def test_wrong_format_is_false(self):
+        document = self._signed()
+        document["format"] = "daythread.ledger.checkpoint.v2"
+        self.assertFalse(checkpoint_signature_valid(document, "device"))
+
+    def test_missing_integer_window_is_false(self):
+        for field, value in (("start_seq", "0"), ("end_seq", None)):
+            document = self._signed()
+            document[field] = value
+            self.assertFalse(
+                checkpoint_signature_valid(document, "device"), field
+            )
+        missing = dict(self.body)
+        del missing["end_seq"]
+        self.assertFalse(
+            checkpoint_signature_valid(dict(missing, signature="x"), "device")
+        )
+
+    def test_missing_prev_checkpoint_hash_is_false(self):
+        document = self._signed()
+        del document["prev_checkpoint_hash"]
+        self.assertFalse(checkpoint_signature_valid(document, "device"))
+
+    def test_junk_never_raises(self):
+        for case in (None, [], "x", 3, {}, {"format": CHECKPOINT_FORMAT}):
+            self.assertFalse(checkpoint_signature_valid(case, "device"))
+
+    def test_frozen_negative_vectors(self):
+        """#278 AC6: what must never verify is pinned as data."""
+        good = self._signed()
+        self.assertTrue(checkpoint_signature_valid(good, "device"))
+        # 1. a signature over the root_hash alone
+        root_only = dict(self.body)
+        root_only["signature"] = sign_checkpoint(self.body["root_hash"], "device")
+        self.assertFalse(checkpoint_signature_valid(root_only, "device"))
+        # 2. a signature over a body with a different field set ...
+        other_body = dict(self.body, end_seq=9)
+        field_set = dict(self.body)
+        field_set["signature"] = checkpoint_signature(other_body, "device")
+        self.assertFalse(checkpoint_signature_valid(field_set, "device"))
+        # ... and a document whose format is not the checkpoint format, even
+        # when its signature covers the standard body
+        format_doc = dict(self.body)
+        format_doc["format"] = "daythread.ledger.checkpoint.v2"
+        format_doc["signature"] = checkpoint_signature(self.body, "device")
+        self.assertFalse(checkpoint_signature_valid(format_doc, "device"))
+        # 3. another checkpoint's digest
+        neighbour = self._signed(dict(self.body, run_id="run-2"))
+        stolen = dict(self.body)
+        stolen["signature"] = neighbour["signature"]
+        self.assertFalse(checkpoint_signature_valid(stolen, "device"))
+        self.assertTrue(checkpoint_signature_valid(neighbour, "device"))
+
+    def test_anchor_helpers_work_without_a_connection(self):
+        """#278 AC8: the anchor file is readable and checkable with no database."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        conn = connect(home / "db.sqlite")
+        init_db(conn)
+        run = runtime.propose(
+            conn, home, "note.write", {"path": "a.md", "content": "a"},
+            intent="test",
+        )
+        path = home / "ledger-anchor.json"
+        write_anchor(path, conn, key="device", run_ids=[run["id"]])
+        conn.close()
+        anchor = load_anchor(path)
+        self.assertTrue(verify_anchor(anchor, "device"))
+        self.assertFalse(verify_anchor(anchor, "other"))
+
+
+class OfflineProofCliTest(unittest.TestCase):
+    """#278 AC7: the CLI verifies a proof file with no database at all."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db_home = self.root / "seeded"
+        self.db_home.mkdir()
+        self.conn = connect(self.db_home / "db.sqlite")
+        init_db(self.conn)
+        self.run = runtime.propose(
+            self.conn,
+            self.db_home,
+            "note.write",
+            {"path": "cli.md", "content": "cli"},
+            intent="test",
+        )
+        self.anchor_path = self.db_home / "ledger-anchor.json"
+        # A device with a key re-checkpoints the completed window signed.
+        self.conn.execute(
+            "DELETE FROM ledger_checkpoints WHERE run_id = ?", (self.run["id"],)
+        )
+        self.conn.commit()
+        checkpoint_run(self.conn, self.run["id"], key="device", final=True)
+        write_anchor(
+            self.anchor_path, self.conn, key="device", run_ids=[self.run["id"]]
+        )
+        self.proof = build_proof(
+            self.conn, self.run["id"], 0, key="device"
+        )
+        # A home that has never held a database.
+        self.bare_home = self.root / "bare"
+        self.bare_home.mkdir()
+        self.proof_file = self.root / "proof.json"
+        self.proof_file.write_text(
+            json.dumps(self.proof, sort_keys=True), encoding="utf-8"
+        )
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_verifies_a_proof_and_an_anchor_without_a_database(self):
+        with patch.dict(
+            os.environ, {"HOME": str(self.bare_home), LEDGER_KEY_ENV: "device"}
+        ):
+            code, out, err = run_cli(
+                [
+                    "--json",
+                    "proof",
+                    "verify",
+                    str(self.proof_file),
+                    "--anchor",
+                    str(self.anchor_path),
+                ]
+            )
+        self.assertEqual(code, 0, (out, err))
+        self.assertFalse((self.bare_home / "daythread.db").exists())
+        self.assertFalse((self.bare_home / ".daythread").exists())
+        result = json.loads(out)
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["anchored"], "anchored")
+        self.assertEqual(result["signature"], "valid")
+
+    def test_a_failing_proof_exits_non_zero_and_names_the_defect(self):
+        damaged = json.loads(json.dumps(self.proof))
+        damaged["leaf_hash"] = "00" * 32
+        bad_file = self.root / "bad.json"
+        bad_file.write_text(json.dumps(damaged), encoding="utf-8")
+        with patch.dict(
+            os.environ, {"HOME": str(self.bare_home), LEDGER_KEY_ENV: "device"}
+        ):
+            code, out, err = run_cli(["proof", "verify", str(bad_file)])
+        self.assertEqual(code, 1)
+        self.assertIn("leaf", err)
+        self.assertFalse((self.bare_home / "daythread.db").exists())
 
 
 class TamperLocalizationTest(unittest.TestCase):
