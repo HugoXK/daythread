@@ -4,10 +4,11 @@ Replay cannot invent an external result, so this module stores what a
 cross-boundary adapter call returned: one redacted, bounded row per
 ``(run_id, step_id, adapter)``. Local-only steps are re-executed by the dry-run
 and need no recording; a file/SQLite call is stored only when its step is
-external-facing. Connector and MCP calls are always recorded. ``model`` and
-``clock`` are part of the closed adapter set the replay modes (#249/#250)
-consume, but no runtime tool routes to them in this slice, so no model or clock
-row is written here.
+external-facing. Connector, MCP and model-mediated calls are always recorded:
+``brief.generate`` routes to the ``model`` adapter, so replay reads the brief
+the model helped frame instead of calling the provider (#249). ``clock`` stays a
+storage-only value: time is a determinism source recorded on the run, not a
+step boundary, so no tool routes to it.
 
 Redaction happens before the row exists. A value that still looks like a
 credential after key-based redaction cannot be stored safely, so the writer
@@ -30,10 +31,9 @@ from .obs import redact
 #: The adapter set is a constant, never a free-string column.
 ADAPTERS = ("file", "sqlite", "connector", "mcp", "model", "clock")
 #: Adapters whose effects cross the run's boundary: always recorded whenever a
-#: tool routes to them. ``model`` and ``clock`` are part of the closed adapter
-#: set for the replay surface (#249/#250) but no runtime tool maps to them yet,
-#: so this slice writes no ``model``/``clock`` row: ``TOOL_ADAPTERS`` below is
-#: the routing table and it names the four adapters the runtime can reach today.
+#: tool routes to them. ``model`` is reachable through ``brief.generate``
+#: (#249), so its rows are real; ``clock`` has no step boundary to record and
+#: stays a storage-only value.
 ALWAYS_RECORDED = ("connector", "mcp", "model")
 #: Adapters the replay home reproduces: recorded only for an external-facing step.
 LOCAL_ADAPTERS = ("file", "sqlite")
@@ -42,6 +42,9 @@ TOOL_ADAPTERS: Dict[str, str] = {
     "connector.call": "connector",
     "connector.sync": "connector",
     "mcp.call": "mcp",
+    # The only tool that reaches models.ask (#249): replay reads the composed
+    # brief from the recording instead of calling a provider.
+    "brief.generate": "model",
 }
 MAX_RUN_ID_LENGTH = 128
 MAX_STEP_ID_LENGTH = 128
