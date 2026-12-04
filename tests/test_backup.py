@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import backup, connectors, crypto, mcp, memory, policy, skills
+from daythread import backup, connectors, crypto, entities, mcp, memory, policy, skills
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import BackupError
 
@@ -67,6 +67,43 @@ class BackupTest(unittest.TestCase):
             new_conn.execute("SELECT COUNT(*) FROM run_steps").fetchone()[0], 0
         )
         new_conn.close()
+
+    def test_restoring_a_pre_v24_payload_backfills_the_entity_lookup_key(self):
+        # ``restore_payload`` accepts any payload at or below the current schema
+        # and keeps only the columns the live table has, so a v23-era payload
+        # arrives without ``entities.name_key``. v24 already applied (a data
+        # migration only runs while the schema is below it), so nothing fills
+        # the key in: the write-time resolver compares NULL, which never
+        # matches, and the next write creates a second entity for one person.
+        payload = {
+            "format": backup.FORMAT,
+            "schema_version": 23,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "tables": {
+                "entities": [
+                    {
+                        "id": "e1",
+                        "type": "person",
+                        "canonical_name": "Maya Chen",
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                        "updated_at": "2026-01-01T00:00:00+00:00",
+                    }
+                ]
+            },
+            "counts": {"entities": 1},
+        }
+        counts = backup.restore_payload(self.conn, payload)
+        self.assertEqual(counts["entities"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT name_key FROM entities WHERE id='e1'").fetchone()[0],
+            "maya chen",
+        )
+        resolved = entities.resolve_or_create(self.conn, "person", "MAYA CHEN")
+        self.assertEqual(resolved["resolved_by"], "canonical_name")
+        self.assertEqual(resolved["id"], "e1")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0], 1
+        )
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_backup_covers_webhook_and_connector_state(self):

@@ -546,6 +546,8 @@ Assets: `assets/icon.svg`, `assets/logo.svg`, `assets/logo-mark.svg`,
 
 - [`docs/CLI.md`](docs/CLI.md) — command reference
 - [`docs/API.md`](docs/API.md) — HTTP API, webhooks, errors, pagination
+- [`docs/ENTITIES.md`](docs/ENTITIES.md) — entity graph, aliases, write-time
+  resolution, restore of pre-v24 backups
 - [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) — data inventory, DSAR, retention,
   SOC 2-style mapping, incident response
 - [`docs/RELEASE.md`](docs/RELEASE.md) — signing, attestation, sidecar, CI
