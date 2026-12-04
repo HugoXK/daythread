@@ -1,0 +1,4 @@
+# One release a week, Friday 20:00 Asia/Shanghai (12:00Z).
+# The GitHub schedule is the primary trigger; this dispatch is the
+# catch-up when the runner is late. GH_TOKEN is a maintainer token.
+0 12 * * 5  cd /path/to/repository && gh workflow run weekly-release.yml --repo HugoXK/daythread

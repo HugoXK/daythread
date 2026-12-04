@@ -1,0 +1,318 @@
+name: weekly-release
+
+# One release a week: Friday 20:00 Asia/Shanghai is 12:00Z, with a 13:00Z
+# catch-up. The scheduled job plans the week and opens the mechanical release
+# pull request when RELEASE_OPEN_TOKEN exists; merging that pull request tags
+# the version and starts the repository's existing release workflow.
+
+on:
+  schedule:
+    - cron: '0 12 * * 5'
+    - cron: '0 13 * * 5'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - pyproject.toml
+      - daythread/__init__.py
+      - CHANGELOG.md
+      - scripts/weekly_release.py
+      - tests/test_weekly_release.py
+      - docs/releases/abandoned.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan the week
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      should: ${{ steps.plan.outputs.should }}
+      bump: ${{ steps.plan.outputs.bump }}
+      version: ${{ steps.plan.outputs.version }}
+      reason: ${{ steps.plan.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Preflight
+        run: |
+          set -euo pipefail
+          python -m pip install -e ".[crypto,dev]"
+          python -m ruff check daythread tests scripts .github/scripts
+          python -m unittest discover -s tests -q
+          python3 tests/test_weekly_release.py
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          current="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
+          tag="$(gh api --paginate "repos/$REPO/tags?per_page=100" --jq '.[].name' \
+            | python3 -c 'import re,sys; rows=[((int(m.group(1)),int(m.group(2)),int(m.group(3)),0 if m.group(4) else 1,m.group(4) or ""), t.strip()) for t in sys.stdin for m in [re.match(r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$", t.strip())] if m]; print(max(rows)[1] if rows else "")')"
+          gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | [.tag_name, (if .draft then "true" else "false" end), (.published_at // "")] | @tsv' \
+            > releases.tsv
+          published="$(awk -F'\t' '$2 == "false" { print $1 }' releases.tsv | paste -sd, - || true)"
+          # The version rule and the slot guard are about when the tag was cut,
+          # not when its Release was published, and not when its commit landed:
+          # the tag job tags a commit that may predate the Friday boundary, so a
+          # commit time would let the 13:00Z catch-up ship a second release.
+          tag_date=""
+          if [ -n "$tag" ]; then
+            tag_ref="$(gh api "repos/$REPO/git/ref/tags/$tag")"
+            tag_type="$(jq -r '.object.type' <<<"$tag_ref")"
+            tag_obj="$(jq -r '.object.sha' <<<"$tag_ref")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_date="$(gh api "repos/$REPO/git/tags/$tag_obj" --jq '.tagger.date')"
+            else
+              tag_date="$(gh api "repos/$REPO/commits/$tag" --jq '.commit.committer.date')"
+            fi
+          fi
+          abandoned="$(jq -r '.abandoned[]?.tag' docs/releases/abandoned.json 2>/dev/null | paste -sd, - || true)"
+          python3 scripts/weekly_release.py \
+            --current "$current" --last-tag "$tag" --last-tag-date "$tag_date" \
+            --published-tags "$published" --abandoned-tags "$abandoned" > plan.json
+          cat plan.json
+          for field in shouldRelease bump version reason; do
+            value="$(python3 -c "import json,sys; print(json.load(open('plan.json'))[sys.argv[1]])" "$field")"
+            case "$field" in
+              shouldRelease) echo "should=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT" ;;
+              *) echo "$field=$value" >> "$GITHUB_OUTPUT" ;;
+            esac
+          done
+          should="$(python3 -c 'import json;print(str(json.load(open("plan.json"))["shouldRelease"]).lower())')"
+          version="$(python3 -c 'import json;print(json.load(open("plan.json"))["version"])')"
+          reason="$(python3 -c 'import json;print(json.load(open("plan.json"))["reason"])')"
+          # Every refusal but `slot-shipped` means the release state is wrong:
+          # an unpublished tag, a tree/tag mismatch, a malformed tag or an
+          # unreadable tag date. Each must stop the week red rather than pass
+          # green: a green run that quietly declines is how v0.5.1 and v0.6.0
+          # were skipped. `slot-shipped` is the one benign refusal.
+          if [ "$should" != "true" ] && [ "${reason#slot-shipped}" = "$reason" ]; then
+            echo "::error::$reason"
+            exit 1
+          fi
+          {
+            echo "## Weekly release plan"
+            echo
+            echo "- current version: \`$current\`"
+            echo "- highest tag: \`${tag:-none}\`"
+            echo "- published releases: ${published:-none}"
+            echo "- abandoned ledger: ${abandoned:-empty}"
+            echo "- next version: \`${version:-none}\`"
+            echo "- decision: $reason"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  open:
+    name: open the release pull request
+    needs: plan
+    if: needs.plan.outputs.should == 'true' && needs.plan.outputs.bump != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Credential
+        id: token
+        env:
+          TOKEN: ${{ secrets.RELEASE_OPEN_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::RELEASE_OPEN_TOKEN is not configured: the week was planned, but no pull request was opened."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open
+        if: steps.token.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_OPEN_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          REASON: ${{ needs.plan.outputs.reason }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/weekly_release.py --set "$VERSION" --write pyproject.toml daythread/__init__.py
+          branch="release/v$VERSION"
+          if gh api "repos/$REPO/branches/$branch" >/dev/null 2>&1; then
+            echo "::notice::$branch already exists; the release pull request is already open or awaiting merge"
+            exit 0
+          fi
+          git config user.name 'HugoXK'
+          git config user.email '87640074+HugoXK@users.noreply.github.com'
+          git switch -c "$branch"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::error::the plan said v$VERSION but the write changed nothing"
+            exit 1
+          fi
+          git commit -m "release: v$VERSION" -m "$REASON"
+          git push origin "$branch"
+          python3 - "$VERSION" "$REASON" "$REPO" "$branch" > body.md <<'PY'
+          import sys
+          version, reason, repo, branch = sys.argv[1:5]
+          print(f"""Written-by: HugoXK
+          No-issue: mechanical weekly release v{version}; docs/releases/README.md records the cadence.
+
+          ## Release v{version}
+
+          {reason}
+
+          The version is planned from the highest published tag. The planner refuses
+          to advance past a tag that has no GitHub Release unless it is recorded in
+          `docs/releases/abandoned.json`, and it names every abandoned number the
+          release carries past.
+
+          Merging this pull request tags the version and starts the repository's
+          release workflow.
+
+          Ran:
+          - the repository's preflight in the plan job of this workflow (see the run)
+          - `python3 scripts/weekly_release.py` over the tags, releases and ledger
+            read from the API at this commit
+
+          Not run: the release workflow itself; it starts after the merge.
+
+          compare: https://github.com/{repo}/compare/main...{branch}
+          """)
+          PY
+          url="$(gh pr create --repo "$REPO" --base main --head "$branch" --title "release: v$VERSION" --body-file body.md 2>/dev/null || true)"
+          if [ -n "$url" ]; then
+            number="${url##*/}"
+          else
+            number="$(gh pr list --repo "$REPO" --head "$branch" --json number --jq '.[0].number')"
+          fi
+          if [ -z "$number" ] || [ "$number" = "null" ]; then
+            echo "::error::could not open or find the release pull request on $branch"
+            exit 1
+          fi
+          printf '{"labels":["area:ci","needs-review"]}' \
+            | gh api -X POST "repos/$REPO/issues/$number/labels" --input - >/dev/null
+          echo "opened #$number"
+
+  first:
+    name: tag the first release
+    needs: plan
+    if: needs.plan.outputs.should == 'true' && needs.plan.outputs.bump == 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.plan.outputs.version }}"
+          echo "first release: $VERSION"
+          if gh api "repos/$REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "v$VERSION is already tagged; nothing to publish"
+            exit 0
+          fi
+          git config user.name 'HugoXK'
+          git config user.email 'ke.xu@zju.edu.cn'
+          # release.yml refuses to publish until CI on this commit is green, and
+          # a tag with no Release is a number the planner must then refuse. Wait
+          # for CI here, before the tag exists: a red tree stays red, not wedged.
+          for attempt in $(seq 1 60); do
+            state="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"' 2>/dev/null || true)"
+            case "$state" in
+              "completed success") break ;;
+              "completed failure"|"completed cancelled"|"completed timed_out"|"completed action_required")
+                echo "::error::CI on $GITHUB_SHA is $state; refusing to tag a red commit"
+                exit 1 ;;
+            esac
+            sleep 15
+          done
+          if [ "${state:-}" != "completed success" ]; then
+            echo "::error::CI on $GITHUB_SHA did not finish green within 15 minutes (last: ${state:-none})"
+            exit 1
+          fi
+          git tag -a "v$VERSION" -m "release v$VERSION"
+          git push origin "refs/tags/v$VERSION"
+          gh workflow run release.yml --repo "$REPO" --ref "v$VERSION"
+
+  tag:
+    name: tag and start the release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
+          echo "tree version: $VERSION"
+          # Only a release pull request moves a version file. Merging the cadence
+          # tooling also matches `on.push.paths`, and tagging there would cut a
+          # release on a Tuesday: one release a week is the rule (ADR 0030).
+          if ! git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- pyproject.toml daythread/__init__.py | grep -q .; then
+            echo "this push did not change a version file; not a release merge"
+            exit 0
+          fi
+          if gh api "repos/$REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "v$VERSION is already tagged; nothing to publish"
+            exit 0
+          fi
+          git config user.name 'HugoXK'
+          git config user.email 'ke.xu@zju.edu.cn'
+          # release.yml refuses to publish until CI on this commit is green, and
+          # a tag with no Release is a number the planner must then refuse. Wait
+          # for CI here, before the tag exists: a red tree stays red, not wedged.
+          for attempt in $(seq 1 60); do
+            state="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"' 2>/dev/null || true)"
+            case "$state" in
+              "completed success") break ;;
+              "completed failure"|"completed cancelled"|"completed timed_out"|"completed action_required")
+                echo "::error::CI on $GITHUB_SHA is $state; refusing to tag a red commit"
+                exit 1 ;;
+            esac
+            sleep 15
+          done
+          if [ "${state:-}" != "completed success" ]; then
+            echo "::error::CI on $GITHUB_SHA did not finish green within 15 minutes (last: ${state:-none})"
+            exit 1
+          fi
+          git tag -a "v$VERSION" -m "release v$VERSION"
+          git push origin "refs/tags/v$VERSION"
+          gh workflow run release.yml --repo "$REPO" --ref "v$VERSION"

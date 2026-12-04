@@ -425,7 +425,6 @@ re-import < 2s, and zero duplicate facts.
 dt plan "<intent>" [--execute] [--file plan.json] [--taint untrusted]
 dt act <tool> --arg k=v [--taint untrusted]
 dt runs [--stale] | show <id> | ledger <id> --verify
-dt proof verify proof.json [--anchor PATH]   # offline, opens no database
 dt run show <id>              # lease owner, expiry and fencing token
 dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
@@ -545,15 +544,13 @@ dt ledger <run-id> --checkpoint [--checkpoint-every N]
 dt ledger <run-id> --proof <seq> [--out proof.json]
 dt ledger <run-id> --verify --proof proof.json
 dt ledger <run-id> --anchor [--anchor-file PATH]
-dt proof verify proof.json [--anchor PATH] [--json]
 ```
 
 `--checkpoint` creates the missing windows and prints their `seq` range, root
 prefix and whether they are signed; running it again on an unchanged run prints
 `no new steps to checkpoint`. `--proof <seq>` writes the portable proof object
 (`format: daythread.ledger.proof.v1`, `run_id`, `seq`, `leaf_hash`, `siblings`,
-`root_hash`, `checkpoint_id`, `signature`, and the `checkpoint` body the
-signature covers) to stdout, or to `--out PATH`.
+`root_hash`, `checkpoint_id`, `signature`) to stdout, or to `--out PATH`.
 
 `--verify --proof PATH` verifies that file without trusting the exporter: it
 recomputes the root from `leaf_hash` + `siblings`, then (when the local database
@@ -582,36 +579,6 @@ closed), `anchor-unverified` (no key on the verifying side) or
 `anchor-mismatch` (an anchor entry with that checkpoint id and root does not
 carry the proof's `run_id`, or its `seq` falls outside that entry's window -
 fails closed).
-
-`dt proof verify PATH` is the offline entry point (#278): it reads the proof
-file and, when given, the anchor file, and opens **no database and no daythread
-home**. The command runs before the CLI's database boundary, so pointing `HOME`
-at a directory that has never held `daythread.db` leaves it that way. It exits
-0 when the proof verifies and 1 on any failure with the library's own error
-strings; `verify_proof_offline()` is the same check from the library.
-
-A proof now also carries `checkpoint`: the body the `signature` covers
-(`format`, `run_id`, `start_seq`, `end_seq`, `root_hash`,
-`prev_checkpoint_hash`, `signature`). The field is additive and `PROOF_FORMAT`
-stays `daythread.ledger.proof.v1`. With the device key the command recomputes
-`checkpoint_digest()` from that document and reports `signature: valid` or
-`invalid`; with no key, and for every proof exported before the field existed,
-it reports `unverified-no-key` and never `valid`, so `ok` is true only when
-every other check passed. A window closed before the device had a key carries
-no signature and is reported `unverified-no-key`, not `invalid`.
-
-A failing proof reports `first_bad = {seq, kind, expected, actual}` with `kind`
-in `leaf` (the root reconstructed from `leaf_hash` + `siblings` differs from the
-claimed one), `path` (the sibling labels are not the claimed `seq`'s binary path
-inside the window), `coverage` (the checkpoint window does not contain `seq`;
-`seq` is the window start) and `signature` (the checkpoint document does not
-verify). A document that is not a proof at all — not an object, or another
-`format` — returns `first_bad: null` because there is no sequence to name, and
-keeps the existing `errors`. With an anchor file the command reports every
-entry per checkpoint (`anchored`, or `anchor-tampered` when the anchor's own
-HMAC is broken) instead of a bare boolean. A valid signature is not authorship:
-the device key is symmetric, so anyone holding it can sign any checkpoint; bind
-a proof to a snapshot with an anchor or a known root.
 
 `--verify` reports the chain result first, then `first bad step: seq N (hash:
 expected …, actual …)` when localization found a break, then the checkpoint

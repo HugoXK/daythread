@@ -36,9 +36,7 @@ coverage, 75% gate), not feature breadth.
   idempotency keys, per-step retries, checkpoints, resume, cancel, multi-step
   undo, and execution budgets.
 - **Tamper-evident ledger**: append-only events and hash-chained run steps;
-  `dt ledger <run> --verify` recomputes the chain, and `dt proof verify <file>`
-  re-checks an exported inclusion proof with no database (its checkpoint
-  signature too, when a device key is configured).
+  `dt ledger <run> --verify` recomputes the chain.
 - **Proactivity**: signals, candidate scoring, interrupt budget, quiet hours,
   delivery deferral, and accept/ignore/mute feedback.
 - **Scheduler**: idempotent morning/evening/maintenance ticks, notification
