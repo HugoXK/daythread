@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Replay gains the `dry-run` mode (#249): `replay.dry_run(conn, run_id)`
+  re-executes a run's local-only steps in a fresh home and a fresh database,
+  takes every cross-boundary step from its recording without calling it, and
+  returns a side-effect diff of files (path, sha256, added/changed/removed),
+  user-table rows (table, pk, insert/delete/update) and suppressed outbound
+  attempts (`attempted: false`). `brief.generate` now routes to the `model`
+  adapter, so a model-mediated brief is recorded and read back on replay instead
+  of re-calling a provider. A missing, corrupt or truncated recording stops
+  the replay at that step; a run whose clock or uuid source was not injected is
+  refused before anything executes; the temporary home is removed on every path
+  and the source run and database are never mutated. `docs/REPLAY.md` documents
+  the contract.
 - Isolated steps now run under the profile they declare (#299): the backend is
   selected once (`sandbox.wrap_plan`) and refuses before a child exists when it
   cannot express a declaration. `network_hosts` is tri-state — `null`/absent is
@@ -9,13 +21,20 @@
   declared no-egress, a list is an allowlist every backend refuses rather than
   widens. `landlock` is selectable: a helper applies Landlock + seccomp between
   fork and exec, with no network ruleset undeclared and a deny-all one for `[]`.
-  The child environment is `PATH`/`HOME`/`LANG` plus `env_allow`, and each step
+  The child environment is `PATH`/`HOME`/`LANG` plus `env_allow` (`HOME`, `TMPDIR`,
+  `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME` and `USER` are refused
+  as allow-list entries because the plan sets them itself), and each step
   gets its own temp directory (`$HOME/tmp/steps/<step>`) as `TMPDIR` and `$TMP`
-  instead of inheriting one from the environment. Docker's client keeps
-  `DOCKER_HOST` and friends while the container gets none of them; the
-  declarations it used to refuse become real flags in #300 below. `dt doctor`
-  prints one `sandbox_tool:` line per declared profile, and
-  `effective_sandbox.network_hosts` records `null` rather than a count.
+  instead of inheriting one from the environment; Docker passes that directory to
+  the container as `TMPDIR`. Docker emits `--memory`,
+  `--pids-limit` and one `-e NAME` per allow-listed name, and refuses a declared
+  `max_cpu_seconds`; its client keeps `DOCKER_HOST` and friends while the
+  container gets none of them. A file declaration the home-wide surface cannot
+  enforce — an empty or subdirectory `fs_write`, or any `fs_read` — is refused
+  by name on `bwrap` rather than run wider than declared; `sandbox-exec` and
+  `docker` enforce those declarations instead (below). `dt doctor` prints one
+  `sandbox_tool:` line per declared profile, and `effective_sandbox.network_hosts`
+  records `null` rather than a count.
 
 - The seatbelt and Docker backends are generated from the same profile (#300):
   `sandbox.seatbelt_profile()` and `sandbox.docker_args()` are pure functions
@@ -23,16 +42,18 @@
   The seatbelt base moves from `(allow default)` to `(deny default)`: every
   capability is re-allowed by name (process, sysctl-read, the system read
   allowlist plus `fs_read`), so a declaration this backend cannot express fails
-  closed here instead of being granted by a broad base. Docker gains the
-  declared read-only/read-write mounts, `--memory` and `--pids-limit`, and an
-  `--env NAME` pass-through for `env_allow` (names only, never values); a
-  declared `max_cpu_seconds` is refused because it is not a `--cpus` cap.
+  closed here instead of being granted by a broad base. Docker's own mounts come
+  from the profile (read-only for `fs_read`, read-write for `fs_write`, a nested
+  grant mounted once) alongside the `--memory`/`--pids-limit`/`-e NAME` flags
+  `#299` carries; a declared `max_cpu_seconds` stays refused because it is not a
+  `--cpus` cap.
 
 - External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per
   (run, step, adapter) for connector and MCP calls and for external-facing
   file/SQLite steps. The `model` and `clock` adapters are declared for the replay
-  modes in #249/#250; no runtime tool routes to them yet, so this slice writes no
-  model or clock row. A retry upserts instead of adding a row, a response that still
+  modes in #249/#250; `model` became reachable in #249 (below), and `clock` stays
+  storage-only because time is a determinism source recorded on the run, not a
+  step boundary. A retry upserts instead of adding a row, a response that still
   looks like a credential after key-based redaction is refused as `recording_error`
   and the step carries the marker instead of aborting the run, and recordings stay
   out of sync and of the default export.

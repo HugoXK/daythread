@@ -51,6 +51,15 @@ _SYSTEM_READ: Tuple[str, ...] = (
 
 _LIMITS: Tuple[str, ...] = ("max_memory_mb", "max_cpu_seconds", "max_processes")
 
+# This backend still hands the child the whole run home read-write and the
+# package tree read-only. A declaration that narrows either dimension would be
+# widened by that surface, so the run is refused by name instead of pretending
+# the declaration was applied (see ``docs/security/SANDBOX.md``: "declared is
+# enforced", never "silently wider"). #300 moved ``docker`` (per-profile
+# mounts) and ``sandbox-exec`` (deny-default policy over ``fs_read``/
+# ``fs_write``) off this surface; ``bwrap`` remains.
+_LEGACY_FILE_BACKENDS: Tuple[str, ...] = ("bwrap",)
+
 
 def backend(conn) -> str:
     return str(get_setting(conn, "sandbox.backend", "none") or "none")
@@ -122,6 +131,33 @@ def declared_limits(profile: sandbox_profile.SandboxProfile) -> List[str]:
     return [name for name in _LIMITS if getattr(profile, name) is not None]
 
 
+def _legacy_file_refusal(
+    profile: sandbox_profile.SandboxProfile, name: str
+) -> Optional[str]:
+    """Why a home-wide file surface cannot honour this declaration.
+
+    ``sandbox-exec``/``docker``/``bwrap`` give the child the whole run home
+    read-write and the package tree read-only. A declaration is narrower than
+    that surface when it adds a read root (the child could read everything) or
+    leaves ``$HOME`` out of ``fs_write`` (``[]`` means "no writes" and any
+    subdirectory is a narrower grant). Those backends then enforce the opposite
+    of what was declared, so the run is refused by name instead of recording a
+    limit that never applied.
+    """
+    narrowed: List[str] = []
+    if profile.fs_read:
+        narrowed.append("fs_read")
+    roots = {str(entry).rstrip("/") for entry in profile.fs_write}
+    if "$HOME" not in roots:
+        narrowed.append("fs_write")
+    if not narrowed:
+        return None
+    return (
+        "{} cannot enforce {} narrower than the run home; the run is refused "
+        "rather than run unenforced".format(name, ", ".join(narrowed))
+    )
+
+
 def enforceability(
     profile: sandbox_profile.SandboxProfile, backend_name: str
 ) -> Optional[str]:
@@ -153,6 +189,12 @@ def enforceability(
         unless = limits
     if unless:
         return "{} cannot enforce {}".format(name, ", ".join(unless))
+    # ``bwrap`` is the only backend still on the home-wide file surface: #300
+    # gave ``docker`` per-profile mounts and ``sandbox-exec`` the deny-default
+    # rewrite, so those two enforce a narrower declaration instead of widening
+    # it. ``bwrap`` keeps the refusal it had.
+    if name in _LEGACY_FILE_BACKENDS:
+        return _legacy_file_refusal(profile, name)
     return None
 
 
@@ -231,6 +273,9 @@ def _child_env(
     values["TMPDIR"] = str(Path(step_temp).resolve())
     values["PYTHONDONTWRITEBYTECODE"] = "1"
     for name in profile.env_allow:
+        # ``-e NAME`` (no value) forwards this client environment's value into
+        # the container, so an allow-listed name has to be present here for the
+        # container to receive it; nothing else in the container inherits it.
         value = os.environ.get(name)
         if value is not None:
             values[name] = value
@@ -427,8 +472,8 @@ def docker_args(
         )
     if profile.max_cpu_seconds is not None:
         raise SandboxUnsupported(
-            "docker cannot enforce max_cpu_seconds (a CPU-time cap is not "
-            "--cpus); the run is refused rather than run unbounded"
+            "docker cannot enforce max_cpu_seconds; the run is refused rather "
+            "than run unenforced"
         )
     home = Path(home).resolve()
     package_root = Path(package_root).resolve()
@@ -492,14 +537,17 @@ def docker_args(
         "HOME={}".format(home),
         "-e",
         "USER=daythread",
+        "-e",
+        "TMPDIR={}".format(temp),
     ]
     if profile.max_memory_mb is not None:
         args += ["--memory", "{}m".format(profile.max_memory_mb)]
     if profile.max_processes is not None:
         args += ["--pids-limit", str(profile.max_processes)]
     for name in profile.env_allow:
-        # Pass-through by name only: the value never enters the argv or a log.
-        args += ["--env", name]
+        # Pass-through by name only (``-e NAME``, never ``NAME=value``): the
+        # value never enters the argv or a log.
+        args += ["-e", name]
     args.append(image)
     return args
 
@@ -572,6 +620,9 @@ def _bwrap(
             "bwrap cannot express {}; the run is refused rather than silently "
             "unbounded".format(", ".join(declared))
         )
+    refusal = _legacy_file_refusal(profile, "bwrap")
+    if refusal:
+        raise SandboxUnsupported(refusal)
     home = Path(home).resolve()
     wrapped = [
         executable,

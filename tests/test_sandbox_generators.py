@@ -167,7 +167,8 @@ class GeneratorTest(unittest.TestCase):
 
     def test_docker_env_is_passthrough_names_only(self):
         args = self._docker(profile_env())
-        self.assertEqual(args[args.index("--env") + 1], "DT_TOKEN")
+        pairs = list(zip(args, args[1:]))
+        self.assertIn(("-e", "DT_TOKEN"), pairs)
         self.assertFalse([item for item in args if item.startswith("DT_TOKEN=")])
 
     def test_unsupported_field_fails_closed(self):

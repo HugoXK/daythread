@@ -28,10 +28,10 @@ Every field is optional; a missing field keeps the deny-by-default value.
 
 | field | default | meaning |
 |---|---|---|
-| `fs_read` | `[]` | extra read paths; nothing is granted implicitly — a caller that needs an interpreter or stdlib passes that path itself |
-| `fs_write` | `["$HOME", "$TMP"]` | writable paths only; empty list means no writes |
+| `fs_read` | `[]` | extra read paths; nothing is granted implicitly — a caller that needs an interpreter or stdlib passes that path itself. A non-empty list is refused by name on `sandbox-exec`/`docker`/`bwrap`, whose legacy surface cannot express a read-only root |
+| `fs_write` | `["$HOME", "$TMP"]` | writable paths only; empty list means no writes. A declaration that does not cover `$HOME` is refused by name on `sandbox-exec`/`docker`/`bwrap` |
 | `network_hosts` | `null` | tri-state: **absent/`null` is undeclared** (the tool's legacy `network` flag decides, as it always did); `[]` is a declared **no egress**; a list is a declared allowlist — never "any host" |
-| `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and a caller must pass it to `run_confined(env=...)` — the backend never filters the inherited environment by itself |
+| `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and a caller must pass it to `run_confined(env=...)` — the backend never filters the inherited environment by itself. Names the plan sets itself (`HOME`, `TMPDIR`, `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME`, `USER`) are refused at validation |
 | `max_memory_mb` | `null` | backend default when null |
 | `max_cpu_seconds` | `null` | backend default when null |
 | `max_processes` | `null` | backend default when null |
@@ -85,45 +85,36 @@ means no egress; nothing is inferred.
 | Windows | Job Object limits, AppContainer/restricted token where available | `64d` |
 | Docker | read-only mounts + network policy; never `--privileged`, never the Docker socket | `64e` |
 
-The seatbelt and Docker outputs are two pure generators (`seatbelt_profile`,
-`docker_args`) asserted on Linux CI, so their shape is reviewable without a Mac
-or a daemon. What each backend can express:
-
-| declared | `sandbox-exec` | `docker` | `bwrap` | `landlock` |
-|---|---|---|---|---|
-| `fs_read` | system allowlist ∪ declaration | read-only bind mounts | whole root read-only | system allowlist ∪ declaration |
-| `fs_write` | declaration only | read-write bind mounts | `$HOME` bind | declaration only |
-| `network_hosts` | tri-state (above) | tri-state (above) | namespace only (`--unshare-net` for a declared no-egress) | TCP ports only |
-| `env_allow` | caller's env scrub | `--env NAME` pass-through | **refused** | caller's env scrub |
-| `max_memory_mb` | **refused** | `--memory` | **refused** | **refused** |
-| `max_processes` | **refused** | `--pids-limit` | **refused** | **refused** |
-| `max_cpu_seconds` | **refused** | **refused** | **refused** | **refused** |
-
-`refused` is `sandbox_unsupported` raised before the spawn; it is never a
-silent drop and never a reason to run the step unwrapped. The seatbelt rewrite
-also narrows reads: `(allow default)` is gone, reads are the system allowlist
-plus `fs_read`, and `network-outbound` is re-allowed only for the undeclared
-case that keeps today's behaviour. A path declared outside `$HOME`/`$TMP` is a
-`validation_error` on every backend, so a mistaken token cannot become a grant.
+Every backend reads the same resolved profile and refuses what it cannot
+express before the spawn. `bwrap` still runs on the legacy file surface (whole
+run home writable, package tree read-only), so a declaration that narrows it —
+an empty `fs_write` (no writes), a grant of one subdirectory, or any `fs_read` —
+is refused by name before a child exists. `sandbox-exec` and `docker` enforce a
+narrowed declaration instead: the seatbelt policy is `(deny default)` over the
+system read allowlist ∪ `fs_read` and over `fs_write`, and Docker mounts
+`fs_read` read-only and `fs_write` read-write (a grant nested inside another,
+`$TMP` under the default `$HOME`, is mounted once as the parent). A path
+declared outside `$HOME`/`$TMP` is a `validation_error` on every backend, so a
+mistaken token cannot become a grant.
 
 On Docker, `max_memory_mb` and `max_processes` become `--memory {mb}m` and
-`--pids-limit`, `env_allow` becomes one `--env NAME` per name (never a value,
-which the container reads from the plan's child environment), and a declared
-`max_cpu_seconds` refuses the run because a CPU-time cap is not `--cpus`. A
-write grant nested inside another one (`$TMP` under the default `$HOME`) is
-mounted once, as the parent, rather than twice. The docker *client* keeps
-`DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY` and
-`XDG_RUNTIME_DIR` so a rootless or remote daemon can start; the container is
-given none of the client's environment.
+`--pids-limit`, `env_allow` becomes one `-e NAME` per name (never a value, which
+the container reads from the plan's child environment), the step's own temp
+directory is handed to the container as `TMPDIR` (it lives under the home
+mount), and a declared `max_cpu_seconds` refuses the run because a CPU-time cap
+is not `--cpus`. The docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`,
+`DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY` and `XDG_RUNTIME_DIR` so a rootless or
+remote daemon can start; the container is given none of the client's
+environment.
 
 ## Supported dimensions per backend
 
 | backend | platform | fs read/write | network | hosts allowlist | seccomp | status |
 |---|---|---|---|---|---|---|
 | `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced** | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
-| `bwrap` | Linux | enforced by bind mounts | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
-| `docker` | Linux | legacy read-only mounts (narrower than a declaration) | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
-| `sandbox-exec` | macOS | keep-alive policy over the legacy surface until the deny-by-default rewrite lands | tri-state; `(deny network*)` for a declared no-egress | unsupported — refused | not applied | slice `64c` |
+| `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
+| `docker` | Linux | legacy home mount; a narrowed `fs_*` declaration is refused by name | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
+| `sandbox-exec` | macOS | legacy home-write policy; a narrowed `fs_*` declaration is refused by name | tri-state; `(deny network*)` for a declared no-egress | unsupported — refused | not applied | slice `64c` |
 | Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
 
 The Linux `landlock` row is deliberately narrow, and each limit is a refusal

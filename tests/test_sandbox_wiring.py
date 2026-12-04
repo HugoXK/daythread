@@ -59,7 +59,11 @@ class SandboxWiringTest(unittest.TestCase):
             return sandbox.wrap_plan(list(command), self.conn, self.home, **kwargs)
 
     def test_network_true_undeclared_matches_today_argv(self):
-        """The case that breaks if the profile is read naively."""
+        """The network half that breaks if the profile is read naively.
+
+        The one addition is the step temp (``TMPDIR``), which every backend now
+        gets; the network flag, mounts and daemon flags are today's.
+        """
         docker = list(self._plan("docker").argv)
         expected = [
             "/usr/bin/docker", "run", "--rm",
@@ -74,6 +78,7 @@ class SandboxWiringTest(unittest.TestCase):
             "-e", "PYTHONPATH={}".format(PACKAGE_ROOT),
             "-e", "HOME={}".format(self.home),
             "-e", "USER=daythread",
+            "-e", "TMPDIR={}".format(self.home / "tmp"),
             "daythread:latest", "echo", "hi",
         ]
         if hasattr(os, "getuid"):
@@ -200,27 +205,57 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIsNone(self._plan("none").env)
 
     def test_docker_emits_the_declared_limits_and_env_names(self):
-        # #300: the declarations #299 refused on Docker are now real flags, so
-        # a profile that asks for 256MB/16 procs/one name gets exactly that.
+        # #299 carries the flags; this slice keeps their `-e` spelling and
+        # asserts an undeclared profile still carries none of them.
         profile = SandboxProfile(max_memory_mb=256, max_processes=16,
                                  env_allow=("DT_TOKEN",))
         docker = list(self._plan("docker", profile=profile).argv)
         self.assertEqual(docker[docker.index("--memory") + 1], "256m")
         self.assertEqual(docker[docker.index("--pids-limit") + 1], "16")
-        self.assertEqual(docker[docker.index("--env") + 1], "DT_TOKEN")
+        self.assertIn(("-e", "DT_TOKEN"), list(zip(docker, docker[1:])))
         self.assertFalse([item for item in docker if item.startswith("DT_TOKEN=")])
         self.assertNotIn("--cpus", docker)
         # The undeclared profile still carries none of them.
         plain = list(self._plan("docker").argv)
-        for flag in ("--memory", "--pids-limit", "--cpus", "--env"):
+        for flag in ("--memory", "--pids-limit", "--cpus"):
             self.assertNotIn(flag, plain)
+        # `-e` exists for the fixed base variables; the allow-listed name is not
+        # among the names it passes.
+        plain_pairs = list(zip(plain, plain[1:]))
+        self.assertNotIn(("-e", "DT_TOKEN"), plain_pairs)
 
     def test_docker_refuses_the_limit_it_cannot_express(self):
         profile = SandboxProfile(max_cpu_seconds=30)
         with self.assertRaises(SandboxUnsupported) as caught:
             self._plan("docker", profile=profile)
         self.assertIn("max_cpu_seconds", str(caught.exception))
-        self.assertIn("max_cpu_seconds", sandbox.enforceability(profile, "docker"))
+        self.assertIn("refused rather than run unenforced", str(caught.exception))
+        self.assertEqual(sandbox.enforceability(profile, "docker"),
+                         "docker cannot enforce max_cpu_seconds")
+        # A CPU cap refuses the run even when the other two limits and the
+        # env allow-list are expressible: never a partially enforced step.
+        mixed = SandboxProfile(max_memory_mb=256, max_processes=16,
+                               max_cpu_seconds=30, env_allow=("DT_TOKEN",))
+        with self.assertRaises(SandboxUnsupported):
+            self._plan("docker", profile=mixed)
+
+    def test_docker_plan_with_memory_pids_and_env_runs_enforced(self):
+        profile = SandboxProfile(max_memory_mb=256, max_processes=16,
+                                 env_allow=("DT_TOKEN",))
+        with mock.patch.dict(os.environ, {"DT_TOKEN": "s3cret"}, clear=False):
+            plan = self._plan("docker", profile=profile)
+        self.assertIsNone(sandbox.enforceability(profile, "docker"))
+        docker = list(plan.argv)
+        self.assertEqual(docker[docker.index("--memory") + 1], "256m")
+        self.assertEqual(docker[docker.index("--pids-limit") + 1], "16")
+        self.assertEqual([docker[i + 1] for i, item in enumerate(docker)
+                          if item == "-e" and docker[i + 1] == "DT_TOKEN"],
+                         ["DT_TOKEN"])
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
+        # The run path passes its own ``step_temp=``; a bare plan still gets a
+        # temp inside the run home, never one inherited from the environment.
+        self.assertTrue(env["TMPDIR"].startswith(str(self.home / "tmp")))
 
     def test_docker_client_keeps_its_daemon_connection(self):
         profile = SandboxProfile(env_allow=("DT_TOKEN",))
@@ -234,9 +269,8 @@ class SandboxWiringTest(unittest.TestCase):
             docker = self._plan("docker", profile=profile)
             direct = self._plan("sandbox-exec", profile=profile)
         env = docker.environment()
-        for name in sandbox._DOCKER_CLIENT_ENV:
-            self.assertIn(name, env)
         self.assertEqual(env["DOCKER_HOST"], "unix:///run/d.sock")
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
         self.assertNotIn("DT_CANARY", env)
         # The container env is the argv's -e set; the client keeps only its
         # own daemon connection, so a direct-spawn backend gets neither.
@@ -302,6 +336,76 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIn("unknown sandbox backend",
                       sandbox.enforceability(DEFAULT_PROFILE, "bogus"))
         self.assertIsNone(sandbox.enforceability(hosts, "none"))
+
+    def test_a_file_surface_narrower_than_home_is_refused_by_name(self):
+        """Only the backend that still hands over the whole home refuses.
+
+        ``bwrap`` binds the run home read-write and the package tree read-only,
+        so a declared no-write, a subdirectory grant or any read root would be
+        widened instead of enforced; it refuses by name with the same string
+        ``enforceability`` prints. ``sandbox-exec`` (deny-default policy over
+        ``fs_read``/``fs_write``) and ``docker`` (per-profile mounts) enforce
+        those declarations instead, which is what ``#300`` changed.
+        """
+        reads = str(self.home / "notes")
+        write = str(self.home / "out")
+        cases = (
+            (SandboxProfile(fs_write=()), "fs_write", [], []),
+            (SandboxProfile(fs_write=("$HOME/out",)), "fs_write", [], [write]),
+            (SandboxProfile(fs_read=("$HOME/notes",)), "fs_read", [reads], None),
+        )
+        for profile, field, declared_reads, declared_writes in cases:
+            with self.subTest(backend="bwrap", field=field):
+                reason = sandbox.enforceability(profile, "bwrap")
+                self.assertIn(field, reason)
+                self.assertIn("refused rather than run unenforced", reason)
+                with self.assertRaises(SandboxUnsupported) as caught:
+                    self._plan("bwrap", profile=profile)
+                self.assertIn(field, str(caught.exception))
+            with self.subTest(backend="docker", field=field):
+                self.assertIsNone(sandbox.enforceability(profile, "docker"))
+                docker = list(self._plan("docker", profile=profile).argv)
+                for path in declared_reads:
+                    self.assertIn("{}:{}:ro".format(path, path), docker)
+                for path in declared_writes or []:
+                    self.assertIn("{}:{}".format(path, path), docker)
+                if not declared_reads and declared_writes == []:
+                    # An empty write set grants no home mount at all: the
+                    # container keeps the read-only root and the tmpfs only.
+                    home_mount = "{}:{}".format(self.home, self.home)
+                    self.assertNotIn(home_mount, docker)
+            with self.subTest(backend="sandbox-exec", field=field):
+                self.assertIsNone(sandbox.enforceability(profile, "sandbox-exec"))
+                policy = self._plan("sandbox-exec", profile=profile).argv[2]
+                self.assertIn("(deny default)", policy)
+                for path in declared_reads + (declared_writes or []):
+                    self.assertIn("(subpath {})".format(json.dumps(path)), policy)
+                if not declared_reads and declared_writes == []:
+                    self.assertNotIn(
+                        "(subpath {})".format(json.dumps(str(self.home))), policy)
+        # The declared default is the legacy surface, and landlock really does
+        # enforce a narrowed declaration, so neither is refused.
+        self.assertIsNone(sandbox.enforceability(DEFAULT_PROFILE, "docker"))
+        self.assertIsNone(
+            sandbox.enforceability(SandboxProfile(fs_write=("$HOME/out",)), "landlock"))
+
+    def test_env_allow_cannot_take_over_a_plan_name(self):
+        for name in ("DAYTHREAD_HOME", "HOME", "PYTHONPATH", "TMPDIR", "USER"):
+            with self.subTest(name=name):
+                with self.assertRaises(ValidationError) as caught:
+                    SandboxProfile(env_allow=(name,))
+                self.assertIn("env_allow", str(caught.exception))
+                self.assertIn(name, str(caught.exception))
+
+    def test_docker_gives_the_container_its_step_temp(self):
+        step = self.home / "step-temp"
+        step.mkdir()
+        docker = list(self._plan("docker", step_temp=step).argv)
+        values = [docker[i + 1] for i, item in enumerate(docker) if item == "-e"]
+        self.assertIn("TMPDIR={}".format(step), values)
+        # The step temp lives under the home mount, so the container can write
+        # to it without a second mount or the host environment's TMPDIR.
+        self.assertTrue(str(step).startswith(str(self.home) + os.sep))
 
     @unittest.skipUnless(LINUX and ABI >= 1, "landlock ABI 1+ required")
     def test_landlock_backend_is_selectable_and_confines(self):
