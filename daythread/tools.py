@@ -536,10 +536,10 @@ def connector_sync(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     if not connector_id:
         raise ValueError("connector is required")
     result = connectors.sync(ctx.conn, connector_id, home=ctx.home)
-    return ToolResult(
-        summary="synced {} ({} new item(s))".format(connector_id, result["inserted"]),
-        data=result,
-    )
+    summary = "synced {} ({} new item(s))".format(connector_id, result["inserted"])
+    if result.get("cap_hit"):
+        summary += " — page cap reached, more on the next sync"
+    return ToolResult(summary=summary, data=result)
 
 
 def connector_call(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
