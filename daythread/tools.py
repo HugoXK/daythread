@@ -64,6 +64,15 @@ class ToolContext:
 
 @dataclass
 class ToolResult:
+    """What a tool reports back for one step.
+
+    ``data["bytes_out"]`` is the tool's own egress measurement: when it is a
+    non-negative number the runtime books that count against
+    ``max_egress_bytes`` instead of the ``TOOL_ESTIMATES`` worst case (#279). A
+    tool that leaves it out is charged the table figure and the ledger row is
+    marked ``estimated``.
+    """
+
     summary: str
     undo: Optional[Dict[str, Any]] = None
     irreversible: bool = False

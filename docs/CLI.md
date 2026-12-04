@@ -686,18 +686,26 @@ Charges are measured, not claimed by the tool: the runtime counts one tool call,
 one step, and the wall-clock seconds around the step, including when the step
 raises or times out (a retried step is charged once, not per attempt); a model
 call attributes `tokens` and `cost_usd` through its `run_id`/`step_id`
-arguments. `cost_ledger`
-is append-only, and `runs.budget_state` keeps a high-water mark of what the run
-has already spent, so resuming a run or truncating the ledger cannot reset its
-budget. Reaching a limit fails the run with `budget_exceeded:<dimension>`, writes
-an audited `budget.exceeded` event, and increments
-`budget.exceeded.<dimension>`. Both `seconds` branches report that way and stay
-distinguishable: a pre-step estimate denial refuses the step before it runs and
-records once, leaving the run's ledger empty, while an in-step cap kill stops a
-step that had already started, names the allowance and the elapsed time in the
-audit detail and in the run error, and still charges that step's wall clock. A
-plain step timeout with no cap in play stays a `TimeoutError` and records no
-budget event.
+arguments, so `tokens` and `cost_usd` are measured to the token and the rate
+card's price. `egress_bytes` is the value a tool reports in its result as
+`data["bytes_out"]`, and otherwise the `TOOL_ESTIMATES` figure for the tool,
+recorded as an estimate rather than a measurement. `cost_ledger` is append-only
+and each row carries that `estimated` flag, so `dt budget show` reports both
+`measured` and `estimated` totals per dimension -- the text table has
+`MEASURED` and `ESTIMATED` columns and `--json` has `measured`/`estimated`
+maps -- and an operator can tell what a tool actually sent from what the table
+guessed. The `day` scope splits its total over the same UTC window it sums, so
+`measured` plus `estimated` equals `used` there too, and caps still count both.
+`runs.budget_state` keeps a high-water mark of what the run has already spent,
+so resuming a run or truncating the ledger cannot reset its budget. Reaching a
+limit fails the run with `budget_exceeded:<dimension>`, writes an audited
+`budget.exceeded` event, and increments `budget.exceeded.<dimension>`. Both
+`seconds` branches report that way and stay distinguishable: a pre-step estimate
+denial refuses the step before it runs and records once, leaving the run's ledger
+empty, while an in-step cap kill stops a step that had already started, names
+the allowance and the elapsed time in the audit detail and in the run error, and
+still charges that step's wall clock. A plain step timeout with no cap in play
+stays a `TimeoutError` and records no budget event.
 
 ## Standing consent
 

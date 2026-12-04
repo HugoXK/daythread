@@ -51,8 +51,9 @@ class RegistryTest(unittest.TestCase):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertEqual(versions, list(range(1, migrations.LATEST_VERSION + 1)))
         # v22 adds the evidence graph (``evidence``/``fact_evidence``); v23 adds
-        # the entity graph (``entities``/``entity_aliases``/``entity_merges``).
-        self.assertEqual(migrations.LATEST_VERSION, 25)
+        # the entity graph (``entities``/``entity_aliases``/``entity_merges``);
+        # v25 adds the delta sync op log; v26 marks estimated ledger rows.
+        self.assertEqual(migrations.LATEST_VERSION, 26)
         for item in migrations.MIGRATIONS:
             self.assertTrue(item.name)
             self.assertEqual(len(item.checksum), 64)

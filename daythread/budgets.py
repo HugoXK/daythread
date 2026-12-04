@@ -6,11 +6,14 @@ enforcement is *predictive*: before a step runs, its worst case is estimated
 ledger, so exhaustion stops the run before the next step rather than after it.
 
 Usage is written by the component that measured it, never by the tool: the
-runtime charges tool calls, steps, seconds and a worst-case egress figure, and
-the model gateway charges tokens and cost from the rate card. A tool's own
-``data["usage"]`` is ignored. The ledger is append-only; ``runs.budget_state``
-keeps a per-dimension high-water mark so a truncated ledger on resume cannot
-lower what was already spent.
+runtime charges tool calls, steps and seconds, the model gateway charges tokens
+and cost from the rate card, and egress bytes are measured when a tool reports
+them in ``data["bytes_out"]`` (#279). A figure nobody measured -- a tool that
+reports no byte count -- is charged from ``TOOL_ESTIMATES`` and the ledger row is
+marked ``estimated``, so a report can separate what was measured from what was
+guessed. A tool's own ``data["usage"]`` is ignored. The ledger is append-only;
+``runs.budget_state`` keeps a per-dimension high-water mark so a truncated
+ledger on resume cannot lower what was already spent.
 
 Unknown tools and unknown model rates estimate *high* and are flagged
 ``requires_confirmation``; the run therefore pauses at the approval gate.
@@ -21,7 +24,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import obs
 from .db import canonical, get_setting, json_load, utc_now
@@ -304,8 +307,14 @@ def record_usage(
     unit: Optional[str] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    estimated: bool = False,
 ) -> None:
-    """Append one measured amount to the cost ledger."""
+    """Append one amount to the cost ledger.
+
+    ``estimated`` marks a figure that came from the worst-case table rather
+    than from a measurement (#279): the amount still counts against every cap,
+    but a report can tell the two apart.
+    """
     if dimension not in UNITS:
         raise ValidationError(
             "unknown cost dimension {!r} (expected one of {})".format(
@@ -317,7 +326,8 @@ def record_usage(
         raise ValidationError("{}: a usage amount cannot be negative".format(dimension))
     conn.execute(
         "INSERT INTO cost_ledger(id, run_id, step_id, dimension, amount, unit,"
-        " provider, model, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " provider, model, created_at, estimated)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             obs.new_trace_id(),
             run_id,
@@ -328,6 +338,7 @@ def record_usage(
             provider,
             model,
             utc_now(),
+            1 if estimated else 0,
         ),
     )
     conn.commit()
@@ -364,6 +375,45 @@ def _ledger_totals(conn: sqlite3.Connection, run_id: Optional[str] = None) -> Di
             (run_id,),
         ).fetchall()
     return {row["dimension"]: float(row["total"] or 0.0) for row in rows}
+
+
+def _ledger_split(
+    conn: sqlite3.Connection,
+    run_id: Optional[str] = None,
+    since: Optional[str] = None,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """The ledger's per-dimension totals split into measured and estimated.
+
+    ``used``/``daily_totals`` deliberately sum both kinds, because a cap has to
+    stop on what was spent whatever the bookkeeping; this split is only for
+    reporting, so an operator can see how much of a total is a guess (#279).
+
+    ``since`` is the same window ``daily_totals`` uses. Passing it for the day
+    scope is what keeps ``measured + estimated == used``: without it the day
+    split summed every row ever written and could exceed ``day.used`` (#294).
+    """
+    sql = (
+        "SELECT dimension, estimated, SUM(amount) AS total FROM cost_ledger"
+    )
+    clauses: List[str] = []
+    params: List[Any] = []
+    if run_id is not None:
+        clauses.append("run_id = ?")
+        params.append(run_id)
+    if since is not None:
+        clauses.append("created_at >= ?")
+        params.append(since)
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " GROUP BY dimension, estimated"
+    measured: Dict[str, float] = {}
+    estimated: Dict[str, float] = {}
+    for row in conn.execute(sql, params).fetchall():
+        target = estimated if int(row["estimated"]) else measured
+        target[row["dimension"]] = target.get(row["dimension"], 0.0) + float(
+            row["total"] or 0.0
+        )
+    return measured, estimated
 
 
 def daily_totals(
@@ -513,15 +563,31 @@ def charge_step(
     run: Mapping[str, Any],
     step: Mapping[str, Any],
     seconds: float,
+    egress_bytes: Optional[float] = None,
 ) -> Dict[str, float]:
-    """Charge what the runtime measured for one executed step."""
+    """Charge what the runtime measured for one executed step.
+
+    ``egress_bytes`` is the byte count the tool itself reported
+    (``data["bytes_out"]``). When it is ``None`` the step sent an unknown
+    amount and the ``TOOL_ESTIMATES`` figure is charged as an estimate: the cap
+    stays conservative, and the ledger row says the number was not measured
+    (#279).
+    """
     estimate = estimate_step(conn, step)
     run_id = str(run["id"])
     step_id = str(step.get("id") or "")
     record_usage(conn, run_id, step_id, "tool_calls", 1)
     record_usage(conn, run_id, step_id, "steps", 1)
     record_usage(conn, run_id, step_id, "seconds", max(float(seconds), 0.0))
-    record_usage(conn, run_id, step_id, "egress_bytes", estimate["egress_bytes"])
+    if egress_bytes is None:
+        record_usage(
+            conn, run_id, step_id, "egress_bytes", estimate["egress_bytes"],
+            estimated=True,
+        )
+    else:
+        record_usage(
+            conn, run_id, step_id, "egress_bytes", max(float(egress_bytes), 0.0)
+        )
     return persist_state(conn, run_id)
 
 
@@ -556,17 +622,34 @@ def state(conn: sqlite3.Connection, run_id: Optional[str] = None) -> Dict[str, A
         if row is None:
             raise ValidationError("unknown run: {}".format(run_id))
         spent = used(conn, run_id=run_id)
+        measured, estimated = _ledger_split(conn, run_id=run_id)
         caps = limits["run"]
-        payload["run"] = _scope_payload(spent, caps)
+        payload["run"] = _scope_payload(spent, caps, measured, estimated)
         payload["run"]["id"] = run_id
-    spent_day = daily_totals(conn)
-    payload["day"] = _scope_payload(spent_day, limits["day"])
+    now = datetime.now(timezone.utc)
+    spent_day = daily_totals(conn, now=now)
+    # Same window as spent_day, so the split can never disagree with the total.
+    measured_day, estimated_day = _ledger_split(conn, since=_day_start(now))
+    payload["day"] = _scope_payload(spent_day, limits["day"], measured_day, estimated_day)
     return payload
 
 
-def _scope_payload(spent: Mapping[str, Any], caps: Mapping[str, Any]) -> Dict[str, Any]:
+def _scope_payload(
+    spent: Mapping[str, Any],
+    caps: Mapping[str, Any],
+    measured: Optional[Mapping[str, Any]] = None,
+    estimated: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     used_by_dimension = {
         dimension: float(spent.get(dimension, 0.0))
+        for dimension in UNITS
+    }
+    measured_by_dimension = {
+        dimension: float((measured or {}).get(dimension, 0.0))
+        for dimension in UNITS
+    }
+    estimated_by_dimension = {
+        dimension: float((estimated or {}).get(dimension, 0.0))
         for dimension in UNITS
     }
     limits_by_dimension = {}
@@ -583,6 +666,8 @@ def _scope_payload(spent: Mapping[str, Any], caps: Mapping[str, Any]) -> Dict[st
     return {
         "limits": limits_by_dimension,
         "used": used_by_dimension,
+        "measured": measured_by_dimension,
+        "estimated": estimated_by_dimension,
         "remaining": remaining,
     }
 

@@ -1830,6 +1830,14 @@ def _migrate_v25(conn: sqlite3.Connection) -> None:
     syncops.seed_baseline(conn)
 
 
+def _migrate_v26(conn: sqlite3.Connection) -> None:
+    # Measured vs estimated ledger rows (#279). ``estimated`` is 1 when the
+    # amount came from the worst-case table instead of a measurement; the
+    # default keeps every pre-existing row classified as measured, which is
+    # what it was before the egress channel existed.
+    _add_column(conn, "cost_ledger", "estimated", "INTEGER NOT NULL DEFAULT 0")
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1865,6 +1873,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(23, "entity graph and alias resolution", _migrate_v23),
     Migration(24, "entity canonical name key for write-time resolution", _migrate_v24),
     Migration(25, "entity delta sync op log, cursors, and conflicts", _migrate_v25),
+    Migration(26, "measured vs estimated cost ledger rows", _migrate_v26),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

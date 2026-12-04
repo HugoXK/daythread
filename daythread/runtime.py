@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -985,8 +986,9 @@ def execute_run(
                 # result, ``step_raised`` means an exception is propagating.
                 step_failed = False
                 step_raised = False
+                bytes_out: Optional[float] = None
                 try:
-                    _execute_step(
+                    bytes_out = _execute_step(
                         conn,
                         home,
                         run,
@@ -1051,7 +1053,8 @@ def execute_run(
                     if charged:
                         try:
                             budgets.charge_step(
-                                conn, run, step, time.monotonic() - started
+                                conn, run, step, time.monotonic() - started,
+                                egress_bytes=bytes_out,
                             )
                         except Exception as charge_exc:  # noqa: BLE001
                             # The ledger write must never replace the step's own
@@ -1291,8 +1294,9 @@ def _execute_parallel(
                 started_at = utc_now()
                 started = time.monotonic()
                 error: Optional[BaseException] = None
+                bytes_out: Optional[float] = None
                 try:
-                    _execute_step(
+                    bytes_out = _execute_step(
                         worker_conn,
                         home,
                         run,
@@ -1315,6 +1319,7 @@ def _execute_parallel(
             "ended": ended,
             "started_at": started_at,
             "ended_at": ended_at,
+            "bytes_out": bytes_out,
         }
 
     def replay(step: Dict[str, Any], outcome: Dict[str, Any]) -> None:
@@ -1335,7 +1340,8 @@ def _execute_parallel(
             commit_seq += 1
         try:
             budgets.charge_step(
-                conn, run, step, max(outcome["ended"] - outcome["started"], 0.0)
+                conn, run, step, max(outcome["ended"] - outcome["started"], 0.0),
+                egress_bytes=outcome.get("bytes_out"),
             )
         except Exception as charge_exc:  # noqa: BLE001 - recorded, never raised
             # The parallel path charges on the owning connection, after the step
@@ -1793,6 +1799,27 @@ class _LeaseKeeper:
                     conn.close()
 
 
+def _measured_egress(data: Any) -> Optional[float]:
+    """The byte count a tool reported for itself, or ``None`` if it did not.
+
+    ``data["bytes_out"]`` is the only channel a tool has into the egress
+    dimension (#279). Anything that is not a finite, non-negative number is
+    treated as "not reported" so the ledger falls back to the worst-case table
+    instead of trusting a malformed figure. ``math.isfinite`` is part of that
+    guard: ``inf`` would pass ``>= 0`` and then fail the charge with a
+    validation error instead of falling back (#294).
+    """
+    if not isinstance(data, dict):
+        return None
+    value = data.get("bytes_out")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    return amount
+
+
 def _execute_step(
     conn: sqlite3.Connection,
     home: Path,
@@ -1802,7 +1829,8 @@ def _execute_step(
     budget: Dict[str, Any],
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     fencing_token: Optional[int] = None,
-) -> None:
+) -> Optional[float]:
+    """Run one step and return the bytes it reported sending, if any."""
     spec = get_tool(step["tool"])
     # The seconds dimension is bounded during the step, not only before the
     # next one: cap the step's own timeout at what is left in the tightest
@@ -1817,6 +1845,7 @@ def _execute_step(
         "SELECT * FROM idempotency WHERE key = ?", (step_key,)
     ).fetchone()
     if existing and existing["status"] == "done":
+        replayed = json_load(existing["result"]) if existing["result"] else {}
         append_step(
             conn,
             run["id"],
@@ -1828,12 +1857,14 @@ def _execute_step(
                 "summary": "skipped: idempotency hit",
                 "undo": None,
                 "irreversible": False,
-                "data": json_load(existing["result"]) if existing["result"] else {},
+                "data": replayed,
                 "idempotent_hit": True,
             },
             fencing_token=fencing_token,
         )
-        return
+        return _measured_egress(
+            (replayed or {}).get("data") if isinstance(replayed, dict) else None
+        )
     if existing and not spec.idempotent and existing["status"] in ("started", "failed"):
         raise UncertainOutcomeError(
             "step {} has an uncertain external outcome; review before resume".format(step["id"])
@@ -2115,9 +2146,10 @@ def _execute_step(
         )
         obs.incr(conn, "steps.succeeded")
         breakers.record_success(conn, breaker_key, owner=probe_owner)
-        return
+        return _measured_egress(result.data)
     if last_error:
         raise last_error
+    return None
 
 
 def _uncertain_non_idempotent_steps(
