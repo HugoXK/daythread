@@ -398,8 +398,9 @@ boundaries from the caller: it orders the variants by their stored `valid_from`
 (the writer's clock, whole seconds), fills only a `valid_to` that is empty, and
 leaves an end that is already set alone; the last variant's open end stays open.
 Every member needs a readable `valid_from` and the starts must be distinct — a tie
-is refused as a conflict instead of being ordered arbitrarily, and nothing is
-written. The recorded resolution states `order` and the `boundaries` it applied.
+is refused as `validation_error` (the API answers HTTP 400 with
+`time_range requires distinct valid_from timestamps`) instead of being ordered
+arbitrarily, and nothing is written. The recorded resolution states `order` and the `boundaries` it applied.
 Imported Markdown is `untrusted` by default (pass `--trusted` to mark a vault
 trusted); re-import skips identical evidence and appends new evidence instead
 of creating a duplicate fact, keeps a deleted or superseded row dead rather

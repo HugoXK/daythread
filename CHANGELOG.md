@@ -17,8 +17,8 @@
   stored `valid_from` values) and now also carries `boundaries` (`{fact_id:
   {"from": stored start, "to": end applied}}`), so a caller no longer has to
   re-derive them. The rule is unchanged — no boundaries from the caller, starts
-  pairwise distinct or the resolve is refused as a `conflict` with nothing
-  written, an existing `valid_to` kept, the last open end left open — and
+  pairwise distinct or the resolve is refused as `validation_error` (400) with
+  nothing written, an existing `valid_to` kept, the last open end left open — and
   `docs/API.md` / `docs/CLI.md` now say so.
 - The in-step `seconds` cap (#282): when the budget caps a step's own timeout and
   that cap kills a step that had already started, the run now fails as

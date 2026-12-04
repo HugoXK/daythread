@@ -68,7 +68,6 @@ class BackupTest(unittest.TestCase):
         )
         new_conn.close()
 
-    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def _pre_v24_payload(self, conn, schema_version=23):
         """A payload shaped like a v23 backup: the entities rows carry no name_key."""
         rows = []
@@ -150,6 +149,7 @@ class BackupTest(unittest.TestCase):
         finally:
             restored.close()
 
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_backup_covers_webhook_and_connector_state(self):
         from daythread import webhook
 

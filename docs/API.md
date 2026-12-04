@@ -45,17 +45,7 @@ written.
 | POST | `/v1/facts/{id}/pin\|unpin\|archive\|restore\|importance` | lifecycle actions |
 | GET | `/v1/conflicts` | clusters, diffs, advisory suggestions (`include_sensitive`, `include_resolved`, `subject`, `predicate`) |
 | GET | `/v1/conflicts/{id}` | one cluster (`include_sensitive`) |
-| POST | `/v1/conflicts/{id}/resolve` | confirmed `mode` (`keep` + `fact_id`, `merge` + `value`, or `time_range`), optional `reason`; `time_range` takes no boundaries — see below |
-`time_range` resolve takes **no boundaries from the caller**: it splits the cluster
-in the order of the members' stored `valid_from` values (the writer's clock at
-`add_fact` time, whole seconds). Every member must carry a readable `valid_from`,
-and the starts must be pairwise distinct — two variants that start at the same
-instant cannot be split, so the request is refused as a `conflict` and nothing is
-written. A member that already has a `valid_to` keeps it, a missing end becomes the
-next member's start, and the last member's open end stays open. The response
-states what it applied: `resolution.order` is the order used and
-`resolution.boundaries` maps each member to `{"from": stored start, "to": end set}`.
-
+| POST | `/v1/conflicts/{id}/resolve` | confirmed `mode` (`keep` + `fact_id`, `merge` + `value`, or `time_range`), optional `reason`; `time_range` takes no boundaries from the caller (see below) |
 | GET/POST | `/v1/runs` | list/propose (`taint`, `force_approval`, `Idempotency-Key`); `stale=1` lists runs with an expired lease |
 | GET | `/v1/runs/{id}` | run + steps, including `lease_owner`, `lease_until`, `fencing_token`, `recovered` |
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |
@@ -104,6 +94,21 @@ anything to a third party - authenticity and remote trust are out of scope.
 Unknown runs return `404`,
 unfinished runs `400`, and error bodies carry no home path or traceback.
 `X-Request-Id` is echoed.
+
+### `time_range` conflict resolve
+
+`time_range` resolve takes **no boundaries from the caller**: it splits the cluster
+in the order of the members' stored `valid_from` values (the writer's clock at
+`add_fact` time, whole seconds). Every member must carry a readable `valid_from`,
+and the starts must be pairwise distinct — two variants that start at the same
+instant cannot be split, so the request is refused before anything is written, as
+`validation_error` (HTTP 400) with the detail
+`time_range requires distinct valid_from timestamps`; it is not the 409 `conflict`
+category, which this route never raises for that case. A member that already has a
+`valid_to` keeps it, a missing end becomes the next member's start, and the last
+member's open end stays open. The response states what it applied:
+`resolution.order` is the order used and `resolution.boundaries` maps each member to
+`{"from": stored start, "to": end set}`.
 
 ## Errors
 
