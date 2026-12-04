@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Offline ledger proofs (#278): `verify_proof_offline(proof, key=None,
+  anchor=None)` verifies an exported proof with no `sqlite3.Connection` and no
+  database file, and `build_proof()` now carries the additive `checkpoint`
+  document (signed body + signature) so a stored proof can be signature-checked
+  on its own; without `DAYTHREAD_LEDGER_KEY` it reports `unverified-no-key` and
+  never `valid`. Failures carry `first_bad = {seq, kind, expected, actual}` with
+  `kind` in `leaf`/`path`/`coverage`/`signature`, and `dt proof verify <file>
+  [--anchor FILE]` runs the whole check before the CLI's database boundary, so
+  it opens and creates no database. `checkpoint_signature()`/
+  `checkpoint_signature_valid()` check a checkpoint document with no database
+  and never raise. No schema change, no migration.
 - The in-step `seconds` cap (#282): when the budget caps a step's own timeout and
   that cap kills a step that had already started, the run now fails as
   `budget_exceeded:seconds` (allowance and elapsed named) instead of a plain

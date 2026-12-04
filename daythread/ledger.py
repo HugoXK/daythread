@@ -587,6 +587,81 @@ def checkpoint_digest(checkpoint: Dict[str, Any]) -> str:
     )
 
 
+def checkpoint_signature(checkpoint: Dict[str, Any], key: Optional[str] = None) -> str:
+    """Sign a checkpoint document; the inverse of the validator below."""
+    resolved = resolve_ledger_key(key)
+    if not resolved:
+        raise LedgerProofError(
+            "a checkpoint signature needs a device key ({} or an explicit key)".format(
+                LEDGER_KEY_ENV
+            )
+        )
+    if not isinstance(checkpoint, dict):
+        raise LedgerProofError("checkpoint must be a JSON object")
+    return sign_checkpoint(checkpoint_digest(checkpoint), resolved)
+
+
+def _checkpoint_document(checkpoint: Any) -> Optional[Dict[str, Any]]:
+    """The validated body of a checkpoint document, or ``None``.
+
+    A document is the checkpoint body (``format``, ``run_id``, integer window,
+    ``root_hash``, ``prev_checkpoint_hash``) plus its ``signature``. The body
+    is rebuilt from exactly those fields and the signature is checked against
+    the rebuilt digest, so a stray extra field neither widens nor narrows what
+    is signed.
+    """
+    if not isinstance(checkpoint, dict):
+        return None
+    if checkpoint.get("format") != CHECKPOINT_FORMAT:
+        return None
+    run_id = checkpoint.get("run_id")
+    root = checkpoint.get("root_hash")
+    prev = checkpoint.get("prev_checkpoint_hash")
+    if not isinstance(run_id, str) or not run_id:
+        return None
+    if not isinstance(root, str) or not root:
+        return None
+    if not isinstance(prev, str):
+        return None
+    window = []
+    for field in ("start_seq", "end_seq"):
+        value = checkpoint.get(field)
+        if not isinstance(value, int) or isinstance(value, bool):
+            return None
+        window.append(value)
+    if window[1] < window[0]:
+        return None
+    return {
+        "format": CHECKPOINT_FORMAT,
+        "run_id": run_id,
+        "start_seq": window[0],
+        "end_seq": window[1],
+        "root_hash": root,
+        "prev_checkpoint_hash": prev,
+    }
+
+
+def checkpoint_signature_valid(
+    checkpoint: Any, key: Optional[str] = None
+) -> bool:
+    """True only when the document's own signature verifies; never raises.
+
+    No key, a wrong key, a foreign format, a missing integer window, a missing
+    ``prev_checkpoint_hash`` and any malformed value all return ``False`` --
+    this function is the "no key, no claim" boundary, so it has no error path.
+    """
+    try:
+        body = _checkpoint_document(checkpoint)
+        if body is None:
+            return False
+        signature = checkpoint.get("signature")
+        if not isinstance(signature, str) or not signature:
+            return False
+        return checkpoint_signature(checkpoint=body, key=key) == signature
+    except Exception:  # noqa: BLE001 - a verifier must never raise on input
+        return False
+
+
 def list_checkpoints(conn: sqlite3.Connection, run_id: str) -> List[Dict[str, Any]]:
     """Stored checkpoints for a run; empty on a database without the v19 table."""
     if not _has_checkpoint_table(conn):
@@ -802,6 +877,14 @@ def build_proof(
                 checkpoint["id"]
             )
         )
+    document = checkpoint_body(
+        run_id,
+        start,
+        end,
+        checkpoint["root_hash"],
+        checkpoint["prev_checkpoint_hash"],
+    )
+    document["signature"] = checkpoint["signature"]
     return {
         "format": PROOF_FORMAT,
         "run_id": run_id,
@@ -811,6 +894,10 @@ def build_proof(
         "root_hash": checkpoint["root_hash"],
         "checkpoint_id": checkpoint["id"],
         "signature": checkpoint["signature"],
+        # Additive field (#278): the signed body the signature covers, so a
+        # proof alone can be signature-checked without the database. Proofs
+        # exported before this field existed still verify, as unverified-no-key.
+        "checkpoint": document,
     }
 
 
@@ -962,6 +1049,271 @@ def verify_proof(
                 return result
     result["ok"] = True
     return result
+
+
+def _reconstruct_root(leaf: Any, siblings: Any) -> Optional[str]:
+    """The root ``leaf`` and ``siblings`` imply, or ``None`` when unusable."""
+    if not isinstance(leaf, str):
+        return None
+    if siblings is None:
+        siblings = []
+    if not isinstance(siblings, list):
+        return None
+    current = leaf
+    for sibling in siblings:
+        if not isinstance(sibling, dict):
+            return None
+        digest = sibling.get("hash")
+        if not isinstance(digest, str):
+            return None
+        side = sibling.get("position")
+        if side == "left":
+            current = inner_hash(digest, current)
+        elif side == "right":
+            current = inner_hash(current, digest)
+        else:
+            return None
+    return current
+
+
+def _offline_window(
+    proof: Dict[str, Any],
+    checkpoint: Any,
+    anchor: Any,
+) -> Optional[tuple]:
+    """The window the proof claims to sit in: its checkpoint or its anchor."""
+    body = _checkpoint_document(checkpoint) if checkpoint is not None else None
+    if body is not None:
+        return (body["start_seq"], body["end_seq"])
+    if isinstance(anchor, dict):
+        checkpoint_id = proof.get("checkpoint_id")
+        root_hash = proof.get("root_hash")
+        entry = (
+            anchor_entry(anchor, checkpoint_id, root_hash)
+            if isinstance(checkpoint_id, str) and isinstance(root_hash, str)
+            else None
+        )
+        if isinstance(entry, dict):
+            start = entry.get("start_seq")
+            end = entry.get("end_seq")
+            if (
+                isinstance(start, int) and not isinstance(start, bool)
+                and isinstance(end, int) and not isinstance(end, bool)
+            ):
+                return (start, end)
+    return None
+
+
+def _localize_proof_failure(
+    proof: Dict[str, Any],
+    checkpoint: Any,
+    anchor: Any,
+    resolved: Optional[str],
+    error_summary: List[str],
+) -> Optional[Dict[str, Any]]:
+    """Name the first defect of a failing proof (#278 AC4)."""
+    seq = proof.get("seq")
+    window = _offline_window(proof, checkpoint, anchor)
+    if window is not None and isinstance(seq, int) and not isinstance(seq, bool):
+        start, end = window
+        if not start <= seq <= end:
+            return {
+                "seq": start,
+                "kind": "coverage",
+                "expected": end,
+                "actual": seq,
+            }
+        path_error = proof_path_error(
+            proof.get("siblings") or [], seq - start, end - start + 1
+        )
+        if path_error is not None:
+            expected = ""
+            try:
+                expected = " ".join(
+                    sibling_path_positions(seq - start, end - start + 1)
+                )
+            except LedgerProofError:
+                expected = ""
+            siblings = proof.get("siblings")
+            actual = " ".join(
+                str(sibling.get("position"))
+                if isinstance(sibling, dict) else "?"
+                for sibling in (siblings if isinstance(siblings, list) else [])
+            )
+            return {
+                "seq": seq,
+                "kind": "path",
+                "expected": expected,
+                "actual": actual,
+            }
+    root = proof.get("root_hash")
+    reconstructed = _reconstruct_root(proof.get("leaf_hash"), proof.get("siblings"))
+    if isinstance(root, str) and reconstructed != root:
+        return {
+            "seq": seq,
+            "kind": "leaf",
+            "expected": root,
+            "actual": reconstructed,
+        }
+    body = _checkpoint_document(checkpoint) if checkpoint is not None else None
+    if body is not None and resolved:
+        if not checkpoint_signature_valid(checkpoint, resolved):
+            return {
+                "seq": seq,
+                "kind": "signature",
+                "expected": checkpoint_digest(body),
+                "actual": checkpoint.get("signature"),
+            }
+    if error_summary:
+        # Nothing in the document names a step, so the first reported error
+        # carries the sequence: e.g. an anchor whose own HMAC is broken.
+        return {
+            "seq": seq,
+            "kind": "signature",
+            "expected": "a verified anchor",
+            "actual": " ".join(error_summary[:1]),
+        }
+    return None
+
+
+def _apply_offline_checkpoint(
+    proof: Dict[str, Any],
+    checkpoint: Any,
+    resolved: Optional[str],
+    result: Dict[str, Any],
+) -> None:
+    """Check the embedded checkpoint document against the proof (AC2/AC4)."""
+    body = _checkpoint_document(checkpoint)
+    if body is None:
+        if not isinstance(checkpoint, dict):
+            message = "proof.checkpoint must be an object"
+        elif checkpoint.get("format") != CHECKPOINT_FORMAT:
+            message = "unsupported checkpoint format: {!r}".format(
+                checkpoint.get("format")
+            )
+        else:
+            message = (
+                "proof.checkpoint needs run_id, an integer window, root_hash "
+                "and prev_checkpoint_hash"
+            )
+        result["errors"].append(message)
+        result["signature"] = "invalid"
+        result["ok"] = False
+        return
+    if body["run_id"] != proof.get("run_id"):
+        result["errors"].append(
+            "proof.checkpoint run_id does not match proof.run_id"
+        )
+        result["signature"] = "invalid"
+        result["ok"] = False
+        return
+    if body["root_hash"] != proof.get("root_hash"):
+        result["errors"].append(
+            "proof.checkpoint root_hash does not match proof.root_hash"
+        )
+        result["signature"] = "invalid"
+        result["ok"] = False
+        return
+    seq = proof.get("seq")
+    if not body["start_seq"] <= seq <= body["end_seq"]:
+        result["errors"].append(
+            "proof.checkpoint window {}-{} does not cover step {}".format(
+                body["start_seq"], body["end_seq"], seq
+            )
+        )
+        result["signature"] = "invalid"
+        result["ok"] = False
+        return
+    path_error = proof_path_error(
+        proof.get("siblings") or [],
+        seq - body["start_seq"],
+        body["end_seq"] - body["start_seq"] + 1,
+    )
+    if path_error is not None:
+        result["errors"].append(path_error)
+        result["signature"] = "invalid"
+        result["ok"] = False
+        return
+    if not resolved:
+        result["signature"] = "unverified-no-key"
+        return
+    signature = checkpoint.get("signature")
+    if not isinstance(signature, str) or not signature:
+        # No signature was ever made for this window: a key cannot verify it,
+        # and claiming "invalid" would blame the wrong thing.
+        result["signature"] = "unverified-no-key"
+        return
+    if not verify_checkpoint_signature(
+        checkpoint_digest(body), signature, resolved
+    ):
+        result["errors"].append("checkpoint signature is invalid")
+        result["signature"] = "invalid"
+        result["ok"] = False
+        return
+    result["signature"] = "valid"
+
+
+def verify_proof_offline(
+    proof: Any,
+    key: Optional[str] = None,
+    anchor: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Verify a stored proof with no connection, no database file, no network.
+
+    Every check that ``verify_proof(conn=None)`` makes still applies. A proof
+    that carries the additive ``checkpoint`` document also has that document's
+    signature checked against ``key`` (or ``$DAYTHREAD_LEDGER_KEY``): only then
+    is ``signature == "valid"`` reported. Without a key, or for a proof exported
+    before the field existed, the answer is ``unverified-no-key`` -- never
+    ``"valid"``. A failure returns ``first_bad = {seq, kind, expected, actual}``
+    with ``kind`` in ``{leaf, path, coverage, signature}``; it is ``None`` when
+    the document is not a proof at all (not an object or a foreign format), as
+    there is no sequence to name.
+    """
+    resolved = resolve_ledger_key(key)
+    result = verify_proof(proof, conn=None, anchor=anchor, key=resolved)
+    result["first_bad"] = None
+    if not isinstance(proof, dict):
+        return result
+    checkpoint = proof.get("checkpoint")
+    if result["format"] != PROOF_FORMAT:
+        # No run/seq to name: verify_proof already refused the format.
+        return result
+    if checkpoint is not None:
+        # Only meaningful once the structural fields are known to be typed;
+        # verify_proof has validated run_id/seq/leaf/root by this point.
+        if not result["errors"]:
+            _apply_offline_checkpoint(proof, checkpoint, resolved, result)
+    else:
+        # Legacy proofs: inclusion only, and no path may claim the signature.
+        result["signature"] = "unverified-no-key"
+    if not result["ok"]:
+        result["first_bad"] = _localize_proof_failure(
+            proof, checkpoint, anchor, resolved, result["errors"]
+        )
+    return result
+
+
+def anchor_report(anchor: Any, key: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Per-checkpoint status of an anchor file, usable with no connection."""
+    if not isinstance(anchor, dict):
+        return []
+    verified = verify_anchor(anchor, key)
+    rows: List[Dict[str, Any]] = []
+    for entry in anchor.get("checkpoints") or []:
+        if not isinstance(entry, dict):
+            rows.append({"checkpoint_id": None, "status": "anchor-tampered"})
+            continue
+        rows.append(
+            {
+                "checkpoint_id": entry.get("checkpoint_id"),
+                "run_id": entry.get("run_id"),
+                "start_seq": entry.get("start_seq"),
+                "end_seq": entry.get("end_seq"),
+                "status": "anchored" if verified else "anchor-tampered",
+            }
+        )
+    return rows
 
 
 def verify_run_detailed(
