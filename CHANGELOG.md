@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `time_range` conflict resolve now states the contract it applies (#283): the
+  recorded resolution already carried `order` (the applied order of the members'
+  stored `valid_from` values) and now also carries `boundaries` (`{fact_id:
+  {"from": stored start, "to": end applied}}`), so a caller no longer has to
+  re-derive them. The rule is unchanged — no boundaries from the caller, starts
+  pairwise distinct or the resolve is refused as `validation_error` (400) with
+  nothing written, an existing `valid_to` kept, the last open end left open — and
+  `docs/API.md` / `docs/CLI.md` now say so.
+
 - Retention no longer prunes the connector task row a watermark still compares
   against (#295): a `feishu.tasks` item stores the provider stamp it was listed
   with, `dt maintenance prune` keeps the rows whose stamp equals the
