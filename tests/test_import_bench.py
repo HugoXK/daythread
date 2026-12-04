@@ -26,13 +26,17 @@ from daythread import memory, memory_import
 from daythread.db import connect, init_db
 
 NOTES = 1000
-DRY_RUN_SECONDS = 2.0
-IMPORT_SECONDS = 30.0
+# Absolute ceilings are runaway guards, not benchmark numbers: they sit far
+# above the quiet-host cost (dry ~0.25 s, import ~7 s, re-import ~0.35 s) so a
+# loaded runner does not fail on wall clock alone. The import leg's regression
+# signal is the ratio below, measured against the dry run in the same process.
+DRY_RUN_SECONDS = 10.0
+IMPORT_SECONDS = 60.0
 # The import leg costs roughly 30x the dry run on a quiet host (the dry run
-# writes nothing); 80x leaves room for runner load while still catching an
-# import that regressed against the dry run.
+# writes nothing) and ~66x under four busy cores; 80x leaves room for load
+# while still catching an import that regressed against the dry run.
 IMPORT_DRY_RUN_RATIO = 80
-REIMPORT_SECONDS = 2.0
+REIMPORT_SECONDS = 10.0
 
 
 class ImportBenchTest(unittest.TestCase):
