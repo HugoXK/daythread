@@ -504,5 +504,75 @@ class LeaseLostChargeTest(unittest.TestCase):
         self.assertGreater(shown["run"]["estimated"]["seconds"], 0.0)
 
 
+class SerialLaunchCapTest(unittest.TestCase):
+    """#291: max_steps counts launches over the run's life, resumes included."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self._tools = dict(TOOLS)
+        from daythread import budgets as daythread_budgets
+
+        self.budgets = daythread_budgets
+
+        def boom(ctx, args):
+            raise RuntimeError("step blew up")
+
+        TOOLS["test.boom"] = ToolSpec("test.boom", "write", "fails", boom, "test")
+
+    def tearDown(self):
+        TOOLS.clear()
+        TOOLS.update(self._tools)
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _started(self, run_id):
+        return [
+            event
+            for event in runtime.get_steps(self.conn, run_id)
+            if event["kind"] in ("step.started", "execution_started")
+        ]
+
+    def _approved(self):
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            [{"id": "s1", "tool": "test.boom", "args": {}, "max_attempts": 1}],
+            force_approval=True,
+        )
+        self.conn.execute(
+            "UPDATE runs SET state = 'approved', lease_owner = NULL, "
+            "lease_until = NULL WHERE id = ?",
+            (run["id"],),
+        )
+        self.conn.commit()
+        return run["id"]
+
+    def test_a_serial_resume_over_a_failed_step_stops_at_max_steps(self):
+        self.budgets.set_limits(self.conn, "run", {"max_steps": 2})
+        run_id = self._approved()
+
+        first = runtime.execute_run(self.conn, self.home, run_id)
+        self.assertEqual(first["state"], "failed")
+        self.assertIn("RuntimeError", first["error"])
+        self.assertEqual(len(self._started(run_id)), 1)
+
+        second = runtime.resume_run(self.conn, self.home, run_id)
+        self.assertEqual(second["state"], "failed")
+        self.assertIn("RuntimeError", second["error"])
+        self.assertEqual(len(self._started(run_id)), 2)
+
+        third = runtime.resume_run(self.conn, self.home, run_id)
+        self.assertEqual(third["state"], "failed")
+        # The cap, not the step's own exception, is the reason it stopped.
+        self.assertIn("max_steps budget exceeded", third["error"])
+        self.assertEqual(len(self._started(run_id)), 2)
+        self.assertEqual(
+            self.budgets.used(self.conn, run_id=run_id).get("steps"), 2.0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

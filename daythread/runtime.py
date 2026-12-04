@@ -213,6 +213,25 @@ def _already_charged(conn: sqlite3.Connection, run_id: str, step_id: str) -> boo
     return row is not None
 
 
+def _launch_events(conn: sqlite3.Connection, run_id: str) -> int:
+    """How many step launches the ledger already shows for this run (#291).
+
+    A failed step never enters ``completed`` and the checkpoint was written
+    only after a success, so a resumed serial segment used to start counting
+    from zero and relaunch past ``max_steps``.  Every launch starts with an
+    ``attempt == 1`` event; retries within the same launch are attempt 2+ and
+    must not spend the cap twice.
+    """
+    started = {"execution_started", "step.started"}
+    count = 0
+    for event in get_steps(conn, run_id):
+        if event.get("kind") not in started:
+            continue
+        if (event.get("payload") or {}).get("attempt") == 1:
+            count += 1
+    return count
+
+
 def _heartbeat(
     conn: sqlite3.Connection,
     run_id: str,
@@ -945,6 +964,11 @@ def execute_run(
             if failure is not None:
                 return failure
         else:
+            launches = int(checkpoint.get("launches") or 0)
+            if not launches:
+                # A checkpoint written before this counter existed: rebuild it
+                # from the launches the ledger already holds.
+                launches = _launch_events(conn, run_id)
             for step in steps:
                 if keeper is not None:
                     keeper.check()
@@ -957,7 +981,7 @@ def execute_run(
                         "dependency not satisfied for {}".format(step["id"]),
                         fencing_token=fencing_token,
                     )
-                if len(completed) >= int(budget["max_steps"]):
+                if launches >= int(budget["max_steps"]):
                     return _fail_run(
                         conn,
                         run_id,
@@ -992,6 +1016,13 @@ def execute_run(
                     )
                     _release_lease(conn, run_id, fencing_token)
                     return get_run(conn, run_id)
+                # Count the launch before it happens: a crash mid-step must
+                # not hand the next resume a free launch (#291).
+                launches += 1
+                checkpoint["launches"] = launches
+                _update_checkpoint(
+                    conn, run_id, checkpoint, fencing_token=fencing_token
+                )
                 started = time.monotonic()
                 charged = True
                 # Which outcome already stands, so the guarded charge below knows
