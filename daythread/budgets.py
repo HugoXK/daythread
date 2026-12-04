@@ -564,6 +564,7 @@ def charge_step(
     step: Mapping[str, Any],
     seconds: float,
     egress_bytes: Optional[float] = None,
+    seconds_estimated: bool = False,
 ) -> Dict[str, float]:
     """Charge what the runtime measured for one executed step.
 
@@ -571,14 +572,19 @@ def charge_step(
     (``data["bytes_out"]``). When it is ``None`` the step sent an unknown
     amount and the ``TOOL_ESTIMATES`` figure is charged as an estimate: the cap
     stays conservative, and the ledger row says the number was not measured
-    (#279).
+    (#279).  ``seconds_estimated`` is the same distinction for the duration: a
+    resumed step whose done row carries no measured duration is booked as an
+    estimate instead of a silent zero (#280).
     """
     estimate = estimate_step(conn, step)
     run_id = str(run["id"])
     step_id = str(step.get("id") or "")
     record_usage(conn, run_id, step_id, "tool_calls", 1)
     record_usage(conn, run_id, step_id, "steps", 1)
-    record_usage(conn, run_id, step_id, "seconds", max(float(seconds), 0.0))
+    record_usage(
+        conn, run_id, step_id, "seconds", max(float(seconds), 0.0),
+        estimated=seconds_estimated,
+    )
     if egress_bytes is None:
         record_usage(
             conn, run_id, step_id, "egress_bytes", estimate["egress_bytes"],

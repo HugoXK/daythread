@@ -15,7 +15,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 from uuid import uuid4
 
 from . import breakers, budgets, consent, obs, planner, policy, policy_store, sandbox
@@ -197,6 +197,20 @@ def _beat(conn: sqlite3.Connection, sql: str, params: tuple) -> sqlite3.Cursor:
     cursor = conn.execute(sql, params)
     conn.commit()
     return cursor
+
+
+def _already_charged(conn: sqlite3.Connection, run_id: str, step_id: str) -> bool:
+    """True when this run/step already has a ``steps`` ledger row.
+
+    A replayed step must be charged once even if the executor that ran it was
+    killed after the charge but before it could advance the checkpoint (#280).
+    """
+    row = conn.execute(
+        "SELECT 1 FROM cost_ledger WHERE run_id = ? AND step_id = ?"
+        " AND dimension = 'steps' LIMIT 1",
+        (run_id, step_id),
+    ).fetchone()
+    return row is not None
 
 
 def _heartbeat(
@@ -986,9 +1000,9 @@ def execute_run(
                 # result, ``step_raised`` means an exception is propagating.
                 step_failed = False
                 step_raised = False
-                bytes_out: Optional[float] = None
+                charge = _StepCharge()
                 try:
-                    bytes_out = _execute_step(
+                    charge = _execute_step(
                         conn,
                         home,
                         run,
@@ -1052,10 +1066,20 @@ def execute_run(
                     # documentation promised it was counted.
                     if charged:
                         try:
-                            budgets.charge_step(
-                                conn, run, step, time.monotonic() - started,
-                                egress_bytes=bytes_out,
-                            )
+                            if not (
+                                charge.replayed
+                                and _already_charged(conn, run["id"], step["id"])
+                            ):
+                                budgets.charge_step(
+                                    conn,
+                                    run,
+                                    step,
+                                    charge.seconds
+                                    if charge.seconds is not None
+                                    else max(time.monotonic() - started, 0.0),
+                                    egress_bytes=charge.egress_bytes,
+                                    seconds_estimated=charge.estimated,
+                                )
                         except Exception as charge_exc:  # noqa: BLE001
                             # The ledger write must never replace the step's own
                             # outcome (#281): a failed step keeps its error and a
@@ -1137,6 +1161,24 @@ def execute_run(
         if keeper is not None:
             keeper.stop()
 
+
+
+class _StepCharge(NamedTuple):
+    """What one step execution measured, so the caller charges it once.
+
+    ``seconds`` is the wall clock of the attempt that actually did the work,
+    read back from the idempotency payload when another executor already ran
+    it (#280). ``estimated`` says the duration was not recorded - a done row
+    written by a binary that did not measure it - so the charge is marked as
+    an estimate rather than passed off as a measurement. ``replayed`` says the
+    step was not executed here, only read back, which is what makes a second
+    charge on the same done row a double charge.
+    """
+
+    egress_bytes: Optional[float] = None
+    seconds: Optional[float] = None
+    estimated: bool = False
+    replayed: bool = False
 
 
 MAX_PARALLEL_CAP = 8
@@ -1294,9 +1336,9 @@ def _execute_parallel(
                 started_at = utc_now()
                 started = time.monotonic()
                 error: Optional[BaseException] = None
-                bytes_out: Optional[float] = None
+                charge = _StepCharge()
                 try:
-                    bytes_out = _execute_step(
+                    charge = _execute_step(
                         worker_conn,
                         home,
                         run,
@@ -1319,7 +1361,7 @@ def _execute_parallel(
             "ended": ended,
             "started_at": started_at,
             "ended_at": ended_at,
-            "bytes_out": bytes_out,
+            "charge": charge,
         }
 
     def replay(step: Dict[str, Any], outcome: Dict[str, Any]) -> None:
@@ -1338,10 +1380,20 @@ def _execute_parallel(
                 conn, run_id, event["kind"], payload, fencing_token=fencing_token
             )
             commit_seq += 1
+        charge = outcome.get("charge") or _StepCharge()
         try:
-            budgets.charge_step(
-                conn, run, step, max(outcome["ended"] - outcome["started"], 0.0),
-                egress_bytes=outcome.get("bytes_out"),
+            if not (
+                charge.replayed and _already_charged(conn, run["id"], step["id"])
+            ):
+                budgets.charge_step(
+                conn,
+                run,
+                step,
+                charge.seconds
+                if charge.seconds is not None
+                else max(outcome["ended"] - outcome["started"], 0.0),
+                egress_bytes=charge.egress_bytes,
+                seconds_estimated=charge.estimated,
             )
         except Exception as charge_exc:  # noqa: BLE001 - recorded, never raised
             # The parallel path charges on the owning connection, after the step
@@ -1862,8 +1914,23 @@ def _execute_step(
             },
             fencing_token=fencing_token,
         )
-        return _measured_egress(
-            (replayed or {}).get("data") if isinstance(replayed, dict) else None
+        measured: Optional[float] = None
+        if isinstance(replayed, dict):
+            stored = replayed.get("duration_seconds")
+            if stored is not None:
+                try:
+                    measured = max(float(stored), 0.0)
+                except (TypeError, ValueError):
+                    measured = None
+        # A done row without a measured duration is booked as an estimate: a
+        # silent 0 would make a real step look free (#280).
+        return _StepCharge(
+            egress_bytes=_measured_egress(
+                (replayed or {}).get("data") if isinstance(replayed, dict) else None
+            ),
+            seconds=measured,
+            estimated=measured is None,
+            replayed=True,
         )
     if existing and not spec.idempotent and existing["status"] in ("started", "failed"):
         raise UncertainOutcomeError(
@@ -2078,11 +2145,16 @@ def _execute_step(
                     )
             raise
 
+        measured_seconds = max(time.monotonic() - attempt_started, 0.0)
         payload = {
             "step_id": step["id"],
             "tool": step["tool"],
             "attempt": attempt,
             "summary": result.summary,
+            # Canonical, fenced evidence of how long the step really took.
+            # A resume that hits this done row charges this figure instead of
+            # the ~0 s it spends reading it (#280).
+            "duration_seconds": round(measured_seconds, 6),
             "undo": result.undo,
             "irreversible": result.irreversible,
             "no_op": bool(result.no_op),
@@ -2146,10 +2218,13 @@ def _execute_step(
         )
         obs.incr(conn, "steps.succeeded")
         breakers.record_success(conn, breaker_key, owner=probe_owner)
-        return _measured_egress(result.data)
+        return _StepCharge(
+            egress_bytes=_measured_egress(result.data),
+            seconds=measured_seconds,
+        )
     if last_error:
         raise last_error
-    return None
+    return _StepCharge()
 
 
 def _uncertain_non_idempotent_steps(

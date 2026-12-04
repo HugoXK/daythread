@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from daythread import budgets, models, runtime
-from daythread.db import connect, get_setting, init_db, set_setting
+from daythread.db import connect, get_setting, init_db, set_setting, utc_now
 from daythread.errors import BudgetExceededError
 from daythread.tools import TOOLS, ToolResult, ToolSpec
 
@@ -697,3 +697,94 @@ class BudgetTest(unittest.TestCase):
         code, out, err = run_cli(["--home", str(self.home), "budget", "show"])
         self.assertEqual(code, 1)
         self.assertIn("--run", err)
+
+
+class LeaseChurnBudgetTest(unittest.TestCase):
+    """#280: a lease-lost step keeps its seconds, so churn cannot spend free."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        self._tools = dict(TOOLS)
+
+    def tearDown(self):
+        TOOLS.clear()
+        TOOLS.update(self._tools)
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_lease_churn_cannot_evade_the_seconds_cap(self):
+        from daythread.errors import LeaseLostError
+
+        def slow(ctx, args):
+            time.sleep(0.6)
+            return ToolResult("slow")
+
+        TOOLS["test.churn_slow"] = ToolSpec(
+            "test.churn_slow", "write", "slow", slow, "test"
+        )
+        budgets.TOOL_ESTIMATES["test.churn_slow"] = {
+            "tool_calls": 1,
+            "egress_bytes": 0,
+            "seconds": 0.6,
+            "tokens": 0,
+        }
+        self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.churn_slow", None)
+        budgets.set_limits(self.conn, "run", {"max_seconds": 1})
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            [
+                {"id": "s1", "tool": "test.churn_slow", "args": {}},
+                {"id": "s2", "tool": "test.churn_slow", "args": {}},
+            ],
+            force_approval=True,
+        )
+        self.conn.execute(
+            "UPDATE runs SET state = 'approved', lease_owner = NULL, "
+            "lease_until = NULL WHERE id = ?",
+            (run["id"],),
+        )
+        self.conn.commit()
+
+        def lose(conn, run_id, owner, token=None):
+            conn.execute(
+                "UPDATE runs SET lease_owner = ?, lease_until = ? WHERE id = ?",
+                ("winner", "2999-01-01T00:00:00+00:00", run_id),
+            )
+            conn.commit()
+            raise LeaseLostError("run lease lost for {}".format(run_id))
+
+        with mock.patch("daythread.runtime._heartbeat", side_effect=lose):
+            with self.assertRaises(LeaseLostError):
+                runtime.execute_run(self.conn, self.home, run["id"])
+        # The loser charged nothing, but the 0.6 s it spent are on record.
+        self.assertEqual(
+            budgets.used(self.conn, run_id=run["id"]).get("seconds", 0.0), 0.0
+        )
+        done = self.conn.execute(
+            "SELECT result FROM idempotency WHERE run_id = ?", (run["id"],)
+        ).fetchone()
+        self.assertIn("duration_seconds", done["result"])
+
+        # The resume starts now: the point of #280 is that the seconds the
+        # previous owner spent are in the ledger, not that wall clock remembers
+        # them.
+        self.conn.execute(
+            "UPDATE runs SET lease_owner = NULL, lease_until = ?, created_at = ?"
+            " WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", utc_now(), run["id"]),
+        )
+        self.conn.commit()
+        finished = runtime.execute_run(self.conn, self.home, run["id"])
+
+        # The resumed step is billed its measured 0.6 s, which the cap sees:
+        # step two now projects past the remaining second and is refused,
+        # instead of the churn handing it a fresh allowance.
+        self.assertEqual(finished["state"], "failed")
+        self.assertIn("budget_exceeded:seconds", finished["error"])
+        spent = budgets.used(self.conn, run_id=run["id"]).get("seconds", 0.0)
+        self.assertGreaterEqual(spent, 0.6)
+        self.assertLessEqual(spent, 1.0 + 0.6)
