@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Retention no longer prunes the connector task row a watermark still compares
+  against (#295): a `feishu.tasks` item stores the provider stamp it was listed
+  with, `dt maintenance prune` keeps the rows whose stamp equals the
+  watermark's second (so the next sync sees them as stored instead of
+  re-ingesting them), and a connector without a readable watermark prunes as
+  before. `docs/CLI.md` documents the three task-sync state keys, `cap_hit`, the
+  pin and what the two reset commands clear (#296).
 - The in-step `seconds` cap (#282): when the budget caps a step's own timeout and
   that cap kills a step that had already started, the run now fails as
   `budget_exceeded:seconds` (allowance and elapsed named) instead of a plain

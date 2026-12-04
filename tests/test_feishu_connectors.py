@@ -1,3 +1,4 @@
+import inspect
 import io
 import json
 import sqlite3
@@ -7,8 +8,8 @@ import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
-from daythread import connectors, crypto, oauth
-from daythread.db import connect, init_db, set_setting
+from daythread import connectors, crypto, maintenance, oauth
+from daythread.db import canonical, connect, init_db, set_setting
 from daythread.errors import ProviderError, ValidationError
 
 NOW = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
@@ -1128,6 +1129,216 @@ class FeishuConnectorTest(unittest.TestCase):
         self.assertIn("feishu.tasks", ids)
         self.assertIn("lark.calendar", ids)
         self.assertIn("lark.tasks", ids)
+
+
+OLD_TS = "2000-01-01T00:00:00+00:00"
+# More rows than the oldest supported SQLite can bind in one statement (999):
+# a bulk import that shares one provider second pins this many rows at once.
+BULK_PINNED = 1200
+
+
+class TaskResumePageTest(unittest.TestCase):
+    """#297: the resume helper takes only the two values it actually reads."""
+
+    def _listing(self, items, complete=True, capped=False, next_token="", page_order=None, resume_from=""):
+        listing = connectors._TaskListing(
+            items, complete, capped, next_token, page_order
+        )
+        listing.resume_from = resume_from
+        return listing
+
+    def test_signature_reads_only_listing_and_limit(self):
+        parameters = list(inspect.signature(connectors._task_resume_page).parameters)
+        self.assertEqual(parameters, ["listing", "limit"])
+
+    def test_pending_rows_resume_on_the_page_that_holds_them(self):
+        items = [
+            {"kind": "task", "external_id": "t1", "payload": {}, "_feishu_task_page": "p1"},
+            {"kind": "task", "external_id": "t2", "payload": {}, "_feishu_task_page": "p2"},
+        ]
+        listing = self._listing(items, complete=False, page_order=["p1", "p2"])
+        self.assertEqual(connectors._task_resume_page(listing, 1), "p2")
+
+    def test_capped_listing_with_nothing_pending_resumes_at_next_token(self):
+        items = [{"kind": "task", "external_id": "t1", "payload": {}, "_feishu_task_page": "p1"}]
+        listing = self._listing(
+            items, complete=False, capped=True, next_token="tp2", page_order=["p1"]
+        )
+        self.assertEqual(connectors._task_resume_page(listing, 5), "tp2")
+
+    def test_complete_listing_with_nothing_pending_clears_the_page(self):
+        items = [{"kind": "task", "external_id": "t1", "payload": {}, "_feishu_task_page": "p1"}]
+        listing = self._listing(items, complete=True, page_order=["p1"])
+        self.assertIsNone(connectors._task_resume_page(listing, 5))
+
+    def test_broken_page_keeps_the_page_it_started_from(self):
+        listing = self._listing(
+            [], complete=False, capped=False, resume_from="p3"
+        )
+        self.assertEqual(connectors._task_resume_page(listing, 5), "p3")
+
+
+class TaskListingShapeTest(unittest.TestCase):
+    """#298: the listing carries no attribute that nothing reads."""
+
+    def test_listing_has_no_cursor_attribute(self):
+        listing = connectors._TaskListing([], True)
+        self.assertFalse(hasattr(listing, "cursor"))
+
+    def test_listing_still_carries_what_the_walk_reads(self):
+        listing = connectors._TaskListing([], True, True, "tp2", ["p1"])
+        listing.resume_from = "p1"
+        self.assertTrue(listing.complete)
+        self.assertTrue(listing.capped)
+        self.assertEqual(listing.next_token, "tp2")
+        self.assertEqual(listing.page_order, ["p1"])
+        self.assertEqual(listing.resume_from, "p1")
+        self.assertIsNone(listing.floor)
+
+
+class TaskRetentionTest(unittest.TestCase):
+    """#295: retention must not prune the rows a watermark still compares against."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _watermark(self, text="1795003600", guid="g2"):
+        value = "{}{}{}".format(text, connectors.TASK_CURSOR_SEP, guid)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO connector_state(connector, key, value, updated_at) VALUES('feishu.tasks', ?, ?, ?)",
+            (connectors.TASK_CURSOR_KEY, value, "2026-01-01T00:00:00+00:00"),
+        )
+        self.conn.commit()
+
+    def _row(self, external_id="g1", payload=None, ts=OLD_TS, kind="task"):
+        payload = payload if payload is not None else {
+            "title": "T",
+            "status": "open",
+            "due": None,
+            "provider_ts": "1795003600",
+        }
+        raw = payload if isinstance(payload, str) else canonical(payload)
+        self.conn.execute(
+            "INSERT INTO connector_items(id, connector, kind, external_id, payload, ts) VALUES(?,?,?,?,?,?)",
+            ("ci-" + external_id, "feishu.tasks", kind, external_id, raw, ts),
+        )
+        self.conn.commit()
+
+    def _count(self):
+        return self.conn.execute("SELECT COUNT(*) FROM connector_items").fetchone()[0]
+
+    def test_prune_keeps_the_rows_the_watermark_still_compares(self):
+        self._watermark()
+        self._row()
+        removed = maintenance.prune(self.conn, older_than_days=1)
+        self.assertEqual(self._count(), 1)
+        # `prune` returns only the tables it changed, so a pinned row that was
+        # kept is an absent key rather than a zero.
+        self.assertEqual(removed.get("connector_items", 0), 0)
+
+    def test_prune_still_drops_task_rows_without_a_watermark(self):
+        self._row()
+        removed = maintenance.prune(self.conn, older_than_days=1)
+        self.assertEqual(self._count(), 0)
+        self.assertEqual(removed.get("connector_items"), 1)
+
+    def test_prune_drops_rows_whose_second_the_watermark_moved_past(self):
+        self._watermark(text="1795007200")
+        self._row()
+        removed = maintenance.prune(self.conn, older_than_days=1)
+        self.assertEqual(self._count(), 0)
+        self.assertEqual(removed.get("connector_items"), 1)
+
+    def test_prune_drops_rows_with_unreadable_state_or_payload(self):
+        self._watermark(text="not-a-time")
+        self._row(payload="{not json")
+        removed = maintenance.prune(self.conn, older_than_days=1)
+        self.assertEqual(self._count(), 0)
+        self.assertEqual(removed.get("connector_items"), 1)
+
+    def test_prune_keeps_non_task_rows_prunable(self):
+        self._watermark()
+        self._row(kind="calendar")
+        removed = maintenance.prune(self.conn, older_than_days=1)
+        self.assertEqual(self._count(), 0)
+        self.assertEqual(removed.get("connector_items"), 1)
+
+    def test_a_pinned_row_is_still_recognised_as_stored(self):
+        self._watermark()
+        self._row()
+        maintenance.prune(self.conn, older_than_days=1)
+        listing = connectors._TaskListing(
+            [
+                {
+                    "kind": "task",
+                    "external_id": "g1",
+                    "payload": {},
+                    "_feishu_task_ts": (1795003600000, "1795003600", "g1"),
+                }
+            ],
+            True,
+        )
+        filtered = connectors._drop_stored_task_rows(
+            self.conn, "feishu.tasks", listing, (1795003600000, "g2"), None
+        )
+        self.assertEqual(list(filtered), [])
+
+    def test_prune_pins_a_bulk_import_sharing_one_second(self):
+        # A bulk import shares one provider second, so the pinned set can be
+        # larger than SQLite's bound-variable limit; the pinned ids must all
+        # survive and the rows outside the set must still be pruned.
+        self._watermark()
+        rows = [
+            (
+                "ci-g{}".format(index),
+                "feishu.tasks",
+                "task",
+                "g{}".format(index),
+                canonical(
+                    {
+                        "title": "T",
+                        "status": "open",
+                        "due": None,
+                        "provider_ts": "1795003600",
+                    }
+                ),
+                OLD_TS,
+            )
+            for index in range(BULK_PINNED)
+        ]
+        rows.append(
+            (
+                "ci-gone",
+                "feishu.tasks",
+                "task",
+                "gone",
+                canonical(
+                    {
+                        "title": "T",
+                        "status": "open",
+                        "due": None,
+                        "provider_ts": "1795000000",
+                    }
+                ),
+                OLD_TS,
+            )
+        )
+        self.conn.executemany(
+            "INSERT INTO connector_items(id, connector, kind, external_id, payload, ts) "
+            "VALUES(?,?,?,?,?,?)",
+            rows,
+        )
+        self.conn.commit()
+        removed = maintenance.prune(self.conn, older_than_days=1)
+        self.assertEqual(self._count(), BULK_PINNED)
+        self.assertEqual(removed.get("connector_items"), 1)
 
 
 if __name__ == "__main__":

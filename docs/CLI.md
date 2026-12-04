@@ -793,6 +793,36 @@ dt connector items <id>
 dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 ```
 
+### Connector sync state (Feishu/Lark tasks)
+
+`feishu.tasks` keeps its place between passes in three state keys, shown by
+`dt connector state feishu.tasks`:
+
+- `task_sync_token` - the steady-state watermark: the newest stored task's
+  provider `updated_at` at the provider's own precision, with the task `guid` as
+  a tiebreak (falling back to `completed_at`, then `created_at`, when a task has
+  no `updated_at`). Rows strictly older than it are the drain's work.
+- `task_sync_page` - the page the next listing continues from, when a pass was
+  cut inside a page or stopped at the page cap.
+- `task_sync_floor` - the row the last pass stopped on, as its provider stamp:
+  the next pass drains the rows after it in provider order instead of skipping
+  them.
+
+The sync result's `cap_hit` (also the parenthetical in `dt connector sync`) means
+rows really were left for the next sync; a pass that stored nothing promises no
+more. A malformed page, or a page with no next-page token, leaves the watermark,
+the page and the floor untouched.
+
+Retention (`dt maintenance prune`) never deletes a stored task whose
+`provider_ts` equals the watermark's stamp: that row is what the next pass
+compares against, so it survives until the watermark moves past it. The same
+tasks are stored with `provider_ts` in their `connector_items` payload, which is
+how retention recognises them.
+
+`dt connector reset <id>` clears the whole stored sync state of the connector -
+watermark, page and floor - and `dt connector sync <id> --reset` does the same
+before syncing.
+
 `dt connector call` is registered as an external tool whose spec-level fallback
 is `irreversible`: only actions that declare a per-action undo recipe (today
 `google.calendar create_event`) produce an executable `connector.delete` recipe

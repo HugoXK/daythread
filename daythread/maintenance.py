@@ -7,6 +7,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
+from . import connectors
+
 FINAL_RUN_STATES = (
     "completed",
     "failed",
@@ -89,7 +91,6 @@ def prune(
         ("events", "ts"),
         ("model_usage", "ts"),
         ("idempotency", "ts"),
-        ("connector_items", "ts"),
         ("messages", "ts"),
         ("candidates", "created_at"),
         ("signals", "ts"),
@@ -103,6 +104,35 @@ def prune(
     for table, column in simple:
         removed[table] = conn.execute(
             "DELETE FROM {} WHERE {} < ?".format(table, column), (cutoff,)
+        ).rowcount
+
+    # `connector_items` is pruned by storage time, but a task watermark still
+    # compares the rows inside its own stamp against this table to decide
+    # "already stored" (`connectors._drop_stored_task_rows`). Pruning that
+    # stamp makes the next pass re-ingest a row it already had (#295), so the
+    # rows the watermark still consults are pinned; a connector without a
+    # readable watermark prunes exactly as before.
+    pinned = connectors.task_rows_pinned_by_retention(conn, cutoff)
+    if pinned:
+        # The pinned ids travel in a temp table: `NOT IN (?,?,...)` would hit
+        # SQLite's bound-variable limit when one provider second holds a bulk
+        # import, and batching that list would delete the rows in every other
+        # batch.
+        conn.execute("DROP TABLE IF EXISTS temp.pinned_connector_items")
+        conn.execute("CREATE TEMP TABLE pinned_connector_items(id TEXT PRIMARY KEY)")
+        conn.executemany(
+            "INSERT INTO pinned_connector_items(id) VALUES(?)",
+            [(item_id,) for item_id in sorted(pinned)],
+        )
+        removed["connector_items"] = conn.execute(
+            "DELETE FROM connector_items WHERE ts < ? AND id NOT IN "
+            "(SELECT id FROM pinned_connector_items)",
+            (cutoff,),
+        ).rowcount
+        conn.execute("DROP TABLE pinned_connector_items")
+    else:
+        removed["connector_items"] = conn.execute(
+            "DELETE FROM connector_items WHERE ts < ?", (cutoff,)
         ).rowcount
 
     old_window = int(time.time()) - 2 * 86400
