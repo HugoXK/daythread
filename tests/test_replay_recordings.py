@@ -189,6 +189,35 @@ class BoundsTest(Base):
         self.assertEqual(self.count(), 0)
 
 
+class FailureIsolationTest(Base):
+    def test_db_write_failure_sets_recording_error_and_step_continues(self):
+        # A real SQLite failure, not a mock: the table is gone, so the INSERT
+        # raises sqlite3.OperationalError inside record().
+        self.conn.execute("DROP TABLE run_recordings")
+        self.conn.commit()
+        marker = recordings.record_step(
+            self.conn, "run-1", "s1", "connector.call", "external",
+            {"action": "read"}, {"ok": 1},
+        )
+        self.assertEqual(marker["code"], "recording_error")
+        self.assertIn("could not be stored", marker["message"])
+        with self.assertRaises(RecordingError) as caught:
+            recordings.record(
+                self.conn, "run-1", "s1", "mcp", request={}, response_json="{}"
+            )
+        self.assertIn("could not be stored", str(caught.exception))
+
+        # End to end: the step still executes and carries the marker.
+        run = runtime.propose(
+            self.conn, self.home, "message.send",
+            {"to": "maya@example.com", "subject": "Deck"},
+        )
+        runtime.approve(self.conn, self.home, run["id"])
+        executed = [s for s in ledger.get_steps(self.conn, run["id"]) if s["kind"] == "executed"]
+        self.assertEqual(executed[0]["payload"]["recording_error"]["code"], "recording_error")
+        self.assertIn("could not be stored", executed[0]["payload"]["recording_error"]["message"])
+
+
 class LookupTest(Base):
     def test_absent_and_corrupt_recordings_never_raise(self):
         self.assertIsNone(recordings.get_recording(self.conn, "run-x", "s1", "mcp"))

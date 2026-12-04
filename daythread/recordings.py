@@ -136,19 +136,27 @@ def record(
         canonical(request if request is not None else {}).encode("utf-8")
     ).hexdigest()
     created_at = utc_now()
-    conn.execute(
-        """
-        INSERT INTO run_recordings(run_id, step_id, adapter, request_hash,
-                                   response_json, created_at)
-        VALUES(?, ?, ?, ?, ?, ?)
-        ON CONFLICT(run_id, step_id, adapter) DO UPDATE SET
-            request_hash = excluded.request_hash,
-            response_json = excluded.response_json,
-            created_at = excluded.created_at
-        """,
-        (run_id, step_id, adapter, request_hash, text, created_at),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            """
+            INSERT INTO run_recordings(run_id, step_id, adapter, request_hash,
+                                       response_json, created_at)
+            VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, step_id, adapter) DO UPDATE SET
+                request_hash = excluded.request_hash,
+                response_json = excluded.response_json,
+                created_at = excluded.created_at
+            """,
+            (run_id, step_id, adapter, request_hash, text, created_at),
+        )
+        conn.commit()
+    except sqlite3.Error as exc:
+        # A full disk, a locked DB or a missing table must not abort the step the
+        # recording describes: the evidence is lost, the run is not.
+        raise RecordingError(
+            "recording could not be stored",
+            details={"run_id": run_id, "step_id": step_id, "adapter": adapter},
+        ) from exc
     return {
         "run_id": run_id,
         "step_id": step_id,
