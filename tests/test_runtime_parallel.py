@@ -30,7 +30,30 @@ class ParallelRuntimeTest(unittest.TestCase):
             raise RuntimeError("branch failed")
 
         TOOLS["test.sleep"] = ToolSpec("test.sleep", "read", "sleep", sleeper, "test")
+        def spend(ctx, args):
+            budgets.record_model_usage(
+                ctx.conn,
+                ctx.run_id,
+                args.get("label"),
+                "test",
+                "test-model",
+                600,
+                400,
+            )
+            return ToolResult("spent", data={"tokens": 1000})
+
         TOOLS["test.boom"] = ToolSpec("test.boom", "read", "fails", boom, "test")
+        TOOLS["test.spend"] = ToolSpec("test.spend", "read", "spend", spend, "test")
+        # The tool bills its tokens inside the step, so its launch-time
+        # estimate is zero (#290): exactly the case the scheduler cannot see.
+        previous = budgets.TOOL_ESTIMATES.get("test.spend")
+        budgets.TOOL_ESTIMATES["test.spend"] = {
+            "tool_calls": 1,
+            "egress_bytes": 0,
+            "seconds": 0.01,
+            "tokens": 0,
+        }
+        self.addCleanup(self._restore_estimate, previous)
 
     def tearDown(self):
         TOOLS.clear()
@@ -47,6 +70,59 @@ class ParallelRuntimeTest(unittest.TestCase):
             for step in run["steps"]
             if step["kind"] in ("step.started", "step.succeeded", "step.failed")
         ]
+
+
+    @staticmethod
+    def _restore_estimate(previous):
+        if previous is None:
+            budgets.TOOL_ESTIMATES.pop("test.spend", None)
+        else:
+            budgets.TOOL_ESTIMATES["test.spend"] = previous
+
+    def _spend_steps(self, count):
+        steps = []
+        for index in range(count):
+            steps.append(
+                {
+                    "id": "s{}".format(index + 1),
+                    "tool": "test.spend",
+                    "args": {"label": "s{}".format(index + 1)},
+                }
+            )
+        return steps
+
+    def test_token_cap_wave_stops_at_one_step_like_serial(self):
+        # #290 probe: four steps that each record 1000 tokens against a 1000
+        # token cap.  Serial stops after the first step; parallel must not
+        # report "completed" with 4000.
+        set_setting(self.conn, "runtime.max_parallel", "4")
+        run = self.run_plan(self._spend_steps(4), budget={"max_tokens": 1000})
+        used = budgets.used(self.conn, run["id"])
+        self.assertEqual(run["state"], "failed")
+        self.assertEqual(used["tokens"], 1000.0)
+        started = [
+            step for step in run["steps"] if step["kind"] == "step.started"
+        ]
+        self.assertEqual(len(started), 1)
+
+    def test_parallel_is_never_stricter_than_serial_on_tokens(self):
+        set_setting(self.conn, "runtime.max_parallel", "4")
+        parallel = self.run_plan(self._spend_steps(4), budget={"max_tokens": 3000})
+        set_setting(self.conn, "runtime.max_parallel", "1")
+        serial = self.run_plan(self._spend_steps(4), budget={"max_tokens": 3000})
+        self.assertEqual(parallel["state"], serial["state"])
+        self.assertEqual(
+            budgets.used(self.conn, parallel["id"])["tokens"],
+            budgets.used(self.conn, serial["id"])["tokens"],
+        )
+
+    def test_token_launch_width_never_double_charges(self):
+        set_setting(self.conn, "runtime.max_parallel", "4")
+        run = self.run_plan(self._spend_steps(4), budget={"max_tokens": 5000})
+        self.assertEqual(run["state"], "completed")
+        used = budgets.used(self.conn, run["id"])
+        self.assertEqual(used["tokens"], 4000.0)
+        self.assertEqual(used["steps"], 4.0)
 
     def test_independent_steps_overlap(self):
         set_setting(self.conn, "runtime.max_parallel", "2")

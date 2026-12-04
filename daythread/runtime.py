@@ -1295,6 +1295,56 @@ def _canonical_commit_order(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return [by_id[step_id] for step_id in placed]
 
 
+def _step_usage_max(
+    conn: sqlite3.Connection, run_id: str, dimension: str
+) -> float:
+    """The largest amount one step of this run has charged that dimension."""
+    row = conn.execute(
+        "SELECT MAX(total) FROM ("
+        " SELECT step_id, SUM(amount) AS total FROM cost_ledger"
+        " WHERE run_id = ? AND dimension = ? GROUP BY step_id"
+        ")",
+        (run_id, dimension),
+    ).fetchone()
+    return float(row[0] or 0.0)
+
+
+def _launch_width(
+    conn: sqlite3.Connection,
+    run: Dict[str, Any],
+    budget: Dict[str, Any],
+    max_parallel: int,
+) -> int:
+    """How many steps one wave may launch while token spend is unmeasured (#290).
+
+    ``tokens`` and ``cost_usd`` are charged by the model gateway while the step
+    runs, after the launch decision, so a whole wave can be launched before any
+    of those charges exists.  The largest per-step charge this run has already
+    recorded is the only per-step expectation available; while there is none, a
+    run that sets its own ``max_tokens``/``max_cost_usd`` launches one step at a
+    time so the first measurement exists before a second unknown step shares
+    the cap.  Once measured, the width is the remaining headroom divided by that
+    per-step charge, and never below one: a serial run would start one step, so
+    a parallel wave must not refuse the one step serial allows.
+    """
+    override = run.get("budget") or {}
+    tightened = any(name in override for name in ("max_tokens", "max_cost_usd"))
+    used = budgets.used(conn, run_id=str(run["id"]))
+    widths = []
+    for dimension, limit in (("tokens", "max_tokens"), ("cost_usd", "max_cost_usd")):
+        cap = budget.get(limit)
+        if cap is None:
+            continue
+        observed = _step_usage_max(conn, str(run["id"]), dimension)
+        if observed <= 0:
+            continue
+        remaining = float(cap) - float(used.get(dimension, 0.0))
+        widths.append(max(1, int(remaining // observed)))
+    if not widths:
+        return 1 if tightened else max_parallel
+    return max(1, min([max_parallel] + widths))
+
+
 def _execute_parallel(
     conn: sqlite3.Connection,
     home: Path,
@@ -1612,7 +1662,8 @@ def _execute_parallel(
                 and not charge_failed_step
             ):
                 wave_started = False
-                while len(running) < max_parallel:
+                width = _launch_width(conn, run, budget, max_parallel)
+                while len(running) < width:
                     ready = [
                         step
                         for step in schedule

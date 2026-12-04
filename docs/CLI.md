@@ -664,18 +664,21 @@ worker thread where a process-wide alarm is not safe, so there the timeout is
 not enforced and the step can run to its own duration. That excess is measured
 and charged against the same envelope, and the next step is refused. The bound
 is the cap plus the measured excess of the step that crossed it, not a hard
-ceiling: serially one step can be in flight past the cap, and with
-`runtime.max_parallel > 1` up to `max_parallel` steps can be in flight when the
-cap is crossed, so the bound becomes the cap plus that many times the measured
-excess. The launch guard reserves the worst case of the already-launched steps
-for the dimensions `charge_step` bills at commit time (`tool_calls`,
-`egress_bytes`, `seconds`). `tokens` and `cost_usd` are deliberately not
-reserved: the model gateway writes them while the step is still running, so the
-guard cannot see them, and reserving an unknown tool's worst case would refuse
-a second launch that serial execution allows instead of fixing the overrun.
-Those two dimensions can therefore overshoot by the in-flight steps' actual
-spend, bounded by `max_parallel` steps in one wave; real in-flight token
-accounting is a known limitation tracked separately. The estimate comes from the
+ceiling: serially one step can be in flight past the cap. In a parallel wave the
+launch guard reserves the worst case of the already-launched steps for the
+dimensions `charge_step` bills at commit time (`tool_calls`, `egress_bytes`,
+`seconds`). `tokens` and `cost_usd` are charged by the model gateway while the
+step runs, so there is no launch-time estimate for them and a worst-case
+reservation would refuse a second launch that serial execution allows. The
+guard sizes the wave from the largest per-step token/cost charge the run has
+already recorded: the remaining headroom divided by that charge, and never less
+than one step. A run that sets its own `max_tokens`/`max_cost_usd` starts one
+step at a time until that first measurement exists, so its first wave cannot
+pass the cap by more than one step and later waves cannot pass it by more than
+the spend of the steps already in flight when the cap is crossed. A run that
+keeps the workspace default caps keeps the full parallel width; when its first
+wave is model steps, that wave can still overshoot by the in-flight steps'
+actual spend, and the width narrows from the next wave on. The estimate comes from the
 tool's declared cost (`TOOL_ESTIMATES`) plus the model rate card; an unknown
 tool has no declared cost and is estimated high, which makes the proposal pause
 at the approval gate instead of silently overspending.
