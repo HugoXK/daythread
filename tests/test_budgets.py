@@ -251,16 +251,16 @@ class BudgetTest(unittest.TestCase):
         self.assertGreater(used["seconds"], 0.0)
 
     def test_the_seconds_cap_kills_the_step_instead_of_letting_it_overshoot(self):
-        budgets.set_limits(self.conn, "day", {"max_seconds": 1})
+        budgets.set_limits(self.conn, "day", {"max_seconds": 5})
         budgets.TOOL_ESTIMATES["test.sleep_past_the_cap"] = {
             "tool_calls": 1,
             "egress_bytes": 0,
-            "seconds": 0.2,
+            "seconds": 5,
             "tokens": 0,
         }
 
         def slow(ctx, args):
-            time.sleep(3)
+            time.sleep(6)
             return {"ok": True}
 
         # "write" keeps the plan pending so approve() runs it under test control.
@@ -278,15 +278,103 @@ class BudgetTest(unittest.TestCase):
             elapsed = time.monotonic() - started
         finally:
             # The connection is closed after the test; reset the cap while it is
-            # still open so the next test is not capped at one second.
+            # still open so the next test is not capped.
             budgets.set_limits(self.conn, "day", {"max_seconds": None})
         self.assertEqual(result["state"], "failed")
-        # Killed by the step timeout at the cap, not run to completion (3 s).
-        self.assertLess(elapsed, 2.5)
+        # Killed by the in-step seconds cap, not run to completion (6 s).
+        self.assertLess(elapsed, 7.0)
+        # The kill is reported as a budget decision, not as a plain tool timeout,
+        # and it names both the allowance and the time the step actually spent.
+        self.assertTrue(
+            result["error"].startswith("budget_exceeded:seconds"), result["error"]
+        )
+        self.assertIn("allowance", result["error"])
+        audits = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'budget.exceeded'"
+        ).fetchall()
+        self.assertEqual(len(audits), 1)
+        detail = json.loads(audits[0]["detail"])
+        self.assertEqual(detail["dimension"], "seconds")
+        self.assertGreater(detail["allowance"], 0.0)
+        self.assertGreater(detail["elapsed"], 0.0)
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.exceeded.seconds'"
+        ).fetchone()
+        self.assertIsNotNone(metric)
+        self.assertEqual(metric["value"], 1.0)
         used = budgets.used(self.conn, run_id=run["id"])
         self.assertGreater(used["seconds"], 0.0)
-        self.assertLessEqual(used["seconds"], 1.5)
+        self.assertLessEqual(used["seconds"], 7.0)
         self.assertEqual(used["tool_calls"], 1)
+        self.assertEqual(used["steps"], 1)
+
+    def test_a_pre_step_seconds_denial_records_once(self):
+        budgets.set_limits(self.conn, "day", {"max_seconds": 1})
+        budgets.TOOL_ESTIMATES["test.costly_step"] = {
+            "tool_calls": 1,
+            "egress_bytes": 0,
+            "seconds": 5,
+            "tokens": 0,
+        }
+        TOOLS["test.costly_step"] = ToolSpec(
+            "test.costly_step", "write", "never runs", lambda ctx, args: {"ok": True},
+            "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.costly_step", None)
+        self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.costly_step", None)
+        try:
+            run = self._plan({"id": "s1", "tool": "test.costly_step", "args": {}})
+            result = runtime.approve(self.conn, self.home, run["id"])
+        finally:
+            budgets.set_limits(self.conn, "day", {"max_seconds": None})
+        self.assertEqual(result["state"], "failed")
+        # The pre-step denial keeps its own shape: refused before the call, so
+        # exactly one record and an empty ledger for this run.
+        self.assertTrue(
+            result["error"].startswith("budget_exceeded:seconds"), result["error"]
+        )
+        audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit WHERE action = 'budget.exceeded'"
+        ).fetchone()[0]
+        self.assertEqual(audits, 1)
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.exceeded.seconds'"
+        ).fetchone()
+        self.assertIsNotNone(metric)
+        self.assertEqual(metric["value"], 1.0)
+        rows = self.conn.execute(
+            "SELECT COUNT(*) FROM cost_ledger WHERE run_id = ?", (run["id"],)
+        ).fetchone()[0]
+        self.assertEqual(rows, 0)
+
+    def test_a_plain_step_timeout_does_not_look_like_a_budget_kill(self):
+        set_setting(self.conn, "runtime.step_timeout_seconds", "0.3")
+
+        def slow(ctx, args):
+            time.sleep(2)
+            return {"ok": True}
+
+        TOOLS["test.slow_no_cap"] = ToolSpec(
+            "test.slow_no_cap", "write", "slow, no cap", slow, "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.slow_no_cap", None)
+        run = self._plan({"id": "s1", "tool": "test.slow_no_cap", "args": {}})
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "failed")
+        # No cap in play: the step's own timeout still reads as a timeout and
+        # leaves no budget trail, so the three cases stay distinguishable.
+        self.assertTrue(
+            result["error"].startswith("TimeoutError: step timed out after"),
+            result["error"],
+        )
+        audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit WHERE action = 'budget.exceeded'"
+        ).fetchone()[0]
+        self.assertEqual(audits, 0)
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.exceeded.seconds'"
+        ).fetchone()
+        self.assertIsNone(metric)
 
     # -- configuration ------------------------------------------------------
 

@@ -331,6 +331,14 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
+class _TimerFired(TimeoutError):
+    """The runtime's own step timer fired, not a tool-raised ``TimeoutError``.
+
+    Only this subclass marks the kill as the runtime's, so an in-step budget
+    kill and a plain step timeout are told apart without reading the message.
+    """
+
+
 def _run_isolated(
     conn: sqlite3.Connection,
     home: Path,
@@ -374,7 +382,7 @@ def _run_isolated(
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_process_group(proc)
-        raise TimeoutError("isolated step timed out after {:.1f}s".format(timeout))
+        raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError(
@@ -406,7 +414,7 @@ def _run_with_timeout(fn, ctx, args, timeout: float):
         return fn(ctx, args)
 
     def _raise(signum, frame):
-        raise TimeoutError("step timed out after {:.1f}s".format(timeout))
+        raise _TimerFired("step timed out after {:.1f}s".format(timeout))
 
     previous = signal.signal(signal.SIGALRM, _raise)
     signal.setitimer(signal.ITIMER_REAL, timeout)
@@ -996,6 +1004,19 @@ def execute_run(
                         fencing_token=fencing_token,
                     )
                     raise
+                except BudgetExceededError as exc:
+                    # The in-step seconds cap killed a step that had started.
+                    # Leave the documented shape (audit + metric + the
+                    # ``budget_exceeded:<dimension>`` error) and still charge
+                    # the step in the ``finally`` below.
+                    budgets.record_exceeded(conn, run, exc)
+                    dimension = (exc.details or {}).get("dimension", "unknown")
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        "budget_exceeded:{}: {}".format(dimension, exc),
+                        fencing_token=fencing_token,
+                    )
                 except Exception as exc:  # noqa: BLE001 - record and stop the run
                     return _fail_run(
                         conn,
@@ -1306,9 +1327,16 @@ def _execute_parallel(
             replay(step, outcome)
             if outcome["error"] is not None:
                 failed.add(step_id)
-                failure_note[step_id] = "{}: {}".format(
-                    type(outcome["error"]).__name__, outcome["error"]
-                )
+                error = outcome["error"]
+                if isinstance(error, BudgetExceededError):
+                    budgets.record_exceeded(conn, run, error)
+                    failure_note[step_id] = "budget_exceeded:{}: {}".format(
+                        (error.details or {}).get("dimension", "unknown"), error
+                    )
+                else:
+                    failure_note[step_id] = "{}: {}".format(
+                        type(error).__name__, error
+                    )
                 if isinstance(outcome["error"], UncertainOutcomeError):
                     uncertain[step_id] = outcome["error"]
                 checkpoint["failed"] = sorted(failed)
@@ -1815,10 +1843,17 @@ def _execute_step(
             or get_setting(conn, "runtime.step_timeout_seconds", "60")
             or 60
         )
+        # True when the cap, not the step's own timeout, is what bounds this
+        # attempt: that distinction decides whether a timer kill is a budget
+        # decision (recorded) or a plain timeout (unchanged).
+        capped_by_budget = False
         if deadline is not None:
             # Each attempt (and each retry) gets the time still left, so retries
             # cannot spend a fresh allowance past the same cap.
-            timeout = min(timeout, max(deadline - time.monotonic(), 0.1))
+            remaining = max(deadline - time.monotonic(), 0.1)
+            if remaining <= timeout:
+                timeout = remaining
+                capped_by_budget = True
         # A half-open probe holds a lease; renew it while the call runs so a
         # tool budget larger than the lease cannot admit a second probe.  The
         # connection factory is only resolved when a probe was admitted, and it
@@ -1831,25 +1866,50 @@ def _execute_step(
             if probe_owner is not None
             else contextlib.nullcontext()
         )
+        attempt_started = time.monotonic()
         try:
             with lease:
                 result = None
-                if spec.isolated:
-                    result = _run_isolated(
-                        conn,
-                        Path(home),
-                        run["id"],
-                        step,
-                        max(timeout, 0.1),
-                        allow_network=spec.network,
-                    )
-                if result is None:
-                    result = _run_with_timeout(
-                        spec.handler, ctx, step["args"], max(timeout, 0.1)
-                    )
+                try:
+                    if spec.isolated:
+                        result = _run_isolated(
+                            conn,
+                            Path(home),
+                            run["id"],
+                            step,
+                            max(timeout, 0.1),
+                            allow_network=spec.network,
+                        )
+                    if result is None:
+                        result = _run_with_timeout(
+                            spec.handler, ctx, step["args"], max(timeout, 0.1)
+                        )
+                except _TimerFired as exc:
+                    if not capped_by_budget:
+                        # The step's own timeout fired: keep the documented
+                        # plain-timeout shape and the existing retry policy.
+                        raise TimeoutError(str(exc))
+                    elapsed = time.monotonic() - attempt_started
+                    raise BudgetExceededError(
+                        "budget exceeded: seconds cap stopped step {} after "
+                        "{:.3f}s (allowance {:.3f}s)".format(
+                            step["id"], elapsed, float(allowance or 0.0)
+                        ),
+                        details={
+                            "dimension": "seconds",
+                            "scope": "in-step",
+                            "step": step["id"],
+                            "tool": step["tool"],
+                            "allowance": round(float(allowance or 0.0), 6),
+                            "elapsed": round(elapsed, 6),
+                        },
+                    ) from exc
         except Exception as exc:  # noqa: BLE001 - recorded per attempt
             last_error = exc
-            error_class = breakers.classify(exc)
+            budget_kill = isinstance(exc, BudgetExceededError)
+            error_class = (
+                breakers.NON_RETRYABLE if budget_kill else breakers.classify(exc)
+            )
             append_step(
                 conn,
                 run["id"],
@@ -1865,6 +1925,11 @@ def _execute_step(
                 fencing_token=fencing_token,
             )
             obs.incr(conn, "steps.failed")
+            if budget_kill:
+                # A budget decision is not a transient fault: another attempt
+                # cannot restore the allowance, and it must not count toward the
+                # breaker. The caller records the event and fails the run.
+                raise
             wait_hint = breakers.retry_after(exc)
             breakers.record_failure(
                 conn,

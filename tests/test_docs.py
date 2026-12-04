@@ -179,6 +179,25 @@ class CliMigrationDocTest(unittest.TestCase):
         self.assertIn("never reusing the existing file", section)
 
 
+class BudgetSecondsDocTest(unittest.TestCase):
+    def test_the_two_seconds_branches_are_both_documented(self):
+        """#282 AC5: a denial and an in-step kill read differently, both recorded."""
+        text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+        section = text.split("Charges are measured, not claimed by the tool", 1)[1]
+        section = " ".join(section.split("\n## ", 1)[0].split())
+        self.assertIn(
+            "a pre-step estimate denial refuses the step before it runs", section
+        )
+        self.assertIn(
+            "an in-step cap kill stops a step that had already started", section
+        )
+        self.assertIn("names the allowance and the elapsed time", section)
+        self.assertIn(
+            "A plain step timeout with no cap in play stays a `TimeoutError`",
+            section,
+        )
+
+
 class ChangelogTest(unittest.TestCase):
     def test_unreleased_section_names_the_dt_net_surface(self):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

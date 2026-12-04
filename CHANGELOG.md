@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The in-step `seconds` cap (#282): when the budget caps a step's own timeout and
+  that cap kills a step that had already started, the run now fails as
+  `budget_exceeded:seconds` (allowance and elapsed named) instead of a plain
+  `TimeoutError`, and it writes exactly one `budget.exceeded` audit plus one
+  `budget.exceeded.seconds` metric while still charging the step's wall clock.
+  The pre-step estimate denial is unchanged (one record, empty ledger), and a
+  plain step timeout with no cap in play still reads as `TimeoutError` with no
+  budget event, so an operator can tell the three cases apart.
 - Linux confinement backend (#64 slice b): `daythread.sandbox_linux` applies
   Landlock filesystem rules and a seccomp deny list to a child before `exec`,
   and reports the effective profile (backend, ABI, resolved paths, ports,
