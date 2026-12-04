@@ -2,24 +2,6 @@
 
 ## Unreleased
 
-- Restoring a payload written before schema v24 (#292) left `entities.name_key`
-  NULL for every restored entity: migration v24 had already run, so nothing went
-  back over those rows, and the write-time resolver matches on `(type, name_key)`,
-  so the next write could not see the restored entity and created a duplicate.
-  `restore_payload` now backfills the key for the rows it restores — only where
-  it is still NULL, and only for ids named in the payload — so the repair is
-  idempotent and a key an operator already fixed is left alone. `docs/ENTITIES.md`
-  is linked from the README and names `entities.audit_aliases` (run by `dt
-  doctor`) as the detector for unnormalized stored spellings, which a normalized
-  lookup can never reach.
-- `time_range` conflict resolve now states the contract it applies (#283): the
-  recorded resolution already carried `order` (the applied order of the members'
-  stored `valid_from` values) and now also carries `boundaries` (`{fact_id:
-  {"from": stored start, "to": end applied}}`), so a caller no longer has to
-  re-derive them. The rule is unchanged — no boundaries from the caller, starts
-  pairwise distinct or the resolve is refused as `validation_error` (400) with
-  nothing written, an existing `valid_to` kept, the last open end left open — and
-  `docs/API.md` / `docs/CLI.md` now say so.
 - The in-step `seconds` cap (#282): when the budget caps a step's own timeout and
   that cap kills a step that had already started, the run now fails as
   `budget_exceeded:seconds` (allowance and elapsed named) instead of a plain

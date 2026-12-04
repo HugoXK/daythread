@@ -19,14 +19,18 @@
 # 2026-12-04 (#283): the resolve_conflict docstring grew by 19 lines, so the
 # same two memory.py errors moved down by 19 (1530->1549, 1584->1603). Same
 # messages, same owner; no error was added or fixed here.
+#
+# 2026-12-04 (#283, fixup): the tie-refusal sentence in that docstring gained one
+# line when it stopped calling the refusal a 409, so the same two entries moved
+# once more (1549->1550, 1603->1604). Still no error added or fixed.
 daythread/policy.py:192:override  # owner=HugoXK issue=#66
 daythread/policy.py:211:call-arg  # owner=HugoXK issue=#66
 daythread/memory.py:376:arg-type  # owner=HugoXK issue=#66
 daythread/memory.py:804:var-annotated  # owner=HugoXK issue=#66
-daythread/memory.py:1549:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1549:return-value  # owner=HugoXK issue=#66
-daythread/memory.py:1603:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1603:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:1550:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1550:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:1604:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1604:return-value  # owner=HugoXK issue=#66
 daythread/server.py:857:assignment  # owner=HugoXK issue=#66
 daythread/server.py:861:arg-type  # owner=HugoXK issue=#66
 daythread/server.py:870:assignment  # owner=HugoXK issue=#66

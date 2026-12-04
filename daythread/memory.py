@@ -1487,8 +1487,9 @@ def resolve_conflict(
 
     * every member must carry a readable ``valid_from``;
     * the starts must be pairwise distinct — two variants that start at the same
-      instant cannot be split, so the resolve is refused as a conflict instead of
-      picking an order neither comparison supports;
+      instant cannot be split, so the resolve is refused as ``validation_error``
+      (HTTP 400) — a bad request, not the 409 race category — rather than pick an
+      order neither row supports;
     * a member that already has a ``valid_to`` keeps it, a missing end becomes the
       next member's start, and the last member's open end stays open.
 

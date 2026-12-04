@@ -41,10 +41,8 @@ alias stays where it was claimed.
 
 Every alias must be stored in its normalized form. A row that is not (a
 hand-run import that wrote `entity_aliases` directly) is invisible to lookups,
-so `dt doctor` runs `entities.audit_aliases`, which counts unnormalized aliases
-and names the fix: write through `entities.add_alias`. A resolve by a normalized
-spelling can never return such a row, so `resolve_alias` cannot report it; the
-audit is the detector. They are never silently repaired or dropped.
+so `dt doctor` counts unnormalized aliases and names the fix: write through
+`entities.add_alias`. They are never silently repaired or dropped.
 
 Not in this slice: merge/split (`entity_merges`), sensitivity consent on merge,
 and alias expansion in retrieval — those are the next two slices of `#69`.
