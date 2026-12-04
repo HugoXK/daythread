@@ -59,12 +59,51 @@ target triple. The app still honors `DAYTHREAD_BIN` for development.
 
 ## CI
 
-`.github/workflows/release.yml` builds, tests, packages, uploads `dist/`, and
-publishes the GitHub Release for the dispatched tag
-(`gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes dist/*`).
+`.github/workflows/release.yml` is split into a read-only `build` job and a
+`publish` job holding `contents: write`, so the 1700-odd tests and
+`pip install -e` never run under a token that can push. `build` validates the
+ref, runs lint and tests, clears `dist/`, builds and signs, runs
+`scripts/verify_release.py`, and uploads the artifact; `publish` downloads it
+and creates the Release.
+
 A ref that is not a `v*` tag, or a tree whose `pyproject.toml` /
 `daythread/__init__.py` version disagrees with the tag, fails before any Release
-exists; a re-run on a tag that already has a Release exits 0 and publishes
-nothing, so the weekly planner always sees a published tag. Set the
-`DAYTHREAD_SIGNING_KEY` secret to a base64-encoded `release.pem` to enable
-Ed25519 signing and attestation in CI.
+exists.
+
+**Draft first.** `publish` creates the Release as a draft
+(`gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --generate-notes dist/*`),
+then asserts that the number of assets equals the number of regular files in
+`dist/`, and only then makes it public with
+`gh api -X PATCH .../releases/<id> -F draft=false`. A failure at any point
+leaves a draft, never a public Release with missing or partial assets.
+
+**Three states, fail closed.** The existence check refuses rather than
+self-heals:
+
+| state | outcome |
+|---|---|
+| no Release for the tag | publish |
+| published, non-draft, with a `SHA256SUMS` asset | exit 0, publish nothing |
+| exists but is a draft | `::error::` naming the tag, exit 1 |
+| published but no `SHA256SUMS` asset | `::error::` naming the tag, exit 1 |
+
+The workflow never deletes a Release object itself. Remove the bad one and
+re-run the tag:
+
+```bash
+gh release delete v0.25.0 --yes     # deletes the Release, keeps the git tag
+gh release delete v0.25.0 --yes --cleanup-tag   # also deletes the git tag
+```
+
+`--cleanup-tag` is a separate decision: without it the tag stays and the
+workflow can be re-run for it; with it the tag itself is gone and has to be
+recreated before any run can publish again.
+
+**Unsigned builds.** Set the `DAYTHREAD_SIGNING_KEY` secret to a base64-encoded
+`release.pem` to enable Ed25519 signing and attestation in CI. Without it the
+build is unsigned: `scripts/verify_release.py` runs with `--allow-unsigned`, the
+job emits a `::warning::`, and the Release is still published, because failing
+here would leave the tag unpublished — the condition this workflow exists to
+prevent. Such artifacts carry no cryptographic provenance and
+`verify_release.py` reports `FAIL manifest: unsigned` plus `FAIL attestation:
+missing` for them unless the waiver is passed.

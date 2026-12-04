@@ -5,9 +5,6 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 concurrency:
   # One publish per tag: a second dispatch queues behind the first instead of
   # cancelling it, so no run can leave a half-written Release behind.
@@ -15,11 +12,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    # The tests and `pip install -e` run here, so this job must not hold a
+    # token that can push: only the publish job gets `contents: write`.
+    permissions:
+      contents: read
+    # The publishing job must know whether the artifacts are signed without
+    # receiving the signing key itself.
+    outputs:
+      signed: ${{ steps.build.outputs.signed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.11"
@@ -60,56 +67,139 @@ jobs:
                   sys.exit("::error::%s says %s, the tag says %s" % (path, found, want))
           PY
 
+      - name: Install
+        run: python -m pip install -e ".[crypto,dev]"
+
+      - name: Lint
+        run: python -m ruff check daythread tests scripts .github/scripts
+
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build and sign
+        id: build
+        # `dist/` is cleared first: scripts/release.py folds every file it finds
+        # in dist into the manifest and SHA256SUMS, so a stray file left by an
+        # earlier step would be published and "signed" as a build product.
+        env:
+          DAYTHREAD_SIGNING_KEY: ${{ secrets.DAYTHREAD_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          if [ -n "$DAYTHREAD_SIGNING_KEY" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "$DAYTHREAD_SIGNING_KEY" | base64 -d > release.pem
+            python scripts/release.py --build --signing-key release.pem
+            python scripts/attest.py --dist dist --signing-key release.pem
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            python scripts/release.py --build
+          fi
+
+      - name: Verify the distribution
+        # The repository's own verifier, not a bespoke check. Without the key
+        # the build is unsigned: warn and continue, because hard-failing here
+        # would re-wedge the tag that this workflow exists to publish.
+        env:
+          DAYTHREAD_SIGNING_KEY: ${{ secrets.DAYTHREAD_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DAYTHREAD_SIGNING_KEY" ]; then
+            python3 scripts/verify_release.py --dist dist
+          else
+            python3 scripts/verify_release.py --dist dist --allow-unsigned
+            echo "::warning::release built without DAYTHREAD_SIGNING_KEY: no manifest signature and no attestation, so these artifacts carry no cryptographic provenance"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: daythread-dist
+          path: dist
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: daythread-dist
+          path: dist
+
       - name: Check for an existing Release
-        # A re-run on a tag that already has a Release must be a no-op that
-        # exits 0, not a duplicate and not a red build.
+        # Three states, fail closed: absent publishes; published with a
+        # SHA256SUMS asset is a no-op; a draft or a published release without
+        # SHA256SUMS is refused with the tag named. The workflow never deletes a
+        # Release object on its own -- that would be a second irreversible act.
         id: release_state
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release $GITHUB_REF_NAME already exists; this run publishes nothing."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > release-state.json 2>/dev/null; then
+            echo "state=absent" >> "$GITHUB_OUTPUT"
+            echo "Release $tag does not exist yet; this run publishes it."
+            exit 0
           fi
+          state=$(python3 - "$tag" <<'PY'
+          import json
+          import sys
 
-      - name: Install
-        if: steps.release_state.outputs.exists != 'true'
-        run: python -m pip install -e ".[crypto,dev]"
-
-      - name: Lint
-        if: steps.release_state.outputs.exists != 'true'
-        run: python -m ruff check daythread tests scripts .github/scripts
-
-      - name: Tests
-        if: steps.release_state.outputs.exists != 'true'
-        run: python -m unittest discover -s tests -v
-
-      - name: Build and sign
-        if: steps.release_state.outputs.exists != 'true'
-        env:
-          DAYTHREAD_SIGNING_KEY: ${{ secrets.DAYTHREAD_SIGNING_KEY }}
-        run: |
-          if [ -n "$DAYTHREAD_SIGNING_KEY" ]; then
-            echo "$DAYTHREAD_SIGNING_KEY" | base64 -d > release.pem
-            python scripts/release.py --build --signing-key release.pem
-            python scripts/attest.py --dist dist --signing-key release.pem
-          else
-            python scripts/release.py --build
-          fi
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
-        if: steps.release_state.outputs.exists != 'true'
-        with:
-          name: daythread-dist
-          path: dist
+          tag = sys.argv[1]
+          with open("release-state.json", encoding="utf-8") as handle:
+              release = json.load(handle)
+          names = [asset.get("name") for asset in release.get("assets") or []]
+          if release.get("isDraft"):
+              sys.exit(
+                  "::error::release %s exists as a draft; refusing to adopt it and refusing to "
+                  "delete it. Recover with: gh release delete %s --yes, then re-run." % (tag, tag)
+              )
+          if "SHA256SUMS" not in names:
+              sys.exit(
+                  "::error::release %s is published with %d assets and no SHA256SUMS; refusing to "
+                  "treat it as done. Recover with: gh release delete %s --yes, then re-run."
+                  % (tag, len(names), tag)
+              )
+          print("published")
+          PY
+          )
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "Release $tag is already published with SHA256SUMS; this run publishes nothing."
 
       - name: Publish the GitHub Release
-        if: steps.release_state.outputs.exists != 'true'
+        # Draft first, then undraft only after the asset count matches dist/.
+        # A failure leaves a draft, never a public release with missing files.
+        # An unsigned build carries its provenance marker in the release body
+        # from the moment the draft is created (the API pre-pends `body` to the
+        # generated notes), so clearing `draft` never creates a public release
+        # that is missing the marker.
+        if: steps.release_state.outputs.state == 'absent'
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ needs.build.outputs.signed }}
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes dist/*
+          shopt -s nullglob
+          assets=(dist/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::dist/ is empty; refusing to publish ${GITHUB_REF_NAME} with no assets"
+            exit 1
+          fi
+          notes=()
+          if [ "$SIGNED" != "true" ]; then
+            printf '%s\n' "UNSIGNED — built without DAYTHREAD_SIGNING_KEY; cryptographic provenance (attestation) is not available for this release." > release-notes.md
+            notes=(--notes-file release-notes.md)
+          fi
+          gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --generate-notes "${notes[@]}" "${assets[@]}"
+          release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" --jq .id)
+          expected=$(find dist -maxdepth 1 -type f | wc -l)
+          actual=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets" --jq length)
+          if [ "$actual" -ne "$expected" ]; then
+            echo "::error::draft release ${GITHUB_REF_NAME} has $actual assets, expected $expected from dist/; it stays a draft. Recover with: gh release delete ${GITHUB_REF_NAME} --yes, then re-run."
+            exit 1
+          fi
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=false
+          echo "Published ${GITHUB_REF_NAME} as release ${release_id} with ${actual} assets."
