@@ -7,6 +7,7 @@ import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from daythread import budgets, memory, runtime
 from daythread.db import connect, init_db, set_setting
@@ -207,6 +208,45 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertIn(("step.skipped", "s3"), kinds)
         self.assertEqual(run["checkpoint"]["running"], {})
         self.assertEqual(run["checkpoint"]["completed"], ["s1", "s2"])
+
+    def test_a_charge_failure_on_the_parallel_path_fails_the_run(self):
+        set_setting(self.conn, "runtime.max_parallel", "2")
+        with mock.patch.object(
+            budgets, "charge_step", side_effect=RuntimeError("ledger boom")
+        ):
+            run = self.run_plan(
+                [
+                    {"id": "s1", "tool": "test.sleep", "args": {"seconds": 0.02}},
+                    {"id": "s2", "tool": "test.sleep", "args": {"seconds": 0.02}},
+                ]
+            )
+        # Uncaught on this path, the ledger error escaped ``approve()`` and the
+        # run stayed "running" with its lease held: the same #281 defect, one
+        # execution path over.  A successful step whose charge could not be
+        # booked ends the run terminal instead.
+        self.assertEqual(run["state"], "failed")
+        self.assertEqual(
+            run["error"], "budget_charge_failed: RuntimeError: ledger boom"
+        )
+        row = runtime.get_run(self.conn, run["id"])
+        self.assertEqual(row["state"], "failed")
+        self.assertIsNone(row["lease_owner"])
+        # The failing charge must not abort the commit loop behind it: both
+        # steps ran, so both canonical commits are in the chain.
+        kinds = [(step["kind"], step["payload"].get("step_id")) for step in run["steps"]]
+        self.assertIn(("step.succeeded", "s1"), kinds)
+        self.assertIn(("step.succeeded", "s2"), kinds)
+        self.assertEqual(run["checkpoint"]["running"], {})
+        self.assertEqual(len(run["checkpoint"]["completed"]), 2)
+        # And the lost charge is recorded once per step, not lost with it.
+        audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit WHERE action = 'budget.charge_failed'"
+        ).fetchone()[0]
+        self.assertEqual(audits, 2)
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.charge_failed'"
+        ).fetchone()
+        self.assertEqual(metric["value"], 2.0)
 
     def test_max_steps_is_enforced_before_launching_a_wave(self):
         set_setting(self.conn, "runtime.max_parallel", "3")
