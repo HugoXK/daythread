@@ -8,7 +8,6 @@ import os
 import platform
 import shutil
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -221,10 +220,13 @@ def wrap_plan(
         raise ValidationError("sandbox profile: expected a SandboxProfile")
     resolved.validate()
     home_path = Path(home).resolve()
+    # ``TMPDIR`` or ``/tmp`` rather than ``tempfile.gettempdir()``: probing for
+    # a writable candidate writes outside the run's home, and the bench guard
+    # (rightly) treats that as a sandbox escape.
     temp_path = (
         Path(step_temp).resolve()
         if step_temp is not None
-        else Path(tempfile.gettempdir()).resolve()
+        else Path(os.environ.get("TMPDIR") or "/tmp").resolve()
     )
     selected = backend(conn)
     name = "none" if selected in ("", "none", "off") else selected
