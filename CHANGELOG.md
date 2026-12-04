@@ -11,6 +11,14 @@
   nothing written, an existing `valid_to` kept, the last open end left open — and
   `docs/API.md` / `docs/CLI.md` now say so.
 
+- A restore of a pre-v24 payload backfills `entities.name_key` (#292): the key is
+  computed exactly as the v24 migration computes it (`normalize_alias` on the
+  canonical name, same fallback for an invisible-only name), inside the restore's
+  own transaction and only for rows that are still NULL, so a later write resolves
+  a restored entity instead of creating a second one. `resolve_alias`'s docstring
+  now names `audit_aliases` as the detector of a stored spelling that is not its
+  own normalized form instead of promising a raise it cannot perform, and
+  `docs/ENTITIES.md` is linked from the README docs list.
 - Retention no longer prunes the connector task row a watermark still compares
   against (#295): a `feishu.tasks` item stores the provider stamp it was listed
   with, `dt maintenance prune` keeps the rows whose stamp equals the
