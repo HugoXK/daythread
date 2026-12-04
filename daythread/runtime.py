@@ -28,6 +28,7 @@ from .errors import (
     LeaseLostError,
     RunConflictError,
     UncertainOutcomeError,
+    ValidationError,
 )
 from .ledger import (
     LedgerProofError,
@@ -38,6 +39,7 @@ from .ledger import (
     get_steps,
     verify_run,
 )
+from .sandbox_profile import SandboxProfile
 from .tools import ToolContext, ToolResult, apply_undo, get_tool
 
 RISK_ORDER = planner.RISK_ORDER
@@ -367,6 +369,13 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
+class _IsolatedRun(NamedTuple):
+    """One isolated execution: its tool result and the plan it ran under."""
+
+    result: ToolResult
+    record: Dict[str, Any]
+
+
 class _TimerFired(TimeoutError):
     """The runtime's own step timer fired, not a tool-raised ``TimeoutError``.
 
@@ -382,7 +391,8 @@ def _run_isolated(
     step: Dict[str, Any],
     timeout: float,
     allow_network: bool = True,
-) -> Optional[ToolResult]:
+    profile: Optional[SandboxProfile] = None,
+) -> Optional[_IsolatedRun]:
     file_db = _db_file(conn)
     if not file_db:
         return None
@@ -404,9 +414,23 @@ def _run_isolated(
         "--idempotency-key",
         step_key,
     ]
-    command = sandbox.wrap(command, conn, Path(home), allow_network=allow_network)
+    try:
+        plan = sandbox.wrap_plan(
+            command,
+            conn,
+            Path(home),
+            profile=profile,
+            allow_network=allow_network,
+        )
+    except ValidationError as exc:
+        # A refusal is evidence too, and it must never look like a start.
+        obs.incr(conn, "sandbox.denials.unsupported")
+        detail = {"backend": sandbox.backend(conn), "tool": step["tool"], "error": str(exc)}
+        obs.audit(conn, "sandbox.unsupported", actor="agent", target=step_key,
+                  detail=obs.redact(detail))
+        raise
     proc = subprocess.Popen(
-        command,
+        list(plan.argv),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -414,6 +438,7 @@ def _run_isolated(
         cwd=str(Path(__file__).resolve().parent.parent),
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
+    obs.incr(conn, "sandbox.starts.{}".format(plan.backend))
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -431,13 +456,14 @@ def _run_isolated(
     if not payload.get("ok"):
         raise RuntimeError(payload.get("error", "isolated tool failed"))
     result = payload.get("result") or {}
-    return ToolResult(
+    tool_result = ToolResult(
         summary=str(result.get("summary", "")),
         undo=result.get("undo"),
         irreversible=bool(result.get("irreversible", False)),
         no_op=bool(result.get("no_op", False)),
         data=result.get("data") or {},
     )
+    return _IsolatedRun(result=tool_result, record=plan.record())
 
 
 def _run_with_timeout(fn, ctx, args, timeout: float):
@@ -2068,6 +2094,7 @@ def _execute_step(
     breaker_key = breakers.key_for(spec.name, step.get("args") or {})
     last_error: Optional[Exception] = None
     for attempt in range(1, max_attempts + 1):
+        sandbox_record: Optional[Dict[str, Any]] = None
         try:
             _, probe_owner = breakers.admit(conn, breaker_key)
         except breakers.BreakerOpenError as exc:
@@ -2152,14 +2179,18 @@ def _execute_step(
                 result = None
                 try:
                     if spec.isolated:
-                        result = _run_isolated(
+                        isolated = _run_isolated(
                             conn,
                             Path(home),
                             run["id"],
                             step,
                             max(timeout, 0.1),
                             allow_network=spec.network,
+                            profile=spec.sandbox_profile,
                         )
+                        if isolated is not None:
+                            result = isolated.result
+                            sandbox_record = isolated.record
                     if result is None:
                         result = _run_with_timeout(
                             spec.handler, ctx, step["args"], max(timeout, 0.1)
@@ -2262,6 +2293,9 @@ def _execute_step(
             "no_op": bool(result.no_op),
             "data": result.data,
         }
+        if sandbox_record is not None:
+            # Only a step that really ran through a plan carries the block.
+            payload["effective_sandbox"] = sandbox_record
         if spec.idempotent:
             if fencing_token is None:
                 conn.execute(

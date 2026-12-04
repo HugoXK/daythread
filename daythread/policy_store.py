@@ -176,6 +176,26 @@ def load_active(conn: sqlite3.Connection) -> Tuple[Optional[int], Tuple[policy.R
     return version, rules
 
 
+def load_document(conn: sqlite3.Connection, version: Optional[int] = None) -> Dict[str, Any]:
+    """The stored bytes of the active (default) or named version.
+
+    Export needs the authored document, and the digest is recomputed so a
+    version number never vouches for bytes rewritten out of band.
+    """
+    target = active_version(conn) if version is None else int(version)
+    if target is None:
+        raise PolicyVersionError("no active policy document to export (legacy settings only)")
+    row = conn.execute(
+        "SELECT document_json, digest FROM policy_versions WHERE version = ?", (target,)
+    ).fetchone()
+    if row is None:
+        raise PolicyVersionError("policy version {} does not exist".format(target))
+    document = json.loads(row["document_json"])
+    if document_digest(document) != row["digest"]:
+        raise PolicyVersionError("policy version {} does not match its stored digest".format(target))
+    return {"version": target, "digest": row["digest"], "document": document}
+
+
 def _next_version(conn: sqlite3.Connection) -> int:
     row = conn.execute("SELECT MAX(version) FROM policy_versions").fetchone()
     highest = row[0] if row is not None and row[0] is not None else 0
