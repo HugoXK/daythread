@@ -1086,8 +1086,12 @@ def _offline_window(
     if body is not None:
         return (body["start_seq"], body["end_seq"])
     if isinstance(anchor, dict):
-        entry = anchor_entry(
-            anchor, proof.get("checkpoint_id"), proof.get("root_hash")
+        checkpoint_id = proof.get("checkpoint_id")
+        root_hash = proof.get("root_hash")
+        entry = (
+            anchor_entry(anchor, checkpoint_id, root_hash)
+            if isinstance(checkpoint_id, str) and isinstance(root_hash, str)
+            else None
         )
         if isinstance(entry, dict):
             start = entry.get("start_seq")
