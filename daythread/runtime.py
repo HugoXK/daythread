@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 from uuid import uuid4
 
-from . import breakers, budgets, consent, obs, planner, policy, policy_store, sandbox
+from . import breakers, budgets, consent, obs, planner, policy, policy_store, recordings, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .determinism import Clock, IdSource, uninjected_sources
 from .errors import (
@@ -2296,6 +2296,21 @@ def _execute_step(
         if sandbox_record is not None:
             # Only a step that really ran through a plan carries the block.
             payload["effective_sandbox"] = sandbox_record
+        # Record the adapter response before the step is declared executed, so
+        # replay reads evidence instead of repeating a cross-boundary call.
+        # Losing that evidence must not abort the step: the marker travels with
+        # the executed row and replay reports a missing recording for it.
+        recording_error = recordings.record_step(
+            conn,
+            run["id"],
+            step["id"],
+            step["tool"],
+            spec.risk,
+            step.get("args") or {},
+            result.data,
+        )
+        if recording_error is not None:
+            payload["recording_error"] = recording_error
         if spec.idempotent:
             if fencing_token is None:
                 conn.execute(

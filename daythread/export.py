@@ -10,7 +10,9 @@ from .db import json_load, row_to_dict
 
 
 def export_json(
-    conn: sqlite3.Connection, include_sensitive: bool = False
+    conn: sqlite3.Connection,
+    include_sensitive: bool = False,
+    include_recordings: bool = False,
 ) -> Dict[str, Any]:
     facts = []
     where = "" if include_sensitive else " WHERE sensitivity NOT IN ('secret', 'health')"
@@ -31,13 +33,41 @@ def export_json(
         item = row_to_dict(row)
         item["args"] = json_load(item["args"])
         runs.append(item)
-    return {
+    document = {
         "schema_version": "1",
         "facts": facts,
         "tasks": tasks,
         "calendar_events": events,
         "runs": runs,
     }
+    if include_recordings:
+        # Replay evidence travels only on an explicit request: a recording
+        # describes what an external adapter returned to one device, so it is
+        # not part of the default export surface (#247).
+        entries = []
+        for row in conn.execute(
+            "SELECT * FROM run_recordings ORDER BY run_id, step_id, adapter"
+        ).fetchall():
+            try:
+                response = json.loads(row["response_json"])
+                corrupt = False
+            except (TypeError, ValueError):
+                # Same shape as ``get_recording``: a row whose JSON no longer
+                # parses exports as ``corrupt`` instead of a bare string (#247).
+                response, corrupt = None, True
+            entries.append(
+                {
+                    "run_id": row["run_id"],
+                    "step_id": row["step_id"],
+                    "adapter": row["adapter"],
+                    "request_hash": row["request_hash"],
+                    "response": response,
+                    "corrupt": corrupt,
+                    "created_at": row["created_at"],
+                }
+            )
+        document["run_recordings"] = entries
+    return document
 
 
 def export_markdown(

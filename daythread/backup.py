@@ -39,6 +39,10 @@ TABLES = (
     "events",
     "runs",
     "run_steps",
+    # Replay evidence belongs to the device that wrote it, but a backup is the
+    # same device's restore point: leaving it out would make every restored run
+    # report ``missing_recording`` (#247 review).
+    "run_recordings",
     "briefings",
     "notifications",
     "scheduler_runs",

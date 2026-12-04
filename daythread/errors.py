@@ -45,6 +45,7 @@ _TAXONOMY = {
     "bench_error": (500, "internal", False, "Fix the failing bench scenario; `dt bench --json` names the case.", "Bench failed"),
     "ledger_corrupt": (500, "internal", False, "Restore the ledger from `dt db backup`; a corrupted step cannot be replayed.", "Ledger corrupt"),
     "egress_denied": (403, "policy", False, "Add the host to the network policy with `dt net allow <host>` if it is intended.", "Egress denied"),
+    "recording_error": (500, "internal", False, "Inspect the run step named in the detail; the response could not be redacted or stored, so replay reports a missing recording instead of using it.", "Recording failed"),
     "token_permission": (500, "internal", False, "Fix the token file mode or path named in the detail, then restart the API.", "Token permission"),
     "crypto_unavailable": (501, "usage", False, "Install the optional dependency: pip install 'daythread[crypto]'.", "Encryption unavailable"),
     "breaker_open": (503, "network", True, "Wait for the probe window or `dt breaker reset <key>` after the upstream recovers.", "Circuit breaker open"),
@@ -315,6 +316,12 @@ class LedgerCorruptError(DaythreadError):
     """A ledger row cannot be read back as the shape it was written in."""
 
     code = "ledger_corrupt"
+
+
+class RecordingError(DaythreadError):
+    """An external response could not be redacted, bounded, or stored."""
+
+    code = "recording_error"
 
 
 class EgressDenied(DaythreadError):
