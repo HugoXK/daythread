@@ -191,8 +191,8 @@ def restore_payload(
     # and a data migration will not re-run on a database that is already past
     # it, so ``entities.name_key`` (v24) would stay NULL after restoring a
     # pre-v24 payload and the write-time resolver could never match those rows.
-    # This fills the key in for the rows the restore just wrote, and only for
-    # rows that are still NULL, so it is idempotent.
+    # The backfill keys any ``entities`` row that is still NULL -- the rows this
+    # restore wrote and any an earlier restore left behind -- so it is idempotent.
     _backfill_entity_name_keys(conn)
     conn.commit()
     obs.audit(conn, "backup.restored", actor="user", target=data.get("created_at"), detail=counts)

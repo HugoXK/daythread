@@ -52,7 +52,8 @@ those rows, `dt doctor` reports what it found, and the fix is to write through
 only the columns that payload carries, so a backup taken before v24 restores
 `entities` rows without `name_key`. A data migration cannot repair that after
 the fact — it only runs while the schema is below its version — so the restore
-path itself backfills the key for the rows it wrote, using the same
+path itself backfills the key for every `entities` row that is still NULL — the
+rows it wrote, and any row an earlier restore left behind — using the same
 normalization as the migration. Rows that already carry a key are untouched, so
 a restore into an upgraded database (or a second restore) is idempotent.
 
