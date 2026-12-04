@@ -393,8 +393,15 @@ a cluster resolved a second time keeps the earlier decision under
 printed on its own diff line in the text output (`taint untrusted`) and appears
 as a `taint` cell in `/ui/conflicts` and as a JSON field, and
 `archive-stale` never archives a row that belongs to an open conflict — the
-cluster stays reviewable instead of disappearing. `time_range` fills only a
-`valid_to` that is empty; an end that is already set is left alone.
+cluster stays reviewable instead of disappearing. `time_range` takes no
+boundaries from the caller: it orders the variants by their stored `valid_from`
+(the writer's clock, whole seconds), fills only a `valid_to` that is empty, and
+leaves an end that is already set alone; the last variant's open end stays open.
+Every member needs a readable `valid_from` and the starts must be distinct — a tie
+is refused as `validation_error` (the API answers HTTP 400 with
+`time_range requires distinct valid_from timestamps`) instead of being ordered
+arbitrarily, and nothing is written. The recorded resolution states `order` and
+the `boundaries` it applied.
 Imported Markdown is `untrusted` by default (pass `--trusted` to mark a vault
 trusted); re-import skips identical evidence and appends new evidence instead
 of creating a duplicate fact, keeps a deleted or superseded row dead rather

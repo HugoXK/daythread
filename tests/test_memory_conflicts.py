@@ -244,6 +244,71 @@ class MemoryConflictTest(unittest.TestCase):
         self.assertIsNone(memory.get_fact(self.conn, second["id"])["valid_to"])
         self.assertEqual(memory.list_conflict_clusters(self.conn), [])
 
+    def test_time_range_reports_the_boundaries_it_used(self):
+        # The contract is "implicit boundaries are the stored valid_from order",
+        # so the answer has to say which boundaries it applied; a caller cannot
+        # otherwise tell a split from a coincidence of write order.
+        first = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "timezone",
+            "Asia/Shanghai",
+            valid_from="2026-01-01T00:00:00+00:00",
+        )
+        second = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "timezone",
+            "Europe/Berlin",
+            valid_from="2026-02-01T00:00:00+00:00",
+        )
+        cluster = memory.list_conflict_clusters(self.conn)[0]
+        resolved = memory.resolve_conflict(self.conn, cluster["id"], "time_range")
+        resolution = resolved["resolution"]
+        self.assertEqual(resolution["order"], [first["id"], second["id"]])
+        self.assertEqual(
+            resolution["boundaries"],
+            {
+                first["id"]: {
+                    "from": "2026-01-01T00:00:00+00:00",
+                    "to": "2026-02-01T00:00:00+00:00",
+                },
+                second["id"]: {
+                    "from": "2026-02-01T00:00:00+00:00",
+                    "to": None,
+                },
+            },
+        )
+
+    def test_time_range_refuses_a_tie_and_leaves_the_cluster_open(self):
+        # Two variants that start at the same instant cannot be split; the
+        # refusal must not half-apply (no valid_to, cluster still open), and the
+        # caller must be able to predict it from the stored rows alone.
+        common = "2026-01-01T00:00:00+00:00"
+        memory.add_fact(
+            self.conn, "person", "maya", "timezone", "Asia/Shanghai", valid_from=common
+        )
+        memory.add_fact(
+            self.conn, "person", "maya", "timezone", "Europe/Berlin", valid_from=common
+        )
+        cluster = memory.list_conflict_clusters(self.conn)[0]
+        with self.assertRaises(ValueError) as caught:
+            memory.resolve_conflict(self.conn, cluster["id"], "time_range")
+        self.assertIn("distinct valid_from", str(caught.exception))
+        self.assertEqual(
+            [item["id"] for item in memory.list_conflict_clusters(self.conn)],
+            [cluster["id"]],
+        )
+        self.assertEqual(
+            [
+                fact["valid_to"]
+                for fact in memory.list_facts(self.conn)
+            ],
+            [None, None],
+        )
+
     def test_time_range_preserves_existing_ends_and_the_last_open_end(self):
         first = memory.add_fact(
             self.conn,
