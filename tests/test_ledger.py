@@ -284,7 +284,7 @@ class CheckpointTest(unittest.TestCase):
         )
 
     def test_migration_v19_creates_the_table(self):
-        self.assertEqual(LATEST_VERSION, 26)
+        self.assertEqual(LATEST_VERSION, 27)
         row = self.conn.execute(
             "SELECT version FROM schema_migrations WHERE version = 19"
         ).fetchone()

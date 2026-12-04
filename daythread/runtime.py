@@ -15,11 +15,12 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 from uuid import uuid4
 
 from . import breakers, budgets, consent, obs, planner, policy, policy_store, sandbox
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
+from .determinism import Clock, IdSource, uninjected_sources
 from .errors import (
     BudgetChargeFailedError,
     BudgetExceededError,
@@ -197,6 +198,39 @@ def _beat(conn: sqlite3.Connection, sql: str, params: tuple) -> sqlite3.Cursor:
     cursor = conn.execute(sql, params)
     conn.commit()
     return cursor
+
+
+def _already_charged(conn: sqlite3.Connection, run_id: str, step_id: str) -> bool:
+    """True when this run/step already has a ``steps`` ledger row.
+
+    A replayed step must be charged once even if the executor that ran it was
+    killed after the charge but before it could advance the checkpoint (#280).
+    """
+    row = conn.execute(
+        "SELECT 1 FROM cost_ledger WHERE run_id = ? AND step_id = ?"
+        " AND dimension = 'steps' LIMIT 1",
+        (run_id, step_id),
+    ).fetchone()
+    return row is not None
+
+
+def _launch_events(conn: sqlite3.Connection, run_id: str) -> int:
+    """How many step launches the ledger already shows for this run (#291).
+
+    A failed step never enters ``completed`` and the checkpoint was written
+    only after a success, so a resumed serial segment used to start counting
+    from zero and relaunch past ``max_steps``.  Every launch starts with an
+    ``attempt == 1`` event; retries within the same launch are attempt 2+ and
+    must not spend the cap twice.
+    """
+    started = {"execution_started", "step.started"}
+    count = 0
+    for event in get_steps(conn, run_id):
+        if event.get("kind") not in started:
+            continue
+        if (event.get("payload") or {}).get("attempt") == 1:
+            count += 1
+    return count
 
 
 def _heartbeat(
@@ -595,6 +629,8 @@ def propose_plan(
     parent_run: Optional[str] = None,
     force_approval: bool = False,
     taint: str = "trusted",
+    id_source: Optional[IdSource] = None,
+    clock: Optional[Clock] = None,
 ) -> Dict[str, Any]:
     normalized = planner.validate(steps)
     if taint not in ("trusted", "untrusted"):
@@ -619,9 +655,13 @@ def propose_plan(
     # Only the explicit override is stored; the rest of the envelope is read
     # live at execution time so `dt budget set` affects the next run.
     run_budget = dict(budget or {})
-    run_id = uuid4().hex
-    now = utc_now()
-    trace_id = obs.new_trace_id()
+    # #284: every id and timestamp this row records comes from a source the
+    # caller can replace; what was not replaced is stored on the run so a later
+    # inspect can say why the ledger is not replayable byte for byte.
+    run_id = (id_source or IdSource()).run_id()
+    trace_id = (id_source or IdSource()).trace_id()
+    now = (clock or Clock()).now()
+    not_replayable = canonical(uninjected_sources(id_source, clock))
     single = len(normalized) == 1
     tool_name = normalized[0]["tool"] if single else "plan"
     args = normalized[0]["args"] if single else {"steps": normalized}
@@ -637,8 +677,9 @@ def propose_plan(
             """
             INSERT INTO runs(
                 id, intent, tool, args, state, risk, decision, created_at, updated_at,
-                plan, budget, checkpoint, trace_id, idempotency_key, parent_run, taint
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                plan, budget, checkpoint, trace_id, idempotency_key, parent_run, taint,
+                not_replayable
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -657,6 +698,7 @@ def propose_plan(
                 idempotency_key,
                 parent_run,
                 taint,
+                not_replayable,
             ),
         )
         conn.commit()
@@ -876,7 +918,11 @@ def execute_run(
     home: Path,
     run_id: str,
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
+    clock: Optional[Clock] = None,
 ) -> Dict[str, Any]:
+    # #284: step timing reads this clock instead of the wall clock directly, so
+    # an injected clock makes the recorded step timestamps reproducible.
+    clock = clock or Clock()
     run = get_run(conn, run_id)
     if run["state"] not in ("approved", "running"):
         raise ValueError("run {} is {}, not executable".format(run_id, run["state"]))
@@ -927,10 +973,16 @@ def execute_run(
                 keeper,
                 parallel,
                 _failure_policy(conn),
+                clock,
             )
             if failure is not None:
                 return failure
         else:
+            launches = int(checkpoint.get("launches") or 0)
+            if not launches:
+                # A checkpoint written before this counter existed: rebuild it
+                # from the launches the ledger already holds.
+                launches = _launch_events(conn, run_id)
             for step in steps:
                 if keeper is not None:
                     keeper.check()
@@ -943,7 +995,7 @@ def execute_run(
                         "dependency not satisfied for {}".format(step["id"]),
                         fencing_token=fencing_token,
                     )
-                if len(completed) >= int(budget["max_steps"]):
+                if launches >= int(budget["max_steps"]):
                     return _fail_run(
                         conn,
                         run_id,
@@ -978,6 +1030,13 @@ def execute_run(
                     )
                     _release_lease(conn, run_id, fencing_token)
                     return get_run(conn, run_id)
+                # Count the launch before it happens: a crash mid-step must
+                # not hand the next resume a free launch (#291).
+                launches += 1
+                checkpoint["launches"] = launches
+                _update_checkpoint(
+                    conn, run_id, checkpoint, fencing_token=fencing_token
+                )
                 started = time.monotonic()
                 charged = True
                 # Which outcome already stands, so the guarded charge below knows
@@ -986,9 +1045,9 @@ def execute_run(
                 # result, ``step_raised`` means an exception is propagating.
                 step_failed = False
                 step_raised = False
-                bytes_out: Optional[float] = None
+                charge = _StepCharge()
                 try:
-                    bytes_out = _execute_step(
+                    charge = _execute_step(
                         conn,
                         home,
                         run,
@@ -1052,10 +1111,20 @@ def execute_run(
                     # documentation promised it was counted.
                     if charged:
                         try:
-                            budgets.charge_step(
-                                conn, run, step, time.monotonic() - started,
-                                egress_bytes=bytes_out,
-                            )
+                            if not (
+                                charge.replayed
+                                and _already_charged(conn, run["id"], step["id"])
+                            ):
+                                budgets.charge_step(
+                                    conn,
+                                    run,
+                                    step,
+                                    charge.seconds
+                                    if charge.seconds is not None
+                                    else max(time.monotonic() - started, 0.0),
+                                    egress_bytes=charge.egress_bytes,
+                                    seconds_estimated=charge.estimated,
+                                )
                         except Exception as charge_exc:  # noqa: BLE001
                             # The ledger write must never replace the step's own
                             # outcome (#281): a failed step keeps its error and a
@@ -1139,6 +1208,24 @@ def execute_run(
 
 
 
+class _StepCharge(NamedTuple):
+    """What one step execution measured, so the caller charges it once.
+
+    ``seconds`` is the wall clock of the attempt that actually did the work,
+    read back from the idempotency payload when another executor already ran
+    it (#280). ``estimated`` says the duration was not recorded - a done row
+    written by a binary that did not measure it - so the charge is marked as
+    an estimate rather than passed off as a measurement. ``replayed`` says the
+    step was not executed here, only read back, which is what makes a second
+    charge on the same done row a double charge.
+    """
+
+    egress_bytes: Optional[float] = None
+    seconds: Optional[float] = None
+    estimated: bool = False
+    replayed: bool = False
+
+
 MAX_PARALLEL_CAP = 8
 FAILURE_POLICIES = ("fail_fast", "continue")
 
@@ -1208,6 +1295,56 @@ def _canonical_commit_order(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return [by_id[step_id] for step_id in placed]
 
 
+def _step_usage_max(
+    conn: sqlite3.Connection, run_id: str, dimension: str
+) -> float:
+    """The largest amount one step of this run has charged that dimension."""
+    row = conn.execute(
+        "SELECT MAX(total) FROM ("
+        " SELECT step_id, SUM(amount) AS total FROM cost_ledger"
+        " WHERE run_id = ? AND dimension = ? GROUP BY step_id"
+        ")",
+        (run_id, dimension),
+    ).fetchone()
+    return float(row[0] or 0.0)
+
+
+def _launch_width(
+    conn: sqlite3.Connection,
+    run: Dict[str, Any],
+    budget: Dict[str, Any],
+    max_parallel: int,
+) -> int:
+    """How many steps one wave may launch while token spend is unmeasured (#290).
+
+    ``tokens`` and ``cost_usd`` are charged by the model gateway while the step
+    runs, after the launch decision, so a whole wave can be launched before any
+    of those charges exists.  The largest per-step charge this run has already
+    recorded is the only per-step expectation available; while there is none, a
+    run that sets its own ``max_tokens``/``max_cost_usd`` launches one step at a
+    time so the first measurement exists before a second unknown step shares
+    the cap.  Once measured, the width is the remaining headroom divided by that
+    per-step charge, and never below one: a serial run would start one step, so
+    a parallel wave must not refuse the one step serial allows.
+    """
+    override = run.get("budget") or {}
+    tightened = any(name in override for name in ("max_tokens", "max_cost_usd"))
+    used = budgets.used(conn, run_id=str(run["id"]))
+    widths = []
+    for dimension, limit in (("tokens", "max_tokens"), ("cost_usd", "max_cost_usd")):
+        cap = budget.get(limit)
+        if cap is None:
+            continue
+        observed = _step_usage_max(conn, str(run["id"]), dimension)
+        if observed <= 0:
+            continue
+        remaining = float(cap) - float(used.get(dimension, 0.0))
+        widths.append(max(1, int(remaining // observed)))
+    if not widths:
+        return 1 if tightened else max_parallel
+    return max(1, min([max_parallel] + widths))
+
+
 def _execute_parallel(
     conn: sqlite3.Connection,
     home: Path,
@@ -1223,6 +1360,7 @@ def _execute_parallel(
     keeper: Optional["_LeaseKeeper"],
     max_parallel: int,
     failure_policy: str,
+    clock: Optional[Clock] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run ready-set steps concurrently and commit the ledger in canonical order.
 
@@ -1284,6 +1422,7 @@ def _execute_parallel(
     # step already finished, so the run is failed once the drain is done instead
     # of aborted mid-commit: raising here would drop the remaining canonical
     # commits and leave the run "running" with its lease held.
+    clock = clock or Clock()
     charge_failure: Optional[BaseException] = None
     charge_failed_step = False
 
@@ -1291,12 +1430,12 @@ def _execute_parallel(
         worker_conn = factory()
         try:
             with capture_appends() as events:
-                started_at = utc_now()
+                started_at = clock.now()
                 started = time.monotonic()
                 error: Optional[BaseException] = None
-                bytes_out: Optional[float] = None
+                charge = _StepCharge()
                 try:
-                    bytes_out = _execute_step(
+                    charge = _execute_step(
                         worker_conn,
                         home,
                         run,
@@ -1309,7 +1448,7 @@ def _execute_parallel(
                 except BaseException as exc:  # noqa: BLE001 - decision lives here
                     error = exc
                 ended = time.monotonic()
-                ended_at = utc_now()
+                ended_at = clock.now()
         finally:
             worker_conn.close()
         return {
@@ -1319,7 +1458,7 @@ def _execute_parallel(
             "ended": ended,
             "started_at": started_at,
             "ended_at": ended_at,
-            "bytes_out": bytes_out,
+            "charge": charge,
         }
 
     def replay(step: Dict[str, Any], outcome: Dict[str, Any]) -> None:
@@ -1338,10 +1477,20 @@ def _execute_parallel(
                 conn, run_id, event["kind"], payload, fencing_token=fencing_token
             )
             commit_seq += 1
+        charge = outcome.get("charge") or _StepCharge()
         try:
-            budgets.charge_step(
-                conn, run, step, max(outcome["ended"] - outcome["started"], 0.0),
-                egress_bytes=outcome.get("bytes_out"),
+            if not (
+                charge.replayed and _already_charged(conn, run["id"], step["id"])
+            ):
+                budgets.charge_step(
+                conn,
+                run,
+                step,
+                charge.seconds
+                if charge.seconds is not None
+                else max(outcome["ended"] - outcome["started"], 0.0),
+                egress_bytes=charge.egress_bytes,
+                seconds_estimated=charge.estimated,
             )
         except Exception as charge_exc:  # noqa: BLE001 - recorded, never raised
             # The parallel path charges on the owning connection, after the step
@@ -1513,7 +1662,8 @@ def _execute_parallel(
                 and not charge_failed_step
             ):
                 wave_started = False
-                while len(running) < max_parallel:
+                width = _launch_width(conn, run, budget, max_parallel)
+                while len(running) < width:
                     ready = [
                         step
                         for step in schedule
@@ -1533,7 +1683,7 @@ def _execute_parallel(
                         wave_started = True
                     pending.discard(step["id"])
                     launched.add(step["id"])
-                    scheduled_at[step["id"]] = utc_now()
+                    scheduled_at[step["id"]] = clock.now()
                     groups[step["id"]] = wave
                     running_ids.add(step["id"])
                     checkpoint["running"] = {
@@ -1598,8 +1748,8 @@ def _execute_parallel(
                         "error": exc,
                         "started": time.monotonic(),
                         "ended": time.monotonic(),
-                        "started_at": utc_now(),
-                        "ended_at": utc_now(),
+                        "started_at": clock.now(),
+                        "ended_at": clock.now(),
                     }
                 if isinstance(outcome["error"], LeaseLostError):
                     # Another owner holds the run: do not touch its ledger.
@@ -1829,8 +1979,12 @@ def _execute_step(
     budget: Dict[str, Any],
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     fencing_token: Optional[int] = None,
-) -> Optional[float]:
-    """Run one step and return the bytes it reported sending, if any."""
+) -> _StepCharge:
+    """Run one step and return what it measured, so the caller charges it once.
+
+    The charge carries the egress the tool reported, the wall clock of the
+    attempt that did the work, and whether that duration is an estimate (#280).
+    """
     spec = get_tool(step["tool"])
     # The seconds dimension is bounded during the step, not only before the
     # next one: cap the step's own timeout at what is left in the tightest
@@ -1862,8 +2016,23 @@ def _execute_step(
             },
             fencing_token=fencing_token,
         )
-        return _measured_egress(
-            (replayed or {}).get("data") if isinstance(replayed, dict) else None
+        measured: Optional[float] = None
+        if isinstance(replayed, dict):
+            stored = replayed.get("duration_seconds")
+            if stored is not None:
+                try:
+                    measured = max(float(stored), 0.0)
+                except (TypeError, ValueError):
+                    measured = None
+        # A done row without a measured duration is booked as an estimate: a
+        # silent 0 would make a real step look free (#280).
+        return _StepCharge(
+            egress_bytes=_measured_egress(
+                (replayed or {}).get("data") if isinstance(replayed, dict) else None
+            ),
+            seconds=measured,
+            estimated=measured is None,
+            replayed=True,
         )
     if existing and not spec.idempotent and existing["status"] in ("started", "failed"):
         raise UncertainOutcomeError(
@@ -2078,11 +2247,16 @@ def _execute_step(
                     )
             raise
 
+        measured_seconds = max(time.monotonic() - attempt_started, 0.0)
         payload = {
             "step_id": step["id"],
             "tool": step["tool"],
             "attempt": attempt,
             "summary": result.summary,
+            # Canonical, fenced evidence of how long the step really took.
+            # A resume that hits this done row charges this figure instead of
+            # the ~0 s it spends reading it (#280).
+            "duration_seconds": round(measured_seconds, 6),
             "undo": result.undo,
             "irreversible": result.irreversible,
             "no_op": bool(result.no_op),
@@ -2146,10 +2320,13 @@ def _execute_step(
         )
         obs.incr(conn, "steps.succeeded")
         breakers.record_success(conn, breaker_key, owner=probe_owner)
-        return _measured_egress(result.data)
+        return _StepCharge(
+            egress_bytes=_measured_egress(result.data),
+            seconds=measured_seconds,
+        )
     if last_error:
         raise last_error
-    return None
+    return _StepCharge()
 
 
 def _uncertain_non_idempotent_steps(
