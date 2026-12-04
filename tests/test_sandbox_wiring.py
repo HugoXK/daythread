@@ -338,14 +338,11 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIsNone(sandbox.enforceability(hosts, "none"))
 
     def test_a_file_surface_narrower_than_home_is_refused_by_name(self):
-        """Only the backend that still hands over the whole home refuses.
+        """Only ``bwrap`` still refuses; ``docker`` and ``sandbox-exec`` enforce.
 
-        ``bwrap`` binds the run home read-write and the package tree read-only,
-        so a declared no-write, a subdirectory grant or any read root would be
-        widened instead of enforced; it refuses by name with the same string
-        ``enforceability`` prints. ``sandbox-exec`` (deny-default policy over
-        ``fs_read``/``fs_write``) and ``docker`` (per-profile mounts) enforce
-        those declarations instead, which is what ``#300`` changed.
+        ``bwrap`` binds the whole run home read-write, so a narrower declaration
+        would be widened; it refuses by name. ``#300`` moved the other two onto
+        per-profile mounts and a deny-default policy, so they apply it instead.
         """
         reads = str(self.home / "notes")
         write = str(self.home / "out")

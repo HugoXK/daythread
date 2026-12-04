@@ -247,6 +247,12 @@ def resolve_paths(
     return tuple(resolved)
 
 
+def _fold_nested(paths: Sequence[Path]) -> List[Path]:
+    """Drop a grant already inside another (``$TMP`` under ``$HOME``)."""
+    return [path for path in paths
+            if not any(other != path and other in path.parents for other in paths)]
+
+
 def _resolve_path(entry: str, home: Path, temp: Path) -> Path:
     for token, root in (("$HOME", home), ("$TMP", temp)):
         if entry == token:
@@ -423,7 +429,8 @@ def seatbelt_profile(
             "run is refused rather than run unbounded".format(", ".join(limits))
         )
     reads = list(resolve_paths(profile.fs_read, home, step_temp, "fs_read"))
-    writes = list(resolve_paths(profile.fs_write, home, step_temp, "fs_write"))
+    writes = _fold_nested(
+        list(resolve_paths(profile.fs_write, home, step_temp, "fs_write")))
     lines = [
         "(version 1)",
         "(deny default)",
@@ -432,7 +439,9 @@ def seatbelt_profile(
         "(allow file-read*",
     ]
     seen: List[str] = []
-    for path in list(system_read_paths()) + [str(item) for item in reads]:
+    # A write grant is readable too: Docker mounts these roots read-write and
+    # landlock grants ``_FS_READ``, and the child opens its own ``--db`` here.
+    for path in list(system_read_paths()) + [str(item) for item in reads + writes]:
         if path not in seen:
             seen.append(path)
             lines.append("  (subpath {})".format(json.dumps(path)))
@@ -490,9 +499,7 @@ def docker_args(
             "sandbox.docker_network=host would share the host network stack; "
             "the run is refused"
         )
-    # The declarations are real flags here: this is the slice that applies
-    # them (``--memory``/``--pids-limit``/``-e NAME``); a CPU-time cap was
-    # already refused above, so nothing is dropped.
+    # The declarations are real flags here; a CPU cap was refused above.
     args: List[str] = ["run", "--rm"]
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         args += ["--user", "{}:{}".format(os.getuid(), os.getgid())]
@@ -509,18 +516,13 @@ def docker_args(
     ]
     for path in resolve_paths(profile.fs_read, home, temp, "fs_read"):
         args += ["-v", "{}:{}:ro".format(path, path)]
-    writes = [
+    writes = _fold_nested([
         path
         for path in resolve_paths(profile.fs_write, home, temp, "fs_write")
         # Already the read-write tmpfs above; a second mount would shadow it.
         if str(path) != "/tmp"
-    ]
+    ])
     for path in writes:
-        # A grant nested inside another one is the same read-write bind twice
-        # (``$TMP`` lives under the default ``$HOME`` grant); mount the widest
-        # one only, so the argv says once what the profile grants once.
-        if any(other != path and other in path.parents for other in writes):
-            continue
         args += ["-v", "{}:{}".format(path, path)]
     args += [
         "-v",

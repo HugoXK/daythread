@@ -58,6 +58,25 @@ class GeneratorTest(unittest.TestCase):
     def _docker(self, profile, **kwargs):
         return sandbox.docker_args(profile, self.home, self.root, **kwargs)
 
+    @staticmethod
+    def _block(policy, header):
+        """The lines inside one ``(allow …`` block, so read and write differ."""
+        lines, started = [], False
+        for line in policy.splitlines():
+            stripped = line.strip()
+            if stripped == header:
+                started = True
+            elif started and stripped == ")":
+                break
+            elif started:
+                lines.append(stripped)
+        return lines
+
+    @staticmethod
+    def _paths(lines):
+        return [json.loads(line[len("(subpath "):-1]) for line in lines
+                           if line.startswith("(subpath ")]
+
     def test_seatbelt_denies_by_default_and_rewrites_to_deny_default(self):
         policy = self._policy(profile_undeclared())
         self.assertTrue(policy.startswith(
@@ -69,15 +88,7 @@ class GeneratorTest(unittest.TestCase):
 
     def test_seatbelt_write_block_is_exact(self):
         policy = self._policy(profile_paths())
-        lines, started = [], False
-        for line in policy.splitlines():
-            stripped = line.strip()
-            if stripped == "(allow file-write*":
-                started = True
-            elif started and stripped == ")":
-                break
-            elif started:
-                lines.append(stripped)
+        lines = self._block(policy, "(allow file-write*")
         self.assertEqual(lines, [
             "(subpath {})".format(json.dumps(str(self.home / "write"))),
             '(literal "/dev/null")',
@@ -96,13 +107,38 @@ class GeneratorTest(unittest.TestCase):
 
     def test_seatbelt_reads_are_system_allowlist_plus_fs_read(self):
         policy = self._policy(profile_paths())
-        reads = [line.strip() for line in policy.splitlines()
-                 if line.strip().startswith("(subpath")]
-        self.assertIn('(subpath "/usr/lib")', reads)
-        self.assertIn('(subpath {})'.format(json.dumps(str(self.root))), reads)
-        self.assertIn('(subpath {})'.format(json.dumps(str(self.home / "read"))), reads)
-        # Reads are additive, not "the whole home": the declaration is the grant.
-        self.assertNotIn('(subpath {})'.format(json.dumps(str(self.home))), reads)
+        reads = self._paths(self._block(policy, "(allow file-read*"))
+        self.assertIn("/usr/lib", reads)
+        self.assertIn(str(self.root), reads)
+        self.assertIn(str(self.home / "read"), reads)
+        # A write grant is also readable (see below), and reads stay additive:
+        # neither block widens to the whole home for a narrower declaration.
+        self.assertIn(str(self.home / "write"), reads)
+        self.assertNotIn(str(self.home), reads)
+        self.assertNotIn(str(self.home), self._paths(
+            self._block(policy, "(allow file-write*")))
+
+    def test_seatbelt_read_block_covers_the_run_database(self):
+        """A write grant is readable, so the child can open its own ``--db``.
+
+        ``_run_isolated`` passes ``--db $HOME/daythread.db`` and the child opens
+        it before any tool work; ``file-write*`` alone does not grant the read.
+        """
+        policy = self._policy(SandboxProfile())
+        reads = self._paths(self._block(policy, "(allow file-read*"))
+        db = self.home / "daythread.db"
+        self.assertTrue(
+            any(Path(path) == db or Path(path) in db.parents for path in reads),
+            "no file-read* subpath covers {}".format(db),
+        )
+        # ``$TMP`` (the step directory) lives under ``$HOME``, so the folded
+        # grant is stated once as the parent and not repeated.
+        self.assertEqual(self._block(policy, "(allow file-write*"), [
+            "(subpath {})".format(json.dumps(str(self.home))),
+            '(literal "/dev/null")',
+            '(literal "/dev/stdout")',
+            '(literal "/dev/stderr")',
+        ])
 
     def test_seatbelt_limits_fail_closed(self):
         with self.assertRaises(SandboxUnsupported) as caught:

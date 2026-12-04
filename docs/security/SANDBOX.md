@@ -53,7 +53,7 @@ profile can narrow it, never widen it.
 | `allow_network` (from `spec.network`) | `profile.network_hosts` | result |
 |---|---|---|
 | `False` | any | **deny** — the legacy floor wins; no refusal, the declaration is simply unused |
-| `True` | undeclared (`null`/absent) | **today's command, byte for byte**: Docker `--network {sandbox.docker_network or bridge}`, no network rule under seatbelt, no landlock network filter |
+| `True` | undeclared (`null`/absent) | **today's command**: Docker `--network {sandbox.docker_network or bridge}`, seatbelt re-allows `network-outbound` under its `(deny default)` base, no landlock network filter |
 | `True` | `[]` declared | **no egress**: Docker `--network none`, seatbelt keeps `(deny default)` without `network-outbound`, landlock network ruleset with no allowed port |
 | `True` | non-empty declared | **refused before spawn** (`sandbox_unsupported`): no backend here can pin a destination, and bridge/broad egress would widen the declaration |
 
@@ -97,6 +97,10 @@ system read allowlist ∪ `fs_read` and over `fs_write`, and Docker mounts
 declared outside `$HOME`/`$TMP` is a `validation_error` on every backend, so a
 mistaken token cannot become a grant.
 
+A bare `fs_write=()` grants no home mount at all on Docker, so a step that
+tries to write fails with the platform's own error instead of a named refusal;
+that is the fail-closed direction, and the grant to add is a declared path.
+
 On Docker, `max_memory_mb` and `max_processes` become `--memory {mb}m` and
 `--pids-limit`, `env_allow` becomes one `-e NAME` per name (never a value, which
 the container reads from the plan's child environment), the step's own temp
@@ -113,8 +117,8 @@ environment.
 |---|---|---|---|---|---|---|
 | `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced** | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
 | `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
-| `docker` | Linux | legacy home mount; a narrowed `fs_*` declaration is refused by name | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
-| `sandbox-exec` | macOS | legacy home-write policy; a narrowed `fs_*` declaration is refused by name | tri-state; `(deny network*)` for a declared no-egress | unsupported — refused | not applied | slice `64c` |
+| `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); the undeclared profile keeps the home mount | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
+| `sandbox-exec` | macOS | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write` | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
 | Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
 
 The Linux `landlock` row is deliberately narrow, and each limit is a refusal
