@@ -198,6 +198,20 @@ class BudgetSecondsDocTest(unittest.TestCase):
         )
 
 
+class BudgetEgressDocTest(unittest.TestCase):
+    def test_the_egress_dimension_is_documented_as_estimated_until_measured(self):
+        """#279 AC4: per-dimension measured vs estimated, and the bytes channel."""
+        text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+        section = text.split("Charges are measured, not claimed by the tool", 1)[1]
+        section = " ".join(section.split("\n## ", 1)[0].split())
+        self.assertIn("`tokens` and `cost_usd` are measured", section)
+        self.assertIn("`egress_bytes` is the value a tool reports", section)
+        self.assertIn('data["bytes_out"]', section)
+        self.assertIn("otherwise the `TOOL_ESTIMATES` figure", section)
+        self.assertIn("recorded as an estimate rather than a measurement", section)
+        self.assertIn("`measured` and `estimated` totals", section)
+
+
 class ChangelogTest(unittest.TestCase):
     def test_unreleased_section_names_the_dt_net_surface(self):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

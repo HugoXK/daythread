@@ -10,6 +10,12 @@
   The pre-step estimate denial is unchanged (one record, empty ledger), and a
   plain step timeout with no cap in play still reads as `TimeoutError` with no
   budget event, so an operator can tell the three cases apart.
+- Egress is measured when a tool can report it (#279): `ToolResult.data["bytes_out"]`
+  is booked against `max_egress_bytes` as a measured amount, and a tool that
+  reports no count still falls back to `TOOL_ESTIMATES` but is now charged as
+  an estimate. Migration v26 adds `cost_ledger.estimated` (existing rows default
+  to measured), and `dt budget show` reports `measured` and `estimated` totals
+  per dimension while caps keep counting both.
 - Linux confinement backend (#64 slice b): `daythread.sandbox_linux` applies
   Landlock filesystem rules and a seccomp deny list to a child before `exec`,
   and reports the effective profile (backend, ABI, resolved paths, ports,

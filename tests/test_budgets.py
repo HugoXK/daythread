@@ -13,7 +13,7 @@ from unittest import mock
 from daythread import budgets, models, runtime
 from daythread.db import connect, get_setting, init_db, set_setting
 from daythread.errors import BudgetExceededError
-from daythread.tools import TOOLS, ToolSpec
+from daythread.tools import TOOLS, ToolResult, ToolSpec
 
 
 def run_cli(argv):
@@ -459,6 +459,117 @@ class BudgetTest(unittest.TestCase):
         # And the supported resume path re-queues it without a state edit.
         resumed = runtime.resume_run(self.conn, self.home, run["id"])
         self.assertEqual(resumed["state"], "completed")
+    # -- measured vs estimated egress (#279) --------------------------------
+
+    def test_a_reported_byte_count_is_booked_not_the_estimate(self):
+        budgets.TOOL_ESTIMATES["test.report_bytes"] = {
+            "tool_calls": 1,
+            "egress_bytes": 0,
+            "seconds": 0.1,
+            "tokens": 0,
+        }
+
+        def report(ctx, args):
+            return ToolResult("sent", data={"bytes_out": 5000})
+
+        TOOLS["test.report_bytes"] = ToolSpec(
+            "test.report_bytes", "write", "reports its bytes", report, "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.report_bytes", None)
+        self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.report_bytes", None)
+        run = self._plan({"id": "s1", "tool": "test.report_bytes", "args": {}})
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "completed", result["error"])
+        rows = self.conn.execute(
+            "SELECT amount, estimated FROM cost_ledger"
+            " WHERE run_id = ? AND dimension = 'egress_bytes'",
+            (run["id"],),
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        # The measurement wins over the table's 0 B, and the row says so.
+        self.assertEqual(rows[0]["amount"], 5000.0)
+        self.assertEqual(rows[0]["estimated"], 0)
+        state = budgets.state(self.conn, run_id=run["id"])
+        self.assertEqual(state["run"]["measured"]["egress_bytes"], 5000.0)
+        self.assertEqual(state["run"]["estimated"]["egress_bytes"], 0.0)
+
+    def test_an_unmeasured_step_is_marked_estimated(self):
+        budgets.TOOL_ESTIMATES["test.no_measure"] = {
+            "tool_calls": 1,
+            "egress_bytes": 1_000_000,
+            "seconds": 0.1,
+            "tokens": 0,
+        }
+
+        def silent(ctx, args):
+            return ToolResult("ok")
+
+        TOOLS["test.no_measure"] = ToolSpec(
+            "test.no_measure", "write", "reports nothing", silent, "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.no_measure", None)
+        self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.no_measure", None)
+        run = self._plan({"id": "s1", "tool": "test.no_measure", "args": {}})
+        result = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(result["state"], "completed", result["error"])
+        row = self.conn.execute(
+            "SELECT amount, estimated FROM cost_ledger"
+            " WHERE run_id = ? AND dimension = 'egress_bytes'",
+            (run["id"],),
+        ).fetchone()
+        self.assertEqual(row["amount"], 1_000_000.0)
+        # A table figure is booked as an estimate, never as a measurement.
+        self.assertEqual(row["estimated"], 1)
+        state = budgets.state(self.conn, run_id=run["id"])
+        self.assertEqual(state["run"]["measured"]["egress_bytes"], 0.0)
+        self.assertEqual(state["run"]["estimated"]["egress_bytes"], 1_000_000.0)
+
+    def test_the_cap_refuses_the_step_that_crosses_it(self):
+        budgets.set_limits(self.conn, "day", {"max_egress_bytes": 50_000_000})
+        budgets.TOOL_ESTIMATES["test.send_30mb"] = {
+            "tool_calls": 1,
+            "egress_bytes": 30_000_000,
+            "seconds": 0.1,
+            "tokens": 0,
+        }
+
+        def send(ctx, args):
+            return ToolResult("sent", data={"bytes_out": 30_000_000})
+
+        TOOLS["test.send_30mb"] = ToolSpec(
+            "test.send_30mb", "write", "sends 30 MB", send, "test",
+        )
+        self.addCleanup(TOOLS.pop, "test.send_30mb", None)
+        self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.send_30mb", None)
+        try:
+            run = self._plan(
+                {"id": "s1", "tool": "test.send_30mb", "args": {}},
+                {"id": "s2", "tool": "test.send_30mb", "args": {}},
+            )
+            result = runtime.approve(self.conn, self.home, run["id"])
+        finally:
+            budgets.set_limits(self.conn, "day", {"max_egress_bytes": None})
+        self.assertEqual(result["state"], "failed")
+        # The first step really sent 30 MB, so the second is refused on the
+        # measured total rather than on the table figure alone.
+        self.assertTrue(
+            result["error"].startswith("budget_exceeded:egress_bytes"), result["error"]
+        )
+        self.assertEqual(budgets.used(self.conn, run_id=run["id"])["egress_bytes"], 30_000_000)
+        audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit WHERE action = 'budget.exceeded'"
+        ).fetchone()[0]
+        self.assertEqual(audits, 1)
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.exceeded.egress_bytes'"
+        ).fetchone()
+        self.assertIsNotNone(metric)
+        self.assertEqual(metric["value"], 1.0)
+        rows = self.conn.execute(
+            "SELECT COUNT(*) FROM cost_ledger WHERE run_id = ? AND dimension = 'egress_bytes'",
+            (run["id"],),
+        ).fetchone()[0]
+        self.assertEqual(rows, 1)
 
     # -- configuration ------------------------------------------------------
 
