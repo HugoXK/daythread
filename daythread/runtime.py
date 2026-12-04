@@ -436,7 +436,9 @@ def _run_isolated(
         text=True,
         start_new_session=True,
         cwd=str(Path(__file__).resolve().parent.parent),
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        # The plan owns the child environment once a backend is selected: base
+        # names plus ``profile.env_allow``, nothing else from this process.
+        env=plan.environment() or {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
     obs.incr(conn, "sandbox.starts.{}".format(plan.backend))
     try:

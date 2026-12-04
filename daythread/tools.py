@@ -93,8 +93,9 @@ class ToolSpec:
     provides_undo: bool = False
     irreversible: bool = False
     irreversible_reason: str = ""
-    # Declared confinement (sandbox v2, #64). Defaults are deny-network and
-    # home/temp-only writes; backends consume this in 64b-64e, not here.
+    # Declared confinement (sandbox v2, #64). The default declares no network
+    # (the legacy ``network`` flag stays in charge) and home/temp-only writes;
+    # ``sandbox.wrap_plan`` turns this into the argv the run path spawns.
     sandbox_profile: SandboxProfile = DEFAULT_PROFILE
 
 

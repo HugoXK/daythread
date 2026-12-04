@@ -21,7 +21,9 @@ class SandboxProfileTest(unittest.TestCase):
 
     def test_default_is_deny_by_default(self):
         profile = SandboxProfile()
-        self.assertEqual(profile.network_hosts, ())
+        # Undeclared, not empty: the legacy ToolSpec.network flag decides, so a
+        # tool that exists today keeps the command it has always produced.
+        self.assertIsNone(profile.network_hosts)
         self.assertEqual(profile.fs_read, ())
         self.assertEqual(profile.fs_write, ("$HOME", "$TMP"))
         self.assertIsNone(profile.max_memory_mb)
@@ -127,7 +129,7 @@ class SandboxProfileTest(unittest.TestCase):
         self.assertEqual(spec.capability, "notes.write")
         self.assertTrue(spec.provides_undo)
         self.assertFalse(spec.isolated)
-        self.assertEqual(spec.sandbox_profile.network_hosts, ())
+        self.assertIsNone(spec.sandbox_profile.network_hosts)
 
 
 if __name__ == "__main__":

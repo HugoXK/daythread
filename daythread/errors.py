@@ -191,6 +191,16 @@ class ValidationError(DaythreadError, ValueError):
     code = "validation_error"
 
 
+class SandboxUnsupported(ValidationError):
+    """A declared capability the selected sandbox backend cannot express.
+
+    Deliberately a :class:`ValidationError`: the run path already treats that
+    as "no child was spawned" and audits it as ``sandbox.unsupported``, and an
+    unenforceable profile is the same refusal one step later — not an internal
+    error, and never a reason to run the step unwrapped.
+    """
+
+
 class NotFoundError(DaythreadError, KeyError):
     code = "not_found"
 

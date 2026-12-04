@@ -5,8 +5,10 @@ network, environment and resource surface they are allowed to use. The profile i
 the declaration; the platform backend enforces it (Landlock/seccomp on Linux,
 seatbelt on macOS, Job Objects on Windows, bwrap as a configured fallback).
 
-Status: **schema and validation only** (slice `64a` of `#64`). Nothing in this
-slice changes how a step runs; the backends consume the profile in `64b`-`64e`.
+Status: **the run path consumes the profile** (slices `64a`-`64e` of `#64`).
+`dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock>` selects
+the backend; the precedence rule below is resolved before a child exists, and a
+declaration the backend cannot express refuses the run.
 
 ## Shape
 
@@ -28,16 +30,34 @@ Every field is optional; a missing field keeps the deny-by-default value.
 |---|---|---|
 | `fs_read` | `[]` | extra read paths; nothing is granted implicitly — a caller that needs an interpreter or stdlib passes that path itself |
 | `fs_write` | `["$HOME", "$TMP"]` | writable paths only; empty list means no writes |
-| `network_hosts` | `[]` | **empty means no egress**, not "any host" |
+| `network_hosts` | `null` | tri-state: **absent/`null` is undeclared** (the tool's legacy `network` flag decides, as it always did); `[]` is a declared **no egress**; a list is a declared allowlist — never "any host" |
 | `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and a caller must pass it to `run_confined(env=...)` — the backend never filters the inherited environment by itself |
 | `max_memory_mb` | `null` | backend default when null |
 | `max_cpu_seconds` | `null` | backend default when null |
 | `max_processes` | `null` | backend default when null |
 
-`$HOME` and `$TMP` are the only path tokens; absolute paths are allowed as-is.
+`$HOME` and `$TMP` are the only path tokens, and a declared path must stay
+under one of them (an absolute path is accepted only inside them): the step's
+temp directory is `$TMP`, everything else is refused before the spawn.
 Relative paths, `~`, `..` and NUL are refused. Host entries must be lowercase
 hostnames or `*.suffix` wildcards; `*` alone, schemes, ports and paths are refused
 because they hide what is actually reached.
+
+## Network precedence
+
+`network_hosts` is tri-state and the tool's legacy `network` flag is a floor: a
+profile can narrow it, never widen it.
+
+| `allow_network` (from `spec.network`) | `profile.network_hosts` | result |
+|---|---|---|
+| `False` | any | **deny** — the legacy floor wins; no refusal, the declaration is simply unused |
+| `True` | undeclared (`null`/absent) | **today's command, byte for byte**: Docker `--network {sandbox.docker_network or bridge}`, no network rule under seatbelt, no landlock network filter |
+| `True` | `[]` declared | **no egress**: Docker `--network none`, seatbelt gains `(deny network*)`, landlock network ruleset with no allowed port |
+| `True` | non-empty declared | **refused before spawn** (`sandbox_unsupported`): no backend here can pin a destination, and bridge/broad egress would widen the declaration |
+
+`DEFAULT_PROFILE` therefore declares nothing, so every tool that exists today
+runs the command it always ran. `network_hosts=[]` is the only spelling that
+means no egress; nothing is inferred.
 
 ## Contract
 
@@ -63,18 +83,20 @@ because they hide what is actually reached.
 | Windows | Job Object limits, AppContainer/restricted token where available | `64d` |
 | Docker | read-only mounts + network policy; never `--privileged`, never the Docker socket | `64e` |
 
-A capability the platform cannot enforce is reported as `unsupported`, not
-silently dropped. This document is updated with the per-platform matrix when
-`64e`/`64f` land.
+Every backend reads the same resolved profile and refuses what it cannot
+express before the spawn. On `sandbox-exec` and `docker` the file surface is
+still the legacy one (home writable, package read-only), which is narrower than
+a declaration, never wider; a path declared outside `$HOME`/`$TMP` is a
+`validation_error` on every backend, so a mistaken token cannot become a grant.
 
 ## Supported dimensions per backend
 
 | backend | platform | fs read/write | network | hosts allowlist | seccomp | status |
 |---|---|---|---|---|---|---|
 | `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced** | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
-| `bwrap` | Linux | enforced by bind mounts | namespace-level | unsupported (falls back to whole-network toggles) | not applied | existing fallback, kept behind the backend setting |
-| `docker` | Linux | read-only mounts | network policy | per-container policy | host-level | slice `64e` |
-| `sandbox-exec` | macOS | enforced by seatbelt profile | per-host rules | per-host rules | not applied | slice `64c` |
+| `bwrap` | Linux | enforced by bind mounts | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
+| `docker` | Linux | legacy read-only mounts (narrower than a declaration) | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
+| `sandbox-exec` | macOS | keep-alive policy over the legacy surface until the deny-by-default rewrite lands | tri-state; `(deny network*)` for a declared no-egress | unsupported — refused | not applied | slice `64c` |
 | Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
 
 The Linux `landlock` row is deliberately narrow, and each limit is a refusal
@@ -137,7 +159,10 @@ sandbox_linux: abi=v7 backend=landlock fs=enforced hosts=unsupported (spawn refu
 ```
 
 `dt doctor` reports what this kernel actually enforces; `unsupported` means a
-manifest that declares that dimension will be refused at spawn time.
+manifest that declares that dimension will be refused at spawn time. It also
+prints one `sandbox_tool:` line per tool that declares a profile, naming whether
+that profile is enforceable on the configured backend (`refused: ...` otherwise),
+so the refusal is visible before the step runs.
 
 ## What is recorded
 
@@ -146,17 +171,18 @@ Every isolated step that ran through a resolved plan carries one
 
 | key | value |
 |---|---|
-| `backend` | the backend that actually ran: `none` (unwrapped), `sandbox-exec`, `docker`, `bwrap` |
+| `backend` | the backend that actually ran: `none` (unwrapped), `sandbox-exec`, `docker`, `bwrap`, `landlock` |
 | `profile_sha256` | sha256 over canonical `{"backend": ..., "profile": {...}}`, so no two backends or declarations share a hash |
-| `fs_read`, `fs_write`, `network_hosts` | counts of the resolved declaration — never the paths or hosts |
+| `fs_read`, `fs_write` | counts of the resolved declaration — never the paths |
+| `network_hosts` | `null` for undeclared, `0` for a declared no-egress, the count for an allowlist — never the hosts |
 | `limits` | `max_memory_mb`, `max_cpu_seconds`, `max_processes` (`null` when unset) |
 
 The block is the **plan**, not a claim that a backend enforced every dimension:
 `backend: none` means the child ran unwrapped, and the counts describe what
-`sandbox_profile.effective` resolved. The three legacy backends do not consume
-declared profiles yet (`#299`); until then read the backend name as the
-enforcement statement and the counts as the declaration. `run_confined()` still
-returns the landlock profile it applied plus `setup_ms`.
+`sandbox_profile.effective` resolved. A declaration a backend cannot express
+never reaches this block — it refuses the spawn, and the refusal is audited as
+`sandbox.unsupported`. `run_confined()` still returns the landlock profile it
+applied plus `setup_ms`.
 
 `dt run show <id>` prints one `sandbox:` line per step carrying the block, and
 `--json` exposes it verbatim; a non-isolated step has no key at all (absence, not

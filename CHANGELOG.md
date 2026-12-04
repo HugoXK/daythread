@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Isolated steps now run under the profile they declare (#299): the backend is
+  selected once (`sandbox.wrap_plan`) and refuses before a child exists when it
+  cannot express a declaration. `network_hosts` is tri-state — `null`/absent is
+  undeclared and keeps the tool's legacy `network` flag byte-for-byte, `[]` is a
+  declared no-egress, a list is an allowlist every backend refuses rather than
+  widens. `landlock` is selectable: a helper applies Landlock + seccomp between
+  fork and exec, with no network ruleset undeclared and a deny-all one for `[]`.
+  The child environment is `PATH`/`HOME`/`TMPDIR`/`LANG` plus `env_allow`, and
+  `dt doctor` prints one `sandbox_tool:` line per declared profile.
+  `effective_sandbox.network_hosts` records `null` rather than a count.
+
 - A restore of a pre-v24 payload backfills `entities.name_key` (#292): the key is
   computed exactly as the v24 migration computes it (`normalize_alias` on the
   canonical name, same fallback for an invisible-only name), inside the restore's

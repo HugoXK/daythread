@@ -445,7 +445,11 @@ dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | 
 `dt run show` adds the lease to the run view: `lease_owner`, `lease_until` and
 `fencing_token`. An isolated step that ran through a resolved sandbox plan adds
 one `sandbox:` line (backend, profile hash prefix, capability counts) under its
-step row; see [SANDBOX.md](security/SANDBOX.md#what-is-recorded). The token is
+step row; `network_hosts` prints `undeclared` when the profile made no network
+declaration, which is not the same as a declared `0`. `dt doctor` also prints
+one `sandbox_tool:` line per declared profile: `enforceable`, or `refused:
+<reason>` when the configured backend cannot express it. See
+[SANDBOX.md](security/SANDBOX.md#network-precedence). The token is
 monotonic per run: every claim increments it, and
 a ledger or idempotency write is accepted only while the writer's token still
 matches `runs.fencing_token`. An executor whose lease was taken over gets
