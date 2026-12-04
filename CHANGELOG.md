@@ -9,9 +9,13 @@
   declared no-egress, a list is an allowlist every backend refuses rather than
   widens. `landlock` is selectable: a helper applies Landlock + seccomp between
   fork and exec, with no network ruleset undeclared and a deny-all one for `[]`.
-  The child environment is `PATH`/`HOME`/`TMPDIR`/`LANG` plus `env_allow`, and
-  `dt doctor` prints one `sandbox_tool:` line per declared profile.
-  `effective_sandbox.network_hosts` records `null` rather than a count.
+  The child environment is `PATH`/`HOME`/`LANG` plus `env_allow`, and each step
+  gets its own temp directory (`$HOME/tmp/steps/<step>`) as `TMPDIR` and `$TMP`
+  instead of inheriting one from the environment. Docker emits `--memory`,
+  `--pids-limit` and one `-e NAME` per allow-listed name, and refuses a declared
+  `max_cpu_seconds`; its client keeps `DOCKER_HOST` and friends, the container
+  gets none of them. `dt doctor` prints one `sandbox_tool:` line per declared
+  profile, and `effective_sandbox.network_hosts` records `null` rather than a count.
 
 - A restore of a pre-v24 payload backfills `entities.name_key` (#292): the key is
   computed exactly as the v24 migration computes it (`normalize_alias` on the

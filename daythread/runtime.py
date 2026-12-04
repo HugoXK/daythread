@@ -6,10 +6,12 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -384,6 +386,19 @@ class _TimerFired(TimeoutError):
     """
 
 
+def _step_temp_dir(home: Path, step_key: str) -> Path:
+    """A private temp directory for one isolated step, under the run's home."""
+    base = Path(home).resolve() / "tmp" / "steps"
+    base.mkdir(parents=True, exist_ok=True)
+    label = "".join(char if char.isalnum() else "-" for char in step_key)[:48]
+    return Path(tempfile.mkdtemp(prefix="step-{}-".format(label), dir=str(base)))
+
+
+def _drop_step_temp(step_temp: Optional[Path]) -> None:
+    if step_temp is not None:
+        shutil.rmtree(str(step_temp), ignore_errors=True)
+
+
 def _run_isolated(
     conn: sqlite3.Connection,
     home: Path,
@@ -397,6 +412,13 @@ def _run_isolated(
     if not file_db:
         return None
     step_key = "{}:{}".format(run_id, step["id"])
+    # The step's own temp directory, passed to the plan instead of read from
+    # ``TMPDIR``: an environment variable must not become a grant root.
+    step_temp = (
+        _step_temp_dir(home, step_key)
+        if sandbox.backend(conn) not in ("", "none", "off")
+        else None
+    )
     command = [
         sys.executable,
         "-m",
@@ -421,9 +443,11 @@ def _run_isolated(
             Path(home),
             profile=profile,
             allow_network=allow_network,
+            step_temp=step_temp,
         )
     except ValidationError as exc:
         # A refusal is evidence too, and it must never look like a start.
+        _drop_step_temp(step_temp)
         obs.incr(conn, "sandbox.denials.unsupported")
         detail = {"backend": sandbox.backend(conn), "tool": step["tool"], "error": str(exc)}
         obs.audit(conn, "sandbox.unsupported", actor="agent", target=step_key,
@@ -446,6 +470,8 @@ def _run_isolated(
     except subprocess.TimeoutExpired:
         _kill_process_group(proc)
         raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
+    finally:
+        _drop_step_temp(step_temp)
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError(

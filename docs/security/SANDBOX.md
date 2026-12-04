@@ -37,8 +37,10 @@ Every field is optional; a missing field keeps the deny-by-default value.
 | `max_processes` | `null` | backend default when null |
 
 `$HOME` and `$TMP` are the only path tokens, and a declared path must stay
-under one of them (an absolute path is accepted only inside them): the step's
-temp directory is `$TMP`, everything else is refused before the spawn.
+under one of them (an absolute path is accepted only inside them). `$TMP` is the
+step's own directory: the runtime creates `$HOME/tmp/steps/<step>` per isolated
+step and hands it to the plan, so `TMPDIR` is never read and cannot become a
+second grant root. Everything outside `$HOME`/`$TMP` is refused before the spawn.
 Relative paths, `~`, `..` and NUL are refused. Host entries must be lowercase
 hostnames or `*.suffix` wildcards; `*` alone, schemes, ports and paths are refused
 because they hide what is actually reached.
@@ -88,6 +90,14 @@ express before the spawn. On `sandbox-exec` and `docker` the file surface is
 still the legacy one (home writable, package read-only), which is narrower than
 a declaration, never wider; a path declared outside `$HOME`/`$TMP` is a
 `validation_error` on every backend, so a mistaken token cannot become a grant.
+
+On Docker, `max_memory_mb` and `max_processes` become `--memory {mb}m` and
+`--pids-limit`, `env_allow` becomes one `-e NAME` per name (never a value, which
+the container reads from the plan's child environment), and a declared
+`max_cpu_seconds` refuses the run because a CPU-time cap is not `--cpus`. The
+docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
+`DOCKER_TLS_VERIFY` and `XDG_RUNTIME_DIR` so a rootless or remote daemon can
+start; the container is given none of the client's environment.
 
 ## Supported dimensions per backend
 

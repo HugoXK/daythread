@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import List
 from unittest import mock
 
 from daythread import runtime, sandbox
@@ -177,6 +178,84 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIn("PATH", env)
         # The legacy backend keeps inheriting the parent environment.
         self.assertIsNone(self._plan("none").env)
+
+    def test_docker_emits_the_declared_limits_and_env_names(self):
+        profile = SandboxProfile(max_memory_mb=256, max_processes=16,
+                                 env_allow=("DT_TOKEN",))
+        docker = list(self._plan("docker", profile=profile).argv)
+        self.assertEqual(docker[docker.index("--memory") + 1], "256m")
+        self.assertEqual(docker[docker.index("--pids-limit") + 1], "16")
+        self.assertIn("DT_TOKEN", docker)
+        self.assertFalse([item for item in docker if item.startswith("DT_TOKEN=")])
+        self.assertNotIn("--cpus", docker)
+
+    def test_docker_refuses_the_limit_it_cannot_express(self):
+        profile = SandboxProfile(max_cpu_seconds=30)
+        with self.assertRaises(SandboxUnsupported) as caught:
+            self._plan("docker", profile=profile)
+        self.assertIn("max_cpu_seconds", str(caught.exception))
+        self.assertIn("max_cpu_seconds", sandbox.enforceability(profile, "docker"))
+
+    def test_docker_client_keeps_its_daemon_connection(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        with mock.patch.dict(os.environ, {"DOCKER_HOST": "unix:///run/d.sock",
+                                          "DT_TOKEN": "s3cret", "DT_CANARY": "no"}):
+            docker = self._plan("docker", profile=profile)
+            direct = self._plan("sandbox-exec", profile=profile)
+        env = docker.environment()
+        self.assertEqual(env["DOCKER_HOST"], "unix:///run/d.sock")
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
+        self.assertNotIn("DT_CANARY", env)
+        # The container env is the argv's -e set; the client keeps only its
+        # own daemon connection, so a direct-spawn backend gets neither.
+        self.assertIn("DT_TOKEN", docker.argv)
+        self.assertNotIn("DOCKER_HOST", direct.environment())
+
+    def test_the_step_temp_is_the_callers_not_the_environments(self):
+        with mock.patch.dict(os.environ, {"TMPDIR": "/etc"}, clear=False):
+            with self.assertRaises(ValidationError) as caught:
+                self._plan("docker", profile=SandboxProfile(fs_write=("/etc/shadow",)))
+        self.assertIn("outside $HOME", str(caught.exception))
+        step = self.home / "step-temp"
+        step.mkdir()
+        self.assertEqual(
+            self._plan("docker", step_temp=step).environment()["TMPDIR"], str(step))
+        default = self._plan("docker")
+        self.assertEqual(default.environment()["TMPDIR"], str(self.home / "tmp"))
+        self.assertTrue((self.home / "tmp").is_dir())
+
+    def test_a_step_temp_outside_home_or_missing_is_refused(self):
+        for bad in (Path("/etc"), self.home / "missing"):
+            with self.subTest(temp=str(bad)):
+                with self.assertRaises(ValidationError) as caught:
+                    self._plan("docker", step_temp=bad)
+                self.assertIn("step temp", str(caught.exception))
+
+    def test_a_step_gets_a_private_temp_directory_that_is_removed(self):
+        step = {"id": "s1", "tool": "message.send", "args": {"to": "a@example.com"}}
+        seen: List[dict] = []
+
+        class _Proc:
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return json.dumps({"ok": True, "result": {"summary": "ok"}}), ""
+
+        def _popen(argv, **kwargs):
+            seen.append(kwargs.get("env") or {})
+            return _Proc()
+
+        set_setting(self.conn, "sandbox.backend", "docker")
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/docker"), \
+                mock.patch("daythread.runtime.subprocess.Popen", side_effect=_popen):
+            for key in ("run-a", "run-b"):
+                self.assertIsNotNone(
+                    runtime._run_isolated(self.conn, self.home, key, step, 5.0))
+        temps = [env["TMPDIR"] for env in seen]
+        self.assertEqual(len(set(temps)), 2)
+        for temp in temps:
+            self.assertTrue(temp.startswith(str(self.home / "tmp" / "steps")))
+            self.assertFalse(Path(temp).exists())
 
     def test_enforceability_matrix_is_the_refusal_the_plan_gives(self):
         hosts = SandboxProfile(network_hosts=("api.example.com",))

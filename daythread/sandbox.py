@@ -18,7 +18,19 @@ from .errors import SandboxUnsupported, ValidationError
 
 # Names every isolated child keeps from the parent environment; everything else
 # stays out unless the profile names it in ``env_allow`` (secrets travel by name).
-BASE_ENV: Tuple[str, ...] = ("PATH", "HOME", "TMPDIR", "LANG")
+# ``TMPDIR`` is not one of them: the child gets its step's own temp directory.
+BASE_ENV: Tuple[str, ...] = ("PATH", "HOME", "LANG")
+
+# The docker *client* needs these to reach a rootless or remote daemon; the
+# container's own environment is the argv's ``-e`` set, so keeping them here
+# narrows nothing.
+_DOCKER_CLIENT_ENV: Tuple[str, ...] = (
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "XDG_RUNTIME_DIR",
+)
 
 # Read roots an interpreter needs before a declared path can be used; read-only.
 _SYSTEM_READ: Tuple[str, ...] = (
@@ -118,6 +130,9 @@ def enforceability(
     limits = declared_limits(profile)
     if name in ("sandbox-exec", "landlock") and limits:
         return "{} cannot enforce {}".format(name, ", ".join(limits))
+    if name == "docker" and "max_cpu_seconds" in limits:
+        # The other two limits map to ``--memory``/``--pids-limit``.
+        return "docker cannot enforce max_cpu_seconds"
     if name == "bwrap":
         unless = limits + (["env_allow"] if profile.env_allow else [])
         if unless:
@@ -183,7 +198,10 @@ def _resolve_path(entry: str, home: Path, temp: Path) -> Path:
 
 
 def _child_env(
-    profile: sandbox_profile.SandboxProfile, home: Path
+    profile: sandbox_profile.SandboxProfile,
+    home: Path,
+    backend_name: str,
+    step_temp: Path,
 ) -> Tuple[Tuple[str, str], ...]:
     values: Dict[str, str] = {}
     for name in BASE_ENV:
@@ -191,12 +209,48 @@ def _child_env(
         if value is not None:
             values[name] = value
     values["HOME"] = str(Path(home).resolve())
+    # The step's own directory, so ``$TMP`` in a profile names the place the
+    # child really writes and no run inherits a stale host ``TMPDIR``.
+    values["TMPDIR"] = str(Path(step_temp).resolve())
     values["PYTHONDONTWRITEBYTECODE"] = "1"
     for name in profile.env_allow:
         value = os.environ.get(name)
         if value is not None:
             values[name] = value
+    if backend_name == "docker":
+        # The client process is not the container: it needs its daemon
+        # connection, which the container gets none of.
+        for name in _DOCKER_CLIENT_ENV:
+            value = os.environ.get(name)
+            if value is not None:
+                values[name] = value
     return tuple(sorted(values.items()))
+
+
+def _step_temp(step_temp: Optional[Path], home: Path) -> Path:
+    """The one temp root a step gets: the caller's directory, never the env.
+
+    Deriving it from ``TMPDIR`` made an environment variable a second grant
+    root beside ``$HOME``: ``TMPDIR=/etc`` accepted any ``/etc`` declaration.
+    A caller that passes one hands over an existing, writable directory inside
+    ``$HOME``; otherwise it is ``$HOME/tmp``, created here.
+    """
+    base = Path(home).resolve()
+    if step_temp is None:
+        default = base / "tmp"
+        default.mkdir(parents=True, exist_ok=True)
+        return default
+    temp = Path(step_temp).resolve()
+    if temp != base and base not in temp.parents:
+        raise ValidationError(
+            "sandbox profile: the step temp {!s} is outside $HOME".format(temp)
+        )
+    if not temp.is_dir() or not os.access(str(temp), os.W_OK):
+        raise ValidationError(
+            "sandbox profile: the step temp {!s} is missing or not "
+            "writable".format(temp)
+        )
+    return temp
 
 
 def wrap_plan(
@@ -220,14 +274,6 @@ def wrap_plan(
         raise ValidationError("sandbox profile: expected a SandboxProfile")
     resolved.validate()
     home_path = Path(home).resolve()
-    # ``TMPDIR`` or ``/tmp`` rather than ``tempfile.gettempdir()``: probing for
-    # a writable candidate writes outside the run's home, and the bench guard
-    # (rightly) treats that as a sandbox escape.
-    temp_path = (
-        Path(step_temp).resolve()
-        if step_temp is not None
-        else Path(os.environ.get("TMPDIR") or "/tmp").resolve()
-    )
     selected = backend(conn)
     name = "none" if selected in ("", "none", "off") else selected
     digest = _profile_sha256(name, resolved)
@@ -241,9 +287,11 @@ def wrap_plan(
                 name, ", ".join(resolved.network_hosts or ())
             )
         )
+    temp_path = home_path
     if name != "none":
-        # A declared path is a capability grant: refuse one outside the run's
-        # home or step temp before any child exists.
+        # The step temp is the caller's directory, and a declared path is a
+        # capability grant: one outside home/temp is refused before a child.
+        temp_path = _step_temp(step_temp, home_path)
         resolve_paths(resolved.fs_read, home_path, temp_path, "fs_read")
         resolve_paths(resolved.fs_write, home_path, temp_path, "fs_write")
     if name == "none":
@@ -251,16 +299,16 @@ def wrap_plan(
         env: Optional[Tuple[Tuple[str, str], ...]] = None
     elif name == "sandbox-exec":
         argv = tuple(_sandbox_exec(command, home_path, resolved, allow_network))
-        env = _child_env(resolved, home_path)
+        env = _child_env(resolved, home_path, name, temp_path)
     elif name == "docker":
         argv = tuple(_docker(command, conn, home_path, resolved, allow_network))
-        env = _child_env(resolved, home_path)
+        env = _child_env(resolved, home_path, name, temp_path)
     elif name == "bwrap":
         argv = tuple(_bwrap(command, home_path, resolved, allow_network))
-        env = _child_env(resolved, home_path)
+        env = _child_env(resolved, home_path, name, temp_path)
     elif name == "landlock":
         argv = tuple(_landlock(command, home_path, temp_path, resolved, allow_network))
-        env = _child_env(resolved, home_path)
+        env = _child_env(resolved, home_path, name, temp_path)
     else:
         raise ValidationError("unknown sandbox backend: {}".format(selected))
     return SandboxPlan(
@@ -280,6 +328,8 @@ def wrap(
 
     ``allow_network`` stays the fourth positional argument so existing callers
     keep working; ``profile`` is keyword-only and defaults to ``DEFAULT_PROFILE``.
+    The step temp defaults to ``$HOME/tmp``; a caller that needs a per-step root
+    uses ``wrap_plan``.
     """
     return list(wrap_plan(
         command, conn, home, profile=profile, allow_network=allow_network).argv)
@@ -355,6 +405,22 @@ def _docker(
             "sandbox.docker_network=host would share the host network stack; "
             "the run is refused"
         )
+    if "max_cpu_seconds" in declared_limits(profile):
+        # A CPU-time cap is not ``--cpus`` (a share of a core); refuse rather
+        # than run the step unbounded and record a limit that never applied.
+        raise SandboxUnsupported(
+            "docker cannot enforce max_cpu_seconds; the run is refused rather "
+            "than run unbounded"
+        )
+    limits_args: List[str] = []
+    if profile.max_memory_mb is not None:
+        limits_args += ["--memory", "{}m".format(profile.max_memory_mb)]
+    if profile.max_processes is not None:
+        limits_args += ["--pids-limit", str(profile.max_processes)]
+    for name in profile.env_allow:
+        # Names only, never ``NAME=value``: the container reads the value from
+        # the client environment the plan passes down.
+        limits_args += ["-e", name]
     package_root = Path(__file__).resolve().parent.parent
     wrapped = list(command)
     if wrapped and wrapped[0] == sys.executable:
@@ -392,6 +458,7 @@ def _docker(
         "HOME={}".format(home),
         "-e",
         "USER=daythread",
+    ] + limits_args + [
         image,
     ] + wrapped
 
