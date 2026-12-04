@@ -123,6 +123,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The publish step resolves the draft id with `.github/scripts/release_draft_id.py`
+      # (unit-tested in `tests/test_release_draft_id.py`) instead of carrying a second,
+      # untested copy of that parsing inline. This job used to download only an artifact,
+      # so the checkout exists for the script, not for the artifacts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: daythread-dist
@@ -199,7 +206,17 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --generate-notes "${notes[@]}" "${assets[@]}"
-          release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" --jq .id)
+          # `GET /releases/tags/<tag>` resolves PUBLISHED releases only, so it 404s for the
+          # draft created on the line above: the very next call cannot see it, `set -e`
+          # aborts, and the tag never publishes (#332). Read the id from the release list
+          # instead, where BOTH `tag_name` and `draft` are matched and anything other than
+          # exactly one draft fails closed -- a tag-only match can select the published
+          # release, and a draft-only match another tag's draft. `--paginate` is not
+          # optional: past 100 releases a single page misses the draft. The listing is
+          # TSV, not `--slurp`: the runner's `gh` does not know `--slurp`.
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | [.id, .tag_name, .draft] | @tsv' > releases.tsv
+          release_id=$(python3 .github/scripts/release_draft_id.py releases.tsv "${GITHUB_REF_NAME}")
           expected=$(find dist -maxdepth 1 -type f | wc -l)
           actual=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets" --jq length)
           if [ "$actual" -ne "$expected" ]; then

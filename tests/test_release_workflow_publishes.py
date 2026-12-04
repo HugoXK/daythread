@@ -26,6 +26,7 @@ half-published state.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -264,7 +265,7 @@ fi
 case "$*" in
   *"--jq .body"*) printf '%s\\n' "Generated release notes." ;;
   *"/assets"*) printf '%s\\n' "${GH_ASSET_COUNT:-2}" ;;
-  *"/releases/tags/"*) printf '%s\\n' "${GH_RELEASE_ID:-77}" ;;
+  *"releases?per_page=100"*) printf '%s\\n' "${GH_RELEASES_TSV:-}" ;;
 esac
 exit 0
 """
@@ -315,6 +316,15 @@ class Sandbox(object):
         for name in dist_files:
             with open(os.path.join(self.dist, name), "w", encoding="utf-8") as handle:
                 handle.write("x")
+        # The publish step resolves the draft id with the repo's own parser; with
+        # `py_mode="exec"` the shim runs that file for real, so it has to be on disk in
+        # the sandbox the same relative path a checkout would give it.
+        script_dir = os.path.join(self.dir, ".github", "scripts")
+        os.makedirs(script_dir)
+        shutil.copyfile(
+            os.path.join(ROOT, ".github", "scripts", "release_draft_id.py"),
+            os.path.join(script_dir, "release_draft_id.py"),
+        )
         self.gh_log = os.path.join(self.dir, "gh.log")
         self.py_log = os.path.join(self.dir, "py.log")
         self.python_log = os.path.join(self.dir, "python.log")
@@ -340,7 +350,9 @@ class Sandbox(object):
             "GITHUB_REPOSITORY": REPO,
             "GH_STATE": gh_state,
             "GH_ASSET_COUNT": str(2 if asset_count is None else asset_count),
-            "GH_RELEASE_ID": "77",
+            # What `gh api --paginate … --jq '.[] | [.id, .tag_name, .draft] | @tsv'`
+            # prints: one draft of the tag, which is the release this run just created.
+            "GH_RELEASES_TSV": "77\t" + TAG + "\ttrue",
             "PY_MODE": py_mode,
             "PY_EXIT": str(py_exit),
             "PYTHON_EXIT": str(python_exit),
@@ -653,6 +665,36 @@ class PublishTest(unittest.TestCase):
         patch = next(i for i, call in enumerate(calls) if call.startswith("api -X PATCH"))
         self.assertLess(create, count)
         self.assertLess(count, patch)
+
+    def test_the_draft_id_comes_from_the_paginated_list_not_the_by_tag_endpoint(self):
+        # #332: `GET /releases/tags/<tag>` resolves published releases only, so it 404s
+        # for the draft `release create` made one line earlier. The id has to come from
+        # the paginated list, matched on tag AND draft, or the tag can never publish.
+        sandbox, result = self.publish(py_mode="exec")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = sandbox.calls()
+        self.assertEqual([call for call in calls if "releases/tags/" in call], [], calls)
+        listing = [call for call in calls if "releases?per_page=100" in call]
+        self.assertEqual(len(listing), 1, calls)
+        self.assertIn("--paginate", listing[0])
+        self.assertIn("@tsv", listing[0])
+        patch = [call for call in calls if call.startswith("api -X PATCH")][0]
+        self.assertIn("/releases/77", patch)
+        self.assertIn("Published " + TAG + " as release 77", result.stdout)
+
+    def test_a_listing_with_two_drafts_fails_the_step_before_undrafting(self):
+        # Fail closed: two drafts of the tag means the tree this run should publish is
+        # not the one that is there, and guessing would publish the wrong one.
+        sandbox = Sandbox(py_mode="exec")
+        result = sandbox.run(
+            step_named(PUBLISH, PUBLISH_STEP),
+            GH_RELEASES_TSV="77\t" + TAG + "\ttrue\n78\t" + TAG + "\ttrue",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("2 draft releases match tag " + TAG, result.stderr)
+        self.assertEqual(
+            [call for call in sandbox.calls() if call.startswith("api -X PATCH")], []
+        )
 
     def test_undrafting_uses_a_typed_value_not_a_string(self):
         sandbox, result = self.publish()
