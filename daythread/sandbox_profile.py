@@ -7,7 +7,9 @@ step runs yet, which is why the defaults are conservative rather than free.
 
 Rules encoded here (see ``docs/security/SANDBOX.md``):
 
-- empty ``network_hosts`` means "no egress", never "any host";
+- ``network_hosts`` is tri-state: absent or ``null`` is *undeclared* and leaves
+  the tool's legacy ``network`` flag in charge, ``[]`` is a declared "no
+  egress", and a non-empty list is a declared allowlist (never "any host");
 - ``fs_write`` defaults to ``$HOME`` and ``$TMP`` only;
 - unknown fields, malformed hosts, relative or escaping paths and non-positive
   limits are refused by name instead of being silently ignored.
@@ -37,6 +39,19 @@ FIELDS: Tuple[str, ...] = (
 # resolved against the caller's cwd, not the sandbox root.
 PATH_TOKENS: Tuple[str, ...] = ("$HOME", "$TMP")
 DEFAULT_FS_WRITE: Tuple[str, ...] = ("$HOME", "$TMP")
+
+# Names the plan itself sets in an isolated child (``daythread.sandbox``).
+# ``-e NAME`` forwards the *client* environment's value, so an allow-listed name
+# here would override the plan's own value; refuse it as a declaration error
+# instead of discovering the override at the spawn.
+RESERVED_ENV: Tuple[str, ...] = (
+    "DAYTHREAD_HOME",
+    "HOME",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONPATH",
+    "TMPDIR",
+    "USER",
+)
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -104,6 +119,10 @@ def _host(value: Any, field: str) -> str:
 def _env(value: Any, field: str) -> str:
     if not isinstance(value, str) or not _ENV_NAME.match(value):
         _fail("{} entry {!r} is not an environment variable name".format(field, value))
+    if value in RESERVED_ENV:
+        _fail(
+            "{} entry {!r} is set by the sandbox plan itself".format(field, value)
+        )
     return value
 
 
@@ -124,13 +143,22 @@ def _strings(raw: Any, field: str, check) -> Tuple[str, ...]:
     return tuple(seen)
 
 
+def _hosts(raw: Any) -> Optional[Tuple[str, ...]]:
+    """``None`` stays undeclared; a list is validated and made a tuple."""
+    if raw is None:
+        return None
+    return _strings(raw, "network_hosts", _host)
+
+
 @dataclass(frozen=True)
 class SandboxProfile:
     """The declared capabilities of one tool.  Frozen: widening needs a new profile."""
 
     fs_read: Tuple[str, ...] = ()
     fs_write: Tuple[str, ...] = DEFAULT_FS_WRITE
-    network_hosts: Tuple[str, ...] = ()
+    # Undeclared by default on purpose: a tool that exists today keeps the
+    # legacy ``ToolSpec.network`` behaviour instead of silently losing egress.
+    network_hosts: Optional[Tuple[str, ...]] = None
     env_allow: Tuple[str, ...] = ()
     max_memory_mb: Optional[int] = None
     max_cpu_seconds: Optional[int] = None
@@ -150,7 +178,7 @@ class SandboxProfile:
         try:
             for field in ("fs_read", "fs_write"):
                 _strings(getattr(self, field), field, _path)
-            _strings(self.network_hosts, "network_hosts", _host)
+            _hosts(self.network_hosts)
             _strings(self.env_allow, "env_allow", _env)
             _limit(self.max_memory_mb, "max_memory_mb")
             _limit(self.max_cpu_seconds, "max_cpu_seconds")
@@ -165,7 +193,9 @@ class SandboxProfile:
         return {
             "fs_read": list(self.fs_read),
             "fs_write": list(self.fs_write),
-            "network_hosts": list(self.network_hosts),
+            "network_hosts": (
+                None if self.network_hosts is None else list(self.network_hosts)
+            ),
             "env_allow": list(self.env_allow),
             "max_memory_mb": self.max_memory_mb,
             "max_cpu_seconds": self.max_cpu_seconds,
@@ -197,7 +227,7 @@ class SandboxProfile:
         return cls(
             fs_read=_strings(data.get("fs_read", ()), "fs_read", _path),
             fs_write=_strings(data.get("fs_write", DEFAULT_FS_WRITE), "fs_write", _path),
-            network_hosts=_strings(data.get("network_hosts", ()), "network_hosts", _host),
+            network_hosts=_hosts(data.get("network_hosts")),
             env_allow=_strings(data.get("env_allow", ()), "env_allow", _env),
             max_memory_mb=_limit(data.get("max_memory_mb"), "max_memory_mb"),
             max_cpu_seconds=_limit(data.get("max_cpu_seconds"), "max_cpu_seconds"),
@@ -230,6 +260,7 @@ __all__ = [
     "DEFAULT_PROFILE",
     "FIELDS",
     "PATH_TOKENS",
+    "RESERVED_ENV",
     "SandboxProfile",
     "effective",
 ]

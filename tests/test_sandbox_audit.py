@@ -55,11 +55,13 @@ class SandboxAuditTest(unittest.TestCase):
         self.assertEqual(len(block["profile_sha256"]), 64)
         self.assertEqual(block["fs_read"], len(DEFAULT_PROFILE.fs_read))
         self.assertEqual(block["fs_write"], len(DEFAULT_PROFILE.fs_write))
-        self.assertEqual(block["network_hosts"], len(DEFAULT_PROFILE.network_hosts))
+        # Undeclared is recorded as ``None``, not as the count zero: a reader
+        # must be able to tell "no declaration" from "declared no egress".
+        self.assertIsNone(block["network_hosts"])
         self.assertEqual(block["limits"], {
             key: getattr(DEFAULT_PROFILE, key) for key in
             ("max_memory_mb", "max_cpu_seconds", "max_processes")})
-        for key in ("fs_read", "fs_write", "network_hosts"):
+        for key in ("fs_read", "fs_write"):
             self.assertIsInstance(block[key], int)
 
     def test_fail_closed_refusal_audits_unsupported_and_counts_nothing(self):
@@ -99,8 +101,8 @@ class SandboxAuditTest(unittest.TestCase):
         self.assertIn("sandbox: backend=none", out)
         plan = sandbox.wrap_plan(["true"], self.conn, self.home)
         self.assertIn("profile={}".format(plan.profile_sha256[:12]), out)
-        self.assertIn("fs_write={} network_hosts={}".format(
-            len(DEFAULT_PROFILE.fs_write), len(DEFAULT_PROFILE.network_hosts)), out)
+        self.assertIn("fs_write={} network_hosts=undeclared".format(
+            len(DEFAULT_PROFILE.fs_write)), out)
 
     def test_profile_hash_is_stable_across_reads(self):
         first = sandbox.wrap_plan(["echo", "hi"], self.conn, self.home)

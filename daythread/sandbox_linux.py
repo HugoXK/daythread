@@ -32,6 +32,8 @@ import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .errors import SandboxUnsupported
+
 BACKEND = "landlock"
 
 # Landlock syscalls are 444/445/446 on every architecture this project targets.
@@ -201,8 +203,9 @@ _SYSCALL_NR = {
 }
 
 
-class SandboxUnsupported(RuntimeError):
-    """The declared capability cannot be enforced on this kernel."""
+# Imported, not redefined: ``sandbox.py`` raises the same class before a child
+# exists, and two unrelated SandboxUnsupported types would break that contract.
+# It subclasses ValidationError, so the run path audits it as a refusal.
 
 
 class SandboxTimeout(RuntimeError):
@@ -397,9 +400,16 @@ def _add_port_rule(ruleset_fd: int, port: int) -> None:
 def _validate_caps(
     fs_read: Iterable[Path],
     fs_write: Iterable[Path],
-    network_ports: Iterable[int],
+    network_ports: Optional[Iterable[int]],
     network_hosts: Iterable[str],
-) -> Tuple[List[Path], List[Path], List[int]]:
+) -> Tuple[List[Path], List[Path], Optional[List[int]]]:
+    """Validate a capability set; ``network_ports=None`` means "no filter".
+
+    ``None`` is not "allow everything": it removes the network dimension from
+    the ruleset entirely, which is what an *undeclared* profile means -- the
+    legacy network flag decided before this backend was called.  An empty
+    sequence still means the declared no-egress.
+    """
     if platform.system() != "Linux":
         raise SandboxUnsupported(
             "the landlock backend is Linux only (this is {})".format(platform.system() or "unknown")
@@ -413,16 +423,18 @@ def _validate_caps(
             "a host allowlist needs a network namespace; declare ports instead "
             "(hosts requested: {})".format(", ".join(sorted(hosts)))
         )
-    ports = list(dict.fromkeys(int(port) for port in network_ports))
-    for port in ports:
-        if not 0 < port < 65536:
-            raise ValueError("network port out of range: {}".format(port))
+    ports: Optional[List[int]] = None
+    if network_ports is not None:
+        ports = list(dict.fromkeys(int(port) for port in network_ports))
+        for port in ports:
+            if not 0 < port < 65536:
+                raise ValueError("network port out of range: {}".format(port))
     # Below ABI 4 this backend can neither deny egress nor allow the declared
     # ports: Landlock network rules start at ABI 4. A manifest that declares no
     # ports means "no egress", which is the stricter promise, so an unenforced
     # run would be a silent downgrade. Refuse the spawn instead and let the
     # configured bwrap backend handle the host.
-    if abi < 4:
+    if ports is not None and abi < 4:
         raise SandboxUnsupported(
             "the landlock backend needs Landlock ABI 4: on ABI {} a declared "
             "no-egress profile (or its ports) cannot be enforced, so the run is "
@@ -483,23 +495,25 @@ def confine(
     fs_read: Sequence[Path] = (),
     fs_write: Sequence[Path] = (),
     *,
-    network_ports: Sequence[int] = (),
+    network_ports: Optional[Sequence[int]] = (),
     network_hosts: Sequence[str] = (),
     seccomp: bool = True,
 ) -> Dict[str, object]:
     """Apply the capability set to the current process, in place.
 
-    Must run after ``fork`` and before ``exec``. Returns the effective profile
-    (backend, ABI version and the exact rules applied) for the caller to record.
+    Must run after ``fork`` and before ``exec``. ``network_ports=None`` leaves
+    the network dimension out of the ruleset (an undeclared profile); ``()`` is
+    the declared no-egress. Returns the effective profile (backend, ABI version
+    and the exact rules applied) for the caller to record.
     """
     read_paths, write_paths, ports = _validate_caps(
         fs_read, fs_write, network_ports, network_hosts
     )
     abi = landlock_abi()
     handled_fs = _fs_mask_for_abi(abi)
-    # _validate_caps refuses ABI < 4, so a network ruleset is always available
-    # here; keeping the flag explicit documents why.
-    handled_net = _NET_CONNECT_TCP
+    # _validate_caps refuses ABI < 4 whenever a network decision was declared,
+    # so a port ruleset is always available when ``ports`` is not None.
+    handled_net = 0 if ports is None else _NET_CONNECT_TCP
     attr = _RulesetAttr(handled_fs, handled_net, 0)
     fd = _LIBC.syscall(
         ctypes.c_long(_SYS_LANDLOCK_CREATE_RULESET),
@@ -517,7 +531,7 @@ def confine(
         write_access = _FS_READ | _fs_write_mask(abi) | _FS_EXECUTE
         for path in write_paths:
             _add_path_rule(int(fd), path, write_access)
-        for port in ports:
+        for port in ports or ():
             _add_port_rule(int(fd), port)
         if _LIBC.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             raise SandboxUnsupported(
@@ -540,7 +554,7 @@ def confine(
         "abi": abi,
         "read": [str(path) for path in read_paths],
         "write": [str(path) for path in write_paths],
-        "ports": list(ports),
+        "ports": None if ports is None else list(ports),
         "seccomp": bool(seccomp),
     }
 
@@ -655,12 +669,75 @@ def _helper_argv(argv: Sequence[str], spec: str, report_fd: int) -> List[str]:
     ] + list(argv)
 
 
+# Same confinement-before-exec contract as ``_HELPER_SOURCE``, without the
+# timing report: this variant is for a caller that owns the ``Popen`` (the run
+# path), so no pipe is needed and the child's exit status is the target's.
+_CONFINE_SOURCE = (
+    "import json, os, sys\n"
+    "root, spec_json = sys.argv[1], sys.argv[2]\n"
+    "argv = sys.argv[3:]\n"
+    "sys.path.insert(0, root)\n"
+    "from daythread import sandbox_linux\n"
+    "spec = json.loads(spec_json)\n"
+    "try:\n"
+    "    sandbox_linux.confine(\n"
+    "        spec['read'], spec['write'],\n"
+    "        network_ports=spec['ports'], seccomp=spec['seccomp'])\n"
+    "except BaseException as exc:\n"
+    "    sys.stderr.write('%s%s\\n' % ('" + _SETUP_FAILED + "', exc))\n"
+    "    sys.stderr.flush()\n"
+    "    sys.exit(" + str(_HELPER_EXIT) + ")\n"
+    "try:\n"
+    "    os.execvpe(argv[0], argv, os.environ)\n"
+    "except OSError as exc:\n"
+    "    sys.stderr.write('%s%s\\n' % ('" + _EXEC_FAILED + "', exc))\n"
+    "    sys.stderr.flush()\n"
+    "    sys.exit(" + str(_HELPER_EXIT) + ")\n"
+)
+
+
+def confine_argv(
+    argv: Sequence[str],
+    *,
+    fs_read: Sequence[Path] = (),
+    fs_write: Sequence[Path] = (),
+    network_ports: Optional[Sequence[int]] = (),
+    network_hosts: Sequence[str] = (),
+    seccomp: bool = True,
+) -> List[str]:
+    """An argv that applies the capability set, then execs ``argv``.
+
+    The profile is validated here, in the parent, so an unenforceable set
+    refuses before anything is spawned; the helper applies it in the child
+    before ``exec``, exactly like :func:`run_confined`.  The caller keeps its
+    own ``Popen``, so this is the shape the run path needs.
+    """
+    read_paths, write_paths, ports = _validate_caps(
+        fs_read, fs_write, network_ports, network_hosts
+    )
+    if not argv:
+        raise SandboxUnsupported("sandboxed command is empty")
+    spec = json.dumps({
+        "read": [str(path) for path in read_paths],
+        "write": [str(path) for path in write_paths],
+        "ports": ports,
+        "seccomp": bool(seccomp),
+    })
+    return [
+        sys.executable,
+        "-c",
+        _CONFINE_SOURCE,
+        _package_root(),
+        spec,
+    ] + list(argv)
+
+
 def run_confined(
     argv: Sequence[str],
     *,
     fs_read: Sequence[Path] = (),
     fs_write: Sequence[Path] = (),
-    network_ports: Sequence[int] = (),
+    network_ports: Optional[Sequence[int]] = (),
     network_hosts: Sequence[str] = (),
     seccomp: bool = True,
     timeout: Optional[float] = 30.0,
@@ -688,7 +765,7 @@ def run_confined(
         "abi": landlock_abi(),
         "read": [str(path) for path in read_paths],
         "write": [str(path) for path in write_paths],
-        "ports": list(ports),
+        "ports": None if ports is None else list(ports),
         "seccomp": bool(seccomp),
     }
     spec = json.dumps(

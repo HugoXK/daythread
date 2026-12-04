@@ -49,6 +49,7 @@ from . import (
     redteam,
     relay,
     runtime,
+    sandbox,
     scheduler,
     skills,
     sync,
@@ -3145,6 +3146,14 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
             len(TOOLS), len(isolated), len(declared)
         )
     )
+    for spec in declared:
+        # Per tool, not per host: a profile this backend cannot express fails
+        # closed at spawn, so the refusal is reported here instead of found
+        # when the step runs.
+        reason = sandbox.enforceability(spec.sandbox_profile, sandbox_backend)
+        print("sandbox_tool: {} {}".format(
+            spec.name, "enforceable" if reason is None else "refused: {}".format(reason)
+        ))
     print("model_egress:{}".format(get_setting(conn, "model.egress", "allow")))
     subscriptions = webhook.list_subscriptions(conn)
     active = [item for item in subscriptions if item.get("status") == "active"]
@@ -3959,8 +3968,10 @@ def _render_sandbox(record: Dict[str, Any]) -> str:
     limits = record.get("limits") or {}
     limit_text = ",".join("{}={}".format(key, value) for key, value in sorted(limits.items())
                           if value is not None)
+    hosts = record.get("network_hosts")
     parts = [record.get("backend"), str(record.get("profile_sha256") or "")[:12],
-             record.get("fs_read"), record.get("fs_write"), record.get("network_hosts"),
+             record.get("fs_read"), record.get("fs_write"),
+             "undeclared" if hosts is None else hosts,
              limit_text or "-"]
     return ("sandbox: backend={} profile={} fs_read={} fs_write={} network_hosts={} "
             "limits={}").format(*parts)
