@@ -1034,6 +1034,15 @@ def execute_run(
                         "{}: {}".format(type(exc).__name__, exc),
                         fencing_token=fencing_token,
                     )
+                except BaseException:  # noqa: BLE001 - a charge must not swallow it
+                    # ``step_failed``/``step_raised`` only covered ``Exception``,
+                    # so a Ctrl-C or SystemExit reaching the ``finally`` with a
+                    # failing charge was turned into ``return _fail_run(...)`` and
+                    # the interrupt vanished.  Mark it raised and let it out: the
+                    # guarded charge below then leaves the propagating exception
+                    # alone.
+                    step_raised = True
+                    raise
                 finally:
                     # Measured, not claimed: a step that raises or times out still
                     # spends a call, a step and its wall clock. Charging only on
@@ -1267,6 +1276,13 @@ def _execute_parallel(
     commit_pos = 0
     commit_seq = 0
     wave = 0
+    # A charge that could not be booked for a step that otherwise succeeded
+    # (#281, parallel path).  The replay runs on the owning connection after the
+    # step already finished, so the run is failed once the drain is done instead
+    # of aborted mid-commit: raising here would drop the remaining canonical
+    # commits and leave the run "running" with its lease held.
+    charge_failure: Optional[BaseException] = None
+    charge_failed_step = False
 
     def worker(step: Dict[str, Any]) -> Dict[str, Any]:
         worker_conn = factory()
@@ -1302,7 +1318,7 @@ def _execute_parallel(
         }
 
     def replay(step: Dict[str, Any], outcome: Dict[str, Any]) -> None:
-        nonlocal commit_seq
+        nonlocal commit_seq, charge_failure, charge_failed_step
         meta = {
             "scheduled_at": scheduled_at.get(step["id"]),
             "started_at": outcome["started_at"],
@@ -1317,9 +1333,22 @@ def _execute_parallel(
                 conn, run_id, event["kind"], payload, fencing_token=fencing_token
             )
             commit_seq += 1
-        budgets.charge_step(
-            conn, run, step, max(outcome["ended"] - outcome["started"], 0.0)
-        )
+        try:
+            budgets.charge_step(
+                conn, run, step, max(outcome["ended"] - outcome["started"], 0.0)
+            )
+        except Exception as charge_exc:  # noqa: BLE001 - recorded, never raised
+            # The parallel path charges on the owning connection, after the step
+            # already ran, and nothing between ``commit_ready()`` and
+            # ``execute_run`` catches this.  Uncaught, the exact #281 defect
+            # survived here: the ledger error escaped ``approve()``, the run
+            # stayed "running" with its lease held, and no audit or metric
+            # recorded the lost charge.  Record it and let the caller decide -
+            # a failed step keeps its own error, a successful step fails the run.
+            _record_charge_failure(conn, run, step, charge_exc)
+            charge_failure = charge_exc
+            if outcome["error"] is None:
+                charge_failed_step = True
 
     def commit_ready() -> None:
         nonlocal commit_pos
@@ -1472,7 +1501,11 @@ def _execute_parallel(
                         pending.discard(step_id)
             if not pending and not running:
                 break
-            if failure_reason is None and not cancelled.is_set():
+            if (
+                failure_reason is None
+                and not cancelled.is_set()
+                and not charge_failed_step
+            ):
                 wave_started = False
                 while len(running) < max_parallel:
                     ready = [
@@ -1509,6 +1542,12 @@ def _execute_parallel(
                     running[future] = step
             commit_ready()
             if not running:
+                if charge_failed_step:
+                    # Nothing is in flight, so the run can close now: the final
+                    # decision below turns the recorded charge failure into the
+                    # run's error.  Steps still pending were never launched, and
+                    # calling their absence "run cancelled" would mislabel it.
+                    break
                 if failure_reason is not None:
                     # The guard stopped the last launch (for example a
                     # ``max_steps`` trip with nothing in flight).  ``pending``
@@ -1579,6 +1618,20 @@ def _execute_parallel(
             fencing_token=fencing_token,
         )
         raise uncertain_exc
+    if charge_failed_step and not failed and failure_reason is None:
+        # A successful step's ledger write failed.  The serial path fails the run
+        # right there; here the charge replays on the owning connection after the
+        # step finished, so the run is failed once the drain is done - terminal,
+        # with the stable code and the lease released.  A step that failed on its
+        # own keeps its error: the charge failure never replaces it.
+        assert charge_failure is not None  # implied by charge_failed_step
+        return _fail_run(
+            conn,
+            run_id,
+            _charge_failure_text(charge_failure),
+            completed=completed,
+            fencing_token=fencing_token,
+        )
     if failure_reason is not None:
         return _fail_run(
             conn,
