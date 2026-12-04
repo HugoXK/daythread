@@ -37,6 +37,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 | [`policy_denied`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#policy_denied) | 403 | policy | no | Review the policy rule that refused this action and change it deliberately. |
 | [`provider_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#provider_error) | 502 | network | yes | Reconnect the provider (`dt provider connect <name>`) and retry; rate limits clear on their own. |
 | [`rate_limited`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#rate_limited) | 429 | network | yes | Wait for the Retry-After window, then retry the request. |
+| [`recording_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#recording_error) | 500 | internal | no | Inspect the run step named in the detail; the response could not be redacted or stored, so replay reports a missing recording instead of using it. |
 | [`token_permission`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#token_permission) | 500 | internal | no | Fix the token file mode or path named in the detail, then restart the API. |
 | [`unauthorized`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#unauthorized) | 401 | auth | no | Send the bearer token printed by `dt serve` and retry. |
 | [`uncertain_outcome`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#uncertain_outcome) | 409 | conflict | no | Inspect the step result before resuming; a non-idempotent call may have run. |

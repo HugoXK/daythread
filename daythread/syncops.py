@@ -37,6 +37,7 @@ LOCAL_ONLY_TABLES: Tuple[str, ...] = (
     "events",
     "meta",
     "model_usage",
+    "run_recordings",
     "run_steps",
     "runs",
     "settings",

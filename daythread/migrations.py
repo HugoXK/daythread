@@ -1844,6 +1844,29 @@ def _migrate_v27(conn: sqlite3.Connection) -> None:
     _add_column(conn, "runs", "not_replayable", "TEXT")
 
 
+def _migrate_v28(conn: sqlite3.Connection) -> None:
+    # Redacted external adapter responses for replay (#247). One row per
+    # (run, step, adapter); a retry of the same request upserts, so a recording
+    # is evidence of what the adapters returned, not of how often they ran.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS run_recordings (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id        TEXT NOT NULL,
+            step_id       TEXT NOT NULL,
+            adapter       TEXT NOT NULL,
+            request_hash  TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at    TEXT NOT NULL,
+            UNIQUE(run_id, step_id, adapter)
+        );
+        CREATE INDEX IF NOT EXISTS idx_run_recordings_run
+            ON run_recordings(run_id, step_id);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1881,6 +1904,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(25, "entity delta sync op log, cursors, and conflicts", _migrate_v25),
     Migration(26, "measured vs estimated cost ledger rows", _migrate_v26),
     Migration(27, "not_replayable marker on runs", _migrate_v27),
+    Migration(28, "redacted replay recordings", _migrate_v28),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

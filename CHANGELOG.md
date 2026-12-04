@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per
+  (run, step, adapter) for connector, MCP and model calls and for external-facing
+  file/SQLite steps. A retry upserts instead of adding a row, a response that still
+  looks like a credential after key-based redaction is refused as `recording_error`
+  and the step carries the marker instead of aborting the run, and recordings stay
+  out of sync and of the default export.
 - A restore of a pre-v24 payload backfills `entities.name_key` (#292): the key is
   computed exactly as the v24 migration computes it (`normalize_alias` on the
   canonical name, same fallback for an invisible-only name), inside the restore's
