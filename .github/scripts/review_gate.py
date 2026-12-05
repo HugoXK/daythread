@@ -133,6 +133,42 @@ def reviewer_login(policy: dict[str, Any] | None = None) -> str:
     return REVIEWER_FALLBACK
 
 
+# The policy key that names the logins allowed to sign `Security:` evidence.
+# It sits next to `requiredPass` and is read from the base branch, so a pull
+# request cannot widen the rule that admits its own clearance.
+SECURITY_POSTERS_KEY = "securityPosters"
+# Comment pages to read before giving up; the cap mirrors `pull_files` and only
+# exists so a hostile comment count cannot spin the job forever.
+MAX_COMMENT_PAGES = 30
+
+
+class PolicyError(RuntimeError):
+    """The policy cannot answer a question the gate must fail closed on."""
+
+
+def security_posters(policy: dict[str, Any] | None = None) -> list[str]:
+    """The logins whose `Security:` line is evidence, or a named failure.
+
+    Fail closed: a policy that cannot name a single login is not a policy that
+    admits every login. A missing, empty or malformed list raises
+    :class:`PolicyError` naming the key, and `main` publishes that as the
+    `failure` it owes the sha.
+    """
+    policy = load_policy() if policy is None else policy
+    value = policy.get(SECURITY_POSTERS_KEY) if isinstance(policy, dict) else None
+    logins = [
+        item.strip()
+        for item in (value if isinstance(value, list) else [])
+        if isinstance(item, str) and item.strip()
+    ]
+    if logins and len(logins) == len(value):
+        return logins
+    raise PolicyError(
+        f"{SECURITY_POSTERS_KEY} in .github/agent/review-policy.json must be a "
+        f"non-empty list of logins; found {value!r}"
+    )
+
+
 def policy_version(policy: dict[str, Any]) -> int | None:
     """The declared policy version, or None when it is absent or not an int."""
     version = policy.get("version")
@@ -578,24 +614,70 @@ def parse_security_line(body: str, head: str) -> dict[str, Any]:
     return {"accepted": True, "decision": match.group(2), "reason": "compliant"}
 
 
-def pull_security_line(number: int, head: str) -> tuple[str | None, str]:
+def security_comments(number: int) -> list[dict[str, Any]]:
+    """Every pull request comment, a page at a time.
+
+    The previous read asked for one page of 100, so a line posted after the
+    hundredth comment was invisible and the gate reported a missing line for a
+    tip that had one.
+    """
+    comments: list[dict[str, Any]] = []
+    page = 1
+    while page <= MAX_COMMENT_PAGES:
+        batch = api(f"/issues/{number}/comments?per_page=100&page={page}")
+        if not batch:
+            break
+        comments.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return comments
+
+
+def pull_security_line(
+    number: int, head: str, posters: list[str] | None = None
+) -> tuple[str | None, str]:
     """Newest accepted Security decision at the tip, or ``None`` and the gap.
 
-    Only pull request comments carry Security evidence. A line bound to another
-    SHA is void for this tip, and nothing is inherited from an earlier head:
-    a new commit re-arms the requirement.
+    Only pull request comments carry Security evidence, and only a comment
+    written by a login in `securityPosters` counts: the API attributes every
+    seat to one login, so the allowlist is the only mechanical author rule this
+    repository has. A line from outside the list is evidence in neither
+    direction — it neither clears nor blocks a tip — and the check summary names
+    the login it ignored, so an attempt is visible rather than silent.
+
+    A line bound to another SHA is void for this tip, and nothing is inherited
+    from an earlier head: a new commit re-arms the requirement.
     """
+    allowed = security_posters() if posters is None else [
+        item for item in posters if item
+    ]
+    if not allowed:
+        raise PolicyError(f"{SECURITY_POSTERS_KEY} names no login")
     accepted: list[tuple[str, str]] = []
-    for comment in api(f"/issues/{number}/comments?per_page=100"):
+    ignored: list[str] = []
+    for comment in security_comments(number):
         result = parse_security_line(str(comment.get("body") or ""), head)
-        if result["accepted"]:
-            accepted.append(
-                (str(comment.get("created_at") or ""), str(result["decision"]))
-            )
+        if not result["accepted"]:
+            continue
+        login = str((comment.get("user") or {}).get("login") or "")
+        if login not in allowed:
+            ignored.append(login or "<unknown>")
+            continue
+        accepted.append(
+            (str(comment.get("created_at") or ""), str(result["decision"]))
+        )
+    outsider_note = ""
+    if ignored:
+        outsider_note = (
+            f"; ignored {len(ignored)} Security line(s) from outside "
+            f"{SECURITY_POSTERS_KEY}: " + ", ".join(sorted(set(ignored)))
+        )
     if not accepted:
         return None, (
             f"no Security: line at {head} — a risk:T3 pull request needs "
             "`Security: <40-hex sha> — CLEAR|BLOCK` at its tip"
+            + outsider_note
         )
     accepted.sort(key=lambda item: item[0])
     decision = accepted[-1][1]
@@ -679,7 +761,9 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             if verdict:
                 verdicts.append((stamp, verdict, "review comment"))
 
-    comments = api(f"/issues/{number}/comments?per_page=100")
+    # The same page walk as the Security read: a verdict posted after the
+    # hundredth comment is a verdict, not a missing one.
+    comments = security_comments(number)
     for comment in comments:
         if str(comment.get("user", {}).get("login", "")) != reviewer:
             continue

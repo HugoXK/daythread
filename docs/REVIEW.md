@@ -78,10 +78,24 @@ line by line, and a raw `Security:` line inside a fence still voids the body.
 If you need to discuss the line in your evidence, do not paste a
 decision-shaped claim below it — put it in backticks.
 
-**Limit.** This check proves that a compliant line exists at the tip. It does
+**Who may write the line.** A compliant line is evidence only when its author
+is in `securityPosters` in `.github/agent/review-policy.json` — `["HugoXK"]`
+today, read from the base branch like `requiredPass`, so a pull request cannot
+widen the rule that admits its own clearance. A line from any other login is
+not evidence in either direction: it cannot clear a tip and it cannot block
+one, and the check summary names the login it ignored. The key fails closed —
+absent, empty or not a list of logins makes every `risk:T3` gate red, naming the
+key, rather than admitting every commenter. The comment read walks pages, so a
+line after the hundredth comment is judged like any other.
+
+**Limit.** This check proves that a compliant line exists at the tip and that
+its author is in `securityPosters`. That closes the third-party half: an
+account that can comment but holds no seat can no longer mint `CLEAR`, and the
+check summary names the login it ignored. It does
 not prove that the Security seat wrote it — the API attributes every seat to
-the same `HugoXK` login. It therefore does not close the authorship half of
-`#202`; that half is routed to token and seat separation.
+the same `HugoXK` login, so the author of a `risk:T3` pull request can still
+sign the clearance for their own tip. It therefore does not close the authorship half of
+`#202`; that half is routed to token and seat separation (`#319`).
 
 ## What triggers the gate
 
@@ -89,6 +103,32 @@ the same `HugoXK` login. It therefore does not close the authorship half of
 (commit comments do not trigger workflows), and manual dispatch. The script
 checks out the **base** branch, reads `.github/agent/review-policy.json`, and
 executes no PR code.
+
+## What starts a `ci` run
+
+`ci.yml` runs on a push to `main` or a tag, and on a pull request that is
+opened, updated, reopened, edited or labelled. Both halves are deliberate
+(`#314`):
+
+- `pull_request.types` keeps `edited` and `labeled`: a body fixed after a red
+  run, and a `risk:T3` label applied late, must re-run `security-review`,
+  because its checklist reads the body and the label set from the event.
+- `push:` names `main` and tags only, so pushing to a pull request branch no
+  longer starts a second full ten-job run beside the `pull_request` run on the
+  same SHA.
+
+`concurrency.group` is the pull request number, or `github.ref` for a push, so
+a newer push supersedes an older run of the same head. `cancel-in-progress`
+stays `false`: the in-flight run finishes and GitHub drops the superseded
+**pending** run, which reports no conclusion at all and is therefore invisible
+to `gh pr checks` and to `check-verdict.sh`. A **cancelled** run is different —
+it reports `cancelled`, which is red on that SHA until someone reruns it by
+hand: the duplicate runs on `f820b239` (`47343147111`, `47344403728`) and
+`68c177fd` (`47342332433`, `47342332179`, `47342333053`, `47343783459`) are why
+`ci-ok` is not cancellation-neutral. Do not cancel runs to drain the queue.
+
+`tests/test_ci_workflow.py` asserts this on the parsed workflow, and carries the
+pre-change file as its negative control.
 
 ## Requesting review
 
