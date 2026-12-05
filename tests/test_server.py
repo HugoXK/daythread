@@ -357,6 +357,105 @@ class ServerTest(unittest.TestCase):
         # The binding text execution compares against stays raw.
         self.assertIn(credential, raw["approvals"][0]["diff_json"])
 
+    def test_run_list_redacts_a_key_named_secret_in_the_plan(self):
+        # Reviewer 1 at 280591f: `list_runs` keeps `plan` as the stored JSON
+        # string and `display_run` only redacted a dict plan, so the list
+        # endpoint returned `"password":"hunter2-not-a-pattern"` verbatim.
+        credential = "hunter2-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "password": credential,
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        status, listed = self.request("GET", "/v1/runs")
+        self.assertEqual(status, 200)
+        self.assertNotIn(credential, json.dumps(listed))
+        row = next(item for item in listed if item["id"] == created["id"])
+        self.assertIsInstance(row["plan"], str)
+        self.assertIn("[redacted]", row["plan"])
+
+    def test_escaped_json_credential_in_a_step_argument_is_redacted(self):
+        # Review Lead at 280591f: the stored DLP preview carries the arguments
+        # as an escaped JSON string (`\"password\": \"...\"`), which the
+        # read-time text rules did not match, so the preview leaked it on
+        # create and on read.
+        credential = "hunter3-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "note": json.dumps({"password": credential}),
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertNotIn(credential, json.dumps(created))
+        status, shown = self.request("GET", "/v1/runs/{}".format(created["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(credential, json.dumps(shown))
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        self.assertIn(credential, json.dumps(raw["steps"]))
+        self.assertEqual(
+            raw["plan"]["steps"][0]["args"]["note"],
+            json.dumps({"password": credential}),
+        )
+
+    def test_explicit_intent_free_text_redacts_key_named_values(self):
+        # Review Lead minor 2/3 at 280591f: free text only masked the exact
+        # `key=value` spelling, so `client_secret=` and `password: value`
+        # survived a caller-supplied intent.
+        credential = "hunter5-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {"to": "nobody@unknown.example", "subject": "Deck"},
+                    }
+                ],
+                "intent": "send with client_secret=cs-9f8e7d and password: {}".format(
+                    credential
+                ),
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertNotIn(credential, created["intent"])
+        self.assertNotIn("cs-9f8e7d", created["intent"])
+        self.assertIn("client_secret=[redacted]", created["intent"])
+        self.assertIn("password: [redacted]", created["intent"])
+
 
 
 if __name__ == "__main__":

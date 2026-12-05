@@ -200,7 +200,11 @@ def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, 
     if len(actions) < limit:
         for run in data.get("pending_approvals") or []:
             actions.append(
-                {"label": "approve · {}".format(run.get("intent", run.get("tool", "")))}
+                {
+                    "label": "approve · {}".format(
+                        runtime.redact_for_display(run.get("intent", run.get("tool", "")))
+                    )
+                }
             )
     return actions[:limit]
 
@@ -512,7 +516,12 @@ def today_page(
         '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul>'.format(
             "".join(
                 '<li class="card" data-approval>{} · <a href="/ui/approvals">{}</a></li>'.format(
-                    esc(run.get("risk", "risk")), esc(run.get("intent", run.get("tool", "run")))
+                    esc(run.get("risk", "risk")),
+                    esc(
+                        runtime.redact_for_display(
+                            run.get("intent", run.get("tool", "run"))
+                        )
+                    ),
                 )
                 for run in view["approvals"]
             )
@@ -946,7 +955,12 @@ def commitments_page(
 def approvals_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
-    runs = [runtime.get_run(conn, item["id"]) for item in runtime.pending_runs(conn)]
+    # The page is the approver's read surface: build every row from the
+    # display copy so the stored intent and plan text are redacted too.
+    runs = [
+        runtime.display_run(runtime.get_run(conn, item["id"]))
+        for item in runtime.pending_runs(conn)
+    ]
     rows = []
     for position, run in enumerate(runs):
         diff = "\n".join(approval_diff(run))

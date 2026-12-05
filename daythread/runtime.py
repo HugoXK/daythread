@@ -982,18 +982,47 @@ def _redact_value(value: Any) -> Any:
         return {"redacted": True}
 
 
-_DISPLAY_SECRET_MARKERS = ("token", "secret", "password", "api_key", "authorization", "cookie")
+_DISPLAY_SECRET_MARKERS = (
+    "token",
+    "secret",
+    "password",
+    "apikey",
+    "authorization",
+    "cookie",
+)
 # An approver must see who a message goes to; contact PII stays readable while
 # secrets, credentials and card numbers are masked.
 _DISPLAY_VISIBLE_PII = ("email", "phone")
 # A secret can also sit inside a text field: a JSON preview in a summary
-# string, or the `key=value` form `propose_plan` uses for its intent.
+# string (where the inner quotes are escaped), `key=value`, or `key: value`.
+# The text rules use the same marker vocabulary as the key-name rule, as a
+# substring, so `client_secret` and `apiKey` are masked like `token`.
+_DISPLAY_TEXT_KEY = (
+    r"[A-Za-z0-9_.\-]*(?:token|secret|password|api[_-]?key|authorization|cookie)"
+    r"[A-Za-z0-9_.\-]*"
+)
 _DISPLAY_JSON_PAIR = re.compile(
-    r'(?i)("(?:token|secret|password|api_key|authorization|cookie)"\s*:\s*)"(?:[^"\\]|\\.)*"'
+    r'(?i)((?:\\?)"' + _DISPLAY_TEXT_KEY + r'(?:\\?)"\s*:\s*)((?:\\?)")'
+    r'(?:[^"\\]|\\.)*(?:\\?)"'
 )
 _DISPLAY_KEY_VALUE = re.compile(
-    r"(?i)\b(token|secret|password|api_key|authorization|cookie)=(\S+)"
+    r"(?i)\b(" + _DISPLAY_TEXT_KEY + r")(\s*[:=]\s*)(\S+)"
 )
+
+
+def _is_secret_key(key: Any) -> bool:
+    """Whether a mapping key names a credential, whatever its spelling."""
+    normalised = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    return any(marker in normalised for marker in _DISPLAY_SECRET_MARKERS)
+
+
+def _mask_json_pair(match: "re.Match[str]") -> str:
+    prefix, quote = match.group(1), match.group(2)
+    return "{}{}[redacted]{}".format(prefix, quote, quote)
+
+
+def _mask_key_value(match: "re.Match[str]") -> str:
+    return "{}{}[redacted]".format(match.group(1), match.group(2))
 
 
 def _redact_display_text(text: Optional[str]) -> Optional[str]:
@@ -1014,8 +1043,8 @@ def _redact_display_text(text: Optional[str]) -> Optional[str]:
             text = dlp.redact(text, findings)
         except Exception:
             return "[REDACTED]"
-    text = _DISPLAY_JSON_PAIR.sub(lambda match: match.group(1) + '"[redacted]"', text)
-    return _DISPLAY_KEY_VALUE.sub(lambda match: match.group(1) + "=[redacted]", text)
+    text = _DISPLAY_JSON_PAIR.sub(_mask_json_pair, text)
+    return _DISPLAY_KEY_VALUE.sub(_mask_key_value, text)
 
 
 def redact_for_display(value: Any) -> Any:
@@ -1031,7 +1060,7 @@ def redact_for_display(value: Any) -> Any:
         return {
             key: (
                 "[redacted]"
-                if any(marker in str(key).lower() for marker in _DISPLAY_SECRET_MARKERS)
+                if _is_secret_key(key)
                 else redact_for_display(item)
             )
             for key, item in value.items()
@@ -1073,7 +1102,7 @@ def _redact_diff_json(value: Any) -> Any:
     redactor, and serialise it again; a non-JSON string keeps the text path.
     """
     if not isinstance(value, str):
-        return value
+        return redact_for_display(value)
     try:
         parsed = json.loads(value)
     except (TypeError, ValueError):
@@ -1104,7 +1133,11 @@ def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
     if "error" in shown:
         shown["error"] = redact_for_display(shown.get("error"))
     plan = shown.get("plan")
-    if isinstance(plan, dict) and isinstance(plan.get("steps"), list):
+    if isinstance(plan, str):
+        # `list_runs` returns the run row as stored, so its `plan` is still the
+        # JSON text; a dict-only branch let the list endpoint through.
+        shown["plan"] = redact_for_display(plan)
+    elif isinstance(plan, dict) and isinstance(plan.get("steps"), list):
         steps = []
         for step in plan["steps"]:
             if isinstance(step, dict):
