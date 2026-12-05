@@ -34,6 +34,14 @@ typeable, so the decision also requires the commit's email to be the seat's own
 or `unattributed` with the author string it saw; a missing, unparseable or
 unknown-version policy fails closed to `unattributed`, never to an admit. The
 decision is surfaced in the check summary and through `--attribute <author>`.
+
+A `risk:T3` tip needs a `Security: <40-hex sha> — CLEAR|BLOCK` line from
+Security as the first non-empty line of a pull request comment. The read walks
+every comment page, so a line after the hundredth comment decides like any
+other. The walk stops on a short page; if it reaches `MAX_COMMENT_PAGES` with a
+full page still in hand, or a page cannot be read, the tip is failed with
+`security evidence truncated at page <n>; a newer line may exist` rather than
+reported `CLEAR` from a partial read.
 """
 
 from __future__ import annotations
@@ -382,6 +390,14 @@ def bound_verdict(body: str, head: str, *, require_sha: bool) -> str | None:
 
 SECURITY_LINE_RE = re.compile(r"Security: ([0-9a-fA-F]{40}) \u2014 (CLEAR|BLOCK)")
 
+# `#345`: the Security read walks comment pages and a page is 100 comments. The
+# bound exists only so a looping or malformed API cannot read forever: 400 pages
+# is 40,000 comments, far past any real pull request (the largest seen here is
+# the 3,001-comment probe on `#337`, i.e. 31 pages). Reaching it means the walk
+# did not finish, which fails closed — a partial read is never reported `CLEAR`.
+MAX_COMMENT_PAGES = 400
+COMMENTS_PER_PAGE = 100
+
 # `#219`: a later line is void when it opens with the word `Security` once any
 # leading non-letter prefix is ignored (prose included), or when it carries a
 # decision-shaped claim anywhere. Single-line inline code spans are dropped
@@ -578,20 +594,53 @@ def parse_security_line(body: str, head: str) -> dict[str, Any]:
     return {"accepted": True, "decision": match.group(2), "reason": "compliant"}
 
 
+def _security_truncated(page: int) -> str:
+    return f"security evidence truncated at page {page}; a newer line may exist"
+
+
 def pull_security_line(number: int, head: str) -> tuple[str | None, str]:
     """Newest accepted Security decision at the tip, or ``None`` and the gap.
 
     Only pull request comments carry Security evidence. A line bound to another
     SHA is void for this tip, and nothing is inherited from an earlier head:
     a new commit re-arms the requirement.
+
+    Every comment page is read, so a line after the hundredth comment is judged
+    like any other. The walk stops on a short or empty page. If it reaches
+    ``MAX_COMMENT_PAGES`` with a full page still in hand, or a page cannot be
+    read, the answer is the gap and never `CLEAR`: a partial read cannot clear a
+    tip, because the decisive line may be on a page that was never fetched.
     """
     accepted: list[tuple[str, str]] = []
-    for comment in api(f"/issues/{number}/comments?per_page=100"):
-        result = parse_security_line(str(comment.get("body") or ""), head)
-        if result["accepted"]:
-            accepted.append(
-                (str(comment.get("created_at") or ""), str(result["decision"]))
+    page = 1
+    while True:
+        if page > MAX_COMMENT_PAGES:
+            return None, _security_truncated(MAX_COMMENT_PAGES)
+        try:
+            batch = api(
+                f"/issues/{number}/comments?per_page={COMMENTS_PER_PAGE}&page={page}"
             )
+        except Exception as error:  # noqa: BLE001 - a read failure fails closed
+            return None, (
+                f"security evidence unreadable at page {page} ({error}); "
+                "a newer line may exist"
+            )
+        if not isinstance(batch, list):
+            return None, (
+                f"security evidence unreadable at page {page} (not a comment "
+                "list); a newer line may exist"
+            )
+        if not batch:
+            break
+        for comment in batch:
+            result = parse_security_line(str(comment.get("body") or ""), head)
+            if result["accepted"]:
+                accepted.append(
+                    (str(comment.get("created_at") or ""), str(result["decision"]))
+                )
+        if len(batch) < COMMENTS_PER_PAGE:
+            break
+        page += 1
     if not accepted:
         return None, (
             f"no Security: line at {head} — a risk:T3 pull request needs "
