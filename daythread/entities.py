@@ -395,6 +395,9 @@ SENSITIVE_FACT_LEVELS = ("secret", "health")
 MERGE_INSTALLED = "alias_installed"
 MERGE_MOVED = "alias_moved"
 MERGE_FACT = "fact"
+# A merge that repointed and installed nothing still writes one sentinel row,
+# so a v29 merge is distinguishable from a pre-v29 merge with no log at all.
+MERGE_NOOP = "noop"
 
 
 def _entity_ref(
@@ -594,6 +597,16 @@ def merge(
                         "VALUES (?, ?, ?, ?, ?)",
                         (merge_id, MERGE_MOVED, alias, source["id"], target["id"]),
                     )
+                if spelling is None and not fact_ids and not aliases:
+                    # A legitimate merge that moved nothing (the target already
+                    # owned the source spelling) still has to be distinguishable
+                    # from a pre-v29 merge with no log, or its redirect could
+                    # never be split. The sentinel is a move row, not a move.
+                    conn.execute(
+                        "INSERT INTO entity_merge_moves(merge_id, kind, row_id, from_entity, to_entity) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (merge_id, MERGE_NOOP, merge_id, source["id"], target["id"]),
+                    )
                 conn.execute(
                     "UPDATE entities SET merged_into = ?, updated_at = ? WHERE id = ?",
                     (target["id"], now, source["id"]),
@@ -709,6 +722,10 @@ def split(
                         restored_aliases.append(row_id)
                     else:
                         kept_aliases.append(row_id)
+                elif kind == MERGE_NOOP:
+                    # The merge moved nothing; the sentinel marks it as v29 so
+                    # the split can clear the redirect without inventing moves.
+                    continue
                 else:
                     kept_aliases.append(row_id)
 

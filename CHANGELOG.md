@@ -10,7 +10,9 @@
   old spelling would create a second entity and silently undo the merge; a
   spelling owned by a third entity refuses the merge instead of reassigning it.
   Facts with sensitivity `secret`/`health` need `--consent` with a non-empty
-  `--reason`. `dt entity split <merge_id>` walks the move log (migration **v29**,
+  `--reason`. A merge that moves nothing (the target already owns the source
+  spelling) writes a `noop` sentinel, so it is still splittable. `dt entity
+  split <merge_id>` walks the move log (migration **v29**,
   `entity_merge_moves`) and restores exactly the rows that still point at the
   target, deletes the alias the merge installed, clears `merged_into`, and
   reports what it left (`kept`): rows that changed owner since, and facts

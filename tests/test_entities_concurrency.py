@@ -135,6 +135,39 @@ class RestoreIsolationTest(_Base):
         self.assertEqual(restored.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
 
 
+class ZeroMoveMergeTest(_Base):
+    def test_a_merge_that_moves_nothing_is_still_splittable(self):
+        source = self.entity("Maya Chen")
+        target = self.entity("Maya C.")
+        # The target already owns the spelling, so the merge installs nothing
+        # and repoints nothing: the shape that used to leave no move log.
+        entities.add_alias(self.conn, target["id"], "Maya Chen")
+
+        merge = entities.merge(self.conn, source["id"], target["id"], actor="dev1")
+        self.assertEqual(merge["facts_moved"], [])
+        self.assertEqual(merge["aliases_moved"], [])
+        self.assertIsNone(merge["alias_installed"])
+        self.assertEqual(
+            self.scalar("SELECT COUNT(*) FROM entity_merge_moves WHERE merge_id = ?", (merge["id"],)),
+            1,
+            "a zero-move merge must still leave a v29 marker",
+        )
+
+        split = entities.split(self.conn, merge["id"], actor="dev1")
+        self.assertEqual(split["restored_facts"], [])
+        self.assertEqual(split["restored_aliases"], [])
+        self.assertEqual(split["kept_facts"], [])
+        self.assertEqual(split["kept_aliases"], [])
+        self.assertIsNone(
+            self.scalar("SELECT merged_into FROM entities WHERE id = ?", (source["id"],))
+        )
+        self.assertEqual(
+            self.scalar("SELECT entity_id FROM entity_aliases WHERE alias = 'maya chen'"),
+            target["id"],
+            "the alias the target already owned must stay with the target",
+        )
+
+
 class AliasAuditTest(_Base):
     def test_alias_add_and_remove_are_audited_and_ledgered(self):
         entity = self.entity("Maya Chen")

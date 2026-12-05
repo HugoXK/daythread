@@ -92,15 +92,19 @@ merge would move.
 
 `entity_merge_moves` (v29) records what a merge actually touched, one row per
 fact repointed (`kind='fact'`) and per alias row (`kind='alias_moved'` for an
-existing row, `kind='alias_installed'` for the spelling the merge created).
-`entity_merge_splits` holds the split record: when, by whom, and how many facts
-and aliases were restored or kept. Its primary key on `merge_id` is the
-double-split guard.
+existing row, `kind='alias_installed'` for the spelling the merge created). A
+merge that moved nothing — the target already owned the source spelling — writes
+one `kind='noop'` sentinel row, so a v29 merge is distinguishable from a
+pre-v29 merge that has no log at all. `entity_merge_splits` holds the split
+record: when, by whom, and how many facts and aliases were restored or kept.
+Its primary key on `merge_id` is the double-split guard.
 
 Without the log a split could only infer from `entity_aliases` and `facts`, and
 an alias the target already owned would be indistinguishable from one the merge
 brought over. That is why the log is the authority, not a cache: a merge written
-by an older build has no rows, and `split` refuses it rather than guessing.
+by an older build has no rows, and `split` refuses it rather than guessing. A
+zero-move merge is not that shape: it has its `noop` row, so `split` clears the
+redirect and leaves the alias with the target.
 
 ### What a split restores, and what it cannot
 
