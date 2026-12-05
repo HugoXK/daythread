@@ -35,6 +35,7 @@ _TAXONOMY = {
     "budget_exceeded": (429, "budget", False, "Raise the budget for this run or wait for the window to reset, then retry.", "Budget exceeded"),
     "budget_charge_failed": (500, "budget", False, "The step's own outcome stands; inspect the run and the `budget.charge_failed` audit row, clear disk or lock pressure, then resume the run.", "Charge failed"),
     "lease_lost": (409, "conflict", True, "Another executor owns this run now; re-read the run and continue from its state.", "Lease lost"),
+    "approval_stale": (409, "conflict", False, "Re-read the run and approve the new diff: the plan changed after the approval was recorded.", "Approval stale"),
     "uncertain_outcome": (409, "conflict", False, "Inspect the step result before resuming; a non-idempotent call may have run.", "Uncertain outcome"),
     "fencing_rejected": (409, "conflict", False, "Re-read the run: a newer claim owns it, so this executor must stop without writing.", "Stale fencing token"),
     "provider_error": (502, "network", True, "Reconnect the provider (`dt provider connect <name>`) and retry; rate limits clear on their own.", "Provider failed"),
@@ -298,6 +299,12 @@ class ProviderError(DaythreadError):
 
 class BackupError(DaythreadError):
     code = "backup_error"
+
+
+class ApprovalStaleError(DaythreadError):
+    """The plan changed after the approval was recorded; execution is refused."""
+
+    code = "approval_stale"
 
 
 class MigrationError(DaythreadError):

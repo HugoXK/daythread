@@ -1901,6 +1901,77 @@ def _migrate_v29(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v30(conn: sqlite3.Connection) -> None:
+    # Approval records bound to the diff the approver was shown (#354).
+    # ``legacy`` marks a row reconstructed from a pre-v30 ``approval`` ledger
+    # step; the ledger is evidence, so it is never rewritten by this migration.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS approvals (
+            id            TEXT PRIMARY KEY,
+            run_id        TEXT NOT NULL,
+            step_id       TEXT,
+            action        TEXT NOT NULL,
+            resource      TEXT NOT NULL DEFAULT '',
+            diff_json     TEXT NOT NULL,
+            diff_hash     TEXT NOT NULL,
+            risk          TEXT NOT NULL,
+            taint         TEXT NOT NULL,
+            scope         TEXT,
+            status        TEXT NOT NULL,
+            expires_at    TEXT,
+            decided_at    TEXT,
+            approver      TEXT,
+            receipt_json  TEXT,
+            legacy        INTEGER NOT NULL DEFAULT 0,
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_approvals_run_status
+            ON approvals(run_id, status);
+        CREATE INDEX IF NOT EXISTS idx_approvals_status_expires
+            ON approvals(status, expires_at);
+        """,
+    )
+    rows = conn.execute(
+        "SELECT id, run_id, payload, created_at FROM run_steps"
+        " WHERE kind = 'approval' ORDER BY seq ASC"
+    ).fetchall()
+    for row in rows:
+        run = conn.execute(
+            "SELECT plan, tool, risk, taint FROM runs WHERE id = ?",
+            (row["run_id"],),
+        ).fetchone()
+        if run is None:
+            continue
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        approver = payload.get("approver") if isinstance(payload, dict) else None
+        plan_text = run["plan"] or "{}"
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO approvals(
+                id, run_id, step_id, action, resource, diff_json, diff_hash,
+                risk, taint, scope, status, expires_at, decided_at, approver,
+                receipt_json, legacy, created_at
+            ) VALUES (?, ?, NULL, ?, '', ?, ?, ?, ?, NULL, 'approved', NULL, ?, ?, NULL, 1, ?)
+            """,
+            (
+                "legacy-{}".format(row["id"]),
+                row["run_id"],
+                run["tool"] or "",
+                plan_text,
+                hashlib.sha256(plan_text.encode("utf-8")).hexdigest(),
+                run["risk"] or "read",
+                run["taint"] or "trusted",
+                row["created_at"],
+                approver,
+                row["created_at"],
+            ),
+        )
+
 def _migrate_v31(conn: sqlite3.Connection) -> None:
     # Operational controls (#121 G03): the kill switch and feature flags are
     # durable state read by the runtime gate, so they need tables rather than
@@ -1969,6 +2040,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(27, "not_replayable marker on runs", _migrate_v27),
     Migration(28, "redacted replay recordings", _migrate_v28),
     Migration(29, "entity merge move log and split records", _migrate_v29),
+    Migration(30, "approval records with diff binding", _migrate_v30),
     Migration(31, "feature flags and the kill switch", _migrate_v31),
 )
 

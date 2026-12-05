@@ -221,6 +221,8 @@ def build_parser() -> argparse.ArgumentParser:
     unfreeze_p.add_argument("--scope", choices=("external", "proactivity", "sync", "all"),
                             default="all")
     unfreeze_p.add_argument("--actor", default="user")
+    unfreeze_p.add_argument("--yes", action="store_true",
+                            help="confirm clearing the freeze")
     unfreeze_p.add_argument("--json", action="store_true", dest="as_json",
                             default=argparse.SUPPRESS)
     safe_mode_p = sub.add_parser(
@@ -3138,6 +3140,8 @@ def _freeze(args: argparse.Namespace, conn) -> None:
 
 
 def _unfreeze(args: argparse.Namespace, conn) -> None:
+    if not args.yes:
+        raise ValidationError("clearing a freeze requires confirmation (pass --yes)")
     row = controls.unfreeze(conn, args.scope, actor=args.actor)
     if args.as_json:
         _print_json(row)
@@ -4266,6 +4270,12 @@ def _print_run(
             print("    {:<4} {:<18} deps={}".format(step["id"], step["tool"], deps))
     if run.get("budget"):
         print("  budget: {}".format(json.dumps(run["budget"], sort_keys=True)))
+    for approval in run.get("approvals") or []:
+        print(
+            "  approval: {}  status={}  diff_hash={}".format(
+                approval["id"], approval["status"], approval["diff_hash"]
+            )
+        )
     if run.get("checkpoint"):
         done = run["checkpoint"].get("completed", [])
         if done:

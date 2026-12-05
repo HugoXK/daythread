@@ -144,6 +144,8 @@ class FreezeTest(ControlsCase):
         with self.assertRaises(PolicyDeniedError):
             connectors.call_action(self.conn, None, "no-such-connector", "send", {})
         with self.assertRaises(PolicyDeniedError):
+            connectors.sync(self.conn, "no-such-connector")
+        with self.assertRaises(PolicyDeniedError):
             mcp.call(self.conn, "no-such-server", "tool", {})
 
     def test_sync_push_and_pull_refuse_while_sync_is_frozen(self):
@@ -189,7 +191,10 @@ class FreezeTest(ControlsCase):
         )
         self.assertEqual(code, 0, out)
         self.assertIn("freeze external: on", out)
-        code, out, _ = run_cli(["--home", str(self.home), "unfreeze"])
+        code, _, err = run_cli(["--home", str(self.home), "unfreeze"])
+        self.assertEqual(code, 1)
+        self.assertIn("requires confirmation", err)
+        code, out, _ = run_cli(["--home", str(self.home), "unfreeze", "--yes"])
         self.assertEqual(code, 0)
         self.assertIn("cleared external", out)
 
@@ -215,6 +220,10 @@ class SafeModeTest(ControlsCase):
             connectors.call_action(self.conn, None, "c", "send", {})
         with self.assertRaises(PolicyDeniedError):
             mcp.call(self.conn, "s", "tool", {})
+        # Repro from the review: an unknown connector used to raise KeyError
+        # before the controls gate could refuse it.
+        with self.assertRaises(PolicyDeniedError):
+            connectors.sync(self.conn, "no-such-connector")
         with self.assertRaises(PolicyDeniedError):
             webhook.ingest(self.conn, "source", {"a": 1})
         with self.assertRaises(PolicyDeniedError):

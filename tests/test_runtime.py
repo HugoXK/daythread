@@ -848,6 +848,33 @@ class OutboundAndDlpGateTest(unittest.TestCase):
         self.assertEqual(item["decision"], "deny")
         self.assertIn("controls unreadable", item["reason"])
 
+    def test_a_freeze_denies_a_connector_sync_step(self):
+        controls.freeze(self.conn, "external", "ops drill")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "connector.sync",
+            {"connector": "mock.gmail"},
+        )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("frozen: external scope", item["reason"])
+
+    def test_unparsable_mcp_target_is_at_most_ask_and_consent_is_not_consulted(self):
+        with mock.patch.object(
+            consent, "authorize", side_effect=AssertionError("consent consulted")
+        ):
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "mcp.call",
+                {"url": 123, "name": "x"},
+            )
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "ask")
+        self.assertIn("unparsable target", item["reason"])
+
     def test_dlp_scanner_error_fails_closed(self):
         with mock.patch("daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")):
             run = runtime.propose(

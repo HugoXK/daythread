@@ -1987,6 +1987,11 @@ def sync(
     home: Optional[Any] = None,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
 ) -> Dict[str, Any]:
+    # The controls gate runs before the lookup: a frozen external scope or safe
+    # mode must refuse a sync the same way it refuses connect and call_action,
+    # including for an unknown connector id.
+    controls.refuse_if_safe_mode(conn, "sync {}".format(connector_id))
+    controls.refuse_if_frozen(conn, "external", "connector {}".format(connector_id))
     spec = get_connector(connector_id)
     row = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()
     if row is None or row["status"] != "connected":

@@ -55,7 +55,7 @@ class RegistryTest(unittest.TestCase):
         # v25 adds the delta sync op log; v26 marks estimated ledger rows;
         # v27 records which replay sources a run could not inject; v28 redacts
         # replay recordings; v29 adds the entity merge move log and split records;
-        # v31 adds the operational controls (v30 is #366's approval records).
+        # v30 adds the approval records; v31 adds the operational controls.
         self.assertEqual(migrations.LATEST_VERSION, 31)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
