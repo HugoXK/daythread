@@ -49,6 +49,19 @@ def _now() -> str:
     return utc_now()
 
 
+class ControlStateUnavailable(RuntimeError):
+    """The controls state could not be read, so "off" would be a guess.
+
+    A missing table on a pre-controls schema is "off by design"; every other
+    read fault — a lock, an I/O error, a corrupt file — is unknown state, and
+    the gate must treat an unknown kill switch as engaged.
+    """
+
+
+def _missing_controls_table(exc: sqlite3.Error) -> bool:
+    return "no such table" in str(exc).lower()
+
+
 def _truthy(value: Optional[str]) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -206,8 +219,11 @@ def _active_freezes(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
             "SELECT id, scope, reason, created_at, cleared_at, cleared_by FROM freezes "
             "WHERE cleared_at IS NULL ORDER BY created_at"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return []
+    except sqlite3.Error as exc:
+        if _missing_controls_table(exc):
+            # Pre-controls schema: no freezes table is documented "not frozen".
+            return []
+        raise ControlStateUnavailable("freeze state unreadable: {}".format(exc)) from exc
     return [dict(row) for row in rows]
 
 
@@ -277,27 +293,50 @@ def active_freezes(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
 
 
 def frozen(conn: sqlite3.Connection, scope: str = "external") -> bool:
-    """True when ``scope`` (or ``all``) is frozen.  Never raises."""
+    """True when ``scope`` (or ``all``) is frozen.  Never raises.
+
+    A read that faults is reported frozen, not unfrozen: the kill switch fails
+    closed, so a lock or a corrupt table cannot open a scope it cannot see.
+    """
+    try:
+        freezes = _active_freezes(conn)
+    except (ControlStateUnavailable, sqlite3.Error):
+        return True
     if scope == "all":
-        return bool(_active_freezes(conn))
-    return any(item["scope"] in (scope, "all") for item in _active_freezes(conn))
+        return bool(freezes)
+    return any(item["scope"] in (scope, "all") for item in freezes)
 
 
 def _touch_freeze_metrics(conn: sqlite3.Connection) -> None:
     try:
         obs.set_metric(conn, "freeze.active_scopes", float(len(_active_freezes(conn))))
-    except sqlite3.OperationalError:
+    except (ControlStateUnavailable, sqlite3.Error):
         pass
 
 
 # ----------------------------------------------------------------------- safe mode
 
 
-def safe_mode_enabled(conn: sqlite3.Connection) -> bool:
+def _safe_mode_state(conn: sqlite3.Connection) -> bool:
+    """The stored safe-mode flag, or ``ControlStateUnavailable`` on a read fault."""
     try:
         return _truthy(get_setting(conn, SAFE_MODE_SETTING, SAFE_MODE_OFF))
-    except sqlite3.OperationalError:
-        return False
+    except sqlite3.Error as exc:
+        if _missing_controls_table(exc):
+            return False
+        raise ControlStateUnavailable("safe mode state unreadable: {}".format(exc)) from exc
+
+
+def safe_mode_enabled(conn: sqlite3.Connection) -> bool:
+    """True when local-only safe mode is on.  Never raises.
+
+    An unreadable setting reads as on: the mode fails closed, so a fault cannot
+    silently restore egress.
+    """
+    try:
+        return _safe_mode_state(conn)
+    except (ControlStateUnavailable, sqlite3.Error):
+        return True
 
 
 def safe_mode_egress_before(conn: sqlite3.Connection) -> Optional[str]:
@@ -354,28 +393,57 @@ def leave_safe_mode(conn: sqlite3.Connection, actor: str = "user", confirm: bool
 def _touch_safe_mode_metric(conn: sqlite3.Connection) -> None:
     try:
         obs.set_metric(conn, "safe_mode.active", 1.0 if safe_mode_enabled(conn) else 0.0)
-    except sqlite3.OperationalError:
+    except (ControlStateUnavailable, sqlite3.Error):
         pass
 
 
 # ------------------------------------------------------------------- enforcement
 
 
+def _matching_freezes(
+    freezes: List[Dict[str, Any]], scope: str
+) -> List[Dict[str, Any]]:
+    if scope == "all":
+        return list(freezes)
+    return [item for item in freezes if item["scope"] in (scope, "all")]
+
+
 def refuse_if_frozen(conn: sqlite3.Connection, scope: str, what: str) -> None:
-    """Raise ``PolicyDeniedError`` when ``scope`` (or ``all``) is frozen."""
-    if not frozen(conn, scope):
+    """Raise ``PolicyDeniedError`` when ``scope`` (or ``all``) is frozen.
+
+    An unreadable freeze state refuses too: the caller cannot prove the scope is
+    open, so the kill switch stays closed.
+    """
+    try:
+        freezes = _active_freezes(conn)
+    except (ControlStateUnavailable, sqlite3.Error) as exc:
+        raise PolicyDeniedError(
+            "{} is refused: the {} scope is frozen (controls unreadable: {})".format(
+                what, scope, exc
+            )
+        ) from exc
+    matching = _matching_freezes(freezes, scope)
+    if not matching:
         return
-    reasons = [item["reason"] for item in _active_freezes(conn) if item["scope"] in (scope, "all")]
     raise PolicyDeniedError(
         "{} is refused: the {} scope is frozen ({})".format(
-            what, scope, reasons[0] if reasons else "no reason recorded"
+            what, scope, matching[0]["reason"] or "no reason recorded"
         )
     )
 
 
 def refuse_if_safe_mode(conn: sqlite3.Connection, what: str) -> None:
-    """Raise ``PolicyDeniedError`` when local-only safe mode is on."""
-    if safe_mode_enabled(conn):
+    """Raise ``PolicyDeniedError`` when local-only safe mode is on.
+
+    An unreadable flag refuses as well: safe mode fails closed.
+    """
+    try:
+        enabled = _safe_mode_state(conn)
+    except (ControlStateUnavailable, sqlite3.Error) as exc:
+        raise PolicyDeniedError(
+            "{} is refused: safe mode is on (controls unreadable: {})".format(what, exc)
+        ) from exc
+    if enabled:
         raise PolicyDeniedError("{} is refused: safe mode is on".format(what))
 
 
@@ -383,22 +451,47 @@ def gate_denial(conn: sqlite3.Connection, scope: str = "external") -> Optional[s
     """The reason string the runtime gate should deny with, or ``None``.
 
     Kept as a string-returning helper so the gate can put the same sentence in
-    its decision item that the refusal exception would carry.
+    its decision item that the refusal exception would carry.  A read that
+    faults returns a denial here rather than ``None``: unknown controls state is
+    a freeze, never an absence of one.
     """
-    if safe_mode_enabled(conn):
+    try:
+        safe_mode = _safe_mode_state(conn)
+        freezes = _active_freezes(conn)
+    except (ControlStateUnavailable, sqlite3.Error) as exc:
+        return "controls unreadable: {}".format(exc)
+    if safe_mode:
         return "safe mode: local-only, external actions denied"
-    if frozen(conn, scope):
-        reasons = [item["reason"] for item in _active_freezes(conn) if item["scope"] in (scope, "all")]
-        return "frozen: {} scope ({})".format(scope, reasons[0] if reasons else "no reason recorded")
+    matching = _matching_freezes(freezes, scope)
+    if matching:
+        return "frozen: {} scope ({})".format(
+            scope, matching[0]["reason"] or "no reason recorded"
+        )
     return None
 
 
 def status(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """One document for ``/v1/health``, ``/v1/metrics`` and the CLI."""
-    freezes = _active_freezes(conn)
+    """One document for ``/v1/health``, ``/v1/metrics`` and the CLI.
+
+    A controls store that cannot be read reports safe mode on and names the
+    error instead of failing the health probe: the display stays fail-closed and
+    the caller still sees why the numbers are missing.
+    """
+    try:
+        freezes = _active_freezes(conn)
+        safe_mode = _safe_mode_state(conn)
+        flags = list_flags(conn)
+    except (ControlStateUnavailable, sqlite3.Error) as exc:
+        return {
+            "safe_mode": True,
+            "frozen": [],
+            "freezes": [],
+            "flags": {},
+            "error": "controls unreadable: {}".format(exc),
+        }
     return {
-        "safe_mode": safe_mode_enabled(conn),
+        "safe_mode": safe_mode,
         "frozen": [item["scope"] for item in freezes],
         "freezes": freezes,
-        "flags": {item["name"]: item["enabled"] for item in list_flags(conn) if item["enabled"]},
+        "flags": {item["name"]: item["enabled"] for item in flags if item["enabled"]},
     }

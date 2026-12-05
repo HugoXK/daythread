@@ -1901,7 +1901,7 @@ def _migrate_v29(conn: sqlite3.Connection) -> None:
     )
 
 
-def _migrate_v30(conn: sqlite3.Connection) -> None:
+def _migrate_v31(conn: sqlite3.Connection) -> None:
     # Operational controls (#121 G03): the kill switch and feature flags are
     # durable state read by the runtime gate, so they need tables rather than
     # ad-hoc settings rows. ``freezes`` keeps cleared rows (``cleared_at``) so
@@ -1969,7 +1969,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(27, "not_replayable marker on runs", _migrate_v27),
     Migration(28, "redacted replay recordings", _migrate_v28),
     Migration(29, "entity merge move log and split records", _migrate_v29),
-    Migration(30, "feature flags and the kill switch", _migrate_v30),
+    Migration(31, "feature flags and the kill switch", _migrate_v31),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

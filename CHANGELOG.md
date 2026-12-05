@@ -4,7 +4,7 @@
 
 - Operational controls land as durable state the runtime gate reads, not config
   reads: `dt flags`, `dt freeze`/`dt unfreeze`, `dt safe-mode`, `dt controls`
-  (migration **v30**, `flags` and `freezes`). A freeze denies outbound steps and
+  (migration **v31**, `flags` and `freezes`). A freeze denies outbound steps and
   cannot be lifted by an approval or a standing consent, silences proactive
   delivery without discarding candidates, refuses sync push/pull, and is
   reported by `/v1/health`, `/metrics`, and an undismissable UI banner; safe

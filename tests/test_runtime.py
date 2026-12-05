@@ -804,6 +804,50 @@ class OutboundAndDlpGateTest(unittest.TestCase):
         self.assertIn("frozen: external scope", item["reason"])
         self.assertNotIn("consent_id", item)
 
+    def test_a_faulted_freeze_read_denies_the_step(self):
+        import sqlite3
+
+        with mock.patch.object(
+            controls,
+            "_active_freezes",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "message.send",
+                {"to": "maya@example.com", "subject": "Deck", "body": "hello"},
+            )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        # A read that faults is a freeze, not an absence of one: the decision
+        # must be the hard deny, not the `ask` an unfrozen external step gets.
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("controls unreadable", item["reason"])
+
+    def test_a_faulted_safe_mode_read_denies_the_step(self):
+        import sqlite3
+
+        real_get_setting = controls.get_setting
+
+        def flaky_get_setting(conn, key, default=None):
+            if key == controls.SAFE_MODE_SETTING:
+                raise sqlite3.OperationalError("database is locked")
+            return real_get_setting(conn, key, default)
+
+        with mock.patch.object(controls, "get_setting", side_effect=flaky_get_setting):
+            self.assertTrue(controls.safe_mode_enabled(self.conn))
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "message.send",
+                {"to": "maya@example.com", "subject": "Deck", "body": "hello"},
+            )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("controls unreadable", item["reason"])
+
     def test_dlp_scanner_error_fails_closed(self):
         with mock.patch("daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")):
             run = runtime.propose(

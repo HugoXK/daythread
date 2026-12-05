@@ -704,18 +704,20 @@ def _dlp_gate(
 def _control_denial(
     conn: sqlite3.Connection, spec: Any, step: Dict[str, Any]
 ) -> Optional[str]:
-    """The kill-switch/safe-mode denial for an external step, if one applies."""
+    """The kill-switch/safe-mode denial for an external step, if one applies.
+
+    A controls read that faults denies: the gate cannot prove the switch is
+    open, so it must not let the step through as if it were.
+    """
     if step.get("tool") not in CONTROL_SCOPED_TOOLS and spec.risk not in (
         "external",
         "destructive",
     ):
         return None
     try:
-        from . import controls
-
         return controls.gate_denial(conn)
-    except (sqlite3.OperationalError, AttributeError, ImportError):
-        return None
+    except Exception as exc:  # noqa: BLE001 - unknown controls state is a deny
+        return "controls unreadable: {}".format(exc)
 
 
 def policy_request(step: Dict[str, Any], taint: str) -> policy.Request:
@@ -1280,7 +1282,8 @@ def _freeze_denial(conn: sqlite3.Connection, step: Dict[str, Any]) -> Optional[s
     Only an external step is stopped by an ``external`` freeze or safe mode; a
     read-only plan keeps running, because flipping the switch must not turn a
     half-done local run into a failure it cannot resume. A missing controls
-    table (older schema) is "not frozen".
+    table (older schema) is "not frozen"; any other read fault is a freeze, so
+    this returns the denial instead of ``None``.
     """
     try:
         spec = get_tool(step["tool"])
@@ -1294,8 +1297,8 @@ def _freeze_denial(conn: sqlite3.Connection, step: Dict[str, Any]) -> Optional[s
         return None
     try:
         return controls.gate_denial(conn)
-    except Exception:  # noqa: BLE001 - never fail open on a status read
-        return None
+    except Exception as exc:  # noqa: BLE001 - never fail open on a status read
+        return "controls unreadable: {}".format(exc)
 
 
 def execute_run(

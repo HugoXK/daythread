@@ -290,6 +290,47 @@ class FreezeMidRunTest(ControlsCase):
         run = runtime_propose_read_only(self.conn, self.home)
         self.assertEqual(run["state"], "completed")
 
+    def test_external_step_stops_when_the_freeze_read_faults(self):
+        import sqlite3
+        from unittest import mock
+
+        from daythread import runtime
+
+        steps = [
+            {"id": "s1", "tool": "note.write",
+             "args": {"path": "local.md", "content": "local"}},
+            {"id": "s2", "tool": "message.send",
+             "args": {"to": "maya@example.com", "subject": "two", "body": "two"},
+             "depends_on": ["s1"]},
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "pending_approval")
+
+        original = runtime._execute_step
+        fault = {"armed": False}
+
+        def first_step_arms_the_fault(*args, **kwargs):
+            result = original(*args, **kwargs)
+            fault["armed"] = True
+            return result
+
+        real_active_freezes = controls._active_freezes
+
+        def flaky_active_freezes(conn):
+            if fault["armed"]:
+                raise sqlite3.OperationalError("database is locked")
+            return real_active_freezes(conn)
+
+        with mock.patch.object(controls, "_active_freezes", side_effect=flaky_active_freezes), \
+                mock.patch.object(runtime, "_execute_step", side_effect=first_step_arms_the_fault):
+            finished = runtime.approve(self.conn, self.home, run["id"])
+
+        # The step after the fault is stopped: an unknown controls state is a
+        # freeze, so the between-steps check must not report "not frozen".
+        self.assertEqual(finished["state"], "failed")
+        self.assertIn("controls unreadable", finished.get("error") or "")
+        self.assertFalse((self.home / "outbox" / "sent.jsonl").exists())
+
 
 def runtime_propose_read_only(conn, home):
     from daythread import runtime
