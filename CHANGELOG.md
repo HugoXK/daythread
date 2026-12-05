@@ -15,6 +15,16 @@
   may exist` (or the `(not a comment list)` form) when a page read fails.
   Tests serve 3,001 comments page by page (31 pages) in both directions, a
   truncated walk, and a raising page read.
+- `review-gate` now checks *who* posts Security evidence on a `risk:T3` tip
+  (#318): a `Security: <40-hex sha> — CLEAR|BLOCK` line counts only when its
+  `user.login` is in the new `securityPosters` list in
+  `.github/agent/review-policy.json` (today `["HugoXK"]`), read from the base
+  branch so a pull request cannot widen its own gate. A line from any other
+  login neither clears nor blocks, and the check summary names that login. The
+  comment read walks every page, so an allowlisted line after the hundredth
+  comment still decides the tip, and a missing, empty or non-list
+  `securityPosters` fails closed naming the key. Third-party accounts are
+  closed; the author and the Security seat still share one login (`#319`).
 - A v1 sync bundle's tombstone now reaches a target that already holds the fact
   (#289): `backup.restore_payload` was `INSERT OR IGNORE`, so a delete in a
   newer payload was dropped silently and the target kept the row live. The facts

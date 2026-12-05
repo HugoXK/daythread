@@ -89,10 +89,23 @@ line by line, and a raw `Security:` line inside a fence still voids the body.
 If you need to discuss the line in your evidence, do not paste a
 decision-shaped claim below it — put it in backticks.
 
-**Limit.** This check proves that a compliant line exists at the tip. It does
-not prove that the Security seat wrote it — the API attributes every seat to
-the same `HugoXK` login. It therefore does not close the authorship half of
-`#202`; that half is routed to token and seat separation.
+**Who may post it.** An accepted line is evidence only when its author is in
+the `securityPosters` list in `.github/agent/review-policy.json`, read from the
+base branch. Today that list is `["HugoXK"]` — the login the Security seat
+posts with. A line from any other login neither clears nor blocks, and the
+check summary names that login so the attempt is visible: an allowlisted
+`CLEAR` beside a stranger's `BLOCK` is still a `CLEAR`. The same-tip rule
+applies inside the allowlist — the newest allowlisted line wins, and a later
+stranger line cannot override it. A missing, empty or non-list
+`securityPosters` is a failure that names the key, never a silent skip. Every
+comment page is read, so an allowlisted line after the hundredth comment counts
+like any other.
+
+**Limit.** The author rule narrows who can issue the line; it does not prove
+that the Security seat wrote it — the API attributes every seat to the same
+`HugoXK` login, so the author of a `risk:T3` pull request can still post their
+own clearance at their own tip. Third-party accounts are closed; the authorship
+half of `#202` is routed to token and seat separation (`#319`).
 
 ## What triggers the gate
 

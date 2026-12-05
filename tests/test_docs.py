@@ -109,8 +109,19 @@ class ReviewDocTest(unittest.TestCase):
             "A body that carries a void form anywhere is rejected even when a",
             section,
         )
-        self.assertIn("does\nnot prove that the Security seat wrote it", section)
-        self.assertIn("does not close the authorship half", section)
+        flat = " ".join(section.split())
+        self.assertIn("does not prove that the Security seat wrote it", flat)
+        self.assertIn("the authorship half of `#202` is routed", flat)
+
+    def test_the_t3_security_section_states_the_poster_allowlist(self):
+        """`#318` AC: who may post the line, fail-closed, and what stays open."""
+        section = _review_security_section()
+        self.assertIn("securityPosters", section)
+        self.assertIn("`.github/agent/review-policy.json`", section)
+        self.assertIn("failure that names the key", section)
+        self.assertIn("Every comment page is read", section)
+        self.assertIn("after the hundredth comment", section)
+        self.assertIn("`#319`", section)
 
     def test_the_doc_states_the_opens_with_rule_after_any_leading_prefix(self):
         """`#219` AC5a/5d: one prose predicate, prefixed; the general sentence."""
