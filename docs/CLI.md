@@ -789,6 +789,47 @@ closed** (`ask`), rather than assuming consent. `dt approve <id> --standing
 and the grant exists, or nothing is written and the run stays
 `pending_approval`.
 
+## Operational controls (flags, freeze, safe mode)
+
+```bash
+dt flags list [--json]
+dt flags set <name> on|off [--actor user] [--scope <label>] [--json]
+dt flags reset <name> [--actor user] [--json]
+dt freeze [--scope external|proactivity|sync|all] --reason "..." [--actor user]
+dt unfreeze [--scope external|proactivity|sync|all] [--actor user]
+dt safe-mode on [--actor user]
+dt safe-mode off --yes [--actor user]
+dt controls [--json]
+```
+
+Three durable controls, one table pair (`flags`, `freezes`) and one setting
+(`safe_mode`), all read by the runtime gate rather than by scattered config
+reads. Every transition writes one `audit` row naming the actor and the old and
+new value; `dt controls` prints the state the gate sees.
+
+**Flags** are staged rollout switches. The documented defaults are `policy_v2`,
+`crdt_sync`, `bandit_proactivity`, and `local_model`, all **off** until their
+owning issue lands. An unknown flag evaluates to its default, so a typo cannot
+gate a feature on, and a missing `flags` table (an older schema) also reads as
+off instead of raising. `dt flags reset` drops the row and returns to the
+default; `set` accepts any name, and the row records who changed it.
+
+**Freeze** is the kill switch. `external` denies outbound steps (connector
+calls, MCP calls, webhook ingest) and cannot be lifted by an approval or a
+standing consent; `proactivity` silences proactive delivery and leaves the
+candidates `new` so they are offered again after the clear; `sync` refuses push
+and pull; `all` covers every scope. A freeze is durable across restarts, needs a
+non-empty `--reason`, and is reported by `/v1/health`, `/metrics`, and
+`dt controls`. Clearing is per scope (`dt unfreeze --scope sync`) or all at
+once; the cleared row is kept for the audit record.
+
+**Safe mode** is local-only: it forces `model.egress=local_only` and refuses
+connector calls, MCP calls, webhook ingest, and sync push/pull before any
+lookup, so a tool or connector cannot talk its way past it. Entering records the
+previous egress value and leaving restores it; `off` requires `--yes` because
+it re-opens the network boundary. Both transitions are audited and the state is
+visible in `/v1/health`, `/metrics`, and the UI banner.
+
 ## Policy documents
 
 `dt policy` reads and writes the risk gate; the document face is a versioned JSON

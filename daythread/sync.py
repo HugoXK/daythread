@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote
 
-from . import backup, crypto, migrations, net, obs, syncops
+from . import backup, controls, crypto, migrations, net, obs, syncops
 from .db import canonical, utc_now
 from .errors import BackupError, DaythreadError, ProviderError
 
@@ -337,6 +337,8 @@ def push(
     full payload. The cursor only advances after the relay accepted the bundle,
     so an interrupted push re-sends the same ops instead of losing them.
     """
+    controls.refuse_if_safe_mode(conn, "sync push")
+    controls.refuse_if_frozen(conn, "sync", "sync push")
     if on_conflict not in ("fail", "pull"):
         raise ValueError("on_conflict must be fail or pull")
     if since not in ("auto", None) and not isinstance(since, dict):
@@ -418,6 +420,8 @@ def pull(
     bundle is re-applied from the top; the relay still serves one bundle per
     device, so recovery cannot invent ops the peer never uploaded.
     """
+    controls.refuse_if_safe_mode(conn, "sync pull")
+    controls.refuse_if_frozen(conn, "sync", "sync pull")
     target = remote_device or device_id(conn)
     with net.bind(conn):
         bundle = _relay_request(

@@ -96,10 +96,30 @@ class GeneratorTest(unittest.TestCase):
         lines = self._block(policy, "(allow file-write*")
         self.assertEqual(lines, [
             "(subpath {})".format(json.dumps(str(self.home / "write"))),
+            "(subpath {})".format(json.dumps(str(self.step))),
             '(literal "/dev/null")',
             '(literal "/dev/stdout")',
             '(literal "/dev/stderr")',
         ])
+
+    def test_seatbelt_grants_the_step_temp_the_child_tmpdir_points_at(self):
+        """#335: the child's TMPDIR is the step temp, so the profile must allow it."""
+        policy = self._policy(profile_paths())
+        writes = self._paths(self._block(policy, "(allow file-write*"))
+        reads = self._paths(self._block(policy, "(allow file-read*"))
+        self.assertIn(str(self.step), writes)
+        self.assertIn(str(self.step), reads)
+        self.assertEqual(writes.count(str(self.step)), 1)
+        # The same path the backend hands the child, not a sibling directory.
+        env = dict(sandbox._child_env(profile_paths(), self.home, "sandbox-exec", self.step))
+        self.assertEqual(env["TMPDIR"], str(self.step))
+
+    def test_seatbelt_does_not_duplicate_a_declared_root_covering_the_step_temp(self):
+        declared = SandboxProfile(fs_write=("$HOME",))
+        policy = sandbox.seatbelt_profile(declared, self.home, self.step)
+        writes = self._paths(self._block(policy, "(allow file-write*"))
+        self.assertEqual(writes, [str(self.home)])
+        self.assertNotIn(str(self.step), writes)
 
     def test_seatbelt_allows_network_outbound_only_when_undeclared(self):
         self.assertIn("(allow network-outbound)",

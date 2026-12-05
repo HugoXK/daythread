@@ -74,7 +74,35 @@ Explain walks the same evaluation and prints the ordered match chain, the winnin
 and any inert rules. Secret-shaped arguments are redacted before printing, in CLI, API and ledger
 output alike. Nothing in explain may write.
 
-## 8. Non-goals
+## 8. Outbound targets and DLP findings
+
+`runtime._decisions()` extracts one outbound target per step with
+`outbound.extract_target(tool, args)` and classifies it with `outbound.classify(conn, kind, value)`.
+A target key that is present but unparsable is at most `ask`; an extraction or classification error,
+or a malformed value the classifier rejects, fails closed to `deny`. An unknown or unallowlisted
+target is at most `ask`, never `allow`. An outbound `deny` (including a deny-listed domain) is final:
+neither consent nor approval can lift it, and approval re-runs the gate before executing. An outbound
+`ask` is not widened by a standing consent either: consent narrows only a policy `ask` that no
+outbound or DLP gate produced.
+
+The same function scans each step payload with
+`dlp.scan(canonical({"args": ...}))`. Findings are stored as kind, severity, span, detector and
+SHA-256 only, never as match text. `dlp.mode` is read with `get_setting(conn, "dlp.mode", "ask")`:
+
+- `ask` (the default): the step waits for approval, and `dlp.redact` produces the preview.
+- `block`: the step is denied and cannot be approved.
+- `redact_preview`: no extra approval is required, but every preview is redacted.
+
+An unreadable setting, an unknown mode, a scanner error or a redaction error fails closed to `deny`.
+The mode never widens a policy `deny` or a control denial, and a control denial is equally final.
+
+The per-step decision item gains `outbound` and `dlp` only when a target or a finding exists; a clean
+step keeps the old keys and reason byte-for-byte. The approval summary carries only the redacted
+preview, and the proposed-step ledger payload is redacted too. Raw arguments stay in `runs.args` and
+`runs.plan` because execution and resume need them; they are never copied into the decision item or
+the approval summary.
+
+## 9. Non-goals
 
 No Cedar/Rego/OPA dependency, no remote policy server, no per-tenant hierarchy in the local core, and
 no regex: patterns are globs (`*`, `?`, `[abc]`).

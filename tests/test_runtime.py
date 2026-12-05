@@ -3,9 +3,10 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from daythread import cli, consent, policy, policy_store, runtime
-from daythread.db import connect, init_db
+from daythread import cli, consent, controls, policy, policy_store, runtime
+from daythread.db import connect, init_db, set_setting
 
 
 class RuntimeTest(unittest.TestCase):
@@ -598,6 +599,249 @@ class PolicyRequestWiringTest(unittest.TestCase):
         printed = buffer.getvalue()
         self.assertIn("policy", printed)
         self.assertIn("legacy.external", printed)
+
+
+class OutboundAndDlpGateTest(unittest.TestCase):
+    SECRET = "AKIAIOSFODNN7EXAMPLE"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        policy_store.clear_cache()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _policy_item(self, run):
+        step = next(item for item in run["steps"] if item["kind"] == "policy")
+        return step["payload"]["decisions"][0]
+
+    def test_policy_request_uses_the_outbound_target_as_resource(self):
+        request = runtime.policy_request(
+            {"id": "1", "tool": "message.send", "args": {"to": "maya@example.com"}},
+            "trusted",
+        )
+        self.assertEqual(request.resource, "maya@example.com")
+
+    def test_unknown_target_is_ask_even_with_a_standing_consent(self):
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        consent.grant(
+            self.conn,
+            principal="user",
+            connector="local",
+            action="message.send",
+            resource="nobody@unknown.example",
+        )
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "nobody@unknown.example", "subject": "Deck", "body": "hello"},
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "ask")
+        self.assertEqual(item["outbound"]["decision"], "ask")
+        self.assertNotIn("consent_id", item)
+
+    def test_unparsable_target_is_ask_not_allow(self):
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": 123, "subject": "Deck", "body": "hello"},
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "ask")
+        self.assertEqual(item["outbound"]["decision"], "ask")
+        self.assertEqual(item["outbound"]["reason"], "unparsable target")
+
+    def test_outbound_deny_is_not_lifted_by_consent(self):
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        set_setting(self.conn, "outbound.deny_domains", "evil.example")
+        consent.grant(
+            self.conn,
+            principal="user",
+            connector="local",
+            action="message.send",
+            resource="bob@evil.example",
+        )
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "bob@evil.example", "subject": "Deck", "body": "hello"},
+        )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "deny")
+        self.assertEqual(item["outbound"]["decision"], "deny")
+        self.assertNotIn("consent_id", item)
+        with self.assertRaises(ValueError):
+            runtime.approve(self.conn, self.home, run["id"])
+        self.assertFalse((self.home / "outbox" / "sent.jsonl").exists())
+
+    def test_approval_rechecks_a_new_outbound_deny(self):
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": "hello"},
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        set_setting(self.conn, "outbound.deny_domains", "example.com")
+        with self.assertRaises(ValueError) as caught:
+            runtime.approve(self.conn, self.home, run["id"])
+        self.assertIn("denied by the gate", str(caught.exception))
+        self.assertFalse((self.home / "outbox" / "sent.jsonl").exists())
+
+    def test_dlp_block_denies_the_step(self):
+        set_setting(self.conn, "dlp.mode", "block")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "note.md", "content": "token {}".format(self.SECRET)},
+        )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "deny")
+        self.assertEqual(item["dlp"]["mode"], "block")
+        self.assertNotIn(self.SECRET, str(item))
+        self.assertFalse((self.home / "notes" / "note.md").exists())
+
+    def test_dlp_ask_keeps_a_redacted_approval_preview(self):
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "note.md", "content": "token {}".format(self.SECRET)},
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "ask")
+        self.assertEqual(item["dlp"]["mode"], "ask")
+        preview = item["dlp"]["preview"]
+        self.assertNotIn(self.SECRET, preview)
+        self.assertIn("[REDACTED:aws_access_key]", preview)
+        self.assertNotIn(self.SECRET, str(item))
+        proposed = next(step for step in run["steps"] if step["kind"] == "proposed")
+        self.assertNotIn(self.SECRET, str(proposed))
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.main(
+                [
+                    "--home", str(self.home),
+                    "--db", str(self.home / "db.sqlite"),
+                    "approve", run["id"],
+                ]
+            )
+        self.assertEqual(code, 0)
+        printed = buffer.getvalue()
+        self.assertNotIn(self.SECRET, printed)
+        self.assertIn("[REDACTED:aws_access_key]", printed)
+        self.assertEqual(runtime.get_run(self.conn, run["id"])["state"], "completed")
+
+    def test_multi_step_plan_preview_redacts_the_steps_payload(self):
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            [
+                {"id": "s1", "tool": "note.write",
+                 "args": {"path": "note.md", "content": self.SECRET}},
+                {"id": "s2", "tool": "task.create",
+                 "args": {"title": "follow up"}, "depends_on": ["s1"]},
+            ],
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        proposed = next(step for step in run["steps"] if step["kind"] == "plan")
+        self.assertNotIn(self.SECRET, str(proposed))
+        self.assertIn("[REDACTED:aws_access_key]", str(proposed))
+
+    def test_dlp_redact_preview_allows_but_redacts(self):
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "note.md", "content": "token {}".format(self.SECRET)},
+        )
+        self.assertEqual(run["state"], "completed")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "allow")
+        self.assertEqual(item["dlp"]["mode"], "redact_preview")
+        self.assertNotIn(self.SECRET, item["dlp"]["preview"])
+        self.assertIn("[REDACTED:aws_access_key]", item["dlp"]["preview"])
+
+    def test_a_freeze_denies_external_even_with_consent(self):
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        controls.freeze(self.conn, "external", "ops drill")
+        consent.grant(
+            self.conn,
+            principal="user",
+            connector="local",
+            action="message.send",
+            resource="maya@example.com",
+        )
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": "hello"},
+        )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("frozen: external scope", item["reason"])
+        self.assertNotIn("consent_id", item)
+
+    def test_dlp_scanner_error_fails_closed(self):
+        with mock.patch("daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")):
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "note.write",
+                {"path": "note.md", "content": "hello"},
+            )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("dlp scan failed", item["reason"])
+
+    def test_clean_step_decision_item_keeps_its_old_shape(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "task.create",
+            {"title": "Send investor update"},
+        )
+        item = self._policy_item(run)
+        self.assertEqual(
+            set(item),
+            {
+                "id",
+                "tool",
+                "risk",
+                "decision",
+                "rule_id",
+                "reason",
+                "specificity",
+                "policy_version",
+            },
+        )
+        self.assertEqual(item["decision"], "allow")
+        self.assertEqual(item["reason"], "legacy policy.write")
+        self.assertNotIn("outbound", item)
+        self.assertNotIn("dlp", item)
 
 
 if __name__ == "__main__":

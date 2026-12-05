@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import obs
+from . import controls, obs
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import ValidationError
 
@@ -397,6 +397,11 @@ def proactive(
     selected = [item for item in candidates if item["score"] >= min_score][:remaining]
 
     deferred = False
+    if deliver and controls.frozen(conn, "proactivity"):
+        # The kill switch silences delivery; candidates stay `new` and are
+        # offered again once the scope is cleared, so nothing is lost.
+        selected = []
+        deferred = True
     if deliver and not can_interrupt(conn, moment):
         selected = []
         deferred = True

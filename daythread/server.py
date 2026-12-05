@@ -27,6 +27,7 @@ from . import (
     commitments,
     connectors,
     consent,
+    controls,
     memory,
     migrations,
     models,
@@ -240,7 +241,12 @@ def _make_handler(
                     self._problem(error_for_code("invalid_host"), request_id)
                     return
                 if path == "/v1/health":
-                    self._json(200, {"ok": True, "version": __version__}, request_id)
+                    payload = {"ok": True, "version": __version__}
+                    try:
+                        payload["controls"] = controls.status(conn)
+                    except Exception:  # noqa: BLE001 - a status line must not fail health
+                        payload["controls"] = {"safe_mode": False, "frozen": [], "freezes": [], "flags": {}}
+                    self._json(200, payload, request_id)
                     return
                 if path == "/ui" and method == "GET":
                     if not _ui_enabled(conn):
@@ -1312,6 +1318,12 @@ def _prometheus(conn: sqlite3.Connection) -> str:
         lines.append(
             'daythread_net_denied_total{{reason="{}"}} {}'.format(reason, count)
         )
+    status = controls.status(conn)
+    lines.append("# TYPE daythread_safe_mode gauge")
+    lines.append("daythread_safe_mode {}".format(1 if status["safe_mode"] else 0))
+    lines.append("# TYPE daythread_frozen_scope gauge")
+    for scope in status["frozen"]:
+        lines.append('daythread_frozen_scope{{scope="{}"}} 1'.format(scope))
     lines.append("# TYPE daythread_webhook_subscriptions gauge")
     for status in ("active", "paused"):
         count = conn.execute(

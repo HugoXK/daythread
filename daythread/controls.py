@@ -1,0 +1,404 @@
+"""Operational controls: feature flags, the kill switch, and safe mode.
+
+Three sibling slices of ``#121`` (G03) share one property: the state is
+durable, audited, and read by the runtime gate instead of by ad-hoc
+``settings`` reads scattered through the code.  Folding them into one module
+keeps the read path for the gate short enough to audit at a glance:
+
+* ``flag_enabled`` -- a documented default table; an unknown name is off and
+  never raises, so a typo cannot gate a feature *on*.
+* ``frozen`` -- the kill switch.  ``all`` subsumes every scope; enforcement
+  happens in the runtime gate, the scheduler, sync, and the connector/MCP
+  entry points, not in the CLI that flips it.
+* ``safe_mode_enabled`` -- local-only mode.  It forces ``model.egress`` to
+  ``local_only`` and refuses connectors, webhooks, MCP, and partial sync.
+
+Every transition writes one ``obs.audit`` row naming the actor and the old and
+new value; nothing here needs network access.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any, Dict, List, Optional
+
+from . import obs
+from .db import get_setting, set_setting
+from .errors import PolicyDeniedError, ValidationError
+
+# Documented defaults.  A flag whose owning issue has not landed evaluates to
+# its default (off) and its row is only written when someone changes it.
+FLAG_DEFAULTS: Dict[str, bool] = {
+    "policy_v2": False,
+    "crdt_sync": False,
+    "bandit_proactivity": False,
+    "local_model": False,
+}
+
+FREEZE_SCOPES = ("external", "proactivity", "sync", "all")
+
+SAFE_MODE_SETTING = "safe_mode"
+SAFE_MODE_EGRESS_BEFORE = "safe_mode.egress_before"
+SAFE_MODE_ON = "1"
+SAFE_MODE_OFF = "0"
+
+
+def _now() -> str:
+    from .ledger import utc_now
+
+    return utc_now()
+
+
+def _truthy(value: Optional[str]) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _enabled(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return _truthy(str(value))
+
+
+# --------------------------------------------------------------------------- flags
+
+
+def flag_default(name: str) -> bool:
+    """The documented default of ``name``; unknown names are off."""
+    return FLAG_DEFAULTS.get(name, False)
+
+
+def list_flags(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Every documented flag plus stored rows, with the effective value."""
+    stored = {
+        row["name"]: row
+        for row in conn.execute("SELECT name, enabled, scope, updated_at, updated_by FROM flags")
+    }
+    names = sorted(set(FLAG_DEFAULTS) | set(stored))
+    items = []
+    for name in names:
+        row = stored.get(name)
+        items.append(
+            {
+                "name": name,
+                "enabled": _enabled(row["enabled"]) if row is not None else flag_default(name),
+                "default": flag_default(name),
+                "scope": row["scope"] if row is not None else None,
+                "updated_at": row["updated_at"] if row is not None else None,
+                "updated_by": row["updated_by"] if row is not None else None,
+            }
+        )
+    return items
+
+
+def flag_enabled(conn: sqlite3.Connection, name: str) -> bool:
+    """Evaluate ``name``; an unknown flag is off and never raises.
+
+    A missing ``flags`` table (a CLI that runs before the base schema) is also
+    "off": the gate must not fail *open* because the schema is older than this
+    module, and it must not crash the caller either.
+    """
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        row = conn.execute("SELECT enabled FROM flags WHERE name = ?", (name,)).fetchone()
+    except sqlite3.OperationalError:
+        return flag_default(name)
+    if row is None:
+        return flag_default(name)
+    return _enabled(row["enabled"])
+
+
+def _previous_flag(conn: sqlite3.Connection, name: str) -> Optional[Dict[str, Any]]:
+    try:
+        row = conn.execute(
+            "SELECT enabled, scope FROM flags WHERE name = ?", (name,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    return {"enabled": _enabled(row["enabled"]), "scope": row["scope"], "stored": True}
+
+
+def set_flag(
+    conn: sqlite3.Connection,
+    name: str,
+    enabled: bool,
+    actor: str = "user",
+    scope: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persist one flag and audit the old/new value.  Any name is accepted."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValidationError("flag name must be a non-empty string")
+    name = name.strip()
+    before = _previous_flag(conn, name)
+    old = before["enabled"] if before is not None else flag_default(name)
+    conn.execute(
+        """
+        INSERT INTO flags(name, enabled, scope, updated_at, updated_by)
+        VALUES(?, ?, ?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET
+            enabled = excluded.enabled,
+            scope = excluded.scope,
+            updated_at = excluded.updated_at,
+            updated_by = excluded.updated_by
+        """,
+        (name, 1 if enabled else 0, scope, _now(), actor),
+    )
+    obs.audit(
+        conn,
+        "flag.set",
+        actor=actor,
+        target=name,
+        detail={"old": old, "new": bool(enabled), "scope": scope},
+    )
+    return {"name": name, "enabled": bool(enabled), "was": old, "scope": scope}
+
+
+def reset_flag(conn: sqlite3.Connection, name: str, actor: str = "user") -> Dict[str, Any]:
+    """Return ``name`` to its documented default, dropping the stored row."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValidationError("flag name must be a non-empty string")
+    name = name.strip()
+    before = _previous_flag(conn, name)
+    if before is not None:
+        conn.execute("DELETE FROM flags WHERE name = ?", (name,))
+    old = before["enabled"] if before is not None else flag_default(name)
+    observed = _now()
+    obs.audit(
+        conn,
+        "flag.reset",
+        actor=actor,
+        target=name,
+        detail={
+            "old": old,
+            "new": flag_default(name),
+            "stored_before": bool(before),
+            "observed_at": observed,
+        },
+    )
+    _touch_flags_metric(conn)
+    return {
+        "name": name,
+        "enabled": flag_default(name),
+        "was": old,
+        "default": flag_default(name),
+    }
+
+
+def _touch_flags_metric(conn: sqlite3.Connection) -> None:
+    try:
+        obs.set_metric(conn, "flags.enabled", float(sum(1 for item in list_flags(conn) if item["enabled"])))
+    except sqlite3.OperationalError:
+        # Metrics are a courtesy on the read path; a schema that predates the
+        # metrics table must not turn a flag reset into an error.
+        pass
+
+
+# -------------------------------------------------------------------------- freeze
+
+
+def _active_freezes(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT id, scope, reason, created_at, cleared_at, cleared_by FROM freezes "
+            "WHERE cleared_at IS NULL ORDER BY created_at"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(row) for row in rows]
+
+
+def freeze(
+    conn: sqlite3.Connection,
+    scope: str,
+    reason: str,
+    actor: str = "user",
+) -> Dict[str, Any]:
+    """Set the kill switch for ``scope``; a reason is required."""
+    if scope not in FREEZE_SCOPES:
+        raise ValidationError(
+            "unknown freeze scope {!r} (choose: {})".format(scope, ", ".join(FREEZE_SCOPES))
+        )
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValidationError("a freeze needs a reason")
+    existing = [item for item in _active_freezes(conn) if item["scope"] == scope]
+    if existing:
+        return {"scope": scope, "state": "already_frozen", "freeze": existing[0]}
+    from uuid import uuid4
+
+    freeze_id = uuid4().hex
+    created = _now()
+    conn.execute(
+        "INSERT INTO freezes(id, scope, reason, created_at) VALUES(?, ?, ?, ?)",
+        (freeze_id, scope, reason, created),
+    )
+    obs.audit(
+        conn,
+        "freeze.set",
+        actor=actor,
+        target=scope,
+        detail={"reason": reason, "freeze_id": freeze_id},
+    )
+    _touch_freeze_metrics(conn)
+    return {"scope": scope, "state": "frozen", "freeze_id": freeze_id, "reason": reason}
+
+
+def unfreeze(conn: sqlite3.Connection, scope: str = "all", actor: str = "user") -> Dict[str, Any]:
+    """Clear one scope, or every scope when ``scope='all'``."""
+    if scope not in FREEZE_SCOPES:
+        raise ValidationError(
+            "unknown freeze scope {!r} (choose: {})".format(scope, ", ".join(FREEZE_SCOPES))
+        )
+    active = _active_freezes(conn)
+    targets = active if scope == "all" else [item for item in active if item["scope"] == scope]
+    cleared_at = _now()
+    for item in targets:
+        conn.execute(
+            "UPDATE freezes SET cleared_at = ?, cleared_by = ? WHERE id = ? AND cleared_at IS NULL",
+            (cleared_at, actor, item["id"]),
+        )
+    obs.audit(
+        conn,
+        "freeze.clear",
+        actor=actor,
+        target=scope,
+        detail={"cleared": [item["scope"] for item in targets]},
+    )
+    _touch_freeze_metrics(conn)
+    return {"scope": scope, "cleared": [item["scope"] for item in targets], "cleared_at": cleared_at}
+
+
+def active_freezes(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    return _active_freezes(conn)
+
+
+def frozen(conn: sqlite3.Connection, scope: str = "external") -> bool:
+    """True when ``scope`` (or ``all``) is frozen.  Never raises."""
+    if scope == "all":
+        return bool(_active_freezes(conn))
+    return any(item["scope"] in (scope, "all") for item in _active_freezes(conn))
+
+
+def _touch_freeze_metrics(conn: sqlite3.Connection) -> None:
+    try:
+        obs.set_metric(conn, "freeze.active_scopes", float(len(_active_freezes(conn))))
+    except sqlite3.OperationalError:
+        pass
+
+
+# ----------------------------------------------------------------------- safe mode
+
+
+def safe_mode_enabled(conn: sqlite3.Connection) -> bool:
+    try:
+        return _truthy(get_setting(conn, SAFE_MODE_SETTING, SAFE_MODE_OFF))
+    except sqlite3.OperationalError:
+        return False
+
+
+def safe_mode_egress_before(conn: sqlite3.Connection) -> Optional[str]:
+    try:
+        return get_setting(conn, SAFE_MODE_EGRESS_BEFORE, None)
+    except sqlite3.OperationalError:
+        return None
+
+
+def enter_safe_mode(conn: sqlite3.Connection, actor: str = "user") -> Dict[str, Any]:
+    """Force ``model.egress=local_only`` and remember what it was."""
+    was_on = safe_mode_enabled(conn)
+    egress_before = get_setting(conn, "model.egress", None)
+    if not was_on:
+        set_setting(conn, SAFE_MODE_EGRESS_BEFORE, egress_before or "")
+        set_setting(conn, "model.egress", "local_only")
+    set_setting(conn, SAFE_MODE_SETTING, SAFE_MODE_ON)
+    obs.audit(
+        conn,
+        "safe_mode.enter",
+        actor=actor,
+        target="safe_mode",
+        detail={"was_on": was_on, "egress_before": egress_before},
+    )
+    _touch_safe_mode_metric(conn)
+    return {"safe_mode": True, "was_on": was_on, "egress_before": egress_before}
+
+
+def leave_safe_mode(conn: sqlite3.Connection, actor: str = "user", confirm: bool = False) -> Dict[str, Any]:
+    """Leave safe mode; ``confirm`` is required, and the old egress is restored."""
+    if not confirm:
+        raise ValidationError("leaving safe mode requires confirmation")
+    was_on = safe_mode_enabled(conn)
+    previous = safe_mode_egress_before(conn)
+    if previous:
+        set_setting(conn, "model.egress", previous)
+    elif was_on:
+        # A mode entered before this module stored the old value has no restore
+        # target: drop the forced value rather than leave `local_only` behind.
+        set_setting(conn, "model.egress", "allow")
+    set_setting(conn, SAFE_MODE_SETTING, SAFE_MODE_OFF)
+    set_setting(conn, SAFE_MODE_EGRESS_BEFORE, "")
+    obs.audit(
+        conn,
+        "safe_mode.leave",
+        actor=actor,
+        target="safe_mode",
+        detail={"was_on": was_on, "egress_restored": previous or "allow"},
+    )
+    _touch_safe_mode_metric(conn)
+    return {"safe_mode": False, "was_on": was_on, "egress_restored": previous or "allow"}
+
+
+def _touch_safe_mode_metric(conn: sqlite3.Connection) -> None:
+    try:
+        obs.set_metric(conn, "safe_mode.active", 1.0 if safe_mode_enabled(conn) else 0.0)
+    except sqlite3.OperationalError:
+        pass
+
+
+# ------------------------------------------------------------------- enforcement
+
+
+def refuse_if_frozen(conn: sqlite3.Connection, scope: str, what: str) -> None:
+    """Raise ``PolicyDeniedError`` when ``scope`` (or ``all``) is frozen."""
+    if not frozen(conn, scope):
+        return
+    reasons = [item["reason"] for item in _active_freezes(conn) if item["scope"] in (scope, "all")]
+    raise PolicyDeniedError(
+        "{} is refused: the {} scope is frozen ({})".format(
+            what, scope, reasons[0] if reasons else "no reason recorded"
+        )
+    )
+
+
+def refuse_if_safe_mode(conn: sqlite3.Connection, what: str) -> None:
+    """Raise ``PolicyDeniedError`` when local-only safe mode is on."""
+    if safe_mode_enabled(conn):
+        raise PolicyDeniedError("{} is refused: safe mode is on".format(what))
+
+
+def gate_denial(conn: sqlite3.Connection, scope: str = "external") -> Optional[str]:
+    """The reason string the runtime gate should deny with, or ``None``.
+
+    Kept as a string-returning helper so the gate can put the same sentence in
+    its decision item that the refusal exception would carry.
+    """
+    if safe_mode_enabled(conn):
+        return "safe mode: local-only, external actions denied"
+    if frozen(conn, scope):
+        reasons = [item["reason"] for item in _active_freezes(conn) if item["scope"] in (scope, "all")]
+        return "frozen: {} scope ({})".format(scope, reasons[0] if reasons else "no reason recorded")
+    return None
+
+
+def status(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """One document for ``/v1/health``, ``/v1/metrics`` and the CLI."""
+    freezes = _active_freezes(conn)
+    return {
+        "safe_mode": safe_mode_enabled(conn),
+        "frozen": [item["scope"] for item in freezes],
+        "freezes": freezes,
+        "flags": {item["name"]: item["enabled"] for item in list_flags(conn) if item["enabled"]},
+    }

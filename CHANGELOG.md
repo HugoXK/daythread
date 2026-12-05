@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Operational controls land as durable state the runtime gate reads, not config
+  reads: `dt flags`, `dt freeze`/`dt unfreeze`, `dt safe-mode`, `dt controls`
+  (migration **v30**, `flags` and `freezes`). A freeze denies outbound steps and
+  cannot be lifted by an approval or a standing consent, silences proactive
+  delivery without discarding candidates, refuses sync push/pull, and is
+  reported by `/v1/health`, `/metrics`, and an undismissable UI banner; safe
+  mode forces `model.egress=local_only` and refuses connectors, MCP, webhooks,
+  and sync before any lookup. Both survive restart and audit every transition.
+  The gate also extracts each step's outbound target and classifies it
+  (`deny` is final, an unknown target is at most `ask`) and scans the payload
+  with DLP (`dlp.mode` = `ask` by default, `block`, or `redact_preview`), with a
+  redacted preview in the approval summary and the ledger. Feature flags carry
+  a documented default table (`policy_v2`, `crdt_sync`, `bandit_proactivity`,
+  `local_model`, all off), and an unknown flag evaluates off instead of
+  raising. The seatbelt profile now grants the step temp directory the child's
+  `TMPDIR` points at, so the first `tempfile` call inside a narrow `fs_write`
+  profile is no longer denied while the profile reports itself enforced
+  (#356, #357, #358, #353, #335).
+
 - Entities can be merged and split again (#306). `dt entity merge <from> <to>`
   joins two spellings in one transaction: every fact and alias of the source is
   repointed, `merged_into` redirects lookups, and a merge row records the actor
