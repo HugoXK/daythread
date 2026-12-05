@@ -860,11 +860,11 @@ def _make_handler(
                         expiring_days=days,
                     )
                 if method == "POST":
-                    source = str(body.get("source", "")).strip()
+                    webhook_source = str(body.get("source", "")).strip()
                     subscription = webhook.create_subscription(
                         conn,
                         home,
-                        source,
+                        webhook_source,
                         provider=str(body.get("provider", "generic") or "generic"),
                         secret=str(body.get("secret") or "") or None,
                         events=body.get("events") or [],
@@ -873,20 +873,24 @@ def _make_handler(
                     return 201, subscription
             if path.startswith("/v1/webhooks/subscriptions/"):
                 parts = path.split("/")
-                source = parts[4]
+                source_name = parts[4]
                 if len(parts) == 5:
                     if method == "GET":
-                        return 200, webhook.get_subscription(conn, source)
+                        return 200, webhook.get_subscription(conn, source_name)
                     if method == "DELETE":
-                        return 200, webhook.delete_subscription(conn, home, source)
+                        return 200, webhook.delete_subscription(conn, home, source_name)
                 if len(parts) == 6 and method == "POST":
                     action = parts[5]
                     if action == "rotate":
-                        return 200, webhook.rotate_secret(conn, home, source)
+                        return 200, webhook.rotate_secret(conn, home, source_name)
                     if action == "pause":
-                        return 200, webhook.set_subscription_status(conn, source, "paused")
+                        return 200, webhook.set_subscription_status(
+                            conn, source_name, "paused"
+                        )
                     if action == "resume":
-                        return 200, webhook.set_subscription_status(conn, source, "active")
+                        return 200, webhook.set_subscription_status(
+                            conn, source_name, "active"
+                        )
             raise error_for_code("not_found", path)
 
         def _host_allowed(self, conn) -> bool:
@@ -1318,11 +1322,11 @@ def _prometheus(conn: sqlite3.Connection) -> str:
         lines.append(
             'daythread_net_denied_total{{reason="{}"}} {}'.format(reason, count)
         )
-    status = controls.status(conn)
+    ctl = controls.status(conn)
     lines.append("# TYPE daythread_safe_mode gauge")
-    lines.append("daythread_safe_mode {}".format(1 if status["safe_mode"] else 0))
+    lines.append("daythread_safe_mode {}".format(1 if ctl["safe_mode"] else 0))
     lines.append("# TYPE daythread_frozen_scope gauge")
-    for scope in status["frozen"]:
+    for scope in ctl["frozen"]:
         lines.append('daythread_frozen_scope{{scope="{}"}} 1'.format(scope))
     lines.append("# TYPE daythread_webhook_subscriptions gauge")
     for status in ("active", "paused"):

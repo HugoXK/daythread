@@ -594,7 +594,9 @@ def _outbound_gate(
     try:
         # `extract_target` keys its table on the tool names (`message.send`,
         # `connector.call`, `mcp.call`), not on the ToolSpec capability.
-        target = outbound.extract_target(step.get("tool"), step.get("args") or {})
+        target = outbound.extract_target(
+            str(step.get("tool") or ""), step.get("args") or {}
+        )
     except Exception:
         return "deny", {"error": "outbound target extraction failed"}
     if not target:
@@ -625,8 +627,16 @@ def _outbound_gate(
             "matched": None,
         }
     kind, value = target.get("kind"), target.get("value")
+    if kind is None or value is None:
+        return "ask", {
+            "kind": None,
+            "value": None,
+            "decision": "ask",
+            "reason": "unparsable target",
+            "matched": None,
+        }
     try:
-        result = outbound.classify(conn, kind, value)
+        result = outbound.classify(conn, str(kind), str(value))
     except Exception:
         result = {
             "decision": "deny",
@@ -805,20 +815,25 @@ def _decisions(
         deny_reason = None
         ask_reason = None
         if outbound_effect == "deny":
-            deny_reason = "outbound deny: {}".format(outbound_detail["reason"])
+            deny_reason = "outbound deny: {}".format(
+                (outbound_detail or {}).get("reason")
+            )
         elif outbound_effect == "ask":
-            ask_reason = "outbound ask: {}".format(outbound_detail["reason"])
+            ask_reason = "outbound ask: {}".format(
+                (outbound_detail or {}).get("reason")
+            )
         if dlp_effect == "deny":
+            dlp_info = dlp_detail or {}
             deny_reason = "dlp block: {}".format(
-                dlp_detail.get("error")
-                or "{} finding(s)".format(dlp_detail.get("count", 0))
+                dlp_info.get("error")
+                or "{} finding(s)".format(dlp_info.get("count", 0))
             )
         elif dlp_effect == "ask":
             ask_reason = _join_reasons(
                 ask_reason,
                 "dlp ask: {}".format(
-                    dlp_detail.get("error")
-                    or "{} finding(s)".format(dlp_detail.get("count", 0))
+                    (dlp_detail or {}).get("error")
+                    or "{} finding(s)".format((dlp_detail or {}).get("count", 0))
                 ),
             )
         if control_reason:
@@ -997,7 +1012,7 @@ def propose_plan(
         if single
         else "plan with {} steps".format(len(normalized))
     )
-    intent_text = _redact_text(intent_text)
+    intent_text = _redact_text(intent_text) or ""
 
     try:
         conn.execute(
