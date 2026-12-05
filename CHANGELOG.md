@@ -25,6 +25,20 @@
   comment still decides the tip, and a missing, empty or non-list
   `securityPosters` fails closed naming the key. Third-party accounts are
   closed; the author and the Security seat still share one login (`#319`).
+- A v1 sync bundle's tombstone now reaches a target that already holds the fact
+  (#289): `backup.restore_payload` was `INSERT OR IGNORE`, so a delete in a
+  newer payload was dropped silently and the target kept the row live. The facts
+  arm orders by `updated_at` — a strictly newer tombstone is applied, an
+  identical one is a no-op (re-import stays idempotent), and an older or
+  equal-timestamp tombstone is refused without changing the row. Because a v1
+  payload is untrusted input, the ordering is parsed (`datetime.fromisoformat`)
+  instead of compared as raw strings: a malformed stamp such as `zzz` used to
+  sort after every canonical one and delete a live row, and is now refused as
+  `malformed`. Every row a restore does not write now carries a typed reason
+  (`exists`, `stale`, `not-newer`, `malformed`) in the new optional `report`
+  argument of `restore_payload` / `import_bundle`, and `sync.imported`'s audit
+  detail records the same account (skipped list capped at 50 with a total).
+  `docs/SYNC.md` states the rules and the one-second residual window.
 - A `v*` tag can publish again (#332): the publish job asked
   `GET /releases/tags/<tag>` for the id of the draft it had created one line
   earlier, and that endpoint resolves published releases only, so the call 404'd

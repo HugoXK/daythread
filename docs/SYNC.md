@@ -80,6 +80,44 @@ remove the row locally. "Missing from the payload" never means "deleted".
 - A stale `add`/`update` whose `base_version` is not the local version is
   recorded as a conflict and skipped — it cannot resurrect a tombstone.
 
+### The v1 full-bundle import
+
+`dt sync push --full` / `pull --full` and `dt backup` restore write a v1 payload
+through `backup.restore_payload`, which used to be `INSERT OR IGNORE`: a row the
+target already held was dropped without a word, so a tombstone in a newer
+payload lost to a live row at the target (#289). The facts arm now orders by
+`updated_at` — the only ordering a v1 payload has — with these rules:
+
+- a tombstone strictly newer than the target's row is applied over it, and the
+  row counts as written plus one `deleted` entry in the report;
+- an identical tombstone (same `updated_at`, target already deleted) is a no-op,
+  so re-importing the same bundle neither resurrects nor double-counts;
+- an older tombstone, or an equal-timestamp tombstone over a live row, is
+  refused and nothing changes;
+- a tombstone whose `updated_at` or `deleted_at` is not an aware UTC ISO-8601
+  timestamp, or a target row whose `updated_at` is not, is refused as
+  `malformed` and the row is untouched: the bundle is untrusted input, so the
+  ordering is parsed, never a raw string compare;
+- a live row that already exists keeps the old `INSERT OR IGNORE` policy (out of
+  scope for #289), but is now reported as well.
+
+`restore_payload(..., report=...)` (and `sync.import_bundle(..., report=...)`)
+takes a `backup.new_report()` dict and fills `deleted` (per table) and `skipped`
+(one entry per row not written: `table`, `id`/`key`, and a typed `reason` —
+`exists`, `stale`, `not-newer` or `malformed`). `sync.imported`'s audit detail
+carries the
+same account, with the skipped list capped at 50 entries plus `skipped_total`.
+A v1 payload carries no evidence rows (`evidence`/`fact_evidence` are not in
+`backup.TABLES`), so a tombstone's snippet redaction is already local to the
+source; this path has no target snippet to blank.
+
+**Residual.** `updated_at` has one-second resolution, so a delete issued in the
+same second as the last write of the row it deletes is refused as `not-newer`
+rather than applied. That window is one second per row and it fails closed —
+the row stays live and the refusal is typed — but it is a real gap until the
+format carries a version (a separate format-change card; the v2 delta path
+already has one).
+
 ### Hard erase
 
 `privacy.forget_subject(hard=True)` and the `facts.delete` undo of a remember
