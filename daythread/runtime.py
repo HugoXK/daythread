@@ -1656,11 +1656,23 @@ def _execute_parallel(
         # the step runs, so they are already in the ledger and reserving their
         # worst case as well would make a parallel wave stricter than the same
         # steps run serially.
+        #
+        # An *unknown* tool's figure is a placeholder, not a bound: nothing in
+        # the plan says the step will really send ``UNKNOWN_ESTIMATE`` bytes,
+        # so charging that guess once per outstanding step made a parallel run
+        # stricter than the same steps serially -- a 20-step / 50 ms run at
+        # ``max_parallel=4`` aborted with ``budget_exceeded:egress_bytes``
+        # while the tool measured zero (#361).  Only priced steps reserve
+        # here; an unknown step is still checked against the measured total on
+        # the next launch, and its estimate still flags the run for
+        # confirmation (``budgets.check`` increments ``budget.unpriced_steps``).
         in_flight: Dict[str, float] = {}
         for item in schedule:
             if item["id"] not in running_ids and item["id"] not in outcomes:
                 continue
             estimate = budgets.estimate_step(conn, item)
+            if not estimate.get("known"):
+                continue
             for dimension in ("tool_calls", "egress_bytes", "seconds"):
                 in_flight[dimension] = in_flight.get(dimension, 0.0) + float(
                     estimate.get(dimension, 0.0)

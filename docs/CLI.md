@@ -707,7 +707,11 @@ is the cap plus the measured excess of the step that crossed it, not a hard
 ceiling: serially one step can be in flight past the cap. In a parallel wave the
 launch guard reserves the worst case of the already-launched steps for the
 dimensions `charge_step` bills at commit time (`tool_calls`, `egress_bytes`,
-`seconds`). `tokens` and `cost_usd` are charged by the model gateway while the
+`seconds`). Only priced steps reserve: a tool with no `TOOL_ESTIMATES` row is
+guessed at the unknown-tool placeholder, and reserving that guess once per
+outstanding step would refuse a parallel run that the same steps serially
+complete (`#361`). The unknown step is still measured into the ledger when it
+finishes, and the next launch is refused on the measured total. `tokens` and `cost_usd` are charged by the model gateway while the
 step runs, so there is no launch-time estimate for them and a worst-case
 reservation would refuse a second launch that serial execution allows. The
 guard sizes the wave from the largest per-step token/cost charge the run has
