@@ -90,6 +90,28 @@ the same `HugoXK` login. It therefore does not close the authorship half of
 checks out the **base** branch, reads `.github/agent/review-policy.json`, and
 executes no PR code.
 
+### What starts a `ci` run, and what a superseded run looks like
+
+`ci.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`,
+`labeled`) and on `push` to `main` or a tag. A push to a pull-request branch does
+not start its own run: that commit is covered by the `pull_request` event, and
+running both put two full ten-job runs on one head.
+
+The workflow declares a `concurrency` group keyed on the pull-request number, so
+a second event for the same PR supersedes the run still **pending**. `push` runs
+fall back to `run_id` and therefore never supersede one another: dropping a
+pending run on `main` would silently skip a merge commit. `cancel-in-progress` is
+absent from the group's intent and set to `false` in the file.
+
+A superseded **pending** run never starts, so it never creates a check-run and
+`gh pr checks` does not list it — that is why superseding is safe and cancelling
+is not. `cancel-in-progress: true` is not an option in this workflow: `ci-ok` is
+a `needs:`-only aggregate with no cancellation handling, so a cancelled matrix
+concludes `fail` and the aggregate with it (`47343147111` and `47344403728` on
+`f820b239`, both `completed/cancelled` while the head's own code was green).
+Never drain a queue by cancelling runs: rerun each cancelled run by hand, or
+push a new head.
+
 ## Requesting review
 
 `review-request.yml` assigns `HugoXK-bot` and posts a mention when an issue or PR
