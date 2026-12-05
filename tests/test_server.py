@@ -316,6 +316,47 @@ class ServerTest(unittest.TestCase):
             conn.close()
         self.assertIn(secret, raw["plan"]["steps"][0]["args"]["body"])
 
+    def test_key_named_secret_in_the_approval_binding_is_redacted_on_read(self):
+        # Reviewer repro at d1de25c: `diff_json` is a JSON string, so handing
+        # it to the text redactor skipped the key-name rule and a credential
+        # such as `password` survived even though the plan masked it.
+        credential = "hunter2-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "password": credential,
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created["state"], "pending_approval")
+        self.assertEqual(
+            created["plan"]["steps"][0]["args"]["password"], "[redacted]"
+        )
+        self.assertNotIn(credential, created["approvals"][0]["diff_json"])
+        self.assertIn("[redacted]", created["approvals"][0]["diff_json"])
+        status, shown = self.request("GET", "/v1/runs/{}".format(created["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(credential, json.dumps(shown))
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        # The binding text execution compares against stays raw.
+        self.assertIn(credential, raw["approvals"][0]["diff_json"])
+
 
 
 if __name__ == "__main__":

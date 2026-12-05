@@ -4281,7 +4281,7 @@ def _print_run(
         if done:
             print("  checkpoint: {}".format(", ".join(done)))
     if run.get("error"):
-        print("  error: {}".format(run["error"]))
+        print("  error: {}".format(runtime.redact_for_display(run["error"])))
     if run["state"] == "pending_approval":
         print("  next:   dt approve {}".format(run["id"]))
     elif run["state"] == "failed":
