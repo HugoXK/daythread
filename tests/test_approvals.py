@@ -1,9 +1,11 @@
 import hashlib
 import io
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from daythread import approvals, backup, migrations, runtime
 from daythread.cli import main as cli_main
@@ -118,6 +120,18 @@ class ApprovalBindingTest(unittest.TestCase):
             "SELECT state FROM runs WHERE id = ?", (run["id"],)
         ).fetchone()["state"]
         self.assertEqual(state, "pending_approval")
+        # F6: no decision was recorded either. Without this assertion,
+        # deleting the pre-approve hash check stays green because execution
+        # refuses the mutated plan later, after the row was already bound.
+        self.assertIsNone(row["approver"])
+        self.assertIsNone(row["decided_at"])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM run_steps WHERE run_id = ? AND kind = 'approval'",
+                (run["id"],),
+            ).fetchone()[0],
+            0,
+        )
         self.assertFalse(self._sent().exists())
 
     def test_a_plan_mutated_after_approval_is_refused_at_execution(self):
@@ -132,6 +146,136 @@ class ApprovalBindingTest(unittest.TestCase):
             "SELECT state FROM runs WHERE id = ?", (run["id"],)
         ).fetchone()["state"]
         self.assertEqual(state, "pending_approval")
+        self.assertFalse(self._sent().exists())
+
+    def test_an_interrupted_approve_leaves_the_run_pending_and_unexecutable(self):
+        run = self._pending_run()
+        with mock.patch.object(
+            approvals, "mark_approved", side_effect=RuntimeError("disk full")
+        ):
+            with self.assertRaises(RuntimeError):
+                runtime.approve(self.conn, self.home, run["id"])
+        state = self.conn.execute(
+            "SELECT state FROM runs WHERE id = ?", (run["id"],)
+        ).fetchone()["state"]
+        self.assertEqual(state, "pending_approval")
+        row = approvals.latest(self.conn, run["id"])
+        self.assertEqual(row["status"], "pending")
+        self.assertIsNone(row["approver"])
+        self.assertIsNone(row["decided_at"])
+        self._mutate_plan(run["id"])
+        with self.assertRaises(ValueError):
+            runtime.execute_run(self.conn, self.home, run["id"])
+        self.assertFalse(self._sent().exists())
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM run_steps WHERE run_id = ? AND kind = 'approval'",
+                (run["id"],),
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_concurrent_stale_execution_records_one_stale_step(self):
+        run = self._pending_run()
+        self._mark_executable(run["id"])
+        self._mutate_plan(run["id"])
+
+        barrier = threading.Barrier(2)
+        original = runtime.get_run
+        seen = [0]
+        guard = threading.Lock()
+
+        def gated(conn, run_id):
+            with guard:
+                first = seen[0] < 2
+                if first:
+                    seen[0] += 1
+            if first:
+                barrier.wait(timeout=10)
+            return original(conn, run_id)
+
+        errors = []
+
+        def worker():
+            conn = connect(self.home / "daythread.db")
+            try:
+                try:
+                    runtime.execute_run(conn, self.home, run["id"])
+                except Exception as exc:  # noqa: BLE001 - collected below
+                    errors.append(exc)
+            finally:
+                conn.close()
+
+        with mock.patch.object(runtime, "get_run", gated):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+
+        self.assertEqual(len(errors), 2, errors)
+        self.assertEqual(
+            sum(isinstance(exc, ApprovalStaleError) for exc in errors), 1, errors
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM run_steps"
+                " WHERE run_id = ? AND kind = 'approval.stale'",
+                (run["id"],),
+            ).fetchone()[0],
+            1,
+        )
+        self.assertFalse(self._sent().exists())
+
+    def test_execution_refuses_a_binding_whose_hash_does_not_match_its_diff(self):
+        run = self._pending_run()
+        self._mark_executable(run["id"])
+        row = approvals.latest(self.conn, run["id"])
+        other = canonical(
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {"to": "other@example.com", "body": "hi"},
+                        "depends_on": [],
+                        "max_attempts": 2,
+                    }
+                ]
+            }
+        )
+        # Make runs.plan hash to the value the binding claims, so only a
+        # re-hash of diff_json can detect that it describes a different plan.
+        self.conn.execute(
+            "UPDATE approvals SET diff_hash = ? WHERE id = ?",
+            (_sha256(other), row["id"]),
+        )
+        self.conn.execute(
+            "UPDATE runs SET plan = ? WHERE id = ?", (other, run["id"])
+        )
+        self.conn.commit()
+        with self.assertRaises(ApprovalStaleError):
+            runtime.execute_run(self.conn, self.home, run["id"])
+        self.assertEqual(
+            approvals.latest(self.conn, run["id"])["status"], approvals.STALE
+        )
+        self.assertFalse(self._sent().exists())
+
+    def test_execution_refuses_an_expired_binding(self):
+        run = self._pending_run()
+        self._mark_executable(run["id"])
+        row = approvals.latest(self.conn, run["id"])
+        self.conn.execute(
+            "UPDATE approvals SET expires_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", row["id"]),
+        )
+        self.conn.commit()
+        with self.assertRaises(ApprovalStaleError) as caught:
+            runtime.execute_run(self.conn, self.home, run["id"])
+        self.assertIn("expired", str(caught.exception))
+        self.assertEqual(
+            approvals.latest(self.conn, run["id"])["status"], approvals.EXPIRED
+        )
         self.assertFalse(self._sent().exists())
 
     def test_a_second_approve_after_the_stale_refusal_binds_the_new_plan(self):

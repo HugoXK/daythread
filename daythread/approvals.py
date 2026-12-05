@@ -11,7 +11,7 @@ the time; execution recomputes the hash from ``runs.plan`` and refuses when it
 no longer matches, marking the row ``stale`` instead of executing a plan nobody
 approved.
 
-``legacy=1`` rows are backfilled from pre-v29 ``approval`` ledger steps: the
+``legacy=1`` rows are backfilled from pre-v30 ``approval`` ledger steps: the
 ledger is evidence and is never rewritten, so the historical decision is copied
 into this table with the plan text the run carried at migration time.
 """
@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from .db import row_to_dict, utc_now
 
-#: A row with this flag was reconstructed from a pre-v29 ledger step, not
+#: A row with this flag was reconstructed from a pre-v30 ledger step, not
 #: requested through :func:`request`.
 LEGACY_FLAG = 1
 
@@ -165,6 +166,28 @@ def mark_stale(conn: sqlite3.Connection, approval_id: str) -> None:
     conn.execute(
         "UPDATE approvals SET status = ? WHERE id = ?", (STALE, approval_id)
     )
+
+
+def mark_expired(conn: sqlite3.Connection, approval_id: str) -> None:
+    conn.execute(
+        "UPDATE approvals SET status = ? WHERE id = ?", (EXPIRED, approval_id)
+    )
+
+
+def is_expired(
+    binding: Dict[str, Any], now: Optional[datetime] = None
+) -> bool:
+    """Whether ``expires_at`` has passed; NULL never expires."""
+    value = binding.get("expires_at")
+    if not value:
+        return False
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment <= (now or datetime.now(timezone.utc))
 
 
 def mark_rejected(

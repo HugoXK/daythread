@@ -1903,7 +1903,7 @@ def _migrate_v29(conn: sqlite3.Connection) -> None:
 
 def _migrate_v30(conn: sqlite3.Connection) -> None:
     # Approval records bound to the diff the approver was shown (#354).
-    # ``legacy`` marks a row reconstructed from a pre-v29 ``approval`` ledger
+    # ``legacy`` marks a row reconstructed from a pre-v30 ``approval`` ledger
     # step; the ledger is evidence, so it is never rewritten by this migration.
     _exec_script(
         conn,

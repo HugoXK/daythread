@@ -891,9 +891,13 @@ def get_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
     run["steps"] = get_steps(conn, run_id)
     try:
         run["approvals"] = approvals.for_run(conn, run_id)
-    except sqlite3.OperationalError:
-        # A database opened before v29 applied has no table; the run is still
-        # readable, and the approval row appears after `dt db migrate`.
+    except sqlite3.OperationalError as exc:
+        # A database opened before v30 applied has no table; the run is still
+        # readable, and the approval row appears after `dt db migrate`. Any
+        # other operational failure (notably "database is locked") is real and
+        # must not be reported as "no approvals".
+        if "no such table" not in str(exc).lower():
+            raise
         run["approvals"] = []
     return run
 
@@ -1001,39 +1005,43 @@ def approve(
         "approval_id": binding["id"],
         "diff_hash": binding["diff_hash"],
     }
-    if standing is not None:
-        # The grant and the state change are written in one transaction: either
-        # the user approved and the consent exists, or neither happened. A bad
-        # standing request therefore leaves the run pending with no grant.
-        prepared = consent.prepare(
-            conn,
-            action=str(standing.get("action") or ""),
-            resource=str(standing.get("resource") or ""),
-            principal=str(standing.get("principal") or approver),
-            connector=str(standing.get("connector") or "local"),
-            scopes=standing.get("scopes"),
-            note=standing.get("note"),
-            expires_in=standing.get("expires_in"),
-            expires_at=standing.get("expires_at"),
-            allow_wildcard=bool(standing.get("allow_wildcard")),
-            allow_destructive=bool(standing.get("allow_destructive")),
-        )
-        consent.insert(conn, prepared)
+    try:
+        if standing is not None:
+            # The grant, the state change, and the bound decision are written
+            # in one transaction: either the user approved and the consent
+            # exists, or neither happened.
+            prepared = consent.prepare(
+                conn,
+                action=str(standing.get("action") or ""),
+                resource=str(standing.get("resource") or ""),
+                principal=str(standing.get("principal") or approver),
+                connector=str(standing.get("connector") or "local"),
+                scopes=standing.get("scopes"),
+                note=standing.get("note"),
+                expires_in=standing.get("expires_in"),
+                expires_at=standing.get("expires_at"),
+                allow_wildcard=bool(standing.get("allow_wildcard")),
+                allow_destructive=bool(standing.get("allow_destructive")),
+            )
+            consent.insert(conn, prepared)
+            approval_detail["consent_id"] = prepared["id"]
         cursor = conn.execute(
             "UPDATE runs SET state = 'approved', updated_at = ?"
             " WHERE id = ? AND state = 'pending_approval'",
             (utc_now(), run_id),
         )
         if cursor.rowcount != 1:
-            conn.rollback()
             raise ValueError("run {} is not pending_approval".format(run_id))
+        # The decision is persisted in the same transaction as the state flip:
+        # a crash between them would leave `approved` with a pending binding
+        # and let execute_run() run a plan nobody bound (#354).
+        approvals.mark_approved(conn, binding["id"], approver)
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    if standing is not None:
         consent.announce(conn, prepared, actor=approver)
-        approval_detail["consent_id"] = prepared["id"]
-    else:
-        _update_state(conn, run_id, "approved")
-    approvals.mark_approved(conn, binding["id"], approver)
-    conn.commit()
     append_step(conn, run_id, "approval", approval_detail)
     obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"], **approval_detail}, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.approved")
@@ -1069,41 +1077,60 @@ def execute_run(
     run = get_run(conn, run_id)
     if run["state"] not in ("approved", "running"):
         raise ValueError("run {} is {}, not executable".format(run_id, run["state"]))
+    # Claim before the stale check: the conditional UPDATE is the only
+    # single-winner gate here, so one executor records the refusal and the
+    # other sees an already-claimed run instead of duplicating the ledger step.
+    owner = _lease_owner()
+    fencing_token = _claim_run(conn, run_id, owner)
+    if fencing_token is None:
+        raise ValueError("run {} is locked by another executor".format(run_id))
     binding = approvals.latest(conn, run_id)
     if binding is not None and binding["status"] in (
         approvals.APPROVED,
         approvals.STALE,
     ):
         current = approvals.current_diff_hash(conn, run_id)
-        if binding["status"] == approvals.STALE or current != binding["diff_hash"]:
-            # #354: the plan moved after the approver saw it. Refuse before the
-            # lease is claimed, so no step runs under a stale approval.
-            approvals.mark_stale(conn, binding["id"])
+        intact = approvals.diff_hash(binding["diff_json"]) == binding["diff_hash"]
+        expired = approvals.is_expired(binding)
+        if (
+            binding["status"] == approvals.STALE
+            or not intact
+            or expired
+            or current != binding["diff_hash"]
+        ):
+            # #354: the plan moved, the stored binding is not self-consistent,
+            # or the approver's window closed. Refuse before any step runs.
+            if expired:
+                approvals.mark_expired(conn, binding["id"])
+                kind, reason = "approval.expired", "expired"
+            else:
+                approvals.mark_stale(conn, binding["id"])
+                kind, reason = "approval.stale", "stale"
             conn.execute(
-                "UPDATE runs SET state = 'pending_approval', updated_at = ? WHERE id = ?",
-                (utc_now(), run_id),
+                "UPDATE runs SET state = 'pending_approval', lease_owner = NULL,"
+                " lease_until = NULL, updated_at = ?"
+                " WHERE id = ? AND fencing_token = ?",
+                (utc_now(), run_id, fencing_token),
             )
             conn.commit()
             append_step(
                 conn,
                 run_id,
-                "approval.stale",
+                kind,
                 {
                     "approval_id": binding["id"],
                     "approved_diff_hash": binding["diff_hash"],
                     "current_diff_hash": current,
+                    "reason": reason,
                 },
+                fencing_token=fencing_token,
             )
             raise ApprovalStaleError(
                 "run {} was approved for diff {} but the plan is now {}; the "
-                "approval is stale and the run is pending again".format(
-                    run_id, binding["diff_hash"], current
+                "approval is {} and the run is pending again".format(
+                    run_id, binding["diff_hash"], current, reason
                 )
             )
-    owner = _lease_owner()
-    fencing_token = _claim_run(conn, run_id, owner)
-    if fencing_token is None:
-        raise ValueError("run {} is locked by another executor".format(run_id))
     steps = planner.toposort(run["plan"]["steps"])
     single = len(steps) == 1
     if not single:
@@ -1173,14 +1200,14 @@ def execute_run(
                     return _fail_run(
                         conn,
                         run_id,
-                        "max_steps budget exceeded",
+                        "budget_exceeded:steps: max_steps budget exceeded",
                         fencing_token=fencing_token,
                     )
                 if _elapsed_seconds(run["created_at"]) > int(budget["max_seconds"]):
                     return _fail_run(
                         conn,
                         run_id,
-                        "max_seconds budget exceeded",
+                        "budget_exceeded:seconds: max_seconds budget exceeded",
                         fencing_token=fencing_token,
                     )
                 try:
@@ -1322,7 +1349,7 @@ def execute_run(
             return _fail_run(
                 conn,
                 run_id,
-                "max_seconds budget exceeded",
+                "budget_exceeded:seconds: max_seconds budget exceeded",
                 completed=completed,
                 fencing_token=fencing_token,
             )
