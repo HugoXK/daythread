@@ -183,5 +183,158 @@ class BackupTest(unittest.TestCase):
         self.assertIn("[REDACTED]", server["env"])
 
 
+class RestoreTombstoneTest(unittest.TestCase):
+    """#289: a v1 payload's tombstone must win over a live row at the target.
+
+    The restore path is the file export/import arm (``sync.import_bundle`` sends a
+    v1 payload straight to ``backup.restore_payload``), and its ``INSERT OR IGNORE``
+    dropped an incoming tombstone whenever the row already existed -- silently, with
+    the fact left live at the target and the report saying ``0``.
+    """
+
+    LIVE = "2026-12-05T00:00:00+00:00"
+    LATER = "2026-12-05T01:00:00+00:00"
+    EARLIER = "2026-12-04T23:00:00+00:00"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.source = connect(Path(self.tmp.name) / "source.sqlite")
+        init_db(self.source)
+        self.target = connect(Path(self.tmp.name) / "target.sqlite")
+        init_db(self.target)
+
+    def tearDown(self):
+        self.source.close()
+        self.target.close()
+        self.tmp.cleanup()
+
+    def _fact(self, updated_at=LIVE, deleted_at=None, object_="co-founder"):
+        self.source.execute(
+            "INSERT INTO facts(id, subject_type, subject_id, predicate, object,"
+            " confidence, provenance, created_by, deleted_at, updated_at)"
+            " VALUES('f1', 'person', 'maya', 'role', ?, 0.9, '{}', 'user', ?, ?)",
+            (object_, deleted_at, updated_at),
+        )
+        self.source.commit()
+
+    def _payload(self):
+        return backup.build_payload(self.source)
+
+    def _target_row(self):
+        return self.target.execute(
+            "SELECT object, deleted_at, updated_at FROM facts WHERE id='f1'"
+        ).fetchone()
+
+    def _copy_live_row_to_target(self):
+        self._fact(self.LIVE)
+        backup.restore_payload(self.target, self._payload())
+
+    def test_a_newer_tombstone_deletes_the_live_row(self):
+        self._copy_live_row_to_target()
+        self.assertIsNone(memory.get_fact(self.target, "f1")["deleted_at"])
+
+        self.source.execute(
+            "UPDATE facts SET deleted_at=?, updated_at=? WHERE id='f1'", (self.LATER, self.LATER)
+        )
+        self.source.commit()
+        report = {}
+        counts = backup.restore_payload(self.target, self._payload(), report=report)
+
+        deleted = memory.get_fact(self.target, "f1")["deleted_at"]
+        self.assertEqual(deleted, self.LATER, "the newer tombstone must be applied")
+        self.assertNotIn("f1", [fact["id"] for fact in memory.list_facts(self.target)])
+        self.assertEqual(counts["facts"], 1, "the applied delete is a row the restore wrote")
+        self.assertEqual(report["deleted"]["facts"], 1)
+        self.assertEqual(
+            [entry for entry in report["skipped"] if entry["table"] == "facts"], []
+        )
+
+    def test_importing_the_same_tombstone_twice_is_idempotent(self):
+        self._copy_live_row_to_target()
+        self.source.execute(
+            "UPDATE facts SET deleted_at=?, updated_at=? WHERE id='f1'", (self.LATER, self.LATER)
+        )
+        self.source.commit()
+        payload = self._payload()
+        backup.restore_payload(self.target, payload, report={})
+
+        report = {}
+        counts = backup.restore_payload(self.target, payload, report=report)
+
+        self.assertEqual(memory.get_fact(self.target, "f1")["deleted_at"], self.LATER)
+        self.assertEqual(report["deleted"].get("facts", 0), 0, "no second delete")
+        self.assertEqual(counts["facts"], 0, "an identical tombstone writes nothing")
+        self.assertEqual(
+            [entry for entry in report["skipped"] if entry["table"] == "facts"], [],
+            "an already-applied tombstone is not a skip or a conflict",
+        )
+
+    def test_an_older_tombstone_leaves_a_newer_live_row_alone(self):
+        self._fact(self.LATER)
+        backup.restore_payload(self.target, self._payload())
+        self.source.execute(
+            "UPDATE facts SET deleted_at=?, updated_at=? WHERE id='f1'",
+            (self.EARLIER, self.EARLIER),
+        )
+        self.source.commit()
+
+        report = {}
+        counts = backup.restore_payload(self.target, self._payload(), report=report)
+
+        row = self._target_row()
+        self.assertEqual(row["object"], "co-founder")
+        self.assertIsNone(row["deleted_at"], "a stale tombstone must not delete a newer row")
+        self.assertEqual(row["updated_at"], self.LATER)
+        self.assertEqual(counts["facts"], 0)
+        self.assertEqual(
+            [
+                (entry["table"], entry["id"], entry["reason"])
+                for entry in report["skipped"]
+                if entry["table"] == "facts"
+            ],
+            [("facts", "f1", "stale")],
+            "exactly one typed reason, naming the row and why it was refused",
+        )
+
+    def test_a_tombstone_that_is_not_newer_than_a_live_row_is_reported(self):
+        self._fact(self.LATER)
+        backup.restore_payload(self.target, self._payload())
+        self.source.execute(
+            "UPDATE facts SET deleted_at=?, updated_at=? WHERE id='f1'", (self.LATER, self.LATER)
+        )
+        self.source.commit()
+
+        report = {}
+        backup.restore_payload(self.target, self._payload(), report=report)
+
+        self.assertIsNone(self._target_row()["deleted_at"])
+        self.assertEqual(
+            [
+                (entry["table"], entry["id"], entry["reason"])
+                for entry in report["skipped"]
+                if entry["table"] == "facts"
+            ],
+            [("facts", "f1", "not-newer")],
+            "an equal timestamp is not newer, and the refusal is typed",
+        )
+
+    def test_every_row_the_restore_does_not_apply_carries_a_reason(self):
+        self._fact(self.LIVE)
+        backup.restore_payload(self.target, self._payload())
+
+        report = {}
+        backup.restore_payload(self.target, self._payload(), report=report)
+
+        self.assertEqual(
+            [
+                (entry["table"], entry["id"], entry["reason"])
+                for entry in report["skipped"]
+                if entry["table"] == "facts"
+            ],
+            [("facts", "f1", "exists")],
+            "an existing live row is skipped with a reason instead of silently",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

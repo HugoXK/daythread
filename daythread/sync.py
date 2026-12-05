@@ -251,17 +251,20 @@ def import_bundle(
     bundle: Dict[str, Any],
     passphrase: str,
     replace: bool = False,
+    report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Import either a v1 full payload or a v2 delta bundle.
 
     v1 keeps working unchanged (#77 D8); a v1 import replaces table contents, so
     every cursor is cleared afterwards: a cursor that outlives the rows it
-    counted would skip ops forever.
+    counted would skip ops forever. ``report`` receives the restore's typed
+    account of the rows this import did not write (#289).
     """
     if isinstance(bundle, dict) and bundle.get("format") == FORMAT_V2:
         return apply_delta(conn, bundle, passphrase)
     payload = decrypt_bundle(bundle, passphrase)
-    counts = backup.restore_payload(conn, payload, replace=replace)
+    restored = backup.new_report() if report is None else report
+    counts = backup.restore_payload(conn, payload, replace=replace, report=restored)
     forgotten = syncops.reset_cursors(conn)
     # A restore is the one sanctioned resurrection (section 3.4): the table
     # contents it writes replace the ones the reflected pairs and the erased
@@ -280,6 +283,15 @@ def import_bundle(
             "applied_ops_forgotten": forgotten,
             "reflected_forgotten": reflected_forgotten,
             "erased_forgotten": erased_forgotten,
+            # The typed reasons travel with the import: an audit reader can tell a
+            # stale tombstone from a row that was already here. The list is capped
+            # so a full re-import of a large home cannot grow one audit row without
+            # bound; ``skipped_total`` keeps the count honest.
+            "restore": {
+                "deleted": restored.get("deleted", {}),
+                "skipped_total": len(restored.get("skipped", [])),
+                "skipped": restored.get("skipped", [])[:50],
+            },
             **counts,
         },
     )
@@ -291,13 +303,14 @@ def import_sync(
     path: Path,
     passphrase: str,
     replace: bool = False,
+    report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, int]:
     path = Path(path)
     try:
         bundle = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise BackupError("cannot read sync bundle: {}".format(exc))
-    return import_bundle(conn, bundle, passphrase, replace=replace)
+    return import_bundle(conn, bundle, passphrase, replace=replace, report=report)
 
 
 def device_id(conn) -> str:

@@ -15,6 +15,17 @@
   may exist` (or the `(not a comment list)` form) when a page read fails.
   Tests serve 3,001 comments page by page (31 pages) in both directions, a
   truncated walk, and a raising page read.
+- A v1 sync bundle's tombstone now reaches a target that already holds the fact
+  (#289): `backup.restore_payload` was `INSERT OR IGNORE`, so a delete in a
+  newer payload was dropped silently and the target kept the row live. The facts
+  arm orders by `updated_at` — a strictly newer tombstone is applied, an
+  identical one is a no-op (re-import stays idempotent), and an older or
+  equal-timestamp tombstone is refused without changing the row. Every row a
+  restore does not write now carries a typed reason (`exists`, `stale`,
+  `not-newer`) in the new optional `report` argument of `restore_payload` /
+  `import_bundle`, and `sync.imported`'s audit detail records the same account
+  (skipped list capped at 50 with a total). `docs/SYNC.md` states the rules and
+  the one-second residual window.
 - A `v*` tag can publish again (#332): the publish job asked
   `GET /releases/tags/<tag>` for the id of the draft it had created one line
   earlier, and that endpoint resolves published releases only, so the call 404'd
