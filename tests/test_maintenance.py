@@ -1,8 +1,9 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import maintenance
+from daythread import backup, maintenance, runtime
 from daythread.db import connect, init_db
 
 OLD = "2000-01-01T00:00:00+00:00"
@@ -116,6 +117,52 @@ class MaintenanceTest(unittest.TestCase):
             ).fetchone()[0],
             1,
         )
+
+    def test_prune_removes_the_approval_diff_with_the_run(self):
+        secret = "sk-live-prune-secret-354"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": secret},
+            intent="send",
+        )
+        runtime.approve(self.conn, self.home, run["id"])
+        self.conn.execute(
+            "UPDATE runs SET updated_at = ? WHERE id = ?", (OLD, run["id"])
+        )
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 1
+        )
+
+        removed = maintenance.prune(
+            self.conn, older_than_days=30, keep_recent_runs=0
+        )
+        self.assertEqual(removed.get("approvals"), 1)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM approvals WHERE run_id = ?", (run["id"],)
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM runs WHERE id = ?", (run["id"],)
+            ).fetchone()[0],
+            0,
+        )
+        self.assertNotIn(secret, json.dumps(backup.build_payload(self.conn)))
+        tables = [
+            row[0]
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master"
+                " WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        for table in tables:
+            for row in self.conn.execute("SELECT * FROM {}".format(table)):
+                self.assertNotIn(secret, repr(tuple(row)), table)
 
     def test_prune_keep_recent_runs(self):
         maintenance.prune(self.conn, older_than_days=30, keep_recent_runs=10)

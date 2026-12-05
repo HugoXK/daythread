@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- An approval is now bound to the diff the approver was shown (#354), not just
+  to a state flip. A new `approvals` table (migration v30) records the canonical
+  plan text and its sha256 when a run becomes `pending_approval`, plus the
+  approver and the decision time; `dt show` prints the record id, status and
+  `diff_hash`. `dt approve` refuses with `409 approval_stale` when the plan
+  changed after the request, and execution recomputes the hash before claiming
+  the lease, marks the record `stale` and returns the run to `pending_approval`
+  instead of running a plan nobody approved. Pre-v30 `approval` ledger steps are
+  backfilled as `legacy=1` rows without rewriting the ledger; backups keep the
+  table.
 - Entities can be merged and split again (#306). `dt entity merge <from> <to>`
   joins two spellings in one transaction: every fact and alias of the source is
   repointed, `merged_into` redirects lookups, and a merge row records the actor

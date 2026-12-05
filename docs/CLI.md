@@ -468,6 +468,19 @@ dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | 
 
 `taint=untrusted` forces approval for every non-read step.
 
+`dt show <id>` and `dt run show <id>` print one `approval:` line per approval
+record: the record id, its `status` (`pending`, `approved` or `stale`) and the
+sha256 `diff_hash` of the canonical plan the approver was shown. The record is
+written when the run becomes `pending_approval`; `dt approve <id>` binds the
+approver and the decision time, and refuses with `409 approval_stale` when the
+plan changed after the request. Execution recomputes the hash before it claims
+the lease: a plan that moved after the decision is refused, the record is marked
+`stale`, and the run returns to `pending_approval` so the new diff is approved
+on its own terms. A pre-v30 `approval` ledger step is backfilled as a
+`legacy=1` row with the plan text the run carried at migration time; the ledger
+itself is never rewritten. See
+[ERRORS.md](ERRORS.md#approval_stale).
+
 `dt run show` adds the lease to the run view: `lease_owner`, `lease_until` and
 `fencing_token`. An isolated step that ran through a resolved sandbox plan adds
 one `sandbox:` line (backend, profile hash prefix, capability counts) under its

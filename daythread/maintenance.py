@@ -75,6 +75,12 @@ def prune(
         )
     )
     run_params = params + [keep_recent_runs]
+    # approvals has no foreign key, so it survives the run delete above and
+    # would keep the full plan text (and any secret in it) in backups (#354).
+    removed["approvals"] = conn.execute(
+        "DELETE FROM approvals WHERE run_id IN ({})".format(run_ids_sql),
+        run_params,
+    ).rowcount
     removed["run_steps"] = conn.execute(
         "DELETE FROM run_steps WHERE run_id IN ({})".format(run_ids_sql),
         run_params,
