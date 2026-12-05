@@ -208,11 +208,13 @@ class McpServerTest(unittest.TestCase):
             client.initialize()
             approvals = client.call_tool("daythread.approvals", {})
             today = client.call_tool("daythread.today", {})
+            resource = client.read_resource("daythread://today")
         finally:
             client.close()
         for rendered in (
             approvals["content"][0]["text"],
             today["content"][0]["text"],
+            resource["contents"][0]["text"],
         ):
             self.assertNotIn("hunter2-not-a-pattern", rendered)
             self.assertNotIn("AKIAIOSFODNN7EXAMPLE", rendered)

@@ -457,6 +457,45 @@ class ServerTest(unittest.TestCase):
         self.assertIn("password: [redacted]", created["intent"])
 
 
+    def test_today_endpoint_redacts_the_pending_run_row(self):
+        # Lead at c04de7b: `GET /v1/today` returned the brief payload with the
+        # pending run rows raw, so the same credential the run endpoints mask
+        # came back through the brief door.
+        credential = "hunter2-not-a-pattern"
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "body": "token {}".format(secret),
+                            "password": credential,
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        status, today = self.request("GET", "/v1/today")
+        self.assertEqual(status, 200)
+        rendered = json.dumps(today)
+        self.assertNotIn(credential, rendered)
+        self.assertNotIn(secret, rendered)
+        self.assertIn("password=[redacted]", rendered)
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        self.assertEqual(raw["args"]["password"], credential)
+
 
 if __name__ == "__main__":
     unittest.main()

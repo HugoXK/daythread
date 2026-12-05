@@ -534,6 +534,20 @@ class RunPreviewRedaction(CliV3Test):
         self.assertNotIn(credential, out)
         self.assertIn("password=[redacted]", out)
 
+    def test_runs_redacts_a_key_named_secret(self):
+        # Lead at c04de7b: `dt runs` printed the raw intent and `--json`
+        # printed the raw row; both are read surfaces for the same row.
+        credential = "hunter2-not-a-pattern"
+        self._pending_run_args(
+            {"to": "nobody@unknown.example", "subject": "Deck", "password": credential}
+        )
+        for argv in (["--home", self.home, "runs"], ["--home", self.home, "--json", "runs"]):
+            code, out, err = run_cli(argv)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn(credential, out)
+        code, out, err = run_cli(["--home", self.home, "runs"])
+        self.assertIn("password=[redacted]", out)
+
     def test_show_redacts_a_credential_inside_a_json_string_argument(self):
         # Review Lead at 280591f: the stored DLP preview carries the arguments
         # with escaped quotes (`\"password\": \"...\"`), which the read-time
