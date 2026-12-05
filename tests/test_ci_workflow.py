@@ -85,8 +85,58 @@ concurrency:
 """
 
 
+GROUP_PREFIX = "ci-"
+
+
 def load_workflow():
     return parse_workflow(CI.read_text(encoding="utf-8"))
+
+
+def group_operands(group):
+    """The two `||` operands of `concurrency.group`, whitespace-normalised.
+
+    `${{ a || b }}` and `${{a||b}}` are the same GitHub expression, so the guard
+    compares operands instead of the spacing around them (#346 AC2).
+    """
+    assert isinstance(group, str) and group.startswith(GROUP_PREFIX), (
+        "concurrency.group is {!r}, expected a {!r} prefix so every run of this "
+        "workflow stays in the `ci` namespace".format(group, GROUP_PREFIX)
+    )
+    expression = group[len(GROUP_PREFIX) :].strip()
+    assert expression.startswith("${{") and expression.endswith("}}"), (
+        "concurrency.group is {!r}, expected `ci-${{ <key> || <fallback> }}`".format(
+            group
+        )
+    )
+    operands = tuple(part.strip() for part in expression[3:-2].split("||"))
+    assert len(operands) == 2, (
+        "concurrency.group is {!r}, expected one `||` with two operands, got "
+        "{!r}".format(group, operands)
+    )
+    return operands
+
+
+def assert_group_operands(group):
+    """Require `ci-${{ github.event.pull_request.number || github.run_id }}`.
+
+    Operand *order* is the rule, not the presence of the two names (#346 F1).
+    With `github.run_id` on the left the pull-request half is never reached —
+    `github.run_id` is non-empty on every event — so the group is per-run and
+    duplicate runs on one head come back (#314). With a ref-keyed fallback
+    instead, two quick merges to `main` share one group, the newer supersedes
+    the older *pending* run, and a merge commit silently gets no CI (#336).
+    """
+    operands = group_operands(group)
+    assert operands == (GROUP_KEY, RUN_ID_KEY), (
+        "concurrency.group is {!r}: its `||` operands are {!r}, expected "
+        "({!r}, {!r}). With {!r} on the left the pull-request half never applies "
+        "— github.run_id is non-empty on every event — so each event lands in a "
+        "group of its own and duplicate runs pile up on one head (#314). With a "
+        "ref-keyed fallback instead, two quick merges to main share one group "
+        "and a merge commit silently gets no CI.".format(
+            group, operands, GROUP_KEY, RUN_ID_KEY, RUN_ID_KEY
+        )
+    )
 
 
 def _on(workflow):
@@ -135,21 +185,12 @@ def assert_trigger_policy(workflow):
         "queues another full run on the same head".format(concurrency)
     )
     group = concurrency.get("group")
-    assert isinstance(group, str) and GROUP_KEY in group, (
-        "concurrency.group is {!r}, expected an expression containing {!r}".format(
-            group, GROUP_KEY
+    assert isinstance(group, str), (
+        "concurrency.group is {!r}, expected a `ci-${{ ... }}` expression".format(
+            group
         )
     )
-    assert "||" in group, (
-        "concurrency.group is {!r}, expected a `||` fallback: the pull-request "
-        "number is undefined on push".format(group)
-    )
-    assert RUN_ID_KEY in group, (
-        "concurrency.group is {!r}, expected a {!r} fallback: keyed on github.ref "
-        "alone, two quick merges to main land in one group and the newer one "
-        "supersedes the older *pending* run, so a merge commit silently gets no "
-        "CI at all".format(group, RUN_ID_KEY)
-    )
+    assert_group_operands(group)
     cancel = concurrency.get("cancel-in-progress")
     assert cancel in (False, "false"), (
         "concurrency.cancel-in-progress is {!r}, expected false — cancelling a "
@@ -177,15 +218,10 @@ class CiTriggerTest(unittest.TestCase):
         self.assertEqual(_on(self.workflow)["pull_request"]["types"], PULL_REQUEST_TYPES)
 
     def test_concurrency_group_is_pr_keyed(self):
-        group = self.workflow["concurrency"]["group"]
-        self.assertIn(GROUP_KEY, group)
-        self.assertIn("||", group)
-        self.assertIn(
-            RUN_ID_KEY, group,
-            "the live file must fall back to github.run_id on push: keyed on "
-            "github.ref, two quick merges to main supersede each other and a "
-            "merge commit silently gets no CI",
-        )
+        # Same order rule as the guard, read off the live file: presence of both
+        # names is not enough (`ci-${{ github.run_id || … }}` has both and is a
+        # per-run group), so the group cannot be satisfied by the control alone.
+        assert_group_operands(self.workflow["concurrency"]["group"])
 
     def test_cancel_in_progress_is_false(self):
         self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
@@ -250,6 +286,35 @@ class GuardTest(unittest.TestCase):
         self.assertIn(RUN_ID_KEY, message)
         self.assertIn("silently gets no CI", message)
         # It failed on the fallback rule, not on the trigger set or cancellation.
+        self.assertNotIn("on.push", message)
+        self.assertNotIn("cancel-in-progress", message)
+
+    def test_guard_rejects_swapped_operands(self):
+        """#346 F1: both keys present, order wrong, group per-run — refused.
+
+        `ci-${{ github.run_id || github.event.pull_request.number }}` keeps all
+        three literals the old presence checks looked for, so only the order rule
+        can catch it. The mutation is asserted to have actually happened and to
+        still carry both keys, so a no-op copy cannot pass for the wrong reason.
+        """
+        workflow = copy.deepcopy(load_workflow())
+        live = workflow["concurrency"]["group"]
+        # Built from the parsed operands, so the swap does not depend on the
+        # spacing in the live file (AC2 edits that spacing on purpose).
+        operands = group_operands(live)
+        self.assertEqual(set(operands), {GROUP_KEY, RUN_ID_KEY})
+        mutated = GROUP_PREFIX + "${{ " + " || ".join(reversed(operands)) + " }}"
+        self.assertNotEqual(mutated, live)
+        self.assertIn(GROUP_KEY, mutated)
+        self.assertIn(RUN_ID_KEY, mutated)
+        workflow["concurrency"]["group"] = mutated
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(workflow)
+        message = str(caught.exception)
+        self.assertIn("operands are", message)
+        self.assertIn(RUN_ID_KEY, message)
+        self.assertIn("duplicate runs", message)
+        # It failed on the ordering rule, not on the trigger set or cancellation.
         self.assertNotIn("on.push", message)
         self.assertNotIn("cancel-in-progress", message)
 
