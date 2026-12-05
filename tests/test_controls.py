@@ -1,0 +1,422 @@
+"""Operational controls: feature flags, the kill switch, and safe mode (#121 G03).
+
+Three sibling slices, one durable module: ``#356`` flags, ``#357`` the freeze
+kill switch, ``#358`` local-only safe mode.  The tests below pin the properties
+the cards promise: durable state, an audit row per transition, an unknown flag
+that evaluates off instead of raising, and enforcement at the boundary that a
+caller cannot talk its way past.
+"""
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from daythread import cli, connectors, controls, mcp, proactivity, sync, webhook
+from daythread.db import connect, get_setting, init_db
+from daythread.errors import PolicyDeniedError, ValidationError
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class ControlsCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db = self.home / "db.sqlite"
+        self.conn = connect(self.db)
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def audit_actions(self):
+        return [
+            row["action"]
+            for row in self.conn.execute("SELECT action FROM audit ORDER BY seq").fetchall()
+        ]
+
+
+class FlagTest(ControlsCase):
+    def test_unknown_flag_is_off_and_never_raises(self):
+        self.assertFalse(controls.flag_enabled(self.conn, "not_a_documented_flag"))
+        self.assertFalse(controls.flag_enabled(self.conn, ""))
+        self.assertFalse(controls.flag_enabled(self.conn, "policy_v2"))
+        self.assertTrue(controls.flag_enabled(self.conn, "POLICY_V2") is False)
+
+    def test_documented_defaults_are_off_until_their_owner_lands(self):
+        listed = {item["name"]: item for item in controls.list_flags(self.conn)}
+        self.assertEqual(
+            set(listed), {"policy_v2", "crdt_sync", "bandit_proactivity", "local_model"}
+        )
+        for item in listed.values():
+            self.assertFalse(item["enabled"])
+            self.assertFalse(item["default"])
+
+    def test_set_persists_and_writes_one_audit_row(self):
+        row = controls.set_flag(self.conn, "policy_v2", True, actor="user")
+        self.assertTrue(row["enabled"])
+        self.assertFalse(row["was"])
+        self.assertTrue(controls.flag_enabled(self.conn, "policy_v2"))
+        self.assertEqual(self.audit_actions().count("flag.set"), 1)
+        # A restart reads the stored row, not the default table.
+        reopened = connect(self.db)
+        try:
+            init_db(reopened)
+            self.assertTrue(controls.flag_enabled(reopened, "policy_v2"))
+        finally:
+            reopened.close()
+
+    def test_reset_returns_to_default_and_audits_both_values(self):
+        controls.set_flag(self.conn, "mock_unknown_flag", True)
+        self.assertTrue(controls.flag_enabled(self.conn, "mock_unknown_flag"))
+        row = controls.reset_flag(self.conn, "mock_unknown_flag")
+        self.assertTrue(row["was"])
+        self.assertFalse(row["enabled"])
+        self.assertFalse(controls.flag_enabled(self.conn, "mock_unknown_flag"))
+        detail = json.loads(
+            self.conn.execute(
+                "SELECT detail FROM audit WHERE action = 'flag.reset'"
+            ).fetchone()["detail"]
+        )
+        self.assertEqual(detail["old"], True)
+        self.assertEqual(detail["new"], False)
+
+    def test_cli_lists_and_sets(self):
+        code, out, _ = run_cli(["--home", str(self.home), "flags", "set", "policy_v2", "on"])
+        self.assertEqual(code, 0)
+        self.assertIn("on", out)
+        code, out, _ = run_cli(["--home", str(self.home), "flags", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("policy_v2", out)
+        self.assertIn("crdt_sync", out)
+
+
+class FreezeTest(ControlsCase):
+    def test_freeze_requires_a_known_scope_and_a_reason(self):
+        with self.assertRaises(ValidationError):
+            controls.freeze(self.conn, "everything", "because")
+        with self.assertRaises(ValidationError):
+            controls.freeze(self.conn, "external", "   ")
+
+    def test_freeze_is_durable_and_survives_restart(self):
+        controls.freeze(self.conn, "external", "incident 42", actor="user")
+        self.assertTrue(controls.frozen(self.conn, "external"))
+        self.assertFalse(controls.frozen(self.conn, "sync"))
+        reopened = connect(self.db)
+        try:
+            init_db(reopened)
+            self.assertTrue(controls.frozen(reopened, "external"))
+            reasons = [item["reason"] for item in controls.active_freezes(reopened)]
+            self.assertEqual(reasons, ["incident 42"])
+        finally:
+            reopened.close()
+
+    def test_hundred_external_attempts_are_all_denied(self):
+        controls.freeze(self.conn, "external", "drill")
+        denied = 0
+        for _ in range(100):
+            with self.assertRaises(PolicyDeniedError):
+                controls.refuse_if_frozen(self.conn, "external", "message.send")
+            denied += 1
+        self.assertEqual(denied, 100)
+        # The mutation the card names: remove the check and this count is zero.
+        controls.unfreeze(self.conn, "external")
+        controls.refuse_if_frozen(self.conn, "external", "message.send")
+
+    def test_freeze_all_covers_every_scope(self):
+        controls.freeze(self.conn, "all", "everything off")
+        for scope in ("external", "proactivity", "sync"):
+            self.assertTrue(controls.frozen(self.conn, scope), scope)
+        controls.unfreeze(self.conn, "all")
+        self.assertFalse(controls.frozen(self.conn, "external"))
+
+    def test_connector_and_mcp_refuse_before_any_lookup(self):
+        controls.freeze(self.conn, "external", "drill")
+        with self.assertRaises(PolicyDeniedError):
+            connectors.call_action(self.conn, None, "no-such-connector", "send", {})
+        with self.assertRaises(PolicyDeniedError):
+            connectors.sync(self.conn, "no-such-connector")
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(self.conn, "no-such-server", "tool", {})
+
+    def test_sync_push_and_pull_refuse_while_sync_is_frozen(self):
+        controls.freeze(self.conn, "sync", "no pushes today")
+        with self.assertRaises(PolicyDeniedError):
+            sync.push(self.conn, self.home, "passphrase", "http://127.0.0.1:1", "token")
+        with self.assertRaises(PolicyDeniedError):
+            sync.pull(self.conn, self.home, "passphrase", "http://127.0.0.1:1", "token")
+
+    def test_webhook_ingest_refuses_while_external_is_frozen(self):
+        controls.freeze(self.conn, "external", "closed for the day")
+        with self.assertRaises(PolicyDeniedError):
+            webhook.ingest(self.conn, "source", {"hello": "world"})
+
+    def test_frozen_proactivity_delivers_nothing_and_keeps_candidates(self):
+        proactivity.add_candidate(
+            self.conn,
+            "nudge",
+            "frozen nudge",
+            {"text": "hello"},
+            relevance=1.0,
+            urgency=1.0,
+            actionability=1.0,
+            novelty=1.0,
+        )
+        controls.freeze(self.conn, "proactivity", "quiet hours")
+        report = proactivity.proactive(self.conn, deliver=True)
+        self.assertEqual(report["selected"], [])
+        self.assertTrue(report["deferred"])
+        self.assertEqual(proactivity.list_candidates(self.conn, status="new")[0]["title"], "frozen nudge")
+
+    def test_unfreeze_audits_the_clear(self):
+        controls.freeze(self.conn, "external", "drill")
+        row = controls.unfreeze(self.conn, "external")
+        self.assertEqual(row["cleared"], ["external"])
+        self.assertIn("freeze.set", self.audit_actions())
+        self.assertIn("freeze.clear", self.audit_actions())
+        self.assertFalse(controls.frozen(self.conn, "external"))
+
+    def test_cli_freeze_and_unfreeze(self):
+        code, out, _ = run_cli(
+            ["--home", str(self.home), "freeze", "--scope", "external", "--reason", "drill"]
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("freeze external: on", out)
+        code, _, err = run_cli(["--home", str(self.home), "unfreeze"])
+        self.assertEqual(code, 1)
+        self.assertIn("requires confirmation", err)
+        code, out, _ = run_cli(["--home", str(self.home), "unfreeze", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("cleared external", out)
+
+    def test_a_missing_freezes_table_on_a_v31_store_refuses(self):
+        from daythread import migrations
+
+        self.assertEqual(migrations.current_version(self.conn), 31)
+        self.conn.execute("DROP TABLE freezes")
+        with self.assertRaises(PolicyDeniedError) as caught:
+            controls.refuse_if_frozen(self.conn, "external", "message.send")
+        self.assertIn("controls unreadable", str(caught.exception))
+        # The public predicates fail closed too; none of them may spell a
+        # corrupt v31 store as "not frozen".
+        self.assertTrue(controls.frozen(self.conn))
+        self.assertIn("controls unreadable", controls.gate_denial(self.conn) or "")
+
+    def test_a_missing_freezes_table_before_v31_is_still_off(self):
+        from daythread import migrations
+
+        self.conn.execute("DROP TABLE freezes")
+        self.conn.execute("UPDATE meta SET value = '30' WHERE key = 'schema_version'")
+        self.conn.commit()
+        self.assertEqual(migrations.current_version(self.conn), 30)
+        self.assertFalse(controls.frozen(self.conn))
+        self.assertIsNone(controls.gate_denial(self.conn))
+        controls.refuse_if_frozen(self.conn, "external", "message.send")
+
+
+class SafeModeTest(ControlsCase):
+    def test_enter_forces_local_egress_and_persists(self):
+        self.assertEqual(get_setting(self.conn, "model.egress", ""), "")
+        row = controls.enter_safe_mode(self.conn)
+        self.assertFalse(row["was_on"])
+        self.assertTrue(controls.safe_mode_enabled(self.conn))
+        self.assertEqual(get_setting(self.conn, "model.egress", ""), "local_only")
+        reopened = connect(self.db)
+        try:
+            init_db(reopened)
+            self.assertTrue(controls.safe_mode_enabled(reopened))
+            self.assertEqual(get_setting(reopened, "model.egress", ""), "local_only")
+        finally:
+            reopened.close()
+
+    def test_external_boundaries_refuse_in_safe_mode(self):
+        controls.enter_safe_mode(self.conn)
+        with self.assertRaises(PolicyDeniedError):
+            connectors.call_action(self.conn, None, "c", "send", {})
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(self.conn, "s", "tool", {})
+        # Repro from the review: an unknown connector used to raise KeyError
+        # before the controls gate could refuse it.
+        with self.assertRaises(PolicyDeniedError):
+            connectors.sync(self.conn, "no-such-connector")
+        with self.assertRaises(PolicyDeniedError):
+            webhook.ingest(self.conn, "source", {"a": 1})
+        with self.assertRaises(PolicyDeniedError):
+            sync.push(self.conn, self.home, "p", "http://127.0.0.1:1", "t")
+
+    def test_leaving_requires_confirmation_and_restores_egress(self):
+        from daythread.db import set_setting
+
+        set_setting(self.conn, "model.egress", "allow")
+        controls.enter_safe_mode(self.conn)
+        with self.assertRaises(ValidationError):
+            controls.leave_safe_mode(self.conn)
+        row = controls.leave_safe_mode(self.conn, confirm=True)
+        self.assertFalse(row["was_on"] is False)
+        self.assertEqual(row["egress_restored"], "allow")
+        self.assertEqual(get_setting(self.conn, "model.egress", ""), "allow")
+        self.assertFalse(controls.safe_mode_enabled(self.conn))
+
+    def test_both_transitions_are_audited(self):
+        controls.enter_safe_mode(self.conn)
+        controls.leave_safe_mode(self.conn, confirm=True)
+        actions = self.audit_actions()
+        self.assertIn("safe_mode.enter", actions)
+        self.assertIn("safe_mode.leave", actions)
+
+    def test_cli_requires_yes_to_leave(self):
+        code, _, _ = run_cli(["--home", str(self.home), "safe-mode", "on"])
+        self.assertEqual(code, 0)
+        code, _, err = run_cli(["--home", str(self.home), "safe-mode", "off"])
+        self.assertEqual(code, 1)
+        self.assertIn("requires confirmation", err)
+        code, out, _ = run_cli(["--home", str(self.home), "safe-mode", "off", "--yes"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("safe mode: off", out)
+
+
+class FreezeMidRunTest(ControlsCase):
+    def test_external_step_stops_between_steps_when_the_switch_flips(self):
+        from unittest import mock
+
+        from daythread import runtime
+
+        steps = [
+            {"id": "s1", "tool": "message.send",
+             "args": {"to": "maya@example.com", "subject": "one", "body": "one"}},
+            {"id": "s2", "tool": "message.send",
+             "args": {"to": "maya@example.com", "subject": "two", "body": "two"}},
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "pending_approval")
+
+        original = runtime._execute_step
+        seen = []
+
+        def first_step_then_freeze(*args, **kwargs):
+            seen.append(kwargs["step"]["id"] if "step" in kwargs else args[3]["id"])
+            if len(seen) == 1:
+                controls.freeze(self.conn, "external", "flipped mid-run")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(runtime, "_execute_step", side_effect=first_step_then_freeze):
+            finished = runtime.approve(self.conn, self.home, run["id"])
+
+        self.assertEqual(seen, ["s1"])
+        self.assertEqual(finished["state"], "failed")
+        self.assertIn("frozen", finished.get("error") or "")
+        sent = (self.home / "outbox" / "sent.jsonl").read_text(encoding="utf-8")
+        self.assertIn("one", sent)
+        self.assertNotIn("two", sent)
+
+    def test_read_only_steps_keep_running_during_an_external_freeze(self):
+        controls.freeze(self.conn, "external", "drill")
+        run = runtime_propose_read_only(self.conn, self.home)
+        self.assertEqual(run["state"], "completed")
+
+    def test_external_step_stops_when_the_freeze_read_faults(self):
+        import sqlite3
+        from unittest import mock
+
+        from daythread import runtime
+
+        steps = [
+            {"id": "s1", "tool": "note.write",
+             "args": {"path": "local.md", "content": "local"}},
+            {"id": "s2", "tool": "message.send",
+             "args": {"to": "maya@example.com", "subject": "two", "body": "two"},
+             "depends_on": ["s1"]},
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "pending_approval")
+
+        original = runtime._execute_step
+        fault = {"armed": False}
+
+        def first_step_arms_the_fault(*args, **kwargs):
+            result = original(*args, **kwargs)
+            fault["armed"] = True
+            return result
+
+        real_active_freezes = controls._active_freezes
+
+        def flaky_active_freezes(conn):
+            if fault["armed"]:
+                raise sqlite3.OperationalError("database is locked")
+            return real_active_freezes(conn)
+
+        with mock.patch.object(controls, "_active_freezes", side_effect=flaky_active_freezes), \
+                mock.patch.object(runtime, "_execute_step", side_effect=first_step_arms_the_fault):
+            finished = runtime.approve(self.conn, self.home, run["id"])
+
+        # The step after the fault is stopped: an unknown controls state is a
+        # freeze, so the between-steps check must not report "not frozen".
+        self.assertEqual(finished["state"], "failed")
+        self.assertIn("controls unreadable", finished.get("error") or "")
+        self.assertFalse((self.home / "outbox" / "sent.jsonl").exists())
+
+
+def runtime_propose_read_only(conn, home):
+    from daythread import runtime
+
+    return runtime.propose(conn, home, "note.write", {"path": "keep.md", "content": "local"})
+
+
+class UiBannerTest(ControlsCase):
+    def _page(self):
+        from daythread import ui
+
+        return ui.today_page(self.conn, "csrf", "nonce")
+
+    def test_freeze_banner_is_shown_and_cannot_be_dismissed(self):
+        self.assertNotIn("data-controls", self._page())
+        controls.freeze(self.conn, "external", "incident 42")
+        page = self._page()
+        self.assertIn('role="status"', page)
+        self.assertIn("Frozen (external): incident 42", page)
+        # No dismiss control: the banner leaves only when the scope is cleared.
+        self.assertNotIn("dismiss", page.lower())
+
+    def test_safe_mode_banner(self):
+        controls.enter_safe_mode(self.conn)
+        self.assertIn("Safe mode", self._page())
+
+    def test_banner_disappears_after_unfreeze(self):
+        controls.freeze(self.conn, "sync", "drill")
+        self.assertIn("Frozen (sync)", self._page())
+        controls.unfreeze(self.conn, "sync")
+        self.assertNotIn("data-controls", self._page())
+
+
+class StatusTest(ControlsCase):
+    def test_status_document_covers_all_three(self):
+        controls.set_flag(self.conn, "crdt_sync", True)
+        controls.freeze(self.conn, "sync", "drill")
+        controls.enter_safe_mode(self.conn)
+        document = controls.status(self.conn)
+        self.assertTrue(document["safe_mode"])
+        self.assertEqual(document["frozen"], ["sync"])
+        self.assertEqual(document["flags"], {"crdt_sync": True})
+        self.assertGreaterEqual(len(document["freezes"]), 1)
+
+    def test_cli_controls_json(self):
+        controls.freeze(self.conn, "external", "drill")
+        code, out, _ = run_cli(
+            ["--home", str(self.home), "--db", str(self.db), "--json", "controls"]
+        )
+        self.assertEqual(code, 0)
+        document = json.loads(out)
+        self.assertEqual(document["frozen"], ["external"])
+
+
+if __name__ == "__main__":
+    unittest.main()

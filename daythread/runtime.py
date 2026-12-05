@@ -25,7 +25,10 @@ from . import (
     breakers,
     budgets,
     consent,
+    controls,
+    dlp,
     obs,
+    outbound,
     planner,
     policy,
     policy_store,
@@ -568,18 +571,176 @@ def _default_budget(conn: sqlite3.Connection, override: Optional[Dict[str, Any]]
 POLICY_PRINCIPAL = "agent"
 
 
+# The DLP mode is a setting, not a schema column. `ask` is the default because a
+# finding is a reason for a human to look, not proof of intent; `block` is the
+# strict opt-in and `redact_preview` only redacts the approval preview.
+DLP_MODE_SETTING = "dlp.mode"
+DLP_MODES = ("block", "ask", "redact_preview")
+DEFAULT_DLP_MODE = "ask"
+CONTROL_SCOPED_TOOLS = ("message.send", "connector.call", "connector.sync", "mcp.call")
+
+
+def _payload_text(step: Dict[str, Any]) -> str:
+    """The text DLP scans: the step arguments, canonically encoded."""
+    return canonical({"args": step.get("args") or {}})
+
+
+def _join_reasons(*parts: Optional[str]) -> str:
+    return "; ".join(part for part in parts if part)
+
+
+def _outbound_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any]
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Classify the step's declared target; `deny`/`ask` cannot be widened."""
+    try:
+        # `extract_target` keys its table on the tool names (`message.send`,
+        # `connector.call`, `mcp.call`), not on the ToolSpec capability.
+        target = outbound.extract_target(
+            str(step.get("tool") or ""), step.get("args") or {}
+        )
+    except Exception:
+        return "deny", {"error": "outbound target extraction failed"}
+    if not target:
+        args = step.get("args") or {}
+        tool = str(step.get("tool") or "")
+        # An absent target key is "no target" (the policy test fixtures use empty
+        # args); a key that is present but unparsable is an unknown target and
+        # therefore at most ask. `declared_target` reads the same shape
+        # `extract_target` does, including `mcp.call`'s nested `arguments`.
+        if outbound.declared_target(tool, args):
+            return "ask", {
+                "kind": None,
+                "value": None,
+                "decision": "ask",
+                "reason": "unparsable target",
+                "matched": None,
+            }
+        return None, None
+    if not isinstance(target, dict):
+        return "ask", {
+            "kind": None,
+            "value": None,
+            "decision": "ask",
+            "reason": "unparsable target",
+            "matched": None,
+        }
+    kind, value = target.get("kind"), target.get("value")
+    if kind is None or value is None:
+        return "ask", {
+            "kind": None,
+            "value": None,
+            "decision": "ask",
+            "reason": "unparsable target",
+            "matched": None,
+        }
+    try:
+        result = outbound.classify(conn, str(kind), str(value))
+    except Exception:
+        result = {
+            "decision": "deny",
+            "reason": "outbound classification failed",
+            "matched": None,
+        }
+    decision = result.get("decision") if isinstance(result, dict) else None
+    if decision not in ("allow", "ask", "deny"):
+        decision = "deny"
+        reason = "outbound classification returned no decision"
+        matched = None
+    else:
+        reason = str(result.get("reason") or decision)
+        matched = result.get("matched")
+    detail = {
+        "kind": kind,
+        "value": value,
+        "decision": decision,
+        "reason": reason,
+        "matched": matched,
+    }
+    effect = "deny" if decision == "deny" else ("ask" if decision == "ask" else None)
+    return effect, detail
+
+
+def _dlp_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any]
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Scan the step payload and map findings through `dlp.mode`."""
+    try:
+        mode = (get_setting(conn, DLP_MODE_SETTING, DEFAULT_DLP_MODE) or "").strip().lower()
+    except sqlite3.Error:
+        return "deny", {"mode": None, "error": "dlp settings unavailable"}
+    if mode not in DLP_MODES:
+        return "deny", {"mode": mode, "error": "invalid dlp.mode {!r}".format(mode)}
+    try:
+        text = _payload_text(step)
+        found = dlp.scan(text)
+    except Exception:
+        return "deny", {"mode": mode, "error": "dlp scan failed"}
+    if not found["count"]:
+        return None, None
+    try:
+        preview = dlp.redact(text, found["findings"])
+    except Exception:
+        return "deny", {
+            "mode": mode,
+            "count": found["count"],
+            "findings": found["findings"],
+            "error": "dlp redaction failed",
+        }
+    detail = {
+        "mode": mode,
+        "count": found["count"],
+        "findings": found["findings"],
+        "preview": preview,
+    }
+    if mode == "block":
+        return "deny", detail
+    if mode == "ask":
+        return "ask", detail
+    return None, detail
+
+
+def _control_denial(
+    conn: sqlite3.Connection, spec: Any, step: Dict[str, Any]
+) -> Optional[str]:
+    """The kill-switch/safe-mode denial for an external step, if one applies.
+
+    A controls read that faults denies: the gate cannot prove the switch is
+    open, so it must not let the step through as if it were.
+    """
+    if step.get("tool") not in CONTROL_SCOPED_TOOLS and spec.risk not in (
+        "external",
+        "destructive",
+    ):
+        return None
+    try:
+        return controls.gate_denial(conn)
+    except Exception as exc:  # noqa: BLE001 - unknown controls state is a deny
+        return "controls unreadable: {}".format(exc)
+
+
 def policy_request(step: Dict[str, Any], taint: str) -> policy.Request:
     """Build the authorization request for one planned step.
 
-    `resource` stays `None` on purpose: extracting it from tool arguments belongs to
-    `#54` a/b, so this slice must not guess targets.
+    The outbound target, when the capability declares one, is the request's
+    resource. Classification itself happens in `_decisions`, so this function
+    never guesses a target it cannot see.
     """
     spec = get_tool(step["tool"])
+    # `extract_target` reads the tool-name table; `spec.capability` is the
+    # policy dimension (`messages.send`) and does not match its keys.
+    try:
+        target = outbound.extract_target(step["tool"], step.get("args") or {})
+    except Exception:
+        # The gate below records the hard denial; this request must still be
+        # built so policy evaluation and the decision item stay explainable.
+        target = None
     return policy.Request(
         principal=POLICY_PRINCIPAL,
         capability=spec.capability,
         tool=step["tool"],
         risk=spec.risk,
+        resource=target.get("value") if isinstance(target, dict) else None,
         context={"taint": taint},
     )
 
@@ -623,6 +784,7 @@ def _decisions(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
     taint: str = "trusted",
+    consult_consent: bool = True,
 ) -> List[Dict[str, Any]]:
     rules, policy_version, policy_error = _policy_rules(conn)
     items = []
@@ -646,22 +808,86 @@ def _decisions(
             )
             continue
         verdict = policy.evaluate(rules, request)
-        # A standing consent can only narrow an `ask`: policy `deny` is never
-        # consulted for consent, and an unmatched grant leaves the verdict as is.
-        decision, consent_id = consent.authorize(conn, step, verdict.decision)
+        spec = get_tool(step["tool"])
+        outbound_effect, outbound_detail = _outbound_gate(conn, step)
+        dlp_effect, dlp_detail = _dlp_gate(conn, step)
+        control_reason = _control_denial(conn, spec, step)
+
+        deny_reason = None
+        ask_reason = None
+        if outbound_effect == "deny":
+            deny_reason = "outbound deny: {}".format(
+                (outbound_detail or {}).get("reason")
+            )
+        elif outbound_effect == "ask":
+            ask_reason = "outbound ask: {}".format(
+                (outbound_detail or {}).get("reason")
+            )
+        if dlp_effect == "deny":
+            dlp_info = dlp_detail or {}
+            deny_reason = "dlp block: {}".format(
+                dlp_info.get("error")
+                or "{} finding(s)".format(dlp_info.get("count", 0))
+            )
+        elif dlp_effect == "ask":
+            ask_reason = _join_reasons(
+                ask_reason,
+                "dlp ask: {}".format(
+                    (dlp_detail or {}).get("error")
+                    or "{} finding(s)".format((dlp_detail or {}).get("count", 0))
+                ),
+            )
+        if control_reason:
+            deny_reason = str(control_reason)
+
+        decision = verdict.decision
+        consent_id = None
+        if deny_reason is not None:
+            # A deny from policy, outbound classification, DLP or a control is
+            # final: consent is never even consulted, so it cannot lift it.
+            decision = "deny"
+            reason = deny_reason
+        elif decision == "ask":
+            if ask_reason is not None:
+                # An unknown target or a DLP `ask` is at most `ask`: a standing
+                # consent may not widen it to `allow`, so it is not consulted.
+                reason = _join_reasons(verdict.reason, ask_reason)
+            else:
+                # A standing consent can only narrow an `ask`: policy `deny` is
+                # never consulted for consent, and an unmatched grant leaves the
+                # verdict as is.
+                if consult_consent:
+                    decision, consent_id = consent.authorize(conn, step, decision)
+                    reason = (
+                        "standing consent {}".format(consent_id)
+                        if consent_id
+                        else verdict.reason
+                    )
+                else:
+                    reason = verdict.reason
+        elif decision == "deny":
+            reason = verdict.reason
+        elif ask_reason is not None:
+            decision = "ask"
+            reason = ask_reason
+        else:
+            reason = verdict.reason
         item = {
             "id": step["id"],
             "tool": step["tool"],
             "risk": request.risk,
             "decision": decision,
             "rule_id": verdict.rule_id,
-            "reason": verdict.reason,
+            "reason": reason,
             "specificity": verdict.specificity,
             "policy_version": policy_version,
         }
         if consent_id:
             item["consent_id"] = consent_id
-            item["reason"] = "standing consent {}".format(consent_id)
+        if outbound_detail is not None:
+            item["outbound"] = outbound_detail
+        if dlp_detail is not None:
+            item["dlp"] = dlp_detail
         items.append(item)
     return items
 
@@ -686,7 +912,53 @@ def _policy_summary(decisions: List[Dict[str, Any]], decision: str) -> str:
     """One line `dt show` can print: the verdict and the rules that produced it."""
     rule_ids = [item["rule_id"] for item in decisions if item.get("rule_id")]
     ordered = list(dict.fromkeys(rule_ids))
-    return "{} ({})".format(decision, ", ".join(ordered) if ordered else "no rule")
+    summary = "{} ({})".format(decision, ", ".join(ordered) if ordered else "no rule")
+    previews = [
+        item["dlp"]["preview"]
+        for item in decisions
+        if item.get("dlp") and item["dlp"].get("preview")
+    ]
+    if previews:
+        # The approval surface renders the summary even without --verbose. The
+        # preview is already redacted and is the only payload text allowed here.
+        summary = "{}; dlp preview: {}".format(summary, " | ".join(previews))
+    return summary
+
+
+def _redact_text(text: Optional[str]) -> Optional[str]:
+    """Redact findings in a display string; a scan failure hides the text."""
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        found = dlp.scan(text)
+    except Exception:
+        return "[REDACTED]"
+    if not found["count"]:
+        return text
+    try:
+        return dlp.redact(text, found["findings"])
+    except Exception:
+        return "[REDACTED]"
+
+
+def _redact_value(value: Any) -> Any:
+    """Return a JSON value with every DLP finding redacted.
+
+    Used only for the ledger preview, never for the run row: execution still
+    needs the raw arguments. A value that cannot be scanned or re-parsed is
+    replaced rather than stored raw, so a scanner error cannot leak it.
+    """
+    try:
+        text = canonical(value)
+        found = dlp.scan(text)
+    except Exception:
+        return {"redacted": True}
+    if not found["count"]:
+        return value
+    try:
+        return json.loads(dlp.redact(text, found["findings"]))
+    except (TypeError, ValueError):
+        return {"redacted": True}
 
 
 def propose_plan(
@@ -741,6 +1013,7 @@ def propose_plan(
         if single
         else "plan with {} steps".format(len(normalized))
     )
+    intent_text = _redact_text(intent_text) or ""
 
     plan_text = canonical(plan)
     try:
@@ -781,17 +1054,22 @@ def propose_plan(
             return get_run(conn, existing["id"])
         raise
 
+    has_dlp = any(item.get("dlp") for item in decisions)
+    preview_args = _redact_value(args) if has_dlp else args
+    preview_steps = normalized if not single else None
+    if has_dlp and preview_steps is not None:
+        preview_steps = _redact_value(preview_steps)
     append_step(
         conn,
         run_id,
         "proposed" if single else "plan",
         {
             "tool": tool_name,
-            "args": args,
-            "intent": intent,
+            "args": preview_args,
+            "intent": _redact_text(intent) if intent else intent,
             "risk": aggregate["risk"],
             "taint": taint,
-            "steps": normalized if not single else None,
+            "steps": preview_steps,
             "consent_id": decisions[0].get("consent_id") if single else None,
         },
     )
@@ -958,6 +1236,20 @@ def approve(
     run = get_run(conn, run_id)
     if run["state"] != "pending_approval":
         raise ValueError("run {} is {}, not pending_approval".format(run_id, run["state"]))
+    # Re-run the gate before approving: a target that was unknown when the run
+    # was proposed may have been deny-listed since, and a DLP mode may have
+    # tightened. A hard deny is never approvable, so it wins over the approval.
+    rechecked = _decisions(
+        conn,
+        run["plan"]["steps"],
+        run.get("taint") or "trusted",
+        consult_consent=False,
+    )
+    denied = next((item for item in rechecked if item["decision"] == "deny"), None)
+    if denied is not None:
+        raise ValueError(
+            "run {} is denied by the gate: {}".format(run_id, denied["reason"])
+        )
     binding = approvals.latest(conn, run_id)
     if binding is None:
         # A run proposed by a build before v29 has no record yet. Bind the plan
@@ -1009,7 +1301,8 @@ def approve(
         if standing is not None:
             # The grant, the state change, and the bound decision are written
             # in one transaction: either the user approved and the consent
-            # exists, or neither happened.
+            # exists, or neither happened. A bad standing request therefore
+            # leaves the run pending with no grant.
             prepared = consent.prepare(
                 conn,
                 action=str(standing.get("action") or ""),
@@ -1062,6 +1355,31 @@ def reject(conn: sqlite3.Connection, run_id: str, approver: str = "user") -> Dic
     obs.audit(conn, "run.rejected", actor=approver, target=run_id, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.rejected")
     return get_run(conn, run_id)
+
+
+def _freeze_denial(conn: sqlite3.Connection, step: Dict[str, Any]) -> Optional[str]:
+    """The between-steps kill-switch check for one planned step (#357).
+
+    Only an external step is stopped by an ``external`` freeze or safe mode; a
+    read-only plan keeps running, because flipping the switch must not turn a
+    half-done local run into a failure it cannot resume. A missing controls
+    table (older schema) is "not frozen"; any other read fault is a freeze, so
+    this returns the denial instead of ``None``.
+    """
+    try:
+        spec = get_tool(step["tool"])
+    except Exception:  # noqa: BLE001 - an unknown tool is refused by the gate
+        return None
+    external = spec.capability in ("message.send", "connector.call", "mcp.call") or spec.risk in (
+        "external",
+        "destructive",
+    )
+    if not external:
+        return None
+    try:
+        return controls.gate_denial(conn)
+    except Exception as exc:  # noqa: BLE001 - never fail open on a status read
+        return "controls unreadable: {}".format(exc)
 
 
 def execute_run(
@@ -1221,6 +1539,16 @@ def execute_run(
                         "budget_exceeded:{}: {}".format(dimension, exc),
                         fencing_token=fencing_token,
                     )
+                freeze_reason = _freeze_denial(conn, step)
+                if freeze_reason is not None:
+                    append_step(
+                        conn,
+                        run_id,
+                        "cancelled",
+                        {"reason": freeze_reason},
+                        fencing_token=fencing_token,
+                    )
+                    return _fail_run(conn, run_id, freeze_reason, fencing_token=fencing_token)
                 if get_run(conn, run_id)["state"] == "cancelled":
                     append_step(
                         conn,

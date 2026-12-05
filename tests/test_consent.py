@@ -27,6 +27,12 @@ class ConsentTest(unittest.TestCase):
         self.home = Path(self.tmp.name)
         self.conn = connect(self.home / "db.sqlite")
         init_db(self.conn)
+        # These tests are about consent, not outbound classification or DLP:
+        # allow the recipient and keep DLP in preview mode, so the ask they lift
+        # is the policy ask. Otherwise the outbound/DLP gate asks first and
+        # (correctly) never consults consent, so a grant cannot allow the step.
+        set_setting(self.conn, "outbound.allow_recipients", "maya@example.com")
+        set_setting(self.conn, "dlp.mode", "redact_preview")
 
     def tearDown(self):
         self.conn.close()

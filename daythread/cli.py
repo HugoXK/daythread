@@ -26,6 +26,7 @@ from . import (
     compliance,
     connectors,
     consent,
+    controls,
     dlp,
     entities,
     evidence,
@@ -192,6 +193,54 @@ def build_parser() -> argparse.ArgumentParser:
     consent_revoke.add_argument("id")
     consent_revoke.add_argument("--json", action="store_true", dest="as_json",
                                 default=argparse.SUPPRESS)
+    flags_p = sub.add_parser("flags", help="list, set and reset durable feature flags")
+    flags_sub = flags_p.add_subparsers(dest="flags_cmd", required=True)
+    flags_list = flags_sub.add_parser("list", help="list every flag with its effective value")
+    flags_list.add_argument("--json", action="store_true", dest="as_json",
+                            default=argparse.SUPPRESS)
+    flags_set = flags_sub.add_parser("set", help="turn one flag on or off")
+    flags_set.add_argument("name", help="flag name, e.g. policy_v2")
+    flags_set.add_argument("value", choices=("on", "off"), help="on or off")
+    flags_set.add_argument("--actor", default="user")
+    flags_set.add_argument("--scope", default=None, help="free-form scope recorded with the row")
+    flags_set.add_argument("--json", action="store_true", dest="as_json",
+                           default=argparse.SUPPRESS)
+    flags_reset = flags_sub.add_parser("reset", help="drop the row and return to the default")
+    flags_reset.add_argument("name")
+    flags_reset.add_argument("--actor", default="user")
+    flags_reset.add_argument("--json", action="store_true", dest="as_json",
+                             default=argparse.SUPPRESS)
+    freeze_p = sub.add_parser("freeze", help="stop external actions by scope (kill switch)")
+    freeze_p.add_argument("--scope", choices=("external", "proactivity", "sync", "all"),
+                          default="external")
+    freeze_p.add_argument("--reason", required=True, help="why; stored and shown to callers")
+    freeze_p.add_argument("--actor", default="user")
+    freeze_p.add_argument("--json", action="store_true", dest="as_json",
+                          default=argparse.SUPPRESS)
+    unfreeze_p = sub.add_parser("unfreeze", help="clear one frozen scope, or all of them")
+    unfreeze_p.add_argument("--scope", choices=("external", "proactivity", "sync", "all"),
+                            default="all")
+    unfreeze_p.add_argument("--actor", default="user")
+    unfreeze_p.add_argument("--yes", action="store_true",
+                            help="confirm clearing the freeze")
+    unfreeze_p.add_argument("--json", action="store_true", dest="as_json",
+                            default=argparse.SUPPRESS)
+    safe_mode_p = sub.add_parser(
+        "safe-mode", help="local-only mode: no connectors, webhooks, MCP or remote egress"
+    )
+    safe_mode_sub = safe_mode_p.add_subparsers(dest="safe_mode_cmd", required=True)
+    safe_mode_on = safe_mode_sub.add_parser("on", help="enter safe mode")
+    safe_mode_on.add_argument("--actor", default="user")
+    safe_mode_on.add_argument("--json", action="store_true", dest="as_json",
+                              default=argparse.SUPPRESS)
+    safe_mode_off = safe_mode_sub.add_parser("off", help="leave safe mode; needs --yes")
+    safe_mode_off.add_argument("--yes", action="store_true", help="confirm leaving safe mode")
+    safe_mode_off.add_argument("--actor", default="user")
+    safe_mode_off.add_argument("--json", action="store_true", dest="as_json",
+                               default=argparse.SUPPRESS)
+    controls_p = sub.add_parser("controls", help="show flags, freezes and safe mode at once")
+    controls_p.add_argument("--json", action="store_true", dest="as_json",
+                            default=argparse.SUPPRESS)
     net_p = sub.add_parser("net", help="check and manage outbound egress policy")
     net_sub = net_p.add_subparsers(dest="net_cmd", required=True)
     net_check = net_sub.add_parser("check", help="resolve and classify a URL")
@@ -1108,6 +1157,16 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _budget(args, conn)
     elif cmd == "consent":
         _consent(args, conn)
+    elif cmd == "flags":
+        _flags(args, conn)
+    elif cmd == "freeze":
+        _freeze(args, conn)
+    elif cmd == "unfreeze":
+        _unfreeze(args, conn)
+    elif cmd == "safe-mode":
+        _safe_mode(args, conn)
+    elif cmd == "controls":
+        _controls(args, conn)
     elif cmd == "net":
         _net(args, conn)
     elif cmd == "outbound":
@@ -3022,6 +3081,101 @@ def _consent(args: argparse.Namespace, conn) -> None:
                 row["expires_at"] or "-",
             )
         )
+
+
+def _flags(args: argparse.Namespace, conn) -> None:
+    if args.flags_cmd == "set":
+        row = controls.set_flag(
+            conn,
+            args.name,
+            args.value == "on",
+            actor=args.actor,
+            scope=args.scope,
+        )
+        if args.as_json:
+            _print_json(row)
+            return
+        print(
+            "flag {}: {} -> {}".format(
+                row["name"], "on" if row["was"] else "off", "on" if row["enabled"] else "off"
+            )
+        )
+        return
+    if args.flags_cmd == "reset":
+        row = controls.reset_flag(conn, args.name, actor=args.actor)
+        if args.as_json:
+            _print_json(row)
+            return
+        print(
+            "flag {}: reset to default ({})".format(
+                row["name"], "on" if row["default"] else "off"
+            )
+        )
+        return
+    rows = controls.list_flags(conn)
+    if args.as_json:
+        _print_json({"flags": rows})
+        return
+    print("{:<24} {:<8} {:<8} {}".format("NAME", "ENABLED", "DEFAULT", "CHANGED BY"))
+    for row in rows:
+        print(
+            "{:<24} {:<8} {:<8} {}".format(
+                row["name"],
+                "on" if row["enabled"] else "off",
+                "on" if row["default"] else "off",
+                row["updated_by"] or "-",
+            )
+        )
+
+
+def _freeze(args: argparse.Namespace, conn) -> None:
+    row = controls.freeze(conn, args.scope, args.reason, actor=args.actor)
+    if args.as_json:
+        _print_json(row)
+        return
+    if row["state"] == "already_frozen":
+        print("freeze {}: already frozen since {}".format(row["scope"], row["freeze"]["created_at"]))
+        return
+    print("freeze {}: on ({})".format(row["scope"], row["reason"]))
+
+
+def _unfreeze(args: argparse.Namespace, conn) -> None:
+    if not args.yes:
+        raise ValidationError("clearing a freeze requires confirmation (pass --yes)")
+    row = controls.unfreeze(conn, args.scope, actor=args.actor)
+    if args.as_json:
+        _print_json(row)
+        return
+    if not row["cleared"]:
+        print("freeze {}: nothing was frozen".format(row["scope"]))
+        return
+    print("freeze {}: cleared {}".format(row["scope"], ", ".join(row["cleared"])))
+
+
+def _safe_mode(args: argparse.Namespace, conn) -> None:
+    if args.safe_mode_cmd == "on":
+        row = controls.enter_safe_mode(conn, actor=args.actor)
+        if args.as_json:
+            _print_json(row)
+            return
+        print("safe mode: on (model.egress=local_only)")
+        return
+    row = controls.leave_safe_mode(conn, actor=args.actor, confirm=args.yes)
+    if args.as_json:
+        _print_json(row)
+        return
+    print("safe mode: off (model.egress={})".format(row["egress_restored"]))
+
+
+def _controls(args: argparse.Namespace, conn) -> None:
+    document = controls.status(conn)
+    if args.as_json:
+        _print_json(document)
+        return
+    print("safe mode: {}".format("on" if document["safe_mode"] else "off"))
+    print("frozen: {}".format(", ".join(document["frozen"]) or "nothing"))
+    flags_on = ", ".join(sorted(document["flags"])) or "none"
+    print("flags on: {}".format(flags_on))
 
 
 def _db(args: argparse.Namespace, conn) -> None:

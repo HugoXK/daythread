@@ -16,7 +16,7 @@ import json
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from . import brief, commitments, consent, memory, proactivity, runtime
+from . import brief, commitments, consent, controls, memory, proactivity, runtime
 from . import connectors as connectors_module
 
 __all__ = [
@@ -453,12 +453,40 @@ _APPROVALS_JS = """
 """
 
 
+def _controls_banner(conn) -> str:
+    """The freeze/safe-mode banner: shown while active, never dismissible.
+
+    A kill switch the page can hide is not a kill switch; the only way to make
+    this disappear is `dt unfreeze` or `dt safe-mode off` (#357/#358).
+    """
+    try:
+        state = controls.status(conn)
+    except Exception:  # noqa: BLE001 - the page must render without controls
+        return ""
+    lines = []
+    if state.get("safe_mode"):
+        lines.append("Safe mode: local-only, external actions refused.")
+    for freeze in state.get("freezes", []):
+        lines.append(
+            "Frozen ({}): {}".format(freeze["scope"], freeze["reason"])
+        )
+    if not lines:
+        return ""
+    return (
+        '<div class="card" data-controls role="status">'
+        + "".join("<p>{}</p>".format(esc(line)) for line in lines)
+        + '<p class="muted">Clear with <code>dt unfreeze</code> or '
+        '<code>dt safe-mode off --yes</code>.</p></div>'
+    )
+
+
 def today_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     view = today_view(conn)
     parts = [
         _embed_banner(embed_token),
+        _controls_banner(conn),
         "<h1>Today</h1>",
         '<p class="muted">{} · health: <span class="health">{}</span></p>'.format(
             esc(view["date"]), esc(view["health"])

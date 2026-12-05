@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-from . import net, obs, syncops
+from . import controls, net, obs, syncops
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import ProviderError, ValidationError
 
@@ -1591,6 +1591,9 @@ def connect(
     connector_id: str,
     token_ref: Optional[str] = None,
 ) -> Dict[str, Any]:
+    # Turning a connector on is an outward-facing act: a model or a tool must
+    # not be able to re-enable one while safe mode says local-only (#358).
+    controls.refuse_if_safe_mode(conn, "connecting {}".format(connector_id))
     spec = get_connector(connector_id)
     if spec.auth == "oauth2":
         raise ValidationError(
@@ -1809,6 +1812,8 @@ def call_action(
     arguments: Dict[str, Any],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
 ) -> Dict[str, Any]:
+    controls.refuse_if_safe_mode(conn, "connector {}".format(connector_id))
+    controls.refuse_if_frozen(conn, "external", "connector {}".format(connector_id))
     spec = get_connector(connector_id)
     row = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()
     if row is None or row["status"] != "connected":
@@ -1982,6 +1987,11 @@ def sync(
     home: Optional[Any] = None,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
 ) -> Dict[str, Any]:
+    # The controls gate runs before the lookup: a frozen external scope or safe
+    # mode must refuse a sync the same way it refuses connect and call_action,
+    # including for an unknown connector id.
+    controls.refuse_if_safe_mode(conn, "sync {}".format(connector_id))
+    controls.refuse_if_frozen(conn, "external", "connector {}".format(connector_id))
     spec = get_connector(connector_id)
     row = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()
     if row is None or row["status"] != "connected":

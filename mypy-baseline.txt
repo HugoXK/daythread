@@ -28,6 +28,12 @@
 # ``resolved_by`` key above the baselined code, so the same five entries moved
 # down by 5 (804->809, 1550->1555, 1604->1609). Messages, owner and count are
 # unchanged; nothing new was baselined.
+#
+# 2026-12-05 (#356-#358, #353): all eight server.py entries are gone,
+# not renumbered: the subscription routes reused one
+# `source` name for both a body dict and a path segment, which is what mypy
+# reported as assignment/arg-type. The new routes use `webhook_source` and
+# `source_name`, so the collision no longer exists and the debt is retired.
 daythread/policy.py:192:override  # owner=HugoXK issue=#66
 daythread/policy.py:211:call-arg  # owner=HugoXK issue=#66
 daythread/memory.py:376:arg-type  # owner=HugoXK issue=#66
@@ -36,11 +42,3 @@ daythread/memory.py:1555:arg-type  # owner=HugoXK issue=#66
 daythread/memory.py:1555:return-value  # owner=HugoXK issue=#66
 daythread/memory.py:1609:arg-type  # owner=HugoXK issue=#66
 daythread/memory.py:1609:return-value  # owner=HugoXK issue=#66
-daythread/server.py:857:assignment  # owner=HugoXK issue=#66
-daythread/server.py:861:arg-type  # owner=HugoXK issue=#66
-daythread/server.py:870:assignment  # owner=HugoXK issue=#66
-daythread/server.py:873:arg-type  # owner=HugoXK issue=#66
-daythread/server.py:875:arg-type  # owner=HugoXK issue=#66
-daythread/server.py:879:arg-type  # owner=HugoXK issue=#66
-daythread/server.py:881:arg-type  # owner=HugoXK issue=#66
-daythread/server.py:883:arg-type  # owner=HugoXK issue=#66

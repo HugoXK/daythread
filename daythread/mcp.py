@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, obs
+from . import __version__, controls, obs
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import McpError, ValidationError
 
@@ -228,6 +228,8 @@ def remove_server(conn, server_id: str) -> None:
 
 
 def server_tools(conn, server_id: str, cwd: Optional[Path] = None) -> List[Dict[str, Any]]:
+    controls.refuse_if_safe_mode(conn, "mcp call")
+    controls.refuse_if_frozen(conn, "external", "mcp call")
     server = get_server(conn, server_id)
     client = _client(conn, server, cwd)
     with client:
@@ -244,6 +246,8 @@ def call(
     arguments: Dict[str, Any],
     cwd: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    controls.refuse_if_safe_mode(conn, "mcp call")
+    controls.refuse_if_frozen(conn, "external", "mcp call")
     server = get_server(conn, server_id)
     client = _client(conn, server, cwd)
     with client:

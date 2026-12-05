@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import obs, proactivity
+from . import controls, obs, proactivity
 from .crypto import SecretVault
 from .db import canonical, json_load, row_to_dict, set_setting, utc_now
 from .errors import ValidationError
@@ -129,6 +129,8 @@ def ingest(
     payload: Dict[str, Any],
     dedupe_key: Optional[str] = None,
 ) -> Dict[str, Any]:
+    controls.refuse_if_safe_mode(conn, "webhook ingest")
+    controls.refuse_if_frozen(conn, "external", "webhook ingest")
     if not isinstance(payload, dict):
         raise ValidationError("payload must be an object")
     event_id = uuid4().hex

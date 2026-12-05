@@ -492,12 +492,19 @@ def seatbelt_profile(
     # files even when ``fs_write`` names no directory that covers them.  One
     # literal per file, not the home: a narrowed declaration stays narrowed.
     harness: List[str] = []
+    granted = [str(item) for item in reads + writes]
     if run_db is not None:
-        granted = [str(item) for item in reads + writes]
         db = Path(run_db).resolve()
         for path in [db] + [Path(str(db) + suffix) for suffix in ("-wal", "-shm")]:
             if not _path_covered(path, granted):
                 harness.append(str(path))
+    # Harness grant: the step temp directory (#335). ``_child_env`` points the
+    # child's ``TMPDIR`` here for every backend, so without this subpath the
+    # first ``tempfile`` call is denied while ``enforceability()`` still
+    # reports the profile as enforced. A declared root that already covers the
+    # directory wins and is not duplicated.
+    step_root = Path(step_temp).resolve()
+    temp_grant = [] if _path_covered(step_root, granted) else [str(step_root)]
     lines = [
         "(version 1)",
         "(deny default)",
@@ -508,7 +515,7 @@ def seatbelt_profile(
     seen: List[str] = []
     # A write grant is readable too: Docker mounts these roots read-write and
     # landlock grants ``_FS_READ``, and the child opens its own ``--db`` here.
-    for path in list(system_read_paths()) + [str(item) for item in reads + writes]:
+    for path in list(system_read_paths()) + [str(item) for item in reads + writes] + temp_grant:
         if path not in seen:
             seen.append(path)
             lines.append("  (subpath {})".format(json.dumps(path)))
@@ -516,7 +523,7 @@ def seatbelt_profile(
         lines.append("  (literal {})".format(json.dumps(path)))
     lines.append(")")
     lines.append("(allow file-write*")
-    for path in [str(item) for item in writes]:
+    for path in [str(item) for item in writes] + temp_grant:
         lines.append("  (subpath {})".format(json.dumps(path)))
     for path in harness:
         lines.append("  (literal {})".format(json.dumps(path)))

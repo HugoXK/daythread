@@ -9,6 +9,7 @@ check` and `dt net check` cannot drift apart on suffix or homograph rules.
 from __future__ import annotations
 
 import ipaddress
+import json
 import sqlite3
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
@@ -153,6 +154,61 @@ def _url_from(arguments: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+_MCP_TARGET_KEYS = ("url", "uri", "target", "endpoint", "href", "repo")
+
+
+def _mcp_payload(arguments: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """The payload ``tools.mcp_call`` will run, and whether it parsed.
+
+    ``mcp.call`` takes ``{"server", "tool", "arguments"}``; ``arguments`` may be
+    a JSON string because the tool parses one.  The classification has to read
+    that same payload, or the gate inspects a top-level key nobody sends.  A
+    call without ``arguments`` keeps the flat form that fixtures and older
+    hand-written calls use.
+    """
+    nested = arguments.get("arguments")
+    if isinstance(nested, dict):
+        return nested, True
+    if isinstance(nested, str):
+        try:
+            parsed = json.loads(nested)
+        except ValueError:
+            return None, False
+        return (parsed, True) if isinstance(parsed, dict) else (None, False)
+    if nested is None:
+        return arguments, True
+    return None, False
+
+
+def declared_target(capability: str, arguments: Dict[str, Any]) -> bool:
+    """True when the call names a target, whether or not it parses.
+
+    The gate needs the second half: an absent target is "no target", but a key
+    that is present and unparsable is an unknown target and therefore at most
+    ``ask``.  Keeping this beside ``extract_target`` makes both read the same
+    ``mcp.call`` shape.
+    """
+    if capability == "message.send":
+        return "to" in arguments
+    if capability == "connector.call":
+        return "connector_id" in arguments or "connector" in arguments
+    if capability == "mcp.call":
+        nested = arguments.get("arguments")
+        if nested is not None and not isinstance(nested, (dict, str)):
+            return True
+        if isinstance(nested, str):
+            try:
+                parsed = json.loads(nested)
+            except ValueError:
+                return True
+            if not isinstance(parsed, dict):
+                return True
+            return any(key in parsed for key in _MCP_TARGET_KEYS)
+        surface = nested if isinstance(nested, dict) else arguments
+        return any(key in surface for key in _MCP_TARGET_KEYS)
+    return False
+
+
 def extract_target(capability: str, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return `{"kind", "value"}` for a capability's declared target, if any."""
     if capability == "message.send":
@@ -166,10 +222,13 @@ def extract_target(capability: str, arguments: Dict[str, Any]) -> Optional[Dict[
             return {"kind": "connector", "value": connector}
         return None
     if capability == "mcp.call":
-        url = _url_from(arguments)
+        surface, parsed = _mcp_payload(arguments)
+        if not parsed:
+            return None
+        url = _url_from(surface)
         if url is not None:
             return {"kind": "url", "value": url}
-        repo = arguments.get("repo")
+        repo = surface.get("repo")
         if isinstance(repo, str) and "/" in repo:
             return {"kind": "repo", "value": repo}
     return None

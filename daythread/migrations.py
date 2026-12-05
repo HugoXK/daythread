@@ -1972,6 +1972,34 @@ def _migrate_v30(conn: sqlite3.Connection) -> None:
             ),
         )
 
+def _migrate_v31(conn: sqlite3.Connection) -> None:
+    # Operational controls (#121 G03): the kill switch and feature flags are
+    # durable state read by the runtime gate, so they need tables rather than
+    # ad-hoc settings rows. ``freezes`` keeps cleared rows (``cleared_at``) so
+    # the record of who froze what, and when, survives the unfreeze.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS flags (
+            name       TEXT PRIMARY KEY,
+            enabled    INTEGER NOT NULL DEFAULT 0,
+            scope      TEXT,
+            updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS freezes (
+            id         TEXT PRIMARY KEY,
+            scope      TEXT NOT NULL,
+            reason     TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            cleared_at TEXT,
+            cleared_by TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_freezes_active
+            ON freezes(scope, cleared_at);
+        """,
+    )
+
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
@@ -2013,6 +2041,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(28, "redacted replay recordings", _migrate_v28),
     Migration(29, "entity merge move log and split records", _migrate_v29),
     Migration(30, "approval records with diff binding", _migrate_v30),
+    Migration(31, "feature flags and the kill switch", _migrate_v31),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
