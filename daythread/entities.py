@@ -511,112 +511,136 @@ def merge(
     if consent and not (isinstance(reason, str) and reason.strip()):
         raise ValueError("consent requires a non-empty reason")
 
-    spelling = _source_spelling(conn, source, target["id"])
-    fact_ids = [
-        row["id"]
-        for row in conn.execute("SELECT id FROM facts WHERE entity_id = ? ORDER BY id", (source["id"],))
-    ]
-    aliases = [
-        row["alias"]
-        for row in conn.execute(
-            "SELECT alias FROM entity_aliases WHERE entity_id = ? ORDER BY alias", (source["id"],)
-        )
-    ]
-
-    if dry_run:
-        return {
-            "dry_run": True,
-            "from_entity": source["id"],
-            "to_entity": target["id"],
-            "facts": len(fact_ids),
-            "aliases": len(aliases),
-            "alias_installed": spelling,
-        }
-
-    merge_id = uuid4().hex
-    now = utc_now()
+    if commit and not dry_run and not conn.in_transaction:
+        # BEGIN IMMEDIATE before the first read: the snapshot the move log
+        # is built from must be the state this transaction writes (#306).
+        # Python's deferred BEGIN takes no write lock on a SELECT, so a
+        # concurrent writer could add a fact between the list and the update
+        # and strand it on the husk with no ``entity_merge_moves`` row.
+        conn.execute("BEGIN IMMEDIATE")
     try:
-        # The merge row comes first: the move log below references it by
-        # ``merge_id``, and the foreign key is enforced immediately.
-        conn.execute(
-            "INSERT INTO entity_merges(id, from_entity, to_entity, merged_at, actor, reason, reversible) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1)",
-            (merge_id, source["id"], target["id"], now, actor, reason.strip()),
-        )
-        if spelling is not None:
-            conn.execute(
-                "INSERT INTO entity_aliases(alias, entity_id, source, confidence, created_at) "
-                "VALUES (?, ?, 'merge', 1.0, ?)",
-                (spelling, target["id"], now),
-            )
-            conn.execute(
-                "INSERT INTO entity_merge_moves(merge_id, kind, row_id, from_entity, to_entity) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (merge_id, MERGE_INSTALLED, spelling, source["id"], target["id"]),
-            )
-        for fact_id in fact_ids:
-            conn.execute(
-                "UPDATE facts SET entity_id = ? WHERE id = ?", (target["id"], fact_id)
-            )
-            conn.execute(
-                "INSERT INTO entity_merge_moves(merge_id, kind, row_id, from_entity, to_entity) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (merge_id, MERGE_FACT, fact_id, source["id"], target["id"]),
-            )
-        for alias in aliases:
-            conn.execute(
-                "UPDATE entity_aliases SET entity_id = ? WHERE alias = ?",
-                (target["id"], alias),
-            )
-            conn.execute(
-                "INSERT INTO entity_merge_moves(merge_id, kind, row_id, from_entity, to_entity) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (merge_id, MERGE_MOVED, alias, source["id"], target["id"]),
-            )
-        conn.execute(
-            "UPDATE entities SET merged_into = ?, updated_at = ? WHERE id = ?",
-            (target["id"], now, source["id"]),
-        )
-        conn.execute("UPDATE entities SET updated_at = ? WHERE id = ?", (now, target["id"]))
-        syncops.record_entity(conn, source["id"], "update")
-        syncops.record_entity(conn, target["id"], "update")
-        detail = {
-            "from_entity": source["id"],
-            "to_entity": target["id"],
-            "facts": len(fact_ids),
-            "aliases": len(aliases),
-            "alias_installed": spelling,
-            "consent": bool(consent),
-            "reason": reason.strip(),
-        }
-        obs.audit(
-            conn, "entity.merged", actor=actor, target=source["id"], detail=detail, commit=False
-        )
-        ledger.append_event(
-            conn,
-            source="entity",
-            kind="entity.merged",
-            payload=dict(detail, merge_id=merge_id),
-            commit=False,
-        )
+            spelling = _source_spelling(conn, source, target["id"])
+            fact_ids = [
+                row["id"]
+                for row in conn.execute("SELECT id FROM facts WHERE entity_id = ? ORDER BY id", (source["id"],))
+            ]
+            aliases = [
+                row["alias"]
+                for row in conn.execute(
+                    "SELECT alias FROM entity_aliases WHERE entity_id = ? ORDER BY alias", (source["id"],)
+                )
+            ]
+
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "from_entity": source["id"],
+                    "to_entity": target["id"],
+                    "facts": len(fact_ids),
+                    "aliases": len(aliases),
+                    "alias_installed": spelling,
+                }
+
+            merge_id = uuid4().hex
+            now = utc_now()
+            try:
+                # The merge row comes first: the move log below references it by
+                # ``merge_id``, and the foreign key is enforced immediately.
+                conn.execute(
+                    "INSERT INTO entity_merges(id, from_entity, to_entity, merged_at, actor, reason, reversible) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1)",
+                    (merge_id, source["id"], target["id"], now, actor, reason.strip()),
+                )
+                if spelling is not None:
+                    conn.execute(
+                        "INSERT INTO entity_aliases(alias, entity_id, source, confidence, created_at) "
+                        "VALUES (?, ?, 'merge', 1.0, ?)",
+                        (spelling, target["id"], now),
+                    )
+                    conn.execute(
+                        "INSERT INTO entity_merge_moves(merge_id, kind, row_id, from_entity, to_entity) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (merge_id, MERGE_INSTALLED, spelling, source["id"], target["id"]),
+                    )
+                for fact_id in fact_ids:
+                    moved = conn.execute(
+                        "UPDATE facts SET entity_id = ? WHERE id = ? AND entity_id = ?",
+                        (target["id"], fact_id, source["id"]),
+                    ).rowcount
+                    if moved != 1:
+                        raise RuntimeError(
+                            "fact {} moved while merge {} was running; the merge was rolled back".format(
+                                fact_id, merge_id
+                            )
+                        )
+                    conn.execute(
+                        "INSERT INTO entity_merge_moves(merge_id, kind, row_id, from_entity, to_entity) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (merge_id, MERGE_FACT, fact_id, source["id"], target["id"]),
+                    )
+                for alias in aliases:
+                    moved = conn.execute(
+                        "UPDATE entity_aliases SET entity_id = ? WHERE alias = ? AND entity_id = ?",
+                        (target["id"], alias, source["id"]),
+                    ).rowcount
+                    if moved != 1:
+                        raise RuntimeError(
+                            "alias {!r} moved while merge {} was running; the merge was rolled back".format(
+                                alias, merge_id
+                            )
+                        )
+                    conn.execute(
+                        "INSERT INTO entity_merge_moves(merge_id, kind, row_id, from_entity, to_entity) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (merge_id, MERGE_MOVED, alias, source["id"], target["id"]),
+                    )
+                conn.execute(
+                    "UPDATE entities SET merged_into = ?, updated_at = ? WHERE id = ?",
+                    (target["id"], now, source["id"]),
+                )
+                conn.execute("UPDATE entities SET updated_at = ? WHERE id = ?", (now, target["id"]))
+                syncops.record_entity(conn, source["id"], "update")
+                syncops.record_entity(conn, target["id"], "update")
+                detail = {
+                    "from_entity": source["id"],
+                    "to_entity": target["id"],
+                    "facts": len(fact_ids),
+                    "aliases": len(aliases),
+                    "alias_installed": spelling,
+                    "consent": bool(consent),
+                    "reason": reason.strip(),
+                }
+                obs.audit(
+                    conn, "entity.merged", actor=actor, target=source["id"], detail=detail, commit=False
+                )
+                ledger.append_event(
+                    conn,
+                    source="entity",
+                    kind="entity.merged",
+                    payload=dict(detail, merge_id=merge_id),
+                    commit=False,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            if commit:
+                conn.commit()
+            return {
+                "id": merge_id,
+                "from_entity": source["id"],
+                "to_entity": target["id"],
+                "merged_at": now,
+                "actor": actor,
+                "reason": reason.strip(),
+                "consent": bool(consent),
+                "alias_installed": spelling,
+                "facts_moved": sorted(fact_ids),
+                "aliases_moved": sorted(aliases),
+            }
+
     except BaseException:
         conn.rollback()
         raise
-    if commit:
-        conn.commit()
-    return {
-        "id": merge_id,
-        "from_entity": source["id"],
-        "to_entity": target["id"],
-        "merged_at": now,
-        "actor": actor,
-        "reason": reason.strip(),
-        "consent": bool(consent),
-        "alias_installed": spelling,
-        "facts_moved": sorted(fact_ids),
-        "aliases_moved": sorted(aliases),
-    }
-
 
 def split(
     conn: sqlite3.Connection,
@@ -634,143 +658,168 @@ def split(
     """
     if not isinstance(actor, str) or not actor.strip():
         raise ValueError("actor must be a non-empty string")
-    row = conn.execute("SELECT * FROM entity_merges WHERE id = ?", (merge_id,)).fetchone()
-    if row is None:
-        raise ValueError("unknown merge {!r}".format(merge_id))
-    if conn.execute(
-        "SELECT 1 FROM entity_merge_splits WHERE merge_id = ?", (merge_id,)
-    ).fetchone():
-        raise ValueError("merge {!r} has already been split".format(merge_id))
-    moves = conn.execute(
-        "SELECT * FROM entity_merge_moves WHERE merge_id = ? ORDER BY kind, row_id",
-        (merge_id,),
-    ).fetchall()
-    if not moves:
-        raise ValueError(
-            "merge {!r} has no move log (it predates v29 or was written by another "
-            "build); refusing to guess what it moved".format(merge_id)
-        )
-    source_id, target_id = row["from_entity"], row["to_entity"]
-    restored_facts: List[str] = []
-    kept_facts: List[str] = []
-    restored_aliases: List[str] = []
-    kept_aliases: List[str] = []
-    for move in moves:
-        kind, row_id = move["kind"], move["row_id"]
-        if kind == MERGE_FACT:
-            fact = conn.execute("SELECT entity_id FROM facts WHERE id = ?", (row_id,)).fetchone()
-            if fact is not None and fact["entity_id"] == target_id:
-                restored_facts.append(row_id)
-            else:
-                kept_facts.append(row_id)
-        elif kind == MERGE_MOVED:
-            alias = conn.execute(
-                "SELECT entity_id FROM entity_aliases WHERE alias = ?", (row_id,)
-            ).fetchone()
-            if alias is not None and alias["entity_id"] == target_id:
-                restored_aliases.append(row_id)
-            else:
-                kept_aliases.append(row_id)
-        elif kind == MERGE_INSTALLED:
-            alias = conn.execute(
-                "SELECT entity_id FROM entity_aliases WHERE alias = ?", (row_id,)
-            ).fetchone()
-            if alias is not None and alias["entity_id"] == target_id:
-                restored_aliases.append(row_id)
-            else:
-                kept_aliases.append(row_id)
-        else:
-            kept_aliases.append(row_id)
-
-    # A fact created on the target *after* the merge stays there, and the split
-    # names it in ``kept`` so the report is exact about what it did not touch.
-    # Only rows the move log never saw qualify; a logged row already landed in
-    # one of the two lists above.
-    # ``facts`` carries no creation timestamp, so the ``add`` row of
-    # ``fact_history`` (written in the same transaction as the fact) is the
-    # durable answer to "was this here when the merge ran".
-    logged = {move["row_id"] for move in moves}
-    for later in conn.execute(
-        """
-        SELECT f.id
-        FROM facts AS f
-        JOIN fact_history AS h ON h.fact_id = f.id AND h.action = 'add'
-        WHERE f.entity_id = ? AND h.ts >= ?
-        ORDER BY f.id
-        """,
-        (target_id, row["merged_at"]),
-    ):
-        if later["id"] not in logged and later["id"] not in kept_facts:
-            kept_facts.append(later["id"])
-
-    if dry_run:
-        return {
-            "dry_run": True,
-            "merge_id": merge_id,
-            "restored_facts": sorted(restored_facts),
-            "restored_aliases": sorted(restored_aliases),
-            "kept_facts": sorted(kept_facts),
-            "kept_aliases": sorted(kept_aliases),
-        }
-
-    split_at = utc_now()
+    if commit and not dry_run and not conn.in_transaction:
+        # The plan and the writes must see one state (#306): a fact moved
+        # after the plan read must not be clobbered back to the source by
+        # an unguarded UPDATE, and the merge row must not be read twice.
+        conn.execute("BEGIN IMMEDIATE")
     try:
-        for fact_id in restored_facts:
-            conn.execute(
-                "UPDATE facts SET entity_id = ? WHERE id = ?", (source_id, fact_id)
-            )
-        for alias in restored_aliases:
-            if any(m["kind"] == MERGE_INSTALLED and m["row_id"] == alias for m in moves):
-                conn.execute("DELETE FROM entity_aliases WHERE alias = ?", (alias,))
-            else:
-                conn.execute(
-                    "UPDATE entity_aliases SET entity_id = ? WHERE alias = ?",
-                    (source_id, alias),
+            row = conn.execute("SELECT * FROM entity_merges WHERE id = ?", (merge_id,)).fetchone()
+            if row is None:
+                raise ValueError("unknown merge {!r}".format(merge_id))
+            if conn.execute(
+                "SELECT 1 FROM entity_merge_splits WHERE merge_id = ?", (merge_id,)
+            ).fetchone():
+                raise ValueError("merge {!r} has already been split".format(merge_id))
+            moves = conn.execute(
+                "SELECT * FROM entity_merge_moves WHERE merge_id = ? ORDER BY kind, row_id",
+                (merge_id,),
+            ).fetchall()
+            if not moves:
+                raise ValueError(
+                    "merge {!r} has no move log (it predates v29 or was written by another "
+                    "build); refusing to guess what it moved".format(merge_id)
                 )
-        conn.execute(
-            "UPDATE entities SET merged_into = NULL, updated_at = ? WHERE id = ?",
-            (split_at, source_id),
-        )
-        conn.execute(
-            "UPDATE entity_merges SET reversible = 0 WHERE id = ?", (merge_id,)
-        )
-        conn.execute(
-            "INSERT INTO entity_merge_splits(merge_id, split_at, actor, restored_facts, "
-            "restored_aliases, kept_facts, kept_aliases) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (merge_id, split_at, actor, len(restored_facts), len(restored_aliases),
-             len(kept_facts), len(kept_aliases)),
-        )
-        syncops.record_entity(conn, source_id, "update")
-        detail = {
-            "merge_id": merge_id,
-            "from_entity": source_id,
-            "to_entity": target_id,
-            "restored_facts": len(restored_facts),
-            "restored_aliases": len(restored_aliases),
-            "kept_facts": len(kept_facts),
-            "kept_aliases": len(kept_aliases),
-        }
-        obs.audit(
-            conn, "entity.split", actor=actor, target=merge_id, detail=detail, commit=False
-        )
-        ledger.append_event(
-            conn, source="entity", kind="entity.split", payload=detail, commit=False
-        )
+            source_id, target_id = row["from_entity"], row["to_entity"]
+            restored_facts: List[str] = []
+            kept_facts: List[str] = []
+            restored_aliases: List[str] = []
+            kept_aliases: List[str] = []
+            for move in moves:
+                kind, row_id = move["kind"], move["row_id"]
+                if kind == MERGE_FACT:
+                    fact = conn.execute("SELECT entity_id FROM facts WHERE id = ?", (row_id,)).fetchone()
+                    if fact is not None and fact["entity_id"] == target_id:
+                        restored_facts.append(row_id)
+                    else:
+                        kept_facts.append(row_id)
+                elif kind == MERGE_MOVED:
+                    alias = conn.execute(
+                        "SELECT entity_id FROM entity_aliases WHERE alias = ?", (row_id,)
+                    ).fetchone()
+                    if alias is not None and alias["entity_id"] == target_id:
+                        restored_aliases.append(row_id)
+                    else:
+                        kept_aliases.append(row_id)
+                elif kind == MERGE_INSTALLED:
+                    alias = conn.execute(
+                        "SELECT entity_id FROM entity_aliases WHERE alias = ?", (row_id,)
+                    ).fetchone()
+                    if alias is not None and alias["entity_id"] == target_id:
+                        restored_aliases.append(row_id)
+                    else:
+                        kept_aliases.append(row_id)
+                else:
+                    kept_aliases.append(row_id)
+
+            # A fact created on the target *after* the merge stays there, and the split
+            # names it in ``kept`` so the report is exact about what it did not touch.
+            # Only rows the move log never saw qualify; a logged row already landed in
+            # one of the two lists above.
+            # ``facts`` carries no creation timestamp, so the ``add`` row of
+            # ``fact_history`` (written in the same transaction as the fact) is the
+            # durable answer to "was this here when the merge ran".
+            logged = {move["row_id"] for move in moves}
+            for later in conn.execute(
+                """
+                SELECT f.id
+                FROM facts AS f
+                JOIN fact_history AS h ON h.fact_id = f.id AND h.action = 'add'
+                WHERE f.entity_id = ? AND h.ts >= ?
+                ORDER BY f.id
+                """,
+                (target_id, row["merged_at"]),
+            ):
+                if later["id"] not in logged and later["id"] not in kept_facts:
+                    kept_facts.append(later["id"])
+
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "merge_id": merge_id,
+                    "restored_facts": sorted(restored_facts),
+                    "restored_aliases": sorted(restored_aliases),
+                    "kept_facts": sorted(kept_facts),
+                    "kept_aliases": sorted(kept_aliases),
+                }
+
+            split_at = utc_now()
+            try:
+                for fact_id in restored_facts:
+                    moved = conn.execute(
+                        "UPDATE facts SET entity_id = ? WHERE id = ? AND entity_id = ?",
+                        (source_id, fact_id, target_id),
+                    ).rowcount
+                    if moved != 1:
+                        raise RuntimeError(
+                            "fact {} moved while split {} was running; the split was rolled back".format(
+                                fact_id, merge_id
+                            )
+                        )
+                for alias in restored_aliases:
+                    if any(m["kind"] == MERGE_INSTALLED and m["row_id"] == alias for m in moves):
+                        moved = conn.execute(
+                            "DELETE FROM entity_aliases WHERE alias = ? AND entity_id = ?",
+                            (alias, target_id),
+                        ).rowcount
+                    else:
+                        moved = conn.execute(
+                            "UPDATE entity_aliases SET entity_id = ? WHERE alias = ? AND entity_id = ?",
+                            (source_id, alias, target_id),
+                        ).rowcount
+                    if moved != 1:
+                        raise RuntimeError(
+                            "alias {!r} moved while split {} was running; the split was rolled back".format(
+                                alias, merge_id
+                            )
+                        )
+                conn.execute(
+                    "UPDATE entities SET merged_into = NULL, updated_at = ? WHERE id = ?",
+                    (split_at, source_id),
+                )
+                conn.execute(
+                    "UPDATE entity_merges SET reversible = 0 WHERE id = ?", (merge_id,)
+                )
+                conn.execute(
+                    "INSERT INTO entity_merge_splits(merge_id, split_at, actor, restored_facts, "
+                    "restored_aliases, kept_facts, kept_aliases) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (merge_id, split_at, actor, len(restored_facts), len(restored_aliases),
+                     len(kept_facts), len(kept_aliases)),
+                )
+                syncops.record_entity(conn, source_id, "update")
+                detail = {
+                    "merge_id": merge_id,
+                    "from_entity": source_id,
+                    "to_entity": target_id,
+                    "restored_facts": len(restored_facts),
+                    "restored_aliases": len(restored_aliases),
+                    "kept_facts": len(kept_facts),
+                    "kept_aliases": len(kept_aliases),
+                }
+                obs.audit(
+                    conn, "entity.split", actor=actor, target=merge_id, detail=detail, commit=False
+                )
+                ledger.append_event(
+                    conn, source="entity", kind="entity.split", payload=detail, commit=False
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            if commit:
+                conn.commit()
+            return {
+                "merge_id": merge_id,
+                "split_at": split_at,
+                "actor": actor,
+                "restored_facts": sorted(restored_facts),
+                "restored_aliases": sorted(restored_aliases),
+                "kept_facts": sorted(kept_facts),
+                "kept_aliases": sorted(kept_aliases),
+            }
+
     except BaseException:
         conn.rollback()
         raise
-    if commit:
-        conn.commit()
-    return {
-        "merge_id": merge_id,
-        "split_at": split_at,
-        "actor": actor,
-        "restored_facts": sorted(restored_facts),
-        "restored_aliases": sorted(restored_aliases),
-        "kept_facts": sorted(kept_facts),
-        "kept_aliases": sorted(kept_aliases),
-    }
-
 
 def history(conn: sqlite3.Connection, entity_id: str) -> List[Dict[str, Any]]:
     """Merge and split records for one entity, in order, for ``dt entity show``."""

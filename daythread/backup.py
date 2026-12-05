@@ -226,36 +226,43 @@ def restore_payload(
     foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
     previous_isolation = conn.isolation_level
     conn.isolation_level = None
-    conn.execute("BEGIN")
-    if foreign_keys:
-        conn.execute("PRAGMA defer_foreign_keys = ON")
-    statement = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
-    for table in TABLES:
-        rows = tables.get(table, [])
-        if not isinstance(rows, list):
-            raise BackupError("table {} is malformed".format(table))
-        if table == "settings":
-            rows = [row for row in rows if not _sensitive(str(row.get("key", "")))]
-        if table == "mcp_servers":
-            rows = [_restore_env(row) for row in rows]
-        if table == "facts" and not replace:
-            # The facts table is the one place where "already here" is not the
-            # whole answer: a payload may carry a tombstone (``deleted_at``) for
-            # a row this database still holds live, and a delete must not lose
-            # to an older row (#289).
-            counts[table] = _restore_facts(conn, rows, report)
-        else:
-            counts[table] = _insert_rows(conn, table, rows, statement, report)
-    # A payload at or below the current schema may predate a column the live
-    # table now has: ``_insert_rows`` keeps only the columns the payload carries
-    # and a data migration will not re-run on a database that is already past
-    # it, so ``entities.name_key`` (v24) would stay NULL after restoring a
-    # pre-v24 payload and the write-time resolver could never match those rows.
-    # The backfill keys any ``entities`` row that is still NULL -- the rows this
-    # restore wrote and any an earlier restore left behind -- so it is idempotent.
-    _backfill_entity_name_keys(conn)
-    conn.execute("COMMIT")
-    conn.isolation_level = previous_isolation
+    try:
+        conn.execute("BEGIN")
+        if foreign_keys:
+            conn.execute("PRAGMA defer_foreign_keys = ON")
+        statement = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        for table in TABLES:
+            rows = tables.get(table, [])
+            if not isinstance(rows, list):
+                raise BackupError("table {} is malformed".format(table))
+            if table == "settings":
+                rows = [row for row in rows if not _sensitive(str(row.get("key", "")))]
+            if table == "mcp_servers":
+                rows = [_restore_env(row) for row in rows]
+            if table == "facts" and not replace:
+                # The facts table is the one place where "already here" is not the
+                # whole answer: a payload may carry a tombstone (``deleted_at``) for
+                # a row this database still holds live, and a delete must not lose
+                # to an older row (#289).
+                counts[table] = _restore_facts(conn, rows, report)
+            else:
+                counts[table] = _insert_rows(conn, table, rows, statement, report)
+        # A payload at or below the current schema may predate a column the live
+        # table now has: ``_insert_rows`` keeps only the columns the payload carries
+        # and a data migration will not re-run on a database that is already past
+        # it, so ``entities.name_key`` (v24) would stay NULL after restoring a
+        # pre-v24 payload and the write-time resolver could never match those rows.
+        # The backfill keys any ``entities`` row that is still NULL -- the rows this
+        # restore wrote and any an earlier restore left behind -- so it is idempotent.
+        _backfill_entity_name_keys(conn)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        # A malformed row must not leave the connection in autocommit with a
+        # transaction still open (#306 review).
+        conn.isolation_level = previous_isolation
     obs.audit(conn, "backup.restored", actor="user", target=data.get("created_at"), detail=counts)
     return counts
 

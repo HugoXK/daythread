@@ -70,6 +70,7 @@ from .ledger import (
     DEFAULT_CHECKPOINT_EVERY,
     LedgerProofError,
     anchor_path,
+    append_event,
     build_proof,
     checkpoint_run,
     get_steps,
@@ -1467,8 +1468,19 @@ def _entity(args: argparse.Namespace, conn) -> None:
         if args.entity_alias_cmd == "add":
             row = entities.add_alias(
                 conn, entities._entity_ref(conn, args.entity)["id"], args.alias,
-                source=args.source, confidence=args.confidence,
+                source=args.source, confidence=args.confidence, commit=False,
             )
+            obs.audit(
+                conn, "entity.alias_added", actor=_actor(), target=row["entity_id"],
+                detail={"alias": row["alias"], "source": row["source"]}, commit=False,
+            )
+            append_event(
+                conn, source="entity", kind="entity.alias_added",
+                payload={"alias": row["alias"], "entity_id": row["entity_id"],
+                         "source": row["source"]},
+                commit=False,
+            )
+            conn.commit()
             if args.as_json:
                 _print_json(row)
             else:
@@ -1480,7 +1492,19 @@ def _entity(args: argparse.Namespace, conn) -> None:
             ).fetchone()
             if row is None:
                 raise ValueError("unknown alias {!r}".format(normalized))
-            conn.execute("DELETE FROM entity_aliases WHERE alias = ?", (normalized,))
+            entity_id = row["entity_id"]
+            conn.execute(
+                "DELETE FROM entity_aliases WHERE alias = ? AND entity_id = ?",
+                (normalized, entity_id),
+            )
+            obs.audit(
+                conn, "entity.alias_removed", actor=_actor(), target=entity_id,
+                detail={"alias": normalized}, commit=False,
+            )
+            append_event(
+                conn, source="entity", kind="entity.alias_removed",
+                payload={"alias": normalized, "entity_id": entity_id}, commit=False,
+            )
             conn.commit()
             if args.as_json:
                 _print_json({"alias": normalized, "removed": True})
