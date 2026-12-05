@@ -700,18 +700,6 @@ def _dlp_gate(
         "findings": found["findings"],
         "preview": preview,
     }
-    # The mode governs secrets, not PII. A recipient address, a phone number or a
-    # card number in an argument is normal message content: the destination is
-    # already classified by `_outbound_gate`, and asking a person about every
-    # address would make `message.send` unusable and bypass the standing-consent
-    # contract. PII findings still redact the preview and are still recorded.
-    secrets = [
-        finding
-        for finding in found["findings"]
-        if finding.get("severity") == dlp.SEVERITY_SECRET
-    ]
-    if not secrets:
-        return None, detail
     if mode == "block":
         return "deny", detail
     if mode == "ask":
@@ -867,26 +855,23 @@ def _decisions(
             decision = "deny"
             reason = deny_reason
         elif decision == "ask":
-            # A standing consent narrows an `ask`, never a `deny`. It may also
-            # narrow an outbound `ask` when the classifier named the target: the
-            # grant names that same resource, so the user already said yes to it.
-            # It may not narrow two cases: an unparsable target (the classifier
-            # cannot say what would leave, so the answer stays a human `ask`), and
-            # a DLP `ask` (a grant covers a destination, not a payload; the
-            # findings still need a person to look at the redacted preview).
-            unparsable = (
-                outbound_effect == "ask"
-                and (outbound_detail or {}).get("kind") is None
-            )
-            liftable = ask_reason is None or (
-                not unparsable and dlp_effect != "ask"
-            )
-            if consult_consent and liftable:
-                decision, consent_id = consent.authorize(conn, step, decision)
-            if consent_id:
-                reason = "standing consent {}".format(consent_id)
+            if ask_reason is not None:
+                # An unknown target or a DLP `ask` is at most `ask`: a standing
+                # consent may not widen it to `allow`, so it is not consulted.
+                reason = _join_reasons(verdict.reason, ask_reason)
             else:
-                reason = _join_reasons(verdict.reason, ask_reason) or verdict.reason
+                # A standing consent can only narrow an `ask`: policy `deny` is
+                # never consulted for consent, and an unmatched grant leaves the
+                # verdict as is.
+                if consult_consent:
+                    decision, consent_id = consent.authorize(conn, step, decision)
+                    reason = (
+                        "standing consent {}".format(consent_id)
+                        if consent_id
+                        else verdict.reason
+                    )
+                else:
+                    reason = verdict.reason
         elif decision == "deny":
             reason = verdict.reason
         elif ask_reason is not None:
