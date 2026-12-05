@@ -94,13 +94,18 @@ payload lost to a live row at the target (#289). The facts arm now orders by
   so re-importing the same bundle neither resurrects nor double-counts;
 - an older tombstone, or an equal-timestamp tombstone over a live row, is
   refused and nothing changes;
+- a tombstone whose `updated_at` or `deleted_at` is not an aware UTC ISO-8601
+  timestamp, or a target row whose `updated_at` is not, is refused as
+  `malformed` and the row is untouched: the bundle is untrusted input, so the
+  ordering is parsed, never a raw string compare;
 - a live row that already exists keeps the old `INSERT OR IGNORE` policy (out of
   scope for #289), but is now reported as well.
 
 `restore_payload(..., report=...)` (and `sync.import_bundle(..., report=...)`)
 takes a `backup.new_report()` dict and fills `deleted` (per table) and `skipped`
 (one entry per row not written: `table`, `id`/`key`, and a typed `reason` —
-`exists`, `stale` or `not-newer`). `sync.imported`'s audit detail carries the
+`exists`, `stale`, `not-newer` or `malformed`). `sync.imported`'s audit detail
+carries the
 same account, with the skipped list capped at 50 entries plus `skipped_total`.
 A v1 payload carries no evidence rows (`evidence`/`fact_evidence` are not in
 `backup.TABLES`), so a tombstone's snippet redaction is already local to the

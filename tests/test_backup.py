@@ -335,6 +335,87 @@ class RestoreTombstoneTest(unittest.TestCase):
             "an existing live row is skipped with a reason instead of silently",
         )
 
+    def test_a_malformed_tombstone_cannot_delete_a_live_row(self):
+        self._copy_live_row_to_target()
+        self.source.execute(
+            "UPDATE facts SET deleted_at=?, updated_at=? WHERE id='f1'", ("zzz", "zzz")
+        )
+        self.source.commit()
+
+        report = {}
+        counts = backup.restore_payload(self.target, self._payload(), report=report)
+
+        row = self._target_row()
+        self.assertEqual(row["updated_at"], self.LIVE, "the live row is untouched")
+        self.assertIsNone(row["deleted_at"], "a malformed timestamp must not delete")
+        self.assertEqual(
+            report["deleted"], {}, "a malformed tombstone is not an applied delete"
+        )
+        self.assertEqual(counts["facts"], 0)
+        self.assertEqual(
+            [
+                (entry["table"], entry["id"], entry["reason"])
+                for entry in report["skipped"]
+                if entry["table"] == "facts"
+            ],
+            [("facts", "f1", "malformed")],
+            "the refusal is typed, not a silent drop",
+        )
+
+    def test_a_malformed_target_timestamp_cannot_be_ordered_as_a_string(self):
+        self._copy_live_row_to_target()
+        # A hand-edited or older-writer row: ``!`` sorts before every ISO stamp,
+        # so a string compare would let this older tombstone delete it.
+        self.target.execute("UPDATE facts SET updated_at='!' WHERE id='f1'")
+        self.target.commit()
+        self.source.execute(
+            "UPDATE facts SET deleted_at=?, updated_at=? WHERE id='f1'",
+            (self.EARLIER, self.EARLIER),
+        )
+        self.source.commit()
+
+        report = {}
+        counts = backup.restore_payload(self.target, self._payload(), report=report)
+
+        row = self._target_row()
+        self.assertEqual(row["updated_at"], "!", "the target row is left as it was")
+        self.assertIsNone(row["deleted_at"])
+        self.assertEqual(report["deleted"], {})
+        self.assertEqual(counts["facts"], 0)
+        self.assertEqual(
+            [
+                (entry["table"], entry["id"], entry["reason"])
+                for entry in report["skipped"]
+                if entry["table"] == "facts"
+            ],
+            [("facts", "f1", "malformed")],
+        )
+
+    def test_a_tombstone_with_a_malformed_deleted_at_is_refused(self):
+        self._copy_live_row_to_target()
+        self.source.execute(
+            "UPDATE facts SET deleted_at=?, updated_at=? WHERE id='f1'",
+            ("zzz", self.LATER),
+        )
+        self.source.commit()
+
+        report = {}
+        counts = backup.restore_payload(self.target, self._payload(), report=report)
+
+        row = self._target_row()
+        self.assertEqual(row["updated_at"], self.LIVE)
+        self.assertIsNone(row["deleted_at"], "a malformed delete stamp must not be written")
+        self.assertEqual(report["deleted"], {})
+        self.assertEqual(counts["facts"], 0)
+        self.assertEqual(
+            [
+                (entry["table"], entry["id"], entry["reason"])
+                for entry in report["skipped"]
+                if entry["table"] == "facts"
+            ],
+            [("facts", "f1", "malformed")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

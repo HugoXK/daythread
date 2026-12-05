@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -61,6 +61,7 @@ SENSITIVE_SETTING_MARKERS = ("token", "secret", "password", "api_key", "cookie")
 SKIP_EXISTS = "exists"
 SKIP_STALE = "stale"
 SKIP_NOT_NEWER = "not-newer"
+SKIP_MALFORMED = "malformed"
 
 
 def new_report() -> Dict[str, Any]:
@@ -262,6 +263,28 @@ def _table_shape(conn: sqlite3.Connection, table: str) -> tuple:
     return available, primary
 
 
+def _utc_timestamp(value: Any) -> datetime:
+    """Parse an ordering timestamp, accepting only an aware UTC ISO-8601 value.
+
+    ``utc_now()`` writes ``datetime.now(timezone.utc).replace(microsecond=0).isoformat()``,
+    so a canonical value is aware and ends ``+00:00``. A v1 payload is untrusted
+    input: anything that does not parse back to an aware UTC datetime is refused
+    here, because an unvalidated string orders by its first character -- ``zzz``
+    sorts after every canonical stamp and ``!`` before every one, so either
+    direction can make a bogus tombstone win or lose by accident.
+    """
+    if not isinstance(value, str):
+        raise ValueError("timestamp is not a string")
+    if value.endswith("Z"):
+        # ``datetime.fromisoformat`` only learned ``Z`` in 3.11; normalise it so
+        # the 3.9-3.12 matrix parses the same shapes.
+        value = value[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ValueError("timestamp is not timezone-aware UTC")
+    return parsed
+
+
 def _skip(
     report: Dict[str, Any],
     table: str,
@@ -336,12 +359,16 @@ def _restore_facts(
     """Apply facts rows, letting a strictly newer tombstone delete a live row.
 
     ``updated_at`` is the only ordering this path has (``db.SCHEMA`` carries no
-    version column and the bundle format has none), and every timestamp in it is
-    ``utc_now()``'s ISO-8601 form, so the comparison is a string comparison of
-    equal shapes. The rules, in the order they are tried:
+    version column and the bundle format has none). The payload is untrusted
+    input, so both timestamps are parsed with ``_utc_timestamp`` before they are
+    compared; a value that is not aware UTC ISO-8601 is refused, not ordered by
+    its string form. The rules, in the order they are tried:
 
     * an incoming live row goes through ``INSERT OR IGNORE`` as before (the
       general live-row policy is out of this card's scope);
+    * an incoming tombstone whose ``updated_at`` or ``deleted_at`` does not
+      parse as an aware UTC timestamp is refused with ``malformed`` before any
+      write, so a corrupt bundle cannot delete or corrupt a live row;
     * an incoming tombstone for a row this database does not hold is inserted,
       so a fresh home keeps the delete (the control in #289);
     * a tombstone strictly newer than the live row is applied over the live row
@@ -350,7 +377,9 @@ def _restore_facts(
       a no-op -- not a skip, not a second delete, so re-importing a bundle is
       idempotent;
     * anything else (older, or an equal timestamp over a live row) is refused
-      with a typed reason: ``stale`` or ``not-newer``.
+      with a typed reason: ``stale`` or ``not-newer``; a target row whose own
+      ``updated_at`` does not parse is refused as ``malformed`` rather than
+      compared as a string.
 
     The v1 payload carries no evidence rows (``evidence`` and ``fact_evidence``
     are not in ``TABLES``), so a tombstone's snippet redaction is already local
@@ -364,14 +393,26 @@ def _restore_facts(
         if row.get("deleted_at") is None:
             written += _insert_rows(conn, "facts", [row], "INSERT OR IGNORE", report)
             continue
+        try:
+            incoming = _utc_timestamp(row.get("updated_at"))
+            _utc_timestamp(row.get("deleted_at"))
+        except ValueError:
+            # Validate the tombstone before the row lookup: an unparseable stamp
+            # must not be written even into a fresh home, and it decides whether
+            # a live row may be destroyed.
+            _skip(report, "facts", row, primary, SKIP_MALFORMED)
+            continue
         existing = conn.execute(
             "SELECT updated_at, deleted_at FROM facts WHERE id = ?", (row.get("id"),)
         ).fetchone()
         if existing is None:
             written += _insert_rows(conn, "facts", [row], "INSERT OR IGNORE", report)
             continue
-        incoming = str(row.get("updated_at") or "")
-        current = str(existing["updated_at"] or "")
+        try:
+            current = _utc_timestamp(existing["updated_at"])
+        except ValueError:
+            _skip(report, "facts", row, primary, SKIP_MALFORMED)
+            continue
         if incoming > current:
             _update_row(conn, "facts", row, available)
             written += 1
