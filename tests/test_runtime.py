@@ -7,6 +7,7 @@ from unittest import mock
 
 from daythread import cli, consent, controls, policy, policy_store, runtime
 from daythread.db import connect, init_db, set_setting
+from daythread.errors import PolicyDeniedError
 
 
 class RuntimeTest(unittest.TestCase):
@@ -936,6 +937,135 @@ class OutboundAndDlpGateTest(unittest.TestCase):
         self.assertEqual(item["reason"], "legacy policy.write")
         self.assertNotIn("outbound", item)
         self.assertNotIn("dlp", item)
+
+
+class SafeModeToolGateTest(unittest.TestCase):
+    """#358: safe mode exposes only read-only tools.
+
+    The review at `850a7f3` found `note.write`, `task.create` and
+    `memory.remember` completing (and writing) under safe mode because the
+    gate only checked `external`/`destructive` risk.  Each case below asserts
+    the named refusal *and* that the side effect did not happen.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        controls.enter_safe_mode(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _count(self, table):
+        return self.conn.execute("SELECT COUNT(*) FROM {}".format(table)).fetchone()[0]
+
+    def test_note_write_is_refused_before_the_file_exists(self):
+        with self.assertRaises(PolicyDeniedError) as caught:
+            runtime.propose(
+                self.conn,
+                self.home,
+                "note.write",
+                {"path": "safe-mode.md", "content": "must not land"},
+            )
+        self.assertIn("safe mode", str(caught.exception))
+        self.assertIn("note.write", str(caught.exception))
+        self.assertFalse((self.home / "notes" / "safe-mode.md").exists())
+        self.assertEqual(self._count("runs"), 0)
+
+    def test_task_create_is_refused_before_the_row_exists(self):
+        with self.assertRaises(PolicyDeniedError) as caught:
+            runtime.propose(
+                self.conn, self.home, "task.create", {"title": "must not land"}
+            )
+        self.assertIn("task.create", str(caught.exception))
+        self.assertEqual(self._count("tasks"), 0)
+        self.assertEqual(self._count("runs"), 0)
+
+    def test_memory_remember_is_refused_before_the_fact_exists(self):
+        with self.assertRaises(PolicyDeniedError) as caught:
+            runtime.propose(
+                self.conn,
+                self.home,
+                "memory.remember",
+                {"predicate": "timezone", "value": "Asia/Shanghai"},
+            )
+        self.assertIn("memory.remember", str(caught.exception))
+        self.assertEqual(self._count("facts"), 0)
+        self.assertEqual(self._count("runs"), 0)
+
+    def test_a_read_only_tool_still_runs_in_safe_mode(self):
+        run = runtime.propose(self.conn, self.home, "task.list", {})
+        self.assertEqual(run["state"], "completed")
+
+
+class SafeModeParallelGateTest(unittest.TestCase):
+    """#358 review: the parallel executor applies the same denial as serial.
+
+    The review at `04adce3` found that a two-step `note.write` plan approved
+    before safe mode wrote both files and returned `completed` when
+    `runtime.max_parallel=2`; only the serial loop called `_freeze_denial`.
+    Each case approves a plan without executing it, enters safe mode, then
+    executes, so the denial has to happen at the parallel launch point.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        set_setting(self.conn, "runtime.max_parallel", "2")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _approved_write_plan(self):
+        steps = [
+            {"id": "s1", "tool": "note.write", "args": {"path": "one.md", "content": "one"}},
+            {"id": "s2", "tool": "note.write", "args": {"path": "two.md", "content": "two"}},
+        ]
+        run = runtime.propose_plan(
+            self.conn, self.home, steps, force_approval=True
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        # Approve the plan but stop before execution: an approval recorded
+        # before safe mode was entered whose execution starts afterwards.
+        with mock.patch.object(runtime, "execute_run", lambda *args, **kwargs: None):
+            approved = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(approved["state"], "approved")
+        return run["id"]
+
+    def _assert_denied_without_side_effects(self, run):
+        self.assertEqual(run["state"], "failed")
+        self.assertIn("safe mode", run["error"])
+        self.assertIn("note.write", run["error"])
+        self.assertFalse((self.home / "notes" / "one.md").exists())
+        self.assertFalse((self.home / "notes" / "two.md").exists())
+        kinds = [event["kind"] for event in run["steps"]]
+        # The denial runs before `pool.submit`, so no worker ever started.
+        self.assertNotIn("step.started", kinds)
+
+    def test_parallel_execute_denies_writes_after_safe_mode(self):
+        run_id = self._approved_write_plan()
+        controls.enter_safe_mode(self.conn)
+        run = runtime.execute_run(self.conn, self.home, run_id)
+        self._assert_denied_without_side_effects(run)
+
+    def test_parallel_resume_after_safe_mode_denies_writes(self):
+        run_id = self._approved_write_plan()
+        controls.enter_safe_mode(self.conn)
+        run = runtime.resume_run(self.conn, self.home, run_id)
+        self._assert_denied_without_side_effects(run)
+
+    def test_parallel_writes_still_run_outside_safe_mode(self):
+        run_id = self._approved_write_plan()
+        run = runtime.execute_run(self.conn, self.home, run_id)
+        self.assertEqual(run["state"], "completed")
+        self.assertTrue((self.home / "notes" / "one.md").exists())
+        self.assertTrue((self.home / "notes" / "two.md").exists())
 
 
 if __name__ == "__main__":
