@@ -40,6 +40,10 @@ POLICY = {
 # below is about the rule and never about the day the suite happens to run.
 TODAY = datetime.date(2026, 12, 1)
 
+# The three seats #343 admitted. Name-keyed on purpose: deleting one entry from
+# `authors` must fail a test whose output names the seat that went missing.
+LIVE_SEATS = ("Daythread Dev 2", "Daythread Dev 3", "Daythread Lead")
+
 
 def attribute(raw, policy=None, today=TODAY):
     return review_gate.attribute_author(
@@ -309,17 +313,17 @@ class CommittedPolicyTest(unittest.TestCase):
         self.assertEqual(result["state"], "admitted")
         self.assertEqual(result["seat"], "Daythread Dev 1")
 
-    def test_every_live_seat_is_admitted(self):
-        # One case per live seat: dropping a single entry from `authors` leaves
-        # the rest of the suite green and re-opens the unattributed-tip failure
-        # the widened policy fixed. #348.
-        for name in ("Daythread Lead", "Daythread Dev 2", "Daythread Dev 3"):
-            with self.subTest(seat=name):
+    def test_each_admitted_live_seat_is_admitted(self):
+        # One subtest per seat #343 admitted, against the committed policy, so
+        # dropping a single entry from `authors` fails and names that seat (#344).
+        for seat in LIVE_SEATS:
+            with self.subTest(seat=seat):
                 result = review_gate.attribute(
-                    name, review_gate.seat_email(name) or "", self.policy,
+                    seat, review_gate.seat_email(seat) or "", self.policy,
                     today=datetime.date(2026, 12, 1),
                 )
                 self.assertEqual(result["state"], "admitted", result.get("reason"))
+                self.assertEqual(result["seat"], seat)
 
 
 if __name__ == "__main__":
