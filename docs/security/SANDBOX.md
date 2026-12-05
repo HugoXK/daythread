@@ -109,7 +109,10 @@ open fails. `landlock` refuses the same shape for the same reason (its rules
 are directory grants too).
 
 A path declared outside `$HOME`/`$TMP` is a `validation_error` on every
-backend, so a mistaken token cannot become a grant. Because `/tmp` cannot
+backend — including `none`, whose opt-out is isolation, not the declaration
+checks: it resolves `$TMP` against the same `$HOME/tmp` root and refuses a
+declared host allowlist by name, so a legal plan stays unwrapped while a
+mistaken token fails closed on every backend. Because `/tmp` cannot
 itself be declared, any declared `fs_write` replaces the legacy `/tmp` tmpfs
 with exactly the mounts it names: the writable `/tmp` tmpfs belongs to the
 undeclared (legacy) argv only.
@@ -121,8 +124,10 @@ directory is handed to the container as `TMPDIR` (it lives under the home
 mount), and a declared `max_cpu_seconds` refuses the run because a CPU-time cap
 is not `--cpus`. The docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`,
 `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY` and `XDG_RUNTIME_DIR` so a rootless or
-remote daemon can start; the container is given none of the client's
-environment.
+remote daemon can start. The container receives none of the client environment
+except the names `env_allow` lists: exactly those names are forwarded as
+`-e NAME`, and the container still reads each value from the plan's child
+environment, never from the argv.
 
 ## Supported dimensions per backend
 

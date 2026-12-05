@@ -334,18 +334,23 @@ def _child_env(
     return tuple(sorted(values.items()))
 
 
-def _step_temp(step_temp: Optional[Path], home: Path) -> Path:
+def _step_temp(
+    step_temp: Optional[Path], home: Path, *, create: bool = True
+) -> Path:
     """The one temp root a step gets: the caller's directory, never the env.
 
     Deriving it from ``TMPDIR`` made an environment variable a second grant
     root beside ``$HOME``: ``TMPDIR=/etc`` accepted any ``/etc`` declaration.
     A caller that passes one hands over an existing, writable directory inside
-    ``$HOME``; otherwise it is ``$HOME/tmp``, created here.
+    ``$HOME``; otherwise it is ``$HOME/tmp``, created here unless ``create`` is
+    false (the ``none`` backend only resolves declarations, so it must not
+    leave a directory behind).
     """
     base = Path(home).resolve()
     if step_temp is None:
         default = base / "tmp"
-        default.mkdir(parents=True, exist_ok=True)
+        if create:
+            default.mkdir(parents=True, exist_ok=True)
         return default
     temp = Path(step_temp).resolve()
     if temp != base and base not in temp.parents:
@@ -387,9 +392,11 @@ def wrap_plan(
     name = "none" if selected in ("", "none", "off") else selected
     digest = _profile_sha256(name, resolved)
     mode = network_mode(resolved, allow_network)
-    if mode == "hosts" and name != "none":
+    if mode == "hosts":
         # No backend here can pin a destination, and bridge/broad egress would
-        # widen the declaration instead of enforcing it.
+        # widen the declaration instead of enforcing it. ``none`` performs the
+        # same refusal: its opt-out is about isolation, not about accepting a
+        # declaration nothing can honour.
         raise SandboxUnsupported(
             "the {} backend cannot express a host allowlist; the run is "
             "refused (declared: {})".format(
@@ -401,13 +408,13 @@ def wrap_plan(
         # a plan built without one still covers that file, so the generators
         # cannot accept a write surface that cannot host it.
         run_db = home_path / "daythread.db"
-    temp_path = home_path
-    if name != "none":
-        # The step temp is the caller's directory, and a declared path is a
-        # capability grant: one outside home/temp is refused before a child.
-        temp_path = _step_temp(step_temp, home_path)
-        resolve_paths(resolved.fs_read, home_path, temp_path, "fs_read")
-        resolve_paths(resolved.fs_write, home_path, temp_path, "fs_write")
+    # The step temp is the caller's directory, and a declared path is a
+    # capability grant: one outside home/temp is refused before a child. This
+    # is a declaration check, so ``none`` performs it too, against the same
+    # roots, while keeping its opt-out: a legal plan is still unwrapped.
+    temp_path = _step_temp(step_temp, home_path, create=name != "none")
+    resolve_paths(resolved.fs_read, home_path, temp_path, "fs_read")
+    resolve_paths(resolved.fs_write, home_path, temp_path, "fs_write")
     if name == "none":
         argv: Tuple[str, ...] = tuple(command)
         env: Optional[Tuple[Tuple[str, str], ...]] = None

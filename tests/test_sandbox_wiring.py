@@ -442,6 +442,97 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn("PermissionError", denied.stderr)
 
+    def test_the_merged_none_plan_and_enforcing_refusals_are_pinned(self):
+        """#333 B1/AC6: ``none`` keeps its opt-out but runs the declaration checks."""
+        # A legal declaration still plans unwrapped, and planning creates no
+        # default temp root: ``none`` derives the same ``$HOME/tmp`` the
+        # enforcing backends derive, without the mkdir they perform.
+        legal = self._plan("none", profile=SandboxProfile(fs_write=("$TMP/scratch",)))
+        self.assertEqual(legal.argv, ("echo", "hi"))
+        self.assertIsNone(legal.env)
+        self.assertFalse((self.home / "tmp").exists())
+        self.assertEqual(
+            sandbox.resolve_paths(
+                ("$TMP/scratch",), self.home, self.home / "tmp", "fs_write"),
+            (self.home / "tmp" / "scratch",))
+        # The refusals every enforcing backend performs happen here too, with
+        # the same exception type and the same wording.
+        for profile, error, message in (
+            (SandboxProfile(fs_write=("/etc/shadow",)), ValidationError,
+             "sandbox profile: fs_write entry '/etc/shadow' is outside "
+             "$HOME and $TMP"),
+            (SandboxProfile(fs_read=("/etc/shadow",)), ValidationError,
+             "sandbox profile: fs_read entry '/etc/shadow' is outside "
+             "$HOME and $TMP"),
+            (SandboxProfile(network_hosts=("api.example.com",)), SandboxUnsupported,
+             "the none backend cannot express a host allowlist; the run is "
+             "refused (declared: api.example.com)"),
+        ):
+            with self.subTest(backend="none", profile=str(profile)):
+                with self.assertRaises(error) as caught:
+                    self._plan("none", profile=profile)
+                self.assertEqual(str(caught.exception), message)
+            with self.subTest(backend="docker", profile=str(profile)):
+                with self.assertRaises(error) as caught:
+                    self._plan("docker", profile=profile)
+                self.assertEqual(
+                    str(caught.exception).replace("docker", "none", 1), message,
+                    "the none and docker arms must give the same refusal")
+
+    def test_doctor_never_calls_a_disabled_backend_enforceable(self):
+        """#333 B2/AC2: the doctor line names the backend, never ``enforceable``."""
+        import io
+        from contextlib import redirect_stdout
+
+        from daythread import tools as tools_module
+        from daythread.cli import main
+
+        class _Spec:
+            name = "fake_tool"
+            isolated = True
+            sandbox_profile = SandboxProfile(fs_write=("$HOME",))
+
+        def _doctor_lines():
+            out = io.StringIO()
+            with mock.patch.object(tools_module, "TOOLS", {"fake_tool": _Spec()}), \
+                    redirect_stdout(out):
+                main(["--home", str(self.home), "doctor"])
+            return [line for line in out.getvalue().splitlines()
+                    if line.startswith("sandbox_tool:")]
+
+        lines = _doctor_lines()
+        self.assertEqual(len(lines), 1, "the per-tool loop did not run")
+        self.assertNotIn("enforceable", lines[0])
+        self.assertIn("backend none: isolation disabled", lines[0])
+
+        set_setting(self.conn, "sandbox.backend", "docker")
+        lines = _doctor_lines()
+        self.assertTrue(lines[0].endswith(" enforceable"), lines[0])
+
+    def test_every_docker_client_name_is_pinned(self):
+        """#333 B4/AC5: each passthrough name carries its value and no other."""
+        names = ("DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CERT_PATH",
+                 "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR")
+        self.assertEqual(set(names), set(sandbox._DOCKER_CLIENT_ENV))
+        values = {name: "/run/test-" + name.lower() for name in names}
+        with mock.patch.dict(os.environ, values):
+            env = self._plan("docker").environment()
+        for name in names:
+            self.assertEqual(env.get(name), values[name], name)
+        clean = {key: value for key, value in os.environ.items() if key not in names}
+        with mock.patch.dict(os.environ, clean, clear=True):
+            env = self._plan("docker").environment()
+        for name in names:
+            self.assertNotIn(name, env, name)
+        # Only ``env_allow`` puts a client name into the container's ``-e`` set.
+        profile = SandboxProfile(env_allow=("DOCKER_CONFIG",))
+        with mock.patch.dict(os.environ, {"DOCKER_CONFIG": "/run/cfg",
+                                          "DOCKER_HOST": "unix:///run/d.sock"}):
+            argv = list(self._plan("docker", profile=profile).argv)
+        pairs = list(zip(argv, argv[1:]))
+        self.assertIn(("-e", "DOCKER_CONFIG"), pairs)
+        self.assertNotIn(("-e", "DOCKER_HOST"), pairs)
+
     def test_doctor_reports_the_resolved_backend_and_per_tool_refusals(self):
         import io
         from contextlib import redirect_stdout

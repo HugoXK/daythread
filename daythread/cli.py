@@ -3149,11 +3149,15 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     for spec in declared:
         # Per tool, not per host: a profile this backend cannot express fails
         # closed at spawn, so the refusal is reported here instead of found
-        # when the step runs.
-        reason = sandbox.enforceability(spec.sandbox_profile, sandbox_backend)
-        print("sandbox_tool: {} {}".format(
-            spec.name, "enforceable" if reason is None else "refused: {}".format(reason)
-        ))
+        # when the step runs. ``enforceability()`` returns None for ``none``
+        # because that backend can run the plan; the rendering still has to
+        # say it enforces nothing, or the line claims a control that is off.
+        if sandbox_backend in ("", "none", "off"):
+            verdict = "not enforced: backend none: isolation disabled"
+        else:
+            reason = sandbox.enforceability(spec.sandbox_profile, sandbox_backend)
+            verdict = "enforceable" if reason is None else "refused: {}".format(reason)
+        print("sandbox_tool: {} {}".format(spec.name, verdict))
     print("model_egress:{}".format(get_setting(conn, "model.egress", "allow")))
     subscriptions = webhook.list_subscriptions(conn)
     active = [item for item in subscriptions if item.get("status") == "active"]
