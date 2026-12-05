@@ -377,7 +377,12 @@ def add_fact(
         _append_history(conn, fact_id, event["id"], "add", None, fact)
         if commit:
             conn.commit()
-        return get_fact(conn, fact_id)
+        # ``resolved_by`` says how write-time resolution placed this fact
+        # (``alias``, ``canonical_name``, ``created``, ``created_without_alias``).
+        # After a merge (#306) that is the difference between landing on the
+        # joined entity and silently creating a second one for the old spelling,
+        # so the caller gets it without a second query.
+        return dict(get_fact(conn, fact_id), resolved_by=entity["resolved_by"])
 
 
 def get_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:

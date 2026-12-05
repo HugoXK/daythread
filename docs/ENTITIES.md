@@ -57,5 +57,84 @@ rows it wrote, and any row an earlier restore left behind — using the same
 normalization as the migration. Rows that already carry a key are untouched, so
 a restore into an upgraded database (or a second restore) is idempotent.
 
-Not in this slice: merge/split (`entity_merges`), sensitivity consent on merge,
-and alias expansion in retrieval — those are the next two slices of `#69`.
+## Merge and split
+
+Two entities that are one person stay two rows until a human says otherwise.
+`entities.merge(conn, from, to, *, actor, reason="", consent=False)` joins them;
+`entities.split(conn, merge_id, *, actor)` reverses exactly what that merge
+moved. Neither is automatic, and neither runs on similarity.
+
+A merge refuses `from == to`, a `to` that already redirects (no chains and no
+cycles), and a missing entity. It then moves every fact and alias row of `from`
+onto `to`, points `from.merged_into` at `to` so lookups follow the redirect, and
+writes one `entity_merges` row with the actor and reason. All of it is one
+transaction: on any error nothing is written, including the audit row and the
+ledger event.
+
+The source's own spelling needs care. `create_entity` installs no alias row, so
+after `A` merges into `B`, a write with `A`'s canonical spelling finds no alias,
+skips the merged husk, and would create a **second** entity for `A` — silently
+undoing the merge. So:
+
+- spelling has no alias row → the merge installs it on the target with
+  `source='merge'`, `confidence=1.0`;
+- spelling already points at the target → reuse it, nothing new;
+- spelling points at the source itself → no install; the alias-move step
+  repoints that row, so it is not duplicated;
+- spelling points at a **third** entity → the whole merge is refused as an alias
+  collision, naming the spelling and the entity that owns it.
+
+Facts whose sensitivity is `secret` or `health` do not move without
+`consent=True` **and** a non-empty reason; the refusal names how many facts the
+merge would move.
+
+### The move log
+
+`entity_merge_moves` (v29) records what a merge actually touched, one row per
+fact repointed (`kind='fact'`) and per alias row (`kind='alias_moved'` for an
+existing row, `kind='alias_installed'` for the spelling the merge created). A
+merge that moved nothing — the target already owned the source spelling — writes
+one `kind='noop'` sentinel row, so a v29 merge is distinguishable from a
+pre-v29 merge that has no log at all. `entity_merge_splits` holds the split
+record: when, by whom, and how many facts and aliases were restored or kept.
+Its primary key on `merge_id` is the double-split guard.
+
+Without the log a split could only infer from `entity_aliases` and `facts`, and
+an alias the target already owned would be indistinguishable from one the merge
+brought over. That is why the log is the authority, not a cache: a merge written
+by an older build has no rows, and `split` refuses it rather than guessing. A
+zero-move merge is not that shape: it has its `noop` row, so `split` clears the
+redirect and leaves the alias with the target.
+
+### What a split restores, and what it cannot
+
+A split walks the move log of one merge and, for each row, checks where it is
+now:
+
+- a fact still on the target goes back to the source;
+- an alias repointed by the merge still on the target goes back;
+- an alias the merge installed is deleted again (the merge created it);
+- anything that changed owner since — a fact later moved to a third entity, an
+  alias claimed elsewhere — is left alone and counted `kept`, not restored.
+
+The source entity keeps its id, gets `merged_into = NULL`, and becomes
+reachable again; the merge row stays with `reversible = 0` as history, so
+`dt entity show` still reports the pair. A second split of the same merge is
+refused by the split record's primary key.
+
+A split does **not** undo facts created on the target *after* the merge: they
+were never in the log, so they stay on the target and are reported as `kept`,
+not restored. It also leaves the redirects of later merges alone — splitting is
+not a time machine, it reverses the one merge you named.
+
+## Schema and backup
+
+Both merge tables arrive in migration **v29**, so a backup payload carries the
+move log and the split records along with the merge rows. `restore_payload`
+writes every table in one deferred-foreign-key transaction: `entities.merged_into`
+points at another row of the same payload, and a merged pair whose source row
+comes first would otherwise trip the immediate check. Constraints are still
+enforced, at the commit.
+
+Not in this slice: alias expansion in retrieval, and confusable folding — those
+are the remaining parts of `#69`.
