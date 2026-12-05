@@ -325,11 +325,37 @@ approval-flow wiring is `#54` slice c.
 | `dt fact extract <text> [--apply]` | deterministic extraction |
 | `dt fact history <id>` | audit and history |
 | `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import |
+| `dt entity list [--type]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
+| `dt entity merge <from> <to> [--reason] [--consent] [--dry-run]` | join two entities; `secret`/`health` facts need `--consent` and a reason |
+| `dt entity split <merge_id> [--dry-run]` | reverse one merge, driven by its move log |
+| `dt entity alias add <alias> <entity> [--source] [--confidence]` / `alias rm <alias>` | bind or drop a spelling |
 | `dt privacy export --subject <id> [--out file]` | DSAR export |
 | `dt privacy forget --subject <id> [--hard]` | soft/hard forget |
 | `dt privacy purge --older-than N` | purge tombstones |
 
 Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
+
+### Entity merges and splits
+
+`dt entity merge` joins two spellings of one person and `dt entity split`
+reverses that one merge. Both accept `--dry-run`: it prints the planned counts
+(facts and aliases to move, the spelling a merge would install) and writes no
+row, no audit event, and no ledger event.
+
+`merge` refuses a self-merge, a cycle, a missing entity, and an alias collision
+(a spelling pointing at a third entity). Facts with sensitivity `secret` or
+`health` are refused unless `--consent` is passed *with* `--reason`; the refusal
+names the count.
+
+`split` takes the merge id printed by `merge` (and by `dt entity show`). It
+restores the facts and aliases the merge moved, leaves anything that changed
+owner since — and any fact created on the target after the merge — in place
+(reported as `kept`), and refuses a second split of the same merge or a merge
+that has no move log. See `docs/ENTITIES.md` for the exact
+contract, including what a split cannot undo.
+
+Set `DAYTHREAD_ACTOR` to record a different actor than the OS user on merge and
+split rows.
 
 ### Fact search ranking
 
