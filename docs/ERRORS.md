@@ -10,6 +10,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 
 | code | status | category | retryable | what to do |
 | --- | --- | --- | --- | --- |
+| [`approval_stale`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#approval_stale) | 409 | conflict | no | Re-read the run and approve the new diff: the plan changed after the approval was recorded. |
 | [`backup_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#backup_error) | 400 | internal | no | Check the backup path and free space, then run `dt backup create` again. |
 | [`bench_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#bench_error) | 500 | internal | no | Fix the failing bench scenario; `dt bench --json` names the case. |
 | [`breaker_open`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#breaker_open) | 503 | network | yes | Wait for the probe window or `dt breaker reset <key>` after the upstream recovers. |
