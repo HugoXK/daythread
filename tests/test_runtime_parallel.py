@@ -587,3 +587,188 @@ class ParallelRuntimeTest(unittest.TestCase):
             self.assertEqual(runtime._max_parallel(self.conn), 1)
         set_setting(self.conn, "runtime.max_parallel", "3")
         self.assertEqual(runtime._max_parallel(self.conn), 3)
+
+
+class ParallelBudgetTest(unittest.TestCase):
+    """#361: a parallel run must not be stricter than the same steps serially.
+
+    An unknown tool is one the plan ran but ``TOOL_ESTIMATES`` does not price;
+    ``budgets.UNKNOWN_ESTIMATE`` guesses 10 MB of egress per step.  Reserving
+    that placeholder for every outstanding step made a 20-step / 50 ms run at
+    ``max_parallel=4`` abort with ``budget_exceeded:egress_bytes`` while the
+    tool reported ``bytes_out: 0`` and the run reported ``used 0``; the same
+    steps serially never tripped it.
+    """
+
+    STEPS = 20
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self._tools = dict(TOOLS)
+        self._estimates = dict(budgets.TOOL_ESTIMATES)
+
+        def sleeper(ctx, args):
+            time.sleep(float(args.get("seconds", 0.05)))
+            return ToolResult("slept", data={"bytes_out": args.get("bytes_out", 0)})
+
+        TOOLS["test.unknown_egress"] = ToolSpec(
+            "test.unknown_egress", "read", "sleeps, unpriced", sleeper, "test"
+        )
+
+        def reporter(ctx, args):
+            time.sleep(float(args.get("seconds", 0.01)))
+            return ToolResult("sent", data={"bytes_out": args.get("bytes_out", 0)})
+
+        TOOLS["test.report_egress"] = ToolSpec(
+            "test.report_egress", "write", "reports its bytes", reporter, "test"
+        )
+        budgets.TOOL_ESTIMATES["test.report_egress"] = {
+            "tool_calls": 1,
+            "egress_bytes": 1_000_000,
+            "seconds": 0.01,
+            "tokens": 0,
+        }
+        # The unknown path is the point here: a registration left behind by
+        # another module must not silently turn the probe into a priced tool.
+        budgets.TOOL_ESTIMATES.pop("test.unknown_egress", None)
+
+    def tearDown(self):
+        TOOLS.clear()
+        TOOLS.update(self._tools)
+        budgets.TOOL_ESTIMATES.clear()
+        budgets.TOOL_ESTIMATES.update(self._estimates)
+        self.conn.close()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _steps(tool, count, seconds, **extra):
+        return [
+            {
+                "id": "s{:02d}".format(index),
+                "tool": tool,
+                "args": dict({"seconds": seconds}, **extra),
+            }
+            for index in range(count)
+        ]
+
+    def test_unknown_tool_parallel_is_not_stricter_than_serial(self):
+        # AC1: the shape from the bench that produced 7/10 (then 9/10)
+        # completions.  The bar is 10/10, not "usually passes".
+        set_setting(self.conn, "runtime.max_parallel", "4")
+        steps = self._steps("test.unknown_egress", self.STEPS, 0.05)
+        failures = []
+        for attempt in range(1, 11):
+            run = runtime.propose_plan(self.conn, self.home, steps)
+            if run["state"] != "completed":
+                failures.append((attempt, run["state"], run["error"]))
+        self.assertEqual(
+            failures,
+            [],
+            "parallel aborted where the same steps serially complete",
+        )
+
+    def test_serial_baseline_unchanged(self):
+        # AC2: the control.  One step at a time never reserved anything, so it
+        # must keep completing after the parallel reservation is bounded.
+        set_setting(self.conn, "runtime.max_parallel", "1")
+        steps = self._steps("test.unknown_egress", self.STEPS, 0.05)
+        for attempt in range(1, 4):
+            run = runtime.propose_plan(self.conn, self.home, steps)
+            self.assertEqual(
+                run["state"], "completed", "serial attempt {}: {}".format(
+                    attempt, run["error"]
+                )
+            )
+
+    def test_measured_overrun_still_stops_the_run(self):
+        # AC3: dropping the placeholder reservation must not turn the egress
+        # cap into a suggestion.  s1 measures 6 MB against a 5 MB cap, s2 keeps
+        # the wave busy, and s3 must never launch.
+        set_setting(self.conn, "runtime.max_parallel", "2")
+        steps = [
+            {"id": "s1", "tool": "test.report_egress", "args": {"bytes_out": 6_000_000}},
+            {
+                "id": "s2",
+                "tool": "test.report_egress",
+                "args": {"bytes_out": 0, "seconds": 0.2},
+            },
+            {"id": "s3", "tool": "test.report_egress", "args": {"bytes_out": 0}},
+        ]
+        run = runtime.propose_plan(
+            self.conn, self.home, steps, budget={"max_egress_bytes": 5_000_000}
+        )
+        self.assertEqual(run["state"], "failed", run["error"])
+        self.assertTrue(
+            run["error"].startswith("budget_exceeded:egress_bytes"), run["error"]
+        )
+        # The message renders the measured total with 6 significant digits.
+        self.assertIn("used 6e+06", run["error"])
+        self.assertEqual(
+            budgets.used(self.conn, run_id=run["id"])["egress_bytes"], 6_000_000.0
+        )
+        kinds = [(step["kind"], step["payload"].get("step_id")) for step in run["steps"]]
+        self.assertNotIn(("step.started", "s3"), kinds)
+
+    def test_priced_tool_still_reserves_in_flight(self):
+        # AC4: two 1 MB estimates against a 1.5 MB cap.  The first may run; the
+        # second is refused while the first is still in flight, exactly as on a
+        # serial run it would be refused against the measured total.
+        set_setting(self.conn, "runtime.max_parallel", "2")
+        steps = [
+            {"id": "s1", "tool": "test.report_egress", "args": {"seconds": 0.2}},
+            {"id": "s2", "tool": "test.report_egress", "args": {"seconds": 0.01}},
+        ]
+        run = runtime.propose_plan(
+            self.conn, self.home, steps, budget={"max_egress_bytes": 1_500_000}
+        )
+        self.assertEqual(run["state"], "failed", run["error"])
+        self.assertTrue(
+            run["error"].startswith("budget_exceeded:egress_bytes"), run["error"]
+        )
+        started = [
+            step["payload"].get("step_id")
+            for step in run["steps"]
+            if step["kind"] == "step.started"
+        ]
+        self.assertEqual(started, ["s1"])
+
+    def test_parked_outcomes_do_not_multiply_the_reservation(self):
+        # Deterministic form of AC1: the first id in commit order stalls, so
+        # every fast step behind it parks in ``outcomes`` waiting to replay.
+        # Counting a 10 MB placeholder per parked step aborted the run before
+        # the stall cleared, on measured usage of zero.
+        set_setting(self.conn, "runtime.max_parallel", "3")
+        steps = [
+            {"id": "a00", "tool": "test.unknown_egress", "args": {"seconds": 0.5}}
+        ]
+        steps.extend(
+            {
+                "id": "b{:02d}".format(index),
+                "tool": "test.unknown_egress",
+                "args": {"seconds": 0.01},
+            }
+            for index in range(7)
+        )
+        run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "completed", run["error"])
+        self.assertEqual(
+            budgets.used(self.conn, run_id=run["id"])["egress_bytes"], 0.0
+        )
+
+    def test_unknown_tool_still_flagged(self):
+        # AC5: the placeholder stops reserving, it does not stop flagging.
+        set_setting(self.conn, "runtime.max_parallel", "4")
+        steps = self._steps("test.unknown_egress", 4, 0.01)
+        run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "completed", run["error"])
+        estimate = budgets.estimate_step(self.conn, steps[0])
+        self.assertFalse(estimate["known"])
+        self.assertTrue(estimate["requires_confirmation"])
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'budget.unpriced_steps'"
+        ).fetchone()
+        self.assertIsNotNone(metric)
+        self.assertGreaterEqual(metric["value"], 4.0)

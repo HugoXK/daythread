@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A parallel run is no longer stricter than the same steps serially on an
+  unpriced tool (`#361`). The parallel guard reserved the unknown-tool
+  placeholder (`UNKNOWN_ESTIMATE`: 10 MB egress, 120 s, 1 call) once per
+  outstanding step, so a 20-step / 50 ms run at `max_parallel=4` aborted with
+  `budget_exceeded:egress_bytes` while the tool measured `bytes_out: 0` and
+  the run measured `used 0`; the same steps at `max_parallel=1` completed. A
+  step whose tool is not in `TOOL_ESTIMATES` no longer reserves its guess:
+  priced steps still reserve in flight, the measured total still stops the
+  next launch, and the unknown step is still flagged
+  (`requires_confirmation`, `budget.unpriced_steps`).
 - The `risk:T3` Security read walks every comment page again (#345). On `main`
   it was a single `per_page=100` call, so an accepted `BLOCK` at comment 101 was
   invisible and the tip was reported `CLEAR`; the pending `#337` revision
