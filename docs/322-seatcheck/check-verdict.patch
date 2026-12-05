@@ -1,0 +1,40 @@
+--- orig-check-verdict.sh	2026-12-06 03:17:11.513899850 +0800
++++ patched-check-verdict.sh	2026-12-06 03:18:12.041106246 +0800
+@@ -64,28 +64,15 @@
+ case "$t3" in
+   ""|"null") ;;
+   *)
+-    # Count DISTINCT declared seats, not objects: two APPROVED objects carrying the
+-    # same `Reviewer:` line are one seat (daythread #148 measured 3 objects / 2 seats,
+-    # and the reverse shape — one seat posting twice — cleared a T3 requirement).
+-    # A seat only counts when the object's OWN body names this head: `commit_id` is
+-    # retargeted by GitHub when the head moves, so trusting it reported two phantom
+-    # seats at a tip no verdict names (fledge #1343, 2026-11-29). The body is the claim.
+-    t3raw=$(gh api "repos/HugoXK/$repo/pulls/$pr/reviews?per_page=100" --jq '
+-      [ .[] | select(.state=="APPROVED")
+-        | (.body // "") as $b
+-        | ( try ($b|capture("Verdict: PASS at (?<s>[0-9a-fA-F]{12,40})")) catch null ) as $v
+-        | select($v != null and ("'"$head"'"|startswith($v.s|ascii_downcase)))
+-        | (.id|tostring) as $id
+-        | ( try ($b|capture("Reviewer:[ \t]*(?<s>[^\n(]*)")) catch null ) as $m
+-        | ( if ($m != null) and (($m.s|gsub("[ \t]+$";"")|length) > 0)
+-            then ($m.s|gsub("[ \t]+$";"")|ascii_downcase)
+-            else "anon-\($id)" end )
+-      ] | unique | "\(length)\t\(join(", "))"' 2>/dev/null)
+-    seats=$(printf '%s' "$t3raw" | cut -f1)
+-    seatnames=$(printf '%s' "$t3raw" | cut -f2)
+-    seats=${seats:-0}
+-    [ "$seats" -ge 2 ] || { say "FAIL T3 needs two distinct declared seats at ${head:0:12} (found $seats: ${seatnames:-none})"; fail=1; }
+-    say "T3 seats at ${head:0:12}: $seats [${seatnames:-none}]"
++    # Seats are DECLARATIONS, not labels (daythread #322): only a body carrying
++    # exactly one `Seat: <n> of 2` line counts, a missing/gate-review body is
++    # refused by id (no more `anon-<id>` fallback), duplicates and contradictions
++    # fail closed. Parser + its 12-case fixture suite live in bin/seatcheck.py.
++    bin_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++    seatout=$(python3 "$bin_dir/seatcheck.py" seatcount "$repo" "$pr" "$head" 2>&1)
++    seatrc=$?
++    [ -n "$seatout" ] && printf '%s\n' "$seatout" | sed 's/^/    /'
++    [ "$seatrc" -eq 0 ] || fail=1
+     ;;
+ esac
+ printf '%s' "$rev" | grep -q '^Diff review:' || { say "FAIL missing 'Diff review:' section"; fail=1; }
