@@ -46,6 +46,12 @@ class WorkflowPinTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("not a 40-hex SHA", problems[0])
 
+    def test_spaced_colon_is_parsed_like_the_plain_form(self):
+        pinned = VALID.replace("uses:", "uses :")
+        self.assertEqual(checker.scan_text(pinned, "fixture.yml"), [])
+        floating = pinned.replace("@" + SHA, "@v4", 1)
+        self.assertIn("not a 40-hex SHA", checker.scan_text(floating, "fixture.yml")[0])
+
     def test_missing_workflow_permissions_is_refused(self):
         problems = checker.scan_text(NO_PERMISSIONS, "fixture.yml")
         self.assertEqual(len(problems), 1)

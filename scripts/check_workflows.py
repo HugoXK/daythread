@@ -15,7 +15,8 @@ from typing import Iterator, List, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 SHA = re.compile(r"^[0-9a-f]{40}$")
-USES = re.compile(r"^(\s*)(?:-\s+)?uses:\s*(\S+)(?:\s+#\s*(.*))?$")
+# Actions executes `uses : owner/action@v4`; match the space so it cannot hide a tag.
+USES = re.compile(r"^(\s*)(?:-\s+)?uses\s*:\s*(\S+)(?:\s+#\s*(.*))?$")
 BLOCK = re.compile(r":\s*[|>][+-]?\s*$")
 
 

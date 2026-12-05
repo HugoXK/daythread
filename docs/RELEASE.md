@@ -81,11 +81,9 @@ python -m venv "$RUNNER_TEMP/daythread-signing"
   --require-hashes -r requirements-release.txt
 ```
 
-`requirements-release.txt` pins and hashes `cryptography` plus `cffi` and
-`pycparser`, so dev tools never share a site-packages tree with the process that
-reads `DAYTHREAD_SIGNING_KEY`. `scripts/crypto_pin.py` also refuses to sign if
-the imported `cryptography.__version__` is not the pin.
-
+`requirements-release.txt` pins and hashes `cryptography`, `cffi` and `pycparser`,
+so dev tools never share a site-packages tree with the signing process;
+`scripts/crypto_pin.py` also refuses to sign when the imported version is not the pin.
 To bump the signing dependency, in one change:
 
 1. Read the new hashes from `https://pypi.org/pypi/cryptography/<version>/json`
