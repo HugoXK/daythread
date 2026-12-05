@@ -357,12 +357,43 @@ def set_subscription_status(conn, source: str, status: str) -> Dict[str, Any]:
 
 
 def delete_subscription(conn, home: Path, source: str) -> Dict[str, Any]:
-    subscription = get_subscription(conn, source)
-    conn.execute("DELETE FROM webhook_subscriptions WHERE source = ?", (source,))
-    conn.execute(
-        "DELETE FROM settings WHERE key = ?", ("webhook.{}.mode".format(source),)
-    )
-    conn.commit()
-    delete_secret(conn, Path(home), source)
+    """Remove the row, mode and secret as one unit (#231).
+
+    The secret is deleted first.  If that fails, the row and mode are still
+    there, so a retry is meaningful and the ingest path cannot keep accepting
+    deliveries for a subscription the management plane already reported gone.
+    If the row/mode delete fails after the secret is gone, the secret is put
+    back before the error is re-raised.
+    """
+
+    vault = SecretVault(conn, Path(home))
+    name = _secret_name(source)
+    try:
+        subscription = get_subscription(conn, source)
+    except KeyError:
+        # Idempotent removal, and a chance to clear an orphan left by the old
+        # half-delete order.  No audit row: nothing was subscribed.
+        vault.delete(name)
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?", ("webhook.{}.mode".format(source),)
+        )
+        conn.commit()
+        return {"source": source, "deleted": False}
+    try:
+        secret = vault.get(name)
+    except KeyError:
+        secret = None
+    vault.delete(name)
+    try:
+        conn.execute("DELETE FROM webhook_subscriptions WHERE source = ?", (source,))
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?", ("webhook.{}.mode".format(source),)
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        if secret is not None:
+            vault.set(name, secret)
+        raise
     obs.audit(conn, "webhook.unsubscribed", actor="user", target=source)
     return {"source": subscription["source"], "deleted": True}

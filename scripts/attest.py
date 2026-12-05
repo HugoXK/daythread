@@ -25,6 +25,13 @@ try:
 except Exception:  # noqa: BLE001
     HAVE_ED25519 = False
 
+if HAVE_ED25519:
+    # Same check as scripts/release.py: the attestation signature must come from
+    # the pinned build too (#362).
+    from scripts.crypto_pin import require_pinned_cryptography
+
+    require_pinned_cryptography()
+
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 ROOT = Path(__file__).resolve().parent.parent
 
