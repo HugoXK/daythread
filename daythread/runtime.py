@@ -981,6 +981,99 @@ def _redact_value(value: Any) -> Any:
         return {"redacted": True}
 
 
+_DISPLAY_SECRET_MARKERS = ("token", "secret", "password", "api_key", "authorization", "cookie")
+# An approver must see who a message goes to; contact PII stays readable while
+# secrets, credentials and card numbers are masked.
+_DISPLAY_VISIBLE_PII = ("email", "phone")
+
+
+def _redact_display_text(text: Optional[str]) -> Optional[str]:
+    """Redact DLP findings a reader must not see, sparing contact PII."""
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        found = dlp.scan(text)
+    except Exception:
+        return "[REDACTED]"
+    findings = [
+        finding
+        for finding in found["findings"]
+        if finding.get("kind") not in _DISPLAY_VISIBLE_PII
+    ]
+    if not findings:
+        return text
+    try:
+        return dlp.redact(text, findings)
+    except Exception:
+        return "[REDACTED]"
+
+
+def redact_for_display(value: Any) -> Any:
+    """Copy a stored value with secrets masked for a human reader.
+
+    Approval previews and read-only surfaces (`/ui/approvals`,
+    ``GET /v1/runs/{id}``, ``dt show/approve --json``) use this. It never
+    replaces the stored row: execution still reads the raw arguments through
+    `get_run`. Both the key-name rule and the DLP scanner apply, so a secret
+    hidden in a body string is caught as well as one under ``token``.
+    """
+    if isinstance(value, dict):
+        return {
+            key: (
+                "[redacted]"
+                if any(marker in str(key).lower() for marker in _DISPLAY_SECRET_MARKERS)
+                else redact_for_display(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_for_display(item) for item in value]
+    if isinstance(value, str):
+        return _redact_display_text(value)
+    return value
+
+
+def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
+    """The read-only shape of a run: plan, args and ledger payloads redacted.
+
+    `get_run` intentionally stays raw because execution reads it; every
+    surface that shows a run to an approver or a reader goes through here.
+    """
+    shown = dict(run)
+    if "args" in shown:
+        shown["args"] = redact_for_display(shown.get("args"))
+    for field in ("intent", "error"):
+        if field in shown:
+            shown[field] = redact_for_display(shown.get(field))
+    plan = shown.get("plan")
+    if isinstance(plan, dict) and isinstance(plan.get("steps"), list):
+        steps = []
+        for step in plan["steps"]:
+            if isinstance(step, dict):
+                step = dict(step, args=redact_for_display(step.get("args") or {}))
+            steps.append(step)
+        shown["plan"] = dict(plan, steps=steps)
+    events = shown.get("steps")
+    if isinstance(events, list):
+        shown["steps"] = [
+            dict(event, payload=redact_for_display(event.get("payload")))
+            if isinstance(event, dict)
+            else event
+            for event in events
+        ]
+    approvals = shown.get("approvals")
+    if isinstance(approvals, list):
+        # `diff_json` is the exact plan text the approval is bound to; a
+        # reader gets the same masked view as the plan it mirrors.
+        shown["approvals"] = [
+            dict(item, diff_json=redact_for_display(item.get("diff_json")))
+            if isinstance(item, dict)
+            else item
+            for item in approvals
+        ]
+    return shown
+
+
 def propose_plan(
     conn: sqlite3.Connection,
     home: Path,

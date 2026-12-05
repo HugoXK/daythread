@@ -276,6 +276,46 @@ class ServerTest(unittest.TestCase):
         self.assertIn('daythread_webhook_subscriptions{status="paused"} 0', text)
         self.assertIn("daythread_webhook_events_24h 1", text)
 
+    def test_run_preview_redacts_a_secret_in_the_plan(self):
+        # #358 F3: the read surfaces must not render the raw plan an approver
+        # sees; only the stored row execution reads keeps the secret.
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "body": "token {}".format(secret),
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created["state"], "pending_approval")
+        self.assertNotIn(secret, json.dumps(created))
+        status, shown = self.request("GET", "/v1/runs/{}".format(created["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret, json.dumps(shown))
+        self.assertIn(
+            "[REDACTED:aws_access_key]", shown["plan"]["steps"][0]["args"]["body"]
+        )
+        # The recipient stays readable so the approver can judge the action.
+        self.assertEqual(shown["plan"]["steps"][0]["args"]["to"], "nobody@unknown.example")
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        self.assertIn(secret, raw["plan"]["steps"][0]["args"]["body"])
+
 
 
 if __name__ == "__main__":

@@ -483,5 +483,45 @@ class PolicyLintTest(unittest.TestCase):
         self.assertIn("duplicate rule id", err)
 
 
+class RunPreviewRedaction(CliV3Test):
+    """#358 F3: `dt show --json` and `dt approve --json` print the preview."""
+
+    def _pending_run(self):
+        from daythread import runtime
+        from daythread.db import connect, init_db
+
+        conn = connect(Path(self.home) / "daythread.db")
+        try:
+            init_db(conn)
+            run = runtime.propose(
+                conn,
+                Path(self.home),
+                "message.send",
+                {
+                    "to": "nobody@unknown.example",
+                    "subject": "Deck",
+                    "body": "token AKIAIOSFODNN7EXAMPLE",
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return run
+
+    def test_show_json_redacts_a_secret_in_the_body(self):
+        run = self._pending_run()
+        code, out, err = run_cli(["--home", self.home, "--json", "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", out)
+        self.assertIn("[REDACTED:aws_access_key]", out)
+
+    def test_approve_json_redacts_a_secret_in_the_body(self):
+        run = self._pending_run()
+        code, out, err = run_cli(["--home", self.home, "--json", "approve", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", out)
+        self.assertIn("[REDACTED:aws_access_key]", out)
+
+
 if __name__ == "__main__":
     unittest.main()

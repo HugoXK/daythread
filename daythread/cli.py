@@ -4243,7 +4243,7 @@ def _print_run(
     verbose: bool = False,
 ) -> None:
     if as_json:
-        _print_json(run)
+        _print_json(runtime.display_run(run))
         return
     print(
         "run {}  [{}]  tool={}  risk={}  decision={}".format(
@@ -4295,7 +4295,9 @@ def _print_run(
         for step in run.get("steps", []):
             payload = step.get("payload") or {}
             if verbose:
-                detail = json.dumps(payload, ensure_ascii=False)
+                detail = json.dumps(
+                    runtime.redact_for_display(payload), ensure_ascii=False
+                )
             else:
                 detail = payload.get("summary", "") if isinstance(payload, dict) else ""
             print("  [{:>2}] {:<18} {}".format(step["seq"], step["kind"], detail))

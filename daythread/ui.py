@@ -46,9 +46,6 @@ XSS_PAYLOADS = (
     "</script><script>alert(1)</script>",
 )
 
-_SENSITIVE = ("token", "secret", "password", "api_key", "authorization", "cookie")
-
-
 def nonce() -> str:
     """A fresh CSP nonce per response; generation failure must fail the page."""
     return secrets.token_urlsafe(18)
@@ -77,13 +74,6 @@ def _compact(value: Any, limit: int = 120) -> str:
     )
     text = text.replace("\r", " ").replace("\n", " ")
     return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def _redact(value: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        key: "[redacted]" if any(marker in str(key).lower() for marker in _SENSITIVE) else val
-        for key, val in value.items()
-    }
 
 
 def _score(query: str, text: str) -> Optional[int]:
@@ -162,7 +152,7 @@ def approval_diff(run: Dict[str, Any]) -> List[str]:
     steps = (run.get("plan") or {}).get("steps") or []
     lines = []
     for step in steps:
-        args = _redact(step.get("args") or {})
+        args = runtime.redact_for_display(step.get("args") or {})
         detail = ", ".join("{}={}".format(k, _compact(v)) for k, v in sorted(args.items()))
         lines.append("+ {} {}".format(step.get("tool", "tool"), detail).rstrip())
     if not lines:
