@@ -325,6 +325,51 @@ def build_parser() -> argparse.ArgumentParser:
     fact_unpin = fact_sub.add_parser("unpin", help="let a pinned fact decay again")
     fact_unpin.add_argument("id")
 
+    entity_p = sub.add_parser(
+        "entity", help="inspect, merge, and split the entity graph"
+    )
+    entity_sub = entity_p.add_subparsers(dest="entity_cmd", required=True)
+
+    entity_list = entity_sub.add_parser("list", help="list entities")
+    entity_list.add_argument("--type", choices=list(entities.ENTITY_TYPES))
+
+    entity_show = entity_sub.add_parser(
+        "show", help="show one entity with its aliases, merges, and splits"
+    )
+    entity_show.add_argument("entity")
+
+    entity_merge = entity_sub.add_parser("merge", help="merge one entity into another")
+    entity_merge.add_argument("from_entity")
+    entity_merge.add_argument("to_entity")
+    entity_merge.add_argument("--reason", default="")
+    entity_merge.add_argument(
+        "--consent", action="store_true",
+        help="allow merging facts with sensitivity secret/health (needs --reason)",
+    )
+    entity_merge.add_argument(
+        "--dry-run", action="store_true", dest="entity_dry_run",
+        help="print the planned counts and write nothing",
+    )
+
+    entity_split = entity_sub.add_parser("split", help="reverse one recorded merge")
+    entity_split.add_argument("merge_id")
+    entity_split.add_argument(
+        "--dry-run", action="store_true", dest="entity_dry_run",
+        help="print what a split would restore and write nothing",
+    )
+
+    entity_alias = entity_sub.add_parser("alias", help="add or remove an alias spelling")
+    entity_alias_sub = entity_alias.add_subparsers(dest="entity_alias_cmd", required=True)
+    alias_add = entity_alias_sub.add_parser("add", help="bind a spelling to an entity")
+    alias_add.add_argument("alias")
+    alias_add.add_argument("entity")
+    alias_add.add_argument("--source", default="user")
+    alias_add.add_argument(
+        "--confidence", type=float, default=entities.DEFAULT_ALIAS_CONFIDENCE
+    )
+    alias_rm = entity_alias_sub.add_parser("rm", help="remove a spelling")
+    alias_rm.add_argument("alias")
+
     fact_archive = fact_sub.add_parser("archive", help="move a fact to the archive tier")
     fact_archive.add_argument("id")
     fact_archive.add_argument("--reason", default="")
@@ -1076,6 +1121,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _demo(conn, home, args)
     elif cmd == "fact":
         _fact(args, conn)
+    elif cmd == "entity":
+        _entity(args, conn)
     elif cmd == "task":
         _task(args, conn, home)
     elif cmd == "brief":
@@ -1334,6 +1381,111 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _serve(args, home, db_path)
     else:
         raise ValueError("unknown command: {}".format(cmd))
+
+
+def _actor() -> str:
+    """Who a graph mutation is recorded as; the OS user unless overridden."""
+    return os.environ.get("DAYTHREAD_ACTOR") or getpass.getuser() or "user"
+
+
+def _entity(args: argparse.Namespace, conn) -> None:
+    if args.entity_cmd == "list":
+        sql, params = "SELECT * FROM entities", ()
+        if args.type:
+            sql += " WHERE type = ?"
+            params = (args.type,)
+        rows = [
+            dict(row)
+            for row in conn.execute(sql + " ORDER BY type, canonical_name, id", params)
+        ]
+        if args.as_json:
+            _print_json(rows)
+        else:
+            for row in rows:
+                husk = " -> {}".format(row["merged_into"]) if row["merged_into"] else ""
+                print("{id}  {type:<8} {name}{husk}".format(
+                    id=row["id"][:12], type=row["type"],
+                    name=row["canonical_name"], husk=husk))
+    elif args.entity_cmd == "show":
+        entity = entities._entity_ref(conn, args.entity, allow_merged=True)
+        payload = {
+            "entity": entity,
+            "aliases": entities.list_aliases(conn, entity["id"]),
+            "history": entities.history(conn, entity["id"]),
+        }
+        if args.as_json:
+            _print_json(payload)
+        else:
+            print("{}  {:<8} {}{}".format(
+                entity["id"][:12], entity["type"], entity["canonical_name"],
+                "  -> {}".format(entity["merged_into"]) if entity["merged_into"] else ""))
+            for alias in payload["aliases"]:
+                print("  alias {!r} (source={}, confidence={})".format(
+                    alias["alias"], alias["source"], alias["confidence"]))
+            for record in payload["history"]:
+                line = "  merge {} {} -> {} by {} on {}: facts={} aliases={}".format(
+                    record["id"][:12], record["from_entity"][:12],
+                    record["to_entity"][:12], record["actor"], record["merged_at"],
+                    record["facts_moved"], record["aliases_moved"])
+                if record["split"]:
+                    line += "  split on {}".format(record["split"]["split_at"])
+                print(line)
+    elif args.entity_cmd == "merge":
+        result = entities.merge(
+            conn, args.from_entity, args.to_entity,
+            actor=_actor(), reason=args.reason, consent=args.consent,
+            dry_run=args.entity_dry_run,
+        )
+        if args.as_json:
+            _print_json(result)
+        elif result.get("dry_run"):
+            print("would merge {} into {}: facts={} aliases={} install={}".format(
+                result["from_entity"][:12], result["to_entity"][:12],
+                result["facts"], result["aliases"], result["alias_installed"]))
+        else:
+            print("merged {} into {}: {} fact(s), {} alias(es), spelling {}  [{}]".format(
+                result["from_entity"][:12], result["to_entity"][:12],
+                len(result["facts_moved"]), len(result["aliases_moved"]),
+                result["alias_installed"] or "kept", result["id"][:12]))
+    elif args.entity_cmd == "split":
+        result = entities.split(
+            conn, args.merge_id, actor=_actor(), dry_run=args.entity_dry_run
+        )
+        if args.as_json:
+            _print_json(result)
+        elif result.get("dry_run"):
+            print("would split {}: restore {} fact(s) {} alias(es), keep {} / {}".format(
+                result["merge_id"][:12], len(result["restored_facts"]),
+                len(result["restored_aliases"]), len(result["kept_facts"]),
+                len(result["kept_aliases"])))
+        else:
+            print("split {}: restored {} fact(s) {} alias(es); kept {} fact(s) {} alias(es)".format(
+                result["merge_id"][:12], len(result["restored_facts"]),
+                len(result["restored_aliases"]), len(result["kept_facts"]),
+                len(result["kept_aliases"])))
+    elif args.entity_cmd == "alias":
+        if args.entity_alias_cmd == "add":
+            row = entities.add_alias(
+                conn, entities._entity_ref(conn, args.entity)["id"], args.alias,
+                source=args.source, confidence=args.confidence,
+            )
+            if args.as_json:
+                _print_json(row)
+            else:
+                print("alias {!r} -> {}".format(row["alias"], row["entity_id"][:12]))
+        else:
+            normalized = entities.normalize_alias(args.alias)
+            row = conn.execute(
+                "SELECT * FROM entity_aliases WHERE alias = ?", (normalized,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown alias {!r}".format(normalized))
+            conn.execute("DELETE FROM entity_aliases WHERE alias = ?", (normalized,))
+            conn.commit()
+            if args.as_json:
+                _print_json({"alias": normalized, "removed": True})
+            else:
+                print("removed alias {!r}".format(normalized))
 
 
 def _fact(args: argparse.Namespace, conn) -> None:

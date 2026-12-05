@@ -22,6 +22,12 @@ TABLES = (
     # and the alias/merge foreign keys resolve (#69 slice B).
     "entities",
     "entity_merges",
+    # The merge move log and the split record are provenance: a restore that
+    # dropped them would keep the redirect but lose the only exact reversal
+    # (#306). They sit directly after their parent so the restore order keeps
+    # every payload self-consistent.
+    "entity_merge_moves",
+    "entity_merge_splits",
     "entity_aliases",
     "facts",
     "fact_history",
@@ -208,6 +214,21 @@ def restore_payload(
         report.setdefault("deleted", {})
         report.setdefault("skipped", [])
     counts: Dict[str, int] = {}
+    # A payload is one consistent state, and ``entities.merged_into`` points at
+    # another row of the same payload: a merged pair whose source row comes
+    # first would trip the immediate check. The whole restore runs in one
+    # explicit transaction with the checks deferred to its COMMIT, so every
+    # constraint is still enforced while the write order stops mattering (v29
+    # merge log, #306). The deferral needs an open transaction to attach to --
+    # Python's legacy autocommit would commit (and drop it) on the first PRAGMA
+    # the row writers run -- hence the explicit BEGIN, the same shape
+    # ``migrations.migrate`` uses for its DDL.
+    foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+    previous_isolation = conn.isolation_level
+    conn.isolation_level = None
+    conn.execute("BEGIN")
+    if foreign_keys:
+        conn.execute("PRAGMA defer_foreign_keys = ON")
     statement = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
     for table in TABLES:
         rows = tables.get(table, [])
@@ -233,7 +254,8 @@ def restore_payload(
     # The backfill keys any ``entities`` row that is still NULL -- the rows this
     # restore wrote and any an earlier restore left behind -- so it is idempotent.
     _backfill_entity_name_keys(conn)
-    conn.commit()
+    conn.execute("COMMIT")
+    conn.isolation_level = previous_isolation
     obs.audit(conn, "backup.restored", actor="user", target=data.get("created_at"), detail=counts)
     return counts
 

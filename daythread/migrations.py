@@ -1867,6 +1867,40 @@ def _migrate_v28(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v29(conn: sqlite3.Connection) -> None:
+    # Entity merge/split slice C (#69, #306). ``entity_merges`` records the pair
+    # and the actor; these two tables record what the merge actually moved, so a
+    # split reverses rows instead of inferring them. Without the move log an
+    # alias the target already owned is indistinguishable from one the merge
+    # brought over, and a split could only guess. ``entity_merge_splits`` is also
+    # the double-split guard: its primary key makes a second split of one merge
+    # impossible.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS entity_merge_moves (
+            merge_id    TEXT NOT NULL REFERENCES entity_merges(id),
+            kind        TEXT NOT NULL,
+            row_id      TEXT NOT NULL,
+            from_entity TEXT NOT NULL,
+            to_entity   TEXT NOT NULL,
+            PRIMARY KEY (merge_id, kind, row_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entity_merge_moves_merge
+            ON entity_merge_moves(merge_id);
+        CREATE TABLE IF NOT EXISTS entity_merge_splits (
+            merge_id         TEXT PRIMARY KEY REFERENCES entity_merges(id),
+            split_at         TEXT NOT NULL,
+            actor            TEXT NOT NULL,
+            restored_facts   INTEGER NOT NULL,
+            restored_aliases INTEGER NOT NULL,
+            kept_facts       INTEGER NOT NULL,
+            kept_aliases     INTEGER NOT NULL
+        );
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -1905,6 +1939,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(26, "measured vs estimated cost ledger rows", _migrate_v26),
     Migration(27, "not_replayable marker on runs", _migrate_v27),
     Migration(28, "redacted replay recordings", _migrate_v28),
+    Migration(29, "entity merge move log and split records", _migrate_v29),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

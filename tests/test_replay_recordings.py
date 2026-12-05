@@ -37,7 +37,7 @@ class MigrationTest(Base):
             ).fetchone() is not None
 
         self.assertTrue(exists())
-        self.assertEqual(migrations.current_version(self.conn), 28)
+        self.assertEqual(migrations.current_version(self.conn), 29)
         columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(run_recordings)")}
         self.assertEqual(
             columns,
@@ -51,13 +51,17 @@ class MigrationTest(Base):
             ).fetchone()
         )
 
-        # Roll back to the v27 shape and let the engine upgrade it.
+        # Roll back to the v27 shape and let the engine upgrade it. Every later
+        # migration goes with it: the registry must be contiguous, so leaving
+        # v29's row behind reads as drift, not as a v27 database.
         self.conn.execute("DROP TABLE run_recordings")
-        self.conn.execute("DELETE FROM schema_migrations WHERE version = 28")
+        self.conn.execute("DELETE FROM schema_migrations WHERE version >= 28")
+        self.conn.execute("DROP TABLE IF EXISTS entity_merge_moves")
+        self.conn.execute("DROP TABLE IF EXISTS entity_merge_splits")
         self.conn.execute("UPDATE meta SET value = '27' WHERE key = 'schema_version'")
         self.conn.commit()
         self.assertFalse(exists())
-        self.assertEqual(migrations.migrate(self.conn), 28)
+        self.assertEqual(migrations.migrate(self.conn), 29)
         self.assertTrue(exists())
         self.assertEqual(self.count(), 0)
 

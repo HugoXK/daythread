@@ -9,14 +9,13 @@ be indistinguishable from one the merge brought over.
 
 import io
 import json
-import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import backup, entities, ledger, memory, migrations
+from daythread import backup, entities, memory, migrations
 from daythread.cli import main
 from daythread.db import connect, init_db
 
@@ -91,7 +90,9 @@ class MergeTest(MergeTestBase):
         # Both aliases are move-logged; the redirect is what lookups follow.
         kinds = sorted(row["kind"] for row in self.conn.execute(
             "SELECT kind FROM entity_merge_moves"))
-        self.assertEqual(kinds, ["alias_moved", "fact", "fact"])
+        # "Maya Chen" had no alias row (create_entity installs none), so the
+        # merge installs that spelling and logs it next to the moved alias.
+        self.assertEqual(kinds, ["alias_installed", "alias_moved", "fact", "fact"])
         # One merge row, reversible, with the actor and reason.
         row = self.conn.execute("SELECT * FROM entity_merges WHERE id = ?", (result["id"],)).fetchone()
         self.assertEqual((row["from_entity"], row["to_entity"], row["actor"], row["reason"], row["reversible"]),
@@ -259,7 +260,10 @@ class SplitTest(MergeTestBase):
 
         self.assertEqual(memory.get_fact(self.conn, moved["id"])["entity_id"], source["id"])
         self.assertEqual(memory.get_fact(self.conn, newer["id"])["entity_id"], target["id"])
+        # The later fact was never in the move log; it stays on the target and
+        # the split names it, so the report is explicit about what it left.
         self.assertIn(newer["id"], result["kept_facts"])
+        self.assertNotIn(newer["id"], result["restored_facts"])
         self.assertEqual(result["restored_facts"], [moved["id"]])
         self.assertIsNone(entities.get_entity(self.conn, source["id"])["merged_into"])
         self.assertEqual(self.scalar(
@@ -270,8 +274,11 @@ class SplitTest(MergeTestBase):
         self.assertEqual(record["kept_facts"], 1)
         self.assertIsNotNone(self.conn.execute(
             "SELECT * FROM audit WHERE action = 'entity.split'").fetchone())
-        # The installed spelling is gone again: the old name is a fresh entity now.
-        self.assertIsNone(entities.resolve_alias(self.conn, "Maya C.") and None)
+        # The spelling the merge installed is gone again; the source entity that
+        # owns the name is what resolves it now, and only through its own id.
+        self.assertIsNone(entities.resolve_alias(self.conn, "Maya Chen"))
+        self.assertEqual(entities.get_entity(self.conn, source["id"])["canonical_name"],
+                         "Maya Chen")
 
     def test_split_twice_is_refused(self):
         source = self.entity("Maya Chen")
@@ -312,6 +319,33 @@ class SplitTest(MergeTestBase):
         self.assertIn("move log", str(caught.exception).lower())
 
 
+class ConcurrentWriterTest(MergeTestBase):
+    """A second connection stands in for the writer the merge races with."""
+
+    def test_writes_before_and_after_the_merge_land_on_the_target(self):
+        source = self.entity("Maya Chen")
+        target = self.entity("Maya C.")
+        other = connect(self.home / "db.sqlite")
+        self.addCleanup(other.close)
+
+        # Written and committed before the merge: the merge repoints it.
+        early = memory.add_fact(other, "person", "Maya Chen", "role", "designer")
+        self.assertEqual(early["entity_id"], source["id"])
+
+        entities.merge(self.conn, source["id"], target["id"], actor="dev1")
+        self.assertEqual(memory.get_fact(self.conn, early["id"])["entity_id"], target["id"])
+
+        # Written after the merge: the installed spelling alias resolves it to
+        # the target instead of creating a second entity for the old name.
+        late = memory.add_fact(other, "person", "Maya Chen", "city", "berlin")
+        self.assertEqual(late["entity_id"], target["id"])
+        self.assertEqual(late["resolved_by"], "alias")
+        self.assertEqual(
+            self.scalar("SELECT COUNT(*) FROM entities WHERE name_key = 'maya chen'"), 1)
+        self.assertIsNone(
+            self.conn.execute("SELECT 1 FROM facts WHERE entity_id IS NULL").fetchone())
+
+
 class DryRunTest(MergeTestBase):
     def test_dry_run_writes_nothing(self):
         source = self.entity("Maya Chen")
@@ -338,7 +372,7 @@ class DryRunTest(MergeTestBase):
         plan = entities.split(self.conn, merge["id"], actor="dev1", dry_run=True)
 
         self.assertTrue(plan["dry_run"])
-        self.assertEqual(plan["restored_facts"], 1)
+        self.assertEqual(len(plan["restored_facts"]), 1)
         self.assertEqual(self.counts(), before)
 
 
