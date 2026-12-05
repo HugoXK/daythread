@@ -1,9 +1,11 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from daythread import crypto, models
+from daythread import controls, crypto, models
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import BudgetExceededError, ProviderError, ValidationError
 
@@ -156,6 +158,70 @@ class ModelsTest(unittest.TestCase):
         data = models.list_models(self.conn)
         self.assertEqual(data["config"]["provider"], "local.echo")
         self.assertIn("local.echo", data["providers"])
+
+
+class CountingRemoteProvider:
+    name = "test.remote"
+    local = False
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, model, messages, temperature, max_tokens):
+        self.calls += 1
+        return models.ModelResponse("remote", self.name, model)
+
+
+class SafeModeEgressTest(unittest.TestCase):
+    """#358: safe mode is forced at the decision point.
+
+    `enter_safe_mode` writes `model.egress=local_only`, but the review at
+    `850a7f3` showed that a stored `model.egress=allow` made `config()` return
+    `allow` and a remote provider was called once.  These tests count provider
+    calls, so the assertion is "zero outbound calls", not just a message.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        set_setting(self.conn, "model.provider", "test.remote")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _gateway(self):
+        provider = CountingRemoteProvider()
+        return models.ModelGateway(self.conn, {"test.remote": provider}), provider
+
+    def test_stored_egress_allow_cannot_widen_safe_mode(self):
+        set_setting(self.conn, "model.egress", "allow")
+        controls.enter_safe_mode(self.conn)
+        # The transition writes local_only, but a later write must not win.
+        set_setting(self.conn, "model.egress", "allow")
+        gateway, provider = self._gateway()
+        self.assertEqual(gateway.config()["egress"], "local_only")
+        with self.assertRaises(ProviderError) as caught:
+            gateway.chat([{"role": "user", "content": "x"}], use_cache=False)
+        self.assertEqual(provider.calls, 0)
+        self.assertIn("egress policy local_only", str(caught.exception))
+        self.assertIn("test.remote", str(caught.exception))
+
+    def test_unreadable_safe_mode_flag_fails_closed(self):
+        real_get_setting = controls.get_setting
+
+        def flaky_get_setting(conn, key, default=None):
+            if key == controls.SAFE_MODE_SETTING:
+                raise sqlite3.OperationalError("database is locked")
+            return real_get_setting(conn, key, default)
+
+        gateway, provider = self._gateway()
+        with mock.patch.object(controls, "get_setting", side_effect=flaky_get_setting):
+            self.assertEqual(gateway.config()["egress"], "local_only")
+            with self.assertRaises(ProviderError):
+                gateway.chat([{"role": "user", "content": "x"}], use_cache=False)
+        self.assertEqual(provider.calls, 0)
 
 
 if __name__ == "__main__":

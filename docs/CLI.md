@@ -838,10 +838,16 @@ once; the cleared row is kept for the audit record.
 
 **Safe mode** is local-only: it forces `model.egress=local_only` and refuses
 connector calls, MCP calls, webhook ingest, and sync push/pull before any
-lookup, so a tool or connector cannot talk its way past it. Entering records the
-previous egress value and leaving restores it; `off` requires `--yes` because
-it re-opens the network boundary. Both transitions are audited and the state is
-visible in `/v1/health`, `/metrics`, and the UI banner.
+lookup, so a tool or connector cannot talk its way past it. It also exposes
+only read-only tools: every `write`, `external`, or `destructive` step is
+refused with `PolicyDeniedError` before it runs, so `note.write`, `task.create`
+and `memory.remember` cannot leave local state behind. The gateway forces
+`local_only` at `config()` time even if `model.egress=allow` was stored later,
+and an unreadable controls store fails closed to `local_only`; a stored setting
+can never widen the mode. Entering records the previous egress value and leaving
+restores it; `off` requires `--yes` because it re-opens the network boundary.
+Both transitions are audited and the state is visible in `/v1/health`,
+`/metrics`, and the UI banner.
 
 ## Policy documents
 

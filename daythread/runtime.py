@@ -43,6 +43,7 @@ from .errors import (
     BudgetExceededError,
     FencingRejectedError,
     LeaseLostError,
+    PolicyDeniedError,
     RunConflictError,
     UncertainOutcomeError,
     ValidationError,
@@ -703,11 +704,30 @@ def _dlp_gate(
 def _control_denial(
     conn: sqlite3.Connection, spec: Any, step: Dict[str, Any]
 ) -> Optional[str]:
-    """The kill-switch/safe-mode denial for an external step, if one applies.
+    """The safe-mode/kill-switch denial for a step, if one applies.
 
-    A controls read that faults denies: the gate cannot prove the switch is
-    open, so it must not let the step through as if it were.
+    Safe mode is read-only: every step whose declared risk is not ``read`` is
+    refused with a named :class:`PolicyDeniedError` before the run row exists,
+    so a write cannot create its side effect and then be reported as a deny.
+    The freeze check below stays external-only; a read-only plan keeps running
+    during an external freeze.
+
+    ``controls._safe_mode_state`` is used instead of the public
+    ``safe_mode_enabled`` because the latter reports an unreadable flag as
+    "on", while the gate must keep the "controls unreadable" reason distinct
+    (and still fail closed).  A controls read that faults denies: the gate
+    cannot prove the switch is open, so it must not let the step through.
     """
+    try:
+        safe_mode = controls._safe_mode_state(conn)
+    except (controls.ControlStateUnavailable, sqlite3.Error) as exc:
+        return "controls unreadable: {}".format(exc)
+    if safe_mode and spec.risk != "read":
+        raise PolicyDeniedError(
+            "safe mode: local-only allows read-only tools only; {} (risk {}) is denied".format(
+                spec.name, spec.risk
+            )
+        )
     if step.get("tool") not in CONTROL_SCOPED_TOOLS and spec.risk not in (
         "external",
         "destructive",
@@ -1358,18 +1378,28 @@ def reject(conn: sqlite3.Connection, run_id: str, approver: str = "user") -> Dic
 
 
 def _freeze_denial(conn: sqlite3.Connection, step: Dict[str, Any]) -> Optional[str]:
-    """The between-steps kill-switch check for one planned step (#357).
+    """The between-steps safe-mode/kill-switch check for one planned step (#357).
 
-    Only an external step is stopped by an ``external`` freeze or safe mode; a
-    read-only plan keeps running, because flipping the switch must not turn a
-    half-done local run into a failure it cannot resume. A missing controls
-    table (older schema) is "not frozen"; any other read fault is a freeze, so
-    this returns the denial instead of ``None``.
+    Safe mode is read-only, so it stops every non-read step, including a write
+    planned before the mode was entered.  An ``external`` freeze still stops
+    only an external step; a read-only plan keeps running, because flipping the
+    switch must not turn a half-done local run into a failure it cannot resume.
+    A missing controls table (older schema) is "not frozen"; any other read
+    fault is a freeze, so this returns the denial instead of ``None``.
     """
     try:
         spec = get_tool(step["tool"])
     except Exception:  # noqa: BLE001 - an unknown tool is refused by the gate
         return None
+    if spec.risk != "read":
+        try:
+            safe_mode = controls._safe_mode_state(conn)
+        except (controls.ControlStateUnavailable, sqlite3.Error) as exc:
+            return "controls unreadable: {}".format(exc)
+        if safe_mode:
+            return "safe mode: local-only allows read-only tools only ({} is {})".format(
+                spec.name, spec.risk
+            )
     external = spec.capability in ("message.send", "connector.call", "mcp.call") or spec.risk in (
         "external",
         "destructive",

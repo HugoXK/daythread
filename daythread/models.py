@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 from uuid import uuid4
 
-from . import __version__, crypto, net, obs
+from . import __version__, controls, crypto, net, obs
 from .db import canonical, get_setting, json_load, utc_now
 from .errors import BudgetExceededError, ProviderError, ValidationError
 
@@ -214,6 +214,13 @@ class ModelGateway:
             self.providers.update(providers)
 
     def config(self) -> Dict[str, Any]:
+        # Safe mode is local-only at the decision point, not just at the moment
+        # it was entered: a later `model.egress=allow` cannot widen it.  An
+        # unreadable safe-mode flag reads as on (controls fail closed), so a
+        # locked or corrupt settings table forces local_only as well.
+        egress = _setting(self.conn, "model.egress")
+        if controls.safe_mode_enabled(self.conn):
+            egress = "local_only"
         return {
             "provider": _setting(self.conn, "model.provider"),
             "model": _setting(self.conn, "model.model"),
@@ -228,7 +235,7 @@ class ModelGateway:
             "timeout_seconds": float(_setting(self.conn, "model.timeout_seconds")),
             "retry_attempts": int(_setting(self.conn, "model.retry_attempts")),
             "retry_backoff": float(_setting(self.conn, "model.retry_backoff")),
-            "egress": _setting(self.conn, "model.egress"),
+            "egress": egress,
         }
 
     def chat(
