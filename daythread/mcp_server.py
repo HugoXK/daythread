@@ -329,11 +329,18 @@ def _set_webhook_status(conn, arguments: Dict[str, Any], status: str) -> Any:
 
 def _call(conn, home: Path, name: str, arguments: Dict[str, Any]) -> Any:
     if name == "daythread.today":
-        return (
+        summary = (
             brief.evening_brief(conn)
             if arguments.get("evening")
             else brief.morning_brief(conn)
         )
+        # A brief carries the pending run rows; an MCP client is a reader, so
+        # it gets the same display copy as the UI and the API.
+        summary["pending_approvals"] = [
+            runtime.display_run(item)
+            for item in summary.get("pending_approvals") or []
+        ]
+        return summary
     if name == "daythread.memory_search":
         query = str(arguments.get("q", "")).strip()
         facts = memory.search_facts(
@@ -367,7 +374,7 @@ def _call(conn, home: Path, name: str, arguments: Dict[str, Any]) -> Any:
         ).fetchall()
         return [dict(row) for row in rows]
     if name == "daythread.approvals":
-        return runtime.pending_runs(conn)
+        return [runtime.display_run(item) for item in runtime.pending_runs(conn)]
     if name == "daythread.connectors":
         return connectors.list_connectors(conn)
     if name == "daythread.webhooks":

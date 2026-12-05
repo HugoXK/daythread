@@ -46,9 +46,6 @@ XSS_PAYLOADS = (
     "</script><script>alert(1)</script>",
 )
 
-_SENSITIVE = ("token", "secret", "password", "api_key", "authorization", "cookie")
-
-
 def nonce() -> str:
     """A fresh CSP nonce per response; generation failure must fail the page."""
     return secrets.token_urlsafe(18)
@@ -77,13 +74,6 @@ def _compact(value: Any, limit: int = 120) -> str:
     )
     text = text.replace("\r", " ").replace("\n", " ")
     return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def _redact(value: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        key: "[redacted]" if any(marker in str(key).lower() for marker in _SENSITIVE) else val
-        for key, val in value.items()
-    }
 
 
 def _score(query: str, text: str) -> Optional[int]:
@@ -162,7 +152,7 @@ def approval_diff(run: Dict[str, Any]) -> List[str]:
     steps = (run.get("plan") or {}).get("steps") or []
     lines = []
     for step in steps:
-        args = _redact(step.get("args") or {})
+        args = runtime.redact_for_display(step.get("args") or {})
         detail = ", ".join("{}={}".format(k, _compact(v)) for k, v in sorted(args.items()))
         lines.append("+ {} {}".format(step.get("tool", "tool"), detail).rstrip())
     if not lines:
@@ -210,7 +200,11 @@ def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, 
     if len(actions) < limit:
         for run in data.get("pending_approvals") or []:
             actions.append(
-                {"label": "approve · {}".format(run.get("intent", run.get("tool", "")))}
+                {
+                    "label": "approve · {}".format(
+                        runtime.redact_for_display(run.get("intent", run.get("tool", "")))
+                    )
+                }
             )
     return actions[:limit]
 
@@ -522,7 +516,12 @@ def today_page(
         '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul>'.format(
             "".join(
                 '<li class="card" data-approval>{} · <a href="/ui/approvals">{}</a></li>'.format(
-                    esc(run.get("risk", "risk")), esc(run.get("intent", run.get("tool", "run")))
+                    esc(run.get("risk", "risk")),
+                    esc(
+                        runtime.redact_for_display(
+                            run.get("intent", run.get("tool", "run"))
+                        )
+                    ),
                 )
                 for run in view["approvals"]
             )
@@ -956,7 +955,12 @@ def commitments_page(
 def approvals_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
-    runs = [runtime.get_run(conn, item["id"]) for item in runtime.pending_runs(conn)]
+    # The page is the approver's read surface: build every row from the
+    # display copy so the stored intent and plan text are redacted too.
+    runs = [
+        runtime.display_run(runtime.get_run(conn, item["id"]))
+        for item in runtime.pending_runs(conn)
+    ]
     rows = []
     for position, run in enumerate(runs):
         diff = "\n".join(approval_diff(run))

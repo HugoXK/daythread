@@ -37,6 +37,18 @@ def _run(row: sqlite3.Row) -> Dict[str, Any]:
     return item
 
 
+def _display_runs(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The brief carries run rows, so a reader gets the display copy.
+
+    `runtime.display_run` returns copies and leaves SQLite untouched, so
+    execution still reads the raw row. Imported lazily so `brief` stays
+    importable without pulling the executor in at module load.
+    """
+    from . import runtime
+
+    return [runtime.display_run(item) for item in runs]
+
+
 def _facts(conn: sqlite3.Connection, sql: str, params: tuple) -> List[Dict[str, Any]]:
     return [_fact(row) for row in conn.execute(sql, params).fetchall()]
 
@@ -90,7 +102,7 @@ def morning_brief(
         "commitments": commitments,
         "messages": messages,
         "candidates": candidates,
-        "pending_approvals": pending,
+        "pending_approvals": _display_runs(pending),
     }
 
 
@@ -142,7 +154,7 @@ def evening_brief(
         "completed_today": done_today,
         "messages": messages,
         "candidates": candidates,
-        "pending_approvals": pending,
+        "pending_approvals": _display_runs(pending),
         "recent_facts": recent,
     }
 

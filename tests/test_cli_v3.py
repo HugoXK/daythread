@@ -483,5 +483,87 @@ class PolicyLintTest(unittest.TestCase):
         self.assertIn("duplicate rule id", err)
 
 
+class RunPreviewRedaction(CliV3Test):
+    """#358 F3: `dt show --json` and `dt approve --json` print the preview."""
+
+    def _pending_run_args(self, args):
+        from daythread import runtime
+        from daythread.db import connect, init_db
+
+        conn = connect(Path(self.home) / "daythread.db")
+        try:
+            init_db(conn)
+            run = runtime.propose(conn, Path(self.home), "message.send", args)
+            conn.commit()
+        finally:
+            conn.close()
+        return run
+
+    def _pending_run(self):
+        return self._pending_run_args(
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": "token AKIAIOSFODNN7EXAMPLE",
+            }
+        )
+
+    def test_show_json_redacts_a_secret_in_the_body(self):
+        run = self._pending_run()
+        code, out, err = run_cli(["--home", self.home, "--json", "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", out)
+        self.assertIn("[REDACTED:aws_access_key]", out)
+
+    def test_approve_json_redacts_a_secret_in_the_body(self):
+        run = self._pending_run()
+        code, out, err = run_cli(["--home", self.home, "--json", "approve", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", out)
+        self.assertIn("[REDACTED:aws_access_key]", out)
+
+    def test_show_redacts_a_key_named_secret_in_the_intent(self):
+        # Reviewer 1 at 280591f: the human `dt show` printed the raw intent,
+        # so a key-named credential survived the path `--json` masks.
+        credential = "hunter2-not-a-pattern"
+        run = self._pending_run_args(
+            {"to": "nobody@unknown.example", "subject": "Deck", "password": credential}
+        )
+        code, out, err = run_cli(["--home", self.home, "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(credential, out)
+        self.assertIn("password=[redacted]", out)
+
+    def test_runs_redacts_a_key_named_secret(self):
+        # Lead at c04de7b: `dt runs` printed the raw intent and `--json`
+        # printed the raw row; both are read surfaces for the same row.
+        credential = "hunter2-not-a-pattern"
+        self._pending_run_args(
+            {"to": "nobody@unknown.example", "subject": "Deck", "password": credential}
+        )
+        for argv in (["--home", self.home, "runs"], ["--home", self.home, "--json", "runs"]):
+            code, out, err = run_cli(argv)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn(credential, out)
+        code, out, err = run_cli(["--home", self.home, "runs"])
+        self.assertIn("password=[redacted]", out)
+
+    def test_show_redacts_a_credential_inside_a_json_string_argument(self):
+        # Review Lead at 280591f: the stored DLP preview carries the arguments
+        # with escaped quotes (`\"password\": \"...\"`), which the read-time
+        # text rules did not match, so `dt show` printed it twice.
+        credential = "hunter3-not-a-pattern"
+        run = self._pending_run_args(
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "note": json.dumps({"password": credential}),
+            }
+        )
+        code, out, err = run_cli(["--home", self.home, "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(credential, out)
+
+
 if __name__ == "__main__":
     unittest.main()

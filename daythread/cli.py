@@ -1210,6 +1210,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _print_run(run, args.as_json)
     elif cmd == "runs":
         runs = runtime.stale_runs(conn) if args.stale else runtime.list_runs(conn, limit=args.limit)
+        runs = [runtime.display_run(item) for item in runs]
         if args.as_json:
             _print_json(runs)
         else:
@@ -4242,9 +4243,13 @@ def _print_run(
     steps: bool = False,
     verbose: bool = False,
 ) -> None:
+    # Every shape this renders comes from the display copy: the human path
+    # printed the raw intent and the stored summary, which `--json` masks.
+    shown = runtime.display_run(run)
     if as_json:
-        _print_json(run)
+        _print_json(shown)
         return
+    run = shown
     print(
         "run {}  [{}]  tool={}  risk={}  decision={}".format(
             run["id"][:8], run["state"], run["tool"], run["risk"], run["decision"]
@@ -4281,7 +4286,7 @@ def _print_run(
         if done:
             print("  checkpoint: {}".format(", ".join(done)))
     if run.get("error"):
-        print("  error: {}".format(run["error"]))
+        print("  error: {}".format(runtime.redact_for_display(run["error"])))
     if run["state"] == "pending_approval":
         print("  next:   dt approve {}".format(run["id"]))
     elif run["state"] == "failed":
@@ -4295,7 +4300,9 @@ def _print_run(
         for step in run.get("steps", []):
             payload = step.get("payload") or {}
             if verbose:
-                detail = json.dumps(payload, ensure_ascii=False)
+                detail = json.dumps(
+                    runtime.redact_for_display(payload), ensure_ascii=False
+                )
             else:
                 detail = payload.get("summary", "") if isinstance(payload, dict) else ""
             print("  [{:>2}] {:<18} {}".format(step["seq"], step["kind"], detail))

@@ -276,6 +276,225 @@ class ServerTest(unittest.TestCase):
         self.assertIn('daythread_webhook_subscriptions{status="paused"} 0', text)
         self.assertIn("daythread_webhook_events_24h 1", text)
 
+    def test_run_preview_redacts_a_secret_in_the_plan(self):
+        # #358 F3: the read surfaces must not render the raw plan an approver
+        # sees; only the stored row execution reads keeps the secret.
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "body": "token {}".format(secret),
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created["state"], "pending_approval")
+        self.assertNotIn(secret, json.dumps(created))
+        status, shown = self.request("GET", "/v1/runs/{}".format(created["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret, json.dumps(shown))
+        self.assertIn(
+            "[REDACTED:aws_access_key]", shown["plan"]["steps"][0]["args"]["body"]
+        )
+        # The recipient stays readable so the approver can judge the action.
+        self.assertEqual(shown["plan"]["steps"][0]["args"]["to"], "nobody@unknown.example")
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        self.assertIn(secret, raw["plan"]["steps"][0]["args"]["body"])
+
+    def test_key_named_secret_in_the_approval_binding_is_redacted_on_read(self):
+        # Reviewer repro at d1de25c: `diff_json` is a JSON string, so handing
+        # it to the text redactor skipped the key-name rule and a credential
+        # such as `password` survived even though the plan masked it.
+        credential = "hunter2-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "password": credential,
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created["state"], "pending_approval")
+        self.assertEqual(
+            created["plan"]["steps"][0]["args"]["password"], "[redacted]"
+        )
+        self.assertNotIn(credential, created["approvals"][0]["diff_json"])
+        self.assertIn("[redacted]", created["approvals"][0]["diff_json"])
+        status, shown = self.request("GET", "/v1/runs/{}".format(created["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(credential, json.dumps(shown))
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        # The binding text execution compares against stays raw.
+        self.assertIn(credential, raw["approvals"][0]["diff_json"])
+
+    def test_run_list_redacts_a_key_named_secret_in_the_plan(self):
+        # Reviewer 1 at 280591f: `list_runs` keeps `plan` as the stored JSON
+        # string and `display_run` only redacted a dict plan, so the list
+        # endpoint returned `"password":"hunter2-not-a-pattern"` verbatim.
+        credential = "hunter2-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "password": credential,
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        status, listed = self.request("GET", "/v1/runs")
+        self.assertEqual(status, 200)
+        self.assertNotIn(credential, json.dumps(listed))
+        row = next(item for item in listed if item["id"] == created["id"])
+        self.assertIsInstance(row["plan"], str)
+        self.assertIn("[redacted]", row["plan"])
+
+    def test_escaped_json_credential_in_a_step_argument_is_redacted(self):
+        # Review Lead at 280591f: the stored DLP preview carries the arguments
+        # as an escaped JSON string (`\"password\": \"...\"`), which the
+        # read-time text rules did not match, so the preview leaked it on
+        # create and on read.
+        credential = "hunter3-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "note": json.dumps({"password": credential}),
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertNotIn(credential, json.dumps(created))
+        status, shown = self.request("GET", "/v1/runs/{}".format(created["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(credential, json.dumps(shown))
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        self.assertIn(credential, json.dumps(raw["steps"]))
+        self.assertEqual(
+            raw["plan"]["steps"][0]["args"]["note"],
+            json.dumps({"password": credential}),
+        )
+
+    def test_explicit_intent_free_text_redacts_key_named_values(self):
+        # Review Lead minor 2/3 at 280591f: free text only masked the exact
+        # `key=value` spelling, so `client_secret=` and `password: value`
+        # survived a caller-supplied intent.
+        credential = "hunter5-not-a-pattern"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {"to": "nobody@unknown.example", "subject": "Deck"},
+                    }
+                ],
+                "intent": "send with client_secret=cs-9f8e7d and password: {}".format(
+                    credential
+                ),
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertNotIn(credential, created["intent"])
+        self.assertNotIn("cs-9f8e7d", created["intent"])
+        self.assertIn("client_secret=[redacted]", created["intent"])
+        self.assertIn("password: [redacted]", created["intent"])
+
+
+    def test_today_endpoint_redacts_the_pending_run_row(self):
+        # Lead at c04de7b: `GET /v1/today` returned the brief payload with the
+        # pending run rows raw, so the same credential the run endpoints mask
+        # came back through the brief door.
+        credential = "hunter2-not-a-pattern"
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "body": "token {}".format(secret),
+                            "password": credential,
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        status, today = self.request("GET", "/v1/today")
+        self.assertEqual(status, 200)
+        rendered = json.dumps(today)
+        self.assertNotIn(credential, rendered)
+        self.assertNotIn(secret, rendered)
+        self.assertIn("password=[redacted]", rendered)
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, created["id"])
+        finally:
+            conn.close()
+        self.assertEqual(raw["args"]["password"], credential)
 
 
 if __name__ == "__main__":

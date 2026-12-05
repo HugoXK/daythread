@@ -183,6 +183,50 @@ class McpServerTest(unittest.TestCase):
         finally:
             client.close()
 
+    def test_approvals_and_today_redact_a_key_named_secret(self):
+        # #358 F3: both MCP tools are read surfaces; the run row must come
+        # from the display copy while storage and execution stay raw.
+        conn = connect(self.db_path)
+        try:
+            run = runtime.propose(
+                conn,
+                self.home,
+                "message.send",
+                {
+                    "to": "nobody@unknown.example",
+                    "subject": "Deck",
+                    "body": "token AKIAIOSFODNN7EXAMPLE",
+                    "password": "hunter2-not-a-pattern",
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        client = self._client()
+        try:
+            client.start()
+            client.initialize()
+            approvals = client.call_tool("daythread.approvals", {})
+            today = client.call_tool("daythread.today", {})
+            resource = client.read_resource("daythread://today")
+        finally:
+            client.close()
+        for rendered in (
+            approvals["content"][0]["text"],
+            today["content"][0]["text"],
+            resource["contents"][0]["text"],
+        ):
+            self.assertNotIn("hunter2-not-a-pattern", rendered)
+            self.assertNotIn("AKIAIOSFODNN7EXAMPLE", rendered)
+            self.assertIn("password=[redacted]", rendered)
+        conn = connect(self.db_path)
+        try:
+            raw = runtime.get_run(conn, run["id"])
+        finally:
+            conn.close()
+        self.assertEqual(raw["args"]["password"], "hunter2-not-a-pattern")
+        self.assertIn("AKIAIOSFODNN7EXAMPLE", raw["args"]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

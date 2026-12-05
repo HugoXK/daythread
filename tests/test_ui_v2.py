@@ -281,5 +281,51 @@ class Security(UiV2Test):
                 self.assertNotIn(payload, today)
 
 
+class ApprovalRedaction(UiV2Test):
+    """#358 F3: the approvals page renders the plan, so it is redacted."""
+
+    def test_approvals_page_redacts_a_secret_in_the_body(self):
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": "token {}".format(secret),
+            },
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run="{}"'.format(run["id"]), body)
+        self.assertNotIn(secret, body)
+        self.assertIn("[REDACTED:aws_access_key]", body)
+        # The recipient stays visible: the approver must know where it goes.
+        self.assertIn("to=nobody@unknown.example", body)
+
+    def test_approvals_page_redacts_a_key_named_secret_in_the_intent(self):
+        # Reviewer 1 at 280591f: the page took runs from `runtime.get_run`
+        # and rendered the stored auto intent, which only had DLP applied.
+        credential = "hunter2-not-a-pattern"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "password": credential,
+            },
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run="{}"'.format(run["id"]), body)
+        self.assertNotIn(credential, body)
+        self.assertIn("password=[redacted]", body)
+
+
 if __name__ == "__main__":
     unittest.main()

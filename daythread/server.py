@@ -642,8 +642,13 @@ def _make_handler(
             if method == "GET" and path == "/v1/runs":
                 limit, offset = _paging(query)
                 if query.get("stale", ["0"])[0] in ("1", "true", "yes"):
-                    return 200, runtime.stale_runs(conn)
-                return 200, runtime.list_runs(conn, limit=limit, offset=offset)
+                    return 200, [
+                        runtime.display_run(item) for item in runtime.stale_runs(conn)
+                    ]
+                return 200, [
+                    runtime.display_run(item)
+                    for item in runtime.list_runs(conn, limit=limit, offset=offset)
+                ]
             if method == "POST" and path == "/v1/runs":
                 run = runtime.propose_plan(
                     conn,
@@ -654,7 +659,7 @@ def _make_handler(
                     force_approval=bool(body.get("force_approval", False)),
                     taint=str(body.get("taint", "trusted")),
                 )
-                return 201, run
+                return 201, runtime.display_run(run)
             if method == "GET" and path.startswith("/v1/runs/"):
                 parts = path.split("/")
                 run_id = parts[3]
@@ -672,28 +677,32 @@ def _make_handler(
                             self_check["ok"] and ledger_check["ok"]
                         ),
                     }
-                return 200, runtime.get_run(conn, run_id)
+                return 200, runtime.display_run(runtime.get_run(conn, run_id))
             if method == "POST" and path.startswith("/v1/runs/") and len(path.split("/")) == 5:
                 parts = path.split("/")
                 run_id, action = parts[3], parts[4]
                 if action == "approve":
                     standing = body.get("standing") if isinstance(body, dict) else None
-                    return 200, runtime.approve(
-                        conn, home, run_id, standing=standing
+                    return 200, runtime.display_run(
+                        runtime.approve(conn, home, run_id, standing=standing)
                     )
                 if action == "reject":
-                    return 200, runtime.reject(conn, run_id)
+                    return 200, runtime.display_run(runtime.reject(conn, run_id))
                 if action == "undo":
-                    return 200, runtime.undo_run(conn, home, run_id)
+                    return 200, runtime.display_run(
+                        runtime.undo_run(conn, home, run_id)
+                    )
                 if action == "resume":
-                    return 200, runtime.resume_run(conn, home, run_id)
+                    return 200, runtime.display_run(
+                        runtime.resume_run(conn, home, run_id)
+                    )
                 if action == "cancel":
-                    return 200, runtime.cancel_run(conn, run_id)
+                    return 200, runtime.display_run(runtime.cancel_run(conn, run_id))
                 if action == "recover":
                     recovered = runtime.recover_stale_runs(conn, run_id=run_id)
                     return 200, {
                         "recovered": bool(recovered),
-                        "run": runtime.get_run(conn, run_id),
+                        "run": runtime.display_run(runtime.get_run(conn, run_id)),
                     }
             if method == "GET" and path == "/v1/candidates":
                 limit, offset = _paging(query)
@@ -826,7 +835,7 @@ def _make_handler(
                     intent="connector {} {}".format(connector_id, action),
                     force_approval=True,
                 )
-                return 201, run
+                return 201, runtime.display_run(run)
             if method == "GET" and path == "/v1/notifications":
                 return 200, scheduler.list_notifications(conn, limit=_paging(query)[0])
             if method == "POST" and path == "/v1/tick":
