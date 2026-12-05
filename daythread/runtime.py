@@ -2244,6 +2244,25 @@ def _execute_parallel(
                     if not ready:
                         break
                     step = ready[0]
+                    # The same between-steps check the serial path runs, and
+                    # for the same reason: a plan approved before safe mode
+                    # (or a freeze) was entered must not execute it.  It runs
+                    # before ``pool.submit``, so a denied step never reaches a
+                    # worker and cannot leave its side effect behind.  Only a
+                    # file-backed database parallelises, so ``db_file`` (and
+                    # therefore a live ``conn``) is always present here.
+                    denial = _freeze_denial(conn, step)
+                    if denial is not None:
+                        append_step(
+                            conn,
+                            run_id,
+                            "cancelled",
+                            {"reason": denial},
+                            fencing_token=fencing_token,
+                        )
+                        failure_reason = denial
+                        cancelled.set()
+                        break
                     reason = guard(step)
                     if reason is not None:
                         failure_reason = reason

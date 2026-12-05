@@ -1001,5 +1001,72 @@ class SafeModeToolGateTest(unittest.TestCase):
         self.assertEqual(run["state"], "completed")
 
 
+class SafeModeParallelGateTest(unittest.TestCase):
+    """#358 review: the parallel executor applies the same denial as serial.
+
+    The review at `04adce3` found that a two-step `note.write` plan approved
+    before safe mode wrote both files and returned `completed` when
+    `runtime.max_parallel=2`; only the serial loop called `_freeze_denial`.
+    Each case approves a plan without executing it, enters safe mode, then
+    executes, so the denial has to happen at the parallel launch point.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        set_setting(self.conn, "runtime.max_parallel", "2")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _approved_write_plan(self):
+        steps = [
+            {"id": "s1", "tool": "note.write", "args": {"path": "one.md", "content": "one"}},
+            {"id": "s2", "tool": "note.write", "args": {"path": "two.md", "content": "two"}},
+        ]
+        run = runtime.propose_plan(
+            self.conn, self.home, steps, force_approval=True
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        # Approve the plan but stop before execution: an approval recorded
+        # before safe mode was entered whose execution starts afterwards.
+        with mock.patch.object(runtime, "execute_run", lambda *args, **kwargs: None):
+            approved = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(approved["state"], "approved")
+        return run["id"]
+
+    def _assert_denied_without_side_effects(self, run):
+        self.assertEqual(run["state"], "failed")
+        self.assertIn("safe mode", run["error"])
+        self.assertIn("note.write", run["error"])
+        self.assertFalse((self.home / "notes" / "one.md").exists())
+        self.assertFalse((self.home / "notes" / "two.md").exists())
+        kinds = [event["kind"] for event in run["steps"]]
+        # The denial runs before `pool.submit`, so no worker ever started.
+        self.assertNotIn("step.started", kinds)
+
+    def test_parallel_execute_denies_writes_after_safe_mode(self):
+        run_id = self._approved_write_plan()
+        controls.enter_safe_mode(self.conn)
+        run = runtime.execute_run(self.conn, self.home, run_id)
+        self._assert_denied_without_side_effects(run)
+
+    def test_parallel_resume_after_safe_mode_denies_writes(self):
+        run_id = self._approved_write_plan()
+        controls.enter_safe_mode(self.conn)
+        run = runtime.resume_run(self.conn, self.home, run_id)
+        self._assert_denied_without_side_effects(run)
+
+    def test_parallel_writes_still_run_outside_safe_mode(self):
+        run_id = self._approved_write_plan()
+        run = runtime.execute_run(self.conn, self.home, run_id)
+        self.assertEqual(run["state"], "completed")
+        self.assertTrue((self.home / "notes" / "one.md").exists())
+        self.assertTrue((self.home / "notes" / "two.md").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
