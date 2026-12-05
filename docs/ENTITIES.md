@@ -117,6 +117,17 @@ now:
 - anything that changed owner since — a fact later moved to a third entity, an
   alias claimed elsewhere — is left alone and counted `kept`, not restored.
 
+Every repoint the split writes is conditional on the owner it just read
+(`... AND entity_id = ?`). If the condition misses, that row is not the split's
+to move: the split skips it, reports it in `kept`, clears the redirect anyway,
+and stores it as kept rather than restored. The condition is the guard, not
+just a check — the counts are the rows the split actually moved, and only a
+genuinely inconsistent state raises.
+
+A no-op merge splits like any other, and the split still records itself: a
+second `split` of that merge is refused as already split, not as a merge with
+no log.
+
 The source entity keeps its id, gets `merged_into = NULL`, and becomes
 reachable again; the merge row stays with `reversible = 0` as history, so
 `dt entity show` still reports the pair. A second split of the same merge is

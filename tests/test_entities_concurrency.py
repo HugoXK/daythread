@@ -248,6 +248,24 @@ class ZeroMoveMergeTest(_Base):
         )
 
 
+    def test_a_noop_split_twice_says_already_split(self):
+        # The no-op shape records a split row like any other, so a second split
+        # must report "already been split" -- not fall through to the empty-log
+        # refusal, which would read as "this merge was never splittable".
+        source = self.entity("Maya Chen")
+        target = self.entity("Maya C.")
+        entities.add_alias(self.conn, target["id"], "Maya Chen")
+        merge = entities.merge(self.conn, source["id"], target["id"], actor="dev1")
+        entities.split(self.conn, merge["id"], actor="dev1")
+
+        with self.assertRaises(ValueError) as caught:
+            entities.split(self.conn, merge["id"], actor="dev1")
+
+        message = str(caught.exception).lower()
+        self.assertIn("already been split", message)
+        self.assertNotIn("no move log", message)
+
+
 class AliasAuditTest(_Base):
     def test_alias_add_and_remove_are_audited_and_ledgered(self):
         entity = self.entity("Maya Chen")
