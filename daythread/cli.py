@@ -4112,6 +4112,12 @@ def _print_run(
             print("    {:<4} {:<18} deps={}".format(step["id"], step["tool"], deps))
     if run.get("budget"):
         print("  budget: {}".format(json.dumps(run["budget"], sort_keys=True)))
+    for approval in run.get("approvals") or []:
+        print(
+            "  approval: {}  status={}  diff_hash={}".format(
+                approval["id"], approval["status"], approval["diff_hash"]
+            )
+        )
     if run.get("checkpoint"):
         done = run["checkpoint"].get("completed", [])
         if done:

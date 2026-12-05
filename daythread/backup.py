@@ -45,6 +45,9 @@ TABLES = (
     "events",
     "runs",
     "run_steps",
+    # The approval record is the diff a run's decision was bound to; a restore
+    # that dropped it would leave the run approved with no evidence (#354).
+    "approvals",
     # Replay evidence belongs to the device that wrote it, but a backup is the
     # same device's restore point: leaving it out would make every restored run
     # report ``missing_recording`` (#247 review).
