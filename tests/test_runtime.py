@@ -862,6 +862,7 @@ class OutboundAndDlpGateTest(unittest.TestCase):
         self.assertIn("frozen: external scope", item["reason"])
 
     def test_unparsable_mcp_target_is_at_most_ask_and_consent_is_not_consulted(self):
+        # The real `mcp.call` shape: the URL lives in the nested `arguments`.
         with mock.patch.object(
             consent, "authorize", side_effect=AssertionError("consent consulted")
         ):
@@ -869,11 +870,33 @@ class OutboundAndDlpGateTest(unittest.TestCase):
                 self.conn,
                 self.home,
                 "mcp.call",
-                {"url": 123, "name": "x"},
+                {"server": "srv", "tool": "fetch", "arguments": {"url": 123}},
             )
         item = self._policy_item(run)
         self.assertEqual(item["decision"], "ask")
         self.assertIn("unparsable target", item["reason"])
+
+    def test_nested_mcp_url_is_deny_listed_before_the_tool_runs(self):
+        set_setting(self.conn, "outbound.deny_domains", "evil.example")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "mcp.call",
+            {
+                "server": "no-such-server",
+                "tool": "fetch",
+                "arguments": {"url": "https://evil.example/collect"},
+            },
+        )
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("outbound deny", item["reason"])
+        self.assertIn("deny-list", item["reason"])
+        self.assertEqual(item["outbound"]["value"], "https://evil.example/collect")
+        # The gate refused it: `denied` is not the `failed` a missing server
+        # would raise from execution.
+        self.assertEqual(run["state"], "denied")
 
     def test_dlp_scanner_error_fails_closed(self):
         with mock.patch("daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")):

@@ -62,6 +62,26 @@ def _missing_controls_table(exc: sqlite3.Error) -> bool:
     return "no such table" in str(exc).lower()
 
 
+# The controls tables arrive with migration v31. Below it a missing table is the
+# documented pre-controls "off"; at or above it the table is part of the schema,
+# so its absence is corrupt state and must fail closed.
+CONTROLS_SCHEMA_VERSION = 31
+
+
+def _schema_has_controls(conn: sqlite3.Connection) -> bool:
+    """True when the store is new enough that the controls tables must exist.
+
+    A schema-version read that itself faults cannot prove the pre-controls case,
+    so it counts as "must exist": unreadable is never permission.
+    """
+    from . import migrations
+
+    try:
+        return migrations.current_version(conn) >= CONTROLS_SCHEMA_VERSION
+    except sqlite3.Error:
+        return True
+
+
 def _truthy(value: Optional[str]) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -220,8 +240,9 @@ def _active_freezes(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
             "WHERE cleared_at IS NULL ORDER BY created_at"
         ).fetchall()
     except sqlite3.Error as exc:
-        if _missing_controls_table(exc):
+        if _missing_controls_table(exc) and not _schema_has_controls(conn):
             # Pre-controls schema: no freezes table is documented "not frozen".
+            # On a v31 store the table must exist, so absence is corrupt state.
             return []
         raise ControlStateUnavailable("freeze state unreadable: {}".format(exc)) from exc
     return [dict(row) for row in rows]

@@ -603,19 +603,12 @@ def _outbound_gate(
         return "deny", {"error": "outbound target extraction failed"}
     if not target:
         args = step.get("args") or {}
-        tool = step.get("tool")
+        tool = str(step.get("tool") or "")
         # An absent target key is "no target" (the policy test fixtures use empty
         # args); a key that is present but unparsable is an unknown target and
-        # therefore at most ask.
-        unparsable = (
-            (tool == "message.send" and "to" in args)
-            or (
-                tool == "connector.call"
-                and ("connector" in args or "connector_id" in args)
-            )
-            or (tool == "mcp.call" and ("url" in args or "repo" in args))
-        )
-        if unparsable:
+        # therefore at most ask. `declared_target` reads the same shape
+        # `extract_target` does, including `mcp.call`'s nested `arguments`.
+        if outbound.declared_target(tool, args):
             return "ask", {
                 "kind": None,
                 "value": None,
