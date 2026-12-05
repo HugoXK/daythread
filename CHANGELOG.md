@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `review-gate` now checks *who* posts Security evidence on a `risk:T3` tip
+  (#318): a `Security: <40-hex sha> — CLEAR|BLOCK` line counts only when its
+  `user.login` is in the new `securityPosters` list in
+  `.github/agent/review-policy.json` (today `["HugoXK"]`), read from the base
+  branch so a pull request cannot widen its own gate. A line from any other
+  login neither clears nor blocks, and the check summary names that login. The
+  comment read walks every page, so an allowlisted line after the hundredth
+  comment still decides the tip, and a missing, empty or non-list
+  `securityPosters` fails closed naming the key. Third-party accounts are
+  closed; the author and the Security seat still share one login (`#319`).
 - A `v*` tag can publish again (#332): the publish job asked
   `GET /releases/tags/<tag>` for the id of the draft it had created one line
   earlier, and that endpoint resolves published releases only, so the call 404'd

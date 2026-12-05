@@ -24,6 +24,7 @@ import review_gate
 
 HEAD = "a" * 40
 OLD = "b" * 40
+ALLOWLIST = ["HugoXK"]
 
 
 class FakeApi:
@@ -39,10 +40,18 @@ class FakeApi:
         if "/pulls/" in path and "/reviews" in path:
             return self.reviews
         if "/issues/" in path and "/comments" in path:
-            return self.issue_comments
+            return _page(path, self.issue_comments)
         if "/commits/" in path and "/comments" in path:
             return self.commit_comments
         raise AssertionError("unexpected API path: {}".format(path))
+
+
+def _page(path, items):
+    """One 100-comment page, keyed off the request, as `/issues/{n}/comments` is."""
+    match = re.search(r"[?&]page=(\d+)", path)
+    page = int(match.group(1)) if match else 1
+    start = (page - 1) * 100
+    return list(items[start:start + 100])
 
 
 def pull(labels=None, author="HugoXK"):
@@ -201,12 +210,12 @@ class SecurityLineParserTest(unittest.TestCase):
             issue_comments=[
                 comment(
                     "Security-clear: {}".format(HEAD),
-                    who="Daythread Security",
+                    who="HugoXK",
                     created_at="2026-01-01T00:00:00Z",
                 ),
                 comment(
                     "Security: {} — CLEAR".format(HEAD),
-                    who="Daythread Security",
+                    who="HugoXK",
                     created_at="2026-01-02T00:00:00Z",
                 ),
                 comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
@@ -214,7 +223,9 @@ class SecurityLineParserTest(unittest.TestCase):
             reviews=[],
         )
         with patch.object(review_gate, "api", fake):
-            ok, detail = review_gate.evaluate(pull(labels=["risk:T3"]), "HugoXK-bot", False)
+            ok, detail = review_gate.evaluate(
+                pull(labels=["risk:T3"]), "HugoXK-bot", False, ALLOWLIST
+            )
         self.assertTrue(ok, detail)
 
 
@@ -222,7 +233,9 @@ class SecurityGateTest(unittest.TestCase):
     def _evaluate(self, labels, comments, reviews=None):
         fake = FakeApi(issue_comments=comments, reviews=reviews or [])
         with patch.object(review_gate, "api", fake):
-            return review_gate.evaluate(pull(labels=labels), "HugoXK-bot", False)
+            return review_gate.evaluate(
+                pull(labels=labels), "HugoXK-bot", False, ALLOWLIST
+            )
 
     def test_t3_without_a_security_line_fails_and_names_the_tip(self):
         ok, detail = self._evaluate(["risk:T3"], [])
@@ -249,7 +262,7 @@ class SecurityGateTest(unittest.TestCase):
         ok, detail = self._evaluate(
             ["risk:T3"],
             [
-                comment("Security: {} — CLEAR".format(HEAD), who="Daythread Security"),
+                comment("Security: {} — CLEAR".format(HEAD), who="HugoXK"),
                 comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
             ],
         )
@@ -258,7 +271,7 @@ class SecurityGateTest(unittest.TestCase):
     def test_t3_clear_still_needs_the_reviewer_verdict(self):
         ok, detail = self._evaluate(
             ["risk:T3"],
-            [comment("Security: {} — CLEAR".format(HEAD), who="Daythread Security")],
+            [comment("Security: {} — CLEAR".format(HEAD), who="HugoXK")],
         )
         self.assertFalse(ok)
         self.assertIn("no verdict", detail)
@@ -268,7 +281,7 @@ class SecurityGateTest(unittest.TestCase):
             ["risk:T3"],
             [
                 comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
-                comment("Security: {} — BLOCK".format(HEAD), who="Daythread Security"),
+                comment("Security: {} — BLOCK".format(HEAD), who="HugoXK"),
             ],
         )
         self.assertFalse(ok)
@@ -278,7 +291,7 @@ class SecurityGateTest(unittest.TestCase):
         ok, detail = self._evaluate(
             ["risk:T3"],
             [
-                comment("Security: {} — CLEAR".format(OLD), who="Daythread Security"),
+                comment("Security: {} — CLEAR".format(OLD), who="HugoXK"),
                 comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
             ],
         )
@@ -291,7 +304,7 @@ class SecurityGateTest(unittest.TestCase):
         ok, detail = self._evaluate(
             ["risk:T3"],
             [
-                comment("Security: {} — BLOCK".format(OLD), who="Daythread Security"),
+                comment("Security: {} — BLOCK".format(OLD), who="HugoXK"),
                 comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
             ],
         )
@@ -307,12 +320,12 @@ class SecurityGateTest(unittest.TestCase):
             [
                 comment(
                     "Security: {} — BLOCK".format(HEAD),
-                    who="Daythread Security",
+                    who="HugoXK",
                     created_at="2026-01-01T00:00:00Z",
                 ),
                 comment(
                     "Security: {} — CLEAR".format(HEAD),
-                    who="Daythread Security",
+                    who="HugoXK",
                     created_at="2026-01-02T00:00:00Z",
                 ),
                 comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
@@ -618,6 +631,180 @@ class SecurityParserCostTest(unittest.TestCase):
         elapsed, result = self._elapsed(payload)
         self.assertLess(elapsed, self.BUDGET_SECONDS, elapsed)
         self.assertIs(result["accepted"], True, result["reason"])
+
+
+class SecurityPosterAllowlistTest(unittest.TestCase):
+    """`#318` AC1/AC2: only an allowlisted login is Security evidence at a T3 tip."""
+
+    def _evaluate(self, comments, posters=ALLOWLIST, reviews=None):
+        fake = FakeApi(issue_comments=comments, reviews=reviews or [])
+        with patch.object(review_gate, "api", fake):
+            return review_gate.evaluate(
+                pull(labels=["risk:T3"]), "HugoXK-bot", False, posters
+            )
+
+    def test_a_stranger_clear_is_not_evidence(self):
+        ok, detail = self._evaluate(
+            [
+                comment("Security: {} — CLEAR".format(HEAD), who="someone-else"),
+                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+            ]
+        )
+        self.assertFalse(ok)
+        self.assertIn(HEAD, detail)
+        self.assertIn("someone-else", detail)
+        self.assertIn("securityPosters", detail)
+
+    def test_a_stranger_clear_cannot_upgrade_an_allowlisted_block(self):
+        ok, detail = self._evaluate(
+            [
+                comment(
+                    "Security: {} — BLOCK".format(HEAD),
+                    who="HugoXK",
+                    created_at="2026-01-01T00:00:00Z",
+                ),
+                comment(
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="someone-else",
+                    created_at="2026-01-02T00:00:00Z",
+                ),
+                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+            ]
+        )
+        self.assertFalse(ok)
+        self.assertIn("Security BLOCK", detail)
+
+    def test_a_stranger_block_cannot_downgrade_a_later_allowlisted_clear(self):
+        ok, detail = self._evaluate(
+            [
+                comment(
+                    "Security: {} — BLOCK".format(HEAD),
+                    who="someone-else",
+                    created_at="2026-01-01T00:00:00Z",
+                ),
+                comment(
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="HugoXK",
+                    created_at="2026-01-02T00:00:00Z",
+                ),
+                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+            ]
+        )
+        self.assertTrue(ok, detail)
+
+    def test_an_ignored_stranger_line_is_named_in_the_green_summary(self):
+        ok, detail = self._evaluate(
+            [
+                comment(
+                    "Security: {} — BLOCK".format(HEAD),
+                    who="someone-else",
+                    created_at="2026-01-01T00:00:00Z",
+                ),
+                comment(
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="HugoXK",
+                    created_at="2026-01-02T00:00:00Z",
+                ),
+                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+            ]
+        )
+        self.assertTrue(ok, detail)
+        self.assertIn("someone-else", detail)
+        self.assertIn("securityPosters", detail)
+
+    def test_a_missing_or_unusable_allowlist_fails_closed_naming_the_key(self):
+        for posters in (None, [], "", ["   "], [1, 2], {"HugoXK": True}):
+            with self.subTest(posters=posters):
+                ok, detail = self._evaluate([], posters=posters)
+                self.assertFalse(ok)
+                self.assertIn("securityPosters", detail)
+                self.assertIn(".github/agent/review-policy.json", detail)
+
+    def test_the_policy_reader_accepts_a_list_of_logins_only(self):
+        self.assertEqual(
+            review_gate.policy_security_posters(
+                {"securityPosters": ["HugoXK", " ", 7, "Other"]}
+            ),
+            ["HugoXK", "Other"],
+        )
+        for value in (None, "HugoXK", [], ["", "  "], {"HugoXK": True}):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    review_gate.policy_security_posters({"securityPosters": value})
+                )
+        self.assertIsNone(review_gate.policy_security_posters({}))
+
+
+class SecurityPaginationTest(unittest.TestCase):
+    """`#318` AC5: the read walks pages; a line after comment 100 still decides."""
+
+    def _evaluate(self, comments):
+        # The PASS arrives as an approving review, so this class measures the
+        # Security read's page walk and not the verdict read's (which the card
+        # leaves unchanged).
+        reviews = [
+            {
+                "user": {"login": "HugoXK-bot"},
+                "commit_id": HEAD,
+                "state": "APPROVED",
+                "submitted_at": "2026-01-02T00:00:00Z",
+            }
+        ]
+        fake = FakeApi(issue_comments=comments, reviews=reviews)
+        with patch.object(review_gate, "api", fake):
+            return review_gate.evaluate(
+                pull(labels=["risk:T3"]), "HugoXK-bot", False, ALLOWLIST
+            )
+
+    @staticmethod
+    def _with_tail(tail):
+        filler = [
+            comment(
+                "review note {}".format(number),
+                who="someone",
+                created_at="2026-01-01T00:00:00Z",
+            )
+            for number in range(1, 101)
+        ]
+        return filler + [tail]
+
+    def test_an_allowlisted_clear_after_the_hundredth_comment_clears_the_tip(self):
+        ok, detail = self._evaluate(
+            self._with_tail(
+                comment(
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="HugoXK",
+                    created_at="2026-01-02T00:00:00Z",
+                )
+            )
+        )
+        self.assertTrue(ok, detail)
+
+    def test_an_allowlisted_block_after_the_hundredth_comment_fails_the_tip(self):
+        ok, detail = self._evaluate(
+            self._with_tail(
+                comment(
+                    "Security: {} — BLOCK".format(HEAD),
+                    who="HugoXK",
+                    created_at="2026-01-02T00:00:00Z",
+                )
+            )
+        )
+        self.assertFalse(ok)
+        self.assertIn("Security BLOCK", detail)
+
+    def test_a_stranger_line_after_the_hundredth_comment_stays_excluded(self):
+        ok, detail = self._evaluate(
+            self._with_tail(
+                comment(
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="someone-else",
+                    created_at="2026-01-02T00:00:00Z",
+                )
+            )
+        )
+        self.assertFalse(ok)
+        self.assertIn("someone-else", detail)
 
 
 if __name__ == "__main__":
