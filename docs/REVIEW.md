@@ -35,6 +35,23 @@ recorded, not glossed. The error summary never reuses the wording of a
 substantive ruling (a missing `Security:` line, a `REQUEST_CHANGES`), so a red
 context always says which of the two it is.
 
+## Owner-approval line on `risk:T3`
+
+The owner line is a grammar, not two substrings. It counts only when a single
+line, at the margin (an optional `-`/`*` bullet is allowed), reads exactly one
+of:
+
+```
+Owner approval — <40-hex head sha> at <YYYY-MM-DDTHH:MM:SSZ>
+Owner approval — <40-hex head sha> — by <author> — <YYYY-MM-DDTHH:MM:SSZ> — <reason>
+```
+
+The instant must be a real UTC time, not `<ISO>`. A line inside a fence, inside
+an indented code block, inside a blockquote, or wrapped in inline code is a
+quotation, not an approval. Do not write the literal line as a template, not
+even to say it is missing: `scripts/owner_approval.py` refuses that, and the
+shared merger should use the same predicate.
+
 ## Security evidence on `risk:T3` pull requests
 
 A pull request carrying the `risk:T3` label needs a Security line at its tip

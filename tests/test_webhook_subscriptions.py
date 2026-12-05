@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 import urllib.error
@@ -295,6 +296,92 @@ class WebhookSubscriptionServerTest(unittest.TestCase):
             "POST", "/v1/webhooks/subscriptions", {"source": "nope"}, auth=False
         )
         self.assertEqual(status, 401)
+
+
+class DeleteSubscriptionAtomicityTest(unittest.TestCase):
+    """#231: a failed secret delete must leave the row, mode and secret usable."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _audit_actions(self):
+        return {
+            row["action"]
+            for row in self.conn.execute("SELECT action FROM audit").fetchall()
+        }
+
+    def test_failure_between_the_deletes_leaves_the_row(self):
+        created = webhook.create_subscription(
+            self.conn, self.home, "demo", provider="feishu"
+        )
+        self.conn.execute(
+            "CREATE TRIGGER keep_secret BEFORE DELETE ON secrets "
+            "BEGIN SELECT RAISE(ABORT,'vault locked'); END;"
+        )
+        self.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            webhook.delete_subscription(self.conn, self.home, "demo")
+        stored = webhook.get_subscription(self.conn, "demo")
+        self.assertEqual(stored["source"], "demo")
+        self.assertEqual(get_setting(self.conn, "webhook.demo.mode"), "feishu")
+        self.assertEqual(
+            webhook.get_secret(self.conn, self.home, "demo"), created["secret"]
+        )
+        self.assertNotIn("webhook.unsubscribed", self._audit_actions())
+
+    def test_failure_after_the_secret_delete_restores_the_secret(self):
+        created = webhook.create_subscription(
+            self.conn, self.home, "rowfail", provider="feishu"
+        )
+        self.conn.execute(
+            "CREATE TRIGGER keep_row BEFORE DELETE ON webhook_subscriptions "
+            "BEGIN SELECT RAISE(ABORT,'row locked'); END;"
+        )
+        self.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            webhook.delete_subscription(self.conn, self.home, "rowfail")
+        self.assertEqual(
+            webhook.get_subscription(self.conn, "rowfail")["source"], "rowfail"
+        )
+        self.assertEqual(get_setting(self.conn, "webhook.rowfail.mode"), "feishu")
+        self.assertEqual(
+            webhook.get_secret(self.conn, self.home, "rowfail"), created["secret"]
+        )
+        self.assertNotIn("webhook.unsubscribed", self._audit_actions())
+
+    def test_successful_removal_clears_all_three_and_audits_once(self):
+        webhook.create_subscription(self.conn, self.home, "gone", provider="feishu")
+        result = webhook.delete_subscription(self.conn, self.home, "gone")
+        self.assertTrue(result["deleted"])
+        with self.assertRaises(KeyError):
+            webhook.get_subscription(self.conn, "gone")
+        self.assertIsNone(get_setting(self.conn, "webhook.gone.mode"))
+        with self.assertRaises(KeyError):
+            webhook.get_secret(self.conn, self.home, "gone")
+        self.assertEqual(
+            sum(
+                1
+                for row in self.conn.execute("SELECT action FROM audit").fetchall()
+                if row["action"] == "webhook.unsubscribed"
+            ),
+            1,
+        )
+
+    def test_double_removal_is_idempotent(self):
+        webhook.create_subscription(self.conn, self.home, "twice")
+        self.assertTrue(
+            webhook.delete_subscription(self.conn, self.home, "twice")["deleted"]
+        )
+        second = webhook.delete_subscription(self.conn, self.home, "twice")
+        self.assertFalse(second["deleted"])
+        self.assertEqual(webhook.list_subscriptions(self.conn, include_inactive=True), [])
 
 
 if __name__ == "__main__":

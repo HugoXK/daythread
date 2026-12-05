@@ -31,6 +31,13 @@ try:
 except Exception:  # noqa: BLE001 - optional signing dependency
     HAVE_ED25519 = False
 
+if HAVE_ED25519:
+    # The pin lives in one module so the checked version cannot drift between
+    # the signing scripts; a mismatch fails before any key is read (#362).
+    from scripts.crypto_pin import require_pinned_cryptography
+
+    require_pinned_cryptography()
+
 ROOT = Path(__file__).resolve().parent.parent
 
 

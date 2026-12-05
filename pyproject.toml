@@ -19,8 +19,11 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-crypto = ["cryptography>=37"]
-dev = ["coverage>=7", "mypy==1.19.1", "ruff>=0.6"]
+# The release job imports this in the process that holds the signing key, so
+# the pin is exact.  Bump it with requirements-release.txt and
+# scripts/crypto_pin.py in the same change; docs/RELEASE.md has the steps.
+crypto = ["cryptography==51.0.1"]
+dev = ["coverage==7.17.5", "mypy==1.19.1", "ruff==0.17.6"]
 sidecar = ["pyinstaller>=6"]
 
 [project.scripts]

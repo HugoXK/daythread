@@ -70,6 +70,31 @@ A ref that is not a `v*` tag, or a tree whose `pyproject.toml` /
 `daythread/__init__.py` version disagrees with the tag, fails before any Release
 exists.
 
+**Pinned signing environment (#362).** The job that decrypts the key does not
+use the test environment. `Build and sign` builds the wheel with the test
+interpreter, then signs with a fresh `$RUNNER_TEMP/daythread-signing` venv
+installed from `requirements-release.txt`:
+
+```bash
+python -m venv "$RUNNER_TEMP/daythread-signing"
+"$RUNNER_TEMP/daythread-signing/bin/python" -m pip install \
+  --require-hashes -r requirements-release.txt
+```
+
+`requirements-release.txt` pins and hashes `cryptography` plus `cffi` and
+`pycparser`, so dev tools never share a site-packages tree with the process that
+reads `DAYTHREAD_SIGNING_KEY`. `scripts/crypto_pin.py` also refuses to sign if
+the imported `cryptography.__version__` is not the pin.
+
+To bump the signing dependency, in one change:
+
+1. Read the new hashes from `https://pypi.org/pypi/cryptography/<version>/json`
+   (plus `cffi`/`pycparser` if the release changes them).
+2. Update `PINNED_CRYPTOGRAPHY` in `scripts/crypto_pin.py`, the `crypto` extra
+   in `pyproject.toml`, and the pins/hashes in `requirements-release.txt`.
+3. Run `python -m unittest tests.test_crypto_pin` and a dry hashed install in a
+   throwaway venv, then dispatch a tag run; the signature must still verify.
+
 **Draft first.** `publish` creates the Release as a draft
 (`gh release create "${GITHUB_REF_NAME}" --draft --verify-tag --generate-notes dist/*`),
 then asserts that the number of assets equals the number of regular files in

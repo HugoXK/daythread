@@ -11,6 +11,10 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+# Least privilege at the workflow level; only the publish job widens it (#236).
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -76,6 +80,19 @@ jobs:
       - name: Tests
         run: python -m unittest discover -s tests -v
 
+      - name: Prepare the signing environment
+        # A fresh, hashed environment keeps dev tools out of the process that
+        # reads the key.  The wheel is built in the next step with the test
+        # environment, before the key is in scope.
+        run: |
+          set -euo pipefail
+          signing_env="$RUNNER_TEMP/daythread-signing"
+          rm -rf "$signing_env"
+          python -m venv "$signing_env"
+          "$signing_env/bin/python" -m pip install \
+            --disable-pip-version-check --require-hashes -r requirements-release.txt
+          echo "SIGNING_PYTHON=$signing_env/bin/python" >> "$GITHUB_ENV"
+
       - name: Build and sign
         id: build
         # `dist/` is cleared first: scripts/release.py folds every file it finds
@@ -86,14 +103,17 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf dist
+          python3 -m pip wheel . -w dist --no-deps --no-build-isolation
           if [ -n "$DAYTHREAD_SIGNING_KEY" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "$DAYTHREAD_SIGNING_KEY" | base64 -d > release.pem
-            python scripts/release.py --build --signing-key release.pem
-            python scripts/attest.py --dist dist --signing-key release.pem
+            umask 077
+            printf '%s' "$DAYTHREAD_SIGNING_KEY" | base64 -d > "$RUNNER_TEMP/release.pem"
+            "$SIGNING_PYTHON" scripts/release.py --out dist --signing-key "$RUNNER_TEMP/release.pem"
+            "$SIGNING_PYTHON" scripts/attest.py --dist dist --signing-key "$RUNNER_TEMP/release.pem"
+            rm -f "$RUNNER_TEMP/release.pem"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            python scripts/release.py --build
+            python scripts/release.py --out dist
           fi
 
       - name: Verify the distribution
