@@ -41,12 +41,31 @@
   instead of inheriting one from the environment; Docker passes that directory to
   the container as `TMPDIR`. Docker emits `--memory`,
   `--pids-limit` and one `-e NAME` per allow-listed name, and refuses a declared
-  `max_cpu_seconds` (mounts and CPU-time accounting stay #300); its client keeps
-  `DOCKER_HOST` and friends, the container gets none of them. A file declaration
-  the legacy surface would widen — an empty or subdirectory `fs_write`, or any
-  `fs_read` — is refused by name on `sandbox-exec`/`docker`/`bwrap` rather than
-  run wider than declared. `dt doctor` prints one `sandbox_tool:` line per declared
-  profile, and `effective_sandbox.network_hosts` records `null` rather than a count.
+  `max_cpu_seconds`; its client keeps `DOCKER_HOST` and friends while the
+  container gets none of them. A file declaration the home-wide surface cannot
+  enforce — an empty or subdirectory `fs_write`, or any `fs_read` — is refused
+  by name on `bwrap` rather than run wider than declared; `sandbox-exec` and
+  `docker` enforce those declarations instead (below). `dt doctor` prints one
+  `sandbox_tool:` line per declared profile, and `effective_sandbox.network_hosts`
+  records `null` rather than a count.
+
+- The seatbelt and Docker backends are generated from the same profile (#300):
+  `sandbox.seatbelt_profile()` and `sandbox.docker_args()` are pure functions
+  asserted on Linux CI, so their shape is reviewable without a Mac or a daemon.
+  The seatbelt base moves from `(allow default)` to `(deny default)`: every
+  capability is re-allowed by name (process, sysctl-read, the system read
+  allowlist plus `fs_read` and the folded `fs_write` roots), so a declaration
+  this backend cannot express fails closed here instead of being granted by a
+  broad base. Docker's own mounts come
+  from the profile (read-only for `fs_read`, read-write for `fs_write`, a nested
+  grant mounted once) alongside the `--memory`/`--pids-limit`/`-e NAME` flags
+  `#299` carries; a declared `max_cpu_seconds` stays refused because it is not a
+  `--cpus` cap. The run database is a harness file the declaration does not
+  imply: the seatbelt policy grants `$HOME/daythread.db` and its `-wal`/`-shm`
+  siblings by `(literal …)` so a narrowed `fs_write` still opens `--db`, while
+  `docker` and `landlock` refuse a `fs_write` that leaves out `$HOME` by name,
+  because they can only grant whole directories and granting the home would
+  silently widen the declaration.
 
 - External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per
   (run, step, adapter) for connector and MCP calls and for external-facing

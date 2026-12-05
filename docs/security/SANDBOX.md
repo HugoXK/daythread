@@ -7,8 +7,8 @@ seatbelt on macOS, Job Objects on Windows, bwrap as a configured fallback).
 
 Status: **the run path consumes the profile** (slices `64a`-`64e` of `#64`).
 `dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock>` selects
-the backend; the precedence rule below is resolved before a child exists, and a
-declaration the backend cannot express refuses the run.
+the backend; the generators and the precedence rule below are enforced before a
+child exists, and a declaration the backend cannot express refuses the run.
 
 ## Shape
 
@@ -53,8 +53,8 @@ profile can narrow it, never widen it.
 | `allow_network` (from `spec.network`) | `profile.network_hosts` | result |
 |---|---|---|
 | `False` | any | **deny** — the legacy floor wins; no refusal, the declaration is simply unused |
-| `True` | undeclared (`null`/absent) | **today's command, byte for byte**: Docker `--network {sandbox.docker_network or bridge}`, no network rule under seatbelt, no landlock network filter |
-| `True` | `[]` declared | **no egress**: Docker `--network none`, seatbelt gains `(deny network*)`, landlock network ruleset with no allowed port |
+| `True` | undeclared (`null`/absent) | **today's command**: Docker `--network {sandbox.docker_network or bridge}`, seatbelt re-allows `network-outbound` under its `(deny default)` base, no landlock network filter |
+| `True` | `[]` declared | **no egress**: Docker `--network none`, seatbelt keeps `(deny default)` without `network-outbound`, landlock network ruleset with no allowed port |
 | `True` | non-empty declared | **refused before spawn** (`sandbox_unsupported`): no backend here can pin a destination, and bridge/broad egress would widen the declaration |
 
 `DEFAULT_PROFILE` therefore declares nothing, so every tool that exists today
@@ -86,34 +86,52 @@ means no egress; nothing is inferred.
 | Docker | read-only mounts + network policy; never `--privileged`, never the Docker socket | `64e` |
 
 Every backend reads the same resolved profile and refuses what it cannot
-express before the spawn. On `sandbox-exec`, `docker` and `bwrap` the file
-surface is still the legacy one (whole run home writable, package tree
-read-only). That surface is exactly the declared default (`fs_write`
-`["$HOME", "$TMP"]`, no `fs_read`); a declaration that narrows it — an empty
-`fs_write` (no writes), a grant of one subdirectory, or any `fs_read` — is
-refused by name before a child exists, because the backend would enforce the
-opposite of what was declared. A path declared outside `$HOME`/`$TMP` is a
-`validation_error` on every backend, so a mistaken token cannot become a grant.
+express before the spawn. `bwrap` still runs on the legacy file surface (whole
+run home writable, package tree read-only), so a declaration that narrows it —
+an empty `fs_write` (no writes), a grant of one subdirectory, or any `fs_read` —
+is refused by name before a child exists.
+
+`sandbox-exec` enforces a narrowed declaration instead: the seatbelt policy is
+`(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a
+write grant is readable) and over `fs_write`. It also grants the run database
+`$HOME/daythread.db` and the `-wal`/`-shm` siblings SQLite creates next to it
+by `(literal …)`, as harness files that `fs_write` does not imply: the child
+always opens `--db`, and `tool_runner` writes events, so a narrowed `fs_write`
+still opens the database while the rest of the home stays unwritable.
+
+Docker mounts `fs_read` read-only and `fs_write` read-write (a grant nested
+inside another, `$TMP` under the default `$HOME`, is mounted once as the
+parent), but it can only bind whole directories. A `fs_write` that leaves out
+`$HOME` — `()` or one subdirectory — cannot host the run database without
+widening the declaration to the whole home, so `docker` **refuses that shape by
+name** before the spawn instead of launching a container whose first SQLite
+open fails. `landlock` refuses the same shape for the same reason (its rules
+are directory grants too).
+
+A path declared outside `$HOME`/`$TMP` is a `validation_error` on every
+backend, so a mistaken token cannot become a grant. Because `/tmp` cannot
+itself be declared, any declared `fs_write` replaces the legacy `/tmp` tmpfs
+with exactly the mounts it names: the writable `/tmp` tmpfs belongs to the
+undeclared (legacy) argv only.
 
 On Docker, `max_memory_mb` and `max_processes` become `--memory {mb}m` and
 `--pids-limit`, `env_allow` becomes one `-e NAME` per name (never a value, which
 the container reads from the plan's child environment), the step's own temp
 directory is handed to the container as `TMPDIR` (it lives under the home
 mount), and a declared `max_cpu_seconds` refuses the run because a CPU-time cap
-is not `--cpus`; that refusal and the narrowing rule above are the whole Docker
-gap this change leaves, with mounts and CPU-time accounting owned by #300. The
-docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
-`DOCKER_TLS_VERIFY` and `XDG_RUNTIME_DIR` so a rootless or remote daemon can
-start; the container is given none of the client's environment.
+is not `--cpus`. The docker *client* keeps `DOCKER_HOST`, `DOCKER_CONFIG`,
+`DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY` and `XDG_RUNTIME_DIR` so a rootless or
+remote daemon can start; the container is given none of the client's
+environment.
 
 ## Supported dimensions per backend
 
 | backend | platform | fs read/write | network | hosts allowlist | seccomp | status |
 |---|---|---|---|---|---|---|
-| `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced** | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
+| `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced**; a `fs_write` that leaves out `$HOME` is refused by name (the run database cannot be hosted by a directory grant) | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
 | `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
-| `docker` | Linux | legacy home mount; a narrowed `fs_*` declaration is refused by name | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
-| `sandbox-exec` | macOS | legacy home-write policy; a narrowed `fs_*` declaration is refused by name | tri-state; `(deny network*)` for a declared no-egress | unsupported — refused | not applied | slice `64c` |
+| `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); a `fs_write` that leaves out `$HOME` is refused by name (harness files, including the run database, are not implied); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
+| `sandbox-exec` | macOS | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write`, plus `(literal …)` harness grants for the run database and its `-wal`/`-shm` siblings (not implied by `fs_write`) | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
 | Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
 
 The Linux `landlock` row is deliberately narrow, and each limit is a refusal
