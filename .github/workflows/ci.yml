@@ -1,9 +1,10 @@
 name: ci
 
 on:
-  # main and tags only: a push to a pull request branch used to start a second
-  # full ten-job run on the same SHA, beside the pull_request run (#314).
   push:
+    # A push to a pull-request branch is already covered by the
+    # `pull_request` event below; running both put two full 10-job runs on the
+    # same head. `main` and tags keep their own push runs.
     branches: [main]
     tags: ["*"]
   pull_request:
@@ -11,13 +12,20 @@ on:
     # label, must re-run the security-review job.
     types: [opened, synchronize, reopened, edited, labeled]
 
-# One run per head (#314): group on the pull request number, or on the ref for
-# a push, so a newer push supersedes a *pending* run. `cancel-in-progress` stays
-# false — a cancelled duplicate reports `cancelled` to `gh pr checks`, which
-# keeps `ci-ok` red on a head whose code is green. Do not use cancellation to
-# drain the queue; `ci-ok` is not cancellation-neutral.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # One in-flight run per pull request: a newer event supersedes the *pending*
+  # run instead of queueing a second full matrix on the same head. A superseded
+  # pending run never starts, so it creates no check-run and `gh pr checks`
+  # never reports it.
+  #
+  # `cancel-in-progress` is false on purpose: cancelling mid-flight poisons
+  # `ci-ok`, the `needs:`-only aggregate, which has no cancellation handling and
+  # concludes `fail` (run 47343147111 on f820b239; see docs/REVIEW.md). Do not
+  # drain a queue by cancelling runs.
+  #
+  # `push` falls back to `run_id`, i.e. a group of its own, because dropping a
+  # pending run on `main` would silently skip a merge commit's CI.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
 
 jobs:

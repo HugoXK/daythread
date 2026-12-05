@@ -1,21 +1,19 @@
-"""Structural guards for the `ci` workflow's triggers and concurrency (`#314`).
+"""Structural guards for `.github/workflows/ci.yml` (#314).
 
-A head SHA used to collect several identical `ci` runs — one `push`, one
-`pull_request`, and one per re-run — and a cancelled duplicate still reported
-`cancelled` to `gh pr checks`, which is what made `ci-ok` red on a green head.
-This module pins the chosen design (path B of `#314`) on parsed values:
+One head used to accumulate several identical `ci` runs, and draining that
+queue by cancelling runs left `ci-ok` red on a head whose code was green. The
+chosen mechanism here is a `concurrency` group keyed on the pull-request
+number (path B of #314) plus a `push` trigger restricted to `main` and tags.
 
-- the `pull_request` trigger set is unchanged, so a body fix or a late
-  `risk:T3` label still re-runs `security-review`;
-- `push:` is restricted to `main` and tags, so a branch push no longer starts a
-  second full run beside the `pull_request` run;
-- `concurrency` groups runs per pull request (`|| github.ref` on `push`) and
-  does **not** cancel in progress, so a superseded *pending* run is dropped by
-  GitHub instead of being reported as `cancelled`.
+Every assertion is made on values parsed by :func:`tests.test_workflows.parse_workflow`,
+never on a substring of the file: a test that greps for `concurrency` would pass
+on a commented-out line. YAML shapes the parser does not understand raise
+`unsupported YAML line: ...` from the parser itself instead of being skipped.
 
-Every assertion reads a parsed document. The negative control at the end takes
-the pre-change shape as an inline document: a guard that cannot reject the old
-file proves nothing about the new one.
+Boundary: this is a structural guard on one workflow file. It cannot tell
+whether GitHub honours `concurrency` for a given event; it can only pin what
+the file declares, and the negative control at the bottom proves the guard
+rejects the shape this card exists to remove.
 """
 
 import unittest
@@ -23,15 +21,24 @@ from pathlib import Path
 
 from tests.test_workflows import parse_workflow
 
-WORKFLOW = (
-    Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
-)
+CI = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
 
-# Path B of `#314`: keep the trigger set, group the runs instead.
-CHOSEN_PATH = "B"
+# Path B of #314: the trigger set is kept (a late `risk:T3` label and a body
+# fixed after a red run must both re-run `security-review`), and the duplicate
+# runs are removed by grouping instead.
 PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "edited", "labeled"]
 PUSH_BRANCHES = ["main"]
 PUSH_TAGS = ["*"]
+GROUP_KEY = "github.event.pull_request.number"
+JOBS = [
+    "test",
+    "typecheck",
+    "docker-sandbox",
+    "bwrap-sandbox",
+    "sidecar",
+    "security-review",
+    "ci-ok",
+]
 CI_OK_NEEDS = [
     "test",
     "typecheck",
@@ -41,124 +48,175 @@ CI_OK_NEEDS = [
     "security-review",
 ]
 
-OLD_WORKFLOW = """\
-name: ci
+# The shape this card removes: both `push:` and `pull_request:` unfiltered, and
+# no `concurrency` at all. It is parsed by the same parser as the real file, so
+# the negative control fails for the reason the guard states, not for a YAML
+# error.
+OLD_TRIGGER_YAML = """name: ci
+
 on:
   push:
   pull_request:
     types: [opened, synchronize, reopened, edited, labeled]
-jobs:
-  ci-ok:
-    needs: [test, typecheck, docker-sandbox, bwrap-sandbox, sidecar, security-review]
+"""
+
+# Path A of #314 — narrowing the trigger set — is not the decision taken here.
+# The guard must still refuse it if someone swaps the mechanism without saying
+# so, because a dropped `labeled` event silently stops re-running
+# `security-review` for a late `risk:T3` label.
+NARROWED_TRIGGER_YAML = """name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
 """
 
 
-def problems(document):
-    """Every way `document` departs from the chosen design, as human sentences."""
-    found = []
-    triggers = document.get("on")
-    if not isinstance(triggers, dict):
-        return ["`on:` is not a mapping of triggers"]
-    pull_request = triggers.get("pull_request")
-    if not isinstance(pull_request, dict):
-        found.append("`on.pull_request` is missing or carries no `types`")
-    elif pull_request.get("types") != PULL_REQUEST_TYPES:
-        found.append(
-            "`on.pull_request.types` is {!r}, expected {!r}".format(
-                pull_request.get("types"), PULL_REQUEST_TYPES
-            )
+def load_workflow():
+    return parse_workflow(CI.read_text(encoding="utf-8"))
+
+
+def _on(workflow):
+    on = workflow.get("on")
+    assert isinstance(on, dict), "on: must be a mapping, got {!r}".format(on)
+    return on
+
+
+def assert_trigger_policy(workflow):
+    """Refuse a workflow whose CI trigger policy is not the one this card chose.
+
+    Raises :class:`AssertionError` naming the violation. It is deliberately
+    strict about shapes it does not know: `push:` as a bare key (unfiltered), a
+    missing `concurrency:` mapping, or `cancel-in-progress: true` are all
+    failures, not skips.
+    """
+    on = _on(workflow)
+
+    pull = on.get("pull_request")
+    assert isinstance(pull, dict), "on.pull_request must be a mapping".format()
+    types = pull.get("types")
+    assert types == PULL_REQUEST_TYPES, (
+        "on.pull_request.types is {!r}, expected {!r} (path A was not chosen; "
+        "a dropped `labeled` stops re-running security-review for a late "
+        "risk:T3 label)".format(types, PULL_REQUEST_TYPES)
+    )
+
+    push = on.get("push")
+    assert isinstance(push, dict), (
+        "on.push must be a mapping with branches: [main] and tags: ['*'], got "
+        "{!r} — an unfiltered `push:` runs a second full matrix on every "
+        "pull-request head".format(push)
+    )
+    assert push.get("branches") == PUSH_BRANCHES, (
+        "on.push.branches is {!r}, expected {!r}".format(
+            push.get("branches"), PUSH_BRANCHES
         )
-    push = triggers.get("push")
+    )
+    assert push.get("tags") == PUSH_TAGS, (
+        "on.push.tags is {!r}, expected {!r}".format(push.get("tags"), PUSH_TAGS)
+    )
+
+    concurrency = workflow.get("concurrency")
+    assert isinstance(concurrency, dict), (
+        "concurrency: must be a mapping, got {!r} — without it every event "
+        "queues another full run on the same head".format(concurrency)
+    )
+    group = concurrency.get("group")
+    assert isinstance(group, str) and GROUP_KEY in group, (
+        "concurrency.group is {!r}, expected an expression containing {!r}".format(
+            group, GROUP_KEY
+        )
+    )
+    assert "||" in group, (
+        "concurrency.group is {!r}, expected a `||` fallback: the pull-request "
+        "number is undefined on push".format(group)
+    )
+    cancel = concurrency.get("cancel-in-progress")
+    assert cancel in (False, "false"), (
+        "concurrency.cancel-in-progress is {!r}, expected false — cancelling a "
+        "matrix poisons ci-ok (47343147111 on f820b239)".format(cancel)
+    )
+
+
+def push_trigger_matches(workflow, branch, tag=None):
+    """Whether the parsed `on.push` block matches a branch push or a tag push."""
+    push = _on(workflow).get("push")
     if not isinstance(push, dict):
-        found.append("`on.push:` is unrestricted; it must name main and tags")
-    else:
-        if push.get("branches") != PUSH_BRANCHES:
-            found.append(
-                "`on.push.branches` is {!r}, expected {!r}".format(
-                    push.get("branches"), PUSH_BRANCHES
-                )
-            )
-        if push.get("tags") != PUSH_TAGS:
-            found.append(
-                "`on.push.tags` is {!r}, expected {!r}".format(
-                    push.get("tags"), PUSH_TAGS
-                )
-            )
-    concurrency = document.get("concurrency")
-    if not isinstance(concurrency, dict):
-        found.append("no `concurrency` group: duplicate runs on one SHA are allowed")
-    else:
-        group = str(concurrency.get("group") or "")
-        if "github.event.pull_request.number" not in group:
-            found.append(
-                "`concurrency.group` is {!r}, not keyed on the pull request "
-                "number".format(group)
-            )
-        if "github.ref" not in group:
-            found.append(
-                "`concurrency.group` is {!r}, missing the `|| github.ref` "
-                "fallback that `push` needs".format(group)
-            )
-        cancel = concurrency.get("cancel-in-progress")
-        if cancel not in (None, False, "false"):
-            found.append(
-                "`concurrency.cancel-in-progress` is {!r}; cancelling in "
-                "progress poisons `ci-ok` on the SHA".format(cancel)
-            )
-    needs = ((document.get("jobs") or {}).get("ci-ok") or {}).get("needs")
-    if needs != CI_OK_NEEDS:
-        found.append("`ci-ok.needs` is {!r}, expected {!r}".format(needs, CI_OK_NEEDS))
-    return found
+        return True
+    branches = push.get("branches") or []
+    tags = push.get("tags") or []
+    if tag is not None:
+        return tag in tags or "*" in tags
+    return branch in branches or "*" in branches
 
 
-class CiWorkflowTest(unittest.TestCase):
+class CiTriggerTest(unittest.TestCase):
     def setUp(self):
-        self.document = parse_workflow(WORKFLOW.read_text(encoding="utf-8"))
-
-    def test_the_workflow_matches_the_chosen_path(self):
-        self.assertEqual(CHOSEN_PATH, "B")
-        self.assertEqual(problems(self.document), [])
+        self.workflow = load_workflow()
 
     def test_pull_request_types_match_decision(self):
-        types = self.document["on"]["pull_request"]["types"]
-        self.assertEqual(types, PULL_REQUEST_TYPES)
-
-    def test_the_late_t3_label_still_starts_a_run(self):
-        """Path A would drop `labeled`; path B keeps it, and the test says so."""
-        self.assertIn("labeled", self.document["on"]["pull_request"]["types"])
-        self.assertIn("edited", self.document["on"]["pull_request"]["types"])
+        self.assertEqual(_on(self.workflow)["pull_request"]["types"], PULL_REQUEST_TYPES)
 
     def test_concurrency_group_is_pr_keyed(self):
-        concurrency = self.document["concurrency"]
-        self.assertIn("github.event.pull_request.number", concurrency["group"])
-        self.assertIn("github.ref", concurrency["group"])
-        self.assertNotEqual(concurrency.get("cancel-in-progress"), True)
-        self.assertNotEqual(concurrency.get("cancel-in-progress"), "true")
+        group = self.workflow["concurrency"]["group"]
+        self.assertIn(GROUP_KEY, group)
+        self.assertIn("||", group)
+
+    def test_cancel_in_progress_is_false(self):
+        self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
 
     def test_push_is_main_only(self):
-        push = self.document["on"]["push"]
+        push = _on(self.workflow)["push"]
         self.assertEqual(push["branches"], ["main"])
         self.assertEqual(push["tags"], ["*"])
+        self.assertFalse(push_trigger_matches(self.workflow, "daythread/314-ci-runs"))
+        self.assertTrue(push_trigger_matches(self.workflow, "main"))
+        self.assertTrue(push_trigger_matches(self.workflow, "main", tag="v0.27.0"))
+
+    def test_every_job_is_still_declared(self):
+        self.assertEqual(sorted(self.workflow["jobs"]), sorted(JOBS))
 
     def test_ci_ok_needs_unchanged(self):
-        self.assertEqual(
-            self.document["jobs"]["ci-ok"]["needs"], CI_OK_NEEDS
-        )
+        self.assertEqual(self.workflow["jobs"]["ci-ok"]["needs"], CI_OK_NEEDS)
+
+
+class GuardTest(unittest.TestCase):
+    def test_the_file_passes_the_guard(self):
+        assert_trigger_policy(load_workflow())
 
     def test_guard_detects_old_trigger_set(self):
-        """The pre-change file is the negative control: the guard must reject it."""
-        old = parse_workflow(OLD_WORKFLOW)
-        found = problems(old)
-        self.assertTrue(found, "the guard accepted the pre-change workflow")
-        self.assertTrue(
-            any("unrestricted" in item for item in found),
-            found,
-        )
-        self.assertTrue(
-            any("concurrency" in item for item in found),
-            found,
-        )
+        old = parse_workflow(OLD_TRIGGER_YAML)
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(old)
+        self.assertIn("on.push", str(caught.exception))
+
+    def test_guard_detects_a_narrowed_trigger_set(self):
+        narrowed = parse_workflow(NARROWED_TRIGGER_YAML)
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(narrowed)
+        self.assertIn("labeled", str(caught.exception))
+
+    def test_guard_detects_cancel_in_progress(self):
+        workflow = load_workflow()
+        workflow["concurrency"]["cancel-in-progress"] = "true"
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(workflow)
+        self.assertIn("cancel-in-progress", str(caught.exception))
+
+    def test_guard_detects_a_missing_concurrency_block(self):
+        workflow = load_workflow()
+        del workflow["concurrency"]
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(workflow)
+        self.assertIn("concurrency", str(caught.exception))
 
 
-if __name__ == "__main__":  # pragma: no cover - unittest entry point
+if __name__ == "__main__":
     unittest.main()

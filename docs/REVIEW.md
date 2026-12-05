@@ -104,31 +104,27 @@ sign the clearance for their own tip. It therefore does not close the authorship
 checks out the **base** branch, reads `.github/agent/review-policy.json`, and
 executes no PR code.
 
-## What starts a `ci` run
+### What starts a `ci` run, and what a superseded run looks like
 
-`ci.yml` runs on a push to `main` or a tag, and on a pull request that is
-opened, updated, reopened, edited or labelled. Both halves are deliberate
-(`#314`):
+`ci.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`,
+`labeled`) and on `push` to `main` or a tag. A push to a pull-request branch does
+not start its own run: that commit is covered by the `pull_request` event, and
+running both put two full ten-job runs on one head.
 
-- `pull_request.types` keeps `edited` and `labeled`: a body fixed after a red
-  run, and a `risk:T3` label applied late, must re-run `security-review`,
-  because its checklist reads the body and the label set from the event.
-- `push:` names `main` and tags only, so pushing to a pull request branch no
-  longer starts a second full ten-job run beside the `pull_request` run on the
-  same SHA.
+The workflow declares a `concurrency` group keyed on the pull-request number, so
+a second event for the same PR supersedes the run still **pending**. `push` runs
+fall back to `run_id` and therefore never supersede one another: dropping a
+pending run on `main` would silently skip a merge commit. `cancel-in-progress` is
+absent from the group's intent and set to `false` in the file.
 
-`concurrency.group` is the pull request number, or `github.ref` for a push, so
-a newer push supersedes an older run of the same head. `cancel-in-progress`
-stays `false`: the in-flight run finishes and GitHub drops the superseded
-**pending** run, which reports no conclusion at all and is therefore invisible
-to `gh pr checks` and to `check-verdict.sh`. A **cancelled** run is different —
-it reports `cancelled`, which is red on that SHA until someone reruns it by
-hand: the duplicate runs on `f820b239` (`47343147111`, `47344403728`) and
-`68c177fd` (`47342332433`, `47342332179`, `47342333053`, `47343783459`) are why
-`ci-ok` is not cancellation-neutral. Do not cancel runs to drain the queue.
-
-`tests/test_ci_workflow.py` asserts this on the parsed workflow, and carries the
-pre-change file as its negative control.
+A superseded **pending** run never starts, so it never creates a check-run and
+`gh pr checks` does not list it — that is why superseding is safe and cancelling
+is not. `cancel-in-progress: true` is not an option in this workflow: `ci-ok` is
+a `needs:`-only aggregate with no cancellation handling, so a cancelled matrix
+concludes `fail` and the aggregate with it (`47343147111` and `47344403728` on
+`f820b239`, both `completed/cancelled` while the head's own code was green).
+Never drain a queue by cancelling runs: rerun each cancelled run by hand, or
+push a new head.
 
 ## Requesting review
 
