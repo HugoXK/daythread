@@ -36,13 +36,17 @@ unknown-version policy fails closed to `unattributed`, never to an admit. The
 decision is surfaced in the check summary and through `--attribute <author>`.
 
 A `risk:T3` tip needs a `Security: <40-hex sha> — CLEAR|BLOCK` line from
-Security as the first non-empty line of a pull request comment. The read walks
-every comment page, so a line after the hundredth comment decides like any
-other. The walk stops on a short page; if it reaches `MAX_COMMENT_PAGES` with a
-full page still in hand it fails closed with `security evidence truncated at
-page <n>; a newer line may exist`, and if a page cannot be read it fails closed
-with `security evidence unreadable at page <n> (<error>)` (or the
-`(not a comment list)` form) rather than reporting `CLEAR` from a partial read.
+Security as the first non-empty line of a pull request comment, and only a
+comment whose `user.login` is in the base-branch `securityPosters` allowlist is
+evidence: a stranger's line neither clears nor blocks, and its login is named in
+the summary. A missing, empty or non-list `securityPosters` fails closed naming
+the key, never a silent skip. The read walks every comment page, so a line after
+the hundredth comment decides like any other. The walk stops on a short page; if
+it reaches `MAX_COMMENT_PAGES` with a full page still in hand it fails closed
+with `security evidence truncated at page <n>; a newer line may exist`, and if a
+page cannot be read it fails closed with `security evidence unreadable at page
+<n> (<error>)` (or the `(not a comment list)` form) rather than reporting
+`CLEAR` from a partial read.
 """
 
 from __future__ import annotations
@@ -93,6 +97,7 @@ LANE = "daythread"
 LANE_DOMAIN = "daythread.invalid"
 SEAT_PREFIX = "Daythread "
 SUPPORTED_POLICY_VERSION = 3
+SECURITY_POSTER_KEY = "securityPosters"
 GIT_AUTHOR_RE = re.compile(r"^\s*(?P<name>[^<>]*?)\s*<(?P<email>[^<>\s]*)>\s*$")
 
 # `attribution_line` uses this marker so a reader can tell "refused by policy"
@@ -140,6 +145,27 @@ def reviewer_login(policy: dict[str, Any] | None = None) -> str:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return REVIEWER_FALLBACK
+
+
+def normalise_security_posters(value: Any) -> list[str] | None:
+    """The allowlist as logins, or None when the value cannot carry one.
+
+    A missing, empty, non-list or blank-only value is None: the caller must
+    fail closed and name the key, never fall through to "no author rule". A
+    non-string element is dropped rather than trusted.
+    """
+    if not isinstance(value, list):
+        return None
+    logins: list[str] = []
+    for item in value:
+        if isinstance(item, str) and item.strip():
+            logins.append(item.strip())
+    return logins or None
+
+
+def policy_security_posters(policy: dict[str, Any]) -> list[str] | None:
+    """The `securityPosters` allowlist from the base-branch policy, or None."""
+    return normalise_security_posters(policy.get(SECURITY_POSTER_KEY))
 
 
 def policy_version(policy: dict[str, Any]) -> int | None:
@@ -599,20 +625,34 @@ def _security_truncated(page: int) -> str:
     return f"security evidence truncated at page {page}; a newer line may exist"
 
 
-def pull_security_line(number: int, head: str) -> tuple[str | None, str]:
+def pull_security_line(
+    number: int, head: str, security_posters: list[str] | None
+) -> tuple[str | None, str]:
     """Newest accepted Security decision at the tip, or ``None`` and the gap.
 
-    Only pull request comments carry Security evidence. A line bound to another
-    SHA is void for this tip, and nothing is inherited from an earlier head:
-    a new commit re-arms the requirement.
+    Only pull request comments carry Security evidence, and only a comment
+    whose ``user.login`` is in ``security_posters`` is evidence: a stranger's
+    line neither clears nor blocks, and its login is named in the detail so the
+    attempt is visible. An unusable allowlist fails closed and names the key.
 
     Every comment page is read, so a line after the hundredth comment is judged
     like any other. The walk stops on a short or empty page. If it reaches
     ``MAX_COMMENT_PAGES`` with a full page still in hand, or a page cannot be
     read, the answer is the gap and never `CLEAR`: a partial read cannot clear a
     tip, because the decisive line may be on a page that was never fetched.
+
+    A line bound to another SHA is void for this tip, and nothing is inherited
+    from an earlier head: a new commit re-arms the requirement.
     """
+    allowed = normalise_security_posters(security_posters)
+    if allowed is None:
+        return None, (
+            f"review-policy.json carries no usable {SECURITY_POSTER_KEY} "
+            "allowlist — a risk:T3 tip cannot read Security evidence until "
+            ".github/agent/review-policy.json lists who may post it"
+        )
     accepted: list[tuple[str, str]] = []
+    ignored: list[str] = []
     page = 1
     while True:
         if page > MAX_COMMENT_PAGES:
@@ -635,21 +675,38 @@ def pull_security_line(number: int, head: str) -> tuple[str | None, str]:
             break
         for comment in batch:
             result = parse_security_line(str(comment.get("body") or ""), head)
-            if result["accepted"]:
-                accepted.append(
-                    (str(comment.get("created_at") or ""), str(result["decision"]))
-                )
+            if not result["accepted"]:
+                continue
+            login = str((comment.get("user") or {}).get("login") or "")
+            if login not in allowed:
+                ignored.append(login or "(unknown login)")
+                continue
+            accepted.append(
+                (str(comment.get("created_at") or ""), str(result["decision"]))
+            )
         if len(batch) < COMMENTS_PER_PAGE:
             break
         page += 1
+    note = ""
+    if ignored:
+        note = (
+            f" (ignored Security: line from {ignored[-1]}: not in "
+            f"{SECURITY_POSTER_KEY})"
+        )
     if not accepted:
+        if ignored:
+            return None, (
+                f"Security: line at {head} is from {ignored[-1]}, which is not in "
+                f"{SECURITY_POSTER_KEY} (.github/agent/review-policy.json) — "
+                "only an allowlisted login can clear or block a risk:T3 tip"
+            )
         return None, (
             f"no Security: line at {head} — a risk:T3 pull request needs "
             "`Security: <40-hex sha> — CLEAR|BLOCK` at its tip"
         )
     accepted.sort(key=lambda item: item[0])
     decision = accepted[-1][1]
-    return decision, f"Security {decision} at {head}"
+    return decision, f"Security {decision} at {head}{note}"
 
 
 def is_docs_only(paths: list[str]) -> bool:
@@ -763,24 +820,39 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
 
 
 def evaluate(
-    pull: dict[str, Any], reviewer: str, auto_pass_t0_docs: bool
+    pull: dict[str, Any],
+    reviewer: str,
+    auto_pass_t0_docs: bool,
+    security_posters: list[str] | None = None,
 ) -> tuple[bool, str]:
+    """One pull request's decision. `security_posters` is the base-branch allowlist.
+
+    It is not used on a non-`risk:T3` pull request, so that path is unchanged.
+    On a T3 tip an unusable allowlist is a failure naming the policy key, and a
+    Security line from outside it is excluded rather than read as refusal.
+    """
     head = str(pull["head"]["sha"])
     labels = {
         str(label.get("name", "")) for label in (pull.get("labels") or [])
     }
+    security_note = ""
     if "risk:T3" in labels:
         # Fail-closed and tip-only: a T3 tip needs an accepted Security line
         # before any verdict is read, and a BLOCK is never reported as missing.
-        decision, security_detail = pull_security_line(int(pull["number"]), head)
+        decision, security_detail = pull_security_line(
+            int(pull["number"]), head, security_posters
+        )
         if decision is None:
             return False, security_detail
         if decision == "BLOCK":
             return False, (
                 f"Security BLOCK at {head} — the Security seat refused this tip"
             )
+        security_note = security_detail
     verdict, detail = newest_verdict(pull, reviewer)
     if verdict is not None:
+        if verdict and security_note:
+            return True, f"{detail} [{security_note}]"
         return verdict, detail
     if auto_pass_t0_docs:
         files = pull_files(int(pull["number"]), int(pull.get("changed_files") or 0))
@@ -937,6 +1009,7 @@ def payload_head(payload: dict[str, Any], number: int) -> str:
 def main() -> None:
     policy = load_policy()
     reviewer = reviewer_login(policy)
+    security_posters = policy_security_posters(policy)
     auto_pass_t0_docs = policy.get("t0DocsAutoPass") is True
     payload = event()
     numbers = pull_numbers(payload)
@@ -952,7 +1025,9 @@ def main() -> None:
             if pull.get("draft") is True:
                 print(f"review-gate: #{number} is a draft; skipped")
                 continue
-            ok, detail = evaluate(pull, reviewer, auto_pass_t0_docs)
+            ok, detail = evaluate(
+                pull, reviewer, auto_pass_t0_docs, security_posters
+            )
             attribution = report_attribution(number, pull, policy)
             publish_check(pull, ok, detail, attribution=attribution)
         except (KeyboardInterrupt, SystemExit):
