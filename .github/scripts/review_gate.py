@@ -39,9 +39,10 @@ A `risk:T3` tip needs a `Security: <40-hex sha> — CLEAR|BLOCK` line from
 Security as the first non-empty line of a pull request comment. The read walks
 every comment page, so a line after the hundredth comment decides like any
 other. The walk stops on a short page; if it reaches `MAX_COMMENT_PAGES` with a
-full page still in hand, or a page cannot be read, the tip is failed with
-`security evidence truncated at page <n>; a newer line may exist` rather than
-reported `CLEAR` from a partial read.
+full page still in hand it fails closed with `security evidence truncated at
+page <n>; a newer line may exist`, and if a page cannot be read it fails closed
+with `security evidence unreadable at page <n> (<error>)` (or the
+`(not a comment list)` form) rather than reporting `CLEAR` from a partial read.
 """
 
 from __future__ import annotations
