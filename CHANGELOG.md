@@ -47,7 +47,12 @@
   from the profile (read-only for `fs_read`, read-write for `fs_write`, a nested
   grant mounted once) alongside the `--memory`/`--pids-limit`/`-e NAME` flags
   `#299` carries; a declared `max_cpu_seconds` stays refused because it is not a
-  `--cpus` cap.
+  `--cpus` cap. The run database is a harness file the declaration does not
+  imply: the seatbelt policy grants `$HOME/daythread.db` and its `-wal`/`-shm`
+  siblings by `(literal …)` so a narrowed `fs_write` still opens `--db`, while
+  `docker` and `landlock` refuse a `fs_write` that leaves out `$HOME` by name,
+  because they can only grant whole directories and granting the home would
+  silently widen the declaration.
 
 - External adapter responses are recorded for deterministic replay (#247): migration v28 adds `run_recordings`, one redacted and bounded row per
   (run, step, adapter) for connector and MCP calls and for external-facing

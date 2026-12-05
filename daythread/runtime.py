@@ -444,6 +444,10 @@ def _run_isolated(
             profile=profile,
             allow_network=allow_network,
             step_temp=step_temp,
+            # The child always opens ``--db``; hand the plan the file so the
+            # seatbelt policy can grant it and docker/landlock can refuse a
+            # write surface that cannot host it.
+            run_db=Path(file_db),
         )
     except ValidationError as exc:
         # A refusal is evidence too, and it must never look like a start.

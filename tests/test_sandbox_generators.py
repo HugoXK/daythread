@@ -77,6 +77,11 @@ class GeneratorTest(unittest.TestCase):
         return [json.loads(line[len("(subpath "):-1]) for line in lines
                            if line.startswith("(subpath ")]
 
+    @staticmethod
+    def _literals(lines):
+        return [json.loads(line[len("(literal "):-1]) for line in lines
+                           if line.startswith("(literal ")]
+
     def test_seatbelt_denies_by_default_and_rewrites_to_deny_default(self):
         policy = self._policy(profile_undeclared())
         self.assertTrue(policy.startswith(
@@ -139,6 +144,32 @@ class GeneratorTest(unittest.TestCase):
             '(literal "/dev/stdout")',
             '(literal "/dev/stderr")',
         ])
+
+    def test_seatbelt_grants_the_run_database_under_a_narrowed_profile(self):
+        """A narrowed ``fs_write`` still opens the ``--db`` it is handed.
+
+        ``_run_isolated`` always passes ``--db <home>/daythread.db`` and
+        ``tool_runner`` writes events, so the database is a harness grant: read
+        *and* write for the database and its ``-wal``/``-shm`` siblings.  Without
+        it a ``fs_write=()`` or ``$HOME/out`` policy is accepted and the child
+        dies at its first SQLite open; the whole home stays unwritable.
+        """
+        run_db = self.home / "daythread.db"
+        sidecars = [run_db] + [Path(str(run_db) + suffix) for suffix in ("-wal", "-shm")]
+        for profile in (SandboxProfile(fs_write=()),
+                        SandboxProfile(fs_write=("$HOME/out",))):
+            with self.subTest(write=list(profile.fs_write)):
+                policy = sandbox.seatbelt_profile(
+                    profile, self.home, self.step, run_db=run_db)
+                for header in ("(allow file-read*", "(allow file-write*"):
+                    literals = self._literals(self._block(policy, header))
+                    for path in sidecars:
+                        self.assertIn(str(path), literals,
+                                      "{} does not grant {}".format(header, path))
+                reads = self._paths(self._block(policy, "(allow file-read*"))
+                self.assertNotIn(str(self.home), reads)
+                writes = self._paths(self._block(policy, "(allow file-write*"))
+                self.assertNotIn(str(self.home), writes)
 
     def test_seatbelt_limits_fail_closed(self):
         with self.assertRaises(SandboxUnsupported) as caught:

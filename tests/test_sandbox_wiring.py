@@ -337,21 +337,56 @@ class SandboxWiringTest(unittest.TestCase):
                       sandbox.enforceability(DEFAULT_PROFILE, "bogus"))
         self.assertIsNone(sandbox.enforceability(hosts, "none"))
 
-    def test_a_file_surface_narrower_than_home_is_refused_by_name(self):
-        """Only ``bwrap`` still refuses; ``docker`` and ``sandbox-exec`` enforce.
+    def test_a_narrowed_write_surface_is_granted_the_db_or_refused_by_name(self):
+        """Every backend either hosts the run database or refuses the shape.
 
-        ``bwrap`` binds the whole run home read-write, so a narrower declaration
-        would be widened; it refuses by name. ``#300`` moved the other two onto
-        per-profile mounts and a deny-default policy, so they apply it instead.
+        ``_run_isolated`` always passes ``--db <home>/daythread.db`` and the
+        child opens it before any tool work. ``sandbox-exec`` grants the
+        database and its ``-wal``/``-shm`` siblings by literal; ``docker`` and
+        ``landlock`` can only grant a whole directory, which would silently
+        widen ``fs_write``, so they refuse the shape before a child exists.
         """
         reads = str(self.home / "notes")
-        write = str(self.home / "out")
-        cases = (
-            (SandboxProfile(fs_write=()), "fs_write", [], []),
-            (SandboxProfile(fs_write=("$HOME/out",)), "fs_write", [], [write]),
-            (SandboxProfile(fs_read=("$HOME/notes",)), "fs_read", [reads], None),
-        )
-        for profile, field, declared_reads, declared_writes in cases:
+        narrowed = (SandboxProfile(fs_write=()),
+                    SandboxProfile(fs_write=("$HOME/out",)))
+        for profile in narrowed:
+            for backend in ("docker", "landlock"):
+                with self.subTest(backend=backend, write=list(profile.fs_write)):
+                    reason = sandbox.enforceability(profile, backend)
+                    self.assertIn("run database", reason)
+                    with self.assertRaises(SandboxUnsupported) as caught:
+                        self._plan(backend, profile=profile)
+                    self.assertIn("run database", str(caught.exception))
+            with self.subTest(backend="sandbox-exec", write=list(profile.fs_write)):
+                self.assertIsNone(
+                    sandbox.enforceability(profile, "sandbox-exec"))
+                policy = self._plan("sandbox-exec", profile=profile).argv[2]
+                lines = policy.splitlines()
+                for header in ("(allow file-read*", "(allow file-write*"):
+                    block = "\n".join(
+                        lines[lines.index(header) + 1:lines.index(")", lines.index(header))])
+                    self.assertIn(str(self.home / "daythread.db"), block)
+                self.assertNotIn(
+                    "(subpath {})".format(json.dumps(str(self.home))), policy)
+        # A read-only narrowing is not a write narrowing: docker keeps the run
+        # home read-write and mounts the declared read root read-only.
+        read_only = SandboxProfile(fs_read=("$HOME/notes",))
+        for backend in ("docker", "sandbox-exec", "landlock"):
+            with self.subTest(backend=backend, field="fs_read"):
+                self.assertIsNone(sandbox.enforceability(read_only, backend))
+        docker = list(self._plan("docker", profile=read_only).argv)
+        self.assertIn("{}:{}:ro".format(reads, reads), docker)
+        self.assertIn("{}:{}".format(self.home, self.home), docker)
+        policy = self._plan("sandbox-exec", profile=read_only).argv[2]
+        self.assertIn("(subpath {})".format(json.dumps(reads)), policy)
+        # A run database outside the run home cannot be bind-mounted either.
+        with self.subTest(backend="docker", field="run-db-outside-home"):
+            with self.assertRaises(SandboxUnsupported) as caught:
+                self._plan("docker", run_db=self.home.parent / "elsewhere.db")
+            self.assertIn("outside", str(caught.exception))
+        # bwrap still refuses any narrowing at all (it binds the whole home).
+        for profile in narrowed + (read_only,):
+            field = "fs_read" if profile.fs_read else "fs_write"
             with self.subTest(backend="bwrap", field=field):
                 reason = sandbox.enforceability(profile, "bwrap")
                 self.assertIn(field, reason)
@@ -359,32 +394,6 @@ class SandboxWiringTest(unittest.TestCase):
                 with self.assertRaises(SandboxUnsupported) as caught:
                     self._plan("bwrap", profile=profile)
                 self.assertIn(field, str(caught.exception))
-            with self.subTest(backend="docker", field=field):
-                self.assertIsNone(sandbox.enforceability(profile, "docker"))
-                docker = list(self._plan("docker", profile=profile).argv)
-                for path in declared_reads:
-                    self.assertIn("{}:{}:ro".format(path, path), docker)
-                for path in declared_writes or []:
-                    self.assertIn("{}:{}".format(path, path), docker)
-                if not declared_reads and declared_writes == []:
-                    # An empty write set grants no home mount at all: the
-                    # container keeps the read-only root and the tmpfs only.
-                    home_mount = "{}:{}".format(self.home, self.home)
-                    self.assertNotIn(home_mount, docker)
-            with self.subTest(backend="sandbox-exec", field=field):
-                self.assertIsNone(sandbox.enforceability(profile, "sandbox-exec"))
-                policy = self._plan("sandbox-exec", profile=profile).argv[2]
-                self.assertIn("(deny default)", policy)
-                for path in declared_reads + (declared_writes or []):
-                    self.assertIn("(subpath {})".format(json.dumps(path)), policy)
-                if not declared_reads and declared_writes == []:
-                    self.assertNotIn(
-                        "(subpath {})".format(json.dumps(str(self.home))), policy)
-        # The declared default is the legacy surface, and landlock really does
-        # enforce a narrowed declaration, so neither is refused.
-        self.assertIsNone(sandbox.enforceability(DEFAULT_PROFILE, "docker"))
-        self.assertIsNone(
-            sandbox.enforceability(SandboxProfile(fs_write=("$HOME/out",)), "landlock"))
 
     def test_env_allow_cannot_take_over_a_plan_name(self):
         for name in ("DAYTHREAD_HOME", "HOME", "PYTHONPATH", "TMPDIR", "USER"):

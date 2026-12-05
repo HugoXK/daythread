@@ -136,13 +136,13 @@ def _legacy_file_refusal(
 ) -> Optional[str]:
     """Why a home-wide file surface cannot honour this declaration.
 
-    ``sandbox-exec``/``docker``/``bwrap`` give the child the whole run home
-    read-write and the package tree read-only. A declaration is narrower than
-    that surface when it adds a read root (the child could read everything) or
-    leaves ``$HOME`` out of ``fs_write`` (``[]`` means "no writes" and any
-    subdirectory is a narrower grant). Those backends then enforce the opposite
-    of what was declared, so the run is refused by name instead of recording a
-    limit that never applied.
+    ``bwrap`` gives the child the whole run home read-write and the package
+    tree read-only (it is the only entry in ``_LEGACY_FILE_BACKENDS``). A
+    declaration is narrower than that surface when it adds a read root (the
+    child could read everything) or leaves ``$HOME`` out of ``fs_write``
+    (``[]`` means "no writes" and any subdirectory is a narrower grant). bwrap
+    then enforces the opposite of what was declared, so the run is refused by
+    name instead of recording a limit that never applied.
     """
     narrowed: List[str] = []
     if profile.fs_read:
@@ -155,6 +155,41 @@ def _legacy_file_refusal(
     return (
         "{} cannot enforce {} narrower than the run home; the run is refused "
         "rather than run unenforced".format(name, ", ".join(narrowed))
+    )
+
+
+def _path_covered(path: Path, roots: List[str]) -> bool:
+    """Whether one of ``roots`` already grants ``path`` (equal or ancestor)."""
+    target = str(path)
+    for root in roots:
+        root = str(root).rstrip("/")
+        if target == root or target.startswith(root + "/"):
+            return True
+    return False
+
+
+def _run_db_refusal(
+    profile: sandbox_profile.SandboxProfile, name: str
+) -> Optional[str]:
+    """Why this backend cannot host the run database under ``fs_write``.
+
+    ``_run_isolated`` always hands the child ``--db <home>/daythread.db`` and
+    ``tool_runner`` writes events, so the child needs the database *and* the
+    ``-wal``/``-shm`` siblings SQLite creates next to it readable and
+    writable.  ``docker`` and ``landlock`` grant whole directories: hosting the
+    database there means granting ``$HOME`` itself, which would silently widen
+    a narrowed ``fs_write``.  That shape is refused by name before a child
+    exists instead of being accepted and failing inside the sandbox.
+    """
+    roots = {str(entry).rstrip("/") for entry in profile.fs_write}
+    if "$HOME" in roots:
+        return None
+    return (
+        "{} cannot host the run database ($HOME/daythread.db and its -wal/-shm "
+        "siblings) outside a home-wide fs_write: the backend grants whole "
+        "directories, so the run is refused rather than the home widened; "
+        "declare $HOME or select sandbox-exec, which grants the database file "
+        "by literal".format(name)
     )
 
 
@@ -195,6 +230,10 @@ def enforceability(
     # it. ``bwrap`` keeps the refusal it had.
     if name in _LEGACY_FILE_BACKENDS:
         return _legacy_file_refusal(profile, name)
+    if name in ("docker", "landlock"):
+        # The run database lives in ``$HOME``; these backends grant whole
+        # directories, so a narrowed ``fs_write`` is refused by name.
+        return _run_db_refusal(profile, name)
     return None
 
 
@@ -329,6 +368,7 @@ def wrap_plan(
     profile: Optional[sandbox_profile.SandboxProfile] = None,
     allow_network: bool = True,
     step_temp: Optional[Path] = None,
+    run_db: Optional[Path] = None,
 ) -> SandboxPlan:
     """Resolve backend and profile into one plan.
 
@@ -356,6 +396,11 @@ def wrap_plan(
                 name, ", ".join(resolved.network_hosts or ())
             )
         )
+    if run_db is None and name != "none":
+        # The child is handed ``--db <home>/daythread.db`` by ``_run_isolated``;
+        # a plan built without one still covers that file, so the generators
+        # cannot accept a write surface that cannot host it.
+        run_db = home_path / "daythread.db"
     temp_path = home_path
     if name != "none":
         # The step temp is the caller's directory, and a declared path is a
@@ -367,10 +412,12 @@ def wrap_plan(
         argv: Tuple[str, ...] = tuple(command)
         env: Optional[Tuple[Tuple[str, str], ...]] = None
     elif name == "sandbox-exec":
-        argv = tuple(_sandbox_exec(command, home_path, temp_path, resolved, allow_network))
+        argv = tuple(_sandbox_exec(
+            command, home_path, temp_path, resolved, allow_network, run_db))
         env = _child_env(resolved, home_path, name, temp_path)
     elif name == "docker":
-        argv = tuple(_docker(command, conn, home_path, temp_path, resolved, allow_network))
+        argv = tuple(_docker(
+            command, conn, home_path, temp_path, resolved, allow_network, run_db))
         env = _child_env(resolved, home_path, name, temp_path)
     elif name == "bwrap":
         argv = tuple(_bwrap(command, home_path, resolved, allow_network))
@@ -409,6 +456,7 @@ def seatbelt_profile(
     step_temp: Path,
     *,
     allow_network: bool = True,
+    run_db: Optional[Path] = None,
 ) -> str:
     """The seatbelt policy text for one profile (pure: no Mac needed).
 
@@ -431,6 +479,18 @@ def seatbelt_profile(
     reads = list(resolve_paths(profile.fs_read, home, step_temp, "fs_read"))
     writes = _fold_nested(
         list(resolve_paths(profile.fs_write, home, step_temp, "fs_write")))
+    # Harness grant: the run database and the ``-wal``/``-shm`` siblings SQLite
+    # creates next to it. ``_run_isolated`` always passes ``--db`` and the
+    # tool runner writes events, so the child needs read *and* write on these
+    # files even when ``fs_write`` names no directory that covers them.  One
+    # literal per file, not the home: a narrowed declaration stays narrowed.
+    harness: List[str] = []
+    if run_db is not None:
+        granted = [str(item) for item in reads + writes]
+        db = Path(run_db).resolve()
+        for path in [db] + [Path(str(db) + suffix) for suffix in ("-wal", "-shm")]:
+            if not _path_covered(path, granted):
+                harness.append(str(path))
     lines = [
         "(version 1)",
         "(deny default)",
@@ -445,10 +505,14 @@ def seatbelt_profile(
         if path not in seen:
             seen.append(path)
             lines.append("  (subpath {})".format(json.dumps(path)))
+    for path in harness:
+        lines.append("  (literal {})".format(json.dumps(path)))
     lines.append(")")
     lines.append("(allow file-write*")
     for path in [str(item) for item in writes]:
         lines.append("  (subpath {})".format(json.dumps(path)))
+    for path in harness:
+        lines.append("  (literal {})".format(json.dumps(path)))
     lines.extend([
         '  (literal "/dev/null")',
         '  (literal "/dev/stdout")',
@@ -564,11 +628,13 @@ def _sandbox_exec(
     step_temp: Path,
     profile: sandbox_profile.SandboxProfile,
     allow_network: bool,
+    run_db: Optional[Path] = None,
 ) -> List[str]:
     executable = shutil.which("sandbox-exec")
     if platform.system() != "Darwin" or not executable:
         raise ValidationError("sandbox-exec is only available on macOS")
-    policy = seatbelt_profile(profile, home, step_temp, allow_network=allow_network)
+    policy = seatbelt_profile(
+        profile, home, step_temp, allow_network=allow_network, run_db=run_db)
     return [executable, "-p", policy] + list(command)
 
 
@@ -579,10 +645,18 @@ def _docker(
     step_temp: Path,
     profile: sandbox_profile.SandboxProfile,
     allow_network: bool,
+    run_db: Optional[Path] = None,
 ) -> List[str]:
     executable = shutil.which("docker")
     if not executable:
         raise ValidationError("docker is not installed")
+    refusal = _run_db_refusal(profile, "docker")
+    if refusal:
+        raise SandboxUnsupported(refusal)
+    if run_db is not None and not _path_covered(Path(run_db).resolve(), [str(home)]):
+        raise SandboxUnsupported(
+            "docker binds only the run home; the run database {} is outside "
+            "it, so the child could not open --db".format(Path(run_db).resolve()))
     image = str(get_setting(conn, "sandbox.docker_image", "daythread:latest"))
     container_python = str(
         get_setting(conn, "sandbox.docker_python", "python3") or "python3"
@@ -660,6 +734,9 @@ def _landlock(
 ) -> List[str]:
     from . import sandbox_linux
 
+    refusal = _run_db_refusal(profile, "landlock")
+    if refusal:
+        raise SandboxUnsupported(refusal)
     mode = network_mode(profile, allow_network)
     if mode == "hosts":
         raise SandboxUnsupported(
