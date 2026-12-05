@@ -47,13 +47,15 @@ tip without an accepted line fails with a message naming the head SHA and the
 missing `Security:` line. The check is tip-only: a new commit re-arms it, and a
 line bound to an earlier SHA does not carry over.
 
-The evidence read walks every comment page, so an allowlisted line after the
-hundredth comment is judged like any other; the newest accepted line by
-`created_at` decides the tip. The walk stops on a short page. A hard bound of
+The evidence read walks every comment page, so a line after the hundredth
+comment is judged like any other; the newest accepted line by `created_at`
+decides the tip. The walk stops on a short page. A hard bound of
 400 pages (40,000 comments) exists only so a looping API cannot read forever: if
-the walk reaches it with a full page still in hand, or a page cannot be read,
-the gate fails closed with `security evidence truncated at page <n>; a newer
-line may exist` and never reports `CLEAR` from a partial read, because the
+the walk reaches it with a full page still in hand it fails closed with
+`security evidence truncated at page <n>; a newer line may exist`, and a page
+that cannot be read fails closed with `security evidence unreadable at page <n>
+(<error>); a newer line may exist` (`(not a comment list)` when the payload is
+not a list). Neither ever reports `CLEAR` from a partial read, because the
 decisive line may be on a page that was never fetched.
 
 `Security-clear: <sha>`, a SHA that is not 40 hex characters, a SHA other than
