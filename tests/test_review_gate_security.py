@@ -818,23 +818,29 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Security BLOCK", detail)
 
-    def test_a_stranger_block_cannot_downgrade_a_later_allowlisted_clear(self):
+    def test_a_stranger_block_newer_than_an_allowlisted_clear_is_not_evidence(self):
+        # The stranger's BLOCK is the newest line at the tip, so removing the
+        # author filter flips this test red — that is the direction AC3 pins.
+        # The old fixture put the stranger first, so "newest wins" decided the
+        # outcome and the filter was never exercised (#350).
         ok, detail = self._evaluate(
             [
                 comment(
-                    "Security: {} — BLOCK".format(HEAD),
-                    who="someone-else",
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="HugoXK",
                     created_at="2026-01-01T00:00:00Z",
                 ),
                 comment(
-                    "Security: {} — CLEAR".format(HEAD),
-                    who="HugoXK",
+                    "Security: {} — BLOCK".format(HEAD),
+                    who="someone-else",
                     created_at="2026-01-02T00:00:00Z",
                 ),
                 comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
             ]
         )
         self.assertTrue(ok, detail)
+        self.assertNotIn("Security BLOCK", detail)
+        self.assertIn("someone-else", detail)
 
     def test_a_stranger_block_after_an_allowlisted_clear_cannot_turn_it(self):
         # The direction the older test misses: the allowlisted CLEAR is first
