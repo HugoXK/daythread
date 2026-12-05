@@ -292,8 +292,10 @@ class CommittedPolicyTest(unittest.TestCase):
                 datetime.date.fromisoformat(entry["until"])
 
     def test_the_retired_seat_is_unattributed(self):
+        # Daythread Dev 4 has no Bot and no bots-created.json entry; the live
+        # seats (Dev 2, Dev 3, Lead) were admitted in the same policy change.
         result = review_gate.attribute(
-            "Daythread Dev 2", "dev-2@daythread.invalid", self.policy,
+            "Daythread Dev 4", "dev-4@daythread.invalid", self.policy,
             today=datetime.date(2026, 12, 1),
         )
         self.assertEqual(result["state"], "unattributed")
