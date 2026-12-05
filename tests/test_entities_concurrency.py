@@ -76,8 +76,40 @@ class MergeSnapshotLockTest(_Base):
         self.assertIn("lock", locked[0].lower())
 
 
+class MergeValidationLockTest(_Base):
+    def test_merge_takes_the_write_lock_before_it_validates(self):
+        source = self.entity("Maya Chen")
+        target = self.entity("Maya C.")
+        other = connect(self.home / "db.sqlite", timeout=0.05)
+        self.addCleanup(other.close)
+        fired = []
+        locked = []
+
+        def trace(sql):
+            if fired or "SELECT COUNT(*) FROM facts WHERE entity_id IN" not in sql:
+                return
+            fired.append(sql)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                locked.append(str(exc))
+            else:
+                other.rollback()
+
+        self.conn.set_trace_callback(trace)
+        entities.merge(self.conn, source["id"], target["id"], actor="dev1")
+        self.conn.set_trace_callback(None)
+
+        self.assertTrue(fired, "the merge must read the sensitive-fact count")
+        self.assertTrue(
+            locked,
+            "a second writer must not get the write lock during validation",
+        )
+        self.assertIn("lock", locked[0].lower())
+
+
 class SplitGuardTest(_Base):
-    def test_split_refuses_a_fact_moved_after_the_plan_read(self):
+    def test_a_fact_moved_after_the_plan_read_is_kept_and_the_split_completes(self):
         source = self.entity("Maya Chen")
         target = self.entity("Maya C.")
         third = self.entity("Maya C. (other)")
@@ -98,21 +130,25 @@ class SplitGuardTest(_Base):
                 )
 
         self.conn.set_trace_callback(trace)
-        with self.assertRaises(RuntimeError):
-            entities.split(self.conn, merge["id"], actor="dev1")
+        split = entities.split(self.conn, merge["id"], actor="dev1")
         self.conn.set_trace_callback(None)
 
         self.assertTrue(mutated, "the split's guarded update must have run")
-        self.assertEqual(self.scalar("SELECT COUNT(*) FROM entity_merge_splits"), 0)
-        self.assertEqual(
-            self.scalar("SELECT merged_into FROM entities WHERE id = ?", (source["id"],)),
-            target["id"],
-            "the failed split must roll back its un-merge",
+        self.assertEqual(split["restored_facts"], [])
+        self.assertEqual(split["kept_facts"], [moved["id"]])
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM entity_merge_splits"), 1)
+        self.assertIsNone(
+            self.scalar("SELECT merged_into FROM entities WHERE id = ?", (source["id"],))
         )
         self.assertEqual(
             self.scalar("SELECT entity_id FROM facts WHERE id = ?", (moved["id"],)),
-            target["id"],
+            third["id"],
             "the review's third-entity move must not be clobbered",
+        )
+        self.assertEqual(
+            self.scalar("SELECT entity_id FROM facts WHERE id = ?", (moved["id"],)),
+            third["id"],
+            "the row stays where the concurrent writer put it",
         )
 
 
@@ -135,6 +171,40 @@ class RestoreIsolationTest(_Base):
         self.assertEqual(restored.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
 
 
+class KeptAliasSplitTest(_Base):
+    def test_an_alias_moved_after_the_plan_read_is_kept_and_the_split_completes(self):
+        source = self.entity("Maya Chen")
+        target = self.entity("Maya C.")
+        third = self.entity("Maya C. (other)")
+        entities.add_alias(self.conn, source["id"], "M C")
+        merge = entities.merge(self.conn, source["id"], target["id"], actor="dev1")
+
+        mutated = []
+
+        def trace(sql):
+            if mutated or not sql.lstrip().startswith("UPDATE entity_aliases"):
+                return
+            mutated.append(sql)
+            self.conn.execute(
+                "UPDATE entity_aliases SET entity_id = ? WHERE alias = ?",
+                (third["id"], "m c"),
+            )
+
+        self.conn.set_trace_callback(trace)
+        split = entities.split(self.conn, merge["id"], actor="dev1")
+        self.conn.set_trace_callback(None)
+
+        self.assertTrue(mutated, "the split's guarded alias update must have run")
+        self.assertEqual(split["restored_aliases"], ["maya chen"])
+        self.assertEqual(split["kept_aliases"], ["m c"])
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM entity_merge_splits"), 1)
+        self.assertEqual(
+            self.scalar("SELECT entity_id FROM entity_aliases WHERE alias = 'm c'"),
+            third["id"],
+            "the alias stays where the concurrent writer put it",
+        )
+
+
 class ZeroMoveMergeTest(_Base):
     def test_a_merge_that_moves_nothing_is_still_splittable(self):
         source = self.entity("Maya Chen")
@@ -148,9 +218,19 @@ class ZeroMoveMergeTest(_Base):
         self.assertEqual(merge["aliases_moved"], [])
         self.assertIsNone(merge["alias_installed"])
         self.assertEqual(
-            self.scalar("SELECT COUNT(*) FROM entity_merge_moves WHERE merge_id = ?", (merge["id"],)),
+            self.scalar(
+                "SELECT COUNT(*) FROM entity_merge_moves WHERE merge_id = ? AND kind = 'noop'",
+                (merge["id"],),
+            ),
             1,
-            "a zero-move merge must still leave a v29 marker",
+            "a zero-move merge must leave exactly one v29 noop marker",
+        )
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT 1 FROM entity_merge_moves WHERE merge_id = ? AND kind != 'noop'",
+                (merge["id"],),
+            ).fetchone(),
+            "the sentinel must be the only move row",
         )
 
         split = entities.split(self.conn, merge["id"], actor="dev1")

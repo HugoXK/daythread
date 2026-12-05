@@ -479,49 +479,51 @@ def merge(
     """
     if not isinstance(actor, str) or not actor.strip():
         raise ValueError("actor must be a non-empty string")
-    source = _entity_ref(conn, from_entity, allow_merged=True)
-    target = _entity_ref(conn, to_entity, allow_merged=True)
-    if source["id"] == target["id"]:
-        raise ValueError("cannot merge entity {} into itself".format(source["id"]))
-    if source["merged_into"]:
-        raise ValueError(
-            "entity {} is already merged into {}; split that merge first".format(
-                source["id"], source["merged_into"]
-            )
-        )
-    if target["merged_into"]:
-        raise ValueError(
-            "cannot merge into entity {}: it is merged into {}; merge into the "
-            "canonical entity instead".format(target["id"], target["merged_into"])
-        )
-    canonical_target = _canonical_id(conn, target["id"])
-    if canonical_target == source["id"]:
-        raise ValueError(
-            "merging {} into {} would create a cycle: {} already redirects to "
-            "{}".format(source["id"], target["id"], target["id"], source["id"])
-        )
-
-    sensitive = conn.execute(
-        "SELECT COUNT(*) FROM facts WHERE entity_id IN (?, ?) "
-        "AND sensitivity IN ('secret', 'health')",
-        (source["id"], target["id"]),
-    ).fetchone()[0]
-    if sensitive and not consent:
-        raise ValueError(
-            "merge touches {} fact(s) with sensitivity secret/health; pass consent=True "
-            "with a reason to merge them anyway".format(sensitive)
-        )
-    if consent and not (isinstance(reason, str) and reason.strip()):
-        raise ValueError("consent requires a non-empty reason")
-
     if commit and not dry_run and not conn.in_transaction:
-        # BEGIN IMMEDIATE before the first read: the snapshot the move log
-        # is built from must be the state this transaction writes (#306).
-        # Python's deferred BEGIN takes no write lock on a SELECT, so a
-        # concurrent writer could add a fact between the list and the update
-        # and strand it on the husk with no ``entity_merge_moves`` row.
+        # BEGIN IMMEDIATE before the first read, including the entity refs and
+        # every validation read below (#306 F1). A validation that runs before
+        # the lock can be invalidated by a concurrent merge: a second
+        # connection can merge the target into a third entity between the
+        # cycle walk and the write, leaving the outer merge to build a chain.
+        # Python's deferred BEGIN takes no write lock on a SELECT, so the lock
+        # must be taken before the first read, not after it.
         conn.execute("BEGIN IMMEDIATE")
     try:
+            source = _entity_ref(conn, from_entity, allow_merged=True)
+            target = _entity_ref(conn, to_entity, allow_merged=True)
+            if source["id"] == target["id"]:
+                raise ValueError("cannot merge entity {} into itself".format(source["id"]))
+            if source["merged_into"]:
+                raise ValueError(
+                    "entity {} is already merged into {}; split that merge first".format(
+                        source["id"], source["merged_into"]
+                    )
+                )
+            if target["merged_into"]:
+                raise ValueError(
+                    "cannot merge into entity {}: it is merged into {}; merge into the "
+                    "canonical entity instead".format(target["id"], target["merged_into"])
+                )
+            canonical_target = _canonical_id(conn, target["id"])
+            if canonical_target == source["id"]:
+                raise ValueError(
+                    "merging {} into {} would create a cycle: {} already redirects to "
+                    "{}".format(source["id"], target["id"], target["id"], source["id"])
+                )
+
+            sensitive = conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE entity_id IN (?, ?) "
+                "AND sensitivity IN ('secret', 'health')",
+                (source["id"], target["id"]),
+            ).fetchone()[0]
+            if sensitive and not consent:
+                raise ValueError(
+                    "merge touches {} fact(s) with sensitivity secret/health; pass consent=True "
+                    "with a reason to merge them anyway".format(sensitive)
+                )
+            if consent and not (isinstance(reason, str) and reason.strip()):
+                raise ValueError("consent requires a non-empty reason")
+
             spelling = _source_spelling(conn, source, target["id"])
             fact_ids = [
                 row["id"]
@@ -762,17 +764,23 @@ def split(
 
             split_at = utc_now()
             try:
+                restored_fact_now = []
                 for fact_id in restored_facts:
                     moved = conn.execute(
                         "UPDATE facts SET entity_id = ? WHERE id = ? AND entity_id = ?",
                         (source_id, fact_id, target_id),
                     ).rowcount
-                    if moved != 1:
-                        raise RuntimeError(
-                            "fact {} moved while split {} was running; the split was rolled back".format(
-                                fact_id, merge_id
-                            )
-                        )
+                    if moved == 1:
+                        restored_fact_now.append(fact_id)
+                    else:
+                        # A concurrent writer moved the fact after the plan
+                        # read. The split restores exactly what it can still
+                        # see on the target and reports the rest kept, instead
+                        # of aborting the whole undo (#306 F1).
+                        kept_facts.append(fact_id)
+                restored_facts = restored_fact_now
+
+                restored_alias_now = []
                 for alias in restored_aliases:
                     if any(m["kind"] == MERGE_INSTALLED and m["row_id"] == alias for m in moves):
                         moved = conn.execute(
@@ -784,12 +792,12 @@ def split(
                             "UPDATE entity_aliases SET entity_id = ? WHERE alias = ? AND entity_id = ?",
                             (source_id, alias, target_id),
                         ).rowcount
-                    if moved != 1:
-                        raise RuntimeError(
-                            "alias {!r} moved while split {} was running; the split was rolled back".format(
-                                alias, merge_id
-                            )
-                        )
+                    if moved == 1:
+                        restored_alias_now.append(alias)
+                    else:
+                        kept_aliases.append(alias)
+                restored_aliases = restored_alias_now
+
                 conn.execute(
                     "UPDATE entities SET merged_into = NULL, updated_at = ? WHERE id = ?",
                     (split_at, source_id),

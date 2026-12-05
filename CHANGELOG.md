@@ -11,7 +11,10 @@
   spelling owned by a third entity refuses the merge instead of reassigning it.
   Facts with sensitivity `secret`/`health` need `--consent` with a non-empty
   `--reason`. A merge that moves nothing (the target already owns the source
-  spelling) writes a `noop` sentinel, so it is still splittable. `dt entity
+  spelling) writes a `noop` sentinel, so it is still splittable. The merge takes
+  its write lock before it reads anything it validates, so a concurrent merge
+  cannot invalidate the checks; a split reports a row a concurrent writer moved
+  as `kept` instead of aborting the undo. `dt entity
   split <merge_id>` walks the move log (migration **v29**,
   `entity_merge_moves`) and restores exactly the rows that still point at the
   target, deletes the alias the merge installed, clears `merged_into`, and
