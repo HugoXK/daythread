@@ -626,9 +626,13 @@ class OutboundAndDlpGateTest(unittest.TestCase):
         )
         self.assertEqual(request.resource, "maya@example.com")
 
-    def test_unknown_target_is_ask_even_with_a_standing_consent(self):
+    def test_a_parsed_target_on_an_unlisted_domain_is_lifted_by_a_matching_consent(self):
+        # `#353` says an unknown target is `ask`, never `allow`; a target the
+        # classifier *named* is not unknown, and the grant names that same
+        # resource, so the standing consent still narrows the ask. The outbound
+        # ask stays on the item for the record.
         set_setting(self.conn, "dlp.mode", "redact_preview")
-        consent.grant(
+        row = consent.grant(
             self.conn,
             principal="user",
             connector="local",
@@ -641,11 +645,36 @@ class OutboundAndDlpGateTest(unittest.TestCase):
             "message.send",
             {"to": "nobody@unknown.example", "subject": "Deck", "body": "hello"},
         )
+        self.assertIn(run["state"], ("approved", "completed"))
+        item = self._policy_item(run)
+        self.assertEqual(item["decision"], "allow")
+        self.assertEqual(item["outbound"]["decision"], "ask")
+        self.assertEqual(item["consent_id"], row["id"])
+
+    def test_unparsable_target_is_ask_even_with_a_standing_consent(self):
+        # The guard is "consent is never consulted": a matching grant (patched in,
+        # because `consent.grant` refuses a non-address resource) must not lift it.
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        row = consent.grant(
+            self.conn,
+            principal="user",
+            connector="local",
+            action="message.send",
+            resource="maya@example.com",
+        )
+        with mock.patch("daythread.consent.match", return_value=row) as looked_up:
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "message.send",
+                {"to": 123, "subject": "Deck", "body": "hello"},
+            )
         self.assertEqual(run["state"], "pending_approval")
         item = self._policy_item(run)
         self.assertEqual(item["decision"], "ask")
-        self.assertEqual(item["outbound"]["decision"], "ask")
+        self.assertEqual(item["outbound"]["reason"], "unparsable target")
         self.assertNotIn("consent_id", item)
+        looked_up.assert_not_called()
 
     def test_unparsable_target_is_ask_not_allow(self):
         set_setting(self.conn, "dlp.mode", "redact_preview")
