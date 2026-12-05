@@ -292,8 +292,10 @@ class CommittedPolicyTest(unittest.TestCase):
                 datetime.date.fromisoformat(entry["until"])
 
     def test_the_retired_seat_is_unattributed(self):
+        # Daythread Dev 4 has no Bot and no bots-created.json entry; the live
+        # seats (Dev 2, Dev 3, Lead) were admitted in the same policy change.
         result = review_gate.attribute(
-            "Daythread Dev 2", "dev-2@daythread.invalid", self.policy,
+            "Daythread Dev 4", "dev-4@daythread.invalid", self.policy,
             today=datetime.date(2026, 12, 1),
         )
         self.assertEqual(result["state"], "unattributed")
@@ -306,6 +308,18 @@ class CommittedPolicyTest(unittest.TestCase):
         )
         self.assertEqual(result["state"], "admitted")
         self.assertEqual(result["seat"], "Daythread Dev 1")
+
+    def test_every_live_seat_is_admitted(self):
+        # One case per live seat: dropping a single entry from `authors` leaves
+        # the rest of the suite green and re-opens the unattributed-tip failure
+        # the widened policy fixed. #348.
+        for name in ("Daythread Lead", "Daythread Dev 2", "Daythread Dev 3"):
+            with self.subTest(seat=name):
+                result = review_gate.attribute(
+                    name, review_gate.seat_email(name) or "", self.policy,
+                    today=datetime.date(2026, 12, 1),
+                )
+                self.assertEqual(result["state"], "admitted", result.get("reason"))
 
 
 if __name__ == "__main__":

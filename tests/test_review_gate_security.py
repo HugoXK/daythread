@@ -17,6 +17,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
 
@@ -342,6 +343,149 @@ class SecurityGateTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("no verdict", detail)
 
+
+
+class PagedCommentsApi:
+    """Serve issue comments one page at a time, honouring `page`/`per_page`.
+
+    `FakeApi` above answers every query with the whole list, so it cannot
+    witness `#345`: a fake that returns everything for every page hides both a
+    single-request read and a silent stop at a page bound.
+    """
+
+    def __init__(self, comments, fail_on_page=None):
+        self.comments = comments
+        self.fail_on_page = fail_on_page
+        self.pages_requested = []
+
+    def __call__(self, path, method="GET", data=None):
+        if "/files" in path:
+            return []
+        if "/pulls/" in path and "/reviews" in path:
+            return []
+        if "/issues/" in path and "/comments" in path:
+            query = parse_qs(urlparse(path).query)
+            per_page = int(query.get("per_page", ["30"])[0])
+            page = int(query.get("page", ["1"])[0])
+            self.pages_requested.append(page)
+            if self.fail_on_page == page:
+                raise RuntimeError("comments API is down")
+            start = (page - 1) * per_page
+            return self.comments[start : start + per_page]
+        if "/commits/" in path and "/comments" in path:
+            return []
+        raise AssertionError("unexpected API path: {}".format(path))
+
+
+def long_comment_list(count=3001, first="CLEAR", last="BLOCK", verdict=True):
+    """`count` comments, oldest first: a decision at position 1 and at the end.
+
+    GitHub returns issue comments oldest first, so position 1 is the oldest and
+    the last position is the newest — which is what "newest wins" has to read.
+    """
+    comments = [
+        comment(
+            "Security: {} — {}".format(HEAD, first),
+            who="HugoXK",
+            created_at="2026-01-01T00:00:00Z",
+        )
+    ]
+    if verdict:
+        comments.append(
+            comment(
+                "Verdict: PASS at " + HEAD,
+                who="HugoXK-bot",
+                created_at="2026-01-01T00:00:01Z",
+            )
+        )
+    while len(comments) < count - 1:
+        comments.append(
+            comment(
+                "note {}: no Security value here".format(len(comments)),
+                who="HugoXK",
+                created_at="2026-01-01T00:00:02Z",
+            )
+        )
+    comments.append(
+        comment(
+            "Security: {} — {}".format(HEAD, last),
+            who="HugoXK",
+            created_at="2026-01-02T00:00:00Z",
+        )
+    )
+    return comments
+
+
+class SecurityCommentWalkTest(unittest.TestCase):
+    """`#345`: the Security read walks every page, and a partial read fails closed."""
+
+    def _evaluate(self, fake, labels=("risk:T3",)):
+        with patch.object(review_gate, "api", fake):
+            return review_gate.evaluate(
+                pull(labels=list(labels)), "HugoXK-bot", False, ALLOWLIST
+            )
+
+    def _pull(self, fake):
+        with patch.object(review_gate, "api", fake):
+            return review_gate.pull_security_line(7, HEAD, ALLOWLIST)
+
+    def test_a_newer_block_on_the_last_page_beats_a_clear_on_the_first(self):
+        fake = PagedCommentsApi(long_comment_list())
+        ok, detail = self._evaluate(fake)
+        self.assertFalse(ok)
+        self.assertIn("Security BLOCK", detail)
+        # The walk reached the end: 3,001 comments are 31 pages, and the last
+        # page was fetched. A single-request read would stop at page 1.
+        self.assertIn(31, fake.pages_requested)
+        self.assertEqual(sorted(fake.pages_requested), list(range(1, 32)))
+
+    def test_a_newer_clear_on_the_last_page_beats_a_block_on_the_first(self):
+        fake = PagedCommentsApi(long_comment_list(first="BLOCK", last="CLEAR"))
+        ok, detail = self._evaluate(fake)
+        self.assertTrue(ok, detail)
+        self.assertIn(31, fake.pages_requested)
+
+    def test_the_shipped_probe_completes_well_inside_the_bound(self):
+        self.assertGreater(
+            review_gate.MAX_COMMENT_PAGES * review_gate.COMMENTS_PER_PAGE, 3001
+        )
+        # 3,001 comments must not be near the bound at all: 31 pages of 400.
+        self.assertGreater(review_gate.MAX_COMMENT_PAGES, 31)
+
+    def test_a_walk_that_hits_the_bound_fails_closed(self):
+        fake = PagedCommentsApi(long_comment_list())
+        with patch.object(review_gate, "MAX_COMMENT_PAGES", 2):
+            decision, detail = self._pull(fake)
+        self.assertIsNone(decision)
+        self.assertIn("truncated at page 2", detail)
+        self.assertNotIn("Security CLEAR", detail)
+
+    def test_the_truncated_walk_is_not_reported_as_clear(self):
+        fake = PagedCommentsApi(long_comment_list(first="BLOCK", last="CLEAR"))
+        with patch.object(review_gate, "MAX_COMMENT_PAGES", 2):
+            ok, detail = self._evaluate(fake)
+        self.assertFalse(ok)
+        self.assertIn("truncated at page", detail)
+        self.assertNotIn("Security CLEAR", detail)
+
+    def test_the_same_data_decides_block_when_the_bound_allows_the_walk(self):
+        fake = PagedCommentsApi(long_comment_list(first="BLOCK", last="CLEAR"))
+        decision, detail = self._pull(fake)
+        self.assertEqual(decision, "CLEAR")
+        self.assertIn("Security CLEAR", detail)
+
+    def test_a_failed_page_read_fails_closed(self):
+        fake = PagedCommentsApi(long_comment_list(first="CLEAR"), fail_on_page=2)
+        decision, detail = self._pull(fake)
+        self.assertIsNone(decision)
+        self.assertIn("unreadable at page 2", detail)
+        self.assertIn("a newer line may exist", detail)
+
+    def test_a_short_page_ends_the_walk(self):
+        fake = PagedCommentsApi(long_comment_list(count=150, first="CLEAR"))
+        decision, detail = self._pull(fake)
+        self.assertEqual(decision, "BLOCK")
+        self.assertEqual(sorted(fake.pages_requested), [1, 2])
 
 
 class SecurityClaimTestRows(unittest.TestCase):
@@ -691,6 +835,31 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
             ]
         )
         self.assertTrue(ok, detail)
+
+    def test_a_stranger_block_after_an_allowlisted_clear_cannot_turn_it(self):
+        # The direction the older test misses: the allowlisted CLEAR is first
+        # and the stranger BLOCK is newer, so without the allowlist filter the
+        # newer BLOCK wins and the tip fails. With the filter the CLEAR stands
+        # and the summary names the stranger.
+        ok, detail = self._evaluate(
+            [
+                comment(
+                    "Security: {} — CLEAR".format(HEAD),
+                    who="HugoXK",
+                    created_at="2026-01-01T00:00:00Z",
+                ),
+                comment(
+                    "Security: {} — BLOCK".format(HEAD),
+                    who="stranger-block",
+                    created_at="2026-01-02T00:00:00Z",
+                ),
+                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+            ]
+        )
+        self.assertTrue(ok, detail)
+        self.assertIn("stranger-block", detail)
+        self.assertIn("securityPosters", detail)
+        self.assertNotIn("Security BLOCK", detail)
 
     def test_an_ignored_stranger_line_is_named_in_the_green_summary(self):
         ok, detail = self._evaluate(

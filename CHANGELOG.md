@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- The `risk:T3` Security read walks every comment page again (#345). On `main`
+  it was a single `per_page=100` call, so an accepted `BLOCK` at comment 101 was
+  invisible and the tip was reported `CLEAR`; the pending `#337` revision
+  paginated but stopped silently at page 30, which a 3,001-comment probe showed
+  returning `CLEAR` over a newer allowlisted `BLOCK`. The walk now continues
+  while a page is full, stops on a short page, and when it reaches its named
+  `MAX_COMMENT_PAGES` bound (400 pages = 40,000 comments) with a full page in
+  hand, or cannot read a page, it fails closed instead of clearing the tip:
+  `security evidence truncated at page <n>; a newer line may exist` at the
+  bound, and `security evidence unreadable at page <n> (<error>); a newer line
+  may exist` (or the `(not a comment list)` form) when a page read fails.
+  Tests serve 3,001 comments page by page (31 pages) in both directions, a
+  truncated walk, and a raising page read.
 - `review-gate` now checks *who* posts Security evidence on a `risk:T3` tip
   (#318): a `Security: <40-hex sha> — CLEAR|BLOCK` line counts only when its
   `user.login` is in the new `securityPosters` list in

@@ -16,6 +16,7 @@ the file declares, and the negative control at the bottom proves the guard
 rejects the shape this card exists to remove.
 """
 
+import copy
 import unittest
 from pathlib import Path
 
@@ -30,6 +31,11 @@ PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "edited", "labeled"]
 PUSH_BRANCHES = ["main"]
 PUSH_TAGS = ["*"]
 GROUP_KEY = "github.event.pull_request.number"
+# #336: `push` runs have no pull-request number, so they must fall back to a
+# per-run key. Keyed on `github.ref` instead, two quick merges to `main` share
+# one group and the newer merge supersedes the older run *while it is still
+# pending*, i.e. a merge commit silently gets no CI at all.
+RUN_ID_KEY = "github.run_id"
 JOBS = [
     "test",
     "typecheck",
@@ -138,6 +144,12 @@ def assert_trigger_policy(workflow):
         "concurrency.group is {!r}, expected a `||` fallback: the pull-request "
         "number is undefined on push".format(group)
     )
+    assert RUN_ID_KEY in group, (
+        "concurrency.group is {!r}, expected a {!r} fallback: keyed on github.ref "
+        "alone, two quick merges to main land in one group and the newer one "
+        "supersedes the older *pending* run, so a merge commit silently gets no "
+        "CI at all".format(group, RUN_ID_KEY)
+    )
     cancel = concurrency.get("cancel-in-progress")
     assert cancel in (False, "false"), (
         "concurrency.cancel-in-progress is {!r}, expected false — cancelling a "
@@ -168,6 +180,12 @@ class CiTriggerTest(unittest.TestCase):
         group = self.workflow["concurrency"]["group"]
         self.assertIn(GROUP_KEY, group)
         self.assertIn("||", group)
+        self.assertIn(
+            RUN_ID_KEY, group,
+            "the live file must fall back to github.run_id on push: keyed on "
+            "github.ref, two quick merges to main supersede each other and a "
+            "merge commit silently gets no CI",
+        )
 
     def test_cancel_in_progress_is_false(self):
         self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
@@ -209,6 +227,31 @@ class GuardTest(unittest.TestCase):
         with self.assertRaises(AssertionError) as caught:
             assert_trigger_policy(workflow)
         self.assertIn("cancel-in-progress", str(caught.exception))
+
+    def test_guard_rejects_a_ref_keyed_fallback(self):
+        """Negated copy: the pre-#336 `|| github.ref` fallback must be refused.
+
+        The copy keeps the pull-request half of the expression, so the only rule
+        it can trip is the `run_id` fallback; the message must be that one, not an
+        unrelated YAML or shape error.
+        """
+        workflow = copy.deepcopy(load_workflow())
+        live = workflow["concurrency"]["group"]
+        self.assertIn(RUN_ID_KEY, live)
+        mutated = live.replace(RUN_ID_KEY, "github.ref")
+        # The copy must have actually changed and still carry the pull-request
+        # half, otherwise an empty/no-op replace could pass for the wrong reason.
+        self.assertNotEqual(mutated, live)
+        self.assertIn(GROUP_KEY, mutated)
+        workflow["concurrency"]["group"] = mutated
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(workflow)
+        message = str(caught.exception)
+        self.assertIn(RUN_ID_KEY, message)
+        self.assertIn("silently gets no CI", message)
+        # It failed on the fallback rule, not on the trigger set or cancellation.
+        self.assertNotIn("on.push", message)
+        self.assertNotIn("cancel-in-progress", message)
 
     def test_guard_detects_a_missing_concurrency_block(self):
         workflow = load_workflow()
