@@ -11,7 +11,8 @@ from unittest import mock
 
 from daythread import crypto
 from daythread.db import connect, init_db, set_setting
-from daythread.server import ApiServer
+from daythread.server import ApiServer, _rate_limit
+from tests.clock import FrozenClock, frozen_server_clock
 
 
 class ServerV3Test(unittest.TestCase):
@@ -111,11 +112,45 @@ class ServerV3Test(unittest.TestCase):
         conn = connect(self.db_path)
         set_setting(conn, "api.rate_limit_per_minute", "2")
         conn.close()
-        self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
-        self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
-        status, body, _ = self.request("GET", "/v1/facts")
-        self.assertEqual(status, 429)
-        self.assertEqual(body["code"], "rate_limited")
+        # Three requests must share one bucket; pin the clock so a minute
+        # boundary cannot reset the count between them (#383).
+        with frozen_server_clock():
+            self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
+            self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
+            status, body, _ = self.request("GET", "/v1/facts")
+            self.assertEqual(status, 429)
+            self.assertEqual(body["code"], "rate_limited")
+
+    def test_rate_limit_buckets_on_the_wall_clock(self):
+        """#383: the mechanism behind the minute-boundary flake, pinned.
+
+        ``_rate_limit`` anchors its bucket on ``int(time.time())``, so a pair
+        that crosses a minute boundary is *not* limited: the second request
+        opens a fresh ``api_rate`` row. That is the exact window the webhook
+        pair in ``tests/test_error_contract.py`` used to fall into, where the
+        un-limited 202 body has no ``status`` key (``KeyError: 'status'``, CI
+        run 47643869007). The fix is test-side clock control, so this test
+        documents the production semantics instead of changing them.
+        """
+        conn = connect(self.db_path)
+        try:
+            clock = FrozenClock(1800000059.99)
+            with mock.patch("daythread.server.time", clock):
+                self.assertTrue(_rate_limit(conn, "straddle", 1))
+                clock.advance(0.02)  # 60.01: the next wall-clock minute
+                self.assertTrue(_rate_limit(conn, "straddle", 1))
+
+            clock = FrozenClock(1800000059.99)
+            with mock.patch("daythread.server.time", clock):
+                self.assertTrue(_rate_limit(conn, "one-window", 1))
+                self.assertFalse(_rate_limit(conn, "one-window", 1))
+
+            windows = conn.execute(
+                "SELECT COUNT(DISTINCT window_start) FROM api_rate"
+            ).fetchone()[0]
+            self.assertEqual(windows, 2)
+        finally:
+            conn.close()
 
     def test_tick_and_notifications(self):
         status, result, _ = self.request("POST", "/v1/tick", {"job": "morning"})
@@ -182,12 +217,8 @@ class ServerV3Test(unittest.TestCase):
 
         # The server buckets limits by wall-clock minute. Pin the clock so the
         # two requests below cannot straddle a minute boundary, which would
-        # silently move the second request into a fresh bucket.
-        class FrozenClock:
-            def time(self):
-                return 1800000000.0
-
-        with mock.patch("daythread.server.time", FrozenClock()):
+        # silently move the second request into a fresh bucket (#383).
+        with frozen_server_clock():
             self.assertEqual(self.request("GET", "/v1/version")[0], 200)
             second = ApiServer(self.home, self.db_path, port=0).start()
             try:
