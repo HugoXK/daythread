@@ -7,13 +7,27 @@
   it is byte-identical across processes and `PYTHONHASHSEED` values, L2
   normalised, float32 little endian), which means the feature works with zero
   optional dependencies and opens no socket. The content-addressed cache key
-  covers the normalised text, the model, its version, the dimension and the
-  fact's sensitivity partition, so a vector embedded as `normal` is never reused
-  for a `secret` fact, and the vector itself stores no text. Migration **v33**
-  adds `fact_embeddings` (one row per fact and model, with the content hash) and
-  `embedding_meta` (model, dim, source), and backfills nothing: the table stays
-  empty until an explicit reindex (next slice). Nothing reads these vectors yet,
-  so retrieval is unchanged.
+  frames the normalised text, the model, its version, the dimension, the n-gram
+  size and the fact's sensitivity partition with explicit lengths, so a vector
+  embedded as `normal` is never reused for a `secret` fact and no two identities
+  can collide on a separator; the vector itself stores no text. Migration
+  **v34** adds `fact_embeddings` (one row per fact and model, with the content
+  hash) and `embedding_meta` (model, dim, source), and backfills nothing: the
+  table stays empty until an explicit reindex (next slice). A soft-deleted fact
+  is not embedded, and a hard erase (`dt privacy forget --hard`) or
+  `dt privacy purge` now deletes the subject's vector rows with the rest of the
+  record. Nothing reads these vectors yet, so retrieval is unchanged.
+- Per-entity taint (#355): a new `taint_sources` table (migration **v33**)
+  records the taint of webhook events, connector items and messages, and webhook
+  ingestion records each accepted event as `untrusted`. Every step now joins the
+  declared run taint with the entities its arguments name (message, webhook,
+  connector item); a reference the store cannot answer for — including an
+  unreadable row — is `untrusted`, never trusted. An untrusted step is never
+  widened to `allow` by a standing consent, a non-read step that would otherwise
+  be allowed is raised to `ask`, and the executed step payload plus `dt run show`
+  carry `effective_taint` and the source ids it came from.
+
+
 - Connector SDK v1 starts with the manifest contract (#321): a versioned schema
   document (`daythread/schema/connector.v1.json`, shipped as package data), a
   stdlib-only fail-closed validator with a canonical sha256 digest, and

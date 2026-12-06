@@ -884,10 +884,10 @@ class MigrationUndoTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_v32_snapshots_before_it_makes_the_store_unreadable_to_v31(self):
-        # v32 is the step that first makes the store unreadable to a v31 binary;
-        # v33 keeps the same contract against v32, so both must snapshot first.
-        self.assertTrue(migrations.MIGRATIONS[31].destructive)
-        self.assertTrue(migrations.MIGRATIONS[32].destructive)
+        # #373 added a v33 taint migration after the v32 saga one, so pin the
+        # step under test by version instead of assuming it is the last entry.
+        v32 = next(m for m in migrations.MIGRATIONS if m.version == 32)
+        self.assertTrue(v32.destructive)
         conn = connect(self.home / "db.sqlite")
         try:
             self.assertEqual(migrations.migrate(conn, target=31, snapshot=False), 31)
@@ -895,22 +895,17 @@ class MigrationUndoTest(unittest.TestCase):
             conn.close()
         conn = connect(self.home / "db.sqlite")
         try:
-            self.assertEqual(migrations.migrate(conn, target=32), 32)
-        finally:
-            conn.close()
-        snapshots = list(
-            (self.home / "backups").glob("pre-migrate-v31-to-v32-*.db")
-        )
-        self.assertEqual(len(snapshots), 1)
-        conn = connect(self.home / "db.sqlite")
-        try:
             self.assertEqual(migrations.migrate(conn), migrations.LATEST_VERSION)
         finally:
             conn.close()
-        later = list(
-            (self.home / "backups").glob("pre-migrate-v32-to-v33-*.db")
+        # The snapshot is named for the whole plan (31 -> latest), which now
+        # ends at v34; v32's destructive step is still what forces it.
+        snapshots = list(
+            (self.home / "backups").glob(
+                "pre-migrate-v31-to-v{}-*.db".format(migrations.LATEST_VERSION)
+            )
         )
-        self.assertEqual(len(later), 1)
+        self.assertEqual(len(snapshots), 1)
 
 
 class PlanFileRecipeTest(unittest.TestCase):

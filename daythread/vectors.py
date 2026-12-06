@@ -13,6 +13,12 @@ Nothing in this module opens a socket.  Embeddings are derived from facts that
 may be ``secret``, so the store keeps the fact's sensitivity partition and the
 cache key includes it: text embedded for one partition is never reused for
 another.
+
+The cache key is framed with explicit lengths rather than a separator.  Every
+component of the key is caller-supplied text (the model name especially), and a
+separator-joined key lets two different tuples produce the same string -- a
+collision that would hand one model's vector to another.  A length-prefixed
+frame cannot be ambiguous, whatever the components contain.
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ DEFAULT_DIM = 256
 DIM_MIN = 32
 DIM_MAX = 4096
 NGRAM_SIZE = 3
+NGRAM_MIN = 1
+NGRAM_MAX = 64
 
 
 def partitions() -> tuple:
@@ -65,6 +73,18 @@ def _check_dim(dim: Any) -> int:
     return dim
 
 
+def _check_ngram(size: Any) -> int:
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise ValueError("ngram size must be an integer")
+    if size < NGRAM_MIN or size > NGRAM_MAX:
+        raise ValueError(
+            "ngram size must be between {} and {}, got {}".format(
+                NGRAM_MIN, NGRAM_MAX, size
+            )
+        )
+    return size
+
+
 def _check_partition(sensitivity: Any) -> str:
     value = "normal" if sensitivity is None else str(sensitivity)
     if value not in partitions():
@@ -76,6 +96,16 @@ def _check_partition(sensitivity: Any) -> str:
     return value
 
 
+def _frame(fields: Any) -> bytes:
+    """Length-prefix every field so no component can forge a boundary."""
+    framed = bytearray()
+    for field in fields:
+        raw = str(field).encode("utf-8")
+        framed += struct.pack(">I", len(raw))
+        framed += raw
+    return bytes(framed)
+
+
 def content_hash(
     text: Any,
     *,
@@ -84,32 +114,36 @@ def content_hash(
     dim: int = DEFAULT_DIM,
     sensitivity: str = "normal",
 ) -> str:
-    """Cache identity: normalised text + model + version + dim + partition.
+    """Cache identity: format, text, model, version, dim, n-gram size, partition.
 
     The partition is part of the key from the first release.  Adding it later
     would invalidate every cached vector, and reusing a ``normal`` vector for a
-    ``secret`` fact would leak across partitions.
+    ``secret`` fact would leak across partitions.  ``NGRAM_SIZE`` is in the key
+    for the same reason: changing the encoder must invalidate the cache rather
+    than leave vectors of two shapes under one identity.
     """
-    payload = "\x1f".join(
+    payload = _frame(
         (
             EMBEDDING_FORMAT,
             _check_model(model),
             str(version),
-            str(_check_dim(dim)),
+            _check_dim(dim),
+            _check_ngram(NGRAM_SIZE),
             _check_partition(sensitivity),
             normalize_text(text),
         )
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _ngrams(normalized: str) -> list:
     if not normalized:
         return []
+    size = _check_ngram(NGRAM_SIZE)
     padded = " " + normalized + " "
-    if len(padded) <= NGRAM_SIZE:
+    if len(padded) <= size:
         return [padded]
-    return [padded[index : index + NGRAM_SIZE] for index in range(len(padded) - NGRAM_SIZE + 1)]
+    return [padded[index : index + size] for index in range(len(padded) - size + 1)]
 
 
 def embed(text: Any, *, model: str = DEFAULT_MODEL, dim: int = DEFAULT_DIM) -> bytes:
@@ -136,24 +170,28 @@ def embed(text: Any, *, model: str = DEFAULT_MODEL, dim: int = DEFAULT_DIM) -> b
 
 
 def decode(blob: Any, *, dim: Optional[int] = None) -> tuple:
-    """Unpack a stored vector, rejecting a wrong length or a non-finite value."""
+    """Unpack a stored vector, rejecting a wrong length or a non-finite value.
+
+    Without ``dim`` the width comes from the blob, so it is still bounded by the
+    supported range: a truncated or truncated-looking blob must not be read as a
+    valid vector of some other width.
+    """
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise ValueError("vector must be bytes, got {}".format(type(blob).__name__))
     raw = bytes(blob)
+    if len(raw) % 4:
+        raise ValueError("vector length {} is not a multiple of 4".format(len(raw)))
+    implied = len(raw) // 4
     if dim is None:
-        if len(raw) % 4:
-            raise ValueError("vector length {} is not a multiple of 4".format(len(raw)))
-        width = len(raw) // 4
+        width = _check_dim(implied)
     else:
         width = _check_dim(dim)
-        if len(raw) != width * 4:
+        if implied != width:
             raise ValueError(
                 "vector is {} bytes, expected {} for dim {}".format(
                     len(raw), width * 4, width
                 )
             )
-    if width == 0:
-        raise ValueError("vector is empty")
     values = struct.unpack("<{}f".format(width), raw)
     if not all(math.isfinite(value) for value in values):
         raise ValueError("vector carries a non-finite value")
@@ -194,14 +232,10 @@ def _row_dict(row: Any) -> dict:
     return {key: row[key] for key in row.keys()}
 
 
-def load(
-    conn: sqlite3.Connection,
-    fact_id: str,
-    *,
-    model: str = DEFAULT_MODEL,
-    dim: Optional[int] = None,
+def _fetch(
+    conn: sqlite3.Connection, fact_id: str, model: str
 ) -> Optional[dict]:
-    """One stored embedding, with the blob validated before it is returned."""
+    """The stored row for (fact, model), decoded only as far as validation."""
     row = conn.execute(
         "SELECT fact_id, model, dim, vector, content_hash, sensitivity, updated_at"
         " FROM fact_embeddings WHERE fact_id = ? AND model = ?",
@@ -210,11 +244,36 @@ def load(
     if row is None:
         return None
     stored = _row_dict(row)
+    stored["dim"] = _check_dim(stored["dim"])
+    decode(stored["vector"], dim=stored["dim"])
+    return stored
+
+
+def load(
+    conn: sqlite3.Connection,
+    fact_id: str,
+    *,
+    model: str = DEFAULT_MODEL,
+    dim: Optional[int] = None,
+    sensitivity: Optional[str] = None,
+) -> Optional[dict]:
+    """One stored embedding, with the blob validated before it is returned.
+
+    ``sensitivity`` names the partition the caller is allowed to read.  A row
+    stored under another partition is reported as absent, not returned: the
+    caller then re-embeds, and a fact that was reclassified ``secret`` can never
+    be served its old ``normal`` vector.  Raising instead would break a reindex
+    over a reclassified fact.
+    """
+    stored = _fetch(conn, fact_id, model)
+    if stored is None:
+        return None
+    if sensitivity is not None and stored["sensitivity"] != _check_partition(sensitivity):
+        return None
     if dim is not None and stored["dim"] != _check_dim(dim):
         raise ValueError(
             "stored dim {} does not match requested dim {}".format(stored["dim"], dim)
         )
-    decode(stored["vector"], dim=stored["dim"])
     return stored
 
 
@@ -255,6 +314,9 @@ def store(
 ) -> str:
     """Embed one fact idempotently; returns ``stored``, ``unchanged`` or ``missing``.
 
+    ``missing`` covers both a fact that never existed and a fact that was
+    soft-deleted: ``memory.delete_fact`` only sets ``deleted_at``, so the row is
+    still there and embedding it would resurrect erased content into the index.
     A dimension mismatch against an existing row is an error, not an overwrite:
     vectors from different models are not comparable, and silently mixing them
     would corrupt the index that V3 reads.
@@ -271,12 +333,14 @@ def store(
         fact = memory.get_fact(conn, fact_id)
     except KeyError:
         return "missing"
+    if fact.get("deleted_at"):
+        return "missing"
     sensitivity = _check_partition(fact.get("sensitivity"))
     text = fact_text(fact)
     fingerprint = content_hash(
         text, model=model, dim=dim, sensitivity=sensitivity
     )
-    existing = load(conn, fact_id, model=model)
+    existing = _fetch(conn, fact_id, model)
     stamp = now or _utc_now()
     if existing is not None:
         if int(existing["dim"]) != dim:
@@ -285,7 +349,10 @@ def store(
                     fact_id, existing["dim"], dim
                 )
             )
-        if existing["content_hash"] == fingerprint:
+        if (
+            existing["content_hash"] == fingerprint
+            and existing["sensitivity"] == sensitivity
+        ):
             _record_meta(conn, model, dim, stamp)
             return "unchanged"
     _record_meta(conn, model, dim, stamp)
@@ -317,6 +384,9 @@ __all__ = [
     "DIM_MIN",
     "EMBEDDING_FORMAT",
     "MODEL_VERSION",
+    "NGRAM_MAX",
+    "NGRAM_MIN",
+    "NGRAM_SIZE",
     "content_hash",
     "cosine",
     "count",

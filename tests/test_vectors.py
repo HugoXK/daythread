@@ -1,4 +1,4 @@
-"""Local embeddings: determinism, partition-aware cache, and the v33 store (#68 V1).
+"""Local embeddings: determinism, a partition-aware cache, erasure, and the v34 store (#68 V1).
 
 Nothing here changes retrieval: V1 stores vectors that nothing reads yet, so a
 green suite on this file is the whole acceptance bar for the slice.
@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import memory, migrations, vectors
+from daythread import memory, migrations, privacy, vectors
 from daythread.db import connect, init_db
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +73,34 @@ class EmbeddingUnitTest(unittest.TestCase):
         self.assertNotEqual(
             vectors.content_hash("maya", dim=64), vectors.content_hash("maya", dim=128)
         )
+
+    def test_cache_key_cannot_be_forged_through_a_separator(self):
+        # The key used to be a "\x1f"-joined string, so model="a\x1fb" with
+        # version="c" produced the same key as model="a" with version="b\x1fc".
+        # Two different identities, one cached vector.
+        left = vectors.content_hash("maya", model="a\x1fb", version="c")
+        right = vectors.content_hash("maya", model="a", version="b\x1fc")
+        self.assertNotEqual(left, right)
+        # The framing is length-prefixed, so a field that *contains* the old
+        # separator is not even special.
+        self.assertEqual(left, vectors.content_hash("maya", model="a\x1fb", version="c"))
+
+    def test_cache_key_includes_the_ngram_size(self):
+        original = vectors.NGRAM_SIZE
+        self.addCleanup(setattr, vectors, "NGRAM_SIZE", original)
+        three = vectors.content_hash("maya is co-founder")
+        vectors.NGRAM_SIZE = 4
+        self.assertNotEqual(three, vectors.content_hash("maya is co-founder"))
+        vectors.NGRAM_SIZE = original
+        self.assertEqual(three, vectors.content_hash("maya is co-founder"))
+
+    def test_decode_rejects_a_width_outside_the_supported_range(self):
+        with self.assertRaises(ValueError):
+            vectors.decode(b"\x00" * 4)  # one float: not a vector dimension
+        with self.assertRaises(ValueError):
+            vectors.decode(b"\x00" * (4 * (vectors.DIM_MAX + 1)))
+        with self.assertRaises(ValueError):
+            vectors.decode(b"\x00" * 3)
 
     def test_cosine_is_symmetric_and_bounded(self):
         left = vectors.embed("maya co-founder", dim=64)
@@ -136,6 +164,22 @@ class VectorStoreTest(unittest.TestCase):
         self.assertIsNone(vectors.load(self.conn, "no-such-fact"))
         self.assertEqual(vectors.count(self.conn), 0)
 
+    def test_a_soft_deleted_fact_is_not_embedded(self):
+        # memory.delete_fact only sets deleted_at, so the row is still readable
+        # and the naive store() would put erased content back into the index.
+        self.assertEqual(vectors.store(self.conn, self.fact["id"]), "stored")
+        memory.delete_fact(self.conn, self.fact["id"])
+        self.assertEqual(vectors.store(self.conn, self.fact["id"]), "missing")
+        row = vectors.load(self.conn, self.fact["id"])
+        self.assertEqual(vectors.count(self.conn), 1)
+        self.assertEqual(row["vector"], vectors.load(self.conn, self.fact["id"])["vector"])
+
+    def test_a_soft_deleted_fact_that_was_never_stored_stays_empty(self):
+        fact = memory.add_fact(self.conn, "person", "sam", "role", "engineer")
+        memory.delete_fact(self.conn, fact["id"])
+        self.assertEqual(vectors.store(self.conn, fact["id"]), "missing")
+        self.assertEqual(vectors.count(self.conn), 0)
+
     def test_dimension_mismatch_is_rejected(self):
         vectors.store(self.conn, self.fact["id"], dim=64)
         with self.assertRaises(ValueError):
@@ -167,6 +211,16 @@ class VectorStoreTest(unittest.TestCase):
             row["content_hash"], vectors.content_hash(vectors.fact_text(fact))
         )
 
+    def test_load_only_serves_the_requested_partition(self):
+        fact = memory.add_fact(
+            self.conn, "person", "maya", "health", "migraine", sensitivity="secret"
+        )
+        vectors.store(self.conn, fact["id"])
+        self.assertIsNotNone(vectors.load(self.conn, fact["id"], sensitivity="secret"))
+        self.assertIsNone(vectors.load(self.conn, fact["id"], sensitivity="normal"))
+        with self.assertRaises(ValueError):
+            vectors.load(self.conn, fact["id"], sensitivity="not-a-partition")
+
     def test_meta_row_is_explicit_about_identity(self):
         vectors.store(self.conn, self.fact["id"], dim=64)
         meta = self.conn.execute(
@@ -176,21 +230,67 @@ class VectorStoreTest(unittest.TestCase):
                          [(vectors.DEFAULT_MODEL, 64, "hash")])
 
 
-class MigrationV33Test(unittest.TestCase):
+class ErasureTest(unittest.TestCase):
+    """A vector is the fact's content: an erase that leaves it is no erase."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.fact = memory.add_fact(
+            self.conn, "person", "maya", "health", "migraine", sensitivity="secret"
+        )
+        self.assertEqual(vectors.store(self.conn, self.fact["id"]), "stored")
+        self.assertEqual(vectors.count(self.conn), 1)
 
     def tearDown(self):
         self.conn.close()
         self.tmp.cleanup()
 
-    def test_v33_creates_tables_without_backfilling(self):
-        migrations.migrate(self.conn, target=32, snapshot=False)
+    def test_hard_forget_removes_the_subjects_vectors(self):
+        privacy.forget_subject(self.conn, "maya", hard=True)
+        self.assertEqual(vectors.count(self.conn), 0)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM fact_embeddings").fetchone()[0], 0
+        )
+
+    def test_purge_tombstones_removes_the_vectors(self):
+        memory.delete_fact(self.conn, self.fact["id"])
+        self.conn.execute(
+            "UPDATE facts SET deleted_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
+            (self.fact["id"],),
+        )
+        self.conn.commit()
+        privacy.purge_tombstones(self.conn, older_than_days=0)
+        self.assertEqual(vectors.count(self.conn), 0)
+
+    def test_the_erase_is_audited_with_the_vector_count(self):
+        privacy.forget_subject(self.conn, "maya", hard=True)
+        row = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'privacy.forget'"
+            " ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertIn('"embeddings":1', row["detail"])
+
+
+class MigrationV34Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_v34_creates_tables_without_backfilling(self):
+        migrations.migrate(self.conn, target=33, snapshot=False)
         memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
         memory.add_fact(self.conn, "person", "sam", "role", "engineer")
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
-        self.assertEqual(migrations.LATEST_VERSION, 33)
+        self.assertEqual(migrations.LATEST_VERSION, 34)
         self.assertEqual(vectors.count(self.conn), 0)
         tables = {
             row["name"]
@@ -200,6 +300,16 @@ class MigrationV33Test(unittest.TestCase):
         }
         self.assertIn("fact_embeddings", tables)
         self.assertIn("embedding_meta", tables)
+
+    def test_v34_snapshots_before_it_makes_the_store_unreadable_to_v33(self):
+        v34 = next(item for item in migrations.MIGRATIONS if item.version == 34)
+        self.assertTrue(v34.destructive)
+        self.assertEqual(migrations.migrate(self.conn, target=33, snapshot=False), 33)
+        self.assertEqual(migrations.migrate(self.conn), 34)
+        snapshots = list(
+            (self.home / "backups").glob("pre-migrate-v33-to-v34-*.db")
+        )
+        self.assertEqual(len(snapshots), 1)
 
 
 if __name__ == "__main__":
