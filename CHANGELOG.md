@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The local embedding index can now be built with `dt memory reindex` (#68,
+  slice V2): the command embeds the live facts in batches, commits each batch
+  and its checkpoint atomically, and resumes at the last committed batch after
+  an interruption, so `--limit` turns one long job into resumable pieces and a
+  second pass over unchanged text reports `unchanged` instead of rewriting
+  vectors. It refuses to switch model mid-run (finish it or pass `--restart`)
+  and refuses to mix two dimensions under one model; a stored vector that no
+  longer decodes is discarded and re-embedded, and a fact erased while the run
+  is selecting is skipped and counted. The run reads the local database only and
+  opens no socket (`tests/test_reindex.py` asserts the import graph and runs the
+  engine with `socket` patched), and it changes no query result: nothing reads
+  these vectors until V3 adds cosine retrieval.
 - Facts can now be embedded locally (#68, slice V1): `daythread/vectors.py`
   encodes a fact's text as a signed hashed character-trigram vector (blake2b, so
   it is byte-identical across processes and `PYTHONHASHSEED` values, L2

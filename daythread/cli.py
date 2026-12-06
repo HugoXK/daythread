@@ -49,6 +49,7 @@ from . import (
     proactivity,
     receipt,
     redteam,
+    reindex,
     relay,
     runtime,
     sandbox,
@@ -57,6 +58,7 @@ from . import (
     sync,
     syncops,
     tools,
+    vectors,
     webhook,
 )
 from .crypto import SecretVault
@@ -375,6 +377,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     fact_unpin = fact_sub.add_parser("unpin", help="let a pinned fact decay again")
     fact_unpin.add_argument("id")
+
+    memory_p = sub.add_parser("memory", help="local memory maintenance")
+    memory_sub = memory_p.add_subparsers(dest="memory_cmd", required=True)
+    reindex_p = memory_sub.add_parser(
+        "reindex",
+        help="rebuild the local embedding index (resumable, offline)",
+    )
+    reindex_p.add_argument(
+        "--model",
+        default=vectors.DEFAULT_MODEL,
+        help="embedding model to build (default: %(default)s)",
+    )
+    reindex_p.add_argument(
+        "--batch",
+        type=int,
+        default=reindex.DEFAULT_BATCH_SIZE,
+        help="facts per committed batch (default: %(default)s)",
+    )
+    reindex_p.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="stop after this many facts, at a batch boundary",
+    )
+    reindex_p.add_argument(
+        "--restart",
+        action="store_true",
+        help="discard an unfinished run and start from the first fact",
+    )
+    reindex_p.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
 
     entity_p = sub.add_parser(
         "entity", help="inspect, merge, and split the entity graph"
@@ -1231,6 +1265,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _demo(conn, home, args)
     elif cmd == "fact":
         _fact(args, conn)
+    elif cmd == "memory":
+        _memory(args, conn)
     elif cmd == "entity":
         _entity(args, conn)
     elif cmd == "task":
@@ -1632,6 +1668,52 @@ def _entity(args: argparse.Namespace, conn) -> None:
                 _print_json({"alias": normalized, "removed": True})
             else:
                 print("removed alias {!r}".format(normalized))
+
+
+def _memory(args: argparse.Namespace, conn) -> None:
+    if args.memory_cmd != "reindex":  # pragma: no cover - the parser pins it
+        raise ValidationError("unknown memory command: {}".format(args.memory_cmd))
+    progress = None
+    if not args.as_json:
+
+        def progress(state):
+            print(
+                "batch {batches}: processed {processed} · stored {stored}"
+                " · unchanged {unchanged} · skipped {skipped}"
+                " · bad {bad_vectors}".format(**state),
+                file=sys.stderr,
+            )
+
+    report = reindex.reindex(
+        conn,
+        model=args.model,
+        batch_size=args.batch,
+        limit=args.limit,
+        restart=args.restart,
+        progress=progress,
+    )
+    if args.as_json:
+        _print_json(report)
+        return
+    print(
+        "reindex {model} · dim {dim} · processed {processed} · stored {stored}"
+        " · unchanged {unchanged} · skipped {skipped}"
+        " · bad_vectors {bad_vectors}".format(**report)
+    )
+    if report["done"]:
+        print(
+            "done: {embeddings} vector(s) for {model}".format(
+                embeddings=report["embeddings"], model=report["model"]
+            )
+        )
+    else:
+        print(
+            "partial: {embeddings} vector(s) for {model}; rerun to resume from {cursor}".format(
+                embeddings=report["embeddings"],
+                model=report["model"],
+                cursor=(report["cursor"] or "the start")[:8],
+            )
+        )
 
 
 def _fact(args: argparse.Namespace, conn) -> None:

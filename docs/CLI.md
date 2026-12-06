@@ -340,6 +340,18 @@ final: approval re-runs the gate and refuses. See
 | `dt privacy export --subject <id> [--out file]` | DSAR export |
 | `dt privacy forget --subject <id> [--hard]` | soft/hard forget |
 | `dt privacy purge --older-than N` | purge tombstones |
+| `dt memory reindex [--model --batch --limit --restart]` | rebuild the local embedding index; resumable at the last committed batch, idempotent, zero network |
+
+The embedding index (`fact_embeddings`) is filled by `dt memory reindex`, never
+by a migration. One batch of facts is embedded and its checkpoint committed
+atomically, so an interrupted run resumes at the last committed batch rather
+than starting over, and `--limit` stops at that boundary. A second pass over
+unchanged facts reports `unchanged` without rewriting them. A run refuses to
+switch model mid-flight (finish it or pass `--restart`) and refuses to mix two
+dimensions under one model; a stored vector that cannot be decoded is discarded
+and re-embedded, and a fact erased while the run is selecting is skipped and
+counted. The command reads the local database only and opens no socket. Vectors
+are not read by search yet, so a reindex changes no query result.
 
 Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
 
