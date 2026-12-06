@@ -9,6 +9,7 @@ caller cannot talk its way past.
 
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -492,6 +493,88 @@ class AutoFreezeTest(ControlsCase):
             "UPDATE audit SET ts = '2000-01-01T00:00:00+00:00' WHERE seq = ?", (old,)
         )
         self.assertEqual(controls.recent_event_count(self.conn, "breaker.opened", 300), 2)
+
+    def test_a_broken_freeze_table_does_not_turn_an_opening_into_an_exception(self):
+        # A real corrupt table, not a mock: dropping a column makes
+        # _active_freezes raise ControlStateUnavailable, which sits outside
+        # sqlite3.Error.  Feeding an already-recorded opening through that fault
+        # must not raise out of record_failure or lose the OPEN write.
+        self.conn.execute("ALTER TABLE freezes DROP COLUMN cleared_by")
+        self.conn.commit()
+        threshold = controls.auto_freeze_settings(self.conn, "breaker_storm")["threshold"]
+        with self.assertLogs("daythread.breakers", level="WARNING"):
+            for index in range(threshold):
+                key = "tool-{}".format(index)
+                for _ in range(breakers.threshold(self.conn)):
+                    breakers.record_failure(self.conn, key, breakers.RETRYABLE)
+        row = self.conn.execute(
+            "SELECT state, failures FROM circuit_breakers WHERE key = ?", ("tool-2",)
+        ).fetchone()
+        self.assertEqual(row["state"], breakers.OPEN)
+        self.assertEqual(row["failures"], breakers.threshold(self.conn))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'breaker.opened'"
+            ).fetchone()[0],
+            threshold,
+        )
+        # The unreadable kill switch still reads closed.
+        self.assertTrue(controls.frozen(self.conn, "external"))
+
+    def test_an_audit_fault_leaves_no_freeze_without_its_record(self):
+        # The freeze row, its ops.auto_freeze audit row, and the notification
+        # are one unit: if the audit insert is rejected the freeze must not
+        # survive to be committed by a later transaction.
+        self.conn.execute(
+            "CREATE TRIGGER block_auto_freeze BEFORE INSERT ON audit "
+            "WHEN NEW.action = 'ops.auto_freeze' "
+            "BEGIN SELECT RAISE(ABORT, 'audit write blocked'); END"
+        )
+        self.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            controls.auto_freeze(self.conn, "breaker_storm", 3)
+        self.conn.commit()  # a later commit must not flush a partial freeze
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM freezes").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE kind = 'auto_freeze'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'ops.auto_freeze'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertFalse(controls.frozen(self.conn, "external"))
+
+    def test_a_notification_fault_rolls_the_audit_row_back_too(self):
+        # The audit row must stay inside the same unit as the notification: if
+        # the notification insert is rejected after the audit insert succeeded,
+        # committing the audit on its own would leave a freeze record with no
+        # freeze.  Everything rolls back.
+        self.conn.execute(
+            "CREATE TRIGGER block_auto_freeze_notice BEFORE INSERT ON notifications "
+            "WHEN NEW.kind = 'auto_freeze' "
+            "BEGIN SELECT RAISE(ABORT, 'notification write blocked'); END"
+        )
+        self.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            controls.auto_freeze(self.conn, "breaker_storm", 3)
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM freezes").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'ops.auto_freeze'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertFalse(controls.frozen(self.conn, "external"))
 
     def test_unreadable_freeze_table_fails_closed_and_logs(self):
         self.conn.execute("ALTER TABLE freezes RENAME TO freezes_hidden")

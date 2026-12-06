@@ -440,42 +440,53 @@ def auto_freeze(
     freeze_id = uuid4().hex
     created = _now()
     reason = "{}{}".format(AUTO_FREEZE_REASON_PREFIX, trigger)
-    conn.execute(
-        "INSERT INTO freezes(id, scope, reason, created_at) VALUES(?, ?, ?, ?)",
-        (freeze_id, AUTO_FREEZE_SCOPE, reason, created),
-    )
-    obs.audit(
-        conn,
-        "ops.auto_freeze",
-        actor="system",
-        target=AUTO_FREEZE_SCOPE,
-        detail={
-            "trigger": trigger,
-            "observed": observed,
-            "threshold": settings["threshold"],
-            "window_seconds": settings["window_seconds"],
-            "freeze_id": freeze_id,
-        },
-    )
-    conn.execute(
-        "INSERT INTO notifications(id, ts, kind, title, body, status) "
-        "VALUES(?, ?, ?, ?, ?, ?)",
-        (
-            uuid4().hex,
-            created,
-            "auto_freeze",
-            "Auto-freeze: {}".format(trigger),
-            "{} events crossed the threshold of {} in {}s; {} scope is frozen "
-            "until you clear it with `dt unfreeze`".format(
-                observed,
-                settings["threshold"],
-                settings["window_seconds"],
-                AUTO_FREEZE_SCOPE,
+    # One unit: the freeze row, its audit row, and the notification.  The audit
+    # insert must not commit on its own, or a rejected notification leaves a
+    # freeze that no record explains; a failure rolls the freeze row back with
+    # it instead.  A savepoint keeps any transaction the caller already opened.
+    conn.execute("SAVEPOINT auto_freeze")
+    try:
+        conn.execute(
+            "INSERT INTO freezes(id, scope, reason, created_at) VALUES(?, ?, ?, ?)",
+            (freeze_id, AUTO_FREEZE_SCOPE, reason, created),
+        )
+        obs.audit(
+            conn,
+            "ops.auto_freeze",
+            actor="system",
+            target=AUTO_FREEZE_SCOPE,
+            detail={
+                "trigger": trigger,
+                "observed": observed,
+                "threshold": settings["threshold"],
+                "window_seconds": settings["window_seconds"],
+                "freeze_id": freeze_id,
+            },
+            commit=False,
+        )
+        conn.execute(
+            "INSERT INTO notifications(id, ts, kind, title, body, status) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (
+                uuid4().hex,
+                created,
+                "auto_freeze",
+                "Auto-freeze: {}".format(trigger),
+                "{} events crossed the threshold of {} in {}s; {} scope is frozen "
+                "until you clear it with `dt unfreeze`".format(
+                    observed,
+                    settings["threshold"],
+                    settings["window_seconds"],
+                    AUTO_FREEZE_SCOPE,
+                ),
+                "queued",
             ),
-            "queued",
-        ),
-    )
-    conn.commit()
+        )
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT auto_freeze")
+        conn.execute("RELEASE SAVEPOINT auto_freeze")
+        raise
+    conn.execute("RELEASE SAVEPOINT auto_freeze")
     obs.incr(conn, "ops.auto_freeze")
     _touch_freeze_metrics(conn)
     return {

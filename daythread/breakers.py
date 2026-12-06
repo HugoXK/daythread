@@ -372,7 +372,15 @@ def _auto_freeze_on_storm(conn: sqlite3.Connection) -> None:
             conn, "breaker.opened", settings["window_seconds"]
         )
         controls.maybe_auto_freeze(conn, "breaker_storm", observed)
-    except sqlite3.Error:
+    except (sqlite3.Error, controls.ControlStateUnavailable) as exc:
+        # ControlStateUnavailable is the control layer's own read-fault signal
+        # and is not a sqlite3.Error; letting it through would turn an opening
+        # that is already recorded into an exception for the caller and lose
+        # the OPEN write.  The gate reads the freeze store fail-closed itself.
+        obs.get_logger(__name__).warning(
+            "auto-freeze skipped after breaker.opened; freeze state unreadable: %s",
+            exc,
+        )
         return
 
 
