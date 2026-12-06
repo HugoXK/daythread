@@ -962,6 +962,21 @@ non-empty `--reason`, and is reported by `/v1/health`, `/metrics`, and
 `dt controls`. Clearing is per scope (`dt unfreeze --scope sync`) or all at
 once; the cleared row is kept for the audit record.
 
+**Auto-freeze** closes `external` without a human at the keyboard when a storm
+is detected. The one wired trigger today is `breaker_storm`: the durable
+`breaker.opened` audit rows are counted over a window, and reaching the
+threshold inserts one `freezes` row (reason `auto_freeze:breaker_storm`), writes
+one `ops.auto_freeze` audit row with actor `system` and the observed count, and
+queues one `auto_freeze` notification. While any freeze is active the engine
+writes nothing further, so a repeating storm stays frozen and does not notify
+again; only a human `dt unfreeze` clears it, and the next storm is a new
+episode. The documented defaults are `threshold=3` and `window_seconds=300`,
+overridable with the settings `controls.auto_freeze.breaker_storm.threshold` and
+`controls.auto_freeze.breaker_storm.window_seconds` (a missing, unparseable, or
+non-positive value falls back to the documented default). The card's other two
+triggers, repeated auth failures and ledger tamper, are not wired yet: neither
+has a durable signal to count, so counting them would be invented state.
+
 **Safe mode** is local-only: it forces `model.egress=local_only` and refuses
 connector calls, MCP calls, webhook ingest, and sync push/pull before any
 lookup, so a tool or connector cannot talk its way past it. It also exposes

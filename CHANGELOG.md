@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Auto-freeze (#121, slice 6): a storm of circuit-breaker openings now closes
+  the `external` scope without a human. The engine counts the durable
+  `breaker.opened` audit rows over a documented window (`threshold=3`,
+  `window_seconds=300`, overridable under `controls.auto_freeze.breaker_storm.*`)
+  and, at the threshold, inserts one `freezes` row whose reason is the
+  machine-readable `auto_freeze:breaker_storm`, writes one `ops.auto_freeze`
+  audit row with actor `system` and the observed count, and queues exactly one
+  `auto_freeze` notification. While a freeze is active the engine writes
+  nothing more, so a repeating storm stays frozen instead of re-notifying, and
+  only a human `dt unfreeze` clears it; an unreadable freeze table still fails
+  closed for external actions and logs a warning. The card's other two
+  triggers (repeated auth failures, ledger tamper) are deliberately not wired:
+  neither is currently persisted anywhere countable, so claim only covers what
+  has a real signal.
 - The local embedding index can now be built with `dt memory reindex` (#68,
   slice V2): the command embeds the live facts in batches, commits each batch
   and its checkpoint atomically, and resumes at the last committed batch after

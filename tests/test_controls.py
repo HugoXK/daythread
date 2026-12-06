@@ -9,12 +9,13 @@ caller cannot talk its way past.
 
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from daythread import cli, connectors, controls, mcp, proactivity, sync, webhook
+from daythread import breakers, cli, connectors, controls, mcp, obs, proactivity, sync, webhook
 from daythread.db import connect, get_setting, init_db
 from daythread.errors import PolicyDeniedError, ValidationError
 
@@ -416,6 +417,172 @@ class StatusTest(ControlsCase):
         self.assertEqual(code, 0)
         document = json.loads(out)
         self.assertEqual(document["frozen"], ["external"])
+
+
+class AutoFreezeTest(ControlsCase):
+    """Slice 6: a threshold breach freezes, tells a human once, and stays put."""
+
+    def test_threshold_boundary_freezes_at_n_not_n_minus_1(self):
+        threshold = controls.auto_freeze_settings(self.conn, "breaker_storm")["threshold"]
+        self.assertIsNone(
+            controls.maybe_auto_freeze(self.conn, "breaker_storm", threshold - 1)
+        )
+        self.assertFalse(controls.frozen(self.conn, "external"))
+        result = controls.maybe_auto_freeze(self.conn, "breaker_storm", threshold)
+        self.assertEqual(result["state"], "frozen")
+        self.assertTrue(controls.frozen(self.conn, "external"))
+
+    def test_one_freeze_row_one_audit_and_one_notification(self):
+        controls.auto_freeze(self.conn, "breaker_storm", 7)
+        controls.auto_freeze(self.conn, "breaker_storm", 11)
+        rows = self.conn.execute("SELECT * FROM freezes").fetchall()
+        self.assertEqual(len(rows), 1, "a repeated trigger must not stack freeze rows")
+        audits = self.conn.execute(
+            "SELECT actor, target, detail FROM audit WHERE action = 'ops.auto_freeze'"
+        ).fetchall()
+        self.assertEqual(len(audits), 1, "notify once: no repeat audit while frozen")
+        self.assertEqual(audits[0]["actor"], "system")
+        detail = json.loads(audits[0]["detail"])
+        self.assertEqual(detail["trigger"], "breaker_storm")
+        self.assertEqual(detail["observed"], 7)
+        notifications = self.conn.execute(
+            "SELECT kind FROM notifications WHERE kind = 'auto_freeze'"
+        ).fetchall()
+        self.assertEqual(len(notifications), 1, "a human is told once per freeze episode")
+
+    def test_reason_names_the_trigger_in_a_machine_readable_form(self):
+        result = controls.auto_freeze(self.conn, "breaker_storm", 5)
+        self.assertEqual(controls.auto_freeze_trigger(result["reason"]), "breaker_storm")
+        self.assertEqual(controls.auto_freeze_trigger("human wrote this"), None)
+
+    def test_stays_frozen_until_a_human_clears_it(self):
+        controls.auto_freeze(self.conn, "breaker_storm", 5)
+        controls.unfreeze(self.conn, "external", actor="user")
+        self.assertFalse(controls.frozen(self.conn, "external"))
+        # Only a person clears it; the next storm freezes again as a new episode.
+        self.assertEqual(controls.auto_freeze(self.conn, "breaker_storm", 5)["state"], "frozen")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM freezes").fetchone()[0], 2
+        )
+
+    def test_breaker_storm_is_the_wired_trigger(self):
+        threshold = controls.auto_freeze_settings(self.conn, "breaker_storm")["threshold"]
+        for index in range(threshold):
+            key = "tool-{}".format(index)
+            for _ in range(breakers.threshold(self.conn)):
+                breakers.record_failure(self.conn, key, breakers.RETRYABLE)
+        self.assertTrue(
+            controls.frozen(self.conn, "external"),
+            "opening {} breakers in the window must freeze external".format(threshold),
+        )
+        audit = self.conn.execute(
+            "SELECT actor, detail FROM audit WHERE action = 'ops.auto_freeze'"
+        ).fetchone()
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit["actor"], "system")
+        self.assertGreaterEqual(json.loads(audit["detail"])["observed"], threshold)
+
+    def test_window_excludes_events_older_than_the_window(self):
+        for _ in range(3):
+            obs.audit(self.conn, "breaker.opened", actor="agent", target="tool")
+        self.assertEqual(controls.recent_event_count(self.conn, "breaker.opened", 300), 3)
+        old = self.conn.execute(
+            "SELECT seq FROM audit WHERE action = 'breaker.opened' ORDER BY seq LIMIT 1"
+        ).fetchone()[0]
+        self.conn.execute(
+            "UPDATE audit SET ts = '2000-01-01T00:00:00+00:00' WHERE seq = ?", (old,)
+        )
+        self.assertEqual(controls.recent_event_count(self.conn, "breaker.opened", 300), 2)
+
+    def test_a_broken_freeze_table_does_not_turn_an_opening_into_an_exception(self):
+        # A real corrupt table, not a mock: dropping a column makes
+        # _active_freezes raise ControlStateUnavailable, which sits outside
+        # sqlite3.Error.  Feeding an already-recorded opening through that fault
+        # must not raise out of record_failure or lose the OPEN write.
+        self.conn.execute("ALTER TABLE freezes DROP COLUMN cleared_by")
+        self.conn.commit()
+        threshold = controls.auto_freeze_settings(self.conn, "breaker_storm")["threshold"]
+        with self.assertLogs("daythread.breakers", level="WARNING"):
+            for index in range(threshold):
+                key = "tool-{}".format(index)
+                for _ in range(breakers.threshold(self.conn)):
+                    breakers.record_failure(self.conn, key, breakers.RETRYABLE)
+        row = self.conn.execute(
+            "SELECT state, failures FROM circuit_breakers WHERE key = ?", ("tool-2",)
+        ).fetchone()
+        self.assertEqual(row["state"], breakers.OPEN)
+        self.assertEqual(row["failures"], breakers.threshold(self.conn))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'breaker.opened'"
+            ).fetchone()[0],
+            threshold,
+        )
+        # The unreadable kill switch still reads closed.
+        self.assertTrue(controls.frozen(self.conn, "external"))
+
+    def test_an_audit_fault_leaves_no_freeze_without_its_record(self):
+        # The freeze row, its ops.auto_freeze audit row, and the notification
+        # are one unit: if the audit insert is rejected the freeze must not
+        # survive to be committed by a later transaction.
+        self.conn.execute(
+            "CREATE TRIGGER block_auto_freeze BEFORE INSERT ON audit "
+            "WHEN NEW.action = 'ops.auto_freeze' "
+            "BEGIN SELECT RAISE(ABORT, 'audit write blocked'); END"
+        )
+        self.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            controls.auto_freeze(self.conn, "breaker_storm", 3)
+        self.conn.commit()  # a later commit must not flush a partial freeze
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM freezes").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE kind = 'auto_freeze'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'ops.auto_freeze'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertFalse(controls.frozen(self.conn, "external"))
+
+    def test_a_notification_fault_rolls_the_audit_row_back_too(self):
+        # The audit row must stay inside the same unit as the notification: if
+        # the notification insert is rejected after the audit insert succeeded,
+        # committing the audit on its own would leave a freeze record with no
+        # freeze.  Everything rolls back.
+        self.conn.execute(
+            "CREATE TRIGGER block_auto_freeze_notice BEFORE INSERT ON notifications "
+            "WHEN NEW.kind = 'auto_freeze' "
+            "BEGIN SELECT RAISE(ABORT, 'notification write blocked'); END"
+        )
+        self.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            controls.auto_freeze(self.conn, "breaker_storm", 3)
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM freezes").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'ops.auto_freeze'"
+            ).fetchone()[0],
+            0,
+        )
+        self.assertFalse(controls.frozen(self.conn, "external"))
+
+    def test_unreadable_freeze_table_fails_closed_and_logs(self):
+        self.conn.execute("ALTER TABLE freezes RENAME TO freezes_hidden")
+        self.conn.commit()
+        with self.assertLogs("daythread.controls", level="WARNING"):
+            self.assertTrue(controls.frozen(self.conn, "external"))
+        with self.assertRaises(PolicyDeniedError):
+            controls.refuse_if_frozen(self.conn, "external", "a connector call")
 
 
 if __name__ == "__main__":
