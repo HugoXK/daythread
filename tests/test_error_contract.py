@@ -26,6 +26,7 @@ from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
 from daythread.server import ApiServer
+from tests.clock import frozen_server_clock
 
 # Late-bound on purpose: on the base tree these names do not exist yet, and the
 # red probe should report the missing contract per test, not one import error.
@@ -302,25 +303,29 @@ class HttpProblemTest(unittest.TestCase):
             self.assertIn(key, body)
 
     def test_every_converted_handler_boundary_speaks_problem_json(self):
-        for method, path, headers, auth, status, code in [
-            ("GET", "/v1/facts", None, False, 401, "unauthorized"),
-            ("GET", "/v1/no-such-route", None, True, 404, "not_found"),
-            ("GET", "/ui/approvals/nope", None, True, 405, "method_not_allowed"),
-            ("GET", "/v1/version", {"Host": "evil.example"}, True, 400, "invalid_host"),
-        ]:
-            result = self.request_full(method, path, auth=auth, headers=headers)
-            self.assert_problem(result, status, code)
+        # ``api_rate`` buckets on the wall clock (#383): the 429 below needs the
+        # loop's first request to sit in the same minute, so pin the clock for
+        # the whole sequence instead of racing a minute boundary.
+        with frozen_server_clock():
+            for method, path, headers, auth, status, code in [
+                ("GET", "/v1/facts", None, False, 401, "unauthorized"),
+                ("GET", "/v1/no-such-route", None, True, 404, "not_found"),
+                ("GET", "/ui/approvals/nope", None, True, 405, "method_not_allowed"),
+                ("GET", "/v1/version", {"Host": "evil.example"}, True, 400, "invalid_host"),
+            ]:
+                result = self.request_full(method, path, auth=auth, headers=headers)
+                self.assert_problem(result, status, code)
 
-        conn = connect(self.db_path)
-        set_setting(conn, "api.rate_limit_per_minute", "1")
-        set_setting(conn, "api.ui_enabled", "0")
-        conn.close()
-        result = self.request_full("GET", "/v1/facts")
-        self.assert_problem(result, 429, "rate_limited")
-        self.assertEqual(result[2].get("Retry-After"), "60")
-        for path in ("/ui", "/ui/approvals", "/ui/approvals/nope"):
-            with self.subTest(path=path):
-                self.assert_problem(self.request_full("GET", path), 404, "not_found")
+            conn = connect(self.db_path)
+            set_setting(conn, "api.rate_limit_per_minute", "1")
+            set_setting(conn, "api.ui_enabled", "0")
+            conn.close()
+            result = self.request_full("GET", "/v1/facts")
+            self.assert_problem(result, 429, "rate_limited")
+            self.assertEqual(result[2].get("Retry-After"), "60")
+            for path in ("/ui", "/ui/approvals", "/ui/approvals/nope"):
+                with self.subTest(path=path):
+                    self.assert_problem(self.request_full("GET", path), 404, "not_found")
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_every_webhook_error_branch_speaks_problem_json(self):
@@ -378,8 +383,13 @@ class HttpProblemTest(unittest.TestCase):
         conn = connect(self.db_path)
         set_setting(conn, "webhook.rate_limit_per_minute", "1")
         conn.close()
-        self.assertIn(deliver("rl", b'{"id": "rl-1"}')[0], (200, 202))
-        self.assert_problem(deliver("rl", b'{"id": "rl-2"}'), 429, "rate_limited")
+        # Same wall-clock hazard as the api branch above (#383): pin one
+        # window, or the pair straddles a minute boundary and ``rl-2`` is
+        # accepted into a fresh bucket (its 202 body has no ``status`` key,
+        # which is the ``KeyError: 'status'`` this card came from).
+        with frozen_server_clock():
+            self.assertIn(deliver("rl", b'{"id": "rl-1"}')[0], (200, 202))
+            self.assert_problem(deliver("rl", b'{"id": "rl-2"}'), 429, "rate_limited")
 
     def test_http_errors_are_problem_json(self):
         status, body, headers = self.request_full(
