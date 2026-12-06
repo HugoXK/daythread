@@ -750,6 +750,14 @@ def build_parser() -> argparse.ArgumentParser:
         "validate", help="validate a connector manifest against schema v1"
     )
     connector_validate.add_argument("path", help="path to a connector manifest JSON document")
+    # `validate <path> [--json]` is the documented interface, so the flag has to
+    # work after the subcommand as well (#386 review B1). SUPPRESS keeps the
+    # global `dt --json connector validate ...` form working: an absent
+    # subcommand flag must not overwrite the value the global one set.
+    connector_validate.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
 
     skill = sub.add_parser("skill", help="manage declarative skills")
     skill_sub = skill.add_subparsers(dest="skill_cmd", required=True)

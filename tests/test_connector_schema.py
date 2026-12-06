@@ -250,6 +250,18 @@ class FileShapeTest(_Rejects):
         message, _ = self.reject(b'{"id": "\xff\xfe"}')
         self.assertIn("expected UTF-8", message)
 
+    def test_non_utf8_bytes_report_the_line_where_decoding_failed(self):
+        """The offset that failed decoding is on line 3, not line 1 (#386 review B2).
+
+        A byte offset is not a line number: before this fix every non-UTF-8 file
+        reported ``line 1`` at the offset, so a manifest broken on its last line
+        pointed the author at its first.
+        """
+        payload = b'{"id": "x",\n  "name": "y",\n  "description": "\xff"}\n'
+        message, _ = self.reject(payload)
+        self.assertIn("line 3 column", message)
+        self.assertNotIn("line 1 ", message)
+
     def test_the_reading_descriptor_is_refused_a_symlink_swap(self):
         with mock.patch("os.open", side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links")):
             with self.assertRaises(errors.ValidationError) as caught:
@@ -427,6 +439,28 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(payload["id"], "example.echo")
         self.assertEqual(payload["version"], "1.0.0")
         self.assertRegex(payload["digest"], r"^[0-9a-f]{64}$")
+
+    def test_the_json_flag_is_accepted_after_the_subcommand(self):
+        """The documented interface is `validate <path> [--json]` (#386 review B1).
+
+        The global flag only works before the command, so a scripted consumer
+        following the docs got `unrecognized arguments: --json` and exit 2.
+        """
+        code, out, err = run_cli(["connector", "validate", str(EXAMPLE), "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["ok"], True)
+        self.assertEqual(payload["id"], "example.echo")
+        self.assertRegex(payload["digest"], r"^[0-9a-f]{64}$")
+
+    def test_a_refusal_after_the_subcommand_is_a_problem_document(self):
+        code, out, err = run_cli(
+            ["connector", "validate", str(FIXTURES / "missing_fields.json"), "--json"]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        document = json.loads(err.splitlines()[0])
+        self.assertEqual(document["code"], "connector_manifest_invalid")
 
     def test_cli_refusal_names_the_file_the_json_path_and_the_expectation(self):
         code, out, err = run_cli(["connector", "validate", str(FIXTURES / "bad_risk.json")])

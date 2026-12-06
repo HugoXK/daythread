@@ -11,8 +11,12 @@ a canonical digest.
 
 ```bash
 dt connector validate examples/connectors/echo/connector.json
+dt connector validate examples/connectors/echo/connector.json --json
 dt --json connector validate examples/connectors/echo/connector.json
 ```
+
+`--json` is accepted both before `connector` (the global flag) and after
+`validate`, so `dt connector validate <path> --json` is the documented form.
 
 - Success is exit `0` and prints the schema version, the canonical digest and
   the manifest's id and version:

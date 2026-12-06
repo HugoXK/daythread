@@ -968,12 +968,13 @@ dt connector list | auth <id> | revoke <id> | connect <id> | disconnect <id>
 dt connector sync <id> [--reset] | state <id> | reset <id>
 dt connector call <id> <action> --arg k=v
 dt connector items <id>
-dt connector validate <path>
+dt connector validate <path> [--json]
 dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 ```
 
-`dt connector validate <path>` checks a manifest against connector schema v1
-without executing it: exit `0` prints the schema version and the canonical digest
+`dt connector validate <path> [--json]` checks a manifest against connector schema v1
+without executing it (`--json` also works as the global flag before `connector`):
+exit `0` prints the schema version and the canonical digest
 (sha256 of the parsed object, so key order and indentation do not change it),
 exit `1` prints `<path>: <json path>: expected <shape>`. An unknown key at any
 level, an unimplemented schema directive, a manifest over 256 KiB, a byte-order

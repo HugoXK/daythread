@@ -61,7 +61,12 @@ class SchemaUnsupported(ValidationError):
 
 
 def schema_path() -> Path:
-    """The schema document on disk (the installed package, or this checkout)."""
+    """Where the schema document loads from, as a path for display and logs.
+
+    In a source checkout that is a real file path. In a zipped install it is
+    the string form of a ``zipfile.Path`` (``...whl/daythread/schema/...``),
+    which is *not* openable with ``open()``: read it with ``_schema_text()``.
+    """
     return Path(str(_schema_traversable()))
 
 
@@ -291,6 +296,20 @@ def validate(document: Any) -> Tuple[Dict[str, Any], str]:
     return document, digest(document)
 
 
+def _decoding_failure_position(data: bytes, exc: UnicodeDecodeError) -> Tuple[int, int]:
+    """The 1-based line and character column of the byte that failed to decode.
+
+    ``exc.start`` is a byte offset: it is neither a line nor a column once the
+    file contains newlines or multi-byte characters. The prefix before the
+    failure always decodes cleanly (strict decoding stopped there), so counting
+    its newlines and characters gives the position the author needs to see.
+    """
+    prefix = data[: exc.start].decode("utf-8")
+    line = prefix.count("\n") + 1
+    column = len(prefix) - (prefix.rfind("\n") + 1) + 1
+    return line, column
+
+
 def load_manifest(path: Path) -> Tuple[Dict[str, Any], str]:
     """Read, validate and digest one manifest file.
 
@@ -375,9 +394,10 @@ def load_manifest(path: Path) -> Tuple[Dict[str, Any], str]:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
+        line, column = _decoding_failure_position(data, exc)
         raise ManifestInvalid(
-            "{}: line 1 column {}: expected UTF-8 text (the file is not)".format(
-                target, exc.start + 1
+            "{}: line {} column {}: expected UTF-8 text (the file is not)".format(
+                target, line, column
             )
         ) from None
     try:
