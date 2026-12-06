@@ -2053,6 +2053,40 @@ def _migrate_v32(conn: sqlite3.Connection) -> None:
             )
 
 
+def _migrate_v33(conn: sqlite3.Connection) -> None:
+    # Local semantic index (#68 V1).  The fallback table is the index: one row
+    # per (fact, model), holding the float32 blob and the content-addressed key
+    # that decides whether a reindex has any work to do.  ``sensitivity`` is
+    # stored on the row because the cache key is partitioned by it; a vector
+    # embedded for ``normal`` text must never be reused for ``secret`` text.
+    # No backfill: an explicit reindex (V2) fills this table, so a migration on
+    # a large database stays O(1) and an interrupted upgrade has nothing to
+    # resume.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS fact_embeddings (
+            fact_id      TEXT NOT NULL,
+            model        TEXT NOT NULL,
+            dim          INTEGER NOT NULL,
+            vector       BLOB NOT NULL,
+            content_hash TEXT NOT NULL,
+            sensitivity  TEXT NOT NULL DEFAULT 'normal',
+            updated_at   TEXT NOT NULL,
+            PRIMARY KEY(fact_id, model)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fact_embeddings_hash
+            ON fact_embeddings(content_hash);
+        CREATE TABLE IF NOT EXISTS embedding_meta (
+            model      TEXT PRIMARY KEY,
+            dim        INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            source     TEXT NOT NULL
+        );
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2102,6 +2136,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
         32,
         "saga compensation state and index",
         _migrate_v32,
+        destructive=True,
+    ),
+    # v33 creates two tables and backfills nothing, but the schema-version bump
+    # still makes the store unreadable to a v32 binary (MigrationDriftError), so
+    # a revert is only safe on a restored copy (#68).
+    Migration(
+        33,
+        "local embedding store and model registry",
+        _migrate_v33,
         destructive=True,
     ),
 )

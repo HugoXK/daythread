@@ -884,7 +884,10 @@ class MigrationUndoTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_v32_snapshots_before_it_makes_the_store_unreadable_to_v31(self):
-        self.assertTrue(migrations.MIGRATIONS[-1].destructive)
+        # v32 is the step that first makes the store unreadable to a v31 binary;
+        # v33 keeps the same contract against v32, so both must snapshot first.
+        self.assertTrue(migrations.MIGRATIONS[31].destructive)
+        self.assertTrue(migrations.MIGRATIONS[32].destructive)
         conn = connect(self.home / "db.sqlite")
         try:
             self.assertEqual(migrations.migrate(conn, target=31, snapshot=False), 31)
@@ -892,13 +895,22 @@ class MigrationUndoTest(unittest.TestCase):
             conn.close()
         conn = connect(self.home / "db.sqlite")
         try:
-            self.assertEqual(migrations.migrate(conn), migrations.LATEST_VERSION)
+            self.assertEqual(migrations.migrate(conn, target=32), 32)
         finally:
             conn.close()
         snapshots = list(
             (self.home / "backups").glob("pre-migrate-v31-to-v32-*.db")
         )
         self.assertEqual(len(snapshots), 1)
+        conn = connect(self.home / "db.sqlite")
+        try:
+            self.assertEqual(migrations.migrate(conn), migrations.LATEST_VERSION)
+        finally:
+            conn.close()
+        later = list(
+            (self.home / "backups").glob("pre-migrate-v32-to-v33-*.db")
+        )
+        self.assertEqual(len(later), 1)
 
 
 class PlanFileRecipeTest(unittest.TestCase):

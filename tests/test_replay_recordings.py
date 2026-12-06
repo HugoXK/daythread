@@ -37,7 +37,7 @@ class MigrationTest(Base):
             ).fetchone() is not None
 
         self.assertTrue(exists())
-        self.assertEqual(migrations.current_version(self.conn), 32)
+        self.assertEqual(migrations.current_version(self.conn), 33)
         columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(run_recordings)")}
         self.assertEqual(
             columns,
@@ -61,7 +61,7 @@ class MigrationTest(Base):
         self.conn.execute("UPDATE meta SET value = '27' WHERE key = 'schema_version'")
         self.conn.commit()
         self.assertFalse(exists())
-        self.assertEqual(migrations.migrate(self.conn), 32)
+        self.assertEqual(migrations.migrate(self.conn), 33)
         self.assertTrue(exists())
         self.assertEqual(self.count(), 0)
 
