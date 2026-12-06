@@ -126,21 +126,37 @@ half of `#202` is routed to token and seat separation (`#319`).
 
 ### Seats on a `risk:T3` pull request
 
-A `risk:T3` pull request needs two distinct PASS logins at its tip. The policy states both halves:
-`t3Seats` is the number of seats (`2`), and `seatLogins` is the list of logins that may fill one; a
-policy that asks for more seats than `seatLogins` admits is refused by the merge check, not satisfied
-by counting one login twice. A seat is one APPROVED review whose body binds
-`Verdict: PASS at <head sha>` and names an admitted login on its `Written-by:` or `Reviewer:` line; a
-review that names no admitted login is not a seat, and there is no anonymous fallback. The login must
-be bare on that line: the merge check strips anything in parentheses before matching, so
-`Reviewer: Daythread Security (HugoXK)` names nobody and only `Written-by: HugoXK` does. One login fills
-at most one seat, and the pull request's own author fills none: the merge check drops a review whose
-login is the author before it reads the body, so an author login may sit in `writers` but never in
-`seatLogins`. A repository with one review login and one author login therefore cannot satisfy a T3
-seat count by construction, and the remedy is a second review-only login in `seatLogins`, not a second
-verdict from the same account. These two keys are enforced by the team merge check rather than by
-`review_gate.py` in this repository, which reads `version`, `requiredPass`, `securityPosters`,
-`authors` and `t0DocsAutoPass` and ignores keys it does not know.
+A `risk:T3` pull request is held to a seat floor by the team merge check, which reads `t3Seats` and
+`seatLogins` from the base branch. The floor is two distinct PASS logins. This repository carries a
+written deviation from it: `t3Seats` is `1` because `seatLogins` admits exactly one login
+(`HugoXK-bot`), and the deviation, its ruling and the condition for returning to two are recorded in
+the policy's `note`. A policy that asks for more seats than `seatLogins` admits is refused by the
+merge check, not satisfied by counting one login twice, so `2` against one login is a gate that
+never opens; the deviation is what makes it a gate that opens exactly once. A `risk:T3` merge under
+the deviation rests on three things: one seated object at the merge head, a
+`Security: <sha> — CLEAR` line at that same sha, and the PLAYBOOK 11.16 owner row delegated in
+writing by Chief for that sha. The count rises to `2` only in the same write that adds a distinct
+login per seat, never earlier, and the deviation note is what a reader re-checks when that happens.
+
+A seat is one APPROVED review whose body binds `Verdict: PASS at <head sha>` and names an admitted
+login on its `Written-by:` or `Reviewer:` line; a review that names no admitted login is not a
+seat, and there is no anonymous fallback. The login must be bare on that line: the merge check
+strips anything in parentheses before matching, so `Reviewer: Daythread Security (HugoXK)` names
+nobody and only `Written-by: HugoXK` does. One login fills at most one seat, and the pull request's
+own author fills none: the merge check drops a review whose login is the author before it reads the
+body, so an author login may sit in `writers` but never in `seatLogins`. A repository with one
+review login and one author login therefore cannot satisfy a floor of two by construction, and the
+remedy is a second review-only login in `seatLogins`, not a second verdict from the same account.
+
+Which control asserts which half is not the same for all three, and a reader must not infer more
+than each one checks. The seat count is read by the team merge check (`t3Seats` / `seatLogins`). The
+clearance line is not: it is parsed by the in-repo gate — `review_gate.py` reads `securityPosters`
+from the base policy and reports a missing or foreign line as the required `review-gate` check —
+and the merge check only refuses the `security-block` label. The owner row is likewise not parsed by
+the merge check: it is a required commit status at the merge sha that the team merge helper reads, so
+a missing row fails there rather than in `check-verdict.sh`. Of the policy keys, `review_gate.py`
+reads `version`, `requiredPass`, `securityPosters`, `authors` and `t0DocsAutoPass`; it ignores
+`t3Seats` and `seatLogins`, which only the team merge check reads.
 
 ## What triggers the gate
 
