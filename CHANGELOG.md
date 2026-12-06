@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Connector SDK v1 starts with the manifest contract (#321): a versioned schema
+  document (`daythread/schema/connector.v1.json`, shipped as package data), a
+  stdlib-only fail-closed validator with a canonical sha256 digest, and
+  `dt connector validate <path>`. Unknown keys at every level, a schema
+  directive the validator does not implement, more than 256 KiB, a byte-order
+  mark, a non-object root, duplicate action names, an `undo`/`compensate`
+  naming an action that does not exist and `risk: high` without idempotence or a
+  compensation are all refused with the JSON path. Validation executes nothing,
+  reads no database and opens no socket, and every manifest the built-in
+  registry generates validates against the same schema. New error code
+  `connector_manifest_invalid`.
+
+- `_TaskListing.floor` is gone (#313): the attribute was written in three places
+  and read nowhere after #311 dropped the dead sync state, so the listing, the
+  sync result and the retention filter no longer carry it. No behaviour change:
+  `floor_next` and the persisted `task_sync_floor` are untouched.
+
 - An approval is now bound to the diff the approver was shown (#354), not just
   to a state flip. A new `approvals` table (migration v30) records the canonical
   plan text and its sha256 when a run becomes `pending_approval`, plus the

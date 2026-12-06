@@ -1193,7 +1193,7 @@ class TaskListingShapeTest(unittest.TestCase):
         self.assertEqual(listing.next_token, "tp2")
         self.assertEqual(listing.page_order, ["p1"])
         self.assertEqual(listing.resume_from, "p1")
-        self.assertIsNone(listing.floor)
+        self.assertFalse(hasattr(listing, "floor"))
 
 
 class TaskRetentionTest(unittest.TestCase):

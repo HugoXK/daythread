@@ -35,6 +35,12 @@ Design = "docs/DESIGN.md"
 [tool.setuptools.packages.find]
 include = ["daythread*"]
 
+[tool.setuptools.package-data]
+# The manifest schema (#321) is data the validator reads through
+# importlib.resources, so it has to travel inside the wheel: without this line an
+# installed distribution refuses every manifest.
+daythread = ["py.typed", "schema/*.json"]
+
 [tool.mypy]
 python_version = "3.9"
 # Incremental gate: only the six core modules are reported. Imported modules are
@@ -72,5 +78,3 @@ ignore = ["E501"]
 [tool.ruff.format]
 quote-style = "double"
 
-[tool.setuptools.package-data]
-daythread = ["py.typed"]

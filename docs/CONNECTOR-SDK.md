@@ -1,0 +1,106 @@
+# Connector SDK — manifest schema v1
+
+A connector manifest is a JSON document a third party can write without
+importing Daythread. Version 1 is shipped as data
+(`daythread/schema/connector.v1.json`), validated by
+`daythread/connector_schema.py`, and exercised by `dt connector validate <path>`.
+
+Validation executes nothing, writes nothing and opens no socket: it reads one
+file, applies the schema, applies the checks a schema cannot express, and prints
+a canonical digest.
+
+```bash
+dt connector validate examples/connectors/echo/connector.json
+dt --json connector validate examples/connectors/echo/connector.json
+```
+
+- Success is exit `0` and prints the schema version, the canonical digest and
+  the manifest's id and version:
+  `<path>: ok connector.v1 <digest> (<id> <version>)`.
+- A refusal is exit `1` with every part of the answer in the message:
+  `<path>: <json path>: expected <shape>`. In `--json` mode the RFC 9457 problem
+  document goes to stderr with `code: connector_manifest_invalid`.
+- An unreadable path is `not_found`, a symlink or a directory is a
+  `validation_error`, and a manifest that does not match the schema is
+  `connector_manifest_invalid`.
+
+The digest is `sha256` of the *canonical parsed object*
+(`json.dumps(obj, sort_keys=True, separators=(",", ":"))`), never of the file
+bytes: key order and indentation do not change it, and a manifest the validator
+refuses has no digest at all. It identifies the document a later install or
+review would accept, which is why it is computed after validation.
+
+## Fields
+
+Required: `id`, `name`, `version`, `auth`, `scopes`, `actions`.
+
+| Field | Shape | Notes |
+|---|---|---|
+| `id` | string | `^[a-z0-9]+(\.[a-z0-9-]+)*$`, at most 96 characters; the connector's stable name |
+| `name` | string | 1–80 characters, display only |
+| `description` | string | up to 500 characters, display only |
+| `version` | string | `^\d+\.\d+\.\d+$` |
+| `auth` | string | one of `mock`, `oauth2`, `local`, `none` |
+| `oauth_provider` | string | optional; empty or a lower-case dotted token (`google`) |
+| `scopes` | array of strings | unique, at most 64; the pattern allows provider scope URIs (`https://www.googleapis.com/auth/gmail.send`) and short tokens (`User.Read`) |
+| `actions` | array of actions | at most 64 |
+| `rate_limits` | object | optional; `requests_per_minute`, `burst` (integers 1–100000) and `per` (`connector`/`account`) |
+| `data_classification` | string | optional; `public`, `internal`, `confidential` or `restricted` |
+| `webhooks` | array of objects | optional, at most 32; each is `{name, event}` with dotted lower-case identifiers |
+| `capabilities` | array of strings | optional, unique; the closed set is `sync`, `actions`, `webhooks`, `attachments` |
+
+An action is an object with:
+
+| Field | Shape | Notes |
+|---|---|---|
+| `name` | string | `^[a-z][a-z0-9_]*$`; unique inside the manifest |
+| `risk` | string | one of `read`, `external`, `low`, `medium`, `high` |
+| `idempotent` | boolean | optional |
+| `input` / `output` | object | a field map: each value is one of `string`, `number`, `integer`, `boolean`, `object`, `array` |
+| `undo` | object | optional; `{action, argument?, result_field?, verify?: {expect: absent\|present}}`; `action` must name an action declared here |
+| `compensate` | string | optional; must name an action declared here |
+
+`risk` deliberately accepts both vocabularies. The built-in registry already
+emits `read` and `external` and the runtime gate keys its decisions on them;
+mapping those onto `low`/`medium`/`high` would change gate behaviour, which this
+slice does not do. A manifest may use either set, and `high` additionally
+requires `idempotent: true` or a `compensate` action.
+
+## Refusal rules
+
+The validator refuses a manifest it does not fully understand; accepting an
+unknown key would mean accepting an unenforced declaration.
+
+- **Unknown keys at every level.** `additionalProperties` is `false` throughout,
+  so an extra top-level key, an extra action key and an extra `rate_limits` key
+  are all refused, each with the JSON path: `actions[1]: unexpected property 'x'`.
+- **Types and patterns name the path.**
+  `actions: expected array`, `actions[1].risk: expected one of read|external|low|medium|high`,
+  `version: expected string matching ^\d+\.\d+\.\d+$`,
+  `id: expected string matching ^[a-z0-9]+(\.[a-z0-9-]+)*$`.
+- **Missing required fields are reported once**, naming every field that is
+  missing, not one per run.
+- **Semantic rules** the schema cannot express, all naming the action:
+  duplicate action names (`actions[2].name`), an `undo`/`compensate` naming an
+  action that does not exist, more than 64 actions, and `risk: high` without
+  `idempotent: true` or a `compensate`.
+- **File rules, checked before parsing.** At most 256 KiB; a UTF-8 byte-order
+  mark is refused rather than silently stripped; non-UTF-8 bytes are refused; a
+  JSON syntax error reports line and column; a root that is not an object is
+  refused naming the type it got (`expected object at the root (got array)`).
+- **Schema directives are closed too.** If the shipped schema document ever uses
+  a keyword this validator does not implement, loading the schema raises
+  `schema uses unsupported keyword '<keyword>'`. A directive is never ignored.
+
+## Tests
+
+`tests/test_connector_schema.py` covers the valid document and its digest, every
+refusal rule above with its message, every registry manifest validating through
+the same schema (so the schema and the generated manifests cannot drift), the
+command's exit codes and both output modes, the absence of a database file and of
+a socket on the validate path, and the schema loading from an installed
+layout (a zip on `sys.path`, which is how a wheel behaves).
+
+Out of scope for this slice: the adapter protocol, conformance and cassette
+harnesses, the example third-party connector's code, `connector_versions`, and
+any change to `connectors.py` behaviour. Those stay in `#83`.
