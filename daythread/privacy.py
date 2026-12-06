@@ -83,6 +83,11 @@ def forget_subject(
         "AND entity_id IN ({})".format(placeholders),
         fact_ids,
     )
+    # Embeddings are part of the subject's record: each row is derived from the
+    # fact text and carries the sensitivity partition, and `facts` rows are
+    # soft-deleted, so no foreign key could cascade it. Drop them here or a hard
+    # forget leaves the vector (and its partition) behind (#68 / R1).
+    embeddings = _delete_embeddings(conn, fact_ids)
     history = conn.execute(
         "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders),
         fact_ids,
@@ -108,7 +113,13 @@ def forget_subject(
         "privacy.forget",
         actor="user",
         target=subject_id,
-        detail={"facts": len(fact_ids), "history": history, "events": events, "hard": True},
+        detail={
+            "facts": len(fact_ids),
+            "history": history,
+            "events": events,
+            "embeddings": embeddings,
+            "hard": True,
+        },
     )
     return {"facts": len(fact_ids), "history": history, "events": events}
 
@@ -146,8 +157,12 @@ def purge_tombstones(conn: sqlite3.Connection, older_than_days: int = 30) -> Dic
     if not ids and not erased_ids:
         return {"facts": 0, "history": 0, "erased": 0}
     history = 0
+    embeddings = 0
     if ids:
         placeholders = ", ".join("?" for _ in ids)
+        # Same rule as the hard forget above: the vector is the fact's content,
+        # so the purge that removes the tombstoned fact removes its embedding.
+        embeddings = _delete_embeddings(conn, ids)
         history = conn.execute(
             "DELETE FROM fact_history WHERE fact_id IN ({})".format(placeholders), ids
         ).rowcount
@@ -188,11 +203,28 @@ def purge_tombstones(conn: sqlite3.Connection, older_than_days: int = 30) -> Dic
         detail={
             "facts": len(ids),
             "history": history,
+            "embeddings": embeddings,
             "erased": len(erased_ids),
             "older_than_days": older_than_days,
         },
     )
     return {"facts": len(ids), "history": history, "erased": len(erased_ids)}
+
+
+def _delete_embeddings(conn: sqlite3.Connection, fact_ids: Sequence[str]) -> int:
+    """Drop the vector rows of ``fact_ids``; 0 on a store older than v34."""
+    if not fact_ids:
+        return 0
+    found = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fact_embeddings'"
+    ).fetchone()
+    if found is None:
+        return 0
+    placeholders = ", ".join("?" for _ in fact_ids)
+    return conn.execute(
+        "DELETE FROM fact_embeddings WHERE fact_id IN ({})".format(placeholders),
+        list(fact_ids),
+    ).rowcount
 
 
 def _delete_events_for_subject(

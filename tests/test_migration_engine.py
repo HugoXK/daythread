@@ -57,8 +57,8 @@ class RegistryTest(unittest.TestCase):
         # replay recordings; v29 adds the entity merge move log and split records;
         # v30 adds the approval records; v31 adds the operational controls; v32
         # adds the saga compensation state and index; v33 adds the per-entity
-        # taint sources.
-        self.assertEqual(migrations.LATEST_VERSION, 33)
+        # taint sources; v34 adds the local embedding store.
+        self.assertEqual(migrations.LATEST_VERSION, 34)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:

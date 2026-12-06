@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Facts can now be embedded locally (#68, slice V1): `daythread/vectors.py`
+  encodes a fact's text as a signed hashed character-trigram vector (blake2b, so
+  it is byte-identical across processes and `PYTHONHASHSEED` values, L2
+  normalised, float32 little endian), which means the feature works with zero
+  optional dependencies and opens no socket. The content-addressed cache key
+  frames the normalised text, the model, its version, the dimension, the n-gram
+  size and the fact's sensitivity partition with explicit lengths, so a vector
+  embedded as `normal` is never reused for a `secret` fact and no two identities
+  can collide on a separator; the vector itself stores no text. Migration
+  **v34** adds `fact_embeddings` (one row per fact and model, with the content
+  hash) and `embedding_meta` (model, dim, source), and backfills nothing: the
+  table stays empty until an explicit reindex (next slice). A soft-deleted fact
+  is not embedded, and a hard erase (`dt privacy forget --hard`) or
+  `dt privacy purge` now deletes the subject's vector rows with the rest of the
+  record. Nothing reads these vectors yet, so retrieval is unchanged.
 - Per-entity taint (#355): a new `taint_sources` table (migration **v33**)
   records the taint of webhook events, connector items and messages, and webhook
   ingestion records each accepted event as `untrusted`. Every step now joins the

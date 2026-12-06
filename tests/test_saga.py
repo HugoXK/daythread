@@ -899,7 +899,7 @@ class MigrationUndoTest(unittest.TestCase):
         finally:
             conn.close()
         # The snapshot is named for the whole plan (31 -> latest), which now
-        # ends at v33; v32's destructive step is still what forces it.
+        # ends at v34; v32's destructive step is still what forces it.
         snapshots = list(
             (self.home / "backups").glob(
                 "pre-migrate-v31-to-v{}-*.db".format(migrations.LATEST_VERSION)

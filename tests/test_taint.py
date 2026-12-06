@@ -18,8 +18,12 @@ class TaintStoreTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def test_schema_is_v33_with_the_sources_table(self):
-        self.assertEqual(migrations.current_version(self.conn), 33)
+    def test_schema_is_current_with_the_sources_table(self):
+        # The table arrived at v33; the assertion tracks the latest version so a
+        # later migration does not have to rename this test again.
+        self.assertEqual(
+            migrations.current_version(self.conn), migrations.LATEST_VERSION
+        )
         row = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'taint_sources'"
         ).fetchone()
