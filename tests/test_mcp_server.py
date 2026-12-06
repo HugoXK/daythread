@@ -228,5 +228,73 @@ class McpServerTest(unittest.TestCase):
         self.assertIn("AKIAIOSFODNN7EXAMPLE", raw["args"]["body"])
 
 
+class McpDirectDoorTest(unittest.TestCase):
+    """#375: drive the MCP doors through `_call`, not only the HTTP routes.
+
+    Reviewer 1 at 6205976034 asked for this: the two read doors returned the
+    stored row raw and only the HTTP tests exercised them, so a regression in
+    `_call` itself stayed green.
+    """
+
+    SECRET = "AKIAIOSFODNN7EXAMPLE"
+    KEY_NAMED = "hunter2-not-a-pattern"
+
+    def setUp(self):
+        from daythread import mcp_server
+
+        self.mcp_server = mcp_server
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "daythread.db"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": "token {}".format(self.SECRET),
+                "password": self.KEY_NAMED,
+            },
+        )
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _assert_redacted(self, payload):
+        rendered = __import__("json").dumps(payload, sort_keys=True)
+        self.assertNotIn(self.SECRET, rendered)
+        self.assertNotIn(self.KEY_NAMED, rendered)
+        self.assertIn("password=[redacted]", rendered)
+
+    def test_approvals_door_returns_the_display_copy(self):
+        rows = self.mcp_server._call(
+            self.conn, self.home, "daythread.approvals", {}
+        )
+        self.assertEqual([row["id"] for row in rows], [self.run["id"]])
+        self._assert_redacted(rows)
+        self.assertIn(
+            "aws_access_key", [item["kind"] for item in rows[0]["findings"]]
+        )
+
+    def test_today_door_returns_the_display_copy(self):
+        summary = self.mcp_server._call(
+            self.conn, self.home, "daythread.today", {}
+        )
+        pending = summary["pending_approvals"]
+        self.assertEqual([row["id"] for row in pending], [self.run["id"]])
+        self._assert_redacted(pending)
+
+    def test_the_stored_run_stays_raw(self):
+        self.mcp_server._call(self.conn, self.home, "daythread.approvals", {})
+        stored = runtime.get_run(self.conn, self.run["id"])
+        self.assertEqual(stored["args"]["password"], self.KEY_NAMED)
+        self.assertIn(self.SECRET, stored["args"]["body"])
+
+
 if __name__ == "__main__":
     unittest.main()

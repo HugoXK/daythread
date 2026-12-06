@@ -395,5 +395,112 @@ class CliTest(unittest.TestCase):
         self.assertIn("unknown tool", err)
 
 
+class CliPreviewRedactionTest(unittest.TestCase):
+    SECRET = "AKIAIOSFODNN7EXAMPLE"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def pending_secret(self):
+        code, out, err = run_cli(
+            [
+                "--home", self.home,
+                "--json",
+                "act",
+                "message.send",
+                "--arg", "to=nobody@unknown.example",
+                "--arg", "subject=Deck",
+                "--arg", "body=token {}".format(self.SECRET),
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        run = json.loads(out)
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertNotIn(self.SECRET, out)
+        self.assertIn("aws_access_key", [item["kind"] for item in run["findings"]])
+        return run
+
+    def test_show_and_approve_json_redact_previews(self):
+        run = self.pending_secret()
+        run_id = run["id"]
+
+        code, out, err = run_cli(
+            ["--home", self.home, "--json", "show", run_id]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(self.SECRET, out)
+        shown = json.loads(out)
+        self.assertIn("[REDACTED:aws_access_key]", json.dumps(shown["plan"]))
+        self.assertIn("aws_access_key", [item["kind"] for item in shown["findings"]])
+
+        db_path = Path(self.home) / "daythread.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            plan = conn.execute(
+                "SELECT plan FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIn(self.SECRET, plan)
+
+        code, out, err = run_cli(
+            ["--home", self.home, "--json", "approve", run_id]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(self.SECRET, out)
+        self.assertEqual(json.loads(out)["state"], "completed")
+        sent = (Path(self.home) / "outbox" / "sent.jsonl").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(self.SECRET, sent)
+
+    def test_clean_json_view_is_not_redacted(self):
+        code, out, err = run_cli(
+            [
+                "--home", self.home,
+                "--json",
+                "act",
+                "note.write",
+                "--arg", "path=note.md",
+                "--arg", "content=hello",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        run = json.loads(out)
+        self.assertNotIn("redacted", run)
+        self.assertNotIn("findings", run)
+        self.assertEqual(run["plan"]["steps"][0]["args"]["content"], "hello")
+
+    def test_redactor_failure_fails_closed_on_json_show(self):
+        run = self.pending_secret()
+        with mock.patch(
+            "daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")
+        ):
+            code, out, err = run_cli(
+                ["--home", self.home, "--json", "show", run["id"]]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(self.SECRET, out)
+        shown = json.loads(out)
+        # Fail-closed means the field is hidden, not that the run loses its
+        # shape: a scan fault makes every key unjudgeable, so each key is
+        # masked with its value (#375 B3) and the entry count is kept.
+        args = shown["plan"]["steps"][0]["args"]
+        self.assertEqual(len(args), 3)
+        self.assertEqual(set(args.values()), {"[REDACTED]"})
+        self.assertEqual(
+            sorted(args), ["[REDACTED]", "[REDACTED]#2", "[REDACTED]#3"]
+        )
+        self.assertTrue(shown["redacted"])
+        self.assertEqual(
+            shown["dlp"]["error"],
+            "preview redaction failed; a field was hidden",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

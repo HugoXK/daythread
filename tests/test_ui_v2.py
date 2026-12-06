@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import runtime, ui
 from daythread.db import connect, init_db, set_setting
@@ -173,6 +174,8 @@ class KeyboardApproval(UiV2Test):
         for key in ("'j'", "'k'", "'a'", "'r'"):
             self.assertIn("key === " + key, body)
         self.assertIn('data-diff', body)
+        # #374 decided the recipient stays visible: an approver must know
+        # where the message goes, and email/phone are visible PII by design.
         self.assertIn("+ message.send body=hi, subject=Deck, to=maya@example.com", body)
         self.assertIn('<form method="post" action="/ui/approvals/{}"'.format(run["id"]), body)
         source = Path(ui.__file__).read_text(encoding="utf-8")
@@ -304,6 +307,68 @@ class ApprovalRedaction(UiV2Test):
         self.assertIn("[REDACTED:aws_access_key]", body)
         # The recipient stays visible: the approver must know where it goes.
         self.assertIn("to=nobody@unknown.example", body)
+        # #375: the page also says which rule hid a value, so the approver
+        # knows the preview was masked without seeing the match text.
+        self.assertIn("data-dlp-findings", body)
+        self.assertIn("aws_access_key", body)
+
+    def test_approvals_page_redacts_a_secret_in_a_mapping_key(self):
+        # Reviewer 1 at 869eba5d: the page shares `display_run`, and only the
+        # values were redacted, so a crafted key rendered beside the finding.
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {secret: "v"},
+            },
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run="{}"'.format(run["id"]), body)
+        self.assertNotIn(secret, body)
+        self.assertIn("[REDACTED:aws_access_key]", body)
+        self.assertIn("data-dlp-findings", body)
+        self.assertIn("aws_access_key", body)
+
+    def test_approvals_page_fails_closed_when_a_mapping_key_cannot_be_scanned(self):
+        # Reviewer 1 at 830d87a7, measured on this page: `data-diff` printed an
+        # unscannable key verbatim right beside `data-dlp-findings`. The page
+        # shares `display_run`, so the key branch must fail closed here too.
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {secret: "v"},
+            },
+        )
+        self.conn.commit()
+        real_scan = runtime.dlp.scan
+
+        def flaky(text):
+            if text == secret:
+                raise RuntimeError("boom")
+            return real_scan(text)
+
+        with mock.patch("daythread.runtime.dlp.scan", side_effect=flaky):
+            status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run="{}"'.format(run["id"]), body)
+        self.assertNotIn(secret, body)
+        self.assertIn("[REDACTED]", body)
+        # The page still names the rule that fired, and says the preview is
+        # incomplete rather than presenting it as a clean view.
+        self.assertIn("data-dlp-findings", body)
+        self.assertIn("aws_access_key", body)
+        self.assertIn("preview redacted after a redactor error", body)
 
     def test_approvals_page_redacts_a_key_named_secret_in_the_intent(self):
         # Reviewer 1 at 280591f: the page took runs from `runtime.get_run`
@@ -325,6 +390,53 @@ class ApprovalRedaction(UiV2Test):
         self.assertIn('data-run="{}"'.format(run["id"]), body)
         self.assertNotIn(credential, body)
         self.assertIn("password=[redacted]", body)
+
+
+class ApprovalPreviewMarkers(UiV2Test):
+    """#375: the DLP marker appears only when a value was actually hidden."""
+
+    SECRET = "AKIAIOSFODNN7EXAMPLE"
+
+    def test_a_clean_preview_carries_no_dlp_marker(self):
+        runtime.propose_plan(
+            self.conn,
+            self.home,
+            [
+                {
+                    "id": "s1",
+                    "tool": "note.write",
+                    "args": {"path": "note.md", "content": "hello"},
+                }
+            ],
+            force_approval=True,
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn("+ note.write content=hello, path=note.md", body)
+        self.assertNotIn("[REDACTED:", body)
+        self.assertNotIn("data-dlp-findings", body)
+
+    def test_a_redactor_failure_still_hides_the_secret(self):
+        runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": "token {}".format(self.SECRET),
+            },
+        )
+        self.conn.commit()
+        with mock.patch(
+            "daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")
+        ):
+            status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.SECRET, body)
+        self.assertIn("data-dlp-findings", body)
+        self.assertIn("preview redacted after a redactor error", body)
 
 
 if __name__ == "__main__":

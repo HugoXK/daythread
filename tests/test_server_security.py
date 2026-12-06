@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import shlex
@@ -239,6 +240,130 @@ class ServerHeaderTest(unittest.TestCase):
         self.assertIn("nosniff", logged)
         self.assertIn("no-referrer", logged)
         self.assertNotIn(self.token, logged)
+
+
+class RunPreviewRedactionTest(unittest.TestCase):
+    SECRET = "AKIAIOSFODNN7EXAMPLE"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+
+    def tearDown(self):
+        self.server.stop()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def request(self, method, path, payload=None):
+        data = None
+        headers = {"Authorization": "Bearer {}".format(self.server.token)}
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}{}".format(self.server.port, path),
+            data=data,
+            method=method,
+            headers=headers,
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read())
+
+    def pending_secret(self):
+        status, run = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "body": "token {}".format(self.SECRET),
+                        },
+                    }
+                ]
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(run["state"], "pending_approval")
+        return run
+
+    def test_run_api_redacts_preview_but_stored_and_executed_payload_stay_raw(self):
+        run = self.pending_secret()
+        self.assertNotIn(self.SECRET, json.dumps(run))
+        self.assertIn("[REDACTED:aws_access_key]", json.dumps(run["plan"]))
+        self.assertIn("aws_access_key", [item["kind"] for item in run["findings"]])
+
+        status, body = self.request("GET", "/v1/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.SECRET, json.dumps(body))
+        self.assertIn("[REDACTED:aws_access_key]", json.dumps(body["plan"]))
+        self.assertIn("aws_access_key", [item["kind"] for item in body["findings"]])
+
+        status, listed = self.request("GET", "/v1/runs")
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.SECRET, json.dumps(listed))
+
+        row = self.conn.execute(
+            "SELECT plan FROM runs WHERE id = ?", (run["id"],)
+        ).fetchone()
+        self.assertIn(self.SECRET, row["plan"])
+
+        status, approved = self.request(
+            "POST", "/v1/runs/{}/approve".format(run["id"])
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(approved["state"], "completed")
+        self.assertNotIn(self.SECRET, json.dumps(approved))
+        sent = (self.home / "outbox" / "sent.jsonl").read_text(encoding="utf-8")
+        self.assertIn(self.SECRET, sent)
+
+    def test_clean_run_api_preview_is_not_redacted(self):
+        status, run = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {"id": "s1", "tool": "note.write",
+                     "args": {"path": "note.md", "content": "hello"}}
+                ]
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertNotIn("redacted", run)
+        self.assertNotIn("findings", run)
+        self.assertEqual(
+            run["plan"]["steps"][0]["args"],
+            {"path": "note.md", "content": "hello"},
+        )
+
+    def test_redactor_failure_fails_closed_on_the_run_api(self):
+        run = self.pending_secret()
+        with mock.patch(
+            "daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")
+        ):
+            status, body = self.request("GET", "/v1/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.SECRET, json.dumps(body))
+        # A scan fault makes every key unjudgeable, so the key and its value
+        # are both masked and the entry count is kept (#375 B3).
+        args = body["plan"]["steps"][0]["args"]
+        self.assertEqual(len(args), 3)
+        self.assertEqual(set(args.values()), {"[REDACTED]"})
+        self.assertEqual(
+            sorted(args), ["[REDACTED]", "[REDACTED]#2", "[REDACTED]#3"]
+        )
+        self.assertEqual(
+            body["dlp"]["error"],
+            "preview redaction failed; a field was hidden",
+        )
 
 
 if __name__ == "__main__":
