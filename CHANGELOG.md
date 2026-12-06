@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The local embedding index can now be built with `dt memory reindex` (#68,
+  slice V2): the command embeds the live facts in batches, commits each batch
+  and its checkpoint atomically, and resumes at the last committed batch after
+  an interruption, so `--limit` turns one long job into resumable pieces and a
+  second pass over unchanged text reports `unchanged` instead of rewriting
+  vectors. It refuses to switch model mid-run (finish it or pass `--restart`)
+  and refuses to mix two dimensions under one model; a stored vector that no
+  longer decodes is discarded and re-embedded, and a fact erased while the run
+  is selecting is skipped and counted. The run reads the local database only and
+  opens no socket (`tests/test_reindex.py` asserts the import graph and runs the
+  engine with `socket` patched), and it changes no query result: nothing reads
+  these vectors until V3 adds cosine retrieval.
 - Connector manifest reads now fail closed on the filesystem too (#387): an `OSError`
   from `os.fstat`/`os.read` on the opened manifest becomes the framed
   `validation_error` (`connector manifest cannot be read: <path> (<reason>)`, with the
