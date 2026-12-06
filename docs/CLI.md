@@ -710,20 +710,24 @@ written to the ledger as `compensation.started` / `compensation.succeeded` and
 indexed in the `compensations` table (migration v32); the run closes as
 `compensated`.
 
-Every step's `compensate` recipe and `irreversible` flag are shown where the
+Every step's `compensate` recipe and `irreversible` marker are shown where the
 decision is made: the approval diff (`/ui/approvals`), the `dt plan` preview and
-`dt show`. The approval diff also prints `on_failure=` beside the recipe, so an
-approver is told whether it fires by itself, and it marks steps whose tool is
-irreversible (`message.send`, `mcp.call`, `shell.run`). A recipe is an action
-of its own, so the policy and taint gate decide it too, and a recipe that
-targets a file, row or fact the step did not produce - or rewrites the step's
-own file with different `previous` content, or a row with different `fields` -
-is refused by the automatic path (`compensation.denied`, reason
-`outside_step`). Paths are normalised before that comparison, so `one.md` and
-`./notes//one.md` are the same target. `dt compensate <id> --allow-recipe`
-approves a foreign recipe and the ledger records `compensation.approved` with
-the actor only after the policy gate admits it; a policy `deny` stays refused
-even with the flag.
+`dt show`. A step is irreversible when it says so or when its tool is
+(`message.send`, `mcp.call`, `shell.run`), and each of those surfaces resolves
+the marker through the tool registry rather than the stored flag. The approval
+diff also prints `on_failure=` beside the recipe, so an approver is told whether
+it fires by itself. A recipe is an action of its own, so the policy and taint
+gate decide it too, and a recipe that targets a file, row or fact the step did
+not produce - or rewrites the step's own file with different `previous`
+content, or a row with different `fields` - is refused by the automatic path
+(`compensation.denied`, reason `outside_step`). The gate normalises both
+spellings the way POSIX resolves them and the write runs on that same canonical
+value, so a recipe's `./notes//one.md` is the handler's `notes/one.md`; a
+backslash, or a leading or trailing space, is part of the file name, so such a
+recipe names a different file and is refused. `dt compensate <id>
+--allow-recipe` approves a foreign recipe and the ledger records
+`compensation.approved` with the actor only after the policy gate admits it; a
+policy `deny` stays refused even with the flag.
 
 Safe mode and the freeze are checked before any reverse write, in compensation
 and in `dt undo`, and `--allow-recipe` does not override them: the run closes

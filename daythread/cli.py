@@ -4295,12 +4295,18 @@ def _run_lease_command(args: argparse.Namespace, conn) -> None:
                 print("next: dt resume {}".format(item["id"]))
 
 
-def _step_extras(step: Dict[str, Any]) -> str:
-    """Reverse action and irreversibility of one plan step, for `dt show`."""
+def _step_extras(step: Dict[str, Any], irreversible: Optional[set] = None) -> str:
+    """Reverse action and irreversibility of one plan step, for `dt show`.
+
+    ``irreversible`` is the set ``planner.irreversible_steps`` resolved for the
+    whole plan: a tool-level irreversible step (``message.send``, ``mcp.call``,
+    ``shell.run``) carries no flag in the stored plan, so reading only the step
+    dropped its marker while the docs promised it (#380/F3).
+    """
     extras = []
     if step.get("compensate"):
         extras.append(planner.recipe_summary(step["compensate"]))
-    if step.get("irreversible"):
+    if step.get("irreversible") or step.get("id") in (irreversible or ()):
         extras.append("irreversible")
     return ("  " + "  ".join(extras)) if extras else ""
 
@@ -4336,18 +4342,19 @@ def _print_run(
     if run.get("taint") == "untrusted":
         print("  taint:  untrusted (write/external steps require approval)")
     plan_steps = (run.get("plan") or {}).get("steps", [])
+    irreversible = set(planner.irreversible_steps(plan_steps))
     if len(plan_steps) > 1:
         print("  plan:")
         for step in plan_steps:
             deps = ",".join(step.get("depends_on", [])) or "-"
-            extras = _step_extras(step)
+            extras = _step_extras(step, irreversible)
             print(
                 "    {:<4} {:<18} deps={}{}".format(
                     step["id"], step["tool"], deps, extras
                 )
             )
     elif plan_steps:
-        extras = _step_extras(plan_steps[0])
+        extras = _step_extras(plan_steps[0], irreversible)
         if extras:
             print(
                 "  step: {} {}{}".format(

@@ -534,6 +534,44 @@ class ApprovalVisibilityTest(unittest.TestCase):
         self.assertIn("compensate: kind=file.write path=victim.txt previous=null", out)
         self.assertIn("irreversible", out)
 
+    def test_show_marks_a_tool_level_irreversible_step_on_its_own_line(self):
+        steps = [
+            {"id": "s1", "tool": "note.write", "args": {"path": "a.md", "content": "one"}},
+            {
+                "id": "s2",
+                "tool": "message.send",
+                "args": {"to": "maya@example.com", "subject": "Deck"},
+                "depends_on": ["s1"],
+            },
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps, force_approval=True)
+        code, out, err = run_cli(
+            [
+                "--home",
+                str(self.home),
+                "--db",
+                str(self.home / "db.sqlite"),
+                "show",
+                run["id"],
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        # `message.send` is irreversible through the registry, and the stored
+        # plan carries no flag for it.  `dt show` must resolve it like the
+        # approval diff does, and the marker must be on that step's line
+        # rather than only appearing somewhere in the view (#380/F3).
+        lines = {
+            line.strip().split()[0]: line
+            for line in out.splitlines()
+            if line.strip().startswith(("s1 ", "s2 "))
+        }
+        self.assertIn("irreversible", lines["s2"])
+        self.assertNotIn("irreversible", lines["s1"])
+        self.assertIn(
+            "irreversible: no compensation can undo this step",
+            "\n".join(ui.approval_diff(run)),
+        )
+
 
 class RecipeGateTest(unittest.TestCase):
     """A recipe is its own action and needs its own consent (#380/A2)."""
@@ -654,6 +692,185 @@ class RecipeGateTest(unittest.TestCase):
         self.assertEqual(refused["state"], "compensation_failed")
         self.assertIn("policy_denied", refused["error"])
         self.assertTrue((self.home / "notes" / "a.md").exists())
+
+
+class RecipePathTest(unittest.TestCase):
+    """The path the gate approves is the path the write executes (#380/F1)."""
+
+    def _fresh(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        conn = connect(home / "db.sqlite")
+        init_db(conn)
+        self.addCleanup(conn.close)
+        return conn, home
+
+    @staticmethod
+    def _steps(step_path, recipe_path):
+        return [
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": step_path, "content": "step"},
+                "compensate": {
+                    "kind": "file.write",
+                    "path": recipe_path,
+                    "previous": None,
+                },
+            },
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+
+    def test_a_backslash_step_is_not_undone_by_a_slash_recipe(self):
+        conn, home = self._fresh()
+        other = home / "notes" / "a" / "b.md"
+        other.parent.mkdir(parents=True)
+        other.write_text("keep", encoding="utf-8")
+
+        run = runtime.propose_plan(conn, home, self._steps("a\\b.md", "notes/a/b.md"))
+
+        # The handler wrote one file literally named `notes/a\b.md`; the recipe
+        # names a different file, so it is not this step's own undo.  The old
+        # comparison rewrote the backslash, ran the recipe anyway, deleted
+        # `notes/a/b.md` and closed the run as compensated.
+        self.assertEqual(run["state"], "compensation_failed")
+        self.assertIn("outside_step", run["error"])
+        self.assertTrue((home / "notes" / "a\\b.md").exists())
+        self.assertEqual(other.read_text(encoding="utf-8"), "keep")
+
+    def test_a_space_is_part_of_the_recipe_path(self):
+        for recipe_path in ("notes/a.md ", " notes/a.md"):
+            with self.subTest(recipe_path=recipe_path):
+                conn, home = self._fresh()
+                run = runtime.propose_plan(conn, home, self._steps("a.md", recipe_path))
+                self.assertEqual(run["state"], "compensation_failed")
+                self.assertIn("outside_step", run["error"])
+                self.assertEqual(
+                    (home / "notes" / "a.md").read_text(encoding="utf-8"), "step"
+                )
+
+    def test_only_posix_equivalent_spellings_are_the_steps_own_path(self):
+        # Spellings POSIX resolves to the handler's `notes/a.md`, including a
+        # trailing slash: admitted, and executed on that same canonical value.
+        recomposed = (
+            "notes/a.md",
+            "./notes/a.md",
+            "notes//a.md",
+            "notes/./a.md",
+            "notes/a.md/",
+        )
+        # Spellings POSIX does not equate: a backslash and the surrounding
+        # spaces are characters in the file name, so the recipe is foreign.
+        foreign = ("notes\\a.md", "notes/a.md ", " notes/a.md")
+        for spelling in recomposed:
+            with self.subTest(spelling=spelling):
+                conn, home = self._fresh()
+                run = runtime.propose_plan(conn, home, self._steps("a.md", spelling))
+                self.assertEqual(run["state"], "compensated")
+                # A compensated claim means the effect is gone.
+                self.assertEqual(list(home.rglob("a.md")), [])
+        for spelling in foreign:
+            with self.subTest(spelling=spelling):
+                conn, home = self._fresh()
+                run = runtime.propose_plan(conn, home, self._steps("a.md", spelling))
+                self.assertEqual(run["state"], "compensation_failed")
+                self.assertIn("outside_step", run["error"])
+                self.assertEqual(list(home.rglob("a.md")), [home / "notes" / "a.md"])
+
+
+class CompensationDenialLedgerTest(unittest.TestCase):
+    """A later refusal is not swallowed by an earlier one (#380/F2)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _planned_run(self):
+        # The first attempt is refused as `outside_step`, so a denial for this
+        # step is already in the ledger before the second attempt runs.
+        (self.home / "victim.txt").write_text("keep", encoding="utf-8")
+        steps = [
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "a.md", "content": "one"},
+                "compensate": {
+                    "kind": "file.write",
+                    "path": "victim.txt",
+                    "previous": None,
+                },
+            },
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "compensation_failed")
+        self.assertIn("outside_step", run["error"])
+        return run
+
+    def test_a_controls_denial_is_the_ledgers_last_word_after_an_earlier_denial(self):
+        run = self._planned_run()
+        controls.enter_safe_mode(self.conn)
+        refused = runtime.compensate_run(
+            self.conn, self.home, run["id"], allow_recipe=True
+        )
+
+        self.assertEqual(refused["state"], "compensation_failed")
+        self.assertIn("safe mode", refused["error"])
+        events = [
+            (event["kind"], (event["payload"] or {}).get("reason"))
+            for event in refused["steps"]
+            if str(event["kind"]).startswith("compensation.")
+        ]
+        denied = [reason for kind, reason in events if kind == "compensation.denied"]
+        self.assertIn("outside_step", denied)
+        self.assertIn("controls", denied)
+        # The consent was written for a recipe the switch then forbade; the
+        # ledger must not end on that approval.
+        self.assertEqual(events[-1], ("compensation.denied", "controls"))
+        self.assertTrue((self.home / "victim.txt").exists())
+
+        # Still retryable: a denial is not a terminal compensation state.
+        controls.leave_safe_mode(self.conn, confirm=True)
+        retried = runtime.compensate_run(
+            self.conn, self.home, run["id"], allow_recipe=True
+        )
+        self.assertEqual(retried["state"], "compensated")
+        self.assertFalse((self.home / "victim.txt").exists())
+
+    def test_a_policy_denial_is_recorded_after_an_earlier_denial(self):
+        run = self._planned_run()
+        policy.set_policy(self.conn, "write", "deny")
+        refused = runtime.compensate_run(
+            self.conn, self.home, run["id"], allow_recipe=True
+        )
+
+        self.assertEqual(refused["state"], "compensation_failed")
+        self.assertIn("policy_denied", refused["error"])
+        reasons = [
+            (event["payload"] or {}).get("reason")
+            for event in refused["steps"]
+            if event["kind"] == "compensation.denied"
+        ]
+        self.assertIn("outside_step", reasons)
+        self.assertEqual(reasons[-1], "policy_denied")
+        self.assertTrue((self.home / "victim.txt").exists())
 
 
 class MigrationUndoTest(unittest.TestCase):

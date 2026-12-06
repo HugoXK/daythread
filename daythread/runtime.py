@@ -3384,14 +3384,19 @@ def _recipe_risk(recipe: Dict[str, Any]) -> str:
 
 
 def _normalise_recipe_path(value: Any) -> str:
-    """A path in the form both the handler and a plan recipe mean the same.
+    """The one spelling of a path that both the gate and the write use.
 
-    ``notes/a.md``, ``./notes/a.md`` and ``notes//a.md`` name one file, so the
-    comparator normalises them before deciding a recipe targets the step's own
-    path.  An absolute path stays absolute and therefore never equals the
-    relative path a handler records: a false mismatch only asks for consent.
+    POSIX treats ``notes/a.md``, ``./notes/a.md``, ``notes//a.md`` and
+    ``notes/a.md/`` as one file, so those spellings are normalised before the
+    comparator decides a recipe targets the step's own path - and the same
+    value is what ``apply_undo`` executes (#380/F1).  Nothing else is
+    rewritten: a backslash is a character in a file name on POSIX, and a
+    leading or trailing space is part of the name, so those spellings name a
+    different file and must be refused rather than equated.  An absolute path
+    stays absolute and therefore never equals the relative path a handler
+    records: a false mismatch only asks for consent.
     """
-    text = str(value or "").replace("\\", "/").strip()
+    text = str(value or "")
     return posixpath.normpath(text) if text else ""
 
 
@@ -3446,6 +3451,21 @@ def _recipe_matches_step_undo(
         own_ids = {str(item) for item in (own.get("ids") or [])}
         return bool(ids) and ids <= own_ids
     return False
+
+
+def _executable_recipe(recipe: Dict[str, Any]) -> Dict[str, Any]:
+    """The recipe with the path the gate approved, for execution (#380/F1).
+
+    A plan recipe is admitted as this step's own undo only after both paths are
+    normalised, so the write has to run on that same canonical value.  Running
+    the raw string instead let ``notes/a.md/`` be approved as ``notes/a.md`` and
+    executed on a path that resolves elsewhere, and let a backslash spelling be
+    approved for a file it never named.  The ledger keeps the hash of the plan's
+    recipe, so the audit entry can still be recomputed from the plan.
+    """
+    if recipe.get("kind") != "file.write":
+        return recipe
+    return dict(recipe, path=_normalise_recipe_path(recipe.get("path")))
 
 
 def _recipe_gate(
@@ -3642,17 +3662,26 @@ def compensate_run(
             obs.incr(conn, "runs.compensated")
         return get_run(conn, run_id)
 
+    def _event_key(event: Dict[str, Any]) -> tuple:
+        payload = event["payload"] or {}
+        return (event["kind"], payload.get("step_id"), payload.get("reason"))
+
     seen_events = {
-        (event["kind"], (event["payload"] or {}).get("step_id"))
+        _event_key(event)
         for event in get_steps(conn, run_id)
         if str(event["kind"]).startswith("compensation.")
     }
 
     def record(kind: str, payload: Dict[str, Any], status: Optional[str] = None, recipe_hash: str = "") -> None:
-        if (kind, payload.get("step_id")) in seen_events:
+        # The reason is part of the key: a second attempt that is refused for a
+        # different reason must be written, or a prior denial would swallow the
+        # controls or policy denial and leave the ledger's last word on an
+        # ``approved`` for a reverse write that never ran (#380/F2).
+        key = (kind, payload.get("step_id"), payload.get("reason"))
+        if key in seen_events:
             return
         append_step(conn, run_id, kind, payload)
-        seen_events.add((kind, payload.get("step_id")))
+        seen_events.add(key)
         if status is not None:
             _record_compensation(
                 conn, run_id, payload.get("step_id") or "", status, recipe_hash, payload
@@ -3829,6 +3858,7 @@ def compensate_run(
     compensated = []
     for step_id, recipe in applicable:
         recipe_hash = _recipe_hash(recipe)
+        undo = _executable_recipe(recipe)
         append_step(
             conn,
             run_id,
@@ -3837,7 +3867,7 @@ def compensate_run(
         )
         obs.incr(conn, "compensation.started")
         try:
-            summary = apply_undo(ctx, recipe)
+            summary = apply_undo(ctx, undo)
         except Exception as exc:  # noqa: BLE001 - record and stop, never mask
             payload = {
                 "step_id": step_id,

@@ -22,8 +22,10 @@
   something the step did not produce needs `--allow-recipe` (recorded as
   `compensation.approved` only after the gate admits the recipe; a policy deny
   is not overridable). A recipe matches the step's own `undo` on target *and*
-  content - normalised `path`, `previous` bytes, `fields` - so rewriting the
-  step's own file with different content is refused like a foreign target. The
+  content - a `path` normalised once and written as that same canonical value,
+  `previous` bytes, `fields` - so a backslash or a stray leading/trailing space
+  names a different file and is refused, and rewriting the step's own file with
+  different content is refused like a foreign target. The
   approval diff prints `on_failure=` beside the recipe and marks tool-level
   irreversible steps (`message.send`). Safe mode and the freeze stop
   compensation and `dt undo` before the reverse write (`compensation.denied`,
