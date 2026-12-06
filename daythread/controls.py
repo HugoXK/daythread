@@ -20,6 +20,7 @@ new value; nothing here needs network access.
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from . import obs
@@ -41,6 +42,19 @@ SAFE_MODE_SETTING = "safe_mode"
 SAFE_MODE_EGRESS_BEFORE = "safe_mode.egress_before"
 SAFE_MODE_ON = "1"
 SAFE_MODE_OFF = "0"
+
+# Auto-freeze (#121 slice 6).  A trigger is armed by a documented threshold pair
+# in ``settings``: ``controls.auto_freeze.<trigger>.threshold`` and ``.window_seconds``.
+# Only ``breaker_storm`` is wired here; the card's other two triggers (repeated
+# auth failures, ledger tamper) have no durable signal to count yet, so they are
+# deliberately absent instead of silently never firing.
+AUTO_FREEZE_PREFIX = "controls.auto_freeze"
+AUTO_FREEZE_TRIGGERS = ("breaker_storm",)
+AUTO_FREEZE_DEFAULTS: Dict[str, Dict[str, int]] = {
+    "breaker_storm": {"threshold": 3, "window_seconds": 300},
+}
+AUTO_FREEZE_REASON_PREFIX = "auto_freeze:"
+AUTO_FREEZE_SCOPE = "external"
 
 
 def _now() -> str:
@@ -321,7 +335,10 @@ def frozen(conn: sqlite3.Connection, scope: str = "external") -> bool:
     """
     try:
         freezes = _active_freezes(conn)
-    except (ControlStateUnavailable, sqlite3.Error):
+    except (ControlStateUnavailable, sqlite3.Error) as exc:
+        obs.get_logger(__name__).warning(
+            "controls unreadable; treating %s as frozen: %s", scope, exc
+        )
         return True
     if scope == "all":
         return bool(freezes)
@@ -333,6 +350,151 @@ def _touch_freeze_metrics(conn: sqlite3.Connection) -> None:
         obs.set_metric(conn, "freeze.active_scopes", float(len(_active_freezes(conn))))
     except (ControlStateUnavailable, sqlite3.Error):
         pass
+
+
+# ---------------------------------------------------------------- auto-freeze
+
+
+def auto_freeze_settings(conn: sqlite3.Connection, trigger: str) -> Dict[str, int]:
+    """The documented ``threshold``/``window_seconds`` pair for ``trigger``.
+
+    Both come from ``settings`` and both fall back to the table below when the
+    row is missing, unparseable, or below one: a typo arms the documented
+    threshold, never an accidental zero that would freeze on the first event.
+    """
+    if trigger not in AUTO_FREEZE_TRIGGERS:
+        raise ValidationError(
+            "unknown auto-freeze trigger {!r} (choose: {})".format(
+                trigger, ", ".join(AUTO_FREEZE_TRIGGERS)
+            )
+        )
+    resolved = dict(AUTO_FREEZE_DEFAULTS[trigger])
+    for name in ("threshold", "window_seconds"):
+        raw = get_setting(conn, "{}.{}.{}".format(AUTO_FREEZE_PREFIX, trigger, name))
+        if raw is None:
+            continue
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if value >= 1:
+            resolved[name] = value
+    return resolved
+
+
+def recent_event_count(
+    conn: sqlite3.Connection,
+    action: str,
+    window_seconds: int,
+    now: Optional[str] = None,
+) -> int:
+    """How many ``action`` audit rows landed in the last ``window_seconds``."""
+    reference = now or _now()
+    cutoff = (
+        datetime.fromisoformat(reference) - timedelta(seconds=int(window_seconds))
+    ).isoformat()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM audit WHERE action = ? AND ts >= ?", (action, cutoff)
+    ).fetchone()
+    return int(row[0])
+
+
+def auto_freeze_trigger(reason: Optional[str]) -> Optional[str]:
+    """The trigger named by an auto-freeze reason, or ``None`` for prose."""
+    if not isinstance(reason, str) or not reason.startswith(AUTO_FREEZE_REASON_PREFIX):
+        return None
+    trigger = reason[len(AUTO_FREEZE_REASON_PREFIX) :]
+    return trigger if trigger in AUTO_FREEZE_TRIGGERS else None
+
+
+def auto_freeze(
+    conn: sqlite3.Connection,
+    trigger: str,
+    observed: int,
+) -> Dict[str, Any]:
+    """Freeze ``external`` for ``trigger`` and tell a human once.
+
+    While any freeze is active nothing new is written: the scopes are already
+    closed, a second row would duplicate the record, and the single
+    notification is the "notify once, stay frozen" promise.  Clearing is a
+    human action (``unfreeze``); the next episode freezes again.
+    """
+    if trigger not in AUTO_FREEZE_TRIGGERS:
+        raise ValidationError(
+            "unknown auto-freeze trigger {!r} (choose: {})".format(
+                trigger, ", ".join(AUTO_FREEZE_TRIGGERS)
+            )
+        )
+    settings = auto_freeze_settings(conn, trigger)
+    observed = int(observed)
+    existing = _active_freezes(conn)
+    if existing:
+        return {
+            "scope": AUTO_FREEZE_SCOPE,
+            "state": "already_frozen",
+            "trigger": trigger,
+            "freeze": existing[0],
+        }
+    from uuid import uuid4
+
+    freeze_id = uuid4().hex
+    created = _now()
+    reason = "{}{}".format(AUTO_FREEZE_REASON_PREFIX, trigger)
+    conn.execute(
+        "INSERT INTO freezes(id, scope, reason, created_at) VALUES(?, ?, ?, ?)",
+        (freeze_id, AUTO_FREEZE_SCOPE, reason, created),
+    )
+    obs.audit(
+        conn,
+        "ops.auto_freeze",
+        actor="system",
+        target=AUTO_FREEZE_SCOPE,
+        detail={
+            "trigger": trigger,
+            "observed": observed,
+            "threshold": settings["threshold"],
+            "window_seconds": settings["window_seconds"],
+            "freeze_id": freeze_id,
+        },
+    )
+    conn.execute(
+        "INSERT INTO notifications(id, ts, kind, title, body, status) "
+        "VALUES(?, ?, ?, ?, ?, ?)",
+        (
+            uuid4().hex,
+            created,
+            "auto_freeze",
+            "Auto-freeze: {}".format(trigger),
+            "{} events crossed the threshold of {} in {}s; {} scope is frozen "
+            "until you clear it with `dt unfreeze`".format(
+                observed,
+                settings["threshold"],
+                settings["window_seconds"],
+                AUTO_FREEZE_SCOPE,
+            ),
+            "queued",
+        ),
+    )
+    conn.commit()
+    obs.incr(conn, "ops.auto_freeze")
+    _touch_freeze_metrics(conn)
+    return {
+        "scope": AUTO_FREEZE_SCOPE,
+        "state": "frozen",
+        "trigger": trigger,
+        "freeze_id": freeze_id,
+        "reason": reason,
+    }
+
+
+def maybe_auto_freeze(
+    conn: sqlite3.Connection, trigger: str, observed: int
+) -> Optional[Dict[str, Any]]:
+    """Freeze only once ``observed`` reaches the documented threshold."""
+    settings = auto_freeze_settings(conn, trigger)
+    if int(observed) < settings["threshold"]:
+        return None
+    return auto_freeze(conn, trigger, observed)
 
 
 # ----------------------------------------------------------------------- safe mode

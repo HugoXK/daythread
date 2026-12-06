@@ -355,6 +355,27 @@ def record_success(
     return True
 
 
+def _auto_freeze_on_storm(conn: sqlite3.Connection) -> None:
+    """Feed this breaker opening to the auto-freeze engine (#121 slice 6).
+
+    A storm is counted from the durable ``breaker.opened`` audit rows, which is
+    already the record of every opening; the threshold pair lives in
+    ``controls.auto_freeze.breaker_storm``.  A fault here must not turn an
+    already-recorded opening into an exception for the caller: the runtime
+    gate reads the freeze store fail-closed on its own.
+    """
+    from . import controls
+
+    try:
+        settings = controls.auto_freeze_settings(conn, "breaker_storm")
+        observed = controls.recent_event_count(
+            conn, "breaker.opened", settings["window_seconds"]
+        )
+        controls.maybe_auto_freeze(conn, "breaker_storm", observed)
+    except sqlite3.Error:
+        return
+
+
 def record_failure(
     conn: sqlite3.Connection,
     key: str,
@@ -428,6 +449,7 @@ def record_failure(
             detail={"error_class": error_class, "failures": failures,
                     "next_probe_at": next_probe_at},
         )
+        _auto_freeze_on_storm(conn)
     _write(conn, key, OPEN, failures, opened_at, next_probe_at)
     conn.commit()
     return OPEN
