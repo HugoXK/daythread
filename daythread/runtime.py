@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -66,7 +67,17 @@ RISK_ORDER = planner.RISK_ORDER
 # in-process; longer outages are carried by the persisted breaker instead of
 # blocking the run for minutes.
 RETRY_SLEEP_CEILING_SECONDS = 5.0
-FINAL_STATES = ("completed", "failed", "rejected", "denied", "undone", "cancelled", "undo_failed")
+FINAL_STATES = (
+    "completed",
+    "failed",
+    "rejected",
+    "denied",
+    "undone",
+    "cancelled",
+    "undo_failed",
+    "compensated",
+    "compensation_failed",
+)
 # A claim that races another writer is retried a bounded number of times with
 # exponential backoff; after that the caller gets a typed conflict, never a
 # spin on "database is locked".
@@ -1177,10 +1188,15 @@ def propose_plan(
     taint: str = "trusted",
     id_source: Optional[IdSource] = None,
     clock: Optional[Clock] = None,
+    on_failure: Optional[str] = None,
+    allow_irreversible: bool = False,
 ) -> Dict[str, Any]:
     normalized = planner.validate(steps)
     if taint not in ("trusted", "untrusted"):
         raise ValueError("taint must be trusted or untrusted")
+    policy_fields = planner.resolve_on_failure(
+        normalized, on_failure, allow_irreversible=allow_irreversible
+    )
 
     if idempotency_key:
         existing = conn.execute(
@@ -1211,7 +1227,7 @@ def propose_plan(
     single = len(normalized) == 1
     tool_name = normalized[0]["tool"] if single else "plan"
     args = normalized[0]["args"] if single else {"steps": normalized}
-    plan = {"steps": normalized}
+    plan = {"on_failure": policy_fields["on_failure"], "steps": normalized}
     intent_text = intent or (
         "{} {}".format(tool_name, _compact(args))
         if single
@@ -1226,8 +1242,8 @@ def propose_plan(
             INSERT INTO runs(
                 id, intent, tool, args, state, risk, decision, created_at, updated_at,
                 plan, budget, checkpoint, trace_id, idempotency_key, parent_run, taint,
-                not_replayable
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                not_replayable, on_failure, irreversible
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -1247,6 +1263,8 @@ def propose_plan(
                 parent_run,
                 taint,
                 not_replayable,
+                policy_fields["on_failure"],
+                1 if policy_fields["irreversible"] else 0,
             ),
         )
         conn.commit()
@@ -1762,7 +1780,12 @@ def execute_run(
                         {"reason": freeze_reason},
                         fencing_token=fencing_token,
                     )
-                    return _fail_run(conn, run_id, freeze_reason, fencing_token=fencing_token)
+                    return _fail_run(
+                        conn,
+                        run_id,
+                        freeze_reason,
+                        fencing_token=fencing_token,
+                    )
                 if get_run(conn, run_id)["state"] == "cancelled":
                     append_step(
                         conn,
@@ -1837,6 +1860,7 @@ def execute_run(
                         run_id,
                         "{}: {}".format(type(exc).__name__, exc),
                         fencing_token=fencing_token,
+                        home=home,
                     )
                 except BaseException:  # noqa: BLE001 - a charge must not swallow it
                     # ``step_failed``/``step_raised`` only covered ``Exception``,
@@ -2585,6 +2609,7 @@ def _execute_parallel(
             completed=completed,
             failed=failed,
             fencing_token=fencing_token,
+            home=home,
         )
     if cancel_reason is not None:
         # The run stops here, so nothing is in flight any more: clear the
@@ -3037,7 +3062,8 @@ def _execute_step(
             # the ~0 s it spends reading it (#280).
             "duration_seconds": round(measured_seconds, 6),
             "undo": result.undo,
-            "irreversible": result.irreversible,
+            "compensate": result.compensate or step.get("compensate"),
+            "irreversible": result.irreversible or bool(step.get("irreversible")),
             "no_op": bool(result.no_op),
             "data": result.data,
         }
@@ -3311,6 +3337,322 @@ def _mark_undone_noop(
     )
 
 
+# A refused external compensation is retryable: the human who approves it is
+# the retry.  A missing recipe is not: the ledger must not be replayed each
+# time an operator runs the command.
+COMPENSATION_TERMINAL = (
+    "compensation.succeeded",
+    "compensation.not_compensable",
+)
+# Recipe kinds that reach outside the local machine.  A compensation that
+# performs one is itself an external action, so the automatic path never runs
+# it and the manual path needs the caller's explicit ``allow_external``.
+EXTERNAL_COMPENSATION_PREFIXES = ("connector.", "mcp.")
+
+
+def _recipe_hash(recipe: Dict[str, Any]) -> str:
+    return hashlib.sha256(canonical(recipe).encode("utf-8")).hexdigest()
+
+
+def _external_compensation(recipe: Dict[str, Any]) -> bool:
+    kind = str(recipe.get("kind") or "")
+    return kind.startswith(EXTERNAL_COMPENSATION_PREFIXES)
+
+
+def _record_compensation(
+    conn: sqlite3.Connection,
+    run_id: str,
+    step_id: str,
+    status: str,
+    recipe_hash: str,
+    result: Any = None,
+) -> None:
+    """Keep the small index table in step with the ledger.
+
+    The ledger is the evidence; this table is the resume read path.  Both are
+    written, and a row that cannot be written must not lose the ledger entry,
+    so the failure is recorded as a metric instead of aborting the run.
+    """
+    now = utc_now()
+    try:
+        conn.execute(
+            """
+            INSERT INTO compensations(id, run_id, step_id, status, recipe_hash, result, created_at, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, step_id) DO UPDATE SET
+                status = excluded.status,
+                result = excluded.result,
+                updated_at = excluded.updated_at
+            """,
+            (
+                "comp-" + uuid4().hex[:24],
+                run_id,
+                step_id,
+                status,
+                recipe_hash,
+                canonical(result),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+    except sqlite3.OperationalError:
+        obs.incr(conn, "compensation.index_failed")
+
+
+def _compensation_targets(conn: sqlite3.Connection, run_id: str) -> List[Dict[str, Any]]:
+    """Executed steps in reverse completion order, with their recipes.
+
+    A step that already has a terminal compensation event is skipped, so a
+    re-run resumes instead of applying the same recipe twice.
+    """
+    events = get_steps(conn, run_id)
+    terminal = set()
+    for event in events:
+        if event["kind"] in COMPENSATION_TERMINAL:
+            step_id = (event["payload"] or {}).get("step_id")
+            if step_id:
+                terminal.add(step_id)
+    targets = []
+    for event in events:
+        if event["kind"] not in ("executed", "step.succeeded"):
+            continue
+        payload = event["payload"] or {}
+        if payload.get("idempotent_hit") or payload.get("no_op"):
+            continue
+        step_id = payload.get("step_id") or event["id"]
+        if step_id in terminal:
+            continue
+        targets.append({"step_id": step_id, "payload": payload})
+    targets.reverse()
+    return targets
+
+
+def _compensation_skips(payload: Dict[str, Any], recipe: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why this step needs no compensation, or None when it needs one."""
+    if payload.get("irreversible"):
+        return "irreversible"
+    if recipe is not None:
+        return None
+    tool_name = payload.get("tool")
+    if tool_name:
+        try:
+            spec = get_tool(tool_name)
+        except KeyError:
+            return None
+        if spec.risk == "read":
+            return "read_only"
+    return None
+
+
+def _set_compensation_failed(conn: sqlite3.Connection, run_id: str, error: str) -> Dict[str, Any]:
+    _update_state(conn, run_id, "compensation_failed", error=error)
+    obs.incr(conn, "runs.compensation_failed")
+    obs.audit(
+        conn,
+        "compensation.failed",
+        actor="agent",
+        target=run_id,
+        detail={"error": error},
+        trace_id=(get_run(conn, run_id).get("trace_id")),
+    )
+    return get_run(conn, run_id)
+
+
+def compensate_run(
+    conn: sqlite3.Connection,
+    home: Path,
+    run_id: str,
+    allow_external: bool = False,
+    actor: str = "user",
+    automatic: bool = False,
+) -> Dict[str, Any]:
+    """Compensate the succeeded steps of a failed run, newest first.
+
+    ``automatic`` is the in-failure path: it may never perform an external
+    compensation, because nobody is there to approve it.  A manual call is the
+    human gate, and ``allow_external`` records that consent in the ledger.
+    """
+    run = get_run(conn, run_id)
+    if run["state"] == "completed":
+        raise ValueError(
+            "run {} completed; use `dt undo {}` to roll it back".format(run_id, run_id)
+        )
+    if run["state"] not in ("failed", "compensated", "compensation_failed"):
+        raise ValueError("run {} is {}, cannot compensate".format(run_id, run["state"]))
+    verified, errors = verify_run(conn, run_id)
+    if not verified:
+        raise ValueError(
+            "run {} ledger failed verification; refusing to compensate before "
+            "any external call: {}".format(run_id, "; ".join(errors[:3]) or "unknown error")
+        )
+
+    targets = _compensation_targets(conn, run_id)
+    if not targets:
+        # Nothing left to compensate.  A run whose completed steps were all
+        # compensated before a crash is compensated now; a run that failed
+        # before any step ran stays failed - it has nothing to roll back, and
+        # calling it compensated would hide the failure.
+        executed = [
+            event
+            for event in get_steps(conn, run_id)
+            if event["kind"] in ("executed", "step.succeeded")
+            and not (event["payload"] or {}).get("no_op")
+        ]
+        if run["state"] == "failed" and executed:
+            _update_state(conn, run_id, "compensated")
+            append_step(conn, run_id, "run.compensated", {"steps": [], "skipped": []})
+            obs.incr(conn, "runs.compensated")
+        return get_run(conn, run_id)
+
+    seen_events = {
+        (event["kind"], (event["payload"] or {}).get("step_id"))
+        for event in get_steps(conn, run_id)
+        if str(event["kind"]).startswith("compensation.")
+    }
+
+    def record(kind: str, payload: Dict[str, Any], status: Optional[str] = None, recipe_hash: str = "") -> None:
+        if (kind, payload.get("step_id")) in seen_events:
+            return
+        append_step(conn, run_id, kind, payload)
+        seen_events.add((kind, payload.get("step_id")))
+        if status is not None:
+            _record_compensation(
+                conn, run_id, payload.get("step_id") or "", status, recipe_hash, payload
+            )
+
+    applicable = []
+    skipped = []
+    refused = []
+    for target in targets:
+        step_id = target["step_id"]
+        payload = target["payload"]
+        recipe = payload.get("compensate") or payload.get("undo")
+        reason = _compensation_skips(payload, recipe)
+        if reason is not None:
+            skipped.append({"step_id": step_id, "reason": reason})
+            record("compensation.skipped", {"step_id": step_id, "reason": reason}, "skipped", "")
+            continue
+        if recipe is None:
+            refused.append({"step_id": step_id, "reason": "not_compensable"})
+            record(
+                "compensation.not_compensable",
+                {"step_id": step_id, "reason": "no compensate or undo recipe"},
+                "not_compensable",
+                "",
+            )
+            continue
+        if _external_compensation(recipe):
+            if not allow_external:
+                refused.append({"step_id": step_id, "reason": "external_requires_approval"})
+                record(
+                    "compensation.denied",
+                    {
+                        "step_id": step_id,
+                        "reason": "external_requires_approval",
+                        "recipe_kind": recipe.get("kind"),
+                    },
+                    "denied",
+                    _recipe_hash(recipe),
+                )
+                continue
+            append_step(
+                conn,
+                run_id,
+                "compensation.approved",
+                {"step_id": step_id, "actor": actor, "recipe_kind": recipe.get("kind")},
+            )
+            obs.audit(
+                conn,
+                "compensation.approved",
+                actor=actor,
+                target=run_id,
+                detail={"step_id": step_id, "recipe_kind": recipe.get("kind")},
+            )
+        applicable.append((step_id, recipe))
+
+    if refused:
+        reasons = sorted({item["reason"] for item in refused})
+        if reasons == ["external_requires_approval"]:
+            error = (
+                "run {} needs an external compensation for step(s) {}; review it, "
+                "then run `dt compensate {} --allow-external`".format(
+                    run_id, ", ".join(item["step_id"] for item in refused), run_id
+                )
+            )
+        else:
+            error = (
+                "compensation.not_compensable: step(s) {} have no compensate or undo "
+                "recipe; human action required".format(
+                    ", ".join(item["step_id"] for item in refused)
+                )
+            )
+        return _set_compensation_failed(conn, run_id, error)
+
+    if not applicable:
+        # Every completed step needed no compensation (read-only or
+        # irreversible): the run's local state did not change, so it stays
+        # failed instead of claiming a rollback that never happened.
+        return get_run(conn, run_id)
+
+    ctx = ToolContext(conn=conn, home=Path(home), run_id=run_id)
+    compensated = []
+    for step_id, recipe in applicable:
+        recipe_hash = _recipe_hash(recipe)
+        append_step(
+            conn,
+            run_id,
+            "compensation.started",
+            {"step_id": step_id, "recipe_hash": recipe_hash},
+        )
+        obs.incr(conn, "compensation.started")
+        try:
+            summary = apply_undo(ctx, recipe)
+        except Exception as exc:  # noqa: BLE001 - record and stop, never mask
+            payload = {
+                "step_id": step_id,
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "recipe_hash": recipe_hash,
+            }
+            append_step(conn, run_id, "compensation.failed", payload)
+            _record_compensation(conn, run_id, step_id, "failed", recipe_hash, payload)
+            obs.incr(conn, "compensation.failed")
+            return _set_compensation_failed(
+                conn,
+                run_id,
+                "compensation.failed: step {}: {}".format(step_id, exc),
+            )
+        payload = {"step_id": step_id, "summary": summary, "recipe_hash": recipe_hash}
+        append_step(conn, run_id, "compensation.succeeded", payload)
+        _record_compensation(conn, run_id, step_id, "succeeded", recipe_hash, payload)
+        obs.incr(conn, "compensation.succeeded")
+        compensated.append(step_id)
+
+    _update_state(conn, run_id, "compensated")
+    append_step(
+        conn,
+        run_id,
+        "run.compensated",
+        {
+            "steps": compensated,
+            "skipped": skipped,
+            "external_approved": bool(applicable) and allow_external,
+            "automatic": automatic,
+        },
+    )
+    obs.incr(conn, "runs.compensated")
+    obs.audit(
+        conn,
+        "run.compensated",
+        actor=actor if not automatic else "agent",
+        target=run_id,
+        detail={"steps": compensated, "skipped": skipped},
+        trace_id=run.get("trace_id"),
+    )
+    return get_run(conn, run_id)
+
+
 def undo_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] != "completed":
@@ -3437,6 +3779,7 @@ def _fail_run(
     completed: Optional[set] = None,
     failed: Optional[set] = None,
     fencing_token: Optional[int] = None,
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if completed is not None or failed:
@@ -3468,6 +3811,22 @@ def _fail_run(
     append_step(conn, run_id, "run.failed", payload, fencing_token=fencing_token)
     obs.incr(conn, "runs.failed")
     obs.audit(conn, "run.failed", actor="agent", target=run_id, detail={"error": error}, trace_id=run.get("trace_id"))
+    # Saga compensation (#59): a failed plan that can be compensated rolls its
+    # completed steps back now, before anyone resumes or inspects a half-done
+    # state.  The call is only made where the caller has the home dir the
+    # recipes need; a failure to compensate is recorded, never re-raised over
+    # the failure that caused it.
+    if home is not None and (run.get("on_failure") or "stop") == "compensate":
+        try:
+            return compensate_run(
+                conn, Path(home), run_id, actor="agent", automatic=True
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the original failure visible
+            return _set_compensation_failed(
+                conn,
+                run_id,
+                "compensation.dispatch_failed: {}: {}".format(type(exc).__name__, exc),
+            )
     return get_run(conn, run_id)
 
 

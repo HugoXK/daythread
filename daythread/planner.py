@@ -12,6 +12,10 @@ from .tools import get_tool
 MAX_STEPS = 20
 MAX_ATTEMPTS = 5
 RISK_ORDER = {"read": 0, "write": 1, "external": 2, "destructive": 3}
+# What a run does when a step fails after earlier steps succeeded (#59):
+# compensate undoes them in reverse completion order, stop leaves the state for
+# a human.  A plan with an irreversible step defaults to stop.
+ON_FAILURE_MODES = ("compensate", "stop")
 
 
 def normalize_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -47,15 +51,30 @@ def normalize_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         except (TypeError, ValueError):
             raise ValueError("step {} max_attempts must be an integer".format(step_id))
         max_attempts = max(1, min(max_attempts, MAX_ATTEMPTS))
-        normalized.append(
-            {
-                "id": step_id,
-                "tool": tool_name,
-                "args": args,
-                "depends_on": depends_on,
-                "max_attempts": max_attempts,
-            }
-        )
+        irreversible = raw.get("irreversible", False)
+        if not isinstance(irreversible, bool):
+            raise ValueError("step {} irreversible must be a boolean".format(step_id))
+        compensate = raw.get("compensate")
+        if compensate is not None:
+            if not isinstance(compensate, dict) or not isinstance(
+                compensate.get("kind"), str
+            ):
+                raise ValueError(
+                    "step {} compensate must be an object with a kind".format(step_id)
+                )
+            compensate = dict(compensate)
+        entry = {
+            "id": step_id,
+            "tool": tool_name,
+            "args": args,
+            "depends_on": depends_on,
+            "max_attempts": max_attempts,
+        }
+        if irreversible:
+            entry["irreversible"] = True
+        if compensate is not None:
+            entry["compensate"] = compensate
+        normalized.append(entry)
 
     ids = {step["id"] for step in normalized}
     for step in normalized:
@@ -93,8 +112,64 @@ def validate(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return toposort(normalize_steps(steps))
 
 
-def preview(conn: sqlite3.Connection, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+def irreversible_steps(steps: List[Dict[str, Any]]) -> List[str]:
+    """Ids of steps that cannot be undone, declared on the step or the tool."""
+    marked = []
+    for step in steps:
+        if step.get("irreversible"):
+            marked.append(step["id"])
+            continue
+        try:
+            spec = get_tool(step["tool"])
+        except KeyError:
+            continue
+        if spec.irreversible:
+            marked.append(step["id"])
+    return marked
+
+
+def resolve_on_failure(
+    steps: List[Dict[str, Any]],
+    declared: Any = None,
+    allow_irreversible: bool = False,
+) -> Dict[str, Any]:
+    """Resolve the effective failure policy and refuse an unsafe opt-in.
+
+    The default is ``compensate`` for a plan whose steps can all be undone and
+    ``stop`` for a plan that contains an irreversible step: an irreversible
+    effect cannot be compensated, so the run must not pretend it can be.  Ask
+    for ``compensate`` explicitly on such a plan and the caller has to pass
+    ``allow_irreversible``, which is the visible opt-in the CLI exposes as
+    ``--allow-irreversible``.
+    """
+    if declared is not None and declared not in ON_FAILURE_MODES:
+        raise ValueError(
+            "on_failure must be one of {}, got {!r}".format(
+                ", ".join(ON_FAILURE_MODES), declared
+            )
+        )
+    marked = irreversible_steps(steps)
+    effective = declared or ("stop" if marked else "compensate")
+    if effective == "compensate" and marked and not allow_irreversible:
+        raise ValueError(
+            "plan has irreversible step(s) {}; pass allow_irreversible to run "
+            "it with on_failure=compensate, or keep on_failure=stop".format(
+                ", ".join(marked)
+            )
+        )
+    return {"on_failure": effective, "irreversible": bool(marked), "irreversible_steps": marked}
+
+
+def preview(
+    conn: sqlite3.Connection,
+    steps: List[Dict[str, Any]],
+    on_failure: Any = None,
+    allow_irreversible: bool = False,
+) -> Dict[str, Any]:
     normalized = validate(steps)
+    policy_fields = resolve_on_failure(
+        normalized, on_failure, allow_irreversible=allow_irreversible
+    )
     items = []
     max_risk = "read"
     requires_approval = False
@@ -126,17 +201,39 @@ def preview(conn: sqlite3.Connection, steps: List[Dict[str, Any]]) -> Dict[str, 
         "requires_approval": requires_approval,
         "denied": denied,
         "order": [step["id"] for step in normalized],
+        "on_failure": policy_fields["on_failure"],
+        "irreversible": policy_fields["irreversible"],
+        "irreversible_steps": policy_fields["irreversible_steps"],
     }
 
 
-def from_json(data: Any) -> List[Dict[str, Any]]:
+def from_document(data: Any, allow_irreversible: bool = False) -> Dict[str, Any]:
+    """Parse a plan document, keeping its ``on_failure`` declaration.
+
+    A bare list is still accepted for callers that only carry steps; those get
+    the default policy resolved against the steps they hold.
+    """
     if isinstance(data, dict):
         steps = data.get("steps", [])
+        on_failure = data.get("on_failure")
+        allow_irreversible = allow_irreversible or bool(
+            data.get("allow_irreversible", False)
+        )
     elif isinstance(data, list):
         steps = data
+        on_failure = None
+        allow_irreversible = False
     else:
         raise ValueError("plan must be an object with steps or a list")
-    return validate(steps)
+    normalized = validate(steps)
+    policy_fields = resolve_on_failure(
+        normalized, on_failure, allow_irreversible=allow_irreversible
+    )
+    return dict(policy_fields, steps=normalized)
+
+
+def from_json(data: Any) -> List[Dict[str, Any]]:
+    return from_document(data)["steps"]
 
 
 def from_intent(intent: str) -> List[Dict[str, Any]]:

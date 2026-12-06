@@ -692,6 +692,17 @@ def _make_handler(
                     return 200, runtime.display_run(
                         runtime.undo_run(conn, home, run_id)
                     )
+                if action == "compensate":
+                    allow_external = bool(
+                        body.get("allow_external", False)
+                        if isinstance(body, dict)
+                        else False
+                    )
+                    return 200, runtime.display_run(
+                        runtime.compensate_run(
+                            conn, home, run_id, allow_external=allow_external
+                        )
+                    )
                 if action == "resume":
                     return 200, runtime.display_run(
                         runtime.resume_run(conn, home, run_id)
@@ -1454,6 +1465,18 @@ def _openapi() -> Dict[str, Any]:
             "/v1/runs/{id}/approve": {"post": {"summary": "Approve a run"}},
             "/v1/runs/{id}/reject": {"post": {"summary": "Reject a run"}},
             "/v1/runs/{id}/undo": {"post": {"summary": "Undo a run"}},
+            "/v1/runs/{id}/compensate": {
+                "post": {
+                    "summary": "Compensate a failed run",
+                    "description": (
+                        "Compensates the succeeded steps of a failed run in reverse "
+                        "completion order. Accepts `{\"allow_external\": true}` to "
+                        "approve an external (connector/mcp) compensation; the "
+                        "ledger records the approval. A run with no compensable "
+                        "work stays failed."
+                    ),
+                }
+            },
             "/v1/runs/{id}/resume": {"post": {"summary": "Resume a run"}},
             "/v1/runs/{id}/cancel": {"post": {"summary": "Cancel a run"}},
             "/v1/runs/{id}/recover": {

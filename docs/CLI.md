@@ -456,13 +456,15 @@ re-import < 2s, and zero duplicate facts.
 
 ```bash
 dt plan "<intent>" [--execute] [--file plan.json] [--taint untrusted]
+                  [--on-failure compensate|stop] [--allow-irreversible]
 dt act <tool> --arg k=v [--taint untrusted]
 dt runs [--stale] | show <id> | ledger <id> --verify
 dt run show <id>              # lease owner, expiry and fencing token
 dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
-dt approve <id> | reject <id> | undo <id> | resume <id> | cancel <id>
+dt approve <id> | reject <id> | undo <id> | compensate <id> [--allow-external]
+dt resume <id> | cancel <id>
 dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
 ```
 
@@ -685,6 +687,56 @@ call took effect, and start a new run instead of retrying in place.
 executed (its idempotency state is `started` or `failed`). Verify the external
 side effect first, inspect `dt show <id>` / `dt ledger <id> --verify`, and start
 a new run if a retry is needed; the failed run stays as an audit record.
+
+### Saga compensation (partial failures)
+
+`undo` rolls back a run that finished; compensation rolls back a run that
+failed halfway, so a three-step plan that dies at step 3 does not leave steps 1
+and 2 applied. The failure policy is resolved when the plan is proposed and
+stored on the run:
+
+- `on_failure=compensate` (the default when every step can be undone): on
+  failure the succeeded steps are compensated in reverse completion order.
+- `on_failure=stop` (the default when the plan contains an irreversible step,
+  declared on the step with `"irreversible": true` or by the tool registry):
+  the failed run is left for a human.
+
+An irreversible plan cannot opt into `compensate` by accident: `dt plan` with
+`--on-failure compensate` exits non-zero unless `--allow-irreversible` is also
+passed, and the opt-in is recorded on the run. A step declares its own recovery
+recipe with `"compensate": {"kind": ...}`; otherwise the recorded `undo` recipe
+is used, and a read-only step needs no compensation. The compensated steps are
+written to the ledger as `compensation.started` / `compensation.succeeded` and
+indexed in the `compensations` table (migration v32); the run closes as
+`compensated`.
+
+```bash
+dt compensate <id>                     # manual compensation, e.g. after a stop
+dt compensate <id> --allow-external    # approve an external compensation
+```
+
+`dt compensate` works on a `failed`, `compensated` or `compensation_failed` run
+and resumes where a previous attempt stopped: a step with a terminal
+compensation record is not applied twice, and `compensation.started` without a
+terminal row is retried, so recipes must be idempotent (file restores and local
+row deletes are). Three outcomes need a human and close the run as
+`compensation_failed`:
+
+- a succeeded step with no `compensate` and no `undo` recipe is recorded as
+  `compensation.not_compensable` and nothing is compensated;
+- a compensation that raises stops at that step (`compensation.failed`,
+  `dt show <id>` names it); earlier steps stay applied and are not compensated
+  blindly;
+- an external recipe (`connector.*`, `mcp.*`) is refused as
+  `compensation.denied` by the automatic path, because the compensation is
+  itself an external action. Run `dt compensate <id> --allow-external` to
+  approve it; the ledger records `compensation.approved` with the actor.
+
+A step that is irreversible (`message.send`, `mcp.call`, `shell.run`, a
+connector action without a recipe) is skipped with `compensation.skipped`
+reason `irreversible`: its effect stands, and `run.compensated` lists it in
+`skipped` so the result does not pretend otherwise. A run that failed before
+any step ran keeps its `failed` state - it has nothing to roll back.
 
 ## Budgets and the cost ledger
 

@@ -514,6 +514,19 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--execute", action="store_true")
     plan.add_argument("--idempotency-key", default=None)
     plan.add_argument("--taint", choices=("trusted", "untrusted"), default="trusted")
+    plan.add_argument(
+        "--on-failure",
+        choices=("compensate", "stop"),
+        default=None,
+        help="what a failed plan does with its completed steps (default: compensate, "
+        "or stop when the plan has an irreversible step)",
+    )
+    plan.add_argument(
+        "--allow-irreversible",
+        action="store_true",
+        help="run an irreversible plan with --on-failure compensate; the opt-in is "
+        "recorded on the run",
+    )
 
     act = sub.add_parser("act", help="propose a tool action (runs the policy gate)")
     act.add_argument("tool", help="tool name, e.g. note.write or message.send")
@@ -570,6 +583,16 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         command = sub.add_parser(name, help=help_text)
         command.add_argument("run_id")
+
+    compensate_p = sub.add_parser(
+        "compensate", help="compensate the succeeded steps of a failed run"
+    )
+    compensate_p.add_argument("run_id")
+    compensate_p.add_argument(
+        "--allow-external",
+        action="store_true",
+        help="approve an external (connector/mcp) compensation; the ledger records it",
+    )
 
     ledger = sub.add_parser("ledger", help="show, checkpoint, or verify a run ledger")
     ledger.add_argument("run_id")
@@ -1247,6 +1270,14 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _print_run(runtime.reject(conn, args.run_id), args.as_json, steps=True)
     elif cmd == "undo":
         _print_run(runtime.undo_run(conn, home, args.run_id), args.as_json, steps=True)
+    elif cmd == "compensate":
+        _print_run(
+            runtime.compensate_run(
+                conn, home, args.run_id, allow_external=args.allow_external
+            ),
+            args.as_json,
+            steps=True,
+        )
     elif cmd == "resume":
         _print_run(runtime.resume_run(conn, home, args.run_id), args.as_json, steps=True)
     elif cmd == "cancel":
@@ -1932,9 +1963,13 @@ def _task(args: argparse.Namespace, conn, home: Path) -> None:
 
 
 def _plan(args: argparse.Namespace, conn, home: Path) -> None:
+    on_failure = getattr(args, "on_failure", None)
+    allow_irreversible = bool(getattr(args, "allow_irreversible", False))
     if args.file:
         data = json.loads(Path(args.file).expanduser().read_text(encoding="utf-8"))
-        steps = planner.from_json(data)
+        document = planner.from_document(data, allow_irreversible=allow_irreversible)
+        steps = document["steps"]
+        on_failure = on_failure or document["on_failure"]
         intent = None
     elif args.intent:
         steps = planner.from_intent(args.intent)
@@ -1950,10 +1985,14 @@ def _plan(args: argparse.Namespace, conn, home: Path) -> None:
             intent=intent,
             idempotency_key=args.idempotency_key,
             taint=args.taint,
+            on_failure=on_failure,
+            allow_irreversible=allow_irreversible,
         )
         _print_run(run, args.as_json, steps=True)
         return
-    preview = planner.preview(conn, steps)
+    preview = planner.preview(
+        conn, steps, on_failure=on_failure, allow_irreversible=allow_irreversible
+    )
     if args.as_json:
         _print_json(preview)
         return
@@ -1963,6 +2002,12 @@ def _plan(args: argparse.Namespace, conn, home: Path) -> None:
             preview["risk"],
             preview["requires_approval"],
             preview["denied"],
+        )
+    )
+    print(
+        "  on_failure={}  irreversible={}".format(
+            preview["on_failure"],
+            ",".join(preview["irreversible_steps"]) or "-",
         )
     )
     for item in preview["steps"]:
@@ -4273,6 +4318,12 @@ def _print_run(
         for step in plan_steps:
             deps = ",".join(step.get("depends_on", [])) or "-"
             print("    {:<4} {:<18} deps={}".format(step["id"], step["tool"], deps))
+    if run.get("on_failure"):
+        print(
+            "  on_failure: {}  irreversible={}".format(
+                run["on_failure"], bool(int(run.get("irreversible") or 0))
+            )
+        )
     if run.get("budget"):
         print("  budget: {}".format(json.dumps(run["budget"], sort_keys=True)))
     for approval in run.get("approvals") or []:
