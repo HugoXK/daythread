@@ -7,11 +7,11 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest import mock
 
 from daythread import crypto
 from daythread.db import connect, init_db, set_setting
 from daythread.server import ApiServer
+from tests.clock import freeze_server_clock
 
 
 class ServerV3Test(unittest.TestCase):
@@ -111,9 +111,12 @@ class ServerV3Test(unittest.TestCase):
         conn = connect(self.db_path)
         set_setting(conn, "api.rate_limit_per_minute", "2")
         conn.close()
-        self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
-        self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
-        status, body, _ = self.request("GET", "/v1/facts")
+        # Pin the clock: three requests must land in one wall-clock minute, or
+        # the third opens a fresh bucket and is allowed (#383).
+        with freeze_server_clock():
+            self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
+            self.assertEqual(self.request("GET", "/v1/facts")[0], 200)
+            status, body, _ = self.request("GET", "/v1/facts")
         self.assertEqual(status, 429)
         self.assertEqual(body["code"], "rate_limited")
 
@@ -182,12 +185,8 @@ class ServerV3Test(unittest.TestCase):
 
         # The server buckets limits by wall-clock minute. Pin the clock so the
         # two requests below cannot straddle a minute boundary, which would
-        # silently move the second request into a fresh bucket.
-        class FrozenClock:
-            def time(self):
-                return 1800000000.0
-
-        with mock.patch("daythread.server.time", FrozenClock()):
+        # silently move the second request into a fresh bucket (#383).
+        with freeze_server_clock():
             self.assertEqual(self.request("GET", "/v1/version")[0], 200)
             second = ApiServer(self.home, self.db_path, port=0).start()
             try:
