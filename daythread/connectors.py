@@ -974,7 +974,6 @@ class _TaskListing(list):
         self.capped = capped
         self.next_token = next_token
         self.page_order = list(page_order or [])
-        self.floor = None
 
 
 def _task_resume_page(listing: "_TaskListing", limit: int) -> str:
@@ -1049,7 +1048,6 @@ def _feishu_task_sync(base: str):
             page_order,
         )
         listing.resume_from = start
-        listing.floor = floor
         return listing
 
     return sync
@@ -1933,7 +1931,6 @@ def _drop_stored_task_rows(
         listing.page_order,
     )
     filtered.resume_from = getattr(listing, "resume_from", "")
-    filtered.floor = getattr(listing, "floor", None)
     return filtered
 
 
