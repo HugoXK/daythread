@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Facts can now be embedded locally (#68, slice V1): `daythread/vectors.py`
+  encodes a fact's text as a signed hashed character-trigram vector (blake2b, so
+  it is byte-identical across processes and `PYTHONHASHSEED` values, L2
+  normalised, float32 little endian), which means the feature works with zero
+  optional dependencies and opens no socket. The content-addressed cache key
+  covers the normalised text, the model, its version, the dimension and the
+  fact's sensitivity partition, so a vector embedded as `normal` is never reused
+  for a `secret` fact, and the vector itself stores no text. Migration **v33**
+  adds `fact_embeddings` (one row per fact and model, with the content hash) and
+  `embedding_meta` (model, dim, source), and backfills nothing: the table stays
+  empty until an explicit reindex (next slice). Nothing reads these vectors yet,
+  so retrieval is unchanged.
 - Connector SDK v1 starts with the manifest contract (#321): a versioned schema
   document (`daythread/schema/connector.v1.json`, shipped as package data), a
   stdlib-only fail-closed validator with a canonical sha256 digest, and

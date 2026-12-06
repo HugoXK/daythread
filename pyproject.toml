@@ -25,6 +25,11 @@ dependencies = []
 crypto = ["cryptography==51.0.1"]
 dev = ["coverage==7.10.7", "mypy==1.19.1", "ruff==0.17.6"]
 sidecar = ["pyinstaller>=6"]
+# Nothing in the core imports this: V1 of the memory embeddings (#68) keeps its
+# vectors in plain SQLite columns and a default install stays dependency-free.
+# The extra only freezes the install surface now, so V3's cosine index can switch
+# on the native extension later without changing how daythread is installed.
+vector = ["sqlite-vec>=0.1.6"]
 
 [project.scripts]
 dt = "daythread.cli:main"
