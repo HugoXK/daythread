@@ -148,11 +148,15 @@ body, so an author login may sit in `writers` but never in `seatLogins`. A repos
 review login and one author login therefore cannot satisfy a floor of two by construction, and the
 remedy is a second review-only login in `seatLogins`, not a second verdict from the same account.
 
-The seat count and the clearance line are read by the team merge check. The owner row is not: it is
-a required commit status at the merge sha, consumed by the team's merge helper, so a reader must not
-expect `check-verdict.sh` to refuse a merge that lacks it. None of these keys is read by
-`review_gate.py` in this repository, which reads `version`, `requiredPass`, `securityPosters`,
-`authors` and `t0DocsAutoPass` and ignores keys it does not know.
+Which control asserts which half is not the same for all three, and a reader must not infer more
+than each one checks. The seat count is read by the team merge check (`t3Seats` / `seatLogins`). The
+clearance line is not: it is parsed by the in-repo gate — `review_gate.py` reads `securityPosters`
+from the base policy and reports a missing or foreign line as the required `review-gate` check —
+and the merge check only refuses the `security-block` label. The owner row is likewise not parsed by
+the merge check: it is a required commit status at the merge sha that the team merge helper reads, so
+a missing row fails there rather than in `check-verdict.sh`. Of the policy keys, `review_gate.py`
+reads `version`, `requiredPass`, `securityPosters`, `authors` and `t0DocsAutoPass`; it ignores
+`t3Seats` and `seatLogins`, which only the team merge check reads.
 
 ## What triggers the gate
 
