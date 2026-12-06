@@ -311,8 +311,12 @@ rule catches anything else Shannon-random (at least 4.0 bits per character,
 20+ characters, and at least two character classes, so a long lowercase word
 does not trip it). Findings are reported in document order and never overlap.
 
-This slice only reports. Nothing consults these findings at runtime; the
-approval-flow wiring is `#54` slice c.
+The `scan` command only reports. The runtime consults the same findings on every
+step: `_dlp_gate` (`runtime.py:666`, called at `runtime.py:834`) scans the step
+payload and maps the result through `dlp.mode` - `block` denies, `ask` holds the
+step for consent, `redact_preview` allows it with a redacted preview. A deny is
+final: approval re-runs the gate and refuses. See
+[POLICY.md](POLICY.md#8-outbound-targets-and-dlp-findings).
 
 ## Memory and privacy
 
