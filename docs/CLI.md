@@ -271,8 +271,12 @@ Rules worth knowing:
 Settings live in the existing `settings` table, comma-joined, each entry exact
 or `*.suffix`: `outbound.allow_domains`, `outbound.allow_recipients`,
 `outbound.allow_url_hosts`, `outbound.allow_repos`, `outbound.deny_domains`.
-Nothing executes differently yet: this slice is the classifier, and the runtime
-gate that consults it is `#54` slice c.
+The classifier is enforced, not advisory: `runtime._decisions()` consults it for
+every step through `_outbound_gate` (`runtime.py:594`) and `_dlp_gate`
+(`runtime.py:666`), called at `runtime.py:833-834`. An outbound `deny` is final -
+neither consent nor approval lifts it, and approval re-runs the gate before
+executing. See
+[POLICY.md](POLICY.md#8-outbound-targets-and-dlp-findings).
 
 ## Secret and PII scanning (offline)
 
