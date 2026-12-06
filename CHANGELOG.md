@@ -16,6 +16,13 @@
   triggers (repeated auth failures, ledger tamper) are deliberately not wired:
   neither is currently persisted anywhere countable, so claim only covers what
   has a real signal.
+- Connector manifest reads now fail closed on the filesystem too (#387): an `OSError`
+  from `os.fstat`/`os.read` on the opened manifest becomes the framed
+  `validation_error` (`connector manifest cannot be read: <path> (<reason>)`, with the
+  path in the detail and a remediation) and `dt connector validate` exits 1 instead of
+  leaking a traceback out of `main()`. `docs/CONNECTOR-SDK.md` no longer claims
+  `additionalProperties` is `false` in the `input`/`output` field maps: those two maps
+  accept connector-chosen field names and validate the value type.
 - Facts can now be embedded locally (#68, slice V1): `daythread/vectors.py`
   encodes a fact's text as a signed hashed character-trigram vector (blake2b, so
   it is byte-identical across processes and `PYTHONHASHSEED` values, L2

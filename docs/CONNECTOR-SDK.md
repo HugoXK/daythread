@@ -75,9 +75,14 @@ requires `idempotent: true` or a `compensate` action.
 The validator refuses a manifest it does not fully understand; accepting an
 unknown key would mean accepting an unenforced declaration.
 
-- **Unknown keys at every level.** `additionalProperties` is `false` throughout,
-  so an extra top-level key, an extra action key and an extra `rate_limits` key
-  are all refused, each with the JSON path: `actions[1]: unexpected property 'x'`.
+- **Unknown keys are refused, except in the two field maps.**
+  `additionalProperties` is `false` at the manifest root, in every action and in
+  `rate_limits`, so an extra top-level key, an extra action key and an extra
+  `rate_limits` key are all refused, each with the JSON path:
+  `actions[1]: unexpected property 'x'`. `input` and `output` are the exceptions:
+  their keys are the connector's own field names, so any name is accepted there
+  and only the value must name one of the six field types
+  (`actions[1].input['note']: expected one of string|number|integer|boolean|object|array`).
 - **A pattern matches the whole string.** The validator runs each anchored
   pattern with `re.fullmatch`, so a trailing newline (`"1.0.0\n"`) is refused
   rather than slipping past `$` the way `re.search` would let it.

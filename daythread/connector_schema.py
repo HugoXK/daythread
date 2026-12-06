@@ -385,6 +385,16 @@ def load_manifest(path: Path) -> Tuple[Dict[str, Any], str]:
                 )
             chunks.append(chunk)
         data = b"".join(chunks)
+    except OSError as exc:
+        # #387: os.lstat and os.open already map OSError; the descriptor is
+        # then stat-ed and drained with no handler, so an EIO from a failing
+        # mount (NFS, FUSE) escaped ``main()`` as a bare traceback. Every
+        # failure on the read path reports the same framed error as a refusal
+        # to open, and the descriptor is still closed by the finally below.
+        raise ValidationError(
+            "connector manifest cannot be read: {} ({})".format(target, exc.strerror or exc),
+            details={"path": str(target)},
+        ) from None
     finally:
         os.close(handle)
     if data.startswith(b"\xef\xbb\xbf"):
