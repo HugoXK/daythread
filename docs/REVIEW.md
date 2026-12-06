@@ -124,6 +124,24 @@ that the Security seat wrote it — the API attributes every seat to the same
 own clearance at their own tip. Third-party accounts are closed; the authorship
 half of `#202` is routed to token and seat separation (`#319`).
 
+### Seats on a `risk:T3` pull request
+
+A `risk:T3` pull request needs two distinct PASS logins at its tip. The policy states both halves:
+`t3Seats` is the number of seats (`2`), and `seatLogins` is the list of logins that may fill one; a
+policy that asks for more seats than `seatLogins` admits is refused by the merge check, not satisfied
+by counting one login twice. A seat is one APPROVED review whose body binds
+`Verdict: PASS at <head sha>` and names an admitted login on its `Written-by:` or `Reviewer:` line; a
+review that names no admitted login is not a seat, and there is no anonymous fallback. The login must
+be bare on that line: the merge check strips anything in parentheses before matching, so
+`Reviewer: Daythread Security (HugoXK)` names nobody and only `Written-by: HugoXK` does. One login fills
+at most one seat, and the pull request's own author fills none: the merge check drops a review whose
+login is the author before it reads the body, so an author login may sit in `writers` but never in
+`seatLogins`. A repository with one review login and one author login therefore cannot satisfy a T3
+seat count by construction, and the remedy is a second review-only login in `seatLogins`, not a second
+verdict from the same account. These two keys are enforced by the team merge check rather than by
+`review_gate.py` in this repository, which reads `version`, `requiredPass`, `securityPosters`,
+`authors` and `t0DocsAutoPass` and ignores keys it does not know.
+
 ## What triggers the gate
 
 `review-gate.yml` runs on PR open/update/reopen/review/comment, every 10 minutes
