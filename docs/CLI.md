@@ -741,7 +741,11 @@ recipe with `"compensate": {"kind": ...}`; otherwise the recorded `undo` recipe
 is used, and a read-only step needs no compensation. The compensated steps are
 written to the ledger as `compensation.started` / `compensation.succeeded` and
 indexed in the `compensations` table (migration v32); the run closes as
-`compensated`.
+`compensated`. A rollback that had to skip a step (an `irreversible` one) says
+so where the run is read: `dt show` prints `compensation: INCOMPLETE` with each
+skipped step and its reason, and `GET /v1/runs/{id}` carries the same list under
+`compensation.skipped` (`#381`). The state name alone never claims more than it
+did.
 
 Every step's `compensate` recipe and `irreversible` marker are shown where the
 decision is made: the approval diff (`/ui/approvals`), the `dt plan` preview and

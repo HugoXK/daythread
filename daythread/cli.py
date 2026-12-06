@@ -4503,6 +4503,17 @@ def _print_run(
                 run["on_failure"], bool(int(run.get("irreversible") or 0))
             )
         )
+    compensation = run.get("compensation") or {}
+    if compensation.get("skipped"):
+        # #381: the run is `compensated`, but not everything was undone; a
+        # reader must not have to open the ledger to learn which step stayed.
+        print(
+            "  compensation: INCOMPLETE  skipped {} step(s):".format(
+                len(compensation["skipped"])
+            )
+        )
+        for item in compensation["skipped"]:
+            print("    {}  reason={}".format(item.get("step_id"), item.get("reason")))
     if run.get("budget"):
         print("  budget: {}".format(json.dumps(run["budget"], sort_keys=True)))
     for approval in run.get("approvals") or []:

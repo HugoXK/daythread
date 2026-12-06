@@ -47,7 +47,7 @@ written.
 | GET | `/v1/conflicts/{id}` | one cluster (`include_sensitive`) |
 | POST | `/v1/conflicts/{id}/resolve` | confirmed `mode` (`keep` + `fact_id`, `merge` + `value`, or `time_range`), optional `reason`; `time_range` takes no boundaries from the caller (see below) |
 | GET/POST | `/v1/runs` | list/propose (`taint`, `force_approval`, `Idempotency-Key`); `stale=1` lists runs with an expired lease |
-| GET | `/v1/runs/{id}` | run + steps, including `lease_owner`, `lease_until`, `fencing_token`, `recovered` |
+| GET | `/v1/runs/{id}` | run + steps, including `lease_owner`, `lease_until`, `fencing_token`, `recovered`; a compensated run also carries `compensation` (`complete` and the `skipped` steps the rollback could not undo, `#381`) |
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |
 | GET | `/v1/runs/{id}/receipt` | JSON receipt (CLI `--json` source) + `verified` boolean |
 | POST | `/v1/runs/{id}/approve\|reject\|undo\|resume\|cancel` | run actions |
