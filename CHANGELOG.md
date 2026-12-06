@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- A plan that fails halfway now compensates the steps that already succeeded
+  (#59) instead of leaving the local state half-changed. The failure policy is
+  resolved when the plan is proposed and stored on the run: `compensate` is the
+  default for a plan whose steps can all be undone and `stop` is the default as
+  soon as a step is irreversible (declared on the step or by the tool registry).
+  `dt plan --on-failure compensate` on such a plan needs `--allow-irreversible`,
+  and the opt-in is recorded. Compensation runs in reverse completion order,
+  is recorded as `compensation.started` / `compensation.succeeded` in the ledger
+  and indexed in a new `compensations` table (migration **v32**, which also adds
+  `runs.on_failure` and `runs.irreversible` and backfills existing irreversible
+  runs to `stop`), and closes the run as `compensated`. `dt compensate <id>`
+  resumes an interrupted compensation without applying a terminal step twice;
+  a missing recipe, a failing recipe, or an external recipe (which needs
+  `--allow-external`, because the compensation is itself an external action)
+  closes the run as `compensation_failed` with the exact step named. A recipe is
+  its own action: it is shown in the approval diff, the `dt plan` preview and
+  `dt show`, the policy/taint gate decides it, and a recipe that targets
+  something the step did not produce needs `--allow-recipe` (recorded as
+  `compensation.approved` only after the gate admits the recipe; a policy deny
+  is not overridable). A recipe matches the step's own `undo` on target *and*
+  content - a `path` normalised once and written as that same canonical value,
+  `previous` bytes, `fields` - so a backslash or a stray leading/trailing space
+  names a different file and is refused, and rewriting the step's own file with
+  different content is refused like a foreign target. The
+  approval diff prints `on_failure=` beside the recipe and marks tool-level
+  irreversible steps (`message.send`). Safe mode and the freeze stop
+  compensation and `dt undo` before the reverse write (`compensation.denied`,
+  reason `controls`; the run stays retryable once the switch is released). v32
+  is marked destructive, so migrating a pre-v32 store writes a pre-migration
+  snapshot:
+  reverting the code alone cannot open the v32 store with an older binary, and
+  the revert path is to restore that snapshot first. A plan that failed before
+  any step ran keeps its `failed` state.
+
 - An approval is now bound to the diff the approver was shown (#354), not just
   to a state flip. A new `approvals` table (migration v30) records the canonical
   plan text and its sha256 when a run becomes `pending_approval`, plus the

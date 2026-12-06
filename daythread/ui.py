@@ -16,7 +16,7 @@ import json
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from . import brief, commitments, consent, controls, memory, proactivity, runtime
+from . import brief, commitments, consent, controls, memory, planner, proactivity, runtime
 from . import connectors as connectors_module
 
 __all__ = [
@@ -149,12 +149,31 @@ def palette_items(
 
 def approval_diff(run: Dict[str, Any]) -> List[str]:
     """The effects approval applies, one ``+`` line per planned step."""
-    steps = (run.get("plan") or {}).get("steps") or []
+    plan = run.get("plan") or {}
+    steps = plan.get("steps") or []
+    # A step is irreversible when it says so or when its tool is (message.send,
+    # mcp.call, shell.run): the registry flag is not copied into the stored
+    # plan, so the diff has to resolve it the same way the preview does
+    # (#380/B3).
+    irreversible = set(planner.irreversible_steps(steps))
+    on_failure = plan.get("on_failure")
     lines = []
     for step in steps:
         args = runtime.redact_for_display(step.get("args") or {})
         detail = ", ".join("{}={}".format(k, _compact(v)) for k, v in sorted(args.items()))
         lines.append("+ {} {}".format(step.get("tool", "tool"), detail).rstrip())
+        recipe = step.get("compensate")
+        if recipe:
+            # The reverse action belongs on this screen: a recipe can target a
+            # path or row the step never wrote (#380).  `on_failure=` says
+            # whether it fires by itself, which is what the approver is
+            # actually consenting to (#380/B6).
+            summary = planner.recipe_summary(runtime.redact_for_display(recipe))
+            if on_failure:
+                summary += "  on_failure={}".format(on_failure)
+            lines.append("  " + summary)
+        if step.get("irreversible") or step.get("id") in irreversible:
+            lines.append("  irreversible: no compensation can undo this step")
     if not lines:
         lines.append("+ {}".format(run.get("tool", "tool")))
     return lines

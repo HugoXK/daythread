@@ -17,6 +17,8 @@ FINAL_RUN_STATES = (
     "undone",
     "cancelled",
     "undo_failed",
+    "compensated",
+    "compensation_failed",
 )
 
 

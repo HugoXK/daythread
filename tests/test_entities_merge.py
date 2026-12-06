@@ -378,8 +378,8 @@ class DryRunTest(MergeTestBase):
 
 class MigrationTest(MergeTestBase):
     def test_v29_is_registered_and_applies_to_a_v28_database(self):
-        self.assertEqual(migrations.LATEST_VERSION, 31)
-        self.assertEqual(migrations.current_version(self.conn), 31)
+        self.assertEqual(migrations.LATEST_VERSION, 32)
+        self.assertEqual(migrations.current_version(self.conn), 32)
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_moves)")}
         self.assertEqual(columns, {"merge_id", "kind", "row_id", "from_entity", "to_entity"})
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_splits)")}
@@ -389,16 +389,19 @@ class MigrationTest(MergeTestBase):
         # entry must apply to a database that predates it, not only to a fresh one.
         self.conn.execute("DROP TABLE entity_merge_moves")
         self.conn.execute("DROP TABLE entity_merge_splits")
-        # v30 (approvals) and v31 (flags/freezes) come after this branch's own
-        # entry; the wind-back has to remove them too, or the drift guard sees
-        # schema_migrations ahead of meta.
+        # v30 (approvals), v31 (flags/freezes) and v32 (saga compensation) come
+        # after this branch's own entry; the wind-back has to remove them too,
+        # or the drift guard sees schema_migrations ahead of meta.
         self.conn.execute("DROP TABLE approvals")
         self.conn.execute("DROP TABLE flags")
         self.conn.execute("DROP TABLE freezes")
-        self.conn.execute("DELETE FROM schema_migrations WHERE version IN (29, 30, 31)")
+        self.conn.execute("DROP TABLE compensations")
+        self.conn.execute(
+            "DELETE FROM schema_migrations WHERE version IN (29, 30, 31, 32)"
+        )
         self.conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
         self.conn.commit()
-        self.assertEqual(migrations.migrate(self.conn), 31)
+        self.assertEqual(migrations.migrate(self.conn), 32)
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
                         "AND name IN ('entity_merge_moves', 'entity_merge_splits')"),
