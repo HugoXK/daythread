@@ -141,14 +141,20 @@ def _first_error(value: Any, node: Dict[str, Any], path: str) -> Optional[str]:
             raise SchemaUnsupported(
                 "schema uses unknown type '{}' at '{}'".format(declared, path or "<root>")
             )
-        if _json_type(value) != declared:
+        actual = _json_type(value)
+        if declared == "number" and actual == "integer":
+            actual = "number"
+        if actual != declared:
             if not path and declared == "object":
-                return "expected object at the root (got {})".format(_json_type(value))
-            return _at(path, "expected {} (got {})".format(_expectation(node), _json_type(value)))
+                return "expected object at the root (got {})".format(actual)
+            return _at(path, "expected {} (got {})".format(_expectation(node), actual))
     if "enum" in node and value not in node["enum"]:
         return _at(path, "expected {}".format(_expectation(node)))
     if isinstance(value, str):
-        if "pattern" in node and re.search(node["pattern"], value) is None:
+        # fullmatch, not search: Python's ``$`` matches before a trailing
+        # newline, so search() would accept "example.echo\n" against
+        # ``^[a-z0-9]+(\.[a-z0-9-]+)*$`` and the anchored grammar would leak.
+        if "pattern" in node and re.fullmatch(node["pattern"], value) is None:
             return _at(path, "expected string matching {}".format(node["pattern"]))
         if "minLength" in node and len(value) < int(node["minLength"]):
             return _at(path, "expected at least {} character(s)".format(node["minLength"]))

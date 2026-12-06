@@ -72,11 +72,14 @@ class ValidManifestTest(unittest.TestCase):
         path.write_text(json.dumps(reordered, indent=4), encoding="utf-8")
         self.assertEqual(connector_schema.load_manifest(path)[1], connector_schema.digest(manifest))
 
-    def test_a_rejected_field_has_no_digest(self):
+    def test_a_rejected_manifest_never_reaches_the_digest(self):
         bad = fixture("valid.json")
         bad["unexpected"] = True
-        with self.assertRaises(connector_schema.ManifestInvalid):
-            connector_schema.load_manifest(self._write(bad))
+        with mock.patch.object(
+            connector_schema, "digest", side_effect=AssertionError("digest computed")
+        ):
+            with self.assertRaises(connector_schema.ManifestInvalid):
+                connector_schema.load_manifest(self._write(bad))
 
     def _write(self, manifest):
         tmp = tempfile.TemporaryDirectory()
@@ -142,6 +145,30 @@ class TypeAndShapeTest(_Rejects):
         self.assertIn("name", message)
         self.assertIn("version", message)
 
+    def test_a_trailing_newline_does_not_pass_an_anchored_pattern(self):
+        cases = (
+            ("id", "example.echo\n"),
+            ("version", "1.0.0\n"),
+        )
+        for key, value in cases:
+            with self.subTest(field=key):
+                payload = fixture("valid.json")
+                payload[key] = value
+                message, _ = self.reject(payload)
+                self.assertIn("{}: expected string matching".format(key), message)
+
+    def test_a_trailing_newline_in_an_action_name_is_refused(self):
+        payload = fixture("valid.json")
+        payload["actions"][0]["name"] = "echo\n"
+        message, _ = self.reject(payload)
+        self.assertIn("actions[0].name: expected string matching", message)
+
+    def test_a_trailing_newline_in_a_scope_is_refused(self):
+        payload = fixture("valid.json")
+        payload["scopes"][0] = "echo:read\n"
+        message, _ = self.reject(payload)
+        self.assertIn("scopes[0]: expected string matching", message)
+
     def test_root_must_be_an_object(self):
         message, _ = self.reject([])
         self.assertIn("expected object at the root", message)
@@ -190,6 +217,11 @@ class SemanticTest(_Rejects):
         path = Path(tmp.name) / "m.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
         self.assertEqual(connector_schema.load_manifest(path)[0], payload)
+
+    def test_a_number_keyword_accepts_an_integer(self):
+        node = {"type": "number", "minimum": 1}
+        self.assertIsNone(connector_schema._first_error(7, node, "rate"))
+        self.assertIn("expected number", connector_schema._first_error("7", node, "rate"))
 
     def test_a_capability_outside_the_closed_set_is_refused(self):
         payload = fixture("valid.json")

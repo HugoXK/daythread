@@ -74,6 +74,9 @@ unknown key would mean accepting an unenforced declaration.
 - **Unknown keys at every level.** `additionalProperties` is `false` throughout,
   so an extra top-level key, an extra action key and an extra `rate_limits` key
   are all refused, each with the JSON path: `actions[1]: unexpected property 'x'`.
+- **A pattern matches the whole string.** The validator runs each anchored
+  pattern with `re.fullmatch`, so a trailing newline (`"1.0.0\n"`) is refused
+  rather than slipping past `$` the way `re.search` would let it.
 - **Types and patterns name the path.**
   `actions: expected array`, `actions[1].risk: expected one of read|external|low|medium|high`,
   `version: expected string matching ^\d+\.\d+\.\d+$`,
