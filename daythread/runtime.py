@@ -1293,6 +1293,43 @@ def _display_findings(run: Dict[str, Any]) -> "tuple[List[Dict[str, Any]], bool]
     return unique, failed
 
 
+def compensation_skips(
+    events: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, str]]:
+    """The steps compensation deliberately left alone, read from the ledger.
+
+    ``run.compensated`` carries ``skipped`` (``#380``); the state name alone
+    reads as if the rollback was complete, and that list is the only record of
+    the steps it could not undo.  The newest such step wins when a run
+    compensated more than once, because each pass rewrites the skip set.
+
+    A step the ledger skipped with ``reason: read_only`` needed no
+    compensation, so it is not a skip: counting it made every ordinary plan
+    read as a partial rollback although the compensation had finished
+    (``#381``).  The ledger keeps the entry; only this reader drops it.
+    """
+    payload: Optional[Dict[str, Any]] = None
+    for event in events or []:
+        if not isinstance(event, dict) or event.get("kind") != "run.compensated":
+            continue
+        candidate = event.get("payload")
+        payload = candidate if isinstance(candidate, dict) else {}
+    if payload is None:
+        return []
+    skipped: List[Dict[str, str]] = []
+    for item in payload.get("skipped") or []:
+        if not isinstance(item, dict):
+            continue
+        reason = str(item.get("reason") or "irreversible")
+        if reason == "read_only":
+            continue
+        step_id = str(item.get("step_id") or "").strip()
+        if not step_id:
+            continue
+        skipped.append({"step_id": step_id, "reason": reason})
+    return skipped
+
+
 def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
     """The read-only shape of a run: plan, args and ledger payloads redacted.
 
@@ -1361,6 +1398,13 @@ def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
                 event = dict(event, payload=payload)
             payload_events.append(event)
         shown["steps"] = payload_events
+        # #381: `compensated` says the rollback finished; the skip list says
+        # which step it could not undo, so every reader gets both.  Only runs
+        # that carried their ledger with them (`get_run`) can answer; a list
+        # row without steps keeps its plain state name.
+        skipped = compensation_skips(payload_events)
+        if run.get("state") == "compensated" or skipped:
+            shown["compensation"] = {"complete": not skipped, "skipped": skipped}
     approvals = shown.get("approvals")
     if isinstance(approvals, list):
         # `diff_json` is the exact plan text the approval is bound to; a
