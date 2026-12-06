@@ -1153,6 +1153,10 @@ def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
         for step in plan["steps"]:
             if isinstance(step, dict):
                 step = dict(step, args=redact_for_display(step.get("args") or {}))
+                if "compensate" in step:
+                    # A recipe comes with the plan (MCP, --file) and can carry
+                    # content in ``previous``; the display copy masks it too.
+                    step["compensate"] = redact_for_display(step["compensate"])
             steps.append(step)
         shown["plan"] = dict(plan, steps=steps)
     events = shown.get("steps")
@@ -3348,6 +3352,18 @@ COMPENSATION_TERMINAL = (
 # performs one is itself an external action, so the automatic path never runs
 # it and the manual path needs the caller's explicit ``allow_external``.
 EXTERNAL_COMPENSATION_PREFIXES = ("connector.", "mcp.")
+# A recipe is an action of its own: the policy/taint gate runs on it, not only
+# on the step that carried it (#380).  Unknown kinds are gated at the highest
+# local tier so a new recipe kind cannot slip through as ``allow``.
+RECIPE_RISK = {
+    "file.write": "write",
+    "row.delete": "write",
+    "row.update": "write",
+    "facts.delete": "write",
+}
+# Reasons that need the caller's ``allow_recipe`` consent.  ``policy_denied``
+# is absent on purpose: a denied tier cannot be approved away.
+RECIPE_CONSENT_REASONS = ("policy_asks", "untrusted_run", "outside_step")
 
 
 def _recipe_hash(recipe: Dict[str, Any]) -> str:
@@ -3357,6 +3373,66 @@ def _recipe_hash(recipe: Dict[str, Any]) -> str:
 def _external_compensation(recipe: Dict[str, Any]) -> bool:
     kind = str(recipe.get("kind") or "")
     return kind.startswith(EXTERNAL_COMPENSATION_PREFIXES)
+
+
+def _recipe_risk(recipe: Dict[str, Any]) -> str:
+    kind = str(recipe.get("kind") or "")
+    if kind.startswith(EXTERNAL_COMPENSATION_PREFIXES):
+        return "external"
+    return RECIPE_RISK.get(kind, "destructive")
+
+
+def _recipe_matches_step_undo(
+    payload: Dict[str, Any], recipe: Dict[str, Any]
+) -> bool:
+    """True when the recipe reverses exactly what the step recorded it produced.
+
+    The tool's own ``undo`` recipe is written by the handler that did the
+    effect; a plan-supplied ``compensate`` is untrusted input.  A recipe that
+    names a different path, row or fact acts on something this step did not
+    produce and must not run without the operator's explicit consent.
+    """
+    own = payload.get("undo")
+    if not isinstance(own, dict) or own.get("kind") != recipe.get("kind"):
+        return False
+    kind = str(recipe.get("kind"))
+    if kind == "file.write":
+        return str(recipe.get("path") or "") == str(own.get("path") or "")
+    if kind in ("row.delete", "row.update"):
+        return str(recipe.get("table") or "") == str(
+            own.get("table") or ""
+        ) and str(recipe.get("id") or "") == str(own.get("id") or "")
+    if kind == "facts.delete":
+        ids = {str(item) for item in (recipe.get("ids") or [])}
+        own_ids = {str(item) for item in (own.get("ids") or [])}
+        return bool(ids) and ids <= own_ids
+    return False
+
+
+def _recipe_gate(
+    conn: sqlite3.Connection,
+    run: Dict[str, Any],
+    payload: Dict[str, Any],
+    recipe: Dict[str, Any],
+) -> Optional[str]:
+    """Why this recipe needs a human's consent, or None when it may run.
+
+    An external recipe is already gated by ``allow_external`` above, which is
+    the same explicit human consent; only a policy ``deny`` applies on top.
+    """
+    external = _external_compensation(recipe)
+    decision = policy.decide(conn, _recipe_risk(recipe))
+    if decision == "deny":
+        return "policy_denied"
+    if external:
+        return None
+    if decision == "ask":
+        return "policy_asks"
+    if (run.get("taint") or "trusted") == "untrusted":
+        return "untrusted_run"
+    if not _recipe_matches_step_undo(payload, recipe):
+        return "outside_step"
+    return None
 
 
 def _record_compensation(
@@ -3464,6 +3540,7 @@ def compensate_run(
     home: Path,
     run_id: str,
     allow_external: bool = False,
+    allow_recipe: bool = False,
     actor: str = "user",
     automatic: bool = False,
 ) -> Dict[str, Any]:
@@ -3472,6 +3549,11 @@ def compensate_run(
     ``automatic`` is the in-failure path: it may never perform an external
     compensation, because nobody is there to approve it.  A manual call is the
     human gate, and ``allow_external`` records that consent in the ledger.
+
+    A recipe is a separate action from the step that carried it (#380): it is
+    decided by the same policy/taint gate, and a recipe that targets something
+    the step did not produce needs ``allow_recipe``.  ``allow_recipe`` cannot
+    override a policy ``deny``.
     """
     run = get_run(conn, run_id)
     if run["state"] == "completed":
@@ -3569,6 +3651,58 @@ def compensate_run(
                 target=run_id,
                 detail={"step_id": step_id, "recipe_kind": recipe.get("kind")},
             )
+        gate = _recipe_gate(conn, run, payload, recipe)
+        if gate == "policy_denied":
+            # A denied tier is not approvable: ``--allow-recipe`` is consent,
+            # not a policy override.
+            refused.append({"step_id": step_id, "reason": gate})
+            record(
+                "compensation.denied",
+                {
+                    "step_id": step_id,
+                    "reason": gate,
+                    "recipe_kind": recipe.get("kind"),
+                },
+                "denied",
+                _recipe_hash(recipe),
+            )
+            continue
+        if gate and not allow_recipe:
+            refused.append({"step_id": step_id, "reason": gate})
+            record(
+                "compensation.denied",
+                {
+                    "step_id": step_id,
+                    "reason": gate,
+                    "recipe_kind": recipe.get("kind"),
+                },
+                "denied",
+                _recipe_hash(recipe),
+            )
+            continue
+        if gate:
+            append_step(
+                conn,
+                run_id,
+                "compensation.approved",
+                {
+                    "step_id": step_id,
+                    "actor": actor,
+                    "recipe_kind": recipe.get("kind"),
+                    "reason": gate,
+                },
+            )
+            obs.audit(
+                conn,
+                "compensation.approved",
+                actor=actor,
+                target=run_id,
+                detail={
+                    "step_id": step_id,
+                    "recipe_kind": recipe.get("kind"),
+                    "reason": gate,
+                },
+            )
         applicable.append((step_id, recipe))
 
     if refused:
@@ -3580,11 +3714,32 @@ def compensate_run(
                     run_id, ", ".join(item["step_id"] for item in refused), run_id
                 )
             )
-        else:
+        elif reasons == ["not_compensable"]:
             error = (
                 "compensation.not_compensable: step(s) {} have no compensate or undo "
                 "recipe; human action required".format(
                     ", ".join(item["step_id"] for item in refused)
+                )
+            )
+        elif "policy_denied" in reasons:
+            error = (
+                "compensation.policy_denied: policy denies the recipe for step(s) {}; "
+                "approval cannot override a deny".format(
+                    ", ".join(
+                        item["step_id"]
+                        for item in refused
+                        if item["reason"] == "policy_denied"
+                    )
+                )
+            )
+        else:
+            error = (
+                "compensation.denied: step(s) {} need explicit approval ({}); review "
+                "the recipe, then run `dt compensate {} --allow-external` for an "
+                "external recipe or `--allow-recipe` for the rest".format(
+                    ", ".join(item["step_id"] for item in refused),
+                    ", ".join(reasons),
+                    run_id,
                 )
             )
         return _set_compensation_failed(conn, run_id, error)

@@ -51,7 +51,7 @@ written.
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |
 | GET | `/v1/runs/{id}/receipt` | JSON receipt (CLI `--json` source) + `verified` boolean |
 | POST | `/v1/runs/{id}/approve\|reject\|undo\|resume\|cancel` | run actions |
-| POST | `/v1/runs/{id}/compensate` | compensate a failed run's succeeded steps in reverse order; `{"allow_external": true}` approves an external compensation |
+| POST | `/v1/runs/{id}/compensate` | compensate a failed run's succeeded steps in reverse order; `{"allow_external": true}` approves an external compensation, `{"allow_recipe": true}` approves a local recipe the gate refused (recorded as `compensation.approved`) |
 | POST | `/v1/runs/{id}/recover` | take over a run whose lease expired; returns `{recovered, run}` |
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |

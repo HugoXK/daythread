@@ -16,8 +16,15 @@
   resumes an interrupted compensation without applying a terminal step twice;
   a missing recipe, a failing recipe, or an external recipe (which needs
   `--allow-external`, because the compensation is itself an external action)
-  closes the run as `compensation_failed` with the exact step named. A plan that
-  failed before any step ran keeps its `failed` state.
+  closes the run as `compensation_failed` with the exact step named. A recipe is
+  its own action: it is shown in the approval diff, the `dt plan` preview and
+  `dt show`, the policy/taint gate decides it, and a recipe that targets
+  something the step did not produce needs `--allow-recipe` (recorded as
+  `compensation.approved`; a policy deny is not overridable). v32 is marked
+  destructive, so migrating a pre-v32 store writes a pre-migration snapshot:
+  reverting the code alone cannot open the v32 store with an older binary, and
+  the revert path is to restore that snapshot first. A plan that failed before
+  any step ran keeps its `failed` state.
 
 - An approval is now bound to the diff the approver was shown (#354), not just
   to a state flip. A new `approvals` table (migration v30) records the canonical

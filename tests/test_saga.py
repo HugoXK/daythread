@@ -7,14 +7,17 @@ renamed.
 """
 
 import json
+import os
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from daythread import planner, runtime, tools
+from daythread import memory, migrations, planner, policy, runtime, tools, ui
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db
+from daythread.server import ApiServer
 
 
 class SagaCompensationTest(unittest.TestCase):
@@ -321,3 +324,389 @@ class SagaCliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["state"], "compensated")
         self.assertFalse((self.home / "notes" / "one.md").exists())
+
+
+class ApprovalVisibilityTest(unittest.TestCase):
+    """The approver must see the reverse action before saying yes (#380/A1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _steps(self):
+        return [
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "a.md", "content": "one"},
+                "compensate": {
+                    "kind": "file.write",
+                    "path": "victim.txt",
+                    "previous": None,
+                },
+            },
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "b.md", "content": "two"},
+                "irreversible": True,
+                "depends_on": ["s1"],
+            },
+        ]
+
+    def test_approval_diff_shows_each_recipe_and_irreversible_marker(self):
+        run = runtime.propose_plan(self.conn, self.home, self._steps(), force_approval=True)
+        diff = "\n".join(ui.approval_diff(run))
+        self.assertIn("compensate: kind=file.write path=victim.txt previous=null", diff)
+        self.assertIn("irreversible", diff)
+
+    def test_preview_carries_the_recipe_and_irreversible_per_step(self):
+        preview = planner.preview(self.conn, self._steps())
+        by_id = {item["id"]: item for item in preview["steps"]}
+        self.assertEqual(
+            by_id["s1"]["compensate"],
+            {"kind": "file.write", "path": "victim.txt", "previous": None},
+        )
+        self.assertTrue(by_id["s2"]["irreversible"])
+        self.assertFalse(by_id["s1"]["irreversible"])
+
+    def test_show_prints_the_recipe_next_to_its_step(self):
+        run = runtime.propose_plan(self.conn, self.home, self._steps(), force_approval=True)
+        code, out, err = run_cli(
+            [
+                "--home",
+                str(self.home),
+                "--db",
+                str(self.home / "db.sqlite"),
+                "show",
+                run["id"],
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("compensate: kind=file.write path=victim.txt previous=null", out)
+        self.assertIn("irreversible", out)
+
+
+class RecipeGateTest(unittest.TestCase):
+    """A recipe is its own action and needs its own consent (#380/A2)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _foreign_plan(self):
+        return [
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "a.md", "content": "one"},
+                "compensate": {
+                    "kind": "file.write",
+                    "path": "victim.txt",
+                    "previous": None,
+                },
+            },
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+
+    @staticmethod
+    def _compensation_events(run):
+        return [
+            event["kind"]
+            for event in run["steps"]
+            if str(event["kind"]).startswith("compensation.")
+        ]
+
+    def test_untrusted_plan_cannot_delete_a_file_it_never_wrote(self):
+        (self.home / "victim.txt").write_text("keep", encoding="utf-8")
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            self._foreign_plan(),
+            force_approval=True,
+            taint="untrusted",
+        )
+        # The approver sees the recipe, and approving the plan still does not
+        # consent to a reverse action the step never produced.
+        self.assertIn("victim.txt", "\n".join(ui.approval_diff(run)))
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertNotEqual(run["state"], "compensated")
+        self.assertIn("--allow-recipe", run["error"])
+        self.assertTrue((self.home / "victim.txt").exists())
+        self.assertTrue((self.home / "notes" / "a.md").exists())
+
+    def test_a_trusted_foreign_recipe_needs_the_explicit_opt_in(self):
+        (self.home / "victim.txt").write_text("keep", encoding="utf-8")
+        run = runtime.propose_plan(self.conn, self.home, self._foreign_plan())
+        self.assertEqual(run["state"], "compensation_failed")
+        self.assertIn("outside_step", run["error"])
+        self.assertIn("--allow-recipe", run["error"])
+        self.assertTrue((self.home / "victim.txt").exists())
+
+        approved = runtime.compensate_run(
+            self.conn, self.home, run["id"], allow_recipe=True
+        )
+        self.assertEqual(approved["state"], "compensated")
+        self.assertFalse((self.home / "victim.txt").exists())
+        record = next(
+            event
+            for event in approved["steps"]
+            if event["kind"] == "compensation.approved"
+        )
+        self.assertEqual(record["payload"]["step_id"], "s1")
+        self.assertEqual(record["payload"]["actor"], "user")
+        self.assertEqual(record["payload"]["reason"], "outside_step")
+
+    def test_policy_deny_is_not_overridable_by_the_consent_flag(self):
+        run = runtime.propose_plan(
+            self.conn, self.home, self._foreign_plan(), on_failure="stop"
+        )
+        self.assertEqual(run["state"], "failed")
+        self.assertTrue((self.home / "notes" / "a.md").exists())
+        policy.set_policy(self.conn, "write", "deny")
+        refused = runtime.compensate_run(
+            self.conn, self.home, run["id"], allow_recipe=True
+        )
+        self.assertEqual(refused["state"], "compensation_failed")
+        self.assertIn("policy_denied", refused["error"])
+        self.assertTrue((self.home / "notes" / "a.md").exists())
+
+
+class MigrationUndoTest(unittest.TestCase):
+    """Reverting the code alone cannot read a v32 store (#380/A3)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_v32_snapshots_before_it_makes_the_store_unreadable_to_v31(self):
+        self.assertTrue(migrations.MIGRATIONS[-1].destructive)
+        conn = connect(self.home / "db.sqlite")
+        try:
+            self.assertEqual(migrations.migrate(conn, target=31, snapshot=False), 31)
+        finally:
+            conn.close()
+        conn = connect(self.home / "db.sqlite")
+        try:
+            self.assertEqual(migrations.migrate(conn), migrations.LATEST_VERSION)
+        finally:
+            conn.close()
+        snapshots = list(
+            (self.home / "backups").glob("pre-migrate-v31-to-v32-*.db")
+        )
+        self.assertEqual(len(snapshots), 1)
+
+
+class PlanFileRecipeTest(unittest.TestCase):
+    """A `dt plan --file` recipe must not reach past the step it reverses.
+
+    Security reached both targets below through the plan-file path while the
+    steps read as safe (#380/C2): the recipe, not the step, was the destructive
+    action.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.plan_file = self.home / "plan.json"
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _cli(self, *args):
+        return run_cli(
+            ["--home", str(self.home), "--db", str(self.home / "db.sqlite")]
+            + list(args)
+        )
+
+    def _execute_plan_file(self, steps, taint=None):
+        self.plan_file.write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        argv = ["--json", "plan", "--file", str(self.plan_file), "--execute"]
+        if taint:
+            argv += ["--taint", taint]
+        code, out, err = self._cli(*argv)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def _fact_rows(self, fact_id):
+        return self.conn.execute(
+            "SELECT COUNT(*) AS n FROM facts WHERE id = ?", (fact_id,)
+        ).fetchone()["n"]
+
+    def test_facts_delete_recipe_from_a_plan_file_cannot_erase_a_fact(self):
+        fact = memory.add_fact(
+            self.conn,
+            subject_type="person",
+            subject_id="u1",
+            predicate="likes",
+            value="tea",
+        )
+        steps = [
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "a.md", "content": "one"},
+                "compensate": {"kind": "facts.delete", "ids": [fact["id"]]},
+            },
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+        pending = self._execute_plan_file(steps, "untrusted")
+        self.assertEqual(pending["state"], "pending_approval")
+        code, out, err = self._cli("--json", "approve", pending["id"])
+        self.assertEqual(code, 0, err)
+        run = json.loads(out)
+        self.assertEqual(run["state"], "compensation_failed")
+        self.assertIn("--allow-recipe", run["error"])
+        self.assertEqual(self._fact_rows(fact["id"]), 1)
+
+        # The consent flag is what the gate is waiting for; with it the same
+        # recipe runs and the ledger names the actor.
+        code, out, err = self._cli(
+            "--json", "compensate", run["id"], "--allow-recipe"
+        )
+        self.assertEqual(code, 0, err)
+        allowed = json.loads(out)
+        self.assertEqual(allowed["state"], "compensated")
+        self.assertEqual(self._fact_rows(fact["id"]), 0)
+        approved = [
+            event
+            for event in allowed["steps"]
+            if event["kind"] == "compensation.approved"
+        ]
+        self.assertEqual(approved[0]["payload"]["step_id"], "s1")
+        self.assertEqual(approved[0]["payload"]["actor"], "user")
+
+    def test_api_token_recipe_from_a_plan_file_cannot_overwrite_the_token(self):
+        token_path = self.home / "api_token"
+        token_path.write_text("server-token", encoding="utf-8")
+        os.chmod(token_path, 0o600)
+        steps = [
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "a.md", "content": "one"},
+                "compensate": {
+                    "kind": "file.write",
+                    "path": "api_token",
+                    "previous": "pwned-token",
+                },
+            },
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+        run = self._execute_plan_file(steps)
+        self.assertEqual(run["state"], "compensation_failed")
+        self.assertIn("outside_step", run["error"])
+        self.assertIn("--allow-recipe", run["error"])
+        self.assertEqual(token_path.read_text(encoding="utf-8"), "server-token")
+        self.assertEqual(os.stat(token_path).st_mode & 0o777, 0o600)
+
+
+class CompensationEndpointTest(unittest.TestCase):
+    """Consent over HTTP is the JSON literal ``true``, not "truthy" (#380)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+
+    def tearDown(self):
+        self.server.stop()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _post(self, path, payload):
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}{}".format(self.server.port, path),
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": "Bearer {}".format(self.server.token),
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read())
+
+    def _external_run(self):
+        spec = tools.ToolSpec(
+            "test.fake",
+            "write",
+            "test tool",
+            lambda ctx, args: tools.ToolResult(
+                summary="called out",
+                undo={"kind": "connector.fake.undo", "id": "x"},
+            ),
+        )
+        real = tools.get_tool
+
+        def lookup(name):
+            return spec if name == spec.name else real(name)
+
+        steps = [
+            {"id": "s1", "tool": "test.fake", "args": {}},
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+        with mock.patch.object(planner, "get_tool", side_effect=lookup), mock.patch.object(
+            runtime, "get_tool", side_effect=lookup
+        ):
+            run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "compensation_failed")
+        self.assertIn("--allow-external", run["error"])
+        return run
+
+    def _kinds(self, run_id):
+        run = runtime.get_run(self.conn, run_id)
+        return [event["kind"] for event in run["steps"]]
+
+    def test_a_json_string_is_not_consent_to_compensate(self):
+        run = self._external_run()
+        for value in ("false", "true", 0, []):
+            status, body = self._post(
+                "/v1/runs/{}/compensate".format(run["id"]),
+                {"allow_external": value, "allow_recipe": value},
+            )
+            self.assertEqual(status, 200, body)
+            kinds = self._kinds(run["id"])
+            self.assertNotIn("compensation.started", kinds)
+            self.assertNotIn("compensation.approved", kinds)

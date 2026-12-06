@@ -160,6 +160,46 @@ def resolve_on_failure(
     return {"on_failure": effective, "irreversible": bool(marked), "irreversible_steps": marked}
 
 
+def _one_line(value: Any, limit: int = 60) -> str:
+    flat = " ".join(str(value).split())
+    return flat if len(flat) <= limit else flat[:limit] + "..."
+
+
+def recipe_summary(recipe: Any) -> str:
+    """One line naming the reverse action a compensation recipe performs.
+
+    Approval surfaces print this beside the step (#380): a recipe can target a
+    file, row or fact the step never produced, so the person saying yes has to
+    see it.  ``previous`` is content rather than a target, so only its shape is
+    shown; callers displaying a stored recipe pass it through
+    ``runtime.redact_for_display`` first.
+    """
+    if not isinstance(recipe, dict):
+        return "compensate: invalid recipe"
+    parts = ["kind={}".format(recipe.get("kind") or "?")]
+    for key in ("path", "table", "id", "ids", "connector", "action", "field"):
+        value = recipe.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, (list, tuple)):
+            text = ",".join(str(item) for item in value)
+        elif isinstance(value, dict):
+            text = ",".join(
+                "{}:{}".format(name, value[name]) for name in sorted(value)
+            )
+        else:
+            text = str(value)
+        parts.append("{}={}".format(key, _one_line(text)))
+    if "previous" in recipe:
+        previous = recipe.get("previous")
+        parts.append(
+            "previous=null"
+            if previous is None
+            else "previous=<{} chars>".format(len(str(previous)))
+        )
+    return "compensate: " + " ".join(parts)
+
+
 def preview(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
@@ -174,6 +214,7 @@ def preview(
     max_risk = "read"
     requires_approval = False
     denied = False
+    irreversible = set(policy_fields["irreversible_steps"])
     for step in normalized:
         spec = get_tool(step["tool"])
         decision = policy.decide(conn, spec.risk)
@@ -193,6 +234,8 @@ def preview(
                 "depends_on": step["depends_on"],
                 "args": step["args"],
                 "description": spec.description,
+                "compensate": step.get("compensate"),
+                "irreversible": step["id"] in irreversible,
             }
         )
     return {

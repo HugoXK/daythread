@@ -463,7 +463,7 @@ dt run show <id>              # lease owner, expiry and fencing token
 dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
-dt approve <id> | reject <id> | undo <id> | compensate <id> [--allow-external]
+dt approve <id> | reject <id> | undo <id> | compensate <id> [--allow-external] [--allow-recipe]
 dt resume <id> | cancel <id>
 dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
 ```
@@ -710,16 +710,31 @@ written to the ledger as `compensation.started` / `compensation.succeeded` and
 indexed in the `compensations` table (migration v32); the run closes as
 `compensated`.
 
+Every step's `compensate` recipe and `irreversible` flag are shown where the
+decision is made: the approval diff (`/ui/approvals`), the `dt plan` preview and
+`dt show`. A recipe is an action of its own, so the policy and taint gate decide
+it too, and a recipe that targets a file, row or fact the step did not produce
+is refused by the automatic path (`compensation.denied`, reason `outside_step`).
+`dt compensate <id> --allow-recipe` approves it and the ledger records
+`compensation.approved` with the actor; a policy `deny` stays refused even with
+the flag.
+
+Migration v32 bumps the schema version, so reverting the code alone cannot open
+a v32 store with an older binary. v32 is marked destructive: migrating a
+pre-v32 store writes a pre-migration snapshot under `backups/`, and the revert
+path is to restore that snapshot first.
+
 ```bash
 dt compensate <id>                     # manual compensation, e.g. after a stop
 dt compensate <id> --allow-external    # approve an external compensation
+dt compensate <id> --allow-recipe      # approve a recipe the gate refused
 ```
 
 `dt compensate` works on a `failed`, `compensated` or `compensation_failed` run
 and resumes where a previous attempt stopped: a step with a terminal
 compensation record is not applied twice, and `compensation.started` without a
 terminal row is retried, so recipes must be idempotent (file restores and local
-row deletes are). Three outcomes need a human and close the run as
+row deletes are). Four outcomes need a human and close the run as
 `compensation_failed`:
 
 - a succeeded step with no `compensate` and no `undo` recipe is recorded as
@@ -731,6 +746,10 @@ row deletes are). Three outcomes need a human and close the run as
   `compensation.denied` by the automatic path, because the compensation is
   itself an external action. Run `dt compensate <id> --allow-external` to
   approve it; the ledger records `compensation.approved` with the actor.
+- a local recipe the gate refuses - a policy `ask`, an untrusted run, or a
+  target the step did not produce - is `compensation.denied` with that reason
+  (`policy_asks`, `untrusted_run`, `outside_step`). `--allow-recipe` is the
+  consent and is recorded the same way; `policy_denied` is not overridable.
 
 A step that is irreversible (`message.send`, `mcp.call`, `shell.run`, a
 connector action without a recipe) is skipped with `compensation.skipped`

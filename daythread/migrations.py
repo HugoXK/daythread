@@ -2094,7 +2094,16 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(29, "entity merge move log and split records", _migrate_v29),
     Migration(30, "approval records with diff binding", _migrate_v30),
     Migration(31, "feature flags and the kill switch", _migrate_v31),
-    Migration(32, "saga compensation state and index", _migrate_v32),
+    # v32 adds columns and a table, but the schema-version bump makes the store
+    # unreadable to a v31 binary (MigrationDriftError), so reverting the code is
+    # only safe on a restored copy: destructive marks it for a pre-migration
+    # snapshot (#380).
+    Migration(
+        32,
+        "saga compensation state and index",
+        _migrate_v32,
+        destructive=True,
+    ),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

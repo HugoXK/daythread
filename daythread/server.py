@@ -693,14 +693,22 @@ def _make_handler(
                         runtime.undo_run(conn, home, run_id)
                     )
                 if action == "compensate":
-                    allow_external = bool(
-                        body.get("allow_external", False)
-                        if isinstance(body, dict)
-                        else False
+                    # Consent is the JSON literal ``true``, not "truthy":
+                    # ``"false"``, ``"true"``, ``0`` and ``[]`` are refusals
+                    # (#380).
+                    allow_external = isinstance(body, dict) and (
+                        body.get("allow_external") is True
+                    )
+                    allow_recipe = isinstance(body, dict) and (
+                        body.get("allow_recipe") is True
                     )
                     return 200, runtime.display_run(
                         runtime.compensate_run(
-                            conn, home, run_id, allow_external=allow_external
+                            conn,
+                            home,
+                            run_id,
+                            allow_external=allow_external,
+                            allow_recipe=allow_recipe,
                         )
                     )
                 if action == "resume":

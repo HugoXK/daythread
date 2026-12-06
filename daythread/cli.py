@@ -593,6 +593,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="approve an external (connector/mcp) compensation; the ledger records it",
     )
+    compensate_p.add_argument(
+        "--allow-recipe",
+        action="store_true",
+        help=(
+            "approve a compensation recipe the gate refused (policy ask, untrusted "
+            "run, or a target this step did not produce); the ledger records it"
+        ),
+    )
 
     ledger = sub.add_parser("ledger", help="show, checkpoint, or verify a run ledger")
     ledger.add_argument("run_id")
@@ -1273,7 +1281,11 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "compensate":
         _print_run(
             runtime.compensate_run(
-                conn, home, args.run_id, allow_external=args.allow_external
+                conn,
+                home,
+                args.run_id,
+                allow_external=args.allow_external,
+                allow_recipe=args.allow_recipe,
             ),
             args.as_json,
             steps=True,
@@ -2012,9 +2024,10 @@ def _plan(args: argparse.Namespace, conn, home: Path) -> None:
     )
     for item in preview["steps"]:
         deps = ",".join(item["depends_on"]) or "-"
+        extras = _step_extras(item)
         print(
-            "  {:<4} {:<18} {:<12} {:<6} deps={}".format(
-                item["id"], item["tool"], item["risk"], item["decision"], deps
+            "  {:<4} {:<18} {:<12} {:<6} deps={}{}".format(
+                item["id"], item["tool"], item["risk"], item["decision"], deps, extras
             )
         )
 
@@ -4282,6 +4295,16 @@ def _run_lease_command(args: argparse.Namespace, conn) -> None:
                 print("next: dt resume {}".format(item["id"]))
 
 
+def _step_extras(step: Dict[str, Any]) -> str:
+    """Reverse action and irreversibility of one plan step, for `dt show`."""
+    extras = []
+    if step.get("compensate"):
+        extras.append(planner.recipe_summary(step["compensate"]))
+    if step.get("irreversible"):
+        extras.append("irreversible")
+    return ("  " + "  ".join(extras)) if extras else ""
+
+
 def _print_run(
     run: Dict[str, Any],
     as_json: bool,
@@ -4317,7 +4340,20 @@ def _print_run(
         print("  plan:")
         for step in plan_steps:
             deps = ",".join(step.get("depends_on", [])) or "-"
-            print("    {:<4} {:<18} deps={}".format(step["id"], step["tool"], deps))
+            extras = _step_extras(step)
+            print(
+                "    {:<4} {:<18} deps={}{}".format(
+                    step["id"], step["tool"], deps, extras
+                )
+            )
+    elif plan_steps:
+        extras = _step_extras(plan_steps[0])
+        if extras:
+            print(
+                "  step: {} {}{}".format(
+                    plan_steps[0].get("id", ""), plan_steps[0].get("tool", ""), extras
+                )
+            )
     if run.get("on_failure"):
         print(
             "  on_failure: {}  irreversible={}".format(

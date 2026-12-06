@@ -16,7 +16,7 @@ import json
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from . import brief, commitments, consent, controls, memory, proactivity, runtime
+from . import brief, commitments, consent, controls, memory, planner, proactivity, runtime
 from . import connectors as connectors_module
 
 __all__ = [
@@ -155,6 +155,15 @@ def approval_diff(run: Dict[str, Any]) -> List[str]:
         args = runtime.redact_for_display(step.get("args") or {})
         detail = ", ".join("{}={}".format(k, _compact(v)) for k, v in sorted(args.items()))
         lines.append("+ {} {}".format(step.get("tool", "tool"), detail).rstrip())
+        recipe = step.get("compensate")
+        if recipe:
+            # The reverse action belongs on this screen: a recipe can target a
+            # path or row the step never wrote (#380).
+            lines.append(
+                "  " + planner.recipe_summary(runtime.redact_for_display(recipe))
+            )
+        if step.get("irreversible"):
+            lines.append("  irreversible: no compensation can undo this step")
     if not lines:
         lines.append("+ {}".format(run.get("tool", "tool")))
     return lines
