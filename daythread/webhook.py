@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import controls, obs, proactivity
+from . import controls, obs, proactivity, taint
 from .crypto import SecretVault
 from .db import canonical, json_load, row_to_dict, set_setting, utc_now
 from .errors import ValidationError
@@ -156,6 +156,11 @@ def ingest(
             "event_id": row["id"] if row else None,
             "signal_id": None,
         }
+    # #355: the event itself is untrusted evidence. Recording it here is what
+    # lets a step that names this id join to `untrusted` instead of inheriting
+    # a trusted run flag.
+    taint.record(conn, "webhook", event_id, "untrusted", source_event_id=event_id)
+    conn.commit()
     signal_ids = []
     values = payload.get("value") if isinstance(payload.get("value"), list) else None
     if values:

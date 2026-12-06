@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Per-entity taint (#355): a new `taint_sources` table (migration **v33**)
+  records the taint of webhook events, connector items and messages, and webhook
+  ingestion records each accepted event as `untrusted`. Every step now joins the
+  declared run taint with the entities its arguments name (message, webhook,
+  connector item); a reference the store cannot answer for — including an
+  unreadable row — is `untrusted`, never trusted. An untrusted step is never
+  widened to `allow` by a standing consent, a non-read step that would otherwise
+  be allowed is raised to `ask`, and the executed step payload plus `dt run show`
+  carry `effective_taint` and the source ids it came from.
+
+
 - Connector SDK v1 starts with the manifest contract (#321): a versioned schema
   document (`daythread/schema/connector.v1.json`, shipped as package data), a
   stdlib-only fail-closed validator with a canonical sha256 digest, and

@@ -38,6 +38,9 @@ from . import (
     recordings,
     sandbox,
 )
+from . import (
+    taint as taint_store,
+)
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .determinism import Clock, IdSource, uninjected_sources
 from .errors import (
@@ -822,23 +825,33 @@ def _decisions(
     rules, policy_version, policy_error = _policy_rules(conn)
     items = []
     for step in steps:
-        request = policy_request(step, taint)
+        # #355: the run-level flag is only one input. A step that names an
+        # entity (webhook, connector item, message) joins that entity's taint;
+        # a reference the store cannot answer for is untrusted, never trusted.
+        step_taint, step_sources, step_missing = taint_store.effective(
+            conn, taint, taint_store.references(step)
+        )
+        request = policy_request(step, step_taint)
         if policy_error is not None:
             # The policy engine could not answer. A gate that cannot read its rules
             # denies: it never falls back to an older, less restricted view.
-            items.append(
-                {
-                    "id": step["id"],
-                    "tool": step["tool"],
-                    "risk": request.risk,
-                    "decision": "deny",
-                    "rule_id": None,
-                    "reason": "policy unavailable: {}".format(policy_error),
-                    "specificity": 0,
-                    "policy_version": policy_version,
-                    "policy_error": policy_error,
-                }
-            )
+            item = {
+                "id": step["id"],
+                "tool": step["tool"],
+                "risk": request.risk,
+                "decision": "deny",
+                "rule_id": None,
+                "reason": "policy unavailable: {}".format(policy_error),
+                "specificity": 0,
+                "policy_version": policy_version,
+                "policy_error": policy_error,
+            }
+            if step_sources or step_missing or step_taint != taint_store.TRUSTED:
+                item["effective_taint"] = step_taint
+                item["taint_sources"] = taint_store.source_ids(step_sources)
+                if step_missing:
+                    item["taint_missing"] = step_missing
+            items.append(item)
             continue
         verdict = policy.evaluate(rules, request)
         spec = get_tool(step["tool"])
@@ -889,7 +902,7 @@ def _decisions(
                 # A standing consent can only narrow an `ask`: policy `deny` is
                 # never consulted for consent, and an unmatched grant leaves the
                 # verdict as is.
-                if consult_consent:
+                if consult_consent and step_taint == taint_store.TRUSTED:
                     decision, consent_id = consent.authorize(conn, step, decision)
                     reason = (
                         "standing consent {}".format(consent_id)
@@ -915,6 +928,19 @@ def _decisions(
             "specificity": verdict.specificity,
             "policy_version": policy_version,
         }
+        if step_taint == taint_store.UNTRUSTED and decision == "allow" and request.risk != "read":
+            # An untrusted input may not carry an external action on its own.
+            decision = "ask"
+            reason = _join_reasons(reason, "taint untrusted: untrusted input")
+            item["decision"] = "ask"
+            item["reason"] = reason
+        if step_sources or step_missing or step_taint != taint_store.TRUSTED:
+            # A clean step keeps the decision shape it shipped with; the taint
+            # evidence appears only when the join has something to say.
+            item["effective_taint"] = step_taint
+            item["taint_sources"] = taint_store.source_ids(step_sources)
+            if step_missing:
+                item["taint_missing"] = step_missing
         if consent_id:
             item["consent_id"] = consent_id
         if outbound_detail is not None:
@@ -923,6 +949,21 @@ def _decisions(
             item["dlp"] = dlp_detail
         items.append(item)
     return items
+
+
+def _run_taint(declared: str, decisions: List[Dict[str, Any]]) -> str:
+    """The taint the join computed for a whole run: untrusted if any step is.
+
+    The approval row is the durable record of what an approver relied on, so it
+    must carry the joined value rather than the declared run flag (#355, #373).
+    A step only carries `effective_taint` when the join was not plainly trusted,
+    so this is a scan for untrusted evidence, not an average of flags.
+    """
+    if declared == taint_store.UNTRUSTED:
+        return taint_store.UNTRUSTED
+    if any(item.get("effective_taint") == taint_store.UNTRUSTED for item in decisions):
+        return taint_store.UNTRUSTED
+    return taint_store.TRUSTED
 
 
 def _aggregate(decisions: List[Dict[str, Any]]) -> Dict[str, str]:
@@ -1373,6 +1414,9 @@ def propose_plan(
 
     decisions = _decisions(conn, normalized, taint)
     aggregate = _aggregate(decisions)
+    # #373: the approval row must say what the join decided, not what the caller
+    # declared. `decisions` already carries the per-step join; collapse it once.
+    run_taint = _run_taint(taint, decisions)
     if (force_approval or taint == "untrusted") and aggregate["state"] == "approved":
         if any(item["risk"] != "read" for item in decisions):
             aggregate = {
@@ -1491,7 +1535,7 @@ def propose_plan(
             plan_text,
             action=tool_name,
             risk=aggregate["risk"],
-            taint=taint,
+            taint=run_taint,
             created_at=now,
         )
         conn.commit()
@@ -1638,6 +1682,8 @@ def approve(
         raise ValueError(
             "run {} is denied by the gate: {}".format(run_id, denied["reason"])
         )
+    # #373: the re-check computes the join again; the approval records that value.
+    run_taint = _run_taint(run.get("taint") or "trusted", rechecked)
     binding = approvals.latest(conn, run_id)
     if binding is None:
         # A run proposed by a build before v29 has no record yet. Bind the plan
@@ -1651,7 +1697,7 @@ def approve(
             plan_text,
             action=run["tool"],
             risk=run["risk"],
-            taint=run.get("taint") or "trusted",
+            taint=run_taint,
         )
         conn.commit()
     elif binding["status"] == approvals.PENDING:
@@ -1677,7 +1723,7 @@ def approve(
             plan_text,
             action=run["tool"],
             risk=run["risk"],
-            taint=run.get("taint") or "trusted",
+            taint=run_taint,
         )
         conn.commit()
     approval_detail: Dict[str, Any] = {
@@ -3233,6 +3279,15 @@ def _execute_step(
             "no_op": bool(result.no_op),
             "data": result.data,
         }
+        # #355: keep the joined taint and the entities it came from on the
+        # executed step itself, so `dt run show` can print the chain.
+        step_taint, step_sources, step_missing = taint_store.effective(
+            conn, run.get("taint"), taint_store.references(step)
+        )
+        payload["effective_taint"] = step_taint
+        payload["taint_sources"] = taint_store.source_ids(step_sources)
+        if step_missing:
+            payload["taint_missing"] = step_missing
         if sandbox_record is not None:
             # Only a step that really ran through a plan carries the block.
             payload["effective_sandbox"] = sandbox_record

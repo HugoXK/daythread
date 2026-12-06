@@ -4456,6 +4456,19 @@ def _print_run(
             print("  [{:>2}] {:<18} {}".format(step["seq"], step["kind"], detail))
             if isinstance(payload, dict) and payload.get("effective_sandbox"):
                 print("        {}".format(_render_sandbox(payload["effective_sandbox"])))
+            if isinstance(payload, dict) and payload.get("effective_taint"):
+                sources = payload.get("taint_sources") or []
+                missing = payload.get("taint_missing") or []
+                detail = ",".join(sources) if sources else "-"
+                if missing:
+                    detail = "{} missing={}".format(
+                        detail,
+                        ",".join(
+                            "{}:{}".format(item.get("entity_type"), item.get("entity_id"))
+                            for item in missing
+                        ),
+                    )
+                print("        taint: {} sources={}".format(payload["effective_taint"], detail))
 
 
 def _render_sandbox(record: Dict[str, Any]) -> str:
