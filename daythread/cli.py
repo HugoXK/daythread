@@ -24,6 +24,7 @@ from . import (
     brief,
     budgets,
     compliance,
+    connector_schema,
     connectors,
     consent,
     controls,
@@ -776,6 +777,18 @@ def build_parser() -> argparse.ArgumentParser:
     connector_items = connector_sub.add_parser("items", help="list synced items")
     connector_items.add_argument("id")
     connector_items.add_argument("--kind", default=None)
+    connector_validate = connector_sub.add_parser(
+        "validate", help="validate a connector manifest against schema v1"
+    )
+    connector_validate.add_argument("path", help="path to a connector manifest JSON document")
+    # `validate <path> [--json]` is the documented interface, so the flag has to
+    # work after the subcommand as well (#386 review B1). SUPPRESS keeps the
+    # global `dt --json connector validate ...` form working: an absent
+    # subcommand flag must not overwrite the value the global one set.
+    connector_validate.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
 
     skill = sub.add_parser("skill", help="manage declarative skills")
     skill_sub = skill.add_subparsers(dest="skill_cmd", required=True)
@@ -1091,6 +1104,12 @@ def _refuse_symlinked_home(raw_home: str) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "connector" and args.connector_cmd == "validate":
+        # #321: validating a manifest reads one file and nothing else. Going
+        # through the normal boundary would create the home directory, open (and
+        # migrate) the database and bind the network context first, none of
+        # which a schema check may touch.
+        return _connector_validate(args)
 
     conn = None
     try:
@@ -2723,6 +2742,34 @@ def _candidate(args: argparse.Namespace, conn) -> None:
     else:
         for item in items:
             print("{:.2f}  {:<12} {:<10} {}".format(item["score"], item["kind"], item["status"], item["title"]))
+
+
+def _connector_validate(args: argparse.Namespace) -> int:
+    """`dt connector validate <path>`: schema v1, canonical digest, nothing executed."""
+    try:
+        manifest, manifest_digest = connector_schema.load_manifest(Path(args.path))
+    except DaythreadError as exc:
+        return _fail(exc, args)
+    document = {
+        "ok": True,
+        "schema": connector_schema.SCHEMA_VERSION,
+        "id": manifest["id"],
+        "version": manifest["version"],
+        "digest": manifest_digest,
+    }
+    if args.as_json:
+        _print_json(document)
+    else:
+        print(
+            "{}: ok {} {} ({} {})".format(
+                args.path,
+                document["schema"],
+                document["digest"],
+                document["id"],
+                document["version"],
+            )
+        )
+    return 0
 
 
 def _connector(args: argparse.Namespace, conn, home: Path) -> None:

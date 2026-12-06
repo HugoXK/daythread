@@ -64,6 +64,7 @@ _TAXONOMY = {
     "payload_must_be_object": (400, "usage", False, "Wrap the request body in a JSON object; arrays and scalars are rejected.", "Payload must be an object"),
     "version_conflict": (409, "conflict", False, "Re-read the peer's state and retry the sync from the current version.", "Version conflict"),
     "invalid_host": (400, "usage", False, "Request the API through the loopback host printed by `dt serve`.", "Invalid host"),
+    "connector_manifest_invalid": (400, "usage", False, "Fix the manifest field named in the detail; `dt connector validate <path>` reports the JSON path and the expected shape.", "Invalid connector manifest"),
 }
 _SECRET_KEYS = (
     "token",
@@ -201,6 +202,16 @@ class SandboxUnsupported(ValidationError):
     unenforceable profile is the same refusal one step later — not an internal
     error, and never a reason to run the step unwrapped.
     """
+
+
+class ManifestInvalid(ValidationError):
+    """A connector manifest the v1 schema refuses.
+
+    A ``ValidationError`` on purpose: the manifest is user input, the refusal is
+    the command's answer, and no connector or step was created on the way out.
+    """
+
+    code = "connector_manifest_invalid"
 
 
 class NotFoundError(DaythreadError, KeyError):

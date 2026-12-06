@@ -1057,8 +1057,19 @@ dt connector list | auth <id> | revoke <id> | connect <id> | disconnect <id>
 dt connector sync <id> [--reset] | state <id> | reset <id>
 dt connector call <id> <action> --arg k=v
 dt connector items <id>
+dt connector validate <path> [--json]
 dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 ```
+
+`dt connector validate <path> [--json]` checks a manifest against connector schema v1
+without executing it (`--json` also works as the global flag before `connector`):
+exit `0` prints the schema version and the canonical digest
+(sha256 of the parsed object, so key order and indentation do not change it),
+exit `1` prints `<path>: <json path>: expected <shape>`. An unknown key at any
+level, an unimplemented schema directive, a manifest over 256 KiB, a byte-order
+mark and a non-object root are all refused; validation opens no database and no
+socket. Every manifest the built-in registry generates validates against the
+same schema. See `docs/CONNECTOR-SDK.md`.
 
 ### Connector sync state (Feishu/Lark tasks)
 
