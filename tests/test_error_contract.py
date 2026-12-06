@@ -26,6 +26,7 @@ from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
 from daythread.server import ApiServer
+from tests.clock import LAST_MILLISECOND, freeze_server_clock
 
 # Late-bound on purpose: on the base tree these names do not exist yet, and the
 # red probe should report the missing contract per test, not one import error.
@@ -263,11 +264,17 @@ class HttpProblemTest(unittest.TestCase):
         conn = connect(self.db_path)
         init_db(conn)
         conn.close()
+        # One pinned bucket for the whole class: these tests assert refusals after
+        # a fixed number of requests, and a minute boundary crossed mid-test would
+        # hand the probe a fresh bucket and a 200 (#383).
+        self._clock = freeze_server_clock()
+        self._clock.start()
         self.server = ApiServer(self.home, self.db_path, port=0).start()
         self.token = self.server.token
 
     def tearDown(self):
         self.server.stop()
+        self._clock.stop()
         self.tmp.cleanup()
 
     def request_full(self, method, path, payload=None, *, auth=True, headers=None):
@@ -380,6 +387,47 @@ class HttpProblemTest(unittest.TestCase):
         conn.close()
         self.assertIn(deliver("rl", b'{"id": "rl-1"}')[0], (200, 202))
         self.assert_problem(deliver("rl", b'{"id": "rl-2"}'), 429, "rate_limited")
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_webhook_rate_limit_pair_at_the_last_millisecond_of_a_bucket(self):
+        """The pinned pair still refuses at 59.999s, one millisecond from the edge.
+
+        This is the 59.99/60.01 probe the card asks for: the pair sits at the end
+        of the bucket, so an unpinned second delivery 2ms later would cross into
+        the next minute and be accepted. With the clock pinned both deliveries
+        name the same bucket and the second is refused.
+        """
+        conn = connect(self.db_path)
+        webhook.create_subscription(conn, self.home, "edge", secret="shared-secret")
+        set_setting(conn, "webhook.rate_limit_per_minute", "1")
+        conn.close()
+
+        def deliver_edge(payload):
+            import urllib.error
+            import urllib.request
+
+            signature = webhook.sign("shared-secret", payload)
+            request = urllib.request.Request(
+                "http://127.0.0.1:{}/v1/webhooks/edge".format(self.server.port),
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    webhook.TIMESTAMP_HEADER: signature["timestamp"],
+                    webhook.SIGNATURE_HEADER: signature["signature"],
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    return response.status, json.loads(response.read()), dict(response.headers)
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read()), dict(exc.headers)
+
+        # 59.999s into the bucket: an unpinned second delivery would cross into
+        # the next minute, so only a pinned clock can refuse this pair.
+        with freeze_server_clock(LAST_MILLISECOND):
+            self.assertIn(deliver_edge(b'{"id": "edge-1"}')[0], (200, 202))
+            self.assert_problem(deliver_edge(b'{"id": "edge-2"}'), 429, "rate_limited")
 
     def test_http_errors_are_problem_json(self):
         status, body, headers = self.request_full(
