@@ -939,6 +939,79 @@ class OutboundAndDlpGateTest(unittest.TestCase):
         self.assertNotIn("dlp", item)
 
 
+class EgressGateWiringTest(unittest.TestCase):
+    """#353: pin the two gate calls in `_decisions`, not the classifiers.
+
+    The runtime slice already shipped; what was missing was a test that fails
+    if the wiring is removed. Each test spies on the real gate and then uses
+    the run the gate produced, so replacing the call with a permissive
+    `(None, None)` leaves `calls` empty and neutering the gate lets the deny
+    disappear -- either mutation turns the test red without the test editing
+    the source.
+    """
+
+    SECRET = "AKIAIOSFODNN7EXAMPLE"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        policy_store.clear_cache()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _policy_item(self, run):
+        step = next(item for item in run["steps"] if item["kind"] == "policy")
+        return step["payload"]["decisions"][0]
+
+    def _spy(self, name):
+        """Record every call to `runtime.<name>`, still running the real gate."""
+        real = getattr(runtime, name)
+        calls = []
+
+        def recording(conn, step):
+            calls.append(step["tool"])
+            return real(conn, step)
+
+        return mock.patch.object(runtime, name, recording), calls
+
+    def test_propose_consults_the_outbound_gate(self):
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        set_setting(self.conn, "outbound.deny_domains", "evil.example")
+        patcher, calls = self._spy("_outbound_gate")
+        with patcher:
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "message.send",
+                {"to": "bob@evil.example", "subject": "Deck", "body": "hello"},
+            )
+        self.assertEqual(calls, ["message.send"])
+        # The gate that was consulted is the one that decides: a deny-listed
+        # recipient is refused before approval, not merely annotated.
+        self.assertEqual(run["state"], "denied")
+        self.assertEqual(self._policy_item(run)["outbound"]["decision"], "deny")
+
+    def test_propose_consults_the_dlp_gate(self):
+        set_setting(self.conn, "dlp.mode", "block")
+        patcher, calls = self._spy("_dlp_gate")
+        with patcher:
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "note.write",
+                {"path": "note.md", "content": "token {}".format(self.SECRET)},
+            )
+        self.assertEqual(calls, ["note.write"])
+        self.assertEqual(run["state"], "denied")
+        item = self._policy_item(run)
+        self.assertEqual(item["dlp"]["mode"], "block")
+        self.assertNotIn(self.SECRET, str(item))
+
+
 class SafeModeToolGateTest(unittest.TestCase):
     """#358: safe mode exposes only read-only tools.
 
