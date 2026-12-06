@@ -126,19 +126,31 @@ half of `#202` is routed to token and seat separation (`#319`).
 
 ### Seats on a `risk:T3` pull request
 
-A `risk:T3` pull request needs two distinct PASS logins at its tip. The policy states both halves:
-`t3Seats` is the number of seats (`2`), and `seatLogins` is the list of logins that may fill one; a
-policy that asks for more seats than `seatLogins` admits is refused by the merge check, not satisfied
-by counting one login twice. A seat is one APPROVED review whose body binds
-`Verdict: PASS at <head sha>` and names an admitted login on its `Written-by:` or `Reviewer:` line; a
-review that names no admitted login is not a seat, and there is no anonymous fallback. The login must
-be bare on that line: the merge check strips anything in parentheses before matching, so
-`Reviewer: Daythread Security (HugoXK)` names nobody and only `Written-by: HugoXK` does. One login fills
-at most one seat, and the pull request's own author fills none: the merge check drops a review whose
-login is the author before it reads the body, so an author login may sit in `writers` but never in
-`seatLogins`. A repository with one review login and one author login therefore cannot satisfy a T3
-seat count by construction, and the remedy is a second review-only login in `seatLogins`, not a second
-verdict from the same account. These two keys are enforced by the team merge check rather than by
+A `risk:T3` pull request is held to a seat floor by the team merge check, which reads `t3Seats` and
+`seatLogins` from the base branch. The floor is two distinct PASS logins. This repository carries a
+written deviation from it: `t3Seats` is `1` because `seatLogins` admits exactly one login
+(`HugoXK-bot`), and the deviation, its ruling and the condition for returning to two are recorded in
+the policy's `note`. A policy that asks for more seats than `seatLogins` admits is refused by the
+merge check, not satisfied by counting one login twice, so `2` against one login is a gate that
+never opens; the deviation is what makes it a gate that opens exactly once. A `risk:T3` merge under
+the deviation rests on three things: one seated object at the merge head, a
+`Security: <sha> — CLEAR` line at that same sha, and the PLAYBOOK 11.16 owner row delegated in
+writing by Chief for that sha. The count rises to `2` only in the same write that adds a distinct
+login per seat, never earlier, and the deviation note is what a reader re-checks when that happens.
+
+A seat is one APPROVED review whose body binds `Verdict: PASS at <head sha>` and names an admitted
+login on its `Written-by:` or `Reviewer:` line; a review that names no admitted login is not a
+seat, and there is no anonymous fallback. The login must be bare on that line: the merge check
+strips anything in parentheses before matching, so `Reviewer: Daythread Security (HugoXK)` names
+nobody and only `Written-by: HugoXK` does. One login fills at most one seat, and the pull request's
+own author fills none: the merge check drops a review whose login is the author before it reads the
+body, so an author login may sit in `writers` but never in `seatLogins`. A repository with one
+review login and one author login therefore cannot satisfy a floor of two by construction, and the
+remedy is a second review-only login in `seatLogins`, not a second verdict from the same account.
+
+The seat count and the clearance line are read by the team merge check. The owner row is not: it is
+a required commit status at the merge sha, consumed by the team's merge helper, so a reader must not
+expect `check-verdict.sh` to refuse a merge that lacks it. None of these keys is read by
 `review_gate.py` in this repository, which reads `version`, `requiredPass`, `securityPosters`,
 `authors` and `t0DocsAutoPass` and ignores keys it does not know.
 
