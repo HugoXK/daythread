@@ -124,6 +124,16 @@ that the Security seat wrote it — the API attributes every seat to the same
 own clearance at their own tip. Third-party accounts are closed; the authorship
 half of `#202` is routed to token and seat separation (`#319`).
 
+### Seats on a `risk:T3` pull request
+
+A `risk:T3` pull request needs two distinct PASS logins at its tip. The policy states both halves:
+`t3Seats` is the number of seats (`2`), and `seatLogins` is the list of logins that may fill one, so
+a policy cannot ask for more seats than it admits. A seat is one APPROVED review whose body binds
+`Verdict: PASS at <head sha>` and names an admitted login on its `Written-by:` or `Reviewer:` line; a
+review that names no admitted login is not a seat, and there is no anonymous fallback. These two keys
+are enforced by the team merge check rather than by `review_gate.py` in this repository, which reads
+`requiredPass`, `securityPosters` and `authors` and ignores keys it does not know.
+
 ## What triggers the gate
 
 `review-gate.yml` runs on PR open/update/reopen/review/comment, every 10 minutes
