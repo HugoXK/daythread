@@ -14,6 +14,7 @@ import ssl
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -61,6 +62,23 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }
+
+# The post/redirect/get flash for an approval decision: set on the 303, read
+# once by the page it lands on, and cleared by that response (A03-1, #378).
+_DECISION_COOKIE = "dt_ui_decision"
+
+
+def _read_cookie(header: Optional[str], name: str) -> str:
+    """One cookie value from a `Cookie:` header, or "" when absent or broken."""
+    if not header:
+        return ""
+    jar = SimpleCookie()
+    try:
+        jar.load(header)
+    except CookieError:
+        return ""
+    morsel = jar.get(name)
+    return morsel.value if morsel is not None else ""
 
 
 class TokenPermissionError(DaythreadError):
@@ -302,6 +320,18 @@ def _make_handler(
                         self._problem(error_for_code("not_found"), request_id)
                         return
                     page_nonce = ui.nonce()
+                    flash = _read_cookie(self.headers.get("Cookie"), _DECISION_COOKIE)
+                    decided, _, decided_run = flash.partition(":")
+                    if decided not in ("approve", "reject") or not decided_run.isalnum():
+                        decided, decided_run = "", ""
+                    extra_headers = (
+                        {
+                            "Set-Cookie": "{}={}; Path=/ui; Max-Age=0; "
+                            "HttpOnly; SameSite=Strict".format(_DECISION_COOKIE, "")
+                        }
+                        if decided
+                        else None
+                    )
                     self._html(
                         200,
                         ui.approvals_page(
@@ -309,9 +339,12 @@ def _make_handler(
                             ui.csrf_token(csrf_secret, token),
                             page_nonce,
                             embed_token=_page_embed_token(conn, ui_embed_token, token),
+                            decided=decided,
+                            decided_run=decided_run,
                         ),
                         request_id,
                         page_nonce,
+                        extra_headers=extra_headers,
                     )
                     return
                 if path.startswith("/ui/approvals/"):
@@ -931,12 +964,15 @@ def _make_handler(
             body: str,
             request_id: Optional[str] = None,
             nonce: Optional[str] = None,
+            extra_headers: Optional[Dict[str, str]] = None,
         ) -> None:
             encoded = body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self._send_security_headers(
                 _html_csp(nonce) if nonce else FRAME_CONTENT_SECURITY_POLICY
             )
@@ -980,6 +1016,12 @@ def _make_handler(
                 return
             self.send_response(303)
             self.send_header("Location", "/ui/approvals")
+            self.send_header(
+                "Set-Cookie",
+                "{}={}:{}; Path=/ui; Max-Age=30; HttpOnly; SameSite=Strict".format(
+                    _DECISION_COOKIE, decision, run_id
+                ),
+            )
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)

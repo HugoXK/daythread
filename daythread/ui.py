@@ -244,7 +244,7 @@ def today_view(conn) -> Dict[str, Any]:
 
 
 _CSS = """
-:root{--bg:#0b0f17;--panel:#141a26;--line:#243044;--text:#eef2f8;--muted:#94a3b8;--accent:#7aa2ff;--ok:#5bd6a2;--bad:#ff7a90}
+:root{--bg:#0b0f17;--panel:#141a26;--line:#556a90;--text:#eef2f8;--muted:#94a3b8;--accent:#7aa2ff;--ok:#5bd6a2;--bad:#ff7a90}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text)}
 a{color:var(--accent)}
@@ -263,7 +263,8 @@ code{font-family:ui-monospace,monospace;font-size:12px}
 .muted{color:var(--muted)}
 ul.plain{list-style:none;margin:0;padding:0}
 li.row{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
-li.row:focus,li.row.sel{outline:2px solid var(--accent);outline-offset:2px}
+li.row.sel{outline:2px solid var(--accent);outline-offset:2px}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,li.row:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 pre.diff{overflow:auto;background:#0a0e16;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px}
 table.variants{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0}
 table.variants th,table.variants td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
@@ -279,6 +280,7 @@ dialog ul{list-style:none;margin:0;padding:6px;max-height:50vh;overflow:auto}
 dialog li{padding:8px 10px;border-radius:8px}
 dialog li[aria-selected=true]{background:#1f2b40}
 kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+@media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
 """
 
 
@@ -467,7 +469,7 @@ def _controls_banner(conn) -> str:
     if not lines:
         return ""
     return (
-        '<div class="card" data-controls role="status">'
+        '<div class="card" data-controls role="status" aria-live="polite" aria-atomic="true">'
         + "".join("<p>{}</p>".format(esc(line)) for line in lines)
         + '<p class="muted">Clear with <code>dt unfreeze</code> or '
         '<code>dt safe-mode off --yes</code>.</p></div>'
@@ -727,6 +729,8 @@ def conflicts_page(
     )
     body = [
         "<h1>Conflicts</h1>",
+        '<p class="muted" role="status" aria-live="polite" data-conflict-count>'
+        "{} conflicts in view.</p>".format(len(clusters)),
         '<p class="muted">Same entity and predicate, different values. '
         "Review the diff, then keep, merge, or split by time range."
         + (
@@ -953,7 +957,12 @@ def commitments_page(
 
 
 def approvals_page(
-    conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
+    conn,
+    csrf: str,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+    decided: str = "",
+    decided_run: str = "",
 ) -> str:
     # The page is the approver's read surface: build every row from the
     # display copy so the stored intent and plan text are redacted too.
@@ -1007,9 +1016,26 @@ def approvals_page(
                 csrf=esc(csrf),
             )
         )
+    decision = ""
+    if decided in ("approve", "reject") and decided_run:
+        decision = (
+            '<p class="card" role="status" aria-live="polite" aria-atomic="true" '
+            'tabindex="-1" autofocus data-decision="{outcome}" data-run="{run}">'
+            "{verb} run <code>{run}</code>. {next}</p>"
+        ).format(
+            outcome=esc(decided),
+            run=esc(decided_run),
+            verb="Approved" if decided == "approve" else "Rejected",
+            next=(
+                "The next pending approval has focus."
+                if runs
+                else "Nothing is pending now."
+            ),
+        )
     body = [
         _embed_banner(embed_token),
         "<h1>Approvals</h1>",
+        decision,
         '<p class="muted">Move with <kbd>j</kbd>/<kbd>k</kbd>, approve with <kbd>a</kbd>, '
         "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>",
         '<ul class="plain">',
