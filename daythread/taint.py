@@ -9,6 +9,7 @@ resolve raises the result to ``untrusted`` rather than trusting a broken row.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -56,15 +57,45 @@ def _scalar_leaves(value: Any) -> List[str]:
 # the join has to read it too.
 NESTED_ARGUMENT_KEYS = ("arguments",)
 
+# ``tools.connector_call`` and ``tools.mcp_call`` accept the payload both as a
+# mapping and as a JSON string (they ``json.loads`` a string themselves), and a
+# caller may wrap it as ``{"arguments": {...}}``.  A payload the join cannot
+# decode is a reference it cannot answer for, so it is reported under this
+# entity type with an empty id and the join fails closed on it.
+BROKEN_PAYLOAD_ENTITY = "arguments"
+MAX_PAYLOAD_DEPTH = 8
+
+
+def _payload_scopes(args: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool]:
+    """Return the payload mappings below ``args`` and whether one is broken.
+
+    The payload is accepted exactly as the tool layer accepts it: a mapping, or
+    a JSON string that decodes to one, optionally wrapped again as
+    ``{"arguments": ...}``.  A string that is not JSON, or that decodes to
+    something other than a mapping, is broken -- not absent.
+    """
+    scopes: List[Dict[str, Any]] = []
+    current = args
+    for _ in range(MAX_PAYLOAD_DEPTH):
+        nested = current.get("arguments")
+        if nested is None:
+            return scopes, False
+        if isinstance(nested, str):
+            try:
+                nested = json.loads(nested)
+            except ValueError:
+                return scopes, True
+        if not isinstance(nested, dict):
+            return scopes, True
+        scopes.append(nested)
+        current = nested
+    return scopes, False
+
 
 def _scopes(args: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return the mappings a step's references may live in, outermost first."""
-    scopes = [args]
-    for key in NESTED_ARGUMENT_KEYS:
-        nested = args.get(key)
-        if isinstance(nested, dict):
-            scopes.append(nested)
-    return scopes
+    nested, _broken = _payload_scopes(args)
+    return [args] + nested
 
 
 def references(step: Dict[str, Any]) -> List[Tuple[str, str]]:
@@ -76,14 +107,19 @@ def references(step: Dict[str, Any]) -> List[Tuple[str, str]]:
     broken reference and is reported with an empty id, so the join fails
     closed instead of the step being treated as trusted. The nested payload
     of an ``arguments``-carrying tool is a scope of its own, so the entity it
-    names is joined exactly like a top-level one.
+    names is joined exactly like a top-level one; a payload that cannot be
+    decoded is reported as a broken reference rather than dropped.
     """
     args = step.get("args")
     if not isinstance(args, dict):
         return []
     found: List[Tuple[str, str]] = []
     seen: set = set()
-    for scope in _scopes(args):
+    nested, broken = _payload_scopes(args)
+    if broken:
+        found.append((BROKEN_PAYLOAD_ENTITY, ""))
+        seen.add((BROKEN_PAYLOAD_ENTITY, ""))
+    for scope in [args] + nested:
         for key, entity_type in REFERENCE_KEYS.items():
             if key not in scope:
                 continue

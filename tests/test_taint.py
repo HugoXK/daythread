@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,6 +86,76 @@ class TaintStoreTest(unittest.TestCase):
             ),
             [("connector_item", "unsafe-2")],
         )
+
+    def test_string_tool_arguments_are_parsed_and_joined(self):
+        # tools.mcp_call / tools.connector_call json.loads a string payload
+        # themselves, so the string encoding is a real input, not a
+        # hypothetical: skipping it left the join blind and the step trusted.
+        self.assertEqual(
+            taint.references(
+                {
+                    "args": {
+                        "server": "srv",
+                        "tool": "t",
+                        "arguments": '{"item_id": "unsafe-1"}',
+                    }
+                }
+            ),
+            [("connector_item", "unsafe-1")],
+        )
+        self.assertEqual(
+            taint.references(
+                {
+                    "args": {
+                        "server": "srv",
+                        "tool": "t",
+                        "arguments": '{"arguments": {"item_id": "unsafe-2"}}',
+                    }
+                }
+            ),
+            [("connector_item", "unsafe-2")],
+        )
+
+    def test_unparseable_string_arguments_are_a_broken_reference(self):
+        # Not JSON, or JSON that is not an object: the join cannot read the
+        # payload, so it must deny instead of treating the step as trusted.
+        for payload in ("not json at all", '["item_id"]', "null", "42"):
+            self.assertEqual(
+                taint.references(
+                    {"args": {"server": "srv", "tool": "t", "arguments": payload}}
+                ),
+                [("arguments", "")],
+                payload,
+            )
+            level, sources, missing = taint.effective(
+                self.conn,
+                "trusted",
+                taint.references(
+                    {"args": {"server": "srv", "tool": "t", "arguments": payload}}
+                ),
+            )
+            self.assertEqual(level, "untrusted", payload)
+            self.assertEqual(sources, [], payload)
+            self.assertEqual(len(missing), 1, payload)
+
+    def test_accepted_payload_encodings_join_the_same_entity(self):
+        # The tool layer accepts dict, JSON string and wrapped JSON string;
+        # taint must read all three the same or a caller picks the encoding
+        # that bypasses the join. Table-driven so a new encoding cannot drift.
+        id_in = "unsafe-1"
+        shapes = [
+            ("dict", {"item_id": id_in}),
+            ("string", json.dumps({"item_id": id_in})),
+            ("wrapped string", json.dumps({"arguments": {"item_id": id_in}})),
+        ]
+        for label, payload in shapes:
+            self.assertEqual(
+                taint.references(
+                    {"args": {"server": "srv", "tool": "t", "arguments": payload}}
+                ),
+                [("connector_item", id_in)],
+                label,
+            )
 
     def test_container_without_a_scalar_is_a_broken_reference(self):
         # A present container that names nothing must fail closed, not be
@@ -235,6 +306,38 @@ class TaintIngestAndGateTest(unittest.TestCase):
         )
         self.assertEqual(decisions[0]["effective_taint"], "untrusted")
         self.assertIn("connector_item:unsafe-1", decisions[0]["taint_sources"])
+
+    def test_string_tool_payload_is_joined_and_asks(self):
+        # Same step as above, but with the payload as the JSON string the tool
+        # layer also accepts: the join must reach the untrusted item either way.
+        taint.record(self.conn, "connector_item", "unsafe-1", "untrusted")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "connector.call",
+            {
+                "connector": "c",
+                "action": "a",
+                "arguments": json.dumps({"item_id": "unsafe-1"}),
+            },
+            intent="consume a string tool payload",
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        binding = runtime.approvals.latest(self.conn, run["id"])
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding["taint"], "untrusted")
+
+    def test_unparseable_tool_payload_fails_closed_to_ask(self):
+        # The tool layer would refuse this payload itself; the ledger still
+        # must not record the step as trusted on the way there.
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "mcp.call",
+            {"server": "srv", "tool": "t", "arguments": "{not json"},
+            intent="consume an unreadable tool payload",
+        )
+        self.assertEqual(run["state"], "pending_approval")
 
     def test_dict_wrapped_reference_is_joined_and_asks(self):
         event = webhook.ingest(
