@@ -62,12 +62,22 @@ class SchemaUnsupported(ValidationError):
 
 def schema_path() -> Path:
     """The schema document on disk (the installed package, or this checkout)."""
-    return Path(str(resources.files("daythread").joinpath("schema", SCHEMA_NAME)))
+    return Path(str(_schema_traversable()))
+
+
+def _schema_traversable():
+    """The schema file inside the package, source checkout or wheel.
+
+    ``joinpath`` takes one segment on 3.9 (the multisegment form only arrived
+    later), so the two steps are spelled out: this has to work from a zip on
+    ``sys.path``, which is how a wheel behaves.
+    """
+    return resources.files("daythread").joinpath("schema").joinpath(SCHEMA_NAME)
 
 
 @lru_cache(maxsize=1)
 def _schema_text() -> str:
-    return resources.files("daythread").joinpath("schema", SCHEMA_NAME).read_text(encoding="utf-8")
+    return _schema_traversable().read_text(encoding="utf-8")
 
 
 def load_schema() -> Dict[str, Any]:

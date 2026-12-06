@@ -332,6 +332,38 @@ class SchemaDocumentTest(unittest.TestCase):
         self.assertIn("[tool.setuptools.package-data]", declared)
         self.assertIn('"schema/*.json"', declared.replace("'", '"'))
 
+    def test_the_schema_is_reached_one_path_segment_at_a_time(self):
+        """3.9's traversable ``joinpath`` accepts one segment; the multisegment
+        form raises ``TypeError: joinpath() takes 2 positional arguments but 3
+        were given`` on that interpreter (CI's `test (3.9)` job, run 47651526190).
+        """
+
+        class SingleSegment:
+            def __init__(self):
+                self.segments = []
+
+            def joinpath(self, *parts):
+                if len(parts) != 1:
+                    raise TypeError(
+                        "joinpath() takes 2 positional arguments but {} were given".format(
+                            len(parts) + 1
+                        )
+                    )
+                self.segments.extend(parts)
+                return self
+
+            def read_text(self, encoding="utf-8"):
+                return (ROOT / "daythread" / "schema" / "connector.v1.json").read_text(
+                    encoding=encoding
+                )
+
+        fake = SingleSegment()
+        with mock.patch.object(connector_schema.resources, "files", return_value=fake):
+            connector_schema._schema_text.cache_clear()
+            self.addCleanup(connector_schema._schema_text.cache_clear)
+            self.assertEqual(connector_schema.load_schema()["title"], "connector manifest v1")
+        self.assertEqual(fake.segments, ["schema", "connector.v1.json"])
+
     def test_the_schema_loads_from_an_installed_layout(self):
         """A wheel is the package plus its data at the same relative path.
 
