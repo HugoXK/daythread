@@ -352,8 +352,13 @@ class RunPreviewRedactionTest(unittest.TestCase):
             status, body = self.request("GET", "/v1/runs/{}".format(run["id"]))
         self.assertEqual(status, 200)
         self.assertNotIn(self.SECRET, json.dumps(body))
+        # A scan fault makes every key unjudgeable, so the key and its value
+        # are both masked and the entry count is kept (#375 B3).
+        args = body["plan"]["steps"][0]["args"]
+        self.assertEqual(len(args), 3)
+        self.assertEqual(set(args.values()), {"[REDACTED]"})
         self.assertEqual(
-            body["plan"]["steps"][0]["args"]["body"], "[REDACTED]"
+            sorted(args), ["[REDACTED]", "[REDACTED]#2", "[REDACTED]#3"]
         )
         self.assertEqual(
             body["dlp"]["error"],

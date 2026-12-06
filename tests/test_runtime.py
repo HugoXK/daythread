@@ -893,13 +893,124 @@ class OutboundAndDlpGateTest(unittest.TestCase):
             preview = runtime.display_run(stored)
         self.assertNotIn(self.SECRET, json.dumps(preview))
         step = preview["plan"]["steps"][0]
-        self.assertEqual(step["args"]["content"], "[REDACTED]")
+        # A scan fault makes every key unjudgeable, and an unjudgeable key is
+        # masked with its value (#375 B3) instead of being printed raw. The
+        # entry count survives under the `#2` suffix rule.
+        self.assertEqual(
+            sorted(step["args"]), ["[REDACTED]", "[REDACTED]#2"]
+        )
+        self.assertEqual(sorted(step["args"].values()), ["[REDACTED]", "[REDACTED]"])
         self.assertTrue(preview["redacted"])
         self.assertEqual(preview["findings"], [])
         self.assertEqual(
             preview["dlp"]["error"],
             "preview redaction failed; a field was hidden",
         )
+
+    def test_display_run_fails_closed_when_a_mapping_key_cannot_be_scanned(self):
+        # Reviewer 1 at 830d87a7: a scanner fault confined to the key text
+        # printed the key verbatim and left `dlp.error` unset, because only the
+        # value beside it was hidden. The card's guarantee is unconditional, so
+        # an unjudgeable key is masked and the preview says it is incomplete.
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {self.SECRET: "v"},
+            },
+        )
+        stored = runtime.get_run(self.conn, run["id"])
+        real_scan = runtime.dlp.scan
+
+        def flaky(text):
+            # Fault only for the key itself: the payload-wide scan still names
+            # the rule, so this pins the key branch and not the fail-closed
+            # value path covered above.
+            if text == self.SECRET:
+                raise RuntimeError("boom")
+            return real_scan(text)
+
+        with mock.patch("daythread.runtime.dlp.scan", side_effect=flaky):
+            preview = runtime.display_run(stored)
+        self.assertNotIn(self.SECRET, json.dumps(preview))
+        # The pair cannot be judged, so the value is hidden with the key.
+        self.assertEqual(
+            preview["plan"]["steps"][0]["args"]["body"],
+            {"[REDACTED]": "[REDACTED]"},
+        )
+        self.assertTrue(preview["redacted"])
+        self.assertIn(
+            "aws_access_key", [item["kind"] for item in preview["findings"]]
+        )
+        self.assertEqual(
+            preview["dlp"]["error"],
+            "preview redaction failed; a field was hidden",
+        )
+
+    def test_display_run_fails_closed_when_a_mapping_key_cannot_be_redacted(self):
+        # The second fault branch: the scanner names the rule but `dlp.redact`
+        # raises. The key is masked anyway and the preview stays marked
+        # incomplete; only the scan branch used to be special-cased.
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {self.SECRET: "v"},
+            },
+        )
+        stored = runtime.get_run(self.conn, run["id"])
+        with mock.patch(
+            "daythread.runtime.dlp.redact", side_effect=RuntimeError("boom")
+        ):
+            preview = runtime.display_run(stored)
+        self.assertNotIn(self.SECRET, json.dumps(preview))
+        self.assertEqual(
+            preview["plan"]["steps"][0]["args"]["body"],
+            {"[REDACTED]": "[REDACTED]"},
+        )
+        self.assertEqual(
+            preview["dlp"]["error"],
+            "preview redaction failed; a field was hidden",
+        )
+
+    def test_two_unjudgeable_mapping_keys_keep_both_entries(self):
+        # Masking every faulted key to one marker must not drop an entry: the
+        # `#2` suffix keeps the object's size, which is what an approver counts.
+        set_setting(self.conn, "dlp.mode", "ask")
+        other = "AKIAIOSFODNN7EXAMPL2"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {self.SECRET: "a", other: "b"},
+            },
+        )
+        stored = runtime.get_run(self.conn, run["id"])
+        real_scan = runtime.dlp.scan
+
+        def flaky(text):
+            if text in (self.SECRET, other):
+                raise RuntimeError("boom")
+            return real_scan(text)
+
+        with mock.patch("daythread.runtime.dlp.scan", side_effect=flaky):
+            preview = runtime.display_run(stored)
+        body = preview["plan"]["steps"][0]["args"]["body"]
+        self.assertEqual(sorted(body), ["[REDACTED]", "[REDACTED]#2"])
+        self.assertEqual(sorted(body.values()), ["[REDACTED]", "[REDACTED]"])
+        self.assertNotIn(self.SECRET, json.dumps(preview))
+        self.assertNotIn(other, json.dumps(preview))
 
     def test_multi_step_plan_preview_redacts_the_steps_payload(self):
         set_setting(self.conn, "dlp.mode", "ask")

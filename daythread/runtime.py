@@ -1058,7 +1058,7 @@ def _redact_text_checked(text: Optional[str]) -> "tuple[Optional[str], str]":
     return _DISPLAY_KEY_VALUE.sub(_mask_key_value, text), "ok"
 
 
-def _redact_mapping(items: "List[Any]") -> Dict[Any, Any]:
+def _redact_mapping(items: "List[Any]") -> "tuple[Dict[Any, Any], bool]":
     """Redact a mapping's keys and values, keeping the object valid.
 
     A secret can be a key as well as a value (``{"AKIA…": "v"}``); masking only
@@ -1068,24 +1068,30 @@ def _redact_mapping(items: "List[Any]") -> Dict[Any, Any]:
     a ``#2``/``#3`` suffix; a literal key that already spells the marker keeps
     its name and a masked collision moves aside.
 
-    A scanner fault leaves the key alone: the value beside it is already hidden
-    and `dlp.error` records that the preview is incomplete, while masking every
-    key would turn the object into anonymous entries the approver cannot judge.
+    A key the scanner could not judge is masked to ``[REDACTED]`` and its
+    value is hidden with it: "unknown" is not "safe", and hiding only the key
+    would still print the pair that could not be judged. Entry count is kept,
+    so the ``#2`` rule above applies here too. The second value returned says a
+    key could not be judged, so the caller can mark the preview incomplete with
+    `dlp.error` from that status instead of re-scanning.
     """
     keyed = []
     taken = set()
+    failed = False
     for key, item in items:
+        shown = key
+        unjudged = False
         if isinstance(key, str):
             shown, status = _redact_text_checked(key)
-            if status == "scan_failed":
-                shown = key
-        else:
-            shown = key
+            if status != "ok":
+                failed = True
+                unjudged = True
+                shown = "[REDACTED]"
         if shown == key:
             taken.add(key)
-        keyed.append((key, shown, item))
+        keyed.append((key, shown, item, unjudged))
     result: Dict[Any, Any] = {}
-    for key, shown, item in keyed:
+    for key, shown, item, unjudged in keyed:
         candidate = shown
         if shown != key:
             suffix = 1
@@ -1093,10 +1099,42 @@ def _redact_mapping(items: "List[Any]") -> Dict[Any, Any]:
                 suffix += 1
                 candidate = "{}#{}".format(shown, suffix)
             taken.add(candidate)
-        result[candidate] = (
-            "[redacted]" if _is_secret_key(key) else redact_for_display(item)
-        )
-    return result
+        if unjudged or _is_secret_key(key):
+            value: Any = "[REDACTED]" if unjudged else "[redacted]"
+        else:
+            value, value_failed = _redact_for_display_checked(item)
+            failed = failed or value_failed
+        result[candidate] = value
+    return result, failed
+
+
+def _redact_for_display_checked(value: Any) -> "tuple[Any, bool]":
+    """`redact_for_display` plus whether a mapping key could not be judged."""
+    if isinstance(value, dict):
+        return _redact_mapping(list(value.items()))
+
+    if isinstance(value, (list, tuple)):
+        shown: List[Any] = []
+        failed = False
+        for item in value:
+            copy, item_failed = _redact_for_display_checked(item)
+            shown.append(copy)
+            failed = failed or item_failed
+        return shown, failed
+    if isinstance(value, str):
+        redacted, status = _redact_text_checked(value)
+        failed = status != "ok"
+        # A JSON preview carried as a string (`diff_json`, a DLP preview) must
+        # still go through the key-name rule, so parse and redact the object.
+        if isinstance(redacted, str) and redacted.lstrip()[:1] in ("{", "["):
+            try:
+                parsed = json.loads(redacted)
+            except (TypeError, ValueError):
+                return redacted, failed
+            copy, inner_failed = _redact_for_display_checked(parsed)
+            return canonical(copy), failed or inner_failed
+        return redacted, failed
+    return value, False
 
 
 def redact_for_display(value: Any) -> Any:
@@ -1106,25 +1144,11 @@ def redact_for_display(value: Any) -> Any:
     ``GET /v1/runs/{id}``, ``dt show/approve --json``) use this. It never
     replaces the stored row: execution still reads the raw arguments through
     `get_run`. Both the key-name rule and the DLP scanner apply, so a secret
-    hidden in a body string is caught as well as one under ``token``.
+    hidden in a body string is caught as well as one under ``token``. A key the
+    scanner cannot judge is masked too; `display_run` reports that in
+    `dlp.error`.
     """
-    if isinstance(value, dict):
-        return _redact_mapping(list(value.items()))
-
-    if isinstance(value, (list, tuple)):
-        return [redact_for_display(item) for item in value]
-    if isinstance(value, str):
-        redacted = _redact_display_text(value)
-        # A JSON preview carried as a string (`diff_json`, a DLP preview) must
-        # still go through the key-name rule, so parse and redact the object.
-        if isinstance(redacted, str) and redacted.lstrip()[:1] in ("{", "["):
-            try:
-                parsed = json.loads(redacted)
-            except (TypeError, ValueError):
-                return redacted
-            return canonical(redact_for_display(parsed))
-        return redacted
-    return value
+    return _redact_for_display_checked(value)[0]
 
 
 def _auto_intent(tool: Any, args: Any) -> Optional[str]:
@@ -1139,21 +1163,28 @@ def _auto_intent(tool: Any, args: Any) -> Optional[str]:
         return None
 
 
-def _redact_diff_json(value: Any) -> Any:
+def _redact_diff_json_checked(value: Any) -> "tuple[Any, bool]":
     """Redact the approval's plan text, parsing it so key names still count.
 
     ``diff_json`` is a JSON *string*; handing it to the text redactor would
     only run the DLP patterns and let a key-named secret such as
     ``{"password": "hunter2"}`` through. Parse it, apply the full mapping
     redactor, and serialise it again; a non-JSON string keeps the text path.
+    The flag reports a key that could not be judged, like its siblings.
     """
-    if not isinstance(value, str):
-        return redact_for_display(value)
-    try:
-        parsed = json.loads(value)
-    except (TypeError, ValueError):
-        return redact_for_display(value)
-    return canonical(redact_for_display(parsed))
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return _redact_for_display_checked(value)
+        shown, failed = _redact_for_display_checked(parsed)
+        return canonical(shown), failed
+    return _redact_for_display_checked(value)
+
+
+def _redact_diff_json(value: Any) -> Any:
+    """`_redact_diff_json_checked` without the fault flag."""
+    return _redact_diff_json_checked(value)[0]
 
 
 def _display_findings(run: Dict[str, Any]) -> "tuple[List[Dict[str, Any]], bool]":
@@ -1218,13 +1249,16 @@ def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
     A copy that had to mask something also carries `redacted`, the deduped
     `findings` that fired, and a matching `dlp` object, so the UI and the CLI
     can say which rule hid a value without printing the value. A clean run
-    gains none of those keys. If the scanner faults on a field, the field is
-    hidden anyway and `dlp.error` records that the marker is incomplete.
+    gains none of those keys. If the scanner faults on a value **or on a
+    mapping key**, the field is hidden anyway and `dlp.error` records that the
+    marker is incomplete.
     """
     shown = dict(run)
+    key_failed = False
     raw_args = shown.get("args")
     if "args" in shown:
-        shown["args"] = redact_for_display(raw_args)
+        shown["args"], failed = _redact_for_display_checked(raw_args)
+        key_failed = key_failed or failed
     if "intent" in shown:
         # The auto-derived intent mirrors the raw args (with DLP findings
         # already masked at storage), so rebuild it from the redacted copy
@@ -1234,45 +1268,56 @@ def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
         if stored_auto is not None and shown.get("intent") == stored_auto:
             shown["intent"] = _auto_intent(shown.get("tool"), shown["args"])
         else:
-            shown["intent"] = redact_for_display(shown.get("intent"))
+            shown["intent"], failed = _redact_for_display_checked(
+                shown.get("intent")
+            )
+            key_failed = key_failed or failed
     if "error" in shown:
-        shown["error"] = redact_for_display(shown.get("error"))
+        shown["error"], failed = _redact_for_display_checked(shown.get("error"))
+        key_failed = key_failed or failed
     plan = shown.get("plan")
     if isinstance(plan, str):
         # `list_runs` returns the run row as stored, so its `plan` is still the
         # JSON text; a dict-only branch let the list endpoint through.
-        shown["plan"] = redact_for_display(plan)
+        shown["plan"], failed = _redact_for_display_checked(plan)
+        key_failed = key_failed or failed
     elif isinstance(plan, dict) and isinstance(plan.get("steps"), list):
         steps = []
         for step in plan["steps"]:
             if isinstance(step, dict):
-                step = dict(step, args=redact_for_display(step.get("args") or {}))
+                args, failed = _redact_for_display_checked(step.get("args") or {})
+                key_failed = key_failed or failed
+                step = dict(step, args=args)
             steps.append(step)
         shown["plan"] = dict(plan, steps=steps)
     events = shown.get("steps")
     if isinstance(events, list):
-        shown["steps"] = [
-            dict(event, payload=redact_for_display(event.get("payload")))
-            if isinstance(event, dict)
-            else event
-            for event in events
-        ]
+        payload_events = []
+        for event in events:
+            if isinstance(event, dict):
+                payload, failed = _redact_for_display_checked(event.get("payload"))
+                key_failed = key_failed or failed
+                event = dict(event, payload=payload)
+            payload_events.append(event)
+        shown["steps"] = payload_events
     approvals = shown.get("approvals")
     if isinstance(approvals, list):
         # `diff_json` is the exact plan text the approval is bound to; a
         # reader gets the same masked view as the plan it mirrors.
-        shown["approvals"] = [
-            dict(item, diff_json=_redact_diff_json(item.get("diff_json")))
-            if isinstance(item, dict)
-            else item
-            for item in approvals
-        ]
+        shown_approvals = []
+        for item in approvals:
+            if isinstance(item, dict):
+                diff, failed = _redact_diff_json_checked(item.get("diff_json"))
+                key_failed = key_failed or failed
+                item = dict(item, diff_json=diff)
+            shown_approvals.append(item)
+        shown["approvals"] = shown_approvals
     findings, failed = _display_findings(run)
-    if findings or failed:
+    if findings or failed or key_failed:
         shown["redacted"] = True
         shown["findings"] = findings
         shown["dlp"] = {"count": len(findings), "findings": findings}
-        if failed:
+        if failed or key_failed:
             shown["dlp"]["error"] = "preview redaction failed; a field was hidden"
     return shown
 

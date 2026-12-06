@@ -335,6 +335,41 @@ class ApprovalRedaction(UiV2Test):
         self.assertIn("data-dlp-findings", body)
         self.assertIn("aws_access_key", body)
 
+    def test_approvals_page_fails_closed_when_a_mapping_key_cannot_be_scanned(self):
+        # Reviewer 1 at 830d87a7, measured on this page: `data-diff` printed an
+        # unscannable key verbatim right beside `data-dlp-findings`. The page
+        # shares `display_run`, so the key branch must fail closed here too.
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {secret: "v"},
+            },
+        )
+        self.conn.commit()
+        real_scan = runtime.dlp.scan
+
+        def flaky(text):
+            if text == secret:
+                raise RuntimeError("boom")
+            return real_scan(text)
+
+        with mock.patch("daythread.runtime.dlp.scan", side_effect=flaky):
+            status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run="{}"'.format(run["id"]), body)
+        self.assertNotIn(secret, body)
+        self.assertIn("[REDACTED]", body)
+        # The page still names the rule that fired, and says the preview is
+        # incomplete rather than presenting it as a clean view.
+        self.assertIn("data-dlp-findings", body)
+        self.assertIn("aws_access_key", body)
+        self.assertIn("preview redacted after a redactor error", body)
+
     def test_approvals_page_redacts_a_key_named_secret_in_the_intent(self):
         # Reviewer 1 at 280591f: the page took runs from `runtime.get_run`
         # and rendered the stored auto intent, which only had DLP applied.

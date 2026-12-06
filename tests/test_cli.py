@@ -487,9 +487,13 @@ class CliPreviewRedactionTest(unittest.TestCase):
         self.assertNotIn(self.SECRET, out)
         shown = json.loads(out)
         # Fail-closed means the field is hidden, not that the run loses its
-        # shape: the merged #374 path masks each value and marks the preview.
+        # shape: a scan fault makes every key unjudgeable, so each key is
+        # masked with its value (#375 B3) and the entry count is kept.
+        args = shown["plan"]["steps"][0]["args"]
+        self.assertEqual(len(args), 3)
+        self.assertEqual(set(args.values()), {"[REDACTED]"})
         self.assertEqual(
-            shown["plan"]["steps"][0]["args"]["body"], "[REDACTED]"
+            sorted(args), ["[REDACTED]", "[REDACTED]#2", "[REDACTED]#3"]
         )
         self.assertTrue(shown["redacted"])
         self.assertEqual(
