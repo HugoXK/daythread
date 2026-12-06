@@ -78,6 +78,10 @@ class ToolResult:
     irreversible: bool = False
     no_op: bool = False
     data: Dict[str, Any] = field(default_factory=dict)
+    # Recipe a failed run applies to this step (#59).  The undo recipe remains
+    # the user-initiated rollback; a tool that needs a different recovery
+    # action (or none) says so here.
+    compensate: Optional[Dict[str, Any]] = None
 
 
 @dataclass

@@ -198,16 +198,16 @@ class FreezeTest(ControlsCase):
         self.assertEqual(code, 0)
         self.assertIn("cleared external", out)
 
-    def test_a_missing_freezes_table_on_a_v31_store_refuses(self):
+    def test_a_missing_freezes_table_on_a_v32_store_refuses(self):
         from daythread import migrations
 
-        self.assertEqual(migrations.current_version(self.conn), 31)
+        self.assertEqual(migrations.current_version(self.conn), 32)
         self.conn.execute("DROP TABLE freezes")
         with self.assertRaises(PolicyDeniedError) as caught:
             controls.refuse_if_frozen(self.conn, "external", "message.send")
         self.assertIn("controls unreadable", str(caught.exception))
         # The public predicates fail closed too; none of them may spell a
-        # corrupt v31 store as "not frozen".
+        # corrupt the current store as "not frozen".
         self.assertTrue(controls.frozen(self.conn))
         self.assertIn("controls unreadable", controls.gate_denial(self.conn) or "")
 

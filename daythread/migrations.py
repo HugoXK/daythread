@@ -2001,6 +2001,58 @@ def _migrate_v31(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v32(conn: sqlite3.Connection) -> None:
+    # Saga compensation (#59).  The ledger stays the source of truth for what
+    # was compensated; ``compensations`` is the index a resume reads so it does
+    # not scan the whole chain, and ``runs.on_failure``/``runs.irreversible``
+    # make the failure policy an inspected property of the run.
+    _add_column(conn, "runs", "on_failure", "TEXT")
+    _add_column(conn, "runs", "irreversible", "INTEGER NOT NULL DEFAULT 0")
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS compensations (
+            id          TEXT PRIMARY KEY,
+            run_id      TEXT NOT NULL,
+            step_id     TEXT NOT NULL,
+            status      TEXT NOT NULL,
+            recipe_hash TEXT NOT NULL,
+            result      TEXT,
+            created_at  TEXT NOT NULL,
+            updated_at  TEXT NOT NULL,
+            UNIQUE(run_id, step_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_compensations_run
+            ON compensations(run_id, status);
+        """,
+    )
+    # Backfill: a run that already recorded an irreversible step can never be
+    # compensated, so its policy becomes the stop it would have been proposed
+    # with.  The ledger is read, not rewritten.
+    rows = conn.execute("SELECT id FROM runs WHERE on_failure IS NULL").fetchall()
+    for row in rows:
+        steps = conn.execute(
+            "SELECT payload FROM run_steps WHERE run_id = ?"
+            " AND kind IN ('executed', 'step.succeeded')",
+            (row["id"],),
+        ).fetchall()
+        irreversible = False
+        for step in steps:
+            try:
+                payload = json.loads(step["payload"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get("irreversible"):
+                irreversible = True
+                break
+        if irreversible:
+            conn.execute(
+                "UPDATE runs SET irreversible = 1, on_failure = 'stop', updated_at = ?"
+                " WHERE id = ? AND on_failure IS NULL",
+                (_utc_now(), row["id"]),
+            )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2042,6 +2094,16 @@ MIGRATIONS: Tuple[Migration, ...] = (
     Migration(29, "entity merge move log and split records", _migrate_v29),
     Migration(30, "approval records with diff binding", _migrate_v30),
     Migration(31, "feature flags and the kill switch", _migrate_v31),
+    # v32 adds columns and a table, but the schema-version bump makes the store
+    # unreadable to a v31 binary (MigrationDriftError), so reverting the code is
+    # only safe on a restored copy: destructive marks it for a pre-migration
+    # snapshot (#380).
+    Migration(
+        32,
+        "saga compensation state and index",
+        _migrate_v32,
+        destructive=True,
+    ),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

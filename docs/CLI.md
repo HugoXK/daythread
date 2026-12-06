@@ -464,13 +464,15 @@ re-import < 2s, and zero duplicate facts.
 
 ```bash
 dt plan "<intent>" [--execute] [--file plan.json] [--taint untrusted]
+                  [--on-failure compensate|stop] [--allow-irreversible]
 dt act <tool> --arg k=v [--taint untrusted]
 dt runs [--stale] | show <id> | ledger <id> --verify
 dt run show <id>              # lease owner, expiry and fencing token
 dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
-dt approve <id> | reject <id> | undo <id> | resume <id> | cancel <id>
+dt approve <id> | reject <id> | undo <id> | compensate <id> [--allow-external] [--allow-recipe]
+dt resume <id> | cancel <id>
 dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
 ```
 
@@ -706,6 +708,93 @@ call took effect, and start a new run instead of retrying in place.
 executed (its idempotency state is `started` or `failed`). Verify the external
 side effect first, inspect `dt show <id>` / `dt ledger <id> --verify`, and start
 a new run if a retry is needed; the failed run stays as an audit record.
+
+### Saga compensation (partial failures)
+
+`undo` rolls back a run that finished; compensation rolls back a run that
+failed halfway, so a three-step plan that dies at step 3 does not leave steps 1
+and 2 applied. The failure policy is resolved when the plan is proposed and
+stored on the run:
+
+- `on_failure=compensate` (the default when every step can be undone): on
+  failure the succeeded steps are compensated in reverse completion order.
+- `on_failure=stop` (the default when the plan contains an irreversible step,
+  declared on the step with `"irreversible": true` or by the tool registry):
+  the failed run is left for a human.
+
+An irreversible plan cannot opt into `compensate` by accident: `dt plan` with
+`--on-failure compensate` exits non-zero unless `--allow-irreversible` is also
+passed, and the opt-in is recorded on the run. A step declares its own recovery
+recipe with `"compensate": {"kind": ...}`; otherwise the recorded `undo` recipe
+is used, and a read-only step needs no compensation. The compensated steps are
+written to the ledger as `compensation.started` / `compensation.succeeded` and
+indexed in the `compensations` table (migration v32); the run closes as
+`compensated`.
+
+Every step's `compensate` recipe and `irreversible` marker are shown where the
+decision is made: the approval diff (`/ui/approvals`), the `dt plan` preview and
+`dt show`. A step is irreversible when it says so or when its tool is
+(`message.send`, `mcp.call`, `shell.run`), and each of those surfaces resolves
+the marker through the tool registry rather than the stored flag. The approval
+diff also prints `on_failure=` beside the recipe, so an approver is told whether
+it fires by itself. A recipe is an action of its own, so the policy and taint
+gate decide it too, and a recipe that targets a file, row or fact the step did
+not produce - or rewrites the step's own file with different `previous`
+content, or a row with different `fields` - is refused by the automatic path
+(`compensation.denied`, reason `outside_step`). The gate normalises both
+spellings the way POSIX resolves them and the write runs on that same canonical
+value, so a recipe's `./notes//one.md` is the handler's `notes/one.md`; a
+backslash, or a leading or trailing space, is part of the file name, so such a
+recipe names a different file and is refused. `dt compensate <id>
+--allow-recipe` approves a foreign recipe and the ledger records
+`compensation.approved` with the actor only after the policy gate admits it; a
+policy `deny` stays refused even with the flag.
+
+Safe mode and the freeze are checked before any reverse write, in compensation
+and in `dt undo`, and `--allow-recipe` does not override them: the run closes
+`compensation_failed` with a `compensation.denied` reason of `controls` and is
+retryable once the switch is released.
+
+Migration v32 bumps the schema version, so reverting the code alone cannot open
+a v32 store with an older binary. v32 is marked destructive: migrating a
+pre-v32 store writes a pre-migration snapshot under `backups/`, and the revert
+path is to restore that snapshot first.
+
+```bash
+dt compensate <id>                     # manual compensation, e.g. after a stop
+dt compensate <id> --allow-external    # approve an external compensation
+dt compensate <id> --allow-recipe      # approve a recipe the gate refused
+```
+
+`dt compensate` works on a `failed`, `compensated` or `compensation_failed` run
+and resumes where a previous attempt stopped: a step with a terminal
+compensation record is not applied twice, and `compensation.started` without a
+terminal row is retried, so recipes must be idempotent (file restores and local
+row deletes are). Five outcomes need a human and close the run as
+`compensation_failed`:
+
+- a succeeded step with no `compensate` and no `undo` recipe is recorded as
+  `compensation.not_compensable` and nothing is compensated;
+- a compensation that raises stops at that step (`compensation.failed`,
+  `dt show <id>` names it); earlier steps stay applied and are not compensated
+  blindly;
+- an external recipe (`connector.*`, `mcp.*`) is refused as
+  `compensation.denied` by the automatic path, because the compensation is
+  itself an external action. Run `dt compensate <id> --allow-external` to
+  approve it; the ledger records `compensation.approved` with the actor.
+- a local recipe the gate refuses - a policy `ask`, an untrusted run, or a
+  target the step did not produce - is `compensation.denied` with that reason
+  (`policy_asks`, `untrusted_run`, `outside_step`). `--allow-recipe` is the
+  consent and is recorded the same way; `policy_denied` is not overridable.
+- safe mode or a freeze is active: the reverse writes are refused with
+  `compensation.denied` reason `controls`, nothing is compensated, and the run
+  can be retried with `dt compensate <id>` once the switch is released.
+
+A step that is irreversible (`message.send`, `mcp.call`, `shell.run`, a
+connector action without a recipe) is skipped with `compensation.skipped`
+reason `irreversible`: its effect stands, and `run.compensated` lists it in
+`skipped` so the result does not pretend otherwise. A run that failed before
+any step ran keeps its `failed` state - it has nothing to roll back.
 
 ## Budgets and the cost ledger
 
