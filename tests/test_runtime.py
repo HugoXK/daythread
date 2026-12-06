@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -750,6 +751,77 @@ class OutboundAndDlpGateTest(unittest.TestCase):
         self.assertNotIn(self.SECRET, printed)
         self.assertIn("[REDACTED:aws_access_key]", printed)
         self.assertEqual(runtime.get_run(self.conn, run["id"])["state"], "completed")
+
+    def test_display_run_redacts_preview_but_keeps_stored_and_executed_payload(self):
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "note.md", "content": "token {}".format(self.SECRET)},
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        stored = runtime.get_run(self.conn, run["id"])
+        self.assertIn(
+            self.SECRET, stored["plan"]["steps"][0]["args"]["content"]
+        )
+
+        preview = runtime.display_run(stored)
+        self.assertNotIn(self.SECRET, json.dumps(preview))
+        self.assertIn("[REDACTED:aws_access_key]", json.dumps(preview["plan"]))
+        self.assertIn(
+            "aws_access_key", [item["kind"] for item in preview["findings"]]
+        )
+        self.assertTrue(preview["redacted"])
+        self.assertEqual(preview["dlp"]["count"], len(preview["findings"]))
+        # The preview helper is display-only.
+        self.assertIn(
+            self.SECRET, stored["plan"]["steps"][0]["args"]["content"]
+        )
+
+        runtime.approve(self.conn, self.home, run["id"])
+        note = self.home / "notes" / "note.md"
+        self.assertEqual(
+            note.read_text(encoding="utf-8"), "token {}".format(self.SECRET)
+        )
+
+    def test_display_run_leaves_a_clean_plan_byte_identical(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "note.md", "content": "hello"},
+        )
+        stored = runtime.get_run(self.conn, run["id"])
+        preview = runtime.display_run(stored)
+        self.assertEqual(preview["plan"], stored["plan"])
+        self.assertEqual(preview["args"], stored["args"])
+        self.assertNotIn("redacted", preview)
+        self.assertNotIn("findings", preview)
+        self.assertNotIn("dlp", preview)
+
+    def test_display_run_scanner_failure_fails_closed(self):
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "note.md", "content": "token {}".format(self.SECRET)},
+        )
+        stored = runtime.get_run(self.conn, run["id"])
+        with mock.patch(
+            "daythread.runtime.dlp.scan", side_effect=RuntimeError("boom")
+        ):
+            preview = runtime.display_run(stored)
+        self.assertNotIn(self.SECRET, json.dumps(preview))
+        step = preview["plan"]["steps"][0]
+        self.assertEqual(step["args"]["content"], "[REDACTED]")
+        self.assertTrue(preview["redacted"])
+        self.assertEqual(preview["findings"], [])
+        self.assertEqual(
+            preview["dlp"]["error"],
+            "preview redaction failed; a field was hidden",
+        )
 
     def test_multi_step_plan_preview_redacts_the_steps_payload(self):
         set_setting(self.conn, "dlp.mode", "ask")

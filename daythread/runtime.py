@@ -1110,11 +1110,70 @@ def _redact_diff_json(value: Any) -> Any:
     return canonical(redact_for_display(parsed))
 
 
+def _display_findings(run: Dict[str, Any]) -> "tuple[List[Dict[str, Any]], bool]":
+    """The DLP findings a display copy masks, deduped and text-free.
+
+    `display_run` hides a secret; an approver also needs to know which rule hid
+    it. A finding carries kind, severity, detector, span and a truncated digest
+    and never the match, so attaching the list to the display copy cannot echo
+    the secret. Findings for the PII the reader is meant to see (email, phone)
+    are left out: the marker must name only what it masked.
+    """
+    values: List[Any] = [run.get("plan"), run.get("args"), run.get("intent")]
+    events = run.get("steps")
+    if isinstance(events, list):
+        values.extend(
+            item.get("payload") for item in events if isinstance(item, dict)
+        )
+    approvals = run.get("approvals")
+    if isinstance(approvals, list):
+        values.extend(
+            item.get("diff_json") for item in approvals if isinstance(item, dict)
+        )
+    found: List[Dict[str, Any]] = []
+    failed = False
+    for value in values:
+        if value is None:
+            continue
+        try:
+            scan = dlp.scan(value if isinstance(value, str) else canonical(value))
+        except Exception:
+            failed = True
+            continue
+        found.extend(
+            finding
+            for finding in scan["findings"]
+            if finding.get("kind") not in _DISPLAY_VISIBLE_PII
+        )
+    unique: List[Dict[str, Any]] = []
+    seen = set()
+    for finding in found:
+        # `plan` and `args` carry the same step arguments, so one match is
+        # scanned more than once; keep the first (real) span per rule.
+        key = (
+            finding.get("kind"),
+            finding.get("severity"),
+            finding.get("detector"),
+            finding.get("sha256"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(finding)
+    return unique, failed
+
+
 def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
     """The read-only shape of a run: plan, args and ledger payloads redacted.
 
     `get_run` intentionally stays raw because execution reads it; every
     surface that shows a run to an approver or a reader goes through here.
+
+    A copy that had to mask something also carries `redacted`, the deduped
+    `findings` that fired, and a matching `dlp` object, so the UI and the CLI
+    can say which rule hid a value without printing the value. A clean run
+    gains none of those keys. If the scanner faults on a field, the field is
+    hidden anyway and `dlp.error` records that the marker is incomplete.
     """
     shown = dict(run)
     raw_args = shown.get("args")
@@ -1162,6 +1221,13 @@ def display_run(run: Dict[str, Any]) -> Dict[str, Any]:
             else item
             for item in approvals
         ]
+    findings, failed = _display_findings(run)
+    if findings or failed:
+        shown["redacted"] = True
+        shown["findings"] = findings
+        shown["dlp"] = {"count": len(findings), "findings": findings}
+        if failed:
+            shown["dlp"]["error"] = "preview redaction failed; a field was hidden"
     return shown
 
 

@@ -964,9 +964,31 @@ def approvals_page(
     rows = []
     for position, run in enumerate(runs):
         diff = "\n".join(approval_diff(run))
+        findings = run.get("findings") or []
+        dlp_info = run.get("dlp") or {}
+        finding_note = ""
+        if findings or dlp_info.get("error"):
+            # Say which rule hid a value, never the value: an approver needs to
+            # know the preview was masked, and by what.
+            kinds = ", ".join(
+                sorted({str(finding.get("kind") or "finding") for finding in findings})
+            ) or "none"
+            finding_note = (
+                '<p class="muted" data-dlp-findings="{payload}">DLP findings: {kinds}'
+                "{error}</p>"
+            ).format(
+                payload=esc(json.dumps(findings, ensure_ascii=False, sort_keys=True)),
+                kinds=esc(kinds),
+                error=esc(
+                    " (preview redacted after a redactor error)"
+                    if dlp_info.get("error")
+                    else ""
+                ),
+            )
         rows.append(
             '<li class="row{selected}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
             '<p class="muted">{risk} · {created}</p><h3>{intent}</h3>'
+            "{finding_note}"
             '<pre class="diff" data-diff>{diff}</pre>'
             '<form method="post" action="/ui/approvals/{run_id}">'
             '<input type="hidden" name="csrf" value="{csrf}">'
@@ -980,6 +1002,7 @@ def approvals_page(
                 risk=esc(run.get("risk", "risk")),
                 created=esc(run.get("created_at", "")),
                 intent=esc(run.get("intent", run.get("tool", "run"))),
+                finding_note=finding_note,
                 diff=esc(diff),
                 csrf=esc(csrf),
             )

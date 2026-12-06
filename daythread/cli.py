@@ -4256,6 +4256,13 @@ def _print_run(
         )
     )
     print("  intent: {}".format(run["intent"]))
+    if run.get("findings"):
+        kinds = ", ".join(
+            sorted({str(finding.get("kind") or "finding") for finding in run["findings"]})
+        )
+        print("  dlp:    {} finding(s): {}".format(len(run["findings"]), kinds))
+    if (run.get("dlp") or {}).get("error"):
+        print("  dlp:    redactor error; a field was hidden")
     print(
         "  lease:  owner={} until={} fencing_token={}".format(
             run.get("lease_owner") or "-",
