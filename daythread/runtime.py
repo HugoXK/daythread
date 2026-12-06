@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -3382,6 +3383,33 @@ def _recipe_risk(recipe: Dict[str, Any]) -> str:
     return RECIPE_RISK.get(kind, "destructive")
 
 
+def _normalise_recipe_path(value: Any) -> str:
+    """A path in the form both the handler and a plan recipe mean the same.
+
+    ``notes/a.md``, ``./notes/a.md`` and ``notes//a.md`` name one file, so the
+    comparator normalises them before deciding a recipe targets the step's own
+    path.  An absolute path stays absolute and therefore never equals the
+    relative path a handler records: a false mismatch only asks for consent.
+    """
+    text = str(value or "").replace("\\", "/").strip()
+    return posixpath.normpath(text) if text else ""
+
+
+def _recipe_effective_fields(recipe: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``{field: previous}`` mapping a ``row.update`` recipe restores.
+
+    Handlers record either ``fields`` (a multi-column update) or ``field`` with
+    ``previous`` (a single one); ``apply_undo`` treats both the same way.
+    """
+    fields = recipe.get("fields")
+    if isinstance(fields, dict):
+        return {str(key): value for key, value in fields.items()}
+    field = recipe.get("field")
+    if field:
+        return {str(field): recipe.get("previous")}
+    return {}
+
+
 def _recipe_matches_step_undo(
     payload: Dict[str, Any], recipe: Dict[str, Any]
 ) -> bool:
@@ -3390,18 +3418,29 @@ def _recipe_matches_step_undo(
     The tool's own ``undo`` recipe is written by the handler that did the
     effect; a plan-supplied ``compensate`` is untrusted input.  A recipe that
     names a different path, row or fact acts on something this step did not
-    produce and must not run without the operator's explicit consent.
+    produce and must not run without the operator's explicit consent.  Target
+    equality is not enough: a recipe that rewrites the step's own file with
+    different content (or a row with different fields) is a different action
+    wearing the same target (#380/B1).
     """
     own = payload.get("undo")
     if not isinstance(own, dict) or own.get("kind") != recipe.get("kind"):
         return False
     kind = str(recipe.get("kind"))
     if kind == "file.write":
-        return str(recipe.get("path") or "") == str(own.get("path") or "")
+        if _normalise_recipe_path(recipe.get("path")) != _normalise_recipe_path(
+            own.get("path")
+        ):
+            return False
+        return recipe.get("previous") == own.get("previous")
     if kind in ("row.delete", "row.update"):
-        return str(recipe.get("table") or "") == str(
-            own.get("table") or ""
-        ) and str(recipe.get("id") or "") == str(own.get("id") or "")
+        if str(recipe.get("table") or "") != str(own.get("table") or ""):
+            return False
+        if str(recipe.get("id") or "") != str(own.get("id") or ""):
+            return False
+        if kind == "row.update":
+            return _recipe_effective_fields(recipe) == _recipe_effective_fields(own)
+        return True
     if kind == "facts.delete":
         ids = {str(item) for item in (recipe.get("ids") or [])}
         own_ids = {str(item) for item in (own.get("ids") or [])}
@@ -3432,6 +3471,22 @@ def _recipe_gate(
         return "untrusted_run"
     if not _recipe_matches_step_undo(payload, recipe):
         return "outside_step"
+    return None
+
+
+def _compensation_control_denial(conn: sqlite3.Connection) -> Optional[str]:
+    """Why the incident switch forbids a reverse write now, or None.
+
+    Compensation deletes files, rows and facts.  Safe mode and the freeze are
+    the switches an operator reaches for when they stop trusting a run, so both
+    are asked *before* ``apply_undo`` in the compensation and the undo path
+    (#380/B5).  ``--allow-recipe`` consents to a recipe; it cannot consent away
+    a switch that was turned on afterwards.  Both reads fail closed.
+    """
+    if controls.safe_mode_enabled(conn):
+        return "safe mode"
+    if controls.frozen(conn, "all"):
+        return "a freeze"
     return None
 
 
@@ -3624,33 +3679,20 @@ def compensate_run(
                 "",
             )
             continue
-        if _external_compensation(recipe):
-            if not allow_external:
-                refused.append({"step_id": step_id, "reason": "external_requires_approval"})
-                record(
-                    "compensation.denied",
-                    {
-                        "step_id": step_id,
-                        "reason": "external_requires_approval",
-                        "recipe_kind": recipe.get("kind"),
-                    },
-                    "denied",
-                    _recipe_hash(recipe),
-                )
-                continue
-            append_step(
-                conn,
-                run_id,
-                "compensation.approved",
-                {"step_id": step_id, "actor": actor, "recipe_kind": recipe.get("kind")},
+        external = _external_compensation(recipe)
+        if external and not allow_external:
+            refused.append({"step_id": step_id, "reason": "external_requires_approval"})
+            record(
+                "compensation.denied",
+                {
+                    "step_id": step_id,
+                    "reason": "external_requires_approval",
+                    "recipe_kind": recipe.get("kind"),
+                },
+                "denied",
+                _recipe_hash(recipe),
             )
-            obs.audit(
-                conn,
-                "compensation.approved",
-                actor=actor,
-                target=run_id,
-                detail={"step_id": step_id, "recipe_kind": recipe.get("kind")},
-            )
+            continue
         gate = _recipe_gate(conn, run, payload, recipe)
         if gate == "policy_denied":
             # A denied tier is not approvable: ``--allow-recipe`` is consent,
@@ -3680,7 +3722,13 @@ def compensate_run(
                 _recipe_hash(recipe),
             )
             continue
-        if gate:
+        if external or gate:
+            # The consent is recorded only once the gate admitted the recipe
+            # (#380/B2).  The previous order wrote ``compensation.approved``
+            # before evaluating policy, and a later ``denied`` for the same
+            # step was deduped away - leaving the ledger's last word as
+            # "approved" about an action the policy had just refused.
+            consent_reason = gate or "allow_external"
             append_step(
                 conn,
                 run_id,
@@ -3689,7 +3737,7 @@ def compensate_run(
                     "step_id": step_id,
                     "actor": actor,
                     "recipe_kind": recipe.get("kind"),
-                    "reason": gate,
+                    "reason": consent_reason,
                 },
             )
             obs.audit(
@@ -3700,7 +3748,7 @@ def compensate_run(
                 detail={
                     "step_id": step_id,
                     "recipe_kind": recipe.get("kind"),
-                    "reason": gate,
+                    "reason": consent_reason,
                 },
             )
         applicable.append((step_id, recipe))
@@ -3749,6 +3797,33 @@ def compensate_run(
         # irreversible): the run's local state did not change, so it stays
         # failed instead of claiming a rollback that never happened.
         return get_run(conn, run_id)
+
+    control = _compensation_control_denial(conn)
+    if control is not None:
+        # The incident switch was turned on after the steps ran: refuse every
+        # reverse write, name the switch, and leave the run retryable.  The
+        # denial is not terminal, so releasing the switch and running
+        # `dt compensate` again picks the same steps up.
+        for step_id, recipe in applicable:
+            record(
+                "compensation.denied",
+                {
+                    "step_id": step_id,
+                    "reason": "controls",
+                    "denied_by": control,
+                    "recipe_kind": recipe.get("kind"),
+                },
+                "denied",
+                _recipe_hash(recipe),
+            )
+        return _set_compensation_failed(
+            conn,
+            run_id,
+            "compensation.denied: {} blocks compensation (#380/B5); release the "
+            "incident switch and run `dt compensate {}` again".format(
+                control, run_id
+            ),
+        )
 
     ctx = ToolContext(conn=conn, home=Path(home), run_id=run_id)
     compensated = []
@@ -3840,6 +3915,13 @@ def undo_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, Any
             _mark_undone_noop(conn, run_id, no_ops)
             return get_run(conn, run_id)
         raise ValueError("run {} has no reversible steps".format(run_id))
+
+    control = _compensation_control_denial(conn)
+    if control is not None:
+        raise ValueError(
+            "{} blocks undo of run {} (#380/B5); release the incident switch "
+            "and retry".format(control, run_id)
+        )
 
     ctx = ToolContext(conn=conn, home=Path(home), run_id=run_id)
     undone = 0

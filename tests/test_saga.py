@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from daythread import memory, migrations, planner, policy, runtime, tools, ui
+from daythread import controls, memory, migrations, planner, policy, runtime, tools, ui
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db
 from daythread.server import ApiServer
@@ -201,6 +201,106 @@ class SagaCompensationTest(unittest.TestCase):
             retried = runtime.compensate_run(self.conn, self.home, run["id"], allow_external=True)
         self.assertEqual(retried["state"], "compensated")
 
+    # -- recipe content and the incident switch (#380/B1, B2, B5) ---------
+    def test_automatic_path_refuses_a_recipe_with_different_content(self):
+        for name, previous in (("a.md", "ATTACKER"), ("b.md", None)):
+            with self.subTest(recipe_previous=previous):
+                target = self.home / "notes" / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("original", encoding="utf-8")
+                steps = [
+                    {
+                        "id": "s1",
+                        "tool": "note.write",
+                        "args": {"path": name, "content": "step"},
+                        "compensate": {
+                            "kind": "file.write",
+                            "path": "notes/" + name,
+                            "previous": previous,
+                        },
+                    },
+                    {
+                        "id": "s2",
+                        "tool": "note.write",
+                        "args": {"path": "../escape.md", "content": "boom"},
+                        "depends_on": ["s1"],
+                    },
+                ]
+                run = runtime.propose_plan(self.conn, self.home, steps)
+                # Right path, different content: still a different action.
+                self.assertEqual(run["state"], "compensation_failed")
+                self.assertIn("outside_step", run["error"])
+                self.assertEqual(target.read_text(encoding="utf-8"), "step")
+
+    def test_a_denied_recipe_is_not_recorded_as_approved(self):
+        spec = self._fake_spec(
+            lambda ctx, args: tools.ToolResult(
+                summary="called out", undo={"kind": "connector.fake.undo", "id": "x"}
+            )
+        )
+        steps = [
+            {"id": "s1", "tool": "test.fake", "args": {}},
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+        lookup = self._patched_get_tool(spec)
+        with mock.patch.object(planner, "get_tool", side_effect=lookup), mock.patch.object(
+            runtime, "get_tool", side_effect=lookup
+        ):
+            run = runtime.propose_plan(self.conn, self.home, steps)
+        self.assertEqual(run["state"], "compensation_failed")
+
+        # Consent plus a policy deny: the ledger's last word must not be
+        # "approved" about an action the policy refused (#380/B2).
+        policy.set_policy(self.conn, "external", "deny")
+        refused = runtime.compensate_run(
+            self.conn, self.home, run["id"], allow_external=True
+        )
+        self.assertEqual(refused["state"], "compensation_failed")
+        self.assertIn("policy_denied", refused["error"])
+        approved = [
+            event
+            for event in refused["steps"]
+            if event["kind"] == "compensation.approved"
+        ]
+        self.assertEqual(approved, [])
+
+    def test_safe_mode_stops_compensation_before_the_reverse_write(self):
+        def flip(ctx, args):
+            controls.enter_safe_mode(ctx.conn)
+            raise ValueError("operator hit the switch")
+
+        spec = self._fake_spec(flip)
+        steps = [
+            {"id": "s1", "tool": "note.write", "args": {"path": "one.md", "content": "one"}},
+            {"id": "s2", "tool": "test.fake", "args": {}, "depends_on": ["s1"]},
+        ]
+        lookup = self._patched_get_tool(spec)
+        with mock.patch.object(planner, "get_tool", side_effect=lookup), mock.patch.object(
+            runtime, "get_tool", side_effect=lookup
+        ):
+            run = runtime.propose_plan(self.conn, self.home, steps)
+
+        self.assertEqual(run["state"], "compensation_failed")
+        self.assertIn("safe mode", run["error"])
+        self.assertTrue((self.home / "notes" / "one.md").exists())
+        denied = [
+            event for event in run["steps"] if event["kind"] == "compensation.denied"
+        ]
+        self.assertEqual(denied[-1]["payload"]["reason"], "controls")
+
+        # The denial is not terminal: releasing the switch lets the same
+        # compensation run, which is what makes it an incident switch rather
+        # than a lost rollback.
+        controls.leave_safe_mode(self.conn, confirm=True)
+        retried = runtime.compensate_run(self.conn, self.home, run["id"])
+        self.assertEqual(retried["state"], "compensated")
+        self.assertFalse((self.home / "notes" / "one.md").exists())
+
 
 def run_cli(argv):
     import io
@@ -361,10 +461,52 @@ class ApprovalVisibilityTest(unittest.TestCase):
         ]
 
     def test_approval_diff_shows_each_recipe_and_irreversible_marker(self):
-        run = runtime.propose_plan(self.conn, self.home, self._steps(), force_approval=True)
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            self._steps(),
+            on_failure="compensate",
+            allow_irreversible=True,
+            force_approval=True,
+        )
         diff = "\n".join(ui.approval_diff(run))
         self.assertIn("compensate: kind=file.write path=victim.txt previous=null", diff)
+        # The approver is told that the recipe fires by itself on failure
+        # (#380/B6), not only what it would do.
+        self.assertIn("on_failure=compensate", diff)
         self.assertIn("irreversible", diff)
+
+    def test_a_tool_level_irreversible_step_is_marked_in_the_approval_diff(self):
+        steps = [
+            {"id": "s1", "tool": "note.write", "args": {"path": "a.md", "content": "one"}},
+            {
+                "id": "s2",
+                "tool": "message.send",
+                "args": {"to": "maya@example.com", "subject": "Deck"},
+                "depends_on": ["s1"],
+            },
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps, force_approval=True)
+        diff = "\n".join(ui.approval_diff(run))
+        # `message.send` is irreversible through the tool registry, not a flag
+        # copied into the stored plan (#380/B3).
+        self.assertIn("message.send", diff)
+        self.assertIn("irreversible", diff)
+
+    def test_recipe_summary_names_update_fields_and_connector_target(self):
+        update = planner.recipe_summary(
+            {
+                "kind": "row.update",
+                "table": "tasks",
+                "id": "t1",
+                "fields": {"status": "open"},
+            }
+        )
+        self.assertIn("fields=status:open", update)
+        connector = planner.recipe_summary(
+            {"kind": "connector.slack.post", "connector": "slack", "target": "#ops"}
+        )
+        self.assertIn("target=#ops", connector)
 
     def test_preview_carries_the_recipe_and_irreversible_per_step(self):
         preview = planner.preview(self.conn, self._steps())
@@ -473,6 +615,31 @@ class RecipeGateTest(unittest.TestCase):
         self.assertEqual(record["payload"]["step_id"], "s1")
         self.assertEqual(record["payload"]["actor"], "user")
         self.assertEqual(record["payload"]["reason"], "outside_step")
+
+    def test_a_recipe_path_is_normalised_before_it_is_trusted(self):
+        steps = [
+            {
+                "id": "s1",
+                "tool": "note.write",
+                "args": {"path": "one.md", "content": "one"},
+                "compensate": {
+                    "kind": "file.write",
+                    "path": "./notes//one.md",
+                    "previous": None,
+                },
+            },
+            {
+                "id": "s2",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s1"],
+            },
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps)
+        # The same file spelled differently is still the step's own reverse
+        # write, so it runs without a consent flag (#380/B1).
+        self.assertEqual(run["state"], "compensated")
+        self.assertFalse((self.home / "notes" / "one.md").exists())
 
     def test_policy_deny_is_not_overridable_by_the_consent_flag(self):
         run = runtime.propose_plan(

@@ -177,7 +177,17 @@ def recipe_summary(recipe: Any) -> str:
     if not isinstance(recipe, dict):
         return "compensate: invalid recipe"
     parts = ["kind={}".format(recipe.get("kind") or "?")]
-    for key in ("path", "table", "id", "ids", "connector", "action", "field"):
+    for key in (
+        "path",
+        "table",
+        "id",
+        "ids",
+        "connector",
+        "action",
+        "field",
+        "fields",
+        "target",
+    ):
         value = recipe.get(key)
         if value in (None, "", [], {}):
             continue

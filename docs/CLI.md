@@ -712,12 +712,23 @@ indexed in the `compensations` table (migration v32); the run closes as
 
 Every step's `compensate` recipe and `irreversible` flag are shown where the
 decision is made: the approval diff (`/ui/approvals`), the `dt plan` preview and
-`dt show`. A recipe is an action of its own, so the policy and taint gate decide
-it too, and a recipe that targets a file, row or fact the step did not produce
-is refused by the automatic path (`compensation.denied`, reason `outside_step`).
-`dt compensate <id> --allow-recipe` approves it and the ledger records
-`compensation.approved` with the actor; a policy `deny` stays refused even with
-the flag.
+`dt show`. The approval diff also prints `on_failure=` beside the recipe, so an
+approver is told whether it fires by itself, and it marks steps whose tool is
+irreversible (`message.send`, `mcp.call`, `shell.run`). A recipe is an action
+of its own, so the policy and taint gate decide it too, and a recipe that
+targets a file, row or fact the step did not produce - or rewrites the step's
+own file with different `previous` content, or a row with different `fields` -
+is refused by the automatic path (`compensation.denied`, reason
+`outside_step`). Paths are normalised before that comparison, so `one.md` and
+`./notes//one.md` are the same target. `dt compensate <id> --allow-recipe`
+approves a foreign recipe and the ledger records `compensation.approved` with
+the actor only after the policy gate admits it; a policy `deny` stays refused
+even with the flag.
+
+Safe mode and the freeze are checked before any reverse write, in compensation
+and in `dt undo`, and `--allow-recipe` does not override them: the run closes
+`compensation_failed` with a `compensation.denied` reason of `controls` and is
+retryable once the switch is released.
 
 Migration v32 bumps the schema version, so reverting the code alone cannot open
 a v32 store with an older binary. v32 is marked destructive: migrating a
@@ -734,7 +745,7 @@ dt compensate <id> --allow-recipe      # approve a recipe the gate refused
 and resumes where a previous attempt stopped: a step with a terminal
 compensation record is not applied twice, and `compensation.started` without a
 terminal row is retried, so recipes must be idempotent (file restores and local
-row deletes are). Four outcomes need a human and close the run as
+row deletes are). Five outcomes need a human and close the run as
 `compensation_failed`:
 
 - a succeeded step with no `compensate` and no `undo` recipe is recorded as
@@ -750,6 +761,9 @@ row deletes are). Four outcomes need a human and close the run as
   target the step did not produce - is `compensation.denied` with that reason
   (`policy_asks`, `untrusted_run`, `outside_step`). `--allow-recipe` is the
   consent and is recorded the same way; `policy_denied` is not overridable.
+- safe mode or a freeze is active: the reverse writes are refused with
+  `compensation.denied` reason `controls`, nothing is compensated, and the run
+  can be retried with `dt compensate <id>` once the switch is released.
 
 A step that is irreversible (`message.send`, `mcp.call`, `shell.run`, a
 connector action without a recipe) is skipped with `compensation.skipped`

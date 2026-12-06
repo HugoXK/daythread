@@ -20,8 +20,16 @@
   its own action: it is shown in the approval diff, the `dt plan` preview and
   `dt show`, the policy/taint gate decides it, and a recipe that targets
   something the step did not produce needs `--allow-recipe` (recorded as
-  `compensation.approved`; a policy deny is not overridable). v32 is marked
-  destructive, so migrating a pre-v32 store writes a pre-migration snapshot:
+  `compensation.approved` only after the gate admits the recipe; a policy deny
+  is not overridable). A recipe matches the step's own `undo` on target *and*
+  content - normalised `path`, `previous` bytes, `fields` - so rewriting the
+  step's own file with different content is refused like a foreign target. The
+  approval diff prints `on_failure=` beside the recipe and marks tool-level
+  irreversible steps (`message.send`). Safe mode and the freeze stop
+  compensation and `dt undo` before the reverse write (`compensation.denied`,
+  reason `controls`; the run stays retryable once the switch is released). v32
+  is marked destructive, so migrating a pre-v32 store writes a pre-migration
+  snapshot:
   reverting the code alone cannot open the v32 store with an older binary, and
   the revert path is to restore that snapshot first. A plan that failed before
   any step ran keeps its `failed` state.
