@@ -1027,12 +1027,23 @@ def _mask_key_value(match: "re.Match[str]") -> str:
 
 def _redact_display_text(text: Optional[str]) -> Optional[str]:
     """Redact DLP findings and key-named values in a display string."""
+    return _redact_text_checked(text)[0]
+
+
+def _redact_text_checked(text: Optional[str]) -> "tuple[Optional[str], str]":
+    """Mask display text and report how it went: `ok`, `scan_failed` or `redact_failed`.
+
+    A mapping-key caller needs the distinction: a scan fault means the key
+    cannot be judged, and masking every key would break the object an approver
+    reads, while failing to redact a known secret is a reason to hide the key
+    as well.
+    """
     if not isinstance(text, str) or not text:
-        return text
+        return text, "ok"
     try:
         found = dlp.scan(text)
     except Exception:
-        return "[REDACTED]"
+        return "[REDACTED]", "scan_failed"
     findings = [
         finding
         for finding in found["findings"]
@@ -1042,9 +1053,50 @@ def _redact_display_text(text: Optional[str]) -> Optional[str]:
         try:
             text = dlp.redact(text, findings)
         except Exception:
-            return "[REDACTED]"
+            return "[REDACTED]", "redact_failed"
     text = _DISPLAY_JSON_PAIR.sub(_mask_json_pair, text)
-    return _DISPLAY_KEY_VALUE.sub(_mask_key_value, text)
+    return _DISPLAY_KEY_VALUE.sub(_mask_key_value, text), "ok"
+
+
+def _redact_mapping(items: "List[Any]") -> Dict[Any, Any]:
+    """Redact a mapping's keys and values, keeping the object valid.
+
+    A secret can be a key as well as a value (``{"AKIA…": "v"}``); masking only
+    values would print the raw key next to the finding that names it. Keys take
+    the same text path as values. Two different keys can mask to the same
+    marker, which would drop an entry from the object, so a repeated marker gets
+    a ``#2``/``#3`` suffix; a literal key that already spells the marker keeps
+    its name and a masked collision moves aside.
+
+    A scanner fault leaves the key alone: the value beside it is already hidden
+    and `dlp.error` records that the preview is incomplete, while masking every
+    key would turn the object into anonymous entries the approver cannot judge.
+    """
+    keyed = []
+    taken = set()
+    for key, item in items:
+        if isinstance(key, str):
+            shown, status = _redact_text_checked(key)
+            if status == "scan_failed":
+                shown = key
+        else:
+            shown = key
+        if shown == key:
+            taken.add(key)
+        keyed.append((key, shown, item))
+    result: Dict[Any, Any] = {}
+    for key, shown, item in keyed:
+        candidate = shown
+        if shown != key:
+            suffix = 1
+            while candidate in taken:
+                suffix += 1
+                candidate = "{}#{}".format(shown, suffix)
+            taken.add(candidate)
+        result[candidate] = (
+            "[redacted]" if _is_secret_key(key) else redact_for_display(item)
+        )
+    return result
 
 
 def redact_for_display(value: Any) -> Any:
@@ -1057,14 +1109,8 @@ def redact_for_display(value: Any) -> Any:
     hidden in a body string is caught as well as one under ``token``.
     """
     if isinstance(value, dict):
-        return {
-            key: (
-                "[redacted]"
-                if _is_secret_key(key)
-                else redact_for_display(item)
-            )
-            for key, item in value.items()
-        }
+        return _redact_mapping(list(value.items()))
+
     if isinstance(value, (list, tuple)):
         return [redact_for_display(item) for item in value]
     if isinstance(value, str):

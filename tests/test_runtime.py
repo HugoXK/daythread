@@ -785,6 +785,84 @@ class OutboundAndDlpGateTest(unittest.TestCase):
             note.read_text(encoding="utf-8"), "token {}".format(self.SECRET)
         )
 
+    def test_display_run_masks_a_secret_in_a_mapping_key(self):
+        # Reviewer 1 at 869eba5d: only values went through the redactor, so a
+        # crafted key printed in the preview right beside the finding that
+        # named it. Keys take the same text path and the object stays valid.
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {self.SECRET: "v"},
+            },
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        stored = runtime.get_run(self.conn, run["id"])
+        self.assertIn(self.SECRET, json.dumps(stored))
+
+        preview = runtime.display_run(stored)
+        self.assertNotIn(self.SECRET, json.dumps(preview))
+        self.assertEqual(
+            preview["plan"]["steps"][0]["args"]["body"],
+            {"[REDACTED:aws_access_key]": "v"},
+        )
+        self.assertIn(
+            "aws_access_key", [item["kind"] for item in preview["findings"]]
+        )
+        # The stored row execution reads keeps the raw key.
+        self.assertIn(self.SECRET, json.dumps(stored))
+
+    def test_display_run_keeps_mapping_keys_unique_after_masking(self):
+        other = "AKIAIOSFODNN7EXAMPL2"
+        shown = runtime.redact_for_display({self.SECRET: "a", other: "b"})
+        # Two different keys mask to one marker; both entries survive under
+        # unique keys instead of one silently replacing the other.
+        self.assertEqual(
+            sorted(shown),
+            ["[REDACTED:aws_access_key]", "[REDACTED:aws_access_key]#2"],
+        )
+        self.assertEqual(sorted(shown.values()), ["a", "b"])
+        literal = runtime.redact_for_display(
+            {"[REDACTED:aws_access_key]": "lit", self.SECRET: "sec"}
+        )
+        self.assertEqual(
+            literal,
+            {
+                "[REDACTED:aws_access_key]": "lit",
+                "[REDACTED:aws_access_key]#2": "sec",
+            },
+        )
+
+    def test_show_does_not_print_a_secret_mapping_key(self):
+        set_setting(self.conn, "dlp.mode", "ask")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {self.SECRET: "v"},
+            },
+        )
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.main(
+                [
+                    "--home", str(self.home),
+                    "--db", str(self.home / "db.sqlite"),
+                    "show", run["id"],
+                ]
+            )
+        self.assertEqual(code, 0)
+        printed = buffer.getvalue()
+        self.assertNotIn(self.SECRET, printed)
+        self.assertIn("[REDACTED:aws_access_key]", printed)
+
     def test_display_run_leaves_a_clean_plan_byte_identical(self):
         run = runtime.propose(
             self.conn,

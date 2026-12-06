@@ -316,6 +316,41 @@ class ServerTest(unittest.TestCase):
             conn.close()
         self.assertIn(secret, raw["plan"]["steps"][0]["args"]["body"])
 
+    def test_run_preview_masks_a_secret_mapping_key(self):
+        # Reviewer 1 at 869eba5d: the API shares `display_run`, and a secret
+        # used as a mapping key survived the value-only redactor.
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        status, created = self.request(
+            "POST",
+            "/v1/runs",
+            {
+                "steps": [
+                    {
+                        "id": "s1",
+                        "tool": "message.send",
+                        "args": {
+                            "to": "nobody@unknown.example",
+                            "subject": "Deck",
+                            "body": {secret: "v"},
+                        },
+                    }
+                ],
+                "force_approval": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertNotIn(secret, json.dumps(created))
+        status, shown = self.request("GET", "/v1/runs/{}".format(created["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret, json.dumps(shown))
+        self.assertEqual(
+            shown["plan"]["steps"][0]["args"]["body"],
+            {"[REDACTED:aws_access_key]": "v"},
+        )
+        self.assertIn(
+            "aws_access_key", [item["kind"] for item in shown["findings"]]
+        )
+
     def test_key_named_secret_in_the_approval_binding_is_redacted_on_read(self):
         # Reviewer repro at d1de25c: `diff_json` is a JSON string, so handing
         # it to the text redactor skipped the key-name rule and a credential

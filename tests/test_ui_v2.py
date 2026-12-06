@@ -312,6 +312,29 @@ class ApprovalRedaction(UiV2Test):
         self.assertIn("data-dlp-findings", body)
         self.assertIn("aws_access_key", body)
 
+    def test_approvals_page_redacts_a_secret_in_a_mapping_key(self):
+        # Reviewer 1 at 869eba5d: the page shares `display_run`, and only the
+        # values were redacted, so a crafted key rendered beside the finding.
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": {secret: "v"},
+            },
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/approvals")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run="{}"'.format(run["id"]), body)
+        self.assertNotIn(secret, body)
+        self.assertIn("[REDACTED:aws_access_key]", body)
+        self.assertIn("data-dlp-findings", body)
+        self.assertIn("aws_access_key", body)
+
     def test_approvals_page_redacts_a_key_named_secret_in_the_intent(self):
         # Reviewer 1 at 280591f: the page took runs from `runtime.get_run`
         # and rendered the stored auto intent, which only had DLP applied.

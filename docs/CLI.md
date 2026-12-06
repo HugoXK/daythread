@@ -481,6 +481,19 @@ on its own terms. A pre-v30 `approval` ledger step is backfilled as a
 itself is never rewritten. See
 [ERRORS.md](ERRORS.md#approval_stale).
 
+Every read surface prints a redacted preview: `dt show`/`dt run show`, the
+approvals page, `GET /v1/runs[/{id}]` and the MCP `daythread.approvals` /
+`daythread.today` rows are built from `runtime.display_run`, so neither a value
+nor a mapping **key** carries a secret to the reader. A masked key keeps the
+object valid; two keys that mask to the same marker get a `#2`/`#3` suffix
+instead of one replacing the other. A preview that hid something carries
+`findings` (kind, severity, detector, span and a truncated digest, never the
+match) and `dlp` (`count`, `findings`, and `error` when the scanner faulted and
+a field was hidden anyway). The CLI prints one `dlp: N finding(s): <kinds>`
+line, `--json` carries the same two keys, and the approvals page repeats the
+list in its `data-dlp-findings` attribute. The stored row keeps the raw payload:
+execution still reads it through `runtime.get_run`.
+
 `dt run show` adds the lease to the run view: `lease_owner`, `lease_until` and
 `fencing_token`. An isolated step that ran through a resolved sandbox plan adds
 one `sandbox:` line (backend, profile hash prefix, capability counts) under its
