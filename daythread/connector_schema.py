@@ -10,6 +10,7 @@ database: validation is a pure read of one file.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -303,13 +304,54 @@ def load_manifest(path: Path) -> Tuple[Dict[str, Any], str]:
             ),
             details={"limit": MAX_MANIFEST_BYTES, "size": info.st_size},
         )
+    # Read through the descriptor that was checked: lstat then read_bytes() can be
+    # raced by swapping a symlink in between, and the file must be the one that
+    # was measured.  O_NOFOLLOW refuses the swap itself; the inode comparison
+    # catches a replacement between the two calls.
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        data = target.read_bytes()
+        handle = os.open(str(target), flags)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValidationError(
+                "refusing a symlink as a connector manifest: {}".format(target),
+                details={"path": str(target)},
+            ) from None
         raise ValidationError(
             "connector manifest cannot be read: {} ({})".format(target, exc.strerror or exc),
             details={"path": str(target)},
         ) from None
+    try:
+        opened = os.fstat(handle)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise ValidationError(
+                "connector manifest changed while it was opened: {}".format(target),
+                details={"path": str(target)},
+            )
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValidationError(
+                "not a regular file: {}".format(target), details={"path": str(target)}
+            )
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(handle, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_MANIFEST_BYTES:
+                raise ManifestInvalid(
+                    "{}: expected at most {} bytes (limit {} bytes, got more)".format(
+                        target, MAX_MANIFEST_BYTES, MAX_MANIFEST_BYTES
+                    ),
+                    details={"limit": MAX_MANIFEST_BYTES},
+                )
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    finally:
+        os.close(handle)
     if data.startswith(b"\xef\xbb\xbf"):
         raise ManifestInvalid(
             "{}: line 1 column 1: expected UTF-8 without a byte-order mark".format(target)

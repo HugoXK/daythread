@@ -5,6 +5,7 @@ validator does not fully understand must never validate, and the command must
 execute nothing, write nothing and open no socket.
 """
 
+import errno
 import io
 import json
 import os
@@ -217,6 +218,24 @@ class FileShapeTest(_Rejects):
         message, _ = self.reject(b'{"id": "\xff\xfe"}')
         self.assertIn("expected UTF-8", message)
 
+    def test_the_reading_descriptor_is_refused_a_symlink_swap(self):
+        with mock.patch("os.open", side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links")):
+            with self.assertRaises(errors.ValidationError) as caught:
+                connector_schema.load_manifest(FIXTURES / "valid.json")
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_a_file_replaced_after_the_lstat_is_refused(self):
+        real_fstat = os.fstat
+
+        def swapped(handle):
+            info = real_fstat(handle)
+            return os.stat_result(tuple(info)[:2] + (info.st_ino + 1,) + tuple(info)[3:])
+
+        with mock.patch("os.fstat", side_effect=swapped):
+            with self.assertRaises(errors.ValidationError) as caught:
+                connector_schema.load_manifest(FIXTURES / "valid.json")
+        self.assertIn("changed while it was opened", str(caught.exception))
+
     def test_symlink_is_refused(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -237,7 +256,7 @@ class FileShapeTest(_Rejects):
 
     def test_an_unreadable_file_is_a_validation_error_not_a_traceback(self):
         denied = PermissionError(13, "Permission denied")
-        with mock.patch.object(Path, "read_bytes", side_effect=denied):
+        with mock.patch("os.open", side_effect=denied):
             with self.assertRaises(errors.ValidationError) as caught:
                 connector_schema.load_manifest(FIXTURES / "valid.json")
         self.assertIn("cannot be read", str(caught.exception))
