@@ -1228,3 +1228,98 @@ class CompensationSkipVisibilityTest(unittest.TestCase):
             runtime.compensation_skips(body["steps"]),
             [{"step_id": "s2", "reason": "irreversible"}],
         )
+
+    def _compensated_with_a_read_only_step(self):
+        """A plan whose rollback is complete although a read step was skipped.
+
+        The read-only step never needed compensation, so the skip list the
+        ledger keeps for it must not make the rollback read as partial.
+        """
+        steps = [
+            {"id": "s1", "tool": "task.create", "args": {"title": "one"}},
+            {"id": "s2", "tool": "task.list", "args": {}, "depends_on": ["s1"]},
+            {
+                "id": "s3",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s2"],
+            },
+        ]
+        run = runtime.propose_plan(self.conn, self.home, steps, on_failure="compensate")
+        self.assertEqual(run["state"], "compensated")
+        self.conn.commit()
+        return run
+
+    def test_a_read_only_step_is_not_an_incomplete_compensation(self):
+        run = self._compensated_with_a_read_only_step()
+        # The ledger keeps its record: the read-only step was skipped with
+        # `reason: read_only`, and that stays the auditable source of truth.
+        recorded = [
+            item
+            for event in run["steps"]
+            if event["kind"] == "run.compensated"
+            for item in (event["payload"] or {}).get("skipped") or []
+        ]
+        self.assertEqual(
+            [item for item in recorded if item.get("reason") == "read_only"],
+            [{"step_id": "s2", "reason": "read_only"}],
+        )
+        shown = runtime.display_run(run)
+        self.assertEqual(shown["state"], "compensated")
+        self.assertEqual(shown["compensation"], {"complete": True, "skipped": []})
+
+        code, out, err = run_cli(["--home", str(self.home), "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertIn("[compensated]", out)
+        self.assertNotIn("compensation: INCOMPLETE", out)
+        self.assertNotIn("reason=read_only", out)
+
+        code, out, err = run_cli(["--home", str(self.home), "--json", "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["compensation"], {"complete": True, "skipped": []})
+
+    def _compensated_with_a_read_only_and_an_irreversible_step(self):
+        steps = [
+            {"id": "s1", "tool": "task.create", "args": {"title": "one"}},
+            {"id": "s2", "tool": "task.list", "args": {}, "depends_on": ["s1"]},
+            {
+                "id": "s3",
+                "tool": "note.write",
+                "args": {"path": "kept.md", "content": "kept"},
+                "irreversible": True,
+                "depends_on": ["s2"],
+            },
+            {
+                "id": "s4",
+                "tool": "note.write",
+                "args": {"path": "../escape.md", "content": "boom"},
+                "depends_on": ["s3"],
+            },
+        ]
+        run = runtime.propose_plan(
+            self.conn,
+            self.home,
+            steps,
+            on_failure="compensate",
+            allow_irreversible=True,
+        )
+        self.assertEqual(run["state"], "compensated")
+        self.conn.commit()
+        return run
+
+    def test_an_irreversible_step_still_reads_as_incomplete(self):
+        run = self._compensated_with_a_read_only_and_an_irreversible_step()
+        shown = runtime.display_run(run)
+        # Only the step that genuinely stayed behind: the read-only one is
+        # not a skip, the irreversible one is.
+        self.assertEqual(
+            shown["compensation"],
+            {"complete": False, "skipped": [{"step_id": "s3", "reason": "irreversible"}]},
+        )
+
+        code, out, err = run_cli(["--home", str(self.home), "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertIn("compensation: INCOMPLETE  skipped 1 step(s):", out)
+        self.assertIn("s3", out)
+        self.assertIn("reason=irreversible", out)
+        self.assertNotIn("reason=read_only", out)

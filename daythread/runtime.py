@@ -1302,6 +1302,11 @@ def compensation_skips(
     reads as if the rollback was complete, and that list is the only record of
     the steps it could not undo.  The newest such step wins when a run
     compensated more than once, because each pass rewrites the skip set.
+
+    A step the ledger skipped with ``reason: read_only`` needed no
+    compensation, so it is not a skip: counting it made every ordinary plan
+    read as a partial rollback although the compensation had finished
+    (``#381``).  The ledger keeps the entry; only this reader drops it.
     """
     payload: Optional[Dict[str, Any]] = None
     for event in events or []:
@@ -1315,12 +1320,13 @@ def compensation_skips(
     for item in payload.get("skipped") or []:
         if not isinstance(item, dict):
             continue
+        reason = str(item.get("reason") or "irreversible")
+        if reason == "read_only":
+            continue
         step_id = str(item.get("step_id") or "").strip()
         if not step_id:
             continue
-        skipped.append(
-            {"step_id": step_id, "reason": str(item.get("reason") or "irreversible")}
-        )
+        skipped.append({"step_id": step_id, "reason": reason})
     return skipped
 
 
