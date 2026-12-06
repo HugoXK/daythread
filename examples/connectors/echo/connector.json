@@ -1,0 +1,51 @@
+{
+  "id": "example.echo",
+  "name": "Example Echo",
+  "description": "Deterministic loopback connector used by the SDK example and the validator tests.",
+  "version": "1.0.0",
+  "auth": "none",
+  "scopes": [
+    "echo:read",
+    "echo:write"
+  ],
+  "actions": [
+    {
+      "name": "echo",
+      "risk": "read",
+      "input": {
+        "text": "string"
+      },
+      "output": {
+        "text": "string"
+      }
+    },
+    {
+      "name": "write_note",
+      "risk": "external",
+      "input": {
+        "text": "string"
+      },
+      "idempotent": false,
+      "undo": {
+        "action": "echo",
+        "argument": "note_id"
+      }
+    }
+  ],
+  "rate_limits": {
+    "requests_per_minute": 60,
+    "burst": 10,
+    "per": "connector"
+  },
+  "data_classification": "internal",
+  "webhooks": [
+    {
+      "name": "note.created",
+      "event": "note.created"
+    }
+  ],
+  "capabilities": [
+    "sync",
+    "actions"
+  ]
+}

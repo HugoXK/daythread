@@ -17,6 +17,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 | [`budget_charge_failed`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#budget_charge_failed) | 500 | budget | no | The step's own outcome stands; inspect the run and the `budget.charge_failed` audit row, clear disk or lock pressure, then resume the run. |
 | [`budget_exceeded`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#budget_exceeded) | 429 | budget | no | Raise the budget for this run or wait for the window to reset, then retry. |
 | [`conflict`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#conflict) | 409 | conflict | no | Re-read the object; it changed since it was loaded. |
+| [`connector_manifest_invalid`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#connector_manifest_invalid) | 400 | usage | no | Fix the manifest field named in the detail; `dt connector validate <path>` reports the JSON path and the expected shape. |
 | [`crypto_unavailable`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#crypto_unavailable) | 501 | usage | no | Install the optional dependency: pip install 'daythread[crypto]'. |
 | [`csrf_failed`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#csrf_failed) | 403 | auth | no | Reload the page so the CSRF token matches, then submit again. |
 | [`egress_denied`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#egress_denied) | 403 | policy | no | Add the host to the network policy with `dt net allow <host>` if it is intended. |
