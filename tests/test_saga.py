@@ -884,7 +884,10 @@ class MigrationUndoTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_v32_snapshots_before_it_makes_the_store_unreadable_to_v31(self):
-        self.assertTrue(migrations.MIGRATIONS[-1].destructive)
+        # #373 added a v33 taint migration after the v32 saga one, so pin the
+        # step under test by version instead of assuming it is the last entry.
+        v32 = next(m for m in migrations.MIGRATIONS if m.version == 32)
+        self.assertTrue(v32.destructive)
         conn = connect(self.home / "db.sqlite")
         try:
             self.assertEqual(migrations.migrate(conn, target=31, snapshot=False), 31)
@@ -895,8 +898,12 @@ class MigrationUndoTest(unittest.TestCase):
             self.assertEqual(migrations.migrate(conn), migrations.LATEST_VERSION)
         finally:
             conn.close()
+        # The snapshot is named for the whole plan (31 -> latest), which now
+        # ends at v33; v32's destructive step is still what forces it.
         snapshots = list(
-            (self.home / "backups").glob("pre-migrate-v31-to-v32-*.db")
+            (self.home / "backups").glob(
+                "pre-migrate-v31-to-v{}-*.db".format(migrations.LATEST_VERSION)
+            )
         )
         self.assertEqual(len(snapshots), 1)
 

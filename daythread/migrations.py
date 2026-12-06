@@ -2053,6 +2053,60 @@ def _migrate_v32(conn: sqlite3.Connection) -> None:
             )
 
 
+def _migrate_v33(conn: sqlite3.Connection) -> None:
+    # Per-entity taint (#355): the run-level flag cannot say that the webhook
+    # payload a step reads is untrusted. ``taint_sources`` is the evidence join
+    # every step consults; the backfill marks external rows untrusted and never
+    # upgrades a row that already says so.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS taint_sources (
+            entity_type     TEXT NOT NULL,
+            entity_id       TEXT NOT NULL,
+            source_event_id TEXT,
+            taint           TEXT NOT NULL,
+            created_at      TEXT NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_taint_sources_taint
+            ON taint_sources(taint);
+        """,
+    )
+
+    def _table_exists(name: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+        ).fetchone()
+        return row is not None
+
+    if _table_exists("messages"):
+        # A message row carries its own taint; trusted stays trusted, anything
+        # unrecognised is external and untrusted.
+        _exec_script(
+            conn,
+            """
+            INSERT OR IGNORE INTO taint_sources(entity_type, entity_id, source_event_id, taint, created_at)
+            SELECT 'message', id, NULL,
+                   CASE WHEN taint = 'trusted' THEN 'trusted' ELSE 'untrusted' END,
+                   COALESCE(ts, '')
+            FROM messages;
+            """,
+        )
+    for table, entity_type in (("webhook_events", "webhook"), ("connector_items", "connector_item")):
+        if not _table_exists(table):
+            continue
+        _exec_script(
+            conn,
+            """
+            INSERT OR IGNORE INTO taint_sources(entity_type, entity_id, source_event_id, taint, created_at)
+            SELECT '{entity_type}', id, NULL, 'untrusted', COALESCE(ts, '')
+            FROM {table};
+            """.format(entity_type=entity_type, table=table),
+        )
+
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2104,6 +2158,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
         _migrate_v32,
         destructive=True,
     ),
+    Migration(33, "per-entity taint sources", _migrate_v33),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

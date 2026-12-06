@@ -198,10 +198,10 @@ class FreezeTest(ControlsCase):
         self.assertEqual(code, 0)
         self.assertIn("cleared external", out)
 
-    def test_a_missing_freezes_table_on_a_v32_store_refuses(self):
+    def test_a_missing_freezes_table_on_a_v33_store_refuses(self):
         from daythread import migrations
 
-        self.assertEqual(migrations.current_version(self.conn), 32)
+        self.assertEqual(migrations.current_version(self.conn), 33)
         self.conn.execute("DROP TABLE freezes")
         with self.assertRaises(PolicyDeniedError) as caught:
             controls.refuse_if_frozen(self.conn, "external", "message.send")
