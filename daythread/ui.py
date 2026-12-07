@@ -34,6 +34,7 @@ from . import (
 from . import connectors as connectors_module
 from . import tasks as tasks_module
 from .db import get_setting
+from .errors import LedgerCorruptError
 
 __all__ = [
     "approval_diff",
@@ -3592,6 +3593,79 @@ def _checkpoint_matches_steps(
     return ledger.merkle_root(leaves) == checkpoint["root_hash"]
 
 
+_ABSENT = "—"
+
+_STEP_STATUS = {
+    "executed": "succeeded",
+    "step.succeeded": "succeeded",
+    "step.failed": "failed",
+    "execution_failed": "failed",
+    "step.started": "started",
+    "execution_started": "started",
+    "decision": "decision",
+}
+
+
+def _duration_label(payload: Dict[str, Any]) -> str:
+    """Only a measured duration renders; a missing one is a dash (#409 AC2)."""
+    seconds = payload.get("duration_seconds")
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+        return "{:.1f} ms".format(float(seconds) * 1000.0)
+    return _ABSENT
+
+
+def _step_status(step: Dict[str, Any]) -> str:
+    kind = str(step.get("kind") or "")
+    return _STEP_STATUS.get(kind, kind or "unknown")
+
+
+def _step_policy(payload: Dict[str, Any]) -> str:
+    decisions = payload.get("decisions")
+    rules: List[str] = []
+    if isinstance(decisions, list):
+        for decision in decisions:
+            if not isinstance(decision, dict):
+                continue
+            rule = decision.get("rule") or decision.get("rule_id") or decision.get("id")
+            if rule:
+                rules.append(str(rule))
+    if rules:
+        return ", ".join(rules)
+    rule = payload.get("rule") or payload.get("rule_id")
+    return str(rule) if rule else _ABSENT
+
+
+def _step_attempt(payload: Dict[str, Any]) -> str:
+    attempt = payload.get("attempt")
+    if isinstance(attempt, int) and not isinstance(attempt, bool):
+        return str(attempt)
+    return _ABSENT
+
+
+def _step_retries(payload: Dict[str, Any]) -> str:
+    retries = payload.get("retries")
+    if isinstance(retries, int) and not isinstance(retries, bool):
+        return str(retries)
+    attempt = payload.get("attempt")
+    if isinstance(attempt, int) and not isinstance(attempt, bool):
+        return str(max(attempt - 1, 0))
+    return _ABSENT
+
+
+def _step_taint(payload: Dict[str, Any]) -> str:
+    taint = payload.get("effective_taint") or payload.get("taint")
+    return str(taint) if taint else _ABSENT
+
+
+def _step_error_class(payload: Dict[str, Any]) -> str:
+    error_class = payload.get("error_class") or payload.get("error_type")
+    return str(error_class) if error_class else _ABSENT
+
+
+def _checkpoint_window(entry: Dict[str, Any]) -> str:
+    return "{}–{}".format(entry.get("start_seq"), entry.get("end_seq"))
+
+
 def _ledger_status(
     conn,
     home,
@@ -3607,50 +3681,134 @@ def _ledger_status(
     before the page is allowed to call a run verified.
 
     Rendered labels follow #409 AC3: only ``anchored`` is ``verified``;
-    ``unanchored`` and ``anchor-unverified`` stay ``unanchored`` with
-    distinct reasons; every tamper is ``tampered``.
+    ``unanchored`` and ``anchor-unverified`` stay ``unanchored`` with the fact
+    that made them so; every tamper is ``tampered``. The reason is derived
+    from the same public helpers ``anchor_status`` uses, so the line names
+    what the observed branch saw rather than a generic label.
     """
     if not steps:
-        return "empty", "", "no steps to verify", None
+        return "empty", "", "no steps to verify", None, None
     if not verification["ok"]:
-        return "tampered", "bad", "ledger tampered", None
+        first_bad = verification.get("first_bad") or {}
+        seq = first_bad.get("seq")
+        if not isinstance(seq, int):
+            seq = int(steps[-1].get("seq") or 0)
+        return (
+            "tampered",
+            "bad",
+            "tampered · ledger tampered",
+            ledger.checkpoint_for_seq(conn, run_id, seq),
+            seq,
+        )
     checkpoints = ledger.list_checkpoints(conn, run_id)
-    if not checkpoints:
-        return "unanchored", "warn", "unanchored · no anchor", None
     for checkpoint in checkpoints:
         if not _checkpoint_matches_steps(conn, run_id, checkpoint):
             return (
                 "tampered",
                 "bad",
                 "checkpoint does not match current steps",
-                None,
+                checkpoint,
+                int(checkpoint["end_seq"]),
             )
-    latest = checkpoints[-1]
+    seq = int(steps[-1].get("seq") or 0)
+    checkpoint = ledger.checkpoint_for_seq(conn, run_id, seq)
+    if checkpoint is None:
+        return (
+            "unanchored",
+            "warn",
+            "unanchored · no anchor (no checkpoint covers seq {})".format(seq),
+            None,
+            seq,
+        )
     if home is None:
-        return "unanchored", "warn", "unanchored · no anchor", latest
+        # No home to read an anchor from (the direct builder call): the
+        # covering checkpoint is still real evidence and stays on the page.
+        return "unanchored", "warn", "unanchored · no anchor file", checkpoint, seq
     try:
         anchor = ledger.load_anchor(ledger.anchor_path(home))
     except FileNotFoundError:
-        anchor = None
+        return "unanchored", "warn", "unanchored · no anchor file", checkpoint, seq
     except ledger.LedgerProofError:
-        return "tampered", "bad", "anchor file is unreadable", latest
+        return (
+            "tampered",
+            "bad",
+            "tampered · anchor file unreadable",
+            checkpoint,
+            seq,
+        )
     status = ledger.anchor_status(
         anchor,
-        str(latest["id"]),
-        str(latest["root_hash"]),
+        str(checkpoint["id"]),
+        str(checkpoint["root_hash"]),
         run_id=run_id,
-        seq=int(latest["end_seq"]),
+        seq=seq,
     )
-    badges = {
-        "anchored": ("verified", "ok", "verified · anchored"),
-        "unanchored": ("unanchored", "warn", "unanchored · no anchor"),
-        "anchor-unverified": ("unanchored", "warn", "unanchored · no key"),
-        "anchor-tampered": ("tampered", "bad", "tampered · bad anchor"),
-        "anchor-mismatch": ("tampered", "bad", "tampered · anchor mismatch"),
-    }
-    return badges.get(
-        status, ("unanchored", "warn", "unanchored · no anchor")
-    ) + (latest,)
+    if status == "anchored":
+        return "verified", "ok", "verified · anchored", checkpoint, seq
+    if status == "unanchored":
+        return (
+            "unanchored",
+            "warn",
+            "unanchored · no anchor entry for this checkpoint",
+            checkpoint,
+            seq,
+        )
+    if status == "anchor-unverified":
+        return "unanchored", "warn", "unanchored · no key on this host", checkpoint, seq
+    if status == "anchor-tampered":
+        return (
+            "tampered",
+            "bad",
+            "tampered · bad anchor (anchor file failed its integrity check)",
+            checkpoint,
+            seq,
+        )
+    entry = ledger.anchor_entry(
+        anchor, str(checkpoint["id"]), str(checkpoint["root_hash"])
+    ) or {}
+    reason = "anchor entry does not match: run {}, window {}, seq {}".format(
+        entry.get("run_id"), _checkpoint_window(entry), seq
+    )
+    return "tampered", "bad", "tampered · anchor mismatch — " + reason, checkpoint, seq
+
+
+def _proof_section(run_id: str, checkpoint, seq) -> str:
+    """The in-page ``#proof`` section: the facts plus two reproduction commands."""
+    if checkpoint is None:
+        body = (
+            '<p class="muted" data-proof-missing>No checkpoint covers seq {seq}, '
+            "so there is no Merkle proof to reproduce. This is a database below "
+            "v19, or a run that has not closed a checkpoint yet.</p>"
+        ).format(seq=esc(seq))
+    else:
+        signature = (
+            "signature present"
+            if checkpoint.get("signature")
+            else "signature absent"
+        )
+        body = (
+            '<dl class="hashes">'
+            "<dt>checkpoint</dt><dd><code data-proof-checkpoint>{id}</code></dd>"
+            "<dt>root_hash</dt><dd><code>{root}</code></dd>"
+            "<dt>window</dt><dd>{start}–{end}</dd>"
+            "<dt>signature</dt><dd data-proof-signature>{signature}</dd>"
+            "</dl>"
+            '<p class="muted">Reproduce it:</p>'
+            '<pre class="diff">dt ledger {run} --proof {seq} --out proof.json\n'
+            "dt ledger {run} --verify --proof proof.json</pre>"
+        ).format(
+            id=esc(checkpoint.get("id")),
+            root=esc(checkpoint.get("root_hash")),
+            start=esc(checkpoint.get("start_seq")),
+            end=esc(checkpoint.get("end_seq")),
+            signature=esc(signature),
+            run=esc(run_id),
+            seq=esc(seq),
+        )
+    return (
+        '<section class="card" id="proof" data-proof>'
+        '<p class="eyebrow">Proof</p>' + body + "</section>"
+    )
 
 
 def runs_page(conn, page_nonce: str, state: str = "") -> str:
@@ -3753,6 +3911,14 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
     # every step payload. The verifier still reads the raw ledger rows.
     run = runtime.display_run(runtime.get_run(conn, run_id))
     steps = run.get("steps") or []
+    for step in steps:
+        if not isinstance(step.get("payload"), dict):
+            raise LedgerCorruptError(
+                "run {} step {} payload is not an object".format(
+                    run_id, step.get("seq")
+                ),
+                details={"run_id": run_id, "seq": step.get("seq")},
+            )
     try:
         verification = ledger.verify_run_detailed(conn, run_id)
     except ledger.LedgerProofError as exc:
@@ -3764,7 +3930,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
             "first_bad": None,
             "steps": len(steps),
         }
-    ledger_status, ledger_class, ledger_label, checkpoint = _ledger_status(
+    ledger_status, ledger_class, ledger_label, checkpoint, proof_seq = _ledger_status(
         conn, home, run_id, steps, verification
     )
     run_state = str(run.get("state") or "unknown")
@@ -3786,19 +3952,36 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         )
     step_rows = []
     for step in steps:
+        payload = step.get("payload") or {}
+        status = _step_status(step)
         step_rows.append(
-            '<li class="row" data-step="{seq}">'
+            '<li class="row" data-step="{seq}" tabindex="0">'
             '<p class="step-head"><span class="badge tag">#{seq}</span>'
-            '<span class="kind">{kind}</span></p>'
-            '<dl class="hashes"><dt>hash</dt><dd><code>{hash}</code></dd>'
+            '<span class="kind" data-step-status>{status}</span></p>'
+            '<dl class="hashes">'
+            "<dt>tool</dt><dd><code data-step-tool>{tool}</code></dd>"
+            "<dt>attempt</dt><dd data-step-attempt>{attempt}</dd>"
+            "<dt>taint</dt><dd data-step-taint>{taint}</dd>"
+            "<dt>policy</dt><dd data-step-policy>{policy}</dd>"
+            "<dt>retries</dt><dd data-step-retries>{retries}</dd>"
+            "<dt>error class</dt><dd data-step-error-class>{error_class}</dd>"
+            "<dt>duration</dt><dd data-step-duration>{duration}</dd>"
+            "<dt>hash</dt><dd><code>{hash}</code></dd>"
             "<dt>prev_hash</dt><dd><code>{prev}</code></dd></dl>"
             "<details><summary>Payload</summary>"
             '<pre class="diff">{payload}</pre></details></li>'.format(
                 seq=esc(step.get("seq")),
-                kind=esc(step.get("kind")),
+                status=esc(status),
+                tool=esc(payload.get("tool") or _ABSENT),
+                attempt=esc(_step_attempt(payload)),
+                taint=esc(_step_taint(payload)),
+                policy=esc(_step_policy(payload)),
+                retries=esc(_step_retries(payload)),
+                error_class=esc(_step_error_class(payload)),
+                duration=esc(_duration_label(payload)),
                 hash=esc(step.get("hash")),
                 prev=esc(step.get("prev_hash") or "—"),
-                payload=_json_block(step.get("payload") or {}),
+                payload=_json_block(payload),
             )
         )
     meta = (
@@ -3861,26 +4044,34 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
             end=esc(checkpoint["end_seq"]),
             root=esc(_short_hash(checkpoint["root_hash"])),
         )
+    if ledger_status == "tampered":
+        badge_html = (
+            '<a class="badge {cls}" href="#proof" data-proof-link>{label}</a>'
+        ).format(cls=esc(ledger_class), label=esc(ledger_label))
+    else:
+        badge_html = '<span class="badge {cls}">{label}</span>'.format(
+            cls=esc(ledger_class), label=esc(ledger_label)
+        )
     ledger_card = (
         '<div class="card" data-ledger-status="{status}">'
         '<p class="eyebrow">Ledger</p>'
-        '<p><span class="badge {cls}">{label}</span> · {steps} step(s)</p>'
+        "<p>{badge} · {steps} step(s)</p>"
         "{checkpoint}{findings}{first_bad}"
         '<p class="muted">The chain is recomputed from every step hash and '
         "prev_hash on each page load, then checked against the stored "
         "checkpoints and the signed anchor; nothing is trusted from the run row. "
-        '<a href="#steps" data-proof-link>Inspect the proof steps</a>.</p>'
+        '<a href="#proof" data-proof-link>Inspect the proof</a>.</p>'
         "{errors}</div>"
     ).format(
         status=esc(ledger_status),
-        cls=esc(ledger_class),
-        label=esc(ledger_label),
+        badge=badge_html,
         steps=len(steps),
         checkpoint=checkpoint_note,
         findings=finding_note,
         first_bad=first_bad_line,
         errors='<ul class="plain">' + errors + "</ul>" if errors else "",
     )
+    proof_card = _proof_section(run_id, checkpoint, proof_seq)
     body = [
         '<p class="eyebrow"><a href="/ui/runs">← All runs</a></p>',
         '<header class="page-head"><div><h1>Run {}</h1>'
@@ -3895,6 +4086,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         meta,
         ledger_card,
         "</div>",
+        proof_card,
         '<h2 id="steps">Steps</h2>',
         '<ul class="plain" data-steps>',
         "".join(step_rows) or '<li class="muted">No steps recorded.</li>',

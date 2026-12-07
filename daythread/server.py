@@ -1442,6 +1442,14 @@ def _make_handler(
             except KeyError:
                 self._problem_page(error_for_code("not_found"), request_id)
                 return
+            except DaythreadError as exc:
+                # A corrupt payload or an unreadable store is a named problem
+                # page (#409 AC5), never a traceback and never a skinned trace.
+                self._problem_page(exc, request_id)
+                return
+            except sqlite3.Error as exc:
+                self._problem_page(coerce_error(exc), request_id)
+                return
             self._html(200, document, request_id, page_nonce)
 
         def _handle_ui_conflict(self, path: str, conn, request_id: str) -> None:
