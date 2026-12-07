@@ -1042,12 +1042,15 @@ def _make_handler(
                 if action == "approve":
                     fields = body if isinstance(body, dict) else {}
                     standing = fields.get("standing")
-                    scope = fields.get("scope")
+                    # A distinct name: ``scope`` already means a budget scope
+                    # earlier in this handler, and re-binding it to a str|None
+                    # is a mypy error, not a second decision.
+                    approval_scope = fields.get("scope")
                     expires_in = fields.get("expires_in")
                     session_id = fields.get("session")
                     note = fields.get("note")
                     for name, value in (
-                        ("scope", scope),
+                        ("scope", approval_scope),
                         ("expires_in", expires_in),
                         ("session", session_id),
                         ("note", note),
@@ -1062,7 +1065,7 @@ def _make_handler(
                             home,
                             run_id,
                             standing=standing,
-                            scope=scope,
+                            scope=approval_scope,
                             expires_in=expires_in,
                             session_id=session_id,
                             note=note,
