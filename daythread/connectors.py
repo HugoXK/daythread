@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import errno
 import hashlib
 import json
@@ -14,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
@@ -1270,8 +1272,16 @@ def _action_microsoft_mail_send(conn, home, token, args, opener=None):
 
 LOCAL_FEED_MAX_BYTES = 8 * 1024 * 1024
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
-_DTD_RE = re.compile(br"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
+_DTD_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^>]+>")
+# UTF-32 BOMs share a prefix with UTF-16, so the longer BOM must be tried first.
+_FEED_BOMS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
 
 
 def _local_connector_path(conn: sqlite3.Connection, connector_id: str) -> Path:
@@ -1286,6 +1296,31 @@ def _local_connector_path(conn: sqlite3.Connection, connector_id: str) -> Path:
     if not path.is_absolute():
         raise ValidationError("{} must be an absolute path: {!r}".format(setting, raw))
     return path
+
+
+def _require_local_feed_file(path: Path, connector_id: str) -> None:
+    """Refuse at connect time what the reader refuses at sync time.
+
+    ``Path.is_file()`` follows a symlink, but ``_read_local_feed`` opens with
+    ``O_NOFOLLOW``; checking the link itself keeps the two paths consistent.
+    """
+    try:
+        info = os.lstat(str(path))
+    except OSError as exc:
+        raise ValidationError(
+            "{} is not a readable file ({}): dt config set connector.{}.path "
+            "/absolute/path".format(path, exc.strerror or exc, connector_id)
+        )
+    if stat.S_ISLNK(info.st_mode):
+        raise ValidationError(
+            "{} is a symlink; point at the real file: dt config set "
+            "connector.{}.path /absolute/path".format(path, connector_id)
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise ValidationError(
+            "{} is not a regular file: dt config set connector.{}.path "
+            "/absolute/path".format(path, connector_id)
+        )
 
 
 def _feed_text(value: Any) -> str:
@@ -1366,6 +1401,62 @@ def _action_local_rss_list_entries(conn, home, token, args, opener=None):
     return {"items": items, "count": len(items)}
 
 
+def _decode_local_feed(data: bytes) -> str:
+    """Decode a feed far enough to see a declaration in any common encoding.
+
+    The raw-byte guard this replaces only saw UTF-8/ASCII: a UTF-16 document
+    spells ``DOCTYPE`` with interleaved NUL bytes, so the regex missed it and
+    the XML parser expanded the entities.  A BOM or the leading NUL pattern
+    identifies UTF-16/32 before the text check.
+    """
+    for bom, encoding in _FEED_BOMS:
+        if data.startswith(bom):
+            return data.decode(encoding, errors="replace")
+    if data[:4] == b"<\x00\x00\x00":
+        return data.decode("utf-32-le", errors="replace")
+    if data[:4] == b"\x00\x00\x00<":
+        return data.decode("utf-32-be", errors="replace")
+    if data[:2] == b"<\x00":
+        return data.decode("utf-16-le", errors="replace")
+    if data[:2] == b"\x00<":
+        return data.decode("utf-16-be", errors="replace")
+    return data.decode("utf-8", errors="replace")
+
+
+def _feed_declares_dtd(data: bytes) -> bool:
+    """True when the decoded document declares a DTD or an entity."""
+    return bool(_DTD_TEXT_RE.search(_decode_local_feed(data)))
+
+
+def _refuse_dtd_with_expat(data: bytes, path: Path) -> None:
+    """Abort at the DOCTYPE before expat can expand any entity.
+
+    The decoded text check above is the primary guard; this handler is the
+    second line of defence for an encoding the decode heuristic does not
+    recognise.  ``StartDoctypeDeclHandler`` runs before entity substitution,
+    so raising there bounds expansion even for a deep entity chain.
+    """
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def _reject(*_unused: Any) -> None:
+        raise ProviderError(
+            "local feed {} declares a DTD or entity; refusing entity expansion".format(
+                path
+            )
+        )
+
+    parser.StartDoctypeDeclHandler = _reject
+    parser.EntityDeclHandler = _reject
+    try:
+        parser.Parse(data, True)
+    except ProviderError:
+        raise
+    except expat.ExpatError:
+        # ElementTree below reports malformed input with its own single message.
+        pass
+
+
 def _read_local_feed(path: Path) -> bytes:
     """Read a regular file under a byte cap without following a symlink.
 
@@ -1438,12 +1529,13 @@ def _sync_local_rss(
         )
     path = Path(raw_path)
     data = _read_local_feed(path)
-    if _DTD_RE.search(data):
+    if _feed_declares_dtd(data):
         raise ProviderError(
             "local feed {} declares a DTD or entity; refusing entity expansion".format(
                 path
             )
         )
+    _refuse_dtd_with_expat(data, path)
     try:
         root = ET.fromstring(data)
     except ET.ParseError as exc:
@@ -1819,11 +1911,7 @@ def connect(
         )
     if spec.auth == "local":
         path = _local_connector_path(conn, connector_id)
-        if not path.is_file():
-            raise ValidationError(
-                "{} is not a readable file: dt config set connector.{}.path "
-                "/absolute/path".format(path, connector_id)
-            )
+        _require_local_feed_file(path, connector_id)
         # The sync callable cannot read settings, so seed the path into state.
         local_state = get_state(conn, connector_id)
         local_state["path"] = str(path)

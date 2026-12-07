@@ -1569,7 +1569,7 @@ def _make_handler(
             try:
                 if action == "connect":
                     spec = connectors.get_connector(connector_id)
-                    if spec.auth != "mock":
+                    if spec.auth not in ("mock", "local"):
                         raise ValidationError(
                             "authorize {} from the CLI: "
                             "dt connector auth {}".format(

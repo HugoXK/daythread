@@ -105,6 +105,11 @@ class ConnectorTest(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
+    def _write_feed_bytes(self, name, data):
+        path = Path(self.tmp.name) / name
+        path.write_bytes(data)
+        return path
+
     def test_local_rss_manifest_is_read_only(self):
         spec = connectors.get_connector("local.rss")
         self.assertEqual(spec.auth, "local")
@@ -164,6 +169,24 @@ class ConnectorTest(unittest.TestCase):
             connectors.connect(self.conn, "local.rss")
         self.assertIn("absolute path", str(caught.exception))
 
+    def test_local_rss_connect_refuses_a_symlink(self):
+        real = self._write_feed("connect-real.xml", RSS_FIXTURE)
+        link = Path(self.tmp.name) / "connect-link.xml"
+        os.symlink(real, link)
+        set_setting(self.conn, "connector.local.rss.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.rss")
+        self.assertIn("symlink", str(caught.exception))
+        self.assertEqual(connectors.get_state(self.conn, "local.rss"), {})
+
+    def test_local_rss_connect_refuses_a_non_regular_file(self):
+        directory = Path(self.tmp.name) / "connect-dir"
+        directory.mkdir()
+        set_setting(self.conn, "connector.local.rss.path", str(directory))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.rss")
+        self.assertIn("not a regular file", str(caught.exception))
+
     def test_local_rss_refuses_a_dtd_before_parsing(self):
         path = self._write_feed(
             "entity.xml",
@@ -175,6 +198,64 @@ class ConnectorTest(unittest.TestCase):
         with self.assertRaises(ProviderError) as caught:
             connectors._sync_local_rss(now, state={"path": str(path)})
         self.assertIn("DTD or entity", str(caught.exception))
+
+    def test_local_rss_refuses_a_utf16_or_utf32_dtd_before_expansion(self):
+        # A raw-byte DOCTYPE check misses UTF-16/32, and the stdlib parser then
+        # expands the internal entity chain.  Both encodings must be refused
+        # from the decoded text, before the parser can substitute anything.
+        declarations = ['<!ENTITY e0 "boom">']
+        for level in range(1, 6):
+            declarations.append(
+                '<!ENTITY e{0} "&e{1};&e{1};">'.format(level, level - 1)
+            )
+        template = (
+            '<?xml version="1.0" encoding="{xml}"?>'
+            "<!DOCTYPE rss [{declarations}]>"
+            '<rss version="2.0"><channel><title>t</title>'
+            "<item><title>&e5;</title></item></channel></rss>"
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        for name, codec, xml_encoding in (
+            ("utf16.xml", "utf-16", "UTF-16"),
+            ("utf16le.xml", "utf-16-le", "UTF-16LE"),
+            ("utf32.xml", "utf-32", "UTF-32"),
+        ):
+            with self.subTest(encoding=codec):
+                document = template.format(
+                    xml=xml_encoding, declarations="".join(declarations)
+                )
+                path = self._write_feed_bytes(name, document.encode(codec))
+                with self.assertRaises(ProviderError) as caught:
+                    connectors._sync_local_rss(now, state={"path": str(path)})
+                self.assertIn("DTD or entity", str(caught.exception))
+
+    def test_local_rss_expat_guard_refuses_a_dtd_on_its_own(self):
+        document = (
+            '<?xml version="1.0" encoding="UTF-16"?>'
+            '<!DOCTYPE rss [<!ENTITY x "boom">]>'
+            '<rss version="2.0"><channel><title>t</title>'
+            "<item><title>&x;</title></item></channel></rss>"
+        )
+        path = self._write_feed_bytes("expat-only.xml", document.encode("utf-16"))
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with mock.patch.object(connectors, "_feed_declares_dtd", return_value=False):
+            with self.assertRaises(ProviderError) as caught:
+                connectors._sync_local_rss(now, state={"path": str(path)})
+        self.assertIn("DTD or entity", str(caught.exception))
+
+    def test_local_rss_still_reads_a_utf16_feed_without_a_dtd(self):
+        document = (
+            '<?xml version="1.0" encoding="UTF-16"?>'
+            '<rss version="2.0"><channel><title>utf16</title>'
+            "<item><title>legitimate</title><guid>g1</guid>"
+            "</item></channel></rss>"
+        )
+        path = self._write_feed_bytes("plain.xml", document.encode("utf-16"))
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_rss(now, state={"path": str(path)})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["payload"]["sender"], "utf16")
+        self.assertEqual(items[0]["payload"]["subject"], "legitimate")
 
     def test_local_rss_reports_malformed_and_missing_files(self):
         now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
