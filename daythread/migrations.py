@@ -2147,21 +2147,29 @@ def _migrate_v34(conn: sqlite3.Connection) -> None:
 def _migrate_v35(conn: sqlite3.Connection) -> None:
     # Webhook v2 (#90): a redacted dead-letter queue plus the renewal state
     # that makes an expiring subscription visible without changing the
-    # delivery contract.  Existing rows default to manual renewal.
+    # delivery contract.  The queue stores no plaintext body: a redacted copy
+    # is for diagnostics only, while the digests and verification metadata let
+    # an operator re-supply the original bytes for a verified replay.  Existing
+    # rows default to manual renewal.
     _exec_script(
         conn,
         """
         CREATE TABLE IF NOT EXISTS webhook_dlq (
-            id              TEXT PRIMARY KEY,
-            source          TEXT NOT NULL,
-            event_id        TEXT,
-            reason          TEXT NOT NULL,
-            payload_hash    TEXT NOT NULL,
-            payload_json    TEXT NOT NULL,
-            attempts        INTEGER NOT NULL DEFAULT 0,
-            status          TEXT NOT NULL DEFAULT 'failed',
-            created_at      TEXT NOT NULL,
-            last_attempt_at TEXT
+            id                  TEXT PRIMARY KEY,
+            source              TEXT NOT NULL,
+            provider            TEXT NOT NULL DEFAULT 'generic',
+            event_id            TEXT,
+            reason              TEXT NOT NULL,
+            payload_hash        TEXT NOT NULL,
+            payload_json        TEXT NOT NULL,
+            signature_hash      TEXT,
+            signature_verified  INTEGER NOT NULL DEFAULT 0,
+            verify_timestamp    TEXT,
+            verify_nonce        TEXT,
+            attempts            INTEGER NOT NULL DEFAULT 0,
+            status              TEXT NOT NULL DEFAULT 'failed',
+            created_at          TEXT NOT NULL,
+            last_attempt_at     TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_webhook_dlq_status
             ON webhook_dlq(status, created_at);

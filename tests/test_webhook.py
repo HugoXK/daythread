@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import time
@@ -295,7 +296,11 @@ class WebhookV2Test(unittest.TestCase):
         self.assertEqual(len(listing), 1)
         entry = listing[0]
         self.assertEqual(entry["reason"], "invalid_signature")
+        self.assertEqual(entry["provider"], "generic")
         self.assertEqual(len(entry["payload_hash"]), 64)
+        self.assertEqual(len(entry["signature_hash"]), 64)
+        self.assertEqual(entry["signature_verified"], 0)
+        self.assertIsNotNone(entry["verify_timestamp"])
         self.assertEqual(entry["event_id"], "evt-secret")
         rendered = json.dumps(entry["payload"])
         self.assertIn("[REDACTED:", rendered)
@@ -309,15 +314,117 @@ class WebhookV2Test(unittest.TestCase):
             },
         )
 
-    def test_replay_idempotent(self):
-        raw = json.dumps({"id": "evt-replay", "title": "Deploy"}).encode("utf-8")
-        entry = webhook.record_failure(self.conn, "demo", raw, "invalid_signature")
-        first = webhook.replay_dlq(self.conn, entry["id"])["results"][0]
-        second = webhook.replay_dlq(self.conn, entry["id"])["results"][0]
+    def _record_failure(
+        self,
+        body,
+        *,
+        reason="processing_error",
+        signature=None,
+        signature_verified=True,
+        event_id=None,
+        provider="generic",
+    ):
+        signed = webhook.sign("shared-secret", body)
+        return webhook.record_failure(
+            self.conn,
+            "demo",
+            body,
+            reason,
+            event_id,
+            provider=provider,
+            signature=signed["signature"] if signature is None else signature,
+            signature_verified=signature_verified,
+            timestamp=signed["timestamp"],
+        ), signed
+
+    def test_replay_refuses_redacted_payload_without_material(self):
+        body = json.dumps(
+            {
+                "id": "evt-token",
+                "token": "ghp_{}".format("c" * 36),
+                "email": "alice@example.com",
+            }
+        ).encode("utf-8")
+        entry, _ = self._record_failure(body)
+
+        # The diagnostic copy is redacted, so it must never be dispatched.
+        rendered = json.dumps(entry["payload"])
+        self.assertIn("[REDACTED:", rendered)
+        self.assertNotIn("ghp_", rendered)
+
+        refused = webhook.replay_dlq(
+            self.conn, entry["id"], home=self.home
+        )["results"][0]
+        self.assertFalse(refused["applied"])
+        self.assertEqual(refused["refused"], "payload_not_retained")
+        self.assertEqual(webhook.list_events(self.conn), [])
+        stored = webhook.get_dlq(self.conn, entry["id"])
+        self.assertEqual(stored["status"], "failed")
+        self.assertEqual(stored["attempts"], 0)
+        actions = {
+            row["action"]
+            for row in self.conn.execute("SELECT action FROM audit").fetchall()
+        }
+        self.assertIn("webhook.replay_refused", actions)
+
+    def test_replay_with_material_dispatches_original_bytes_idempotently(self):
+        body = json.dumps(
+            {
+                "id": "evt-replay",
+                "title": "Deploy",
+                "token": "ghp_{}".format("d" * 36),
+            }
+        ).encode("utf-8")
+        entry, signed = self._record_failure(body)
+
+        first = webhook.replay_dlq(
+            self.conn,
+            entry["id"],
+            home=self.home,
+            body=body,
+            signature=signed["signature"],
+        )["results"][0]
         self.assertTrue(first["applied"])
+        self.assertFalse(first["duplicate"])
+        events = webhook.list_events(self.conn)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["payload"], json.loads(body))
+        self.assertEqual(events[0]["payload"]["token"], "ghp_{}".format("d" * 36))
+        self.assertNotIn("REDACTED", json.dumps(events[0]["payload"]))
+
+        second = webhook.replay_dlq(
+            self.conn,
+            entry["id"],
+            home=self.home,
+            body=body,
+            signature=signed["signature"],
+        )["results"][0]
         self.assertFalse(second["applied"])
         self.assertTrue(second["duplicate"])
         self.assertEqual(len(webhook.list_events(self.conn)), 1)
+
+        tampered = body.replace(b"Deploy", b"Delete")
+        mismatched = webhook.replay_dlq(
+            self.conn,
+            entry["id"],
+            home=self.home,
+            body=tampered,
+            signature=signed["signature"],
+        )["results"][0]
+        self.assertFalse(mismatched["applied"])
+        self.assertEqual(mismatched["refused"], "body_hash_mismatch")
+
+        forged = webhook.replay_dlq(
+            self.conn,
+            entry["id"],
+            home=self.home,
+            body=body,
+            signature="sha256=deadbeef",
+        )["results"][0]
+        self.assertFalse(forged["applied"])
+        self.assertEqual(forged["refused"], "invalid_signature")
+        self.assertEqual(len(webhook.list_events(self.conn)), 1)
+
         attempts = [
             row
             for row in self.conn.execute(
@@ -328,6 +435,78 @@ class WebhookV2Test(unittest.TestCase):
         stored = webhook.get_dlq(self.conn, entry["id"])
         self.assertEqual(stored["status"], "replayed")
         self.assertEqual(stored["attempts"], 2)
+
+    def test_unverified_replay_cannot_poison_a_verified_dedupe_key(self):
+        body = json.dumps({"id": "evt-victim", "title": "Poison"}).encode("utf-8")
+        entry, signed = self._record_failure(
+            body, reason="invalid_signature", signature_verified=False
+        )
+        self.assertEqual(entry["event_id"], "evt-victim")
+
+        replayed = webhook.replay_dlq(
+            self.conn,
+            entry["id"],
+            home=self.home,
+            body=body,
+            signature=signed["signature"],
+        )["results"][0]
+        self.assertTrue(replayed["applied"])
+        # The row was never verified, so the server-generated id is the key.
+        self.assertEqual(replayed["dedupe_key"], entry["id"])
+        stored_event = self.conn.execute(
+            "SELECT dedupe_key FROM webhook_events ORDER BY rowid LIMIT 1"
+        ).fetchone()
+        self.assertEqual(stored_event["dedupe_key"], entry["id"])
+
+        legitimate = webhook.ingest(
+            self.conn, "demo", {"id": "evt-victim"}, dedupe_key="evt-victim"
+        )
+        self.assertFalse(legitimate["duplicate"])
+
+        # The original invalid signature can never be replayed either.
+        bad_body = json.dumps({"id": "evt-bad", "title": "Bad"}).encode("utf-8")
+        bad, _ = self._record_failure(
+            bad_body,
+            reason="invalid_signature",
+            signature="sha256=deadbeef",
+            signature_verified=False,
+        )
+        refused = webhook.replay_dlq(
+            self.conn,
+            bad["id"],
+            home=self.home,
+            body=bad_body,
+            signature="sha256=deadbeef",
+        )["results"][0]
+        self.assertFalse(refused["applied"])
+        self.assertEqual(refused["refused"], "invalid_signature")
+
+    def test_all_failed_refuses_rows_without_material(self):
+        first_body = json.dumps({"id": "evt-all-1", "title": "One"}).encode("utf-8")
+        second_body = json.dumps({"id": "evt-all-2", "title": "Two"}).encode("utf-8")
+        first, first_sig = self._record_failure(first_body)
+        second, _ = self._record_failure(second_body)
+
+        refused = webhook.replay_dlq(
+            self.conn, all_failed=True, home=self.home
+        )["results"]
+        self.assertEqual({item["id"] for item in refused}, {first["id"], second["id"]})
+        self.assertTrue(all(item["refused"] == "payload_not_retained" for item in refused))
+        self.assertTrue(all(not item["applied"] for item in refused))
+        self.assertEqual(webhook.list_events(self.conn), [])
+
+        partial = webhook.replay_dlq(
+            self.conn,
+            all_failed=True,
+            home=self.home,
+            body=first_body,
+            signature=first_sig["signature"],
+        )["results"]
+        by_id = {item["id"]: item for item in partial}
+        self.assertTrue(by_id[first["id"]]["applied"])
+        self.assertEqual(by_id[second["id"]]["refused"], "body_hash_mismatch")
+        self.assertFalse(by_id[second["id"]]["applied"])
+        self.assertEqual(webhook.get_dlq(self.conn, second["id"])["status"], "failed")
 
     def test_renew_state_and_reminder(self):
         now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -495,17 +674,35 @@ class WebhookV2Test(unittest.TestCase):
 
     def test_replay_failure_keeps_entry_and_increments_attempts(self):
         dlq_id = "a" * 32
+        body = b"[]"
+        signed = webhook.sign("shared-secret", body)
         self.conn.execute(
             """
             INSERT INTO webhook_dlq(
-                id, source, event_id, reason, payload_hash, payload_json,
+                id, source, provider, event_id, reason, payload_hash, payload_json,
+                signature_hash, signature_verified, verify_timestamp,
                 attempts, status, created_at, last_attempt_at
-            ) VALUES(?, 'demo', 'evt-bad', 'invalid_json', ?, '[]', 0, 'failed', ?, NULL)
+            ) VALUES(
+                ?, 'demo', 'generic', 'evt-bad', 'invalid_json', ?, '[]',
+                ?, 1, ?, 0, 'failed', ?, NULL
+            )
             """,
-            (dlq_id, "b" * 64, datetime.now(timezone.utc).isoformat()),
+            (
+                dlq_id,
+                hashlib.sha256(body).hexdigest(),
+                hashlib.sha256(signed["signature"].encode("utf-8")).hexdigest(),
+                signed["timestamp"],
+                datetime.now(timezone.utc).isoformat(),
+            ),
         )
         self.conn.commit()
-        result = webhook.replay_dlq(self.conn, dlq_id)["results"][0]
+        result = webhook.replay_dlq(
+            self.conn,
+            dlq_id,
+            home=self.home,
+            body=body,
+            signature=signed["signature"],
+        )["results"][0]
         self.assertIn("error", result)
         self.assertFalse(result["applied"])
         stored = webhook.get_dlq(self.conn, dlq_id)

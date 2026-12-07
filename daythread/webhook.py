@@ -15,7 +15,14 @@ from uuid import uuid4
 
 from . import controls, dlp, obs, proactivity, taint
 from .crypto import SecretVault
-from .db import canonical, json_load, row_to_dict, set_setting, utc_now
+from .db import (
+    canonical,
+    get_setting,
+    json_load,
+    row_to_dict,
+    set_setting,
+    utc_now,
+)
 from .errors import ValidationError
 
 SIGNATURE_HEADER = "X-Daythread-Signature"
@@ -142,6 +149,88 @@ def verify(
         return False
     expected = sign(secret, body, timestamp=moment)["signature"]
     return hmac.compare_digest(signature, expected)
+
+
+def capture_verification(
+    mode: str, headers, raw: bytes
+) -> Dict[str, Optional[str]]:
+    """Return the re-suppliable verification material for a delivery.
+
+    Only the signature token and the non-secret timestamp/nonce are returned.
+    The caller stores a digest of the token, never the token itself, so an
+    operator can prove the same delivery later without the queue holding a
+    bearer secret.
+    """
+    if mode == "generic":
+        return {
+            "timestamp": _header(headers, TIMESTAMP_HEADER),
+            "nonce": None,
+            "signature": _header(headers, SIGNATURE_HEADER),
+        }
+    if mode == "feishu":
+        return {
+            "timestamp": _header(headers, "X-Lark-Request-Timestamp"),
+            "nonce": _header(headers, "X-Lark-Request-Nonce"),
+            "signature": _header(headers, "X-Lark-Signature"),
+        }
+    if mode == "google":
+        return {
+            "timestamp": None,
+            "nonce": None,
+            "signature": _header(headers, "X-Goog-Channel-Token"),
+        }
+    if mode == "microsoft":
+        candidate = None
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("clientState"), str):
+            candidate = parsed["clientState"]
+        return {"timestamp": None, "nonce": None, "signature": candidate}
+    return {"timestamp": None, "nonce": None, "signature": None}
+
+
+def _verify_replay_material(
+    secret: str,
+    body: bytes,
+    mode: str,
+    timestamp: Optional[str],
+    nonce: Optional[str],
+    signature: Optional[str],
+) -> bool:
+    """Verify a re-supplied delivery without enforcing its freshness window.
+
+    A dead-letter row is by definition older than the live window; the
+    timestamp is part of the signed message, so replay still proves the body
+    was signed by the source secret even though it is no longer recent.
+    """
+    if not signature:
+        return False
+    if mode == "generic":
+        if not timestamp:
+            return False
+        try:
+            moment = int(timestamp)
+        except (TypeError, ValueError):
+            return False
+        expected = sign(secret, body, timestamp=moment)["signature"]
+        return hmac.compare_digest(signature, expected)
+    if mode == "microsoft":
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return hmac.compare_digest(str(payload.get("clientState", "")), secret)
+    if mode == "google":
+        return hmac.compare_digest(str(signature), secret)
+    if mode == "feishu":
+        if not timestamp or not nonce:
+            return False
+        message = (str(timestamp) + str(nonce) + secret).encode("utf-8") + body
+        expected = hashlib.sha256(message).hexdigest()
+        return hmac.compare_digest(signature, expected)
+    return False
 
 
 def ingest(
@@ -284,12 +373,25 @@ def record_failure(
     raw: bytes,
     reason: str,
     event_id: Optional[str] = None,
+    *,
+    provider: str = "generic",
+    signature: Optional[str] = None,
+    signature_verified: bool = False,
+    timestamp: Optional[str] = None,
+    nonce: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Persist one rejected delivery in the dead-letter queue.
 
     A rejection is only acknowledged after this write commits.  Callers must
     turn an exception from here into a 5xx so the provider retries instead of
     seeing a silent success.
+
+    The raw body is never retained.  We keep a redacted copy for diagnostics,
+    the digest of the original bytes, the provider mode, the claimed event id,
+    a digest of the signature header (or equivalent token), the verification
+    result, and the non-secret timestamp/nonce needed to re-check a re-supplied
+    delivery.  Neither payload copy is ever dispatched from here: replay needs
+    the operator to supply the original body and signature again.
     """
     if not source or not SOURCE_PATTERN.match(str(source)):
         raise ValidationError("invalid webhook source")
@@ -305,6 +407,9 @@ def record_failure(
     if event_id is None:
         event_id = _event_id_from_payload(payload)
     payload_hash = hashlib.sha256(raw).hexdigest()
+    signature_hash = None
+    if signature:
+        signature_hash = hashlib.sha256(str(signature).encode("utf-8")).hexdigest()
     existing = conn.execute(
         """
         SELECT * FROM webhook_dlq
@@ -319,17 +424,23 @@ def record_failure(
     conn.execute(
         """
         INSERT INTO webhook_dlq(
-            id, source, event_id, reason, payload_hash, payload_json,
+            id, source, provider, event_id, reason, payload_hash, payload_json,
+            signature_hash, signature_verified, verify_timestamp, verify_nonce,
             attempts, status, created_at, last_attempt_at
-        ) VALUES(?, ?, ?, ?, ?, ?, 0, 'failed', ?, NULL)
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'failed', ?, NULL)
         """,
         (
             dlq_id,
             source,
+            str(provider or "generic"),
             event_id,
             str(reason),
             payload_hash,
             canonical(payload),
+            signature_hash,
+            1 if signature_verified else 0,
+            timestamp,
+            nonce,
             now,
         ),
     )
@@ -387,21 +498,80 @@ def _update_dlq_attempt(conn, dlq_id: str, status: str) -> None:
     conn.commit()
 
 
+def _replay_signature_ok(
+    conn, home, item: Dict[str, Any], body: bytes, signature: str
+) -> bool:
+    if home is None:
+        return False
+    source = item["source"]
+    try:
+        secret = get_secret(conn, home, source)
+    except Exception:
+        # A rotated or deleted secret cannot authenticate the old delivery.
+        return False
+    mode = item.get("provider") or get_setting(
+        conn, "webhook.{}.mode".format(source), "generic"
+    )
+    return _verify_replay_material(
+        secret,
+        body,
+        str(mode or "generic"),
+        item.get("verify_timestamp"),
+        item.get("verify_nonce"),
+        signature,
+    )
+
+
+def _replay_refusal(
+    item: Dict[str, Any], body: Optional[bytes], signature: Optional[str]
+) -> Optional[str]:
+    """Return a stable refusal code when the row cannot be replayed safely."""
+    if body is None or not signature:
+        return "payload_not_retained"
+    expected = str(item.get("payload_hash") or "")
+    if hashlib.sha256(body).hexdigest() != expected:
+        return "body_hash_mismatch"
+    stored = item.get("signature_hash")
+    if stored:
+        supplied = hashlib.sha256(str(signature).encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(str(stored), supplied):
+            return "invalid_signature"
+    return None
+
+
 def replay_dlq(
     conn,
     dlq_id: Optional[str] = None,
     all_failed: bool = False,
+    *,
+    home=None,
+    body: Optional[bytes] = None,
+    signature: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Re-ingest stored deliveries with the original dedupe key.
+    """Replay a dead-letter row from re-supplied, re-verified bytes.
+
+    The queue deliberately holds no plaintext body: it has a redacted copy for
+    diagnostics, a digest of the original bytes, and a digest of the signature
+    header.  Replay therefore requires ``body`` and ``signature`` from the
+    operator.  The body digest and signature are checked against the row and
+    the signature is verified cryptographically with the source secret before
+    ``ingest`` sees anything.  Without that material the row is skipped with
+    ``payload_not_retained``; the redacted payload is never dispatched.
 
     Replay never bypasses dedupe: a second replay finds the first accepted
-    event and reports ``duplicate`` instead of applying it again.  Every
-    attempt, including a duplicate and a failure, is audited.
+    event and reports ``duplicate`` instead of applying it again.  A row whose
+    original signature was not verified uses its server-generated DLQ id as
+    the dedupe key, so an unauthenticated body cannot choose or poison a
+    provider event id.  Every dispatch and every refusal is audited.
     """
     if not all_failed and not dlq_id:
         raise ValidationError("a dead-letter id or --all-failed is required")
     if all_failed and dlq_id:
         raise ValidationError("pass a dead-letter id or --all-failed, not both")
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    if signature is not None:
+        signature = str(signature)
     if all_failed:
         rows = conn.execute(
             "SELECT * FROM webhook_dlq WHERE status = 'failed' ORDER BY created_at"
@@ -419,8 +589,6 @@ def replay_dlq(
     for row in rows:
         item = _dlq_row(row)
         source = item["source"]
-        payload = item["payload"]
-        dedupe_key = item.get("event_id") or item["id"]
         result: Dict[str, Any] = {
             "id": item["id"],
             "source": source,
@@ -428,13 +596,50 @@ def replay_dlq(
             "applied": False,
             "duplicate": False,
         }
+        refusal = _replay_refusal(item, body, signature)
+        if refusal is not None:
+            result["refused"] = refusal
+            result["error"] = "{}: replay requires the original body and signature".format(
+                refusal
+            )
+            obs.audit(
+                conn,
+                "webhook.replay_refused",
+                actor="user",
+                target=source,
+                detail={"dlq_id": item["id"], "reason": refusal},
+            )
+            results.append(result)
+            continue
         try:
+            # Verification above proved these are the original bytes; parse
+            # them here rather than using the redacted diagnostic copy.
+            payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, dict):
-                raise ValidationError("stored payload is not an object")
+                raise ValidationError("replayed body is not a JSON object")
+            if not _replay_signature_ok(conn, home, item, body, signature):
+                result["refused"] = "invalid_signature"
+                result["error"] = (
+                    "invalid_signature: the supplied signature does not verify "
+                    "for this source"
+                )
+                obs.audit(
+                    conn,
+                    "webhook.replay_refused",
+                    actor="user",
+                    target=source,
+                    detail={"dlq_id": item["id"], "reason": "invalid_signature"},
+                )
+                results.append(result)
+                continue
+            verified = bool(int(item.get("signature_verified") or 0))
+            claimed = item.get("event_id")
+            dedupe_key = claimed if verified and claimed else item["id"]
             ingest_result = ingest(conn, source, payload, dedupe_key=dedupe_key)
             result["duplicate"] = bool(ingest_result.get("duplicate"))
             result["applied"] = not result["duplicate"]
             result["ingested_event_id"] = ingest_result.get("event_id")
+            result["dedupe_key"] = dedupe_key
             _update_dlq_attempt(conn, item["id"], "replayed")
             obs.incr(conn, "webhooks.replayed")
             obs.audit(

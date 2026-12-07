@@ -80,9 +80,9 @@ written.
 | POST | `/v1/webhooks/subscriptions/{source}/pause` | pause ingestion |
 | POST | `/v1/webhooks/subscriptions/{source}/resume` | resume ingestion |
 | POST | `/v1/webhooks/subscriptions/{source}/renew` | extend the stored expiry |
-| GET | `/v1/webhooks/dlq` | list rejected deliveries |
-| POST | `/v1/webhooks/dlq/{id}/replay` | replay one rejected delivery |
-| POST | `/v1/webhooks/dlq/replay` | replay every `failed` entry |
+| GET | `/v1/webhooks/dlq` | list rejected deliveries (redacted diagnostics) |
+| POST | `/v1/webhooks/dlq/{id}/replay` | replay one delivery with re-supplied bytes |
+| POST | `/v1/webhooks/dlq/replay` | replay `failed` entries with re-supplied bytes |
 
 `complete` accepts `user` and `connector` from callers. The API also keeps
 `system` for internal callers; the CLI does not expose it, and it is not a
@@ -160,20 +160,47 @@ prefix matching.
 ### Dead-letter queue and replay
 
 `POST /v1/webhooks/{source}` writes a verification, parse, or processing failure
-to `webhook_dlq` before it answers. The stored payload is redacted with the DLP
-scanner; only a SHA-256 of the original body is kept alongside it. If the DLQ
+to `webhook_dlq` before it answers. The queue never stores plaintext bytes: it
+keeps a DLP-redacted copy for diagnostics, a SHA-256 of the original body, the
+provider mode, the claimed event id, a digest of the signature header, the
+signature-verification result, and the non-secret timestamp/nonce needed to
+re-check the delivery. The redacted copy is **never dispatched**. If the DLQ
 write itself fails the endpoint returns `500` so the provider retries instead of
 receiving a silent success. The per-source rate limit is checked before
 verification, so a forged-signature flood cannot fill the queue.
 
 - `GET /v1/webhooks/dlq?status=failed&limit=50` lists stored failures.
-- `POST /v1/webhooks/dlq/{id}/replay` re-ingests one entry.
-- `POST /v1/webhooks/dlq/replay` with `{"all_failed": true}` replays the queue.
+- `POST /v1/webhooks/dlq/{id}/replay` replays one entry from re-supplied bytes.
+- `POST /v1/webhooks/dlq/replay` with `{"all_failed": true}` replays the queue
+  from re-supplied bytes.
 
-Replay uses the original dedupe key, so a second replay is an idempotent
-duplicate rather than a second signal. Every attempt is audited as
-`webhook.replayed`; a failed attempt leaves the entry in `failed` and increments
-`attempts`.
+A replay request must carry the original delivery again:
+
+```json
+{"body": "{\"id\":\"evt-1\",\"title\":\"Deploy\"}", "signature": "sha256=..."}
+```
+
+`body` is the UTF-8 body; use `body_b64` for a binary-safe body. `signature` is
+the original signature header value (the channel token for Google, or the
+`clientState` value for Microsoft). The server checks the supplied body against
+the stored SHA-256, checks the supplied signature against the stored digest, and
+re-verifies it with the source secret before `ingest` sees anything:
+
+- `payload_not_retained` — body or signature was not supplied. The row is left
+  `failed` and nothing is dispatched. This applies per row to
+  `{"all_failed": true}`, so a bulk request skips rows it cannot authenticate.
+- `body_hash_mismatch` — the supplied body is not the rejected delivery.
+- `invalid_signature` — the signature does not match the stored digest or does
+  not verify for the source. A row rejected for `invalid_signature` cannot be
+  replayed from the redacted copy.
+
+Refusals are audited as `webhook.replay_refused` and leave the row `failed`.
+Only a successfully verified dispatch sets `applied: true` and ingests the
+supplied payload; `attempts` increments on dispatch attempts. A second replay is
+an idempotent duplicate rather than a second signal. Verified deliveries reuse
+their provider event id as the dedupe key; a row whose original signature was
+not verified uses its server-generated DLQ id, so an unauthenticated body
+cannot choose or poison a provider event id.
 
 ### Renewal state
 

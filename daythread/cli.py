@@ -1071,6 +1071,16 @@ def build_parser() -> argparse.ArgumentParser:
     webhook_replay = webhook_sub.add_parser("replay", help="replay dead-letter deliveries")
     webhook_replay.add_argument("dlq_id", nargs="?", default=None)
     webhook_replay.add_argument("--all-failed", action="store_true", dest="all_failed")
+    webhook_replay.add_argument(
+        "--body-file",
+        default=None,
+        help="file with the original delivery body (required for replay)",
+    )
+    webhook_replay.add_argument(
+        "--signature",
+        default=None,
+        help="the original signature header value (required for replay)",
+    )
     webhook_renew = webhook_sub.add_parser("renew", help="extend a subscription expiry")
     webhook_renew.add_argument("source")
     webhook_renew.add_argument("--days", type=int, default=30)
@@ -4072,14 +4082,34 @@ def _webhook(args: argparse.Namespace, conn, home: Path) -> None:
                     )
                 )
     elif args.webhook_cmd == "replay":
+        body = None
+        if args.body_file:
+            try:
+                body = Path(args.body_file).read_bytes()
+            except OSError as exc:
+                raise ValidationError(
+                    "cannot read --body-file: {}".format(exc)
+                ) from exc
         result = webhook.replay_dlq(
-            conn, dlq_id=args.dlq_id, all_failed=bool(args.all_failed)
+            conn,
+            dlq_id=args.dlq_id,
+            all_failed=bool(args.all_failed),
+            home=home,
+            body=body,
+            signature=args.signature,
         )
         if args.as_json:
             _print_json(result)
         else:
             for item in result["results"]:
-                if item.get("error"):
+                if item.get("refused"):
+                    print(
+                        "replay {} refused {}: the original body and signature "
+                        "must be supplied with --body-file and --signature".format(
+                            item["id"], item["refused"]
+                        )
+                    )
+                elif item.get("error"):
                     print("replay failed {}: {}".format(item["id"], item["error"]))
                 else:
                     print(

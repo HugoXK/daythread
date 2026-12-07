@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -974,17 +975,28 @@ def _make_handler(
                     and parts[4] == "replay"
                     and method == "POST"
                 ):
+                    replay_body, replay_signature = _replay_material(body)
                     return 200, webhook.replay_dlq(
                         conn,
                         dlq_id=str(body.get("id") or "") or None,
                         all_failed=bool(body.get("all_failed")),
+                        home=home,
+                        body=replay_body,
+                        signature=replay_signature,
                     )
                 if (
                     len(parts) == 6
                     and parts[5] == "replay"
                     and method == "POST"
                 ):
-                    return 200, webhook.replay_dlq(conn, dlq_id=parts[4])
+                    replay_body, replay_signature = _replay_material(body)
+                    return 200, webhook.replay_dlq(
+                        conn,
+                        dlq_id=parts[4],
+                        home=home,
+                        body=replay_body,
+                        signature=replay_signature,
+                    )
             raise error_for_code("not_found", path)
 
         def _host_allowed(self, conn) -> bool:
@@ -1241,10 +1253,28 @@ def _make_handler(
                 )
                 return
             obs.incr(conn, "webhooks.received")
+            verification = webhook.capture_verification(mode, self.headers, raw)
 
-            def reject(reason: str, error_code: str) -> None:
+            def reject(
+                reason: str,
+                error_code: str,
+                *,
+                verified: bool = False,
+                event_id: Optional[str] = None,
+            ) -> None:
                 try:
-                    webhook.record_failure(conn, source, raw, reason)
+                    webhook.record_failure(
+                        conn,
+                        source,
+                        raw,
+                        reason,
+                        event_id,
+                        provider=mode,
+                        signature=verification["signature"],
+                        signature_verified=verified,
+                        timestamp=verification["timestamp"],
+                        nonce=verification["nonce"],
+                    )
                 except Exception:
                     # A rejection we cannot durably record must look like a
                     # failure to the provider, or the event is silently lost.
@@ -1261,10 +1291,10 @@ def _make_handler(
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
-                reject("invalid_json", "invalid_json")
+                reject("invalid_json", "invalid_json", verified=True)
                 return
             if not isinstance(payload, dict):
-                reject("payload_not_object", "payload_must_be_object")
+                reject("payload_not_object", "payload_must_be_object", verified=True)
                 return
             dedupe = (
                 payload.get("id")
@@ -1283,10 +1313,18 @@ def _make_handler(
                     dedupe_key=str(dedupe) if dedupe else None,
                 )
             except ValidationError:
-                reject("invalid_event_id", "invalid_json")
+                reject("invalid_event_id", "invalid_json", verified=True)
                 return
             except Exception:
-                reject("processing_error", "internal_error")
+                candidate = str(dedupe) if dedupe else None
+                if candidate and not webhook.EVENT_ID_PATTERN.match(candidate):
+                    candidate = None
+                reject(
+                    "processing_error",
+                    "internal_error",
+                    verified=True,
+                    event_id=candidate,
+                )
                 return
             self._json(202, result, request_id)
 
@@ -1478,6 +1516,26 @@ def _prometheus(conn: sqlite3.Connection) -> str:
     lines.append("# TYPE daythread_webhook_events_24h gauge")
     lines.append("daythread_webhook_events_24h {}".format(recent))
     return "\n".join(lines) + "\n"
+
+
+def _replay_material(payload: Dict[str, Any]) -> Tuple[Optional[bytes], Optional[str]]:
+    """Decode the operator-supplied body/signature for a DLQ replay.
+
+    ``body`` is UTF-8 text; ``body_b64`` is the binary-safe form.  Both are
+    optional so a request without them is refused by the replay layer with
+    ``payload_not_retained`` instead of dispatching the redacted copy.
+    """
+    raw: Optional[bytes] = None
+    encoded = payload.get("body_b64")
+    if encoded is not None:
+        try:
+            raw = base64.b64decode(str(encoded), validate=True)
+        except (ValueError, TypeError):
+            raise ValidationError("body_b64 is not valid base64")
+    elif payload.get("body") is not None:
+        raw = str(payload["body"]).encode("utf-8")
+    signature = payload.get("signature")
+    return raw, str(signature) if signature is not None else None
 
 
 def _paging(query: Dict[str, list]) -> Tuple[int, int]:
