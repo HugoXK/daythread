@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 import urllib.error
@@ -275,6 +276,138 @@ class ServerTest(unittest.TestCase):
         self.assertIn('daythread_webhook_subscriptions{status="active"} 1', text)
         self.assertIn('daythread_webhook_subscriptions{status="paused"} 0', text)
         self.assertIn("daythread_webhook_events_24h 1", text)
+
+    def _auto_freeze(self, observed=4):
+        from daythread import controls, obs
+
+        conn = connect(self.db_path)
+        try:
+            for index in range(observed):
+                obs.audit(
+                    conn,
+                    "breaker.opened",
+                    actor="system",
+                    target="tool-2",
+                    detail={"tool": "tool-2"},
+                )
+            conn.commit()
+            controls.auto_freeze(conn, "breaker_storm", observed)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _metrics_text(self):
+        headers = {"Authorization": "Bearer {}".format(self.token)}
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}/metrics".format(self.server.port), headers=headers
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.read().decode("utf-8")
+
+    def _set_flag(self, name, enabled):
+        from daythread import controls
+
+        conn = connect(self.db_path)
+        try:
+            controls.set_flag(conn, name, enabled)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_health_exposes_auto_freeze_additively(self):
+        status, before = self.request("GET", "/v1/health")
+        self.assertEqual(status, 200)
+        self.assertIsNone(before["controls"]["auto_freeze"]["last"])
+        self.assertEqual(before["controls"]["auto_freeze"]["armed"][0]["observed"], 0)
+        for key in ("safe_mode", "frozen", "freezes", "flags"):
+            self.assertIn(key, before["controls"])
+
+        self._auto_freeze(4)
+        status, after = self.request("GET", "/v1/health")
+        self.assertEqual(status, 200)
+        auto = after["controls"]["auto_freeze"]
+        self.assertEqual(auto["last"]["trigger"], "breaker_storm")
+        self.assertGreaterEqual(auto["last"]["observed"], auto["last"]["threshold"])
+        self.assertTrue(auto["last"]["active"])
+        self.assertEqual(auto["last"]["threshold"], 3)
+        self.assertEqual(auto["last"]["window_seconds"], 300)
+        self.assertEqual(auto["armed"][0]["observed"], 4)
+        self.assertEqual(after["controls"]["frozen"], ["external"])
+
+    def test_health_after_unfreeze_keeps_the_record_inactive(self):
+        from daythread import controls
+
+        self._auto_freeze(3)
+        conn = connect(self.db_path)
+        try:
+            controls.unfreeze(conn, "all")
+            conn.commit()
+        finally:
+            conn.close()
+        status, body = self.request("GET", "/v1/health")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["controls"]["auto_freeze"]["last"]["active"])
+        self.assertEqual(body["controls"]["frozen"], [])
+
+    def test_health_survives_an_unreadable_controls_store(self):
+        conn = connect(self.db_path)
+        try:
+            conn.execute("ALTER TABLE freezes DROP COLUMN cleared_by")
+            conn.commit()
+        finally:
+            conn.close()
+        status, body = self.request("GET", "/v1/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["controls"]["safe_mode"])
+        self.assertIn("error", body["controls"])
+        self.assertEqual(body["controls"]["auto_freeze"], {"armed": [], "last": None})
+
+    def test_metrics_export_flags_and_auto_freeze_families(self):
+        from daythread import controls
+
+        text = self._metrics_text()
+        for name in sorted(controls.FLAG_DEFAULTS):
+            self.assertIn('daythread_flag{{name="{}"}} 0'.format(name), text)
+        self.assertIn('daythread_auto_freeze_total{trigger="breaker_storm"} 0', text)
+        self.assertIn('daythread_auto_freeze_active{trigger="breaker_storm"} 0', text)
+
+        self._auto_freeze(4)
+        text = self._metrics_text()
+        self.assertIn('daythread_auto_freeze_total{trigger="breaker_storm"} 1', text)
+        self.assertIn('daythread_auto_freeze_active{trigger="breaker_storm"} 1', text)
+
+        conn = connect(self.db_path)
+        try:
+            controls.auto_freeze(conn, "breaker_storm", 9)
+            conn.commit()
+            controls.unfreeze(conn, "all")
+            conn.commit()
+        finally:
+            conn.close()
+        text = self._metrics_text()
+        self.assertIn('daythread_auto_freeze_total{trigger="breaker_storm"} 1', text)
+        self.assertIn('daythread_auto_freeze_active{trigger="breaker_storm"} 0', text)
+
+    def test_metrics_flag_labels_stay_bounded_to_the_documented_names(self):
+        from daythread import controls
+
+        self._set_flag("local_model", True)
+        text = self._metrics_text()
+        self.assertIn('daythread_flag{name="local_model"} 1', text)
+        names = set(re.findall(r'daythread_flag\{name="([^"]+)"\}', text))
+        self.assertEqual(names, set(controls.FLAG_DEFAULTS))
+
+    def test_metrics_surface_is_still_reachable_with_an_unreadable_store(self):
+        conn = connect(self.db_path)
+        try:
+            conn.execute("ALTER TABLE freezes DROP COLUMN cleared_by")
+            conn.commit()
+        finally:
+            conn.close()
+        text = self._metrics_text()
+        self.assertIn("daythread_safe_mode 1", text)
+        self.assertIn('daythread_auto_freeze_total{trigger="breaker_storm"} 0', text)
+        self.assertNotIn("Traceback", text)
 
     def test_run_preview_redacts_a_secret_in_the_plan(self):
         # #358 F3: the read surfaces must not render the raw plan an approver

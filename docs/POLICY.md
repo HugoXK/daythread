@@ -102,7 +102,31 @@ preview, and the proposed-step ledger payload is redacted too. Raw arguments sta
 `runs.plan` because execution and resume need them; they are never copied into the decision item or
 the approval summary.
 
-## 9. Non-goals
+## 9. Automatic freezes are observable, and their labels are bounded
+
+A freeze the system applied itself must be distinguishable from one a human
+applied. `/v1/health` `controls.auto_freeze` is additive: `armed` lists the
+documented threshold/window pair and the count in the window for every wired
+trigger, and `last` names the newest recorded episode (`trigger`, `observed`,
+`threshold`, `window_seconds`, `freeze_id`, `created_at`, `active`); it is
+`null` before the first episode and stays after `dt unfreeze` with
+`active: false`. `/metrics` exports `daythread_auto_freeze_total{trigger}` (the
+number of recorded episodes, monotonic: a storm that repeats while the scope is
+frozen writes nothing) and `daythread_auto_freeze_active{trigger}` (1 only while
+that freeze is active), and `daythread_flag{name}` for every documented flag.
+The banner says the freeze was automatic and carries the observed count,
+threshold and window; manual and safe-mode text is unchanged either way.
+
+Label cardinality is fixed by code, not by data: the only `trigger` values are
+the ones in `AUTO_FREEZE_TRIGGERS` and the only `name` values are the keys of
+`FLAG_DEFAULTS`, so no stored row, setting, or user string can add a series.
+These surfaces are reads: they write nothing and never decide a gate. An
+unreadable controls store fails closed exactly as the rest of the controls
+surface does — the health document keeps `safe_mode: true` and its `error`, the
+auto-freeze key degrades to `{"armed": [], "last": null}`, and `/metrics` and the
+banner still render rather than raising.
+
+## 10. Non-goals
 
 No Cedar/Rego/OPA dependency, no remote policy server, no per-tenant hierarchy in the local core, and
 no regex: patterns are globs (`*`, `?`, `[abc]`).

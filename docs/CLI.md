@@ -977,6 +977,23 @@ non-positive value falls back to the documented default). The card's other two
 triggers, repeated auth failures and ledger tamper, are not wired yet: neither
 has a durable signal to count, so counting them would be invented state.
 
+An automatic freeze is visible as its own state, not just as a generic freeze:
+`/v1/health` `controls.auto_freeze` carries `armed` (the documented
+`threshold`/`window_seconds` pair and the observed count in the window for every
+wired trigger) and `last` (`trigger`, `observed`, `threshold`, `window_seconds`,
+`freeze_id`, `created_at`, `active`) — `last` is `null` before the first
+episode and stays after `dt unfreeze` with `active: false`. `/metrics` exports
+`daythread_auto_freeze_total{trigger=...}` (one per recorded episode, monotonic)
+and `daythread_auto_freeze_active{trigger=...}` (1 only while that freeze is
+active), plus `daythread_flag{name=...}` for every documented flag. The UI banner
+says `External actions frozen automatically: breaker storm (N openings in W s).`
+instead of the raw `auto_freeze:breaker_storm` token; a manual freeze keeps
+`Frozen (<scope>): <reason>`. Both label sets are fixed by code
+(`FLAG_DEFAULTS`, `AUTO_FREEZE_TRIGGERS`), never taken from settings or rows. An
+unreadable controls store keeps the fail-closed status (`safe_mode: true` plus
+`error`) and reports `auto_freeze: {"armed": [], "last": null}`; `/metrics` and
+the banner still render that state and never raise.
+
 **Safe mode** is local-only: it forces `model.egress=local_only` and refuses
 connector calls, MCP calls, webhook ingest, and sync push/pull before any
 lookup, so a tool or connector cannot talk its way past it. It also exposes

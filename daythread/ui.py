@@ -476,15 +476,30 @@ def _controls_banner(conn) -> str:
     """
     try:
         state = controls.status(conn)
+        auto = controls.auto_freeze_status(conn)
     except Exception:  # noqa: BLE001 - the page must render without controls
         return ""
     lines = []
     if state.get("safe_mode"):
         lines.append("Safe mode: local-only, external actions refused.")
+    last = auto.get("last") or {}
     for freeze in state.get("freezes", []):
-        lines.append(
-            "Frozen ({}): {}".format(freeze["scope"], freeze["reason"])
+        trigger = controls.auto_freeze_trigger(freeze.get("reason"))
+        if trigger is None:
+            lines.append(
+                "Frozen ({}): {}".format(freeze["scope"], freeze["reason"])
+            )
+            continue
+        # An automatic freeze says so, with the numbers it saw (#406).  The
+        # label is a fixed mapping, never the stored reason.
+        line = "{} actions frozen automatically: {}".format(
+            str(freeze["scope"]).capitalize(), controls.auto_freeze_label(trigger)
         )
+        if last.get("freeze_id") == freeze.get("id") and last.get("observed"):
+            line += " ({} openings in {} s)".format(
+                last["observed"], last["window_seconds"]
+            )
+        lines.append(line + ".")
     if not lines:
         return ""
     return (
