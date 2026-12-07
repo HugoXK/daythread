@@ -492,19 +492,25 @@ def seatbelt_profile(
     # files even when ``fs_write`` names no directory that covers them.  One
     # literal per file, not the home: a narrowed declaration stays narrowed.
     harness: List[str] = []
-    granted = [str(item) for item in reads + writes]
+    # A write grant is readable; a read grant is not writable. Coverage for the
+    # write block is therefore decided from ``fs_write`` alone (#341 F1): with
+    # ``fs_read=("$HOME",)`` every database path is "already covered" for reads,
+    # which used to empty the harness grant and leave ``(allow file-write*)``
+    # without a database literal, so the child died at its first SQLite open.
+    granted_writes = [str(item) for item in writes]
     if run_db is not None:
         db = Path(run_db).resolve()
         for path in [db] + [Path(str(db) + suffix) for suffix in ("-wal", "-shm")]:
-            if not _path_covered(path, granted):
+            if not _path_covered(path, granted_writes):
                 harness.append(str(path))
     # Harness grant: the step temp directory (#335). ``_child_env`` points the
     # child's ``TMPDIR`` here for every backend, so without this subpath the
     # first ``tempfile`` call is denied while ``enforceability()`` still
-    # reports the profile as enforced. A declared root that already covers the
-    # directory wins and is not duplicated.
+    # reports the profile as enforced. A declared write root that already
+    # covers the directory wins and is not duplicated; a read-only grant over
+    # it does not, because that grant cannot host a write.
     step_root = Path(step_temp).resolve()
-    temp_grant = [] if _path_covered(step_root, granted) else [str(step_root)]
+    temp_grant = [] if _path_covered(step_root, granted_writes) else [str(step_root)]
     lines = [
         "(version 1)",
         "(deny default)",
@@ -596,14 +602,23 @@ def docker_args(
     if profile.fs_write == sandbox_profile.DEFAULT_FS_WRITE:
         args += ["--tmpfs", "/tmp"]
     args += ["--entrypoint", ""]
-    for path in resolve_paths(profile.fs_read, home, temp, "fs_read"):
-        args += ["-v", "{}:{}:ro".format(path, path)]
     writes = _fold_nested([
         path
         for path in resolve_paths(profile.fs_write, home, temp, "fs_write")
         # ``$HOME`` may itself be ``/tmp``; that mount would shadow the tmpfs.
         if str(path) != "/tmp"
     ])
+    write_roots = [str(path) for path in writes]
+    for path in resolve_paths(profile.fs_read, home, temp, "fs_read"):
+        # ``fs_read=("$HOME",)`` and the default write surface mount the same
+        # source at the same target twice; Docker refuses that pair with
+        # ``Duplicate mount point`` (rc 125, #341 F2). Equality is what Docker
+        # rejects, so equality is what is skipped: a read root merely nested
+        # under a write root keeps its read-only mount, which has a distinct
+        # target and states the declared intent (#299).
+        if str(path) in write_roots:
+            continue
+        args += ["-v", "{}:{}:ro".format(path, path)]
     for path in writes:
         args += ["-v", "{}:{}".format(path, path)]
     args += [

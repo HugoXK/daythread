@@ -191,6 +191,36 @@ class GeneratorTest(unittest.TestCase):
                 writes = self._paths(self._block(policy, "(allow file-write*"))
                 self.assertNotIn(str(self.home), writes)
 
+    def test_seatbelt_grants_the_run_database_under_a_read_only_home(self):
+        """A ``fs_read`` grant does not satisfy the write block (#341 F1).
+
+        ``fs_read=("$HOME",)`` covers every database path for the *read* block.
+        Coverage for the write block must be decided from ``fs_write`` alone:
+        the read block may use ``reads + writes``, the write block only
+        ``writes``.  Otherwise the harness grant is skipped, ``file-write*``
+        holds no database literal, the child dies at its first SQLite open under
+        ``(deny default)`` -- and ``enforceability()`` still reports the profile
+        as enforced, which is what let the shape ship.
+        """
+        run_db = self.home / "daythread.db"
+        sidecars = [run_db] + [Path(str(run_db) + suffix) for suffix in ("-wal", "-shm")]
+        for profile in (SandboxProfile(fs_read=("$HOME",), fs_write=()),
+                        SandboxProfile(fs_read=("$HOME",), fs_write=("$HOME/out",))):
+            with self.subTest(read=list(profile.fs_read), write=list(profile.fs_write)):
+                policy = sandbox.seatbelt_profile(
+                    profile, self.home, self.step, run_db=run_db)
+                literals = self._literals(self._block(policy, "(allow file-write*"))
+                for path in sidecars:
+                    self.assertIn(
+                        str(path), literals,
+                        "file-write* does not grant {} for fs_read={} fs_write={}"
+                        .format(path, list(profile.fs_read), list(profile.fs_write)),
+                    )
+                # The read grant must not become a write subpath: a narrowed
+                # declaration stays narrowed in the block that is enforced.
+                writes = self._paths(self._block(policy, "(allow file-write*"))
+                self.assertNotIn(str(self.home), writes)
+
     def test_seatbelt_limits_fail_closed(self):
         with self.assertRaises(SandboxUnsupported) as caught:
             self._policy(profile_limits())
@@ -222,6 +252,22 @@ class GeneratorTest(unittest.TestCase):
             only_temp[i + 1] for i, item in enumerate(only_temp) if item == "-v"
         ]
         self.assertIn("{}:{}".format(self.step, self.step), mounts)
+
+    def test_docker_mounts_a_home_read_root_once(self):
+        """A read root covered by a write root is not mounted twice (#341 F2).
+
+        ``fs_read=("$HOME",)`` emits ``-v $HOME:$HOME:ro`` and the default write
+        surface emits ``-v $HOME:$HOME``.  Docker refuses that pair with
+        ``Duplicate mount point`` (rc 125).  The read-write mount already makes
+        the tree readable, so the read-only copy is the one that goes.
+        """
+        args = self._docker(SandboxProfile(fs_read=("$HOME",)))
+        mounts = [args[i + 1] for i, item in enumerate(args) if item == "-v"]
+        targets = [item.split(":")[1] for item in mounts]
+        self.assertEqual(len(targets), len(set(targets)),
+                         "duplicate mount target in {}".format(mounts))
+        self.assertIn("{}:{}".format(self.home, self.home), mounts)
+        self.assertNotIn("{}:{}:ro".format(self.home, self.home), mounts)
 
     def test_docker_tmpfs_is_only_the_undeclared_argv(self):
         """A declared write surface gets no ``/tmp`` that it did not ask for.
