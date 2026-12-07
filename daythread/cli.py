@@ -45,6 +45,7 @@ from . import (
     oauth,
     obs,
     outbound,
+    perf,
     planner,
     policy,
     policy_store,
@@ -1021,6 +1022,17 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--update-baseline", action="store_true",
                          help="rewrite the metrics block of the suite baseline")
 
+    profile_p = sub.add_parser("profile", help="profile a bench scenario")
+    profile_sub = profile_p.add_subparsers(dest="profile_cmd", required=True)
+    profile_run = profile_sub.add_parser(
+        "run", help="measure wall time, CPU, RSS, allocations, and query plans"
+    )
+    profile_run.add_argument("scenario")
+    profile_run.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+
     redteam_p = sub.add_parser("redteam", help="run the offline red-team corpus")
     redteam_p.add_argument("--fast", action="store_true",
                            help="run only the cases marked for the pull-request subset")
@@ -1561,6 +1573,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 )
     elif cmd == "bench":
         _bench(args)
+    elif cmd == "profile":
+        _profile(args)
     elif cmd == "redteam":
         _redteam(args)
     elif cmd == "backup":
@@ -4054,6 +4068,23 @@ def _bench(args: argparse.Namespace) -> None:
                 ", ".join(failed) or "one or more safety checks"
             )
         )
+
+
+def _profile(args: argparse.Namespace) -> None:
+    result = perf.run_profile(args.scenario)
+    if args.as_json:
+        _print_json(result)
+    else:
+        print("profile {}".format(result["scenario"]))
+        for key in ("wall_ms", "cpu_ms", "rss_mb", "alloc_peak_mb"):
+            value = result.get(key)
+            print("  {:<14} {}".format(key, "unsupported" if value is None else value))
+        for item in result["query_plans"]:
+            print("  {:<20} {}  {}".format(
+                item["name"], "ok" if item["ok"] else "MISS", item["detail"]))
+    failed = [name for name, ok in result["checks"].items() if ok is False]
+    if failed:
+        raise BenchError("profile failed: {}".format(", ".join(failed) or result["error"]))
 
 
 def _secret(args: argparse.Namespace, conn, home: Path) -> None:

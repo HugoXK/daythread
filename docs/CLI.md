@@ -19,6 +19,7 @@
 | `dt model list\|usage` | model config and usage |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
+| `dt profile run <scenario> [--json]` | wall/CPU/RSS/allocations + query-plan gate (see [`docs/PERFORMANCE.md`](PERFORMANCE.md)) |
 | `dt redteam [--fast] [--out report.json]` | offline red-team corpus (see below) |
 
 ## Doctor report
