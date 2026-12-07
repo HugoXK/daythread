@@ -2711,20 +2711,337 @@ def _connector_card(
             + '<p class="authorize-hint">Removes the stored token. Synced rows '
             "stay until connector data is deleted.</p></details>"
         )
-        rows.append(
-            '<li class="card" data-fact="{id}">'
-            '<p><strong>{subject}</strong> · {predicate} = {value}</p>'
-            '<p class="muted"><code>{id}</code> · score {score:.3f} · '
-            "importance {importance:.2f}{flags}</p>"
-            "<div>{actions}</div></li>".format(
-                id=esc(fact["id"]),
-                subject=esc(fact["subject_id"]),
-                predicate=esc(fact["predicate"]),
-                value=esc(fact["object"]),
-                score=float(fact["score"]),
-                importance=float(fact["importance"]),
-                flags=" · " + ", ".join(flags) if flags else "",
-                actions="".join(actions),
+    error_html = (
+        '<p class="conn-error">{}</p>'.format(esc(error)) if error else ""
+    )
+    recent_html = _connector_recent(list(recent or []))
+    return (
+        '<li class="connector-card{extra}" data-connector="{id}">'
+        '<div class="connector-head"><div class="connector-ident">{mark}'
+        "<div><h3>{name}</h3>"
+        '<p class="connector-sub">{provider} · {auth}</p></div></div>'
+        '<span class="badge {tone}">{status}</span></div>'
+        '<p class="connector-desc">{description}</p>'
+        "{survey}{recent}{error}"
+        '<div class="connector-actions">{action}{secondary}</div></li>'
+    ).format(
+        extra=" is-demo" if auth == "mock" else "",
+        id=esc(connector_id),
+        mark=_connector_mark(connector_id),
+        name=esc(item.get("name") or connector_id),
+        provider=esc(_PROVIDER_LABEL.get(provider, provider)),
+        auth=esc(auth),
+        tone=tone,
+        status=esc(status),
+        description=esc(item.get("description") or "No description."),
+        survey=survey,
+        recent=recent_html,
+        error=error_html,
+        action=action,
+        secondary=secondary,
+    )
+
+
+def _connector_section(
+    key: str,
+    title: str,
+    note: str,
+    group: List[Dict[str, Any]],
+    csrf: str,
+    conn,
+    stored: Dict[str, int],
+    recent: Dict[str, List[Dict[str, Any]]],
+) -> str:
+    if not group:
+        return ""
+    cards = "".join(
+        _connector_card(
+            item,
+            csrf,
+            conn,
+            stored.get(str(item.get("id") or ""), 0),
+            recent.get(str(item.get("id") or ""), []),
+        )
+        for item in group
+    )
+    return (
+        '<section class="provider-section" aria-labelledby="providers-{key}">'
+        '<div class="provider-head"><h2 id="providers-{key}">{title}</h2>'
+        '<span class="muted">{note}</span></div>'
+        '<ul class="connector-grid">{cards}</ul></section>'
+    ).format(
+        key=esc(key),
+        title=esc(title),
+        note=esc(note),
+        cards=cards,
+    )
+
+
+def connections_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+    notice: Optional[Dict[str, Any]] = None,
+) -> str:
+    items = connectors_module.list_connectors(conn)
+    stored = {
+        str(row["connector"]): int(row["n"])
+        for row in conn.execute(
+            "SELECT connector, COUNT(*) AS n FROM connector_items "
+            "GROUP BY connector"
+        ).fetchall()
+    }
+    recent: Dict[str, List[Dict[str, Any]]] = {}
+    for row in conn.execute(
+        """
+        SELECT connector, kind, external_id, payload FROM (
+            SELECT connector, kind, external_id, payload,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY connector ORDER BY ts DESC, id DESC
+                   ) AS rn
+            FROM connector_items
+        ) WHERE rn <= 3 ORDER BY connector, rn
+        """
+    ).fetchall():
+        recent.setdefault(str(row["connector"]), []).append(
+            {
+                "kind": row["kind"],
+                "external_id": row["external_id"],
+                "payload": row["payload"],
+            }
+        )
+
+    def rank(item: Dict[str, Any]) -> int:
+        if item.get("error"):
+            return 0
+        if item.get("status") == "connected":
+            return 1
+        if item.get("auth") == "mock":
+            return 3
+        return 2
+
+    items.sort(
+        key=lambda item: (rank(item), str(item.get("name") or item.get("id")).lower())
+    )
+    broken = [item for item in items if item.get("error")]
+    connected = [
+        item
+        for item in items
+        if not item.get("error") and item.get("status") == "connected"
+    ]
+    available = [
+        item
+        for item in items
+        if not item.get("error")
+        and item.get("status") != "connected"
+        and item.get("auth") != "mock"
+    ]
+    demo = [
+        item
+        for item in items
+        if not item.get("error")
+        and item.get("status") != "connected"
+        and item.get("auth") == "mock"
+    ]
+
+    sections = [
+        _connector_section(
+            "attention",
+            "Needs attention",
+            _count(len(broken), "provider"),
+            broken,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+        _connector_section(
+            "connected",
+            "Connected",
+            _count(len(connected), "provider"),
+            connected,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+        _connector_section(
+            "available",
+            "Available",
+            "authorize once, then sync",
+            available,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+        _connector_section(
+            "demo",
+            "Demo",
+            "fixtures only · no network",
+            demo,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+    ]
+
+    notice_html = ""
+    if notice:
+        kind = str(notice.get("kind") or "")
+        connector_id = str(notice.get("id") or "")
+        name = next(
+            (
+                str(item.get("name") or connector_id)
+                for item in items
+                if str(item.get("id") or "") == connector_id
+            ),
+            connector_id,
+        )
+        if kind == "sync":
+            extra = ""
+            if notice.get("cap_hit"):
+                extra = " More rows are queued; sync again to drain them."
+            notice_html = (
+                '<p class="conn-notice" role="status" data-sync-notice>'
+                "Synced <strong>{name}</strong>: {inserted} new of {items} "
+                "fetched.{extra}</p>"
+            ).format(
+                name=esc(name),
+                inserted=int(notice.get("inserted") or 0),
+                items=int(notice.get("items") or 0),
+                extra=esc(extra),
+            )
+        elif kind == "disconnect":
+            notice_html = (
+                '<p class="conn-notice" role="status" data-sync-notice>'
+                "Disconnected <strong>{}</strong>. The stored token was "
+                "removed.</p>".format(esc(name))
+            )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">System</p>'
+        "<h1>Connections</h1>"
+        '<p class="muted">One place per provider the agent may read from. '
+        "Tokens stay in the encrypted local vault, every sync is audited, and a "
+        "freeze blocks the network call before it starts.</p></div>"
+        '<div class="head-meta"><a class="head-link" href="/ui/trust">'
+        'Trust <span aria-hidden="true">→</span></a></div></header>',
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        notice_html,
+        '<div class="stats stats-4">'
+        '<div class="stat"><span class="stat-label">Connected</span>'
+        '<span class="stat-value">{connected}</span></div>'
+        '<div class="stat"><span class="stat-label">Ready to add</span>'
+        '<span class="stat-value">{available}</span></div>'
+        '<div class="stat"><span class="stat-label">Errors</span>'
+        '<span class="stat-value">{broken}</span></div>'
+        '<div class="stat"><span class="stat-label">Registry</span>'
+        '<span class="stat-value">{total}</span></div></div>'.format(
+            connected=len(connected),
+            available=len(available),
+            broken=len(broken),
+            total=len(items),
+        ),
+        "".join(sections)
+        or '<p class="empty">No connectors registered.</p>',
+        '<section class="panel" aria-labelledby="provider-notes">'
+        '<div class="panel-head"><h2 id="provider-notes">How authorization works</h2>'
+        "</div><ul class=\"notes\">"
+        "<li>OAuth providers authorize in the browser, or from the terminal "
+        "with <code>dt connector auth &lt;id&gt;</code>. The agent token never "
+        "travels through the consent page; it is stored in the encrypted vault. "
+        "Set the client id once with "
+        "<code>dt config set oauth.&lt;provider&gt;.client_id ...</code>.</li>"
+        "<li>A failed sync keeps the last successful rows; Retry sync re-runs "
+        "the same connector without touching the token. Re-authorize when the "
+        "token is expired or its scopes changed.</li>"
+        "<li>Demo connectors never touch the network. They exist so a fresh "
+        "install has a working agenda before any account is linked.</li>"
+        "</ul></section>",
+    ]
+    return _shell(
+        "Connections",
+        page_nonce,
+        "\n".join(body),
+        {"connected": len(connected), "total": len(items)},
+        "",
+        embed_token=embed_token,
+    )
+
+
+def _format_money(value: Any) -> str:
+    try:
+        return "${:.2f}".format(float(value))
+    except (TypeError, ValueError):
+        return str(value or "—")
+
+
+def trust_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+    home: Optional[Path] = None,
+) -> str:
+    state = controls.status(conn)
+    day_budget = budgets.state(conn)["day"]
+    flags = controls.list_flags(conn)
+    freezes = state.get("freezes") or []
+
+    freeze_rows = "".join(
+        '<li class="freeze-row" data-freeze="{scope}">'
+        '<span class="badge bad">{scope}</span>'
+        '<span class="freeze-main"><span class="freeze-reason">{reason}</span>'
+        '<span class="freeze-meta">since {created}</span></span>'
+        '<form class="inline" method="post" action="/ui/trust">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="unfreeze">'
+        '<input type="hidden" name="scope" value="{scope}">'
+        '<button type="submit">Lift freeze</button></form></li>'.format(
+            scope=esc(item.get("scope") or "all"),
+            reason=esc(item.get("reason") or "no reason recorded"),
+            created=esc(_brief_time(item.get("created_at")) or "unknown"),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field("/ui/trust"),
+        )
+        for item in freezes
+    ) or '<li class="empty">No scope is frozen.</li>'
+
+    flag_rows = "".join(
+        '<li class="flag-row"><span>{name}</span>'
+        '<span class="badge {tone}">{value}</span></li>'.format(
+            name=esc(item.get("name") or "flag"),
+            tone="ok" if item.get("enabled") else "tag",
+            value="on" if item.get("enabled") else "off",
+        )
+        for item in flags
+    ) or '<li class="empty">No feature flags recorded.</li>'
+
+    budget_rows = []
+    for dimension in ("tokens", "usd", "call"):
+        used = day_budget.get("used", {}).get(dimension, 0.0)
+        limit = day_budget.get("limits", {}).get(dimension)
+        if dimension == "usd":
+            used_text, limit_text = _format_money(used), _format_money(limit)
+        else:
+            used_text = "{:,.0f}".format(float(used or 0))
+            limit_text = "no cap" if limit is None else "{:,.0f}".format(float(limit))
+        budget_rows.append(
+            '<div class="budget-row"><span class="budget-label">{dimension}</span>'
+            '<span class="budget-value">{used} / {limit}</span>'
+            "{meter}</div>".format(
+                dimension=esc(dimension),
+                used=esc(used_text),
+                limit=esc(limit_text),
+                meter=_meter(
+                    used,
+                    limit,
+                    "{} of {} {} used".format(used_text, limit_text, dimension),
+                ),
             )
         )
     body = [
