@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 
 from daythread import connector_governor as governor
-from daythread import connectors, obs
+from daythread import connectors, maintenance, obs
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db
 from daythread.errors import EgressDenied, ValidationError
@@ -269,6 +270,142 @@ class GovernorTest(unittest.TestCase):
         self.assertTrue(self.governor.acquire("example.echo", "echo").allowed)
         self.assertEqual(
             self.governor.explain("example.echo", "echo")["minute_count"], 1
+        )
+
+    def test_stale_read_cannot_over_admit(self):
+        # Two processes can read the same window before either charges; the
+        # conditional upsert must still refuse the second spend.  Patching the
+        # read simulates the stale one deterministically.
+        self.governor.set_limits("example.echo", "echo", rpm=1, daily=100, burst=1)
+        self.governor._read_count = lambda *args, **kwargs: 0
+        first = self.governor.acquire("example.echo", "echo")
+        self.assertTrue(first.allowed)
+        second = self.governor.acquire("example.echo", "echo")
+        self.assertFalse(second.allowed)
+        self.assertEqual(second.reason, "minute_quota")
+        row = self.conn.execute(
+            "SELECT count FROM connector_usage"
+            " WHERE connector=? AND action=? AND window_start=?",
+            ("example.echo", "echo", first.window),
+        ).fetchone()
+        self.assertEqual(int(row["count"]), 1)
+
+    def test_denial_does_not_spend_half_a_slot(self):
+        self.governor.set_limits("example.echo", "echo", rpm=1, daily=100, burst=1)
+        self.governor._read_count = lambda *args, **kwargs: 0
+        first = self.governor.acquire("example.echo", "echo")
+        self.assertTrue(first.allowed)
+        denied = self.governor.acquire("example.echo", "echo")
+        self.assertEqual(denied.reason, "minute_quota")
+        # The minute guard refused the charge, and the day charge made before
+        # it in the same transaction was rolled back: no half-spent slot.
+        day = self.conn.execute(
+            "SELECT count FROM connector_usage"
+            " WHERE connector=? AND action=? AND window_start=?",
+            ("example.echo", "echo", first.day_window),
+        ).fetchone()
+        minute = self.conn.execute(
+            "SELECT count FROM connector_usage"
+            " WHERE connector=? AND action=? AND window_start=?",
+            ("example.echo", "echo", first.window),
+        ).fetchone()
+        self.assertEqual(int(day["count"]), 1)
+        self.assertEqual(int(minute["count"]), 1)
+        self.assertGreaterEqual(obs.snapshot(self.conn).get("connector.rate_limited", 0), 1)
+
+    def test_daily_denial_leaves_counts_untouched(self):
+        self.governor.set_limits("example.echo", "echo", rpm=5, daily=1, burst=1)
+        first = self.governor.acquire("example.echo", "echo")
+        self.assertTrue(first.allowed)
+        denied = self.governor.acquire("example.echo", "echo")
+        self.assertEqual(denied.reason, "daily_quota")
+        rows = {
+            row["window_start"]: int(row["count"])
+            for row in self.conn.execute(
+                "SELECT window_start, count FROM connector_usage"
+                " WHERE connector=? AND action=?",
+                ("example.echo", "echo"),
+            )
+        }
+        self.assertEqual(rows[first.day_window], 1)
+        self.assertEqual(rows[first.window], 1)
+
+    def test_usage_trim_keeps_recent_windows(self):
+        decision = self.governor.acquire("example.echo", "echo")
+        self.assertTrue(decision.allowed)
+        self.conn.executemany(
+            "INSERT INTO connector_usage(connector, action, window_start, count)"
+            " VALUES(?, ?, ?, ?)",
+            [
+                ("example.echo", "echo", "m:2000-01-01T00:00", 4),
+                ("example.echo", "echo", "d:2000-01-01", 4),
+                (
+                    "example.echo",
+                    "echo",
+                    "a:m:2000-01-01T00:00:minute_quota:echo",
+                    1,
+                ),
+            ],
+        )
+        self.conn.commit()
+        self.assertEqual(self.governor.trim(), 3)
+        left = {
+            row["window_start"]
+            for row in self.conn.execute(
+                "SELECT window_start FROM connector_usage WHERE connector=? AND action=?",
+                ("example.echo", "echo"),
+            )
+        }
+        self.assertEqual(left, {decision.window, decision.day_window})
+        self.assertEqual(
+            self.governor.explain("example.echo", "echo")["minute_count"], 1
+        )
+        with self.assertRaises(ValidationError):
+            self.governor.trim(older_than_days=0)
+
+    def test_maintenance_prune_trims_usage(self):
+        self.governor.acquire("example.echo", "echo")
+        self.conn.execute(
+            "INSERT INTO connector_usage(connector, action, window_start, count)"
+            " VALUES(?, ?, ?, ?)",
+            ("example.echo", "echo", "m:2000-01-01T00:00", 2),
+        )
+        self.conn.commit()
+        removed = maintenance.prune(self.conn)
+        self.assertEqual(removed.get("connector_usage"), 1)
+
+    def test_corrupt_reset_is_audited(self):
+        minute_key, _ = self.governor.window_keys()
+        self.conn.execute(
+            "INSERT INTO connector_usage(connector, action, window_start, count)"
+            " VALUES(?, ?, ?, ?)",
+            ("example.echo", "echo", minute_key, "not-a-number"),
+        )
+        self.conn.commit()
+        with self.assertLogs("daythread.connector_governor", level="WARNING"):
+            self.governor.acquire("example.echo", "echo")
+        rows = self.conn.execute(
+            "SELECT target, detail FROM audit WHERE action = ?",
+            (governor.RESET_AUDIT_ACTION,),
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "example.echo:echo")
+        self.assertIn(minute_key, rows[0]["detail"])
+
+    def test_parse_http_date_retry_after(self):
+        self.assertEqual(
+            governor.parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0
+        )
+        future = format_datetime(
+            datetime.now(timezone.utc) + timedelta(seconds=90), usegmt=True
+        )
+        seconds = governor.parse_retry_after(future)
+        self.assertIsNotNone(seconds)
+        self.assertTrue(1 <= seconds <= 90)
+        self.assertIsNone(governor.parse_retry_after("not a date and not seconds"))
+        self.assertEqual(
+            governor.parse_retry_after("Wed, 21 Oct 2037 07:28:00 GMT"),
+            governor.MAX_RETRY_AFTER,
         )
 
     def test_cli_limits_and_explain(self):

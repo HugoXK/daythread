@@ -12,8 +12,14 @@
   `Retry-After` is capped and persisted; a denial raises `EgressDenied` with
   `reason` `minute_quota`/`daily_quota`/`retry_after`/`governor_unavailable` and
   writes one `connector.quota_exceeded` audit row per window; unreadable
-  governor state fails closed. A manifest may lower its own quota but a re-seed
-  that would raise it keeps the stored row. New: `dt connector limits [id]`,
+  governor state fails closed. One admit is one `BEGIN IMMEDIATE` transaction
+  with a conditional upsert per window, so two processes cannot both spend the
+  last slot and a denial never spends half a slot; `connector_usage` is trimmed
+  to the last two UTC days by the maintenance tick (`dt maintenance prune`),
+  and a corrupt counter is reset with a `connector.quota_reset` audit row.
+  `Retry-After` also accepts the RFC 7231 HTTP-date form. A manifest may lower
+  its own quota but a re-seed that would raise it keeps the stored row. New:
+  `dt connector limits [id]`,
   `dt connector governor <id> <action> [--lane] [--explain]`, and the metrics
   `connector.rate_limited`, `connector.quota_used`, `connector.governor_wait_ms`,
   `connector.burst_rejections`.

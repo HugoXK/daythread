@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
-from . import connectors
+from . import connector_governor, connectors
 
 FINAL_RUN_STATES = (
     "completed",
@@ -142,6 +142,14 @@ def prune(
         removed["connector_items"] = conn.execute(
             "DELETE FROM connector_items WHERE ts < ?", (cutoff,)
         ).rowcount
+
+    # Governor usage keeps its own, much shorter retention: the quota windows
+    # are per minute and the table would otherwise grow without bound.  It does
+    # not follow `older_than_days`, because keeping two days is what lets a
+    # request just after midnight still read the previous UTC day bucket.
+    removed["connector_usage"] = connector_governor.trim(
+        conn, older_than_days=connector_governor.USAGE_RETENTION_DAYS
+    )
 
     old_window = int(time.time()) - 2 * 86400
     removed["api_rate"] = conn.execute(

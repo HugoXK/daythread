@@ -23,6 +23,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from . import obs
@@ -40,6 +41,11 @@ BACKGROUND = "background"
 LANES = (INTERACTIVE, BACKGROUND)
 
 AUDIT_ACTION = "connector.quota_exceeded"
+RESET_AUDIT_ACTION = "connector.quota_reset"
+#: How many days of ``connector_usage`` rows are kept.  Two days keeps the
+#: whole previous UTC day, so a request that arrives just after midnight can
+#: still read the day bucket it is about to spend against.
+USAGE_RETENTION_DAYS = 2
 
 logger = obs.get_logger("daythread.connector_governor")
 
@@ -75,13 +81,35 @@ def day_key(stamp: datetime) -> str:
     return "d:{}".format(_utc(stamp).strftime("%Y-%m-%d"))
 
 
+def _parse_http_date(text: str) -> Optional[int]:
+    """Seconds until an RFC 7231 HTTP-date ``Retry-After``, or ``None``.
+
+    A date in the past means "retry now" and yields ``0``; a date the server
+    sends without a zone is read as UTC, which is what RFC 7231 requires.
+    """
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    seconds = int((parsed - datetime.now(timezone.utc)).total_seconds())
+    if seconds <= 0:
+        return 0
+    return min(seconds, MAX_RETRY_AFTER)
+
+
 def parse_retry_after(value: Any) -> Optional[int]:
     """Seconds to wait from a ``Retry-After`` value, or ``None`` when garbage.
 
     Integers are capped at :data:`MAX_RETRY_AFTER`, and a digit string longer
     than nine characters is capped without being converted: a provider must not
     be able to make the governor allocate a huge integer, and a negative,
-    fractional, or non-numeric value is rejected rather than guessed.
+    fractional, or non-numeric value is rejected rather than guessed.  The
+    RFC 7231 HTTP-date form is accepted too, so a provider that answers with a
+    date still slows the next call instead of being ignored.
     """
     if value is None or isinstance(value, bool):
         return None
@@ -94,7 +122,7 @@ def parse_retry_after(value: Any) -> Optional[int]:
     else:
         text = str(value).strip()
         if not text.isdigit():
-            return None
+            return _parse_http_date(text)
         if len(text.lstrip("0") or "0") > 9:
             return MAX_RETRY_AFTER
         seconds = int(text)
@@ -480,9 +508,70 @@ class ConnectorGovernor:
     ) -> Decision:
         now = self.now()
         window, day_window = self.window_keys(now)
+        cap = limits["rpm"] + (limits["burst"] if lane == INTERACTIVE else 0)
+        deadline = _from_iso(limits.get("retry_after", ""))
+        if deadline is not None and now < deadline:
+            return self._deny(
+                self._decision(
+                    connector,
+                    action,
+                    lane=lane,
+                    limits=limits,
+                    minute_count=self._read_count(connector, action, window),
+                    daily_count=self._read_count(connector, action, day_window),
+                    window=window,
+                    day_window=day_window,
+                    reason="retry_after",
+                    retry_after_ms=int((deadline - now).total_seconds() * 1000),
+                )
+            )
+        if not dry_run:
+            return self._spend(
+                connector,
+                action,
+                lane=lane,
+                count=count,
+                limits=limits,
+                window=window,
+                day_window=day_window,
+                cap=cap,
+            )
         minute_count = self._read_count(connector, action, window)
         daily_count = self._read_count(connector, action, day_window)
-        decision = Decision(
+        decision = self._decision(
+            connector,
+            action,
+            lane=lane,
+            limits=limits,
+            minute_count=minute_count,
+            daily_count=daily_count,
+            window=window,
+            day_window=day_window,
+        )
+        if daily_count + count > limits["daily"]:
+            decision.reason = "daily_quota"
+            return self._deny(decision)
+        if minute_count + count > cap:
+            decision.reason = "minute_quota"
+            return self._deny(decision)
+        decision.allowed = True
+        return decision
+
+    @staticmethod
+    def _decision(
+        connector: str,
+        action: str,
+        *,
+        lane: str,
+        limits: Dict[str, Any],
+        minute_count: int,
+        daily_count: int,
+        window: str,
+        day_window: str,
+        reason: str = "",
+        retry_after_ms: int = 0,
+    ) -> Decision:
+        return Decision(
             allowed=False,
             connector=connector,
             action=action,
@@ -494,31 +583,81 @@ class ConnectorGovernor:
             daily_count=daily_count,
             window=window,
             day_window=day_window,
+            reason=reason,
+            retry_after_ms=retry_after_ms,
         )
-        deadline = _from_iso(limits.get("retry_after", ""))
-        if deadline is not None and now < deadline:
-            decision.reason = "retry_after"
-            decision.retry_after_ms = int((deadline - now).total_seconds() * 1000)
-            return self._deny(decision)
-        if daily_count + count > limits["daily"]:
-            decision.reason = "daily_quota"
-            return self._deny(decision)
-        cap = limits["rpm"] + (limits["burst"] if lane == INTERACTIVE else 0)
-        if minute_count + count > cap:
-            decision.reason = "minute_quota"
-            return self._deny(decision)
-        if not dry_run:
-            self._charge(connector, action, window, day_window, count)
+
+    def _spend(
+        self,
+        connector: str,
+        action: str,
+        *,
+        lane: str,
+        count: int,
+        limits: Dict[str, Any],
+        window: str,
+        day_window: str,
+        cap: int,
+    ) -> Decision:
+        """Read, decide and charge in one ``BEGIN IMMEDIATE`` transaction.
+
+        The write lock is what makes the decision atomic: a second process that
+        wants to spend from the same window waits for it and then reads the
+        updated count instead of a stale one.  Each upsert carries its own
+        ``WHERE`` guard as a second belt, so even a stale read cannot push a
+        window past its cap.  A denial rolls back both charges, so a refused
+        call never spends half a slot.
+        """
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            minute_count = self._read_count(connector, action, window, commit=False)
+            daily_count = self._read_count(connector, action, day_window, commit=False)
+            decision = self._decision(
+                connector,
+                action,
+                lane=lane,
+                limits=limits,
+                minute_count=minute_count,
+                daily_count=daily_count,
+                window=window,
+                day_window=day_window,
+            )
+            if daily_count + count > limits["daily"]:
+                self.conn.rollback()
+                decision.reason = "daily_quota"
+                return self._deny(decision)
+            if minute_count + count > cap:
+                self.conn.rollback()
+                decision.reason = "minute_quota"
+                return self._deny(decision)
+            denied = self._charge(
+                connector,
+                action,
+                window,
+                day_window,
+                count,
+                minute_cap=cap,
+                daily_cap=limits["daily"],
+            )
+            if denied is not None:
+                self.conn.rollback()
+                decision.minute_count = self._read_count(connector, action, window)
+                decision.daily_count = self._read_count(connector, action, day_window)
+                decision.reason = denied
+                return self._deny(decision)
             obs.incr(self.conn, "connector.quota_used", count)
+            self.conn.commit()
+        except sqlite3.Error:
+            self.conn.rollback()
+            raise
         decision.allowed = True
-        if not dry_run:
-            # A dry run reports the window as it stands: `--explain` must not
-            # claim that a slot was spent.
-            decision.minute_count = minute_count + count
-            decision.daily_count = daily_count + count
+        decision.minute_count = minute_count + count
+        decision.daily_count = daily_count + count
         return decision
 
-    def _read_count(self, connector: str, action: str, key: str) -> int:
+    def _read_count(
+        self, connector: str, action: str, key: str, *, commit: bool = True
+    ) -> int:
         row = self.conn.execute(
             "SELECT count FROM connector_usage"
             " WHERE connector = ? AND action = ? AND window_start = ?",
@@ -543,7 +682,16 @@ class ConnectorGovernor:
                 " WHERE connector = ? AND action = ? AND window_start = ?",
                 (connector, action, key),
             )
-            self.conn.commit()
+            obs.audit(
+                self.conn,
+                RESET_AUDIT_ACTION,
+                actor="connector",
+                target="{}:{}".format(connector, action),
+                detail={"window": key, "stored": str(row["count"])[:64]},
+                commit=False,
+            )
+            if commit:
+                self.conn.commit()
             return 0
         return value
 
@@ -554,16 +702,74 @@ class ConnectorGovernor:
         window: str,
         day_window: str,
         count: int,
-    ) -> None:
-        for key in (window, day_window):
-            self.conn.execute(
-                "INSERT INTO connector_usage(connector, action, window_start, count)"
-                " VALUES(?, ?, ?, ?)"
-                " ON CONFLICT(connector, action, window_start)"
-                " DO UPDATE SET count = count + excluded.count",
-                (connector, action, key, count),
+        *,
+        minute_cap: int,
+        daily_cap: int,
+    ) -> Optional[str]:
+        """Charge the day then the minute key; return a denial reason or ``None``.
+
+        Each upsert is conditional, so the charge itself refuses to take a
+        window past its cap even when the caller read a stale count.  Callers
+        run both inside one transaction, so a minute denial rolls the day
+        charge back too.
+        """
+        guard = (
+            " ON CONFLICT(connector, action, window_start)"
+            " DO UPDATE SET count = count + excluded.count"
+            " WHERE count + excluded.count <= ?"
+        )
+        day = self.conn.execute(
+            "INSERT INTO connector_usage(connector, action, window_start, count)"
+            " VALUES(?, ?, ?, ?)" + guard,
+            (connector, action, day_window, count, daily_cap),
+        )
+        if day.rowcount == 0:
+            return "daily_quota"
+        minute = self.conn.execute(
+            "INSERT INTO connector_usage(connector, action, window_start, count)"
+            " VALUES(?, ?, ?, ?)" + guard,
+            (connector, action, window, count, minute_cap),
+        )
+        if minute.rowcount == 0:
+            return "minute_quota"
+        return None
+
+    def trim(
+        self,
+        *,
+        older_than_days: int = USAGE_RETENTION_DAYS,
+        now: Optional[datetime] = None,
+    ) -> int:
+        """Delete usage rows older than ``older_than_days`` UTC days.
+
+        ``connector_usage`` gains two rows per (connector, action) per minute
+        and nothing else deletes them, so the maintenance tick calls this.  Two
+        days keeps the whole previous UTC day, which matters because a request
+        that lands just after midnight still reads the day key it spends
+        against.  Denial markers (``a:m:<minute>:...``) are pruned with their
+        window.
+        """
+        if (
+            isinstance(older_than_days, bool)
+            or not isinstance(older_than_days, int)
+            or older_than_days < 1
+        ):
+            raise ValidationError(
+                "connector governor: older_than_days must be a positive integer"
             )
+        reference = self.now() if now is None else _utc(now)
+        cutoff = reference - timedelta(days=older_than_days)
+        cut_minute = cutoff.strftime("%Y-%m-%dT%H:%M")
+        cut_day = cutoff.strftime("%Y-%m-%d")
+        cursor = self.conn.execute(
+            "DELETE FROM connector_usage WHERE"
+            " (window_start LIKE 'm:%' AND window_start < ?)"
+            " OR (window_start LIKE 'd:%' AND window_start < ?)"
+            " OR (window_start LIKE 'a:m:%' AND window_start < ?)",
+            ("m:" + cut_minute, "d:" + cut_day, "a:m:" + cut_minute),
+        )
         self.conn.commit()
+        return int(cursor.rowcount)
 
     def _deny(self, decision: Decision) -> Decision:
         obs.incr(self.conn, "connector.rate_limited")
@@ -576,7 +782,7 @@ class ConnectorGovernor:
 
     def _audit_once(self, decision: Decision) -> None:
         marker = "a:{}:{}:{}".format(
-            decision.reason, decision.window, decision.action
+            decision.window, decision.reason, decision.action
         )
         try:
             cursor = self.conn.execute(
@@ -693,3 +899,13 @@ def explain(
     lane: str = BACKGROUND,
 ) -> Dict[str, Any]:
     return ConnectorGovernor(conn).explain(connector, action, lane=lane)
+
+
+def trim(
+    conn: sqlite3.Connection,
+    *,
+    older_than_days: int = USAGE_RETENTION_DAYS,
+    now: Optional[datetime] = None,
+) -> int:
+    """Module-level :meth:`ConnectorGovernor.trim` for the maintenance tick."""
+    return ConnectorGovernor(conn).trim(older_than_days=older_than_days, now=now)

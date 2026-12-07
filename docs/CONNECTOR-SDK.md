@@ -135,6 +135,27 @@ recorded by the manifest but not used for keying yet — quotas are per
   `connector.quota_exceeded` audit row per window, not one per refused call. If
   the governor's own tables are unreadable, external calls are refused instead
   of allowed.
+- **One decision per window is atomic.** The read, the day charge and the
+  minute charge run inside one `BEGIN IMMEDIATE` transaction, and each upsert
+  carries `WHERE count + excluded.count <= cap`, so two processes cannot both
+  spend the last slot: the second either waits for the write lock and sees the
+  new count, or fails closed. A denial rolls both charges back, so a refused
+  call never spends half a slot.
+- **`burst` is extra on top of `rpm`, and the provider can see it.** An
+  interactive call may use `rpm + burst` slots in a minute, so provider-visible
+  request rate can exceed the manifest's `requests_per_minute` by up to
+  `burst`; that is intended for calls the user just made and never applies to a
+  background sync. Keep `burst` well below `rpm` for a provider that enforces
+  the limit server-side.
+- **Retention.** `connector_usage` gains two rows per (connector, action) per
+  minute, so the maintenance tick trims it to the last two UTC days through
+  `connector_governor.trim` (`dt maintenance prune` reports the count under
+  `connector_usage`). Why two days and not one: a request just after midnight
+  still reads the UTC day bucket it is about to spend against.
+- **Corrupt counters are reset and audited.** A non-integer row is deleted with
+  a warning and a `connector.quota_reset` audit row naming the connector,
+  action and window, so a provider that sees a burst after the reset can be
+  explained from the audit trail.
 - **Counters:** `connector.rate_limited`, `connector.quota_used`,
   `connector.governor_wait_ms`, `connector.burst_rejections`.
 
@@ -160,9 +181,11 @@ layout (a zip on `sys.path`, which is how a wheel behaves).
 
 `tests/test_connectors.py::GovernorTest` covers the governor: exact pass/deny
 counts at `rpm=10`, window reset, restart without refill, the interactive burst
-lane, clock jumps, corrupt state, a dropped usage table (fails closed),
-one audit row per denied window, input validation, the seed-raises refusal, and
-both CLI commands.
+lane, clock jumps, corrupt state (reset plus its audit row), a dropped usage
+table (fails closed), one audit row per denied window, a stale read that cannot
+over-admit, a denial that leaves no half-spent slot, the two-day trim (direct and
+through `dt maintenance prune`), the HTTP-date `Retry-After` form, input
+validation, the seed-raises refusal, and both CLI commands.
 
 Out of scope for this slice: the adapter protocol, conformance and cassette
 harnesses, the example third-party connector's code, `connector_versions`, and
