@@ -79,6 +79,10 @@ written.
 | POST | `/v1/webhooks/subscriptions/{source}/rotate` | rotate the source secret |
 | POST | `/v1/webhooks/subscriptions/{source}/pause` | pause ingestion |
 | POST | `/v1/webhooks/subscriptions/{source}/resume` | resume ingestion |
+| POST | `/v1/webhooks/subscriptions/{source}/renew` | extend the stored expiry |
+| GET | `/v1/webhooks/dlq` | list rejected deliveries |
+| POST | `/v1/webhooks/dlq/{id}/replay` | replay one rejected delivery |
+| POST | `/v1/webhooks/dlq/replay` | replay every `failed` entry |
 
 `complete` accepts `user` and `connector` from callers. The API also keeps
 `system` for internal callers; the CLI does not expose it, and it is not a
@@ -140,14 +144,45 @@ Configure the mode with `dt config set webhook.<source>.mode <generic|microsoft|
 
 ### Subscription management
 
-The five `/v1/webhooks/subscriptions*` routes are ordinary `/v1` routes: they
-require the bearer token above, and the unauthenticated `/v1/webhooks/{source}`
-exception does **not** cover them.
+The subscription and dead-letter routes under `/v1/webhooks/` are ordinary `/v1`
+routes: they require the bearer token above, and the unauthenticated
+`/v1/webhooks/{source}` exception does **not** cover them.
 
-A `source` starting with `subscriptions` (case-insensitive) is reserved for this
-management API and is rejected at create with a validation error. Management
-paths are matched exactly, not by prefix: only `/v1/webhooks/subscriptions` and
-children under `/v1/webhooks/subscriptions/` are management routes. A legacy
-source literally named `subscriptions-live`, inserted before the rule existed,
-keeps ingesting and returns `202` on `POST /v1/webhooks/subscriptions-live`.
-Tests pin that, so do not reintroduce prefix matching.
+A `source` starting with `subscriptions` or `dlq` (case-insensitive) is reserved
+for this management API and is rejected at create with a validation error.
+Management paths are matched exactly, not by prefix: only
+`/v1/webhooks/subscriptions`, `/v1/webhooks/dlq`, and their children are
+management routes. A legacy source literally named `subscriptions-live`,
+inserted before the rule existed, keeps ingesting and returns `202` on
+`POST /v1/webhooks/subscriptions-live`. Tests pin that, so do not reintroduce
+prefix matching.
+
+### Dead-letter queue and replay
+
+`POST /v1/webhooks/{source}` writes a verification, parse, or processing failure
+to `webhook_dlq` before it answers. The stored payload is redacted with the DLP
+scanner; only a SHA-256 of the original body is kept alongside it. If the DLQ
+write itself fails the endpoint returns `500` so the provider retries instead of
+receiving a silent success. The per-source rate limit is checked before
+verification, so a forged-signature flood cannot fill the queue.
+
+- `GET /v1/webhooks/dlq?status=failed&limit=50` lists stored failures.
+- `POST /v1/webhooks/dlq/{id}/replay` re-ingests one entry.
+- `POST /v1/webhooks/dlq/replay` with `{"all_failed": true}` replays the queue.
+
+Replay uses the original dedupe key, so a second replay is an idempotent
+duplicate rather than a second signal. Every attempt is audited as
+`webhook.replayed`; a failed attempt leaves the entry in `failed` and increments
+`attempts`.
+
+### Renewal state
+
+`webhook_subscriptions` now exposes `renew_mode` (`manual` or `auto`),
+`last_renew_at`, `renew_error`, and the derived `renew_state`
+(`ok`, `renew_required`, `expired`, or `not_applicable`). The maintenance tick
+queues at most one `webhook_expiry` notification per expiry window. `auto` only
+renews a source whose lifecycle Daythread owns (`generic`); provider-side
+renewal is deliberately not called, is reported through `renew_error`, and is
+audited as `webhook.renew_failed`. `POST /v1/webhooks/subscriptions/{source}/renew`
+and `dt webhook renew` extend the stored expiry after user consent; both accept
+`days` (1-3650).

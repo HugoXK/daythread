@@ -224,6 +224,8 @@ dt mcp serve --allow-write
 dt webhook secret set github
 dt webhook sign github --payload '{"id":"evt-1","title":"Deploy finished"}'
 dt webhook events
+dt webhook dlq
+dt webhook replay <dlq-id> | --all-failed
 
 # Scheduler and notifications.
 dt tick --job morning
@@ -463,7 +465,9 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
   retries use bounded exponential backoff; streaming is opt-in.
 - **Webhooks**: generic HMAC-SHA256, Microsoft `clientState` + validation
   handshake, Google channel token, and Feishu `X-Lark-Signature`; per-source
-  encrypted secrets, rate limits, dedupe, and per-item signals.
+  encrypted secrets, rate limits, dedupe, and per-item signals. Rejected
+  deliveries land in a redacted dead-letter queue with idempotent manual replay;
+  subscriptions expose renewal state and one reminder per expiry window.
 - **Sync cursors**: Google `syncToken` and Microsoft `deltaLink` are persisted
   per connector; `410`/resync-required clears the cursor and does a full sync.
   `dt connector reset` clears it manually.

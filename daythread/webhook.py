@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import controls, obs, proactivity, taint
+from . import controls, dlp, obs, proactivity, taint
 from .crypto import SecretVault
 from .db import canonical, json_load, row_to_dict, set_setting, utc_now
 from .errors import ValidationError
@@ -22,10 +22,31 @@ SIGNATURE_HEADER = "X-Daythread-Signature"
 TIMESTAMP_HEADER = "X-Daythread-Timestamp"
 DEFAULT_MAX_AGE = 300
 SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-# The management API lives at /v1/webhooks/subscriptions, so no source may
-# share that prefix (the routing test in test_webhook_subscriptions pins it).
-RESERVED_SOURCE_PREFIX = "subscriptions"
+# The management API lives at /v1/webhooks/subscriptions and /v1/webhooks/dlq,
+# so no source may share either prefix (the routing tests pin both).
+RESERVED_SOURCE_PREFIXES = ("subscriptions", "dlq")
 SUBSCRIPTION_PROVIDERS = ("generic", "microsoft", "google", "feishu")
+MAX_PAYLOAD_BYTES = 262_144
+EVENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+DLQ_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+RENEW_MODES = ("manual", "auto")
+DLQ_STATUSES = ("failed", "replayed")
+# "auto" means the user already consented to renewal at create time.  Only a
+# source whose lifecycle Daythread owns can be renewed locally; provider APIs
+# are deliberately out of scope (issue #90 non-goal), so they stay manual.
+AUTO_RENEW_PROVIDERS = ("generic",)
+RENEW_WARN_DAYS = 14
+PROVIDER_MATRIX = {
+    "generic": ("hmac_sha256", "timestamp_window", "dedupe"),
+    "microsoft": ("client_state", "challenge_handshake", "dedupe"),
+    "google": ("channel_token", "dedupe"),
+    "feishu": ("sha256_signature", "timestamp_window", "dedupe"),
+}
+
+
+def provider_matrix() -> Dict[str, tuple]:
+    """The checks each provider mode must satisfy; tests iterate this."""
+    return {provider: tuple(checks) for provider, checks in PROVIDER_MATRIX.items()}
 
 
 def set_secret(conn, home: Path, source: str, secret: str) -> None:
@@ -131,15 +152,24 @@ def ingest(
 ) -> Dict[str, Any]:
     controls.refuse_if_safe_mode(conn, "webhook ingest")
     controls.refuse_if_frozen(conn, "external", "webhook ingest")
+    if not source or not SOURCE_PATTERN.match(str(source)):
+        raise ValidationError("invalid webhook source")
     if not isinstance(payload, dict):
         raise ValidationError("payload must be an object")
+    if dedupe_key is not None:
+        dedupe_key = str(dedupe_key)
+        if not EVENT_ID_PATTERN.match(dedupe_key):
+            raise ValidationError("invalid webhook event id")
+    encoded = canonical(payload)
+    if len(encoded.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+        raise ValidationError("webhook payload is too large")
     event_id = uuid4().hex
     cursor = conn.execute(
         """
         INSERT OR IGNORE INTO webhook_events(id, source, dedupe_key, payload, ts, status)
         VALUES(?, ?, ?, ?, ?, 'accepted')
         """,
-        (event_id, source, dedupe_key, canonical(payload), utc_now()),
+        (event_id, source, dedupe_key, encoded, utc_now()),
     )
     conn.execute(
         "UPDATE webhook_subscriptions SET last_used_at = ? WHERE source = ?",
@@ -217,9 +247,247 @@ def _secret_name(source: str) -> str:
     return "webhook.{}".format(source)
 
 
+def _event_id_from_payload(payload: Any) -> Optional[str]:
+    if not isinstance(payload, dict):
+        return None
+    candidate = payload.get("id") or payload.get("event_id") or payload.get("dedupe_key")
+    if isinstance(candidate, str) and EVENT_ID_PATTERN.match(candidate):
+        return candidate
+    return None
+
+
+def _redacted_payload(raw: bytes) -> Dict[str, Any]:
+    """Return a JSON-safe, secret-free view of a rejected delivery.
+
+    The hash is over the original bytes; only this redacted object is stored.
+    Redaction runs before parsing so a secret inside a malformed body is still
+    removed.  There is deliberately no second encrypted copy: anything
+    sensitive is already gone from what we keep.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", "replace")
+    cleaned = dlp.redact(text)
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        parsed = {"raw": cleaned}
+    if not isinstance(parsed, dict):
+        parsed = {"raw": cleaned}
+    return parsed
+
+
+def record_failure(
+    conn,
+    source: str,
+    raw: bytes,
+    reason: str,
+    event_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persist one rejected delivery in the dead-letter queue.
+
+    A rejection is only acknowledged after this write commits.  Callers must
+    turn an exception from here into a 5xx so the provider retries instead of
+    seeing a silent success.
+    """
+    if not source or not SOURCE_PATTERN.match(str(source)):
+        raise ValidationError("invalid webhook source")
+    if not reason or not str(reason).strip():
+        raise ValidationError("dead-letter reason is required")
+    if len(raw) > MAX_PAYLOAD_BYTES:
+        raise ValidationError("webhook payload is too large")
+    if event_id is not None:
+        event_id = str(event_id)
+        if not EVENT_ID_PATTERN.match(event_id):
+            raise ValidationError("invalid webhook event id")
+    payload = _redacted_payload(raw)
+    if event_id is None:
+        event_id = _event_id_from_payload(payload)
+    payload_hash = hashlib.sha256(raw).hexdigest()
+    existing = conn.execute(
+        """
+        SELECT * FROM webhook_dlq
+        WHERE source = ? AND payload_hash = ? AND reason = ? AND status = 'failed'
+        """,
+        (source, payload_hash, reason),
+    ).fetchone()
+    if existing is not None:
+        return _dlq_row(existing)
+    dlq_id = uuid4().hex
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO webhook_dlq(
+            id, source, event_id, reason, payload_hash, payload_json,
+            attempts, status, created_at, last_attempt_at
+        ) VALUES(?, ?, ?, ?, ?, ?, 0, 'failed', ?, NULL)
+        """,
+        (
+            dlq_id,
+            source,
+            event_id,
+            str(reason),
+            payload_hash,
+            canonical(payload),
+            now,
+        ),
+    )
+    obs.incr(conn, "webhooks.dlq")
+    obs.incr(conn, "webhooks.rejected")
+    obs.audit(
+        conn,
+        "webhook.dlq",
+        actor="webhook",
+        target=source,
+        detail={"dlq_id": dlq_id, "reason": str(reason)},
+    )
+    conn.commit()
+    return get_dlq(conn, dlq_id)
+
+
+def _dlq_row(row) -> Dict[str, Any]:
+    item = row_to_dict(row)
+    item["payload"] = json_load(item.pop("payload_json"))
+    return item
+
+
+def get_dlq(conn, dlq_id: str) -> Dict[str, Any]:
+    if not DLQ_ID_PATTERN.match(str(dlq_id)):
+        raise ValidationError("invalid dead-letter id")
+    row = conn.execute("SELECT * FROM webhook_dlq WHERE id = ?", (dlq_id,)).fetchone()
+    if row is None:
+        raise KeyError("dead-letter event not found: {}".format(dlq_id))
+    return _dlq_row(row)
+
+
+def list_dlq(
+    conn, limit: int = 50, status: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    if limit < 1 or limit > 500:
+        raise ValidationError("limit must be between 1 and 500")
+    query = "SELECT * FROM webhook_dlq"
+    params: List[Any] = []
+    if status is not None:
+        if status not in ("failed", "replayed"):
+            raise ValidationError("status must be failed or replayed")
+        query += " WHERE status = ?"
+        params.append(status)
+    query += " ORDER BY created_at DESC LIMIT ?"
+    params.append(limit)
+    return [_dlq_row(row) for row in conn.execute(query, tuple(params)).fetchall()]
+
+
+def _update_dlq_attempt(conn, dlq_id: str, status: str) -> None:
+    conn.execute(
+        "UPDATE webhook_dlq SET attempts = attempts + 1, last_attempt_at = ?,"
+        " status = ? WHERE id = ?",
+        (utc_now(), status, dlq_id),
+    )
+    conn.commit()
+
+
+def replay_dlq(
+    conn,
+    dlq_id: Optional[str] = None,
+    all_failed: bool = False,
+) -> Dict[str, Any]:
+    """Re-ingest stored deliveries with the original dedupe key.
+
+    Replay never bypasses dedupe: a second replay finds the first accepted
+    event and reports ``duplicate`` instead of applying it again.  Every
+    attempt, including a duplicate and a failure, is audited.
+    """
+    if not all_failed and not dlq_id:
+        raise ValidationError("a dead-letter id or --all-failed is required")
+    if all_failed and dlq_id:
+        raise ValidationError("pass a dead-letter id or --all-failed, not both")
+    if all_failed:
+        rows = conn.execute(
+            "SELECT * FROM webhook_dlq WHERE status = 'failed' ORDER BY created_at"
+        ).fetchall()
+    else:
+        if not DLQ_ID_PATTERN.match(str(dlq_id)):
+            raise ValidationError("invalid dead-letter id")
+        row = conn.execute(
+            "SELECT * FROM webhook_dlq WHERE id = ?", (dlq_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError("dead-letter event not found: {}".format(dlq_id))
+        rows = [row]
+    results = []
+    for row in rows:
+        item = _dlq_row(row)
+        source = item["source"]
+        payload = item["payload"]
+        dedupe_key = item.get("event_id") or item["id"]
+        result: Dict[str, Any] = {
+            "id": item["id"],
+            "source": source,
+            "event_id": item.get("event_id"),
+            "applied": False,
+            "duplicate": False,
+        }
+        try:
+            if not isinstance(payload, dict):
+                raise ValidationError("stored payload is not an object")
+            ingest_result = ingest(conn, source, payload, dedupe_key=dedupe_key)
+            result["duplicate"] = bool(ingest_result.get("duplicate"))
+            result["applied"] = not result["duplicate"]
+            result["ingested_event_id"] = ingest_result.get("event_id")
+            _update_dlq_attempt(conn, item["id"], "replayed")
+            obs.incr(conn, "webhooks.replayed")
+            obs.audit(
+                conn,
+                "webhook.replayed",
+                actor="user",
+                target=source,
+                detail={
+                    "dlq_id": item["id"],
+                    "applied": result["applied"],
+                    "duplicate": result["duplicate"],
+                },
+            )
+        except Exception as exc:  # keep the row and make the failure auditable
+            _update_dlq_attempt(conn, item["id"], "failed")
+            result["error"] = str(exc)
+            obs.audit(
+                conn,
+                "webhook.replay_failed",
+                actor="user",
+                target=source,
+                detail={"dlq_id": item["id"], "error": str(exc)},
+            )
+        results.append(result)
+    return {"results": results}
+
+
+def _renew_state(item: Dict[str, Any], now: Optional[datetime] = None) -> str:
+    expires_at = item.get("expires_at")
+    if not expires_at:
+        return "not_applicable"
+    try:
+        moment = datetime.fromisoformat(str(expires_at))
+    except ValueError:
+        return "invalid"
+    anchor = now or datetime.now(timezone.utc)
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    if moment <= anchor:
+        return "expired"
+    if moment <= anchor + timedelta(days=RENEW_WARN_DAYS):
+        return "renew_required"
+    return "ok"
+
+
 def _subscription_row(row) -> Dict[str, Any]:
     item = row_to_dict(row)
     item["events"] = json_load(item["events"])
+    item["renew_mode"] = item.get("renew_mode") or "manual"
+    item["renew_state"] = _renew_state(item)
+    item["renew_required"] = item["renew_state"] in ("expired", "renew_required")
     return item
 
 
@@ -231,16 +499,22 @@ def create_subscription(
     secret: Optional[str] = None,
     events: Optional[List[str]] = None,
     expires_at: Optional[str] = None,
+    renew_mode: str = "manual",
 ) -> Dict[str, Any]:
     if not source or not SOURCE_PATTERN.match(source):
         raise ValidationError("invalid webhook source")
-    if source.lower().startswith(RESERVED_SOURCE_PREFIX):
+    lowered = source.lower()
+    if any(lowered.startswith(prefix) for prefix in RESERVED_SOURCE_PREFIXES):
         raise ValidationError(
             "webhook source is reserved for the management API: {}".format(source)
         )
     if provider not in SUBSCRIPTION_PROVIDERS:
         raise ValidationError(
             "provider must be one of {}".format(", ".join(SUBSCRIPTION_PROVIDERS))
+        )
+    if renew_mode not in RENEW_MODES:
+        raise ValidationError(
+            "renew_mode must be one of {}".format(", ".join(RENEW_MODES))
         )
     if expires_at:
         try:
@@ -259,8 +533,9 @@ def create_subscription(
     conn.execute(
         """
         INSERT INTO webhook_subscriptions(
-            id, source, provider, events, status, expires_at, created_at, updated_at
-        ) VALUES(?, ?, ?, ?, 'active', ?, ?, ?)
+            id, source, provider, events, status, expires_at, created_at, updated_at,
+            renew_mode
+        ) VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?)
         """,
         (
             subscription_id,
@@ -270,6 +545,7 @@ def create_subscription(
             expires_at,
             now,
             now,
+            renew_mode,
         ),
     )
     conn.commit()
@@ -279,8 +555,9 @@ def create_subscription(
         "webhook.subscribed",
         actor="user",
         target=source,
-        detail={"provider": provider},
+        detail={"provider": provider, "renew_mode": renew_mode},
     )
+    renew_state = _renew_state({"expires_at": expires_at})
     return {
         "id": subscription_id,
         "source": source,
@@ -288,6 +565,9 @@ def create_subscription(
         "events": list(events or []),
         "status": "active",
         "expires_at": expires_at,
+        "renew_mode": renew_mode,
+        "renew_state": renew_state,
+        "renew_required": renew_state in ("expired", "renew_required"),
         "created_at": now,
         "secret": value,
     }
@@ -332,6 +612,150 @@ def list_subscriptions(
         if moment <= deadline:
             expiring.append(item)
     return expiring
+
+
+def renew_subscription(
+    conn,
+    home: Path,
+    source: str,
+    days: int = 30,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Record a user-consented renewal by extending the stored expiry.
+
+    This never calls a provider: issue #90 keeps remote provisioning out of
+    scope.  ``renew_mode='auto'`` is the consent captured at create time and
+    only applies to sources Daythread itself manages.
+    """
+    if days < 1 or days > 3650:
+        raise ValidationError("renewal days must be between 1 and 3650")
+    subscription = get_subscription(conn, source)
+    anchor = now or datetime.now(timezone.utc)
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    current: Optional[datetime] = None
+    if subscription.get("expires_at"):
+        try:
+            current = datetime.fromisoformat(str(subscription["expires_at"]))
+        except ValueError:
+            current = None
+        if current is not None and current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+    base = current if current is not None and current > anchor else anchor
+    expires_at = (base + timedelta(days=days)).isoformat()
+    moment = utc_now()
+    conn.execute(
+        """
+        UPDATE webhook_subscriptions
+        SET expires_at = ?, last_renew_at = ?, renew_error = NULL, updated_at = ?
+        WHERE source = ?
+        """,
+        (expires_at, moment, moment, source),
+    )
+    conn.commit()
+    obs.audit(
+        conn,
+        "webhook.renewed",
+        actor="user",
+        target=source,
+        detail={"expires_at": expires_at, "days": days},
+    )
+    return get_subscription(conn, source)
+
+
+def scan_renewals(
+    conn,
+    home: Path,
+    now: Optional[datetime] = None,
+    warn_days: int = RENEW_WARN_DAYS,
+) -> List[Dict[str, Any]]:
+    """Renew consented local sources and queue one reminder for the rest.
+
+    The reminder key is the exact ``expires_at`` value, so a source gets one
+    notification per expiry window even when the scheduler runs every minute.
+    """
+    if warn_days < 0 or warn_days > 365:
+        raise ValidationError("warn_days must be between 0 and 365")
+    anchor = now or datetime.now(timezone.utc)
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=timezone.utc)
+    deadline = anchor + timedelta(days=warn_days)
+    results: List[Dict[str, Any]] = []
+    for item in list_subscriptions(conn, include_inactive=False):
+        expires_at = item.get("expires_at")
+        if not expires_at:
+            continue
+        try:
+            moment = datetime.fromisoformat(str(expires_at))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        if moment > deadline:
+            continue
+        source = item["source"]
+        if item.get("renew_mode") == "auto" and item.get("provider") in AUTO_RENEW_PROVIDERS:
+            renewed = renew_subscription(conn, home, source, now=anchor)
+            results.append(
+                {
+                    "source": source,
+                    "action": "renewed",
+                    "expires_at": renewed.get("expires_at"),
+                }
+            )
+            continue
+        renew_error = None
+        if item.get("renew_mode") == "auto":
+            renew_error = "provider-side renewal is not configured"
+            conn.execute(
+                "UPDATE webhook_subscriptions SET renew_error = ?, updated_at = ? WHERE source = ?",
+                (renew_error, utc_now(), source),
+            )
+            conn.commit()
+            obs.audit(
+                conn,
+                "webhook.renew_failed",
+                actor="system",
+                target=source,
+                detail={"reason": renew_error, "expires_at": expires_at},
+            )
+        key = "webhook.{}.renew_reminded_for".format(source)
+        existing = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
+        queued = conn.execute(
+            """
+            SELECT 1 FROM notifications
+            WHERE kind = 'webhook_expiry' AND title = ? AND status = 'queued'
+            LIMIT 1
+            """,
+            ("Webhook subscription expiring: {}".format(source),),
+        ).fetchone()
+        if (existing is not None and existing["value"] == expires_at) or queued:
+            results.append({"source": source, "action": "already_reminded"})
+            continue
+        title = "Webhook subscription expiring: {}".format(source)
+        body = "source {} expires at {}; renew it with `dt webhook renew {}`.".format(
+            source, expires_at, source
+        )
+        conn.execute(
+            """
+            INSERT INTO notifications(id, ts, kind, title, body, status, delivered_at)
+            VALUES(?, ?, 'webhook_expiry', ?, ?, 'queued', NULL)
+            """,
+            (uuid4().hex, utc_now(), title, body),
+        )
+        set_setting(conn, key, str(expires_at))
+        obs.incr(conn, "webhooks.expiring")
+        results.append(
+            {
+                "source": source,
+                "action": "reminded",
+                "expires_at": expires_at,
+                "renew_error": renew_error,
+            }
+        )
+    return results
 
 
 def rotate_secret(conn, home: Path, source: str) -> Dict[str, Any]:

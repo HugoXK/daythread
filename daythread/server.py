@@ -930,6 +930,7 @@ def _make_handler(
                         secret=str(body.get("secret") or "") or None,
                         events=body.get("events") or [],
                         expires_at=body.get("expires_at"),
+                        renew_mode=str(body.get("renew_mode", "manual") or "manual"),
                     )
                     return 201, subscription
             if path.startswith("/v1/webhooks/subscriptions/"):
@@ -952,6 +953,38 @@ def _make_handler(
                         return 200, webhook.set_subscription_status(
                             conn, source_name, "active"
                         )
+                    if action == "renew":
+                        return 200, webhook.renew_subscription(
+                            conn,
+                            home,
+                            source_name,
+                            days=int(body.get("days", 30) or 30),
+                        )
+            if path == "/v1/webhooks/dlq":
+                if method == "GET":
+                    status_filter = query.get("status", [None])[0]
+                    dlq_limit = int(query.get("limit", ["50"])[0])
+                    return 200, webhook.list_dlq(
+                        conn, limit=dlq_limit, status=status_filter
+                    )
+            if path.startswith("/v1/webhooks/dlq/"):
+                parts = path.split("/")
+                if (
+                    len(parts) == 5
+                    and parts[4] == "replay"
+                    and method == "POST"
+                ):
+                    return 200, webhook.replay_dlq(
+                        conn,
+                        dlq_id=str(body.get("id") or "") or None,
+                        all_failed=bool(body.get("all_failed")),
+                    )
+                if (
+                    len(parts) == 6
+                    and parts[5] == "replay"
+                    and method == "POST"
+                ):
+                    return 200, webhook.replay_dlq(conn, dlq_id=parts[4])
             raise error_for_code("not_found", path)
 
         def _host_allowed(self, conn) -> bool:
@@ -1174,13 +1207,6 @@ def _make_handler(
                     error_for_code("webhook_paused", status=403), request_id
                 )
                 return
-            try:
-                raw = self._read_raw()
-            except ValueError:
-                self._problem(
-                    error_for_code("invalid_json", "request body too large"), request_id
-                )
-                return
             max_age = int(get_setting(conn, "webhook.max_age_seconds", "300") or 300)
             mode = str(
                 get_setting(conn, "webhook.{}.mode".format(source), "generic")
@@ -1191,11 +1217,8 @@ def _make_handler(
             if mode == "microsoft" and validation:
                 self._text(200, validation, request_id)
                 return
-            if not webhook.verify_request(
-                secret, raw, self.headers, mode=mode, max_age=max_age
-            ):
-                self._problem(error_for_code("invalid_signature"), request_id)
-                return
+            # Throttle before verification: a forged-signature flood must not
+            # turn into unbounded dead-letter writes.
             limit = int(get_setting(conn, "webhook.rate_limit_per_minute", "120") or 120)
             if not _rate_limit(conn, "webhook:{}".format(source), limit):
                 self._problem(
@@ -1205,12 +1228,43 @@ def _make_handler(
                 )
                 return
             try:
+                raw = self._read_raw()
+            except ValueError:
+                self._problem(
+                    error_for_code("invalid_json", "request body too large"), request_id
+                )
+                return
+            if len(raw) > webhook.MAX_PAYLOAD_BYTES:
+                # Oversized bodies are refused before anything is stored.
+                self._problem(
+                    error_for_code("invalid_json", "request body too large"), request_id
+                )
+                return
+            obs.incr(conn, "webhooks.received")
+
+            def reject(reason: str, error_code: str) -> None:
+                try:
+                    webhook.record_failure(conn, source, raw, reason)
+                except Exception:
+                    # A rejection we cannot durably record must look like a
+                    # failure to the provider, or the event is silently lost.
+                    self._problem(error_for_code("internal_error"), request_id)
+                    return
+                self._problem(error_for_code(error_code), request_id)
+
+            if not webhook.verify_request(
+                secret, raw, self.headers, mode=mode, max_age=max_age
+            ):
+                reject("invalid_signature", "invalid_signature")
+                return
+            obs.incr(conn, "webhooks.verified")
+            try:
                 payload = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
-                self._problem(error_for_code("invalid_json"), request_id)
+                reject("invalid_json", "invalid_json")
                 return
             if not isinstance(payload, dict):
-                self._problem(error_for_code("payload_must_be_object"), request_id)
+                reject("payload_not_object", "payload_must_be_object")
                 return
             dedupe = (
                 payload.get("id")
@@ -1221,12 +1275,19 @@ def _make_handler(
                 values = payload.get("value") or []
                 if values and isinstance(values[0], dict):
                     dedupe = values[0].get("id")
-            result = webhook.ingest(
-                conn,
-                source,
-                payload,
-                dedupe_key=str(dedupe) if dedupe else None,
-            )
+            try:
+                result = webhook.ingest(
+                    conn,
+                    source,
+                    payload,
+                    dedupe_key=str(dedupe) if dedupe else None,
+                )
+            except ValidationError:
+                reject("invalid_event_id", "invalid_json")
+                return
+            except Exception:
+                reject("processing_error", "internal_error")
+                return
             self._json(202, result, request_id)
 
         def _read_raw(self) -> bytes:
@@ -1306,14 +1367,16 @@ def _make_handler(
 
 
 def _is_subscription_management_path(path: str) -> bool:
-    """The management API owns exactly ``subscriptions`` and its children.
+    """The management API owns exactly ``subscriptions``/``dlq`` and children.
 
     A prefix match here routed a legal source such as ``subscriptions-live``
     to the authenticated branch, so a signed delivery to it could never be
     answered.
     """
-    return path == "/v1/webhooks/subscriptions" or path.startswith(
-        "/v1/webhooks/subscriptions/"
+    if path in ("/v1/webhooks/subscriptions", "/v1/webhooks/dlq"):
+        return True
+    return path.startswith(
+        ("/v1/webhooks/subscriptions/", "/v1/webhooks/dlq/")
     )
 
 

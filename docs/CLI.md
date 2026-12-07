@@ -1157,8 +1157,11 @@ dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
 dt notifications | scheduler list
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
-dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D]
+dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D] [--renew-mode manual|auto]
 dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>
+dt webhook dlq [--limit N] [--status failed|replayed]
+dt webhook replay [<dlq-id>] [--all-failed]
+dt webhook renew <source> [--days N]
 ```
 
 `dt brief` composes `highlights`, `schedule`, `tasks`, `needs_attention` and
@@ -1192,8 +1195,15 @@ commitment to `needs_review` instead of silently closing it.
 enforced locally); `--expires` takes an ISO date kept as a renewal reminder (not
 enforced locally), and `dt doctor` reports it as advisory (`renewal-due<=Nd`).
 Neither flag changes what the ingestion endpoint accepts. A `source` that starts
-with `subscriptions` (case-insensitive) is reserved for the management API and is
-rejected at create with a validation error.
+with `subscriptions` or `dlq` (case-insensitive) is reserved for the management
+API and is rejected at create with a validation error.
+
+`dt webhook dlq` lists rejected deliveries; `dt webhook replay <dlq-id>` (or
+`--all-failed`) re-ingests them under the original dedupe key and audits every
+attempt. `dt webhook renew <source>` extends the stored expiry after a user
+consent step; it never calls a provider API. `--renew-mode auto` records consent
+to local renewal for a `generic` source; other providers stay `renew_required`
+with `renew_error` set and the maintenance tick queues one reminder.
 
 ## Sync, relay, backup
 
