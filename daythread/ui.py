@@ -14,13 +14,17 @@ import hmac
 import html as html_module
 import json
 import secrets
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from . import (
     brief,
+    budgets,
     commitments,
     consent,
     controls,
+    inbox,
     ledger,
     memory,
     planner,
@@ -28,6 +32,8 @@ from . import (
     runtime,
 )
 from . import connectors as connectors_module
+from . import tasks as tasks_module
+from .db import get_setting
 
 __all__ = [
     "approval_diff",
@@ -86,6 +92,396 @@ def _compact(value: Any, limit: int = 120) -> str:
     )
     text = text.replace("\r", " ").replace("\n", " ")
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _count(number: int, noun: str) -> str:
+    return "{} {}{}".format(number, noun, "" if number == 1 else "s")
+
+
+def _meter(value: Any, maximum: Any, label: str, css: str = "budget") -> str:
+    """Render a usage meter as ``<progress>``.
+
+    A ``style="width:N%"`` attribute would be stripped by the page's
+    nonce-based CSP, so the native element carries the value instead.
+    """
+    try:
+        used = float(value or 0)
+        limit = float(maximum or 0)
+    except (TypeError, ValueError):
+        used, limit = 0.0, 0.0
+    pct = 0 if limit <= 0 else max(0, min(100, int(round(100 * used / limit))))
+    return (
+        '<progress class="{css}" max="100" value="{pct}" '
+        'aria-label="{label}">{pct}%</progress>'
+    ).format(css=esc(css), pct=pct, label=esc(label))
+
+
+def _csrf_field(csrf: str) -> str:
+    return '<input type="hidden" name="csrf" value="{}">'.format(esc(csrf))
+
+
+def _next_field(next_url: Optional[str]) -> str:
+    """Only same-shell paths may be returned to; anything else becomes /ui."""
+    target = str(next_url or "")
+    if not (target == "/ui" or target.startswith("/ui/")) or target.startswith("//"):
+        target = "/ui"
+    return '<input type="hidden" name="next" value="{}">'.format(esc(target))
+
+
+def _confidence(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "unknown confidence"
+    return "{:.0f}% confidence".format(max(0.0, min(1.0, number)) * 100)
+
+
+def _fact_subject(fact: Dict[str, Any]) -> str:
+    kind = str(fact.get("subject_type") or "entity")
+    name = str(fact.get("subject_id") or "unknown")
+    return "{} · {}".format(kind, name)
+
+
+# A small, dependency-free icon set. Paths are drawn on a 24×24 grid with a
+# 1.7px stroke and currentColor, so one definition serves the rail, buttons and
+# inline links. No sprite request, no third-party asset, no nonce problem.
+_ICON_PATHS = {
+    "today": (
+        '<circle cx="12" cy="12" r="3.6"/><path d="M12 2.5v2M12 19.5v2'
+        'M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2'
+        'M4.6 19.4L6 18M18 6l1.4-1.4"/>'
+    ),
+    "inbox": (
+        '<path d="M4.5 5.5h15v13h-15z"/><path d="M4.5 13h4l2 3h3l2-3h4"/>'
+    ),
+    "tasks": (
+        '<rect x="4.5" y="4.5" width="15" height="15" rx="3.2"/>'
+        '<path d="M8.4 12.2l2.4 2.4 4.8-5"/>'
+    ),
+    "runs": '<path d="M3.5 12h3.6l2.6-7 3.8 14 2.7-7h4.3"/>',
+    "approvals": (
+        '<path d="M12 3.2l6.8 2.8v5.6c0 3.9-2.8 6.7-6.8 8.6-4-1.9-6.8-4.7-6.8-8.6V6z"/>'
+        '<path d="M9.2 12l2 2 3.8-4"/>'
+    ),
+    "commitments": (
+        '<circle cx="12" cy="12" r="8.2"/><path d="M8.6 12.2l2.3 2.3 4.6-4.8"/>'
+    ),
+    "conflicts": (
+        '<path d="M5 5v4.5A3.5 3.5 0 008.5 13H19"/>'
+        '<path d="M5 19v-4.5A3.5 3.5 0 018.5 11H19"/>'
+        '<path d="M16 10l3 3-3 3"/>'
+    ),
+    "memory": (
+        '<path d="M12 3.5l1.7 4.3 4.3 1.7-4.3 1.7L12 15.5l-1.7-4.3L6 9.5l4.3-1.7z"/>'
+        '<path d="M18.5 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>'
+    ),
+    "proactivity": '<path d="M13.4 2.8L4.8 14h5.3l-1 7.2L18.8 10h-5.4z"/>',
+    "connections": (
+        '<path d="M9 7V3.5M15 7V3.5"/><path d="M6.8 7h10.4v4.1a5.2 5.2 0 01-10.4 0z"/>'
+        '<path d="M12 16.3v4.2"/>'
+    ),
+    "trust": (
+        '<rect x="5" y="10" width="14" height="10.5" rx="3"/>'
+        '<path d="M8.5 10V7.3a3.5 3.5 0 017 0V10"/>'
+    ),
+    "calendar": (
+        '<rect x="4" y="5.5" width="16" height="14.5" rx="2.8"/>'
+        '<path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>'
+    ),
+    "mail": (
+        '<rect x="3.5" y="5.5" width="17" height="13" rx="2.8"/>'
+        '<path d="M4 7l8 6 8-6"/>'
+    ),
+    "check": '<path d="M5 12.5l4.2 4.2L19 7"/>',
+    "arrow": '<path d="M5 12h13M13 6l6 6-6 6"/>',
+    "sync": (
+        '<path d="M20 7v5h-5M4 17v-5h5"/>'
+        '<path d="M6.1 8.2A7.2 7.2 0 0118.9 10M17.9 15.8A7.2 7.2 0 015.1 14"/>'
+    ),
+    "copy": (
+        '<rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/>'
+        '<path d="M15.5 8.5V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7.5a2 2 0 002 2h2.5"/>'
+    ),
+    "plus": '<path d="M12 5v14M5 12h14"/>',
+    "clock": '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+}
+
+
+def _icon(name: str, size: int = 16, css: str = "") -> str:
+    """One inline SVG from the local set, sized in CSS pixels."""
+    path = _ICON_PATHS.get(name)
+    if path is None:
+        return ""
+    return (
+        '<svg class="icon {css}" width="{size}" height="{size}" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="1.7" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" '
+        'focusable="false">{path}</svg>'
+    ).format(css=esc(css), size=int(size), path=path)
+
+
+# Provider and connector marks are deliberately simple drawings rather than
+# fetched logos: the shell is offline-first and its CSP forbids remote images.
+_CONNECTOR_MARKS = {
+    "google": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<path d="M29.7 16.3c0-.9-.1-1.8-.2-2.7H16.2v5.1h7.6c-.3 1.8-1.3 3.3'
+        '-2.8 4.3v3.6h4.5c2.7-2.5 4.2-6.1 4.2-10.3z" fill="#4285f4"/>'
+        '<path d="M16.2 30c3.7 0 6.8-1.2 9-3.4l-4.5-3.6c-1.2.8-2.8 1.3-4.5 '
+        '1.3-3.5 0-6.5-2.3-7.5-5.5H3.9v3.7C6.1 27.1 10.8 30 16.2 30z" '
+        'fill="#34a853"/>'
+        '<path d="M8.7 18.8a8.5 8.5 0 010-5.6V9.5H3.9a14 14 0 000 13z" '
+        'fill="#fbbc05"/>'
+        '<path d="M16.2 7.7c2 0 3.8.7 5.2 2l3.9-3.9C23 3.6 20 2.3 16.2 2.3 '
+        '9.8 2.3 6.1 5.5 3.9 9.5l4.8 3.7c1-3.2 4-5.5 7.5-5.5z" fill="#ea4335"/>'
+        "</svg>"
+    ),
+    "gmail": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="6" width="26" height="20" rx="4.5" fill="#fff" '
+        'stroke="#dadce0" stroke-width="1.2"/>'
+        '<path d="M4.5 8.5L16 17l11.5-8.5" fill="none" stroke="#ea4335" '
+        'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<path d="M4.5 24V9.5l5.2 4" fill="none" stroke="#4285f4" stroke-width="2.2"/>'
+        '<path d="M27.5 24V9.5l-5.2 4" fill="none" stroke="#34a853" stroke-width="2.2"/></svg>'
+    ),
+    "microsoft": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="4" y="4" width="10.5" height="10.5" fill="#f25022"/>'
+        '<rect x="17.5" y="4" width="10.5" height="10.5" fill="#7fba00"/>'
+        '<rect x="4" y="17.5" width="10.5" height="10.5" fill="#00a4ef"/>'
+        '<rect x="17.5" y="17.5" width="10.5" height="10.5" fill="#ffb900"/></svg>'
+    ),
+    "feishu": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3370ff"/>'
+        '<path d="M8.8 21.8c5.9-1.3 9.5-4 13-11-3.6 1.5-6.3 2.4-8.6 3.3'
+        '-2.3.9-3.5 2.4-3.2 4 .3 1.6 1.7 2.4 3.6 2.3-1.2 1-3.2 1.5-4.8 1.4z" '
+        'fill="#fff"/></svg>'
+    ),
+    "lark": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#0fbfc4"/>'
+        '<path d="M8.4 21.8c5.2-.8 8.9-3.3 12.4-10.2-2.9 1.4-5.4 2.2-7.6 2.9'
+        '-2.3.8-3.4 2.2-3.1 3.8.3 1.5 1.7 2.3 3.5 2.2-1.5 1-3.2 1.4-5.2 1.3z" '
+        'fill="#fff"/></svg>'
+    ),
+    "mock": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<path d="M12 8h8M13 8v5.2L9.8 19a3.4 3.4 0 002.9 5h6.6a3.4 3.4 0 '
+        '002.9-5l-3.2-5.8V8" fill="none" stroke="#c7cbd4" stroke-width="1.8" '
+        'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    ),
+    "local": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<rect x="9" y="9" width="14" height="11" rx="2" fill="none" '
+        'stroke="#c7cbd4" stroke-width="1.8"/>'
+        '<path d="M12 24h8M16 20v4" stroke="#c7cbd4" stroke-width="1.8" '
+        'stroke-linecap="round"/></svg>'
+    ),
+}
+
+_CONNECTOR_PROVIDER = {
+    "google.calendar": "google",
+    "google.gmail": "gmail",
+    "microsoft.calendar": "microsoft",
+    "microsoft.mail": "microsoft",
+    "feishu.calendar": "feishu",
+    "feishu.tasks": "feishu",
+    "lark.calendar": "lark",
+    "lark.tasks": "lark",
+    "mock.gcal": "mock",
+    "mock.gmail": "mock",
+}
+
+_PROVIDER_LABEL = {
+    "google": "Google",
+    "gmail": "Google",
+    "microsoft": "Microsoft 365",
+    "feishu": "Feishu",
+    "lark": "Lark",
+    "mock": "Demo",
+    "local": "Local",
+}
+
+
+def _connector_mark(connector_id: str, compact: bool = False) -> str:
+    provider = _CONNECTOR_PROVIDER.get(str(connector_id), "local")
+    mark = _CONNECTOR_MARKS.get(provider, _CONNECTOR_MARKS["local"])
+    return (
+        '<span class="provider-mark provider-{provider}{compact}" '
+        'aria-hidden="true">{mark}</span>'
+    ).format(
+        provider=esc(provider),
+        compact=" is-compact" if compact else "",
+        mark=mark,
+    )
+
+
+
+def _parse_moment(value: Any) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone()
+
+
+def _brief_time(value: Any) -> str:
+    text = str(value or "")
+    parsed = _parse_moment(text)
+    if parsed is None:
+        return text
+    if len(text) == 10:
+        return parsed.strftime("%b %d")
+    return parsed.strftime("%H:%M")
+
+
+def _clock_label(moment: Optional[datetime] = None) -> str:
+    return (moment or datetime.now().astimezone()).strftime("%H:%M")
+
+
+def _day_label(moment: Optional[datetime] = None) -> str:
+    today = (moment or datetime.now().astimezone()).strftime("%A, %B %d")
+    return today.replace(" 0", " ", 1)
+
+
+def _greeting(moment: Optional[datetime] = None) -> str:
+    hour = (moment or datetime.now().astimezone()).hour
+    if hour < 12:
+        return "Morning"
+    if hour < 18:
+        return "Afternoon"
+    return "Evening"
+
+
+def _minutes_until(moment: datetime) -> str:
+    minutes = int((moment - datetime.now().astimezone()).total_seconds() // 60)
+    if minutes <= 0:
+        return "now"
+    if minutes < 60:
+        return "in {} min".format(minutes)
+    hours, rest = divmod(minutes, 60)
+    return "in {} h{}".format(hours, " {} min".format(rest) if rest else "")
+
+
+def _duration(start: Any, end: Any) -> str:
+    first, last = _parse_moment(start), _parse_moment(end)
+    if first is None or last is None:
+        return ""
+    minutes = int((last - first).total_seconds() // 60)
+    if minutes <= 0:
+        return ""
+    if minutes < 60:
+        return "{} min".format(minutes)
+    hours, rest = divmod(minutes, 60)
+    return "{} h{}".format(hours, " {} min".format(rest) if rest else "")
+
+
+def _next_event(events: Iterable[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    now = datetime.now().astimezone()
+    best = None
+    for event in events:
+        start = _parse_moment(event.get("start"))
+        if start is None:
+            continue
+        end = _parse_moment(event.get("end")) or start
+        if end < now:
+            continue
+        if best is None or start < best[0]:
+            best = (start, end, event)
+    if best is None:
+        return None
+    start, _end, event = best
+    connector = str(event.get("connector") or "").strip()
+    meta = [connector or "Calendar"]
+    length = _duration(event.get("start"), event.get("end"))
+    if length:
+        meta.append(length)
+    return {
+        "title": str(event.get("title") or "Untitled event"),
+        "when": _clock_label(start),
+        "countdown": _minutes_until(start),
+        "meta": " · ".join(meta),
+    }
+
+
+def _agenda(events: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows = []
+    for event in events:
+        start = _parse_moment(event.get("start"))
+        connector = str(event.get("connector") or "").strip()
+        meta = [connector or "Calendar"]
+        length = _duration(event.get("start"), event.get("end"))
+        if length:
+            meta.append(length)
+        rows.append(
+            {
+                "sort": start.timestamp() if start else float("inf"),
+                "when": _clock_label(start) if start else "—",
+                "title": str(event.get("title") or "Untitled event"),
+                "meta": " · ".join(meta),
+            }
+        )
+    return sorted(rows, key=lambda row: row["sort"])
+
+
+def _task_when(due: Any) -> str:
+    text = str(due or "").strip()
+    if not text:
+        return "Anytime"
+    parsed = _parse_moment(text)
+    if parsed is not None:
+        day = parsed.date()
+    else:
+        try:
+            day = datetime.fromisoformat(text[:10]).date()
+        except ValueError:
+            return text[:16]
+    today = datetime.now().astimezone().date()
+    if day < today:
+        return "Overdue"
+    if day == today:
+        return "Today"
+    return _brief_time(day.isoformat())
+
+
+def _ago(value: Any) -> str:
+    moment = _parse_moment(value)
+    if moment is None:
+        return str(value or "")
+    seconds = int((datetime.now().astimezone() - moment).total_seconds())
+    if seconds < 0:
+        return _minutes_until(moment)
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return "{}m ago".format(seconds // 60)
+    if seconds < 86400:
+        return "{}h ago".format(seconds // 3600)
+    return "{}d ago".format(seconds // 86400)
+
+
+def _sentence(parts: Iterable[str]) -> str:
+    items = list(parts)
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return "{} and {}".format(items[0], items[1])
+    return "{}, and {}".format(", ".join(items[:-1]), items[-1])
+
+
+def _risk_class(risk: Any) -> str:
+    return "warn" if str(risk or "") in ("external", "destructive") else "tag"
 
 
 def _score(query: str, text: str) -> Optional[int]:
