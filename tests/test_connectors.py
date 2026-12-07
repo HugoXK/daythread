@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import connectors
 from daythread.db import connect, init_db, set_setting
@@ -108,7 +109,7 @@ class ConnectorTest(unittest.TestCase):
         spec = connectors.get_connector("local.rss")
         self.assertEqual(spec.auth, "local")
         self.assertEqual([item["risk"] for item in spec.actions], ["read"])
-        self.assertEqual(spec.action_handlers, {})
+        self.assertEqual(set(spec.action_handlers), {"list_entries"})
 
     def test_local_rss_maps_rss_and_atom_entries(self):
         now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
@@ -207,14 +208,18 @@ class ConnectorTest(unittest.TestCase):
     def test_local_rss_refuses_a_file_over_the_byte_cap_before_reading_it(self):
         path = self._write_feed("big.xml", "<rss")
         now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
-        original = connectors.LOCAL_FEED_MAX_BYTES
-        connectors.LOCAL_FEED_MAX_BYTES = 3
-        try:
+        with mock.patch.object(connectors, "LOCAL_FEED_MAX_BYTES", 3):
             with self.assertRaises(ProviderError) as caught:
                 connectors._sync_local_rss(now, state={"path": str(path)})
-        finally:
-            connectors.LOCAL_FEED_MAX_BYTES = original
         self.assertIn("byte limit", str(caught.exception))
+
+    def test_local_rss_list_entries_reads_the_mirror(self):
+        path = self._write_feed("feed.xml", RSS_FIXTURE)
+        set_setting(self.conn, "connector.local.rss.path", str(path))
+        connectors.connect(self.conn, "local.rss")
+        connectors.sync(self.conn, "local.rss")
+        result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
+        self.assertEqual(result["result"]["count"], 1)
 
 
 RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>

@@ -1293,12 +1293,7 @@ def _feed_text(value: Any) -> str:
 
 
 def _feed_plain(value: Any, limit: int = 280) -> str:
-    """A tag-stripped, whitespace-collapsed preview of a feed body.
-
-    Feed bodies routinely carry escaped HTML. The UI escapes whatever it
-    renders, so this is presentation only: removing tags keeps the snippet
-    readable, and the size cap stops an entry from filling the row.
-    """
+    """A tag-stripped preview; the UI escapes whatever it renders."""
     text = _TAG_RE.sub(" ", str(value or ""))
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
@@ -1366,13 +1361,16 @@ def _feed_entries(root: ET.Element) -> List[Dict[str, Any]]:
     raise ProviderError("local feed is neither RSS nor Atom")
 
 
-def _read_local_feed(path: Path) -> bytes:
-    """Read one regular file with a hard byte cap and no symlink following.
+def _action_local_rss_list_entries(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.rss", kind="message")
+    return {"items": items, "count": len(items)}
 
-    ``Path.read_bytes`` reads the whole file before the caller can compare its
-    size, so a large or slow special file could exhaust memory or block. The
-    descriptor is opened ``O_NOFOLLOW``, checked to be a regular file, and
-    drained in 64 KiB chunks that stop at the cap.
+
+def _read_local_feed(path: Path) -> bytes:
+    """Read a regular file under a byte cap without following a symlink.
+
+    ``Path.read_bytes`` reads the whole file before the caller can check its
+    size, so a large or slow special file could exhaust memory or block.
     """
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -1429,12 +1427,9 @@ def _sync_local_rss(
 ) -> List[Dict[str, Any]]:
     """Read a local RSS 2.0 or Atom file without opening a socket.
 
-    The path is seeded into ``connector_state`` by :func:`connect`, so the sync
-    callable keeps the registry's signature and never needs the database. A DTD
-    or entity declaration is refused before parsing: the standard library's
-    parser expands entities, and a local file is still input a user may not have
-    authored. The file is size-capped and re-read each pass; the item store
-    makes a repeated entry a no-op.
+    ``connect`` seeds the path into ``connector_state``; a DTD or entity
+    declaration is refused before parsing, and the item store makes a repeated
+    entry a no-op.
     """
     raw_path = str((state or {}).get("path") or "").strip()
     if not raw_path:
@@ -1510,6 +1505,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         actions=[{"name": "list_entries", "risk": "read"}],
         sync=_sync_local_rss,
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
+        action_handlers={"list_entries": _action_local_rss_list_entries},
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",
