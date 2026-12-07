@@ -9,7 +9,11 @@ the finished SQLite file to explain the hot statements.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
 import sqlite3
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -110,6 +114,43 @@ def _scenario_argument(scenario: Any) -> Any:
     return str(matches[0]) if len(matches) == 1 else scenario
 
 
+def _redacted_error(record: Dict[str, Any]) -> Optional[str]:
+    """The child error with every throwaway-home path replaced by a label.
+
+    The profile JSON is an artifact an operator may paste into an issue, so it
+    must not contain a host path. Replacing the varying temp root with a fixed
+    label keeps the message stable across runs while preserving the exception
+    type and reason for a human.
+    """
+    raw = record.get("error")
+    if not raw:
+        return None
+    text = str(raw)
+    prefixes: List[Tuple[str, str]] = []
+    home = str(record.get("home") or "")
+    if home:
+        prefixes.append((home, "<temp-home>"))
+        try:
+            prefixes.append((os.path.realpath(home), "<temp-home>"))
+        except OSError:  # pragma: no cover - realpath only raises for odd input
+            pass
+    prefixes.append((tempfile.gettempdir(), "<temp>"))
+    for prefix, label in prefixes:
+        if not prefix:
+            continue
+        variants = {prefix, prefix.replace(os.sep, "/"), prefix.replace("/", os.sep)}
+        for variant in variants:
+            text = re.sub(re.escape(variant), label, text, flags=re.IGNORECASE)
+    return text
+
+
+def _remove_temp_home(home: Path) -> None:
+    """Delete the throwaway home once the plans are read; never the caller's."""
+    if not str(home) or not home.name.startswith("daythread-bench-"):
+        return
+    shutil.rmtree(home, ignore_errors=True)
+
+
 def run_profile(
     scenario: Any, python: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -117,12 +158,18 @@ def run_profile(
     record = bench.run_scenario(
         _scenario_argument(scenario), python=python, profile=True
     )
+    home = Path(str(record.get("home") or ""))
     profile: Dict[str, Any] = {
         "format": PROFILE_FORMAT,
         "scenario": record.get("name"),
         "pass": False,
-        "error": record.get("error"),
+        "error": _redacted_error(record),
+        # Whole child, from process start through exit: interpreter start,
+        # imports, scenario, and teardown all count.
         "wall_ms": record.get("ms"),
+        # The child's own clock, which starts after imports. Kept separately so
+        # ``wall_ms`` can never silently mean only part of the process.
+        "scenario_ms": record.get("scenario_ms"),
         "cpu_ms": record.get("cpu_ms"),
         "rss_mb": record.get("rss_mb"),
         "alloc_peak_mb": record.get("alloc_peak_mb"),
@@ -131,13 +178,16 @@ def run_profile(
         "checks": {},
     }
     plans: List[Dict[str, Any]] = []
-    db_path = Path(str(record.get("home") or "")) / "daythread.db"
-    if db_path.is_file():
-        conn = connect(db_path)
-        try:
-            plans = query_plan_report(conn)
-        finally:
-            conn.close()
+    try:
+        db_path = home / "daythread.db"
+        if db_path.is_file():
+            conn = connect(db_path)
+            try:
+                plans = query_plan_report(conn)
+            finally:
+                conn.close()
+    finally:
+        _remove_temp_home(home)
     profile["query_plans"] = plans
     scenario_ok = bool(record.get("pass"))
     plan_ok = bool(plans) and all(item["ok"] for item in plans)

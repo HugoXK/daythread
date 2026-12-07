@@ -3,6 +3,7 @@
 import io
 import json
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -69,9 +70,45 @@ class ProfileTest(unittest.TestCase):
             self.assertGreater(result["rss_mb"], 0)
         if result["alloc_peak_mb"] is not None:
             self.assertGreater(result["alloc_peak_mb"], 0)
+        # CPU is a subset of the whole child; wall can never be smaller.
+        if result["cpu_ms"] is not None:
+            self.assertGreaterEqual(result["wall_ms"], result["cpu_ms"])
         # The throwaway home is not part of the artifact.
         self.assertNotIn("home", result)
         self.assertNotIn(tempfile.gettempdir(), json.dumps(result))
+
+    def test_wall_covers_the_whole_child_not_only_the_scenario_span(self):
+        source = perf.bench.SCENARIO_ROOT / "memory" / "memory-smoke.json"
+        scenario = json.loads(source.read_text(encoding="utf-8"))
+        child = {"name": "memory-smoke", "pass": True, "error": None, "ms": 1.0,
+                 "cpu_ms": 5.0, "rss_mb": 32.0, "alloc_peak_mb": 1.0}
+        proc = mock.Mock(returncode=0, stderr="",
+                         stdout=perf.bench._RESULT_PREFIX + json.dumps(child) + "\n")
+
+        def fake_run(*args, **kwargs):
+            time.sleep(0.12)  # stands in for interpreter start, imports, run, exit
+            return proc
+
+        with mock.patch.object(perf.bench.subprocess, "run", side_effect=fake_run):
+            result = perf.run_profile(scenario)
+        # The parent's clock spans the whole child, so it includes the sleep;
+        # the child's own 1 ms scenario clock is reported separately.
+        self.assertGreaterEqual(result["wall_ms"], 80.0)
+        self.assertEqual(result["scenario_ms"], 1.0)
+        self.assertGreater(result["wall_ms"], result["scenario_ms"])
+        self.assertGreaterEqual(result["wall_ms"], result["cpu_ms"])
+
+    def test_a_failed_profile_error_does_not_leak_the_temp_home(self):
+        source = perf.bench.SCENARIO_ROOT / "memory" / "memory-smoke.json"
+        scenario = json.loads(source.read_text(encoding="utf-8"))
+        scenario["seed"]["notes"][0]["path"] = "."  # raises while seeding the home
+        result = perf.run_profile(scenario)
+        self.assertFalse(result["pass"])
+        self.assertTrue(result["error"])
+        text = json.dumps(result)
+        self.assertNotIn(tempfile.gettempdir(), text)
+        self.assertNotIn("daythread-bench-", text)
+        self.assertIn("<temp-home>", result["error"])
 
     def test_a_failing_scenario_fails_the_profile(self):
         source = perf.bench.SCENARIO_ROOT / "memory" / "memory-smoke.json"

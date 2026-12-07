@@ -169,6 +169,10 @@ SUITES = ("memory", "retrieval", "runtime", "proactivity", "safety", "sync",
           "connectors", "brief")
 ALL_SUITE = "all"
 DEFAULT_SCENARIO_TIMEOUT_MS = 5000
+# A profiled child starts tracemalloc and reports its own metrics on top of the
+# scenario. On a slow filesystem (for example /mnt/c under WSL) that overhead
+# can exceed the default budget even when the scenario itself is healthy.
+PROFILE_SCENARIO_TIMEOUT_MS = 30000
 MAX_SCENARIO_TIMEOUT_MS = 600000  # 10 minutes; bounds the schema and caller paths
 _RESULT_PREFIX = "BENCH_RESULT "
 PROFILE_ENV = "DAYTHREAD_BENCH_PROFILE"
@@ -530,7 +534,8 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
         data = dict(scenario)
     else:
         data = _load_one(Path(scenario))
-    requested = int(timeout_ms or data.get("timeout_ms") or DEFAULT_SCENARIO_TIMEOUT_MS)
+    requested = int(timeout_ms or data.get("timeout_ms") or (
+        PROFILE_SCENARIO_TIMEOUT_MS if profile else DEFAULT_SCENARIO_TIMEOUT_MS))
     limit = min(requested, MAX_SCENARIO_TIMEOUT_MS)
     home_dir = Path(tempfile.mkdtemp(prefix="daythread-bench-"))
     scenario_file = home_dir / "scenario.json"
@@ -542,7 +547,8 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
     entry = "import sys; from daythread.bench import _scenario_child; sys.exit(_scenario_child(*sys.argv[1:]))"
     command = [python or sys.executable, "-c", entry, str(scenario_file), str(home_dir),
                probe or "", str(int(seed))]
-    record = {"name": data["name"], "pass": False, "error": None, "ms": None, "returncode": None,
+    record = {"name": data["name"], "pass": False, "error": None, "ms": None,
+              "scenario_ms": None, "returncode": None,
               "stderr": "", "home": str(home_dir), "timeout_ms": limit,
               "timeout_clamped": requested > limit}
     started = time.perf_counter()
@@ -564,10 +570,15 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
         except ValueError:
             break
         if isinstance(child, dict):
-            for key in ("name", "pass", "error", "ms", "home",
+            for key in ("name", "pass", "error", "home",
                         "cpu_ms", "rss_mb", "alloc_peak_mb"):
                 if child.get(key) is not None:
                     record[key] = child[key]
+            # The child's ``ms`` is its own scenario clock, which starts after
+            # imports. ``record["ms"]`` stays the parent's whole-child wall
+            # time (process start through exit), so the two never collide.
+            if child.get("ms") is not None:
+                record["scenario_ms"] = child["ms"]
         break
     if proc.returncode == 0 and record.get("pass"):
         return record
