@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .db import canonical
-from .errors import ManifestInvalid, NotFoundError, ValidationError
+from .errors import ManifestInvalid, ManifestUnreadable, NotFoundError, ValidationError
 
 SCHEMA_VERSION = "connector.v1"
 SCHEMA_NAME = "connector.v1.json"
@@ -322,7 +322,7 @@ def load_manifest(path: Path) -> Tuple[Dict[str, Any], str]:
     except FileNotFoundError:
         raise NotFoundError("connector manifest not found: {}".format(target)) from None
     except OSError as exc:
-        raise ValidationError(
+        raise ManifestUnreadable(
             "connector manifest cannot be inspected: {} ({})".format(target, exc.strerror or exc)
         ) from None
     if stat.S_ISLNK(info.st_mode):
@@ -354,7 +354,7 @@ def load_manifest(path: Path) -> Tuple[Dict[str, Any], str]:
                 "refusing a symlink as a connector manifest: {}".format(target),
                 details={"path": str(target)},
             ) from None
-        raise ValidationError(
+        raise ManifestUnreadable(
             "connector manifest cannot be read: {} ({})".format(target, exc.strerror or exc),
             details={"path": str(target)},
         ) from None
@@ -391,12 +391,20 @@ def load_manifest(path: Path) -> Tuple[Dict[str, Any], str]:
         # mount (NFS, FUSE) escaped ``main()`` as a bare traceback. Every
         # failure on the read path reports the same framed error as a refusal
         # to open, and the descriptor is still closed by the finally below.
-        raise ValidationError(
+        # #403: the failure is environmental, not bad input, so it carries the
+        # retryable ``connector_manifest_unreadable`` code instead of a 400.
+        raise ManifestUnreadable(
             "connector manifest cannot be read: {} ({})".format(target, exc.strerror or exc),
             details={"path": str(target)},
         ) from None
     finally:
-        os.close(handle)
+        # #403: a failing close must not replace the framed error above (or a
+        # successful return) with a traceback. The descriptor is valid at this
+        # point, so a close failure is an environmental fault we can only drop.
+        try:
+            os.close(handle)
+        except OSError:
+            pass
     if data.startswith(b"\xef\xbb\xbf"):
         raise ManifestInvalid(
             "{}: line 1 column 1: expected UTF-8 without a byte-order mark".format(target)

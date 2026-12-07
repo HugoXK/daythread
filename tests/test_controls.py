@@ -199,10 +199,12 @@ class FreezeTest(ControlsCase):
         self.assertEqual(code, 0)
         self.assertIn("cleared external", out)
 
-    def test_a_missing_freezes_table_on_a_v34_store_refuses(self):
+    def test_a_missing_freezes_table_on_a_current_store_refuses(self):
         from daythread import migrations
 
-        self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
+        self.assertEqual(
+            migrations.current_version(self.conn), migrations.LATEST_VERSION
+        )
         self.conn.execute("DROP TABLE freezes")
         with self.assertRaises(PolicyDeniedError) as caught:
             controls.refuse_if_frozen(self.conn, "external", "message.send")
@@ -423,7 +425,19 @@ class AutoFreezeStatusTest(ControlsCase):
                     "threshold": 3,
                     "window_seconds": 300,
                     "observed": 0,
-                }
+                },
+                {
+                    "trigger": "auth_failure",
+                    "threshold": 5,
+                    "window_seconds": 300,
+                    "observed": 0,
+                },
+                {
+                    "trigger": "ledger_tamper",
+                    "threshold": 1,
+                    "window_seconds": 300,
+                    "observed": 0,
+                },
             ],
         )
 
@@ -512,10 +526,16 @@ class AutoFreezeStatusTest(ControlsCase):
     def test_episode_totals_count_each_trigger(self):
         self._storm(3)
         controls.auto_freeze(self.conn, "breaker_storm", 3)
-        self.assertEqual(controls.auto_freeze_totals(self.conn), {"breaker_storm": 1})
+        self.assertEqual(
+            controls.auto_freeze_totals(self.conn),
+            {"breaker_storm": 1, "auth_failure": 0, "ledger_tamper": 0},
+        )
         controls.unfreeze(self.conn, "all")
         controls.auto_freeze(self.conn, "breaker_storm", 5)
-        self.assertEqual(controls.auto_freeze_totals(self.conn), {"breaker_storm": 2})
+        self.assertEqual(
+            controls.auto_freeze_totals(self.conn),
+            {"breaker_storm": 2, "auth_failure": 0, "ledger_tamper": 0},
+        )
 
 
 class AutoFreezeBannerTest(ControlsCase):
@@ -755,6 +775,217 @@ class AutoFreezeTest(ControlsCase):
             self.assertTrue(controls.frozen(self.conn, "external"))
         with self.assertRaises(PolicyDeniedError):
             controls.refuse_if_frozen(self.conn, "external", "a connector call")
+
+
+class AutoFreezeTriggerRecordTest(ControlsCase):
+    """#407: persist the two missing signals, then count them into a freeze."""
+
+    @staticmethod
+    def _stamp(offset):
+        from datetime import datetime, timedelta
+
+        from daythread.ledger import utc_now
+
+        return (datetime.fromisoformat(utc_now()) + timedelta(seconds=offset)).isoformat()
+
+    def _auth_rows(self):
+        return self.conn.execute(
+            "SELECT target, detail, actor, ts FROM audit "
+            "WHERE action = 'ops.auth_failed' ORDER BY seq"
+        ).fetchall()
+
+    def test_two_failures_in_one_second_are_one_row(self):
+        controls.record_auth_failure(
+            self.conn, "api", "unauthorized", now="2026-01-01T00:00:00+00:00"
+        )
+        controls.record_auth_failure(
+            self.conn, "api", "unauthorized", now="2026-01-01T00:00:00.999999+00:00"
+        )
+        rows = self._auth_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "api")
+        self.assertEqual(rows[0]["actor"], "system")
+        self.assertIn("unauthorized", rows[0]["detail"])
+        controls.record_auth_failure(
+            self.conn, "api", "unauthorized", now="2026-01-01T00:00:01+00:00"
+        )
+        self.assertEqual(len(self._auth_rows()), 2)
+
+    def test_a_different_surface_is_its_own_row(self):
+        controls.record_auth_failure(
+            self.conn, "api", "unauthorized", now="2026-01-01T00:00:00+00:00"
+        )
+        controls.record_auth_failure(
+            self.conn, "webhook:demo", "invalid_signature",
+            now="2026-01-01T00:00:00+00:00",
+        )
+        self.assertEqual(
+            {row["target"] for row in self._auth_rows()},
+            {"api", "webhook:demo"},
+        )
+
+    def test_both_new_triggers_are_armed_with_the_documented_pair(self):
+        self.assertEqual(
+            controls.auto_freeze_settings(self.conn, "auth_failure"),
+            {"threshold": 5, "window_seconds": 300},
+        )
+        self.assertEqual(
+            controls.auto_freeze_settings(self.conn, "ledger_tamper"),
+            {"threshold": 1, "window_seconds": 300},
+        )
+        armed = {
+            item["trigger"]: item for item in controls.auto_freeze_status(self.conn)["armed"]
+        }
+        self.assertEqual(set(armed), set(controls.AUTO_FREEZE_TRIGGERS))
+        self.assertEqual(armed["auth_failure"]["threshold"], 5)
+        self.assertEqual(armed["ledger_tamper"]["window_seconds"], 300)
+
+    def test_a_bad_stored_pair_falls_back_to_the_documented_default(self):
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("controls.auto_freeze.auth_failure.threshold", "zero"),
+        )
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("controls.auto_freeze.ledger_tamper.window_seconds", "0"),
+        )
+        self.conn.commit()
+        self.assertEqual(
+            controls.auto_freeze_settings(self.conn, "auth_failure")["threshold"], 5
+        )
+        self.assertEqual(
+            controls.auto_freeze_settings(self.conn, "ledger_tamper")["window_seconds"],
+            300,
+        )
+
+    def test_the_recorded_failures_are_counted_in_the_window(self):
+        for offset in range(3):
+            controls.record_auth_failure(
+                self.conn, "api", "unauthorized", now=self._stamp(offset)
+            )
+        armed = {
+            item["trigger"]: item["observed"]
+            for item in controls.auto_freeze_status(self.conn)["armed"]
+        }
+        self.assertEqual(armed["auth_failure"], 3)
+
+    def test_a_burst_in_one_second_reaches_the_threshold(self):
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("controls.auto_freeze.auth_failure.threshold", "25"),
+        )
+        self.conn.commit()
+        moment = self._stamp(0)
+        for _ in range(25):
+            controls.record_auth_failure(
+                self.conn, "api", "unauthorized", now=moment
+            )
+        # The chain keeps one row per (surface, second) ...
+        rows = self._auth_rows()
+        self.assertEqual(len(rows), 1)
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["reason"], "unauthorized")
+        self.assertEqual(detail["counter"], controls.AUTH_FAILURE_COUNTER)
+        self.assertEqual(detail["bucket"], moment[:19])
+        # ... while the durable counter row it points at records every attempt,
+        # including the ones the row deduped, with the aggregated count.
+        counter_row = self.conn.execute(
+            "SELECT value FROM control_counters WHERE name = ? AND bucket = ?",
+            (detail["counter"], detail["bucket"]),
+        ).fetchone()
+        self.assertEqual(counter_row["value"], 25)
+        # The trigger reads that counter, so it can see the burst.
+        self.assertEqual(
+            controls.recent_counter_total(
+                self.conn,
+                controls.AUTH_FAILURE_COUNTER,
+                300,
+                now=moment,
+            ),
+            25,
+        )
+        freezes = controls.active_freezes(self.conn)
+        self.assertEqual(len(freezes), 1)
+        self.assertEqual(
+            controls.auto_freeze_trigger(freezes[0]["reason"]), "auth_failure"
+        )
+        detail = json.loads(
+            self.conn.execute(
+                "SELECT detail FROM audit WHERE action = 'ops.auto_freeze'"
+            ).fetchone()["detail"]
+        )
+        self.assertEqual(detail["observed"], 25)
+        armed = {
+            item["trigger"]: item["observed"]
+            for item in controls.auto_freeze_status(self.conn)["armed"]
+        }
+        self.assertEqual(armed["auth_failure"], 25)
+
+    def test_a_tamper_detail_without_a_numeric_seq_is_refused(self):
+        for bad in (None, "not-a-number", {}):
+            with self.assertRaises(ValidationError) as caught:
+                controls.record_ledger_tamper(
+                    self.conn, "run:demo", {"seq": bad, "kind": "hash"}
+                )
+            self.assertIn("numeric seq", str(caught.exception))
+            self.assertIn(repr(bad), str(caught.exception))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'ops.ledger_tamper'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_five_auth_failures_freeze_external_once(self):
+        for offset in range(5):
+            controls.record_auth_failure(
+                self.conn, "api", "unauthorized", now=self._stamp(offset)
+            )
+        freezes = controls.active_freezes(self.conn)
+        self.assertEqual(len(freezes), 1)
+        self.assertEqual(freezes[0]["scope"], "external")
+        self.assertEqual(
+            controls.auto_freeze_trigger(freezes[0]["reason"]), "auth_failure"
+        )
+        rows = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'ops.auto_freeze'"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["trigger"], "auth_failure")
+        self.assertEqual(detail["observed"], 5)
+        self.assertEqual(detail["threshold"], 5)
+        self.assertEqual(detail["window_seconds"], 300)
+        notes = self.conn.execute(
+            "SELECT COUNT(*) FROM notifications WHERE kind = 'auto_freeze'"
+        ).fetchone()[0]
+        self.assertEqual(notes, 1)
+        # A further crossing while frozen writes neither a row nor a notice.
+        controls.record_auth_failure(
+            self.conn, "api", "unauthorized", now=self._stamp(6)
+        )
+        self.assertEqual(len(controls.active_freezes(self.conn)), 1)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE kind = 'auto_freeze'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_an_unreadable_freeze_store_is_not_swallowed(self):
+        for offset in range(4):
+            controls.record_auth_failure(
+                self.conn, "api", "unauthorized", now=self._stamp(offset)
+            )
+        self.conn.execute("ALTER TABLE freezes RENAME TO freezes_gone")
+        self.conn.commit()
+        with self.assertRaises(controls.ControlStateUnavailable):
+            controls.record_auth_failure(
+                self.conn, "api", "unauthorized", now=self._stamp(9)
+            )
 
 
 if __name__ == "__main__":

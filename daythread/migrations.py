@@ -2184,6 +2184,27 @@ def _migrate_v35(conn: sqlite3.Connection) -> None:
     _add_column(conn, "webhook_subscriptions", "renew_error", "TEXT")
 
 
+def _migrate_v36(conn: sqlite3.Connection) -> None:
+    # #407 finding 1: rejected credentials are counted per second, separately
+    # from the deduped ``ops.auth_failed`` audit row.  The audit chain stays one
+    # row per (surface, second) while this table holds the attempt total, so a
+    # credential burst in one second reaches the auto-freeze threshold.  Old
+    # buckets are pruned by the recorder to the active window.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS control_counters (
+            name   TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            value  INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(name, bucket)
+        );
+        CREATE INDEX IF NOT EXISTS idx_control_counters_bucket
+            ON control_counters(name, bucket);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2246,6 +2267,7 @@ MIGRATIONS: Tuple[Migration, ...] = (
         destructive=True,
     ),
     Migration(35, "webhook dead-letter queue and renewal state", _migrate_v35),
+    Migration(36, "per-second control counters", _migrate_v36),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

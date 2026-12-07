@@ -298,38 +298,87 @@ class FileShapeTest(_Rejects):
             connector_schema.load_manifest(Path(tmp.name))
         self.assertIn("not a regular file", str(caught.exception))
 
-    def test_an_unreadable_file_is_a_validation_error_not_a_traceback(self):
+    def test_an_unreadable_file_is_unreadable_not_a_traceback(self):
         denied = PermissionError(13, "Permission denied")
         with mock.patch("os.open", side_effect=denied):
-            with self.assertRaises(errors.ValidationError) as caught:
+            with self.assertRaises(errors.ManifestUnreadable) as caught:
                 connector_schema.load_manifest(FIXTURES / "valid.json")
         self.assertIn("cannot be read", str(caught.exception))
         self.assertIn("valid.json", str(caught.exception))
+        self.assertEqual(caught.exception.code, "connector_manifest_unreadable")
+        self.assertEqual(caught.exception.category, "internal")
+        self.assertTrue(caught.exception.retryable)
 
-    def test_a_fstat_failure_is_a_validation_error_not_a_traceback(self):
+    def test_a_fstat_failure_is_unreadable_not_a_traceback(self):
         """#387: a failing mount must not escape as ``OSError`` from ``load_manifest``.
 
         ``os.lstat`` and ``os.open`` already map ``OSError``; the descriptor is
         then stat-ed and drained with no handler at all, so an EIO from either
         call left ``main()`` as a bare traceback.
+
+        #403: the failure is environmental, so it is retryable, not a 400.
         """
         failure = OSError(errno.EIO, "Input/output error")
         with mock.patch("os.fstat", side_effect=failure):
-            with self.assertRaises(errors.ValidationError) as caught:
+            with self.assertRaises(errors.ManifestUnreadable) as caught:
                 connector_schema.load_manifest(FIXTURES / "valid.json")
         self.assertIn("connector manifest cannot be read", str(caught.exception))
         self.assertIn("valid.json", str(caught.exception))
         self.assertIn("Input/output error", str(caught.exception))
+        self.assertEqual(caught.exception.code, "connector_manifest_unreadable")
+        self.assertTrue(caught.exception.retryable)
 
-    def test_a_read_failure_is_a_validation_error_not_a_traceback(self):
+    def test_a_read_failure_is_unreadable_not_a_traceback(self):
         """#387: the ``os.read`` drain loop has the same gap as ``os.fstat``."""
         failure = OSError(errno.EIO, "Input/output error")
         with mock.patch("os.read", side_effect=failure):
-            with self.assertRaises(errors.ValidationError) as caught:
+            with self.assertRaises(errors.ManifestUnreadable) as caught:
                 connector_schema.load_manifest(FIXTURES / "valid.json")
         self.assertIn("connector manifest cannot be read", str(caught.exception))
         self.assertIn("valid.json", str(caught.exception))
         self.assertIn("Input/output error", str(caught.exception))
+        self.assertEqual(caught.exception.code, "connector_manifest_unreadable")
+        self.assertTrue(caught.exception.retryable)
+
+    def test_an_lstat_failure_is_unreadable_not_a_traceback(self):
+        """#403: the inspection step joins the same retryable family."""
+        failure = OSError(errno.EIO, "Input/output error")
+        with mock.patch("os.lstat", side_effect=failure):
+            with self.assertRaises(errors.ManifestUnreadable) as caught:
+                connector_schema.load_manifest(FIXTURES / "valid.json")
+        self.assertIn("cannot be inspected", str(caught.exception))
+        self.assertEqual(caught.exception.code, "connector_manifest_unreadable")
+
+    def test_a_failing_close_does_not_replace_a_successful_read(self):
+        """#403: closing a valid descriptor cannot turn a result into a traceback."""
+        real_close = os.close
+
+        def failing_close(descriptor):
+            real_close(descriptor)
+            raise OSError(errno.EIO, "Input/output error")
+
+        with mock.patch("os.close", side_effect=failing_close):
+            manifest, manifest_digest = connector_schema.load_manifest(
+                FIXTURES / "valid.json"
+            )
+        self.assertEqual(manifest["id"], "echo.example")
+        self.assertEqual(len(manifest_digest), 64)
+
+    def test_a_failing_close_does_not_replace_a_framed_error(self):
+        """#403: the close guard preserves the error the read path already framed."""
+        read_failure = OSError(errno.EIO, "Input/output error")
+        real_close = os.close
+
+        def failing_close(descriptor):
+            real_close(descriptor)
+            raise OSError(errno.EIO, "close failed")
+
+        with mock.patch("os.fstat", side_effect=read_failure):
+            with mock.patch("os.close", side_effect=failing_close):
+                with self.assertRaises(errors.ManifestUnreadable) as caught:
+                    connector_schema.load_manifest(FIXTURES / "valid.json")
+        self.assertIn("Input/output error", str(caught.exception))
+        self.assertNotIn("close failed", str(caught.exception))
 
     def test_a_missing_path_is_a_not_found_error(self):
         with self.assertRaises(errors.NotFoundError) as caught:
@@ -510,7 +559,8 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("error: connector manifest cannot be read", err)
-        self.assertIn("code: validation_error", err)
+        self.assertIn("code: connector_manifest_unreadable", err)
+        self.assertIn("retryable=true", err)
         self.assertIn("next: ", err)
         self.assertNotIn("Traceback", err)
 
@@ -521,8 +571,9 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         document = json.loads(err.splitlines()[0])
-        self.assertEqual(document["code"], "validation_error")
-        self.assertEqual(document["status"], 400)
+        self.assertEqual(document["code"], "connector_manifest_unreadable")
+        self.assertEqual(document["status"], 500)
+        self.assertTrue(document["retryable"])
         self.assertIn("Input/output error", document["detail"])
 
     def test_validate_opens_no_database_and_no_socket(self):

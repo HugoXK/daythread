@@ -47,6 +47,10 @@ class ConnectorSpec:
     description: str = ""
     oauth_provider: str = ""
     action_handlers: Dict[str, Callable[..., Dict[str, Any]]] = field(default_factory=dict)
+    # A state mirror (GitHub notifications) refreshes an item it has seen
+    # before and drops the local row when the provider no longer lists it.
+    # The default keeps feed-like connectors append-only.
+    reconcile: bool = False
 
 
 def _det_id(seed: str) -> str:
@@ -312,7 +316,14 @@ def _http_json(
     method: str = "GET",
     body: Optional[Dict[str, Any]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
-) -> Dict[str, Any]:
+) -> Any:
+    """Parse a provider JSON body, object or array.
+
+    GitHub list endpoints answer with an array, so the result is deliberately
+    unannotated beyond ``Any``: a caller that needs a mapping checks for one
+    (``_json_list``) instead of inheriting a cast that is only true for the
+    object-shaped endpoints.
+    """
     if not token or not token.get("access_token"):
         raise ValidationError("missing access token")
     headers = {
@@ -1270,6 +1281,143 @@ def _action_microsoft_mail_send(conn, home, token, args, opener=None):
     )
 
 
+GITHUB_API = "https://api.github.com"
+GITHUB_PAGE_SIZE = 50
+GITHUB_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
+
+
+class _GitHubListing(list):
+    """Sync result that also says whether the unread pass saw every thread.
+
+    GitHub pages with a ``Link`` header. This adapter deliberately reads one
+    page; a short page (fewer than ``GITHUB_PAGE_SIZE`` threads) is the whole
+    unread queue, and a full page means there may be more. Only a complete
+    pass may delete local rows, so the distinction has to travel with the
+    listing rather than be inferred from its length by the caller.
+    """
+
+    def __init__(
+        self, items: List[Dict[str, Any]], complete: bool, capped: bool
+    ) -> None:
+        super(_GitHubListing, self).__init__(items)
+        self.complete = complete
+        self.capped = capped
+
+
+def _json_list(payload: Any) -> List[Any]:
+    """``payload`` when it is a JSON array, else an empty list.
+
+    ``_http_json`` parses whatever the provider returned. GitHub answers its
+    list endpoints with an array, so callers must not assume a mapping.
+    """
+    return payload if isinstance(payload, list) else []
+
+
+def _github_repo_name(value: Any) -> str:
+    """``/repos/owner/repo`` or ``owner/repo`` -> ``owner/repo``, else ``""``."""
+    text = str(value or "").strip().rstrip("/")
+    if "/repos/" in text:
+        text = text.split("/repos/", 1)[1]
+    parts = [part for part in text.split("/") if part]
+    return "/".join(parts[-2:]) if len(parts) >= 2 else ""
+
+
+def _github_web_url(value: Any) -> str:
+    """Map an ``api.github.com`` object URL to its human page, else ``""``."""
+    prefix = "https://api.github.com/repos/"
+    url = str(value or "").strip()
+    if not url.startswith(prefix):
+        return ""
+    path = url[len(prefix):].replace("/pulls/", "/pull/")
+    return "https://github.com/" + path
+
+
+def _sync_github_notifications(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read the current unread GitHub notification queue in one bounded pass.
+
+    This is the read half of the GitHub connector: it asks only for unread
+    notification threads and never calls a write endpoint or follows a
+    notification's ``subject.url``. GitHub answers with an array, not the
+    mapping ``_http_json`` may return, hence ``_json_list``.
+
+    The queue is a state mirror, so the listing is marked ``complete`` only
+    when the page was short: the caller upserts every thread and, on a
+    complete pass, deletes the rows GitHub no longer lists. A full page leaves
+    ``complete`` false, which keeps a busy inbox's rows even though the extra
+    threads are not read yet. Link-header paging is a documented follow-up.
+    """
+    threads = _json_list(
+        _http_json(
+            GITHUB_API + "/notifications?all=false&per_page={}".format(
+                GITHUB_PAGE_SIZE
+            ),
+            token,
+            opener,
+            extra_headers=GITHUB_HEADERS,
+        )
+    )
+    items: List[Dict[str, Any]] = []
+    for thread in threads:
+        if not isinstance(thread, dict) or thread.get("id") is None:
+            continue
+        # `all=false` should already exclude read threads; keep the contract
+        # explicit so a paging/state race cannot store one as unread.
+        if thread.get("unread") is False:
+            continue
+        subject = thread.get("subject") if isinstance(thread.get("subject"), dict) else {}
+        repository = (
+            thread.get("repository")
+            if isinstance(thread.get("repository"), dict)
+            else {}
+        )
+        repo = _github_repo_name(repository.get("full_name"))
+        reason = str(thread.get("reason") or "").strip()
+        subject_type = str(subject.get("type") or "").strip()
+        body = _github_web_url(subject.get("url")) or str(
+            repository.get("html_url") or ""
+        )
+        items.append(
+            {
+                "kind": "message",
+                "external_id": "notification:{}".format(thread.get("id")),
+                "payload": {
+                    "sender": repo or "GitHub",
+                    "subject": str(subject.get("title") or "").strip()
+                    or "GitHub notification",
+                    "snippet": " · ".join(
+                        part for part in (reason, subject_type) if part
+                    )
+                    or "notification",
+                    "body": body,
+                    "ts": thread.get("updated_at") or now.isoformat(),
+                    "unread": True,
+                    "subject_type": subject_type,
+                },
+            }
+        )
+    complete = len(threads) < GITHUB_PAGE_SIZE
+    return _GitHubListing(items, complete=complete, capped=not complete)
+
+
+def _action_github_list_notifications(conn, home, token, args, opener=None):
+    """Return the notifications the last sync stored; this action is local.
+
+    The declaration used to advertise ``list_notifications`` with no handler,
+    so the call failed while the manifest promised it. A read action answers
+    from the connector's own mirror: the sync is what talks to GitHub.
+    """
+    items = list_items(conn, "github.notifications", kind="message")
+    return {"items": items, "count": len(items)}
+
+
 LOCAL_FEED_MAX_BYTES = 8 * 1024 * 1024
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
 _DTD_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
@@ -1650,6 +1798,19 @@ REGISTRY: Dict[str, ConnectorSpec] = {
             "send": _action_google_gmail_send,
         },
     ),
+    "github.notifications": ConnectorSpec(
+        id="github.notifications",
+        name="GitHub Notifications",
+        version="1.0.0",
+        auth="oauth2",
+        scopes=["notifications"],
+        actions=[{"name": "list_notifications", "risk": "read"}],
+        sync=_sync_github_notifications,
+        description="Read unread GitHub notification threads (read-only).",
+        oauth_provider="github",
+        action_handlers={"list_notifications": _action_github_list_notifications},
+        reconcile=True,
+    ),
     "microsoft.calendar": ConnectorSpec(
         id="microsoft.calendar",
         name="Microsoft 365 Calendar",
@@ -1988,9 +2149,8 @@ def _get_token(
             )
         granted = token.get("scope") or token.get("scopes")
         if granted:
-            if isinstance(granted, str):
-                granted = granted.split()
-            if not oauth_scopes_ok(spec.scopes, list(granted)):
+            granted = _granted_scopes(granted)
+            if not oauth_scopes_ok(spec.scopes, granted):
                 raise ValidationError(
                     "connector {} is missing scopes; re-authorize: dt connector auth {}".format(
                         target, target
@@ -2011,6 +2171,21 @@ def oauth_scopes_ok(required, granted) -> bool:
             continue
         return False
     return True
+
+
+def _granted_scopes(value: Any) -> List[str]:
+    """Normalise the ``scope`` field of a token response to a list.
+
+    Google and Microsoft join scopes with spaces; GitHub joins them with
+    commas (``"notifications, read:user"``). Splitting on both separators keeps
+    the scope check honest for every provider instead of reading
+    ``"notifications,"`` as a scope name.
+    """
+    if isinstance(value, str):
+        return [part for part in re.split(r"[,\s]+", value) if part]
+    if isinstance(value, (list, tuple)):
+        return [str(part) for part in value if str(part).strip()]
+    return []
 
 
 def revoke(conn: sqlite3.Connection, home: Optional[Any], connector_id: str) -> Dict[str, Any]:
@@ -2382,28 +2557,68 @@ def sync(
         # tasks sharing one ``updated_at`` the guid order has nothing to do with
         # the page order.
         oldest = stamp
+    reconcile = bool(getattr(spec, "reconcile", False))
+    stored: Set[str] = set()
+    if reconcile:
+        stored = {
+            row["external_id"]
+            for row in conn.execute(
+                "SELECT external_id FROM connector_items "
+                "WHERE connector = ? AND kind = 'message'",
+                (connector_id,),
+            ).fetchall()
+        }
     inserted = 0
+    updated = 0
     for item in items:
         kind = item["kind"]
         external_id = item["external_id"]
         payload = item["payload"]
-        cursor = conn.execute(
-            """
-            INSERT OR IGNORE INTO connector_items(id, connector, kind, external_id, payload, ts)
-            VALUES(?, ?, ?, ?, ?, ?)
-            """,
-            (
-                _det_id("{}:{}:{}".format(connector_id, kind, external_id)),
-                connector_id,
-                kind,
-                external_id,
-                canonical(payload),
-                utc_now(),
-            ),
-        )
-        if cursor.rowcount == 0:
-            continue
-        inserted += 1
+        item_key = _det_id("{}:{}:{}".format(connector_id, kind, external_id))
+        if reconcile:
+            # A state mirror: a thread that changed upstream must replace the
+            # stored payload, not be a silent no-op. ``stored`` is read before
+            # the pass, so the insert/update split stays truthful.
+            seen = external_id in stored
+            conn.execute(
+                """
+                INSERT INTO connector_items(id, connector, kind, external_id, payload, ts)
+                VALUES(?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    payload = excluded.payload,
+                    ts = excluded.ts
+                """,
+                (
+                    item_key,
+                    connector_id,
+                    kind,
+                    external_id,
+                    canonical(payload),
+                    utc_now(),
+                ),
+            )
+            if seen:
+                updated += 1
+            else:
+                inserted += 1
+        else:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO connector_items(id, connector, kind, external_id, payload, ts)
+                VALUES(?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_key,
+                    connector_id,
+                    kind,
+                    external_id,
+                    canonical(payload),
+                    utc_now(),
+                ),
+            )
+            if cursor.rowcount == 0:
+                continue
+            inserted += 1
         item_id = _det_id("{}:{}".format(connector_id, external_id))
         if kind == "calendar":
             conn.execute(
@@ -2422,21 +2637,47 @@ def sync(
                 ),
             )
         elif kind == "message":
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO messages(id, external_id, thread_id, sender, subject, snippet, body, ts, taint)
-                VALUES(?, ?, NULL, ?, ?, ?, ?, ?, 'untrusted')
-                """,
-                (
-                    item_id,
-                    external_id,
-                    payload.get("sender"),
-                    payload.get("subject"),
-                    payload.get("snippet"),
-                    payload.get("body"),
-                    payload.get("ts"),
-                ),
-            )
+            if reconcile:
+                # Refresh the message the brief and inbox read, not just the
+                # connector row: a title or snippet edited upstream must not
+                # stay frozen at first sight.
+                conn.execute(
+                    """
+                    INSERT INTO messages(id, external_id, thread_id, sender, subject, snippet, body, ts, taint)
+                    VALUES(?, ?, NULL, ?, ?, ?, ?, ?, 'untrusted')
+                    ON CONFLICT(id) DO UPDATE SET
+                        sender = excluded.sender,
+                        subject = excluded.subject,
+                        snippet = excluded.snippet,
+                        body = excluded.body,
+                        ts = excluded.ts
+                    """,
+                    (
+                        item_id,
+                        external_id,
+                        payload.get("sender"),
+                        payload.get("subject"),
+                        payload.get("snippet"),
+                        payload.get("body"),
+                        payload.get("ts"),
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO messages(id, external_id, thread_id, sender, subject, snippet, body, ts, taint)
+                    VALUES(?, ?, NULL, ?, ?, ?, ?, ?, 'untrusted')
+                    """,
+                    (
+                        item_id,
+                        external_id,
+                        payload.get("sender"),
+                        payload.get("subject"),
+                        payload.get("snippet"),
+                        payload.get("body"),
+                        payload.get("ts"),
+                    ),
+                )
         elif kind == "task":
             inserted_task = conn.execute(
                 """
@@ -2458,6 +2699,25 @@ def sync(
             )
             if inserted_task.rowcount:
                 syncops.record_row(conn, "tasks", item_id, "add")
+    removed = 0
+    # Only a pass that saw the whole provider queue may delete: a full page or
+    # a truncated window leaves the rows GitHub did not list this time intact.
+    if reconcile and complete and len(listing) <= len(items):
+        current = {
+            item["external_id"] for item in items if item["kind"] == "message"
+        }
+        for external_id in sorted(stored - current):
+            conn.execute(
+                "DELETE FROM connector_items "
+                "WHERE connector = ? AND kind = 'message' AND external_id = ?",
+                (connector_id, external_id),
+            )
+            conn.execute(
+                "DELETE FROM messages WHERE id = ?",
+                (_det_id("{}:{}".format(connector_id, external_id)),),
+            )
+            removed += 1
+
     # A task listing that failed its own page walk reports no clean boundary and
     # only advances the watermark on the page-one pass it did complete.
     start = getattr(listing, "resume_from", "")
@@ -2506,6 +2766,10 @@ def sync(
         cap_hit = bool(inserted) and (
             left > 0 or (capped and page_token is not None)
         )
+    elif reconcile and capped and (inserted or updated):
+        # A full page may hide more unread threads; say so instead of leaving
+        # the store looking complete.
+        cap_hit = True
     # Cursor and rows commit together: a watermark that moved past a row whose
     # insert failed would skip that task forever.
     save_state(conn, connector_id, state)
@@ -2520,12 +2784,19 @@ def sync(
         "connector.synced",
         actor="agent",
         target=connector_id,
-        detail={"items": inserted, "cap_hit": cap_hit},
+        detail={
+            "items": inserted,
+            "updated": updated,
+            "removed": removed,
+            "cap_hit": cap_hit,
+        },
     )
     return {
         "id": connector_id,
         "items": len(items),
         "inserted": inserted,
+        "updated": updated,
+        "removed": removed,
         "cap_hit": cap_hit,
     }
 

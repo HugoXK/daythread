@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from . import (
     __version__,
+    audit_sink,
     backup,
     bench,
     breakers,
@@ -859,6 +860,15 @@ def build_parser() -> argparse.ArgumentParser:
     audit_export.add_argument("--until", default=argparse.SUPPRESS)
     audit_export.add_argument("--actor", default=argparse.SUPPRESS)
     audit_export.add_argument("--action", default=argparse.SUPPRESS)
+    audit_sink = audit_sub.add_parser(
+        "sink", help="inspect or flush the optional OTLP audit sink"
+    )
+    audit_sink.add_argument(
+        "--flush", action="store_true", help="send queued rows now; never blocks local audit"
+    )
+    audit_sink.add_argument(
+        "--check", action="store_true", help="exit 1 when the sink is enabled but misconfigured"
+    )
 
     exp = sub.add_parser("export", help="export memory and local state")
     exp.add_argument("--format", choices=("md", "json"), default="md")
@@ -1399,6 +1409,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
             _audit_verify(args, conn)
         elif getattr(args, "audit_cmd", None) == "export":
             _audit_export(args, conn)
+        elif getattr(args, "audit_cmd", None) == "sink":
+            _audit_sink(args, conn)
         else:
             entries = obs.audit_history(
                 conn,
@@ -2457,6 +2469,41 @@ def _audit_export(args: argparse.Namespace, conn) -> None:
             result["rows"], result["path"], result["sha256"]
         )
     )
+
+
+def _audit_sink(args: argparse.Namespace, conn) -> None:
+    result = audit_sink.flush_all(conn) if args.flush else audit_sink.status(conn)
+    if args.as_json:
+        _print_json(result)
+    elif args.flush:
+        if result.get("refused"):
+            note = " REFUSED ({})".format(result["refused"])
+        elif result["error"]:
+            note = " FAILED ({})".format(result["error"])
+        else:
+            note = ""
+        print(
+            "audit sink flush{}: {} row(s), {} batch(es), last_seq {}".format(
+                note, result["sent"], result["batches"], result["last_seq"],
+            ),
+            file=sys.stderr if result["error"] else sys.stdout,
+        )
+    else:
+        print("enabled: {}  endpoint: {}  token: {}".format(
+            "yes" if result["enabled"] else "no",
+            result.get("endpoint") or "-",
+            "configured" if result.get("has_token") else "none",
+        ))
+        print("allow_hosts: {}  last_seq: {}  pending: {}".format(
+            ", ".join(result.get("allow_hosts") or []) or "-",
+            result["last_seq"], result["pending"],
+        ))
+        if result.get("refused"):
+            print("gate: refused ({})".format(result["refused"]))
+        if result.get("error"):
+            print("error: {}".format(result["error"]))
+    if (args.flush and result["error"]) or (args.check and result.get("error")):
+        args.exit_code = 1
 
 
 def _receipt(args: argparse.Namespace, conn) -> None:

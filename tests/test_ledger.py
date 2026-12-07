@@ -279,7 +279,7 @@ class CheckpointTest(unittest.TestCase):
         )
 
     def test_migration_v19_creates_the_table(self):
-        self.assertEqual(LATEST_VERSION, 35)
+        self.assertEqual(LATEST_VERSION, 36)
         row = self.conn.execute(
             "SELECT version FROM schema_migrations WHERE version = 19"
         ).fetchone()
@@ -1017,3 +1017,141 @@ class LedgerPerformanceTest(unittest.TestCase):
                 self.assertLess(proof_verify_seconds, 0.01, proof_verify_seconds)
             finally:
                 conn.close()
+
+class LedgerTamperAuditTest(unittest.TestCase):
+    """#407: a detected tamper persists one row and arms the freeze."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "t.md", "content": "tamper"},
+            intent="test",
+        )
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _tamper(self, seq):
+        self.conn.execute(
+            "UPDATE run_steps SET payload = ? WHERE run_id = ? AND seq = ?",
+            ('{"tampered":true}', self.run["id"], seq),
+        )
+        self.conn.commit()
+
+    def _rows(self):
+        return self.conn.execute(
+            "SELECT target, detail, actor FROM audit WHERE action = 'ops.ledger_tamper'"
+        ).fetchall()
+
+    def test_one_detection_is_one_row_and_verifying_again_adds_none(self):
+        self._tamper(2)
+        detailed = verify_run_detailed(self.conn, self.run["id"])
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "run:{}".format(self.run["id"]))
+        self.assertEqual(rows[0]["actor"], "system")
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["run_id"], self.run["id"])
+        self.assertEqual(detail["first_bad_seq"], 2)
+        self.assertEqual(detail["expected"], detailed["first_bad"]["expected"])
+        self.assertEqual(detail["actual"], detailed["first_bad"]["actual"])
+        verify_run_detailed(self.conn, self.run["id"])
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_another_run_is_a_second_detection(self):
+        self._tamper(2)
+        verify_run_detailed(self.conn, self.run["id"])
+        second = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "t2.md", "content": "tamper"},
+            intent="test",
+        )
+        self.conn.execute(
+            "UPDATE run_steps SET payload = ? WHERE run_id = ? AND seq = 2",
+            ('{"tampered":true}', second["id"]),
+        )
+        self.conn.commit()
+        verify_run_detailed(self.conn, second["id"])
+        rows = self._rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            sorted(json.loads(row["detail"])["first_bad_seq"] for row in rows), [2, 2]
+        )
+        self.assertEqual(
+            {json.loads(row["detail"])["run_id"] for row in rows},
+            {self.run["id"], second["id"]},
+        )
+
+    def test_the_first_detection_freezes_external_and_notifies_once(self):
+        from daythread import controls
+
+        self._tamper(2)
+        verify_run_detailed(self.conn, self.run["id"])
+        freezes = controls.active_freezes(self.conn)
+        self.assertEqual(len(freezes), 1)
+        self.assertEqual(freezes[0]["scope"], "external")
+        self.assertEqual(
+            controls.auto_freeze_trigger(freezes[0]["reason"]), "ledger_tamper"
+        )
+        rows = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'ops.auto_freeze'"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(json.loads(rows[0]["detail"])["trigger"], "ledger_tamper")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE kind = 'auto_freeze'"
+            ).fetchone()[0],
+            1,
+        )
+        # A later detection on another run increments the count but the frozen
+        # engine writes neither a second freeze row nor a second notification.
+        second = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "t2.md", "content": "tamper"},
+            intent="test",
+        )
+        self.conn.execute(
+            "UPDATE run_steps SET payload = ? WHERE run_id = ? AND seq = 2",
+            ('{"tampered":true}', second["id"]),
+        )
+        self.conn.commit()
+        verify_run_detailed(self.conn, second["id"])
+        self.assertEqual(len(controls.active_freezes(self.conn)), 1)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE kind = 'auto_freeze'"
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(len(self._rows()), 2)
+
+    def test_an_unreadable_freeze_store_refuses_the_verdict(self):
+        """The detection is durable, but verification refuses a clean answer.
+
+        ``#407`` propagates a freeze-state fault instead of pretending the
+        counter was fed.  Callers of the verification surface already handle
+        ``LedgerProofError`` (the CLI and the trust page), so the fault is
+        translated to that documented refusal rather than escaping as a bare
+        ``RuntimeError``.
+        """
+        self.conn.execute("ALTER TABLE freezes RENAME TO freezes_gone")
+        self.conn.commit()
+        self._tamper(2)
+        with self.assertRaises(LedgerProofError) as caught:
+            verify_run_detailed(self.conn, self.run["id"])
+        self.assertIn("auto-freeze state is unreadable", str(caught.exception))
+        # The tamper row was written before the freeze read faulted.
+        self.assertEqual(len(self._rows()), 1)
+
