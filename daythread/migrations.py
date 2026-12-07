@@ -2145,6 +2145,46 @@ def _migrate_v34(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v35(conn: sqlite3.Connection) -> None:
+    # Webhook v2 (#90): a redacted dead-letter queue plus the renewal state
+    # that makes an expiring subscription visible without changing the
+    # delivery contract.  The queue stores no plaintext body: a redacted copy
+    # is for diagnostics only, while the digests and verification metadata let
+    # an operator re-supply the original bytes for a verified replay.  Existing
+    # rows default to manual renewal.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS webhook_dlq (
+            id                  TEXT PRIMARY KEY,
+            source              TEXT NOT NULL,
+            provider            TEXT NOT NULL DEFAULT 'generic',
+            event_id            TEXT,
+            reason              TEXT NOT NULL,
+            payload_hash        TEXT NOT NULL,
+            payload_json        TEXT NOT NULL,
+            signature_hash      TEXT,
+            signature_verified  INTEGER NOT NULL DEFAULT 0,
+            verify_timestamp    TEXT,
+            verify_nonce        TEXT,
+            attempts            INTEGER NOT NULL DEFAULT 0,
+            status              TEXT NOT NULL DEFAULT 'failed',
+            created_at          TEXT NOT NULL,
+            last_attempt_at     TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_webhook_dlq_status
+            ON webhook_dlq(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_webhook_dlq_source
+            ON webhook_dlq(source, created_at);
+        """,
+    )
+    _add_column(
+        conn, "webhook_subscriptions", "renew_mode", "TEXT NOT NULL DEFAULT 'manual'"
+    )
+    _add_column(conn, "webhook_subscriptions", "last_renew_at", "TEXT")
+    _add_column(conn, "webhook_subscriptions", "renew_error", "TEXT")
+
+
+def _migrate_v36(conn: sqlite3.Connection) -> None:
     # #88: per-connector, per-action rate governance.  ``connector_limits`` is
     # the effective quota (seeded from a manifest, changeable only by an
     # operator) and ``connector_usage`` the counters, keyed by a clock-derived
@@ -2240,13 +2280,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         _migrate_v34,
         destructive=True,
     ),
-    # v35 creates two tables and backfills nothing, but the schema-version bump
-    # makes the store unreadable to a v34 binary (MigrationDriftError), so a
+    Migration(35, "webhook dead-letter queue and renewal state", _migrate_v35),
+    # v36 creates two tables and backfills nothing, but the schema-version bump
+    # makes the store unreadable to a v35 binary (MigrationDriftError), so a
     # revert is only safe on a restored copy (#88).
     Migration(
-        35,
+        36,
         "connector quotas and usage windows",
-        _migrate_v35,
+        _migrate_v36,
         destructive=True,
     ),
 )

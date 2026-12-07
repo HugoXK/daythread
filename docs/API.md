@@ -81,6 +81,10 @@ written.
 | POST | `/v1/webhooks/subscriptions/{source}/rotate` | rotate the source secret |
 | POST | `/v1/webhooks/subscriptions/{source}/pause` | pause ingestion |
 | POST | `/v1/webhooks/subscriptions/{source}/resume` | resume ingestion |
+| POST | `/v1/webhooks/subscriptions/{source}/renew` | extend the stored expiry |
+| GET | `/v1/webhooks/dlq` | list rejected deliveries (redacted diagnostics) |
+| POST | `/v1/webhooks/dlq/{id}/replay` | replay one delivery with re-supplied bytes |
+| POST | `/v1/webhooks/dlq/replay` | replay `failed` entries with re-supplied bytes |
 
 `complete` accepts `user` and `connector` from callers. The API also keeps
 `system` for internal callers; the CLI does not expose it, and it is not a
@@ -142,14 +146,72 @@ Configure the mode with `dt config set webhook.<source>.mode <generic|microsoft|
 
 ### Subscription management
 
-The five `/v1/webhooks/subscriptions*` routes are ordinary `/v1` routes: they
-require the bearer token above, and the unauthenticated `/v1/webhooks/{source}`
-exception does **not** cover them.
+The subscription and dead-letter routes under `/v1/webhooks/` are ordinary `/v1`
+routes: they require the bearer token above, and the unauthenticated
+`/v1/webhooks/{source}` exception does **not** cover them.
 
-A `source` starting with `subscriptions` (case-insensitive) is reserved for this
-management API and is rejected at create with a validation error. Management
-paths are matched exactly, not by prefix: only `/v1/webhooks/subscriptions` and
-children under `/v1/webhooks/subscriptions/` are management routes. A legacy
-source literally named `subscriptions-live`, inserted before the rule existed,
-keeps ingesting and returns `202` on `POST /v1/webhooks/subscriptions-live`.
-Tests pin that, so do not reintroduce prefix matching.
+A `source` starting with `subscriptions` or `dlq` (case-insensitive) is reserved
+for this management API and is rejected at create with a validation error.
+Management paths are matched exactly, not by prefix: only
+`/v1/webhooks/subscriptions`, `/v1/webhooks/dlq`, and their children are
+management routes. A legacy source literally named `subscriptions-live`,
+inserted before the rule existed, keeps ingesting and returns `202` on
+`POST /v1/webhooks/subscriptions-live`. Tests pin that, so do not reintroduce
+prefix matching.
+
+### Dead-letter queue and replay
+
+`POST /v1/webhooks/{source}` writes a verification, parse, or processing failure
+to `webhook_dlq` before it answers. The queue never stores plaintext bytes: it
+keeps a DLP-redacted copy for diagnostics, a SHA-256 of the original body, the
+provider mode, the claimed event id, a digest of the signature header, the
+signature-verification result, and the non-secret timestamp/nonce needed to
+re-check the delivery. The redacted copy is **never dispatched**. If the DLQ
+write itself fails the endpoint returns `500` so the provider retries instead of
+receiving a silent success. The per-source rate limit is checked before
+verification, so a forged-signature flood cannot fill the queue.
+
+- `GET /v1/webhooks/dlq?status=failed&limit=50` lists stored failures.
+- `POST /v1/webhooks/dlq/{id}/replay` replays one entry from re-supplied bytes.
+- `POST /v1/webhooks/dlq/replay` with `{"all_failed": true}` replays the queue
+  from re-supplied bytes.
+
+A replay request must carry the original delivery again:
+
+```json
+{"body": "{\"id\":\"evt-1\",\"title\":\"Deploy\"}", "signature": "sha256=..."}
+```
+
+`body` is the UTF-8 body; use `body_b64` for a binary-safe body. `signature` is
+the original signature header value (the channel token for Google, or the
+`clientState` value for Microsoft). The server checks the supplied body against
+the stored SHA-256, checks the supplied signature against the stored digest, and
+re-verifies it with the source secret before `ingest` sees anything:
+
+- `payload_not_retained` — body or signature was not supplied. The row is left
+  `failed` and nothing is dispatched. This applies per row to
+  `{"all_failed": true}`, so a bulk request skips rows it cannot authenticate.
+- `body_hash_mismatch` — the supplied body is not the rejected delivery.
+- `invalid_signature` — the signature does not match the stored digest or does
+  not verify for the source. A row rejected for `invalid_signature` cannot be
+  replayed from the redacted copy.
+
+Refusals are audited as `webhook.replay_refused` and leave the row `failed`.
+Only a successfully verified dispatch sets `applied: true` and ingests the
+supplied payload; `attempts` increments on dispatch attempts. A second replay is
+an idempotent duplicate rather than a second signal. Verified deliveries reuse
+their provider event id as the dedupe key; a row whose original signature was
+not verified uses its server-generated DLQ id, so an unauthenticated body
+cannot choose or poison a provider event id.
+
+### Renewal state
+
+`webhook_subscriptions` now exposes `renew_mode` (`manual` or `auto`),
+`last_renew_at`, `renew_error`, and the derived `renew_state`
+(`ok`, `renew_required`, `expired`, or `not_applicable`). The maintenance tick
+queues at most one `webhook_expiry` notification per expiry window. `auto` only
+renews a source whose lifecycle Daythread owns (`generic`); provider-side
+renewal is deliberately not called, is reported through `renew_error`, and is
+audited as `webhook.renew_failed`. `POST /v1/webhooks/subscriptions/{source}/renew`
+and `dt webhook renew` extend the stored expiry after user consent; both accept
+`days` (1-3650).
