@@ -2189,7 +2189,7 @@ def _migrate_v36(conn: sqlite3.Connection) -> None:
     # the effective quota (seeded from a manifest, changeable only by an
     # operator) and ``connector_usage`` the counters, keyed by a clock-derived
     # window string: ``m:<UTC minute>`` for the per-minute bucket, ``d:<UTC
-    # day>`` for the daily budget and ``a:<reason>:<window>:<action>`` for the
+    # day>`` for the daily budget and ``a:<window>:<reason>:<action>`` for the
     # one-audit-row-per-window denial marker.  No backfill: an empty table means
     # "no quota consumed", which is the truth on upgrade; the first governed
     # call seeds the row.

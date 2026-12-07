@@ -250,6 +250,23 @@ class GovernorTest(unittest.TestCase):
             self.governor.require("example.echo", "echo")
         self.assertEqual(caught.exception.reason, "governor_unavailable")
 
+    def test_governor_unavailable_when_connector_limits_is_unreadable(self):
+        self.conn.execute("DROP TABLE connector_limits")
+        self.conn.commit()
+        with self.assertRaises(EgressDenied) as caught:
+            self.governor.require("example.echo", "echo")
+        self.assertEqual(caught.exception.reason, "governor_unavailable")
+
+    def test_governor_unavailable_when_a_stored_limit_is_corrupt(self):
+        self.conn.execute(
+            "UPDATE connector_limits SET rpm = ? WHERE connector = ? AND action = ?",
+            ("not-a-number", "example.echo", "echo"),
+        )
+        self.conn.commit()
+        with self.assertRaises(EgressDenied) as caught:
+            self.governor.require("example.echo", "echo")
+        self.assertEqual(caught.exception.reason, "governor_unavailable")
+
     def test_quota_exceeded_typed_error_and_audit(self):
         for _ in range(10):
             self.governor.require("example.echo", "echo")
@@ -302,6 +319,31 @@ class GovernorTest(unittest.TestCase):
         self.assertEqual(
             self.governor.explain("example.echo", "echo")["minute_count"], 1
         )
+
+    def test_explain_at_quota_writes_nothing(self):
+        for _ in range(10):
+            self.assertTrue(self.governor.acquire("example.echo", "echo").allowed)
+        audit_sql = "SELECT COUNT(*) FROM audit WHERE action = ?"
+        marker_sql = (
+            "SELECT COUNT(*) FROM connector_usage WHERE window_start LIKE 'a:%'"
+        )
+        before_audit = self.conn.execute(
+            audit_sql, (governor.AUDIT_ACTION,)
+        ).fetchone()[0]
+        before_markers = self.conn.execute(marker_sql).fetchone()[0]
+        before_metrics = obs.snapshot(self.conn)
+        document = self.governor.explain("example.echo", "echo")
+        self.assertFalse(document["allowed"])
+        self.assertEqual(document["reason"], "minute_quota")
+        # A read-only explain must not claim a denial that never happened.
+        self.assertEqual(before_audit, 0)
+        self.assertEqual(
+            self.conn.execute(audit_sql, (governor.AUDIT_ACTION,)).fetchone()[0],
+            before_audit,
+        )
+        self.assertEqual(before_markers, 0)
+        self.assertEqual(self.conn.execute(marker_sql).fetchone()[0], before_markers)
+        self.assertEqual(obs.snapshot(self.conn), before_metrics)
 
     def test_stale_read_cannot_over_admit(self):
         # Two processes can read the same window before either charges; the

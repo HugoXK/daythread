@@ -480,12 +480,19 @@ class ConnectorGovernor:
             raise ValidationError(
                 "connector governor: count must be a positive integer"
             )
-        limits = self.limits(connector, action)
         try:
+            # Reads both quota tables, so an unreadable ``connector_limits``
+            # (or a corrupt stored limit) is the same fail-closed condition as
+            # an unreadable ``connector_usage``.  ``ValidationError`` (an
+            # unknown connector/action, a bad manifest) is caller error and is
+            # re-raised below, not reported as governor unavailability.
+            limits = self.limits(connector, action)
             return self._decide(
                 connector, action, lane=lane, count=count, dry_run=dry_run, limits=limits
             )
-        except sqlite3.Error as exc:
+        except ValidationError:
+            raise
+        except (sqlite3.Error, TypeError, ValueError) as exc:
             logger.warning(
                 "connector governor unavailable for %s/%s: %s", connector, action, exc
             )
@@ -511,20 +518,24 @@ class ConnectorGovernor:
         cap = limits["rpm"] + (limits["burst"] if lane == INTERACTIVE else 0)
         deadline = _from_iso(limits.get("retry_after", ""))
         if deadline is not None and now < deadline:
-            return self._deny(
-                self._decision(
-                    connector,
-                    action,
-                    lane=lane,
-                    limits=limits,
-                    minute_count=self._read_count(connector, action, window),
-                    daily_count=self._read_count(connector, action, day_window),
-                    window=window,
-                    day_window=day_window,
-                    reason="retry_after",
-                    retry_after_ms=int((deadline - now).total_seconds() * 1000),
-                )
+            decision = self._decision(
+                connector,
+                action,
+                lane=lane,
+                limits=limits,
+                minute_count=self._read_count(connector, action, window),
+                daily_count=self._read_count(connector, action, day_window),
+                window=window,
+                day_window=day_window,
+                reason="retry_after",
+                retry_after_ms=int((deadline - now).total_seconds() * 1000),
             )
+            # ``explain`` is a read: a would-be denial must not write the
+            # audit-once marker or move a rate-limit metric for a call that
+            # never happened (#414 review finding 2).
+            if dry_run:
+                return decision
+            return self._deny(decision)
         if not dry_run:
             return self._spend(
                 connector,
@@ -550,10 +561,10 @@ class ConnectorGovernor:
         )
         if daily_count + count > limits["daily"]:
             decision.reason = "daily_quota"
-            return self._deny(decision)
+            return decision
         if minute_count + count > cap:
             decision.reason = "minute_quota"
-            return self._deny(decision)
+            return decision
         decision.allowed = True
         return decision
 
@@ -838,6 +849,13 @@ class ConnectorGovernor:
         *,
         lane: str = BACKGROUND,
     ) -> Dict[str, Any]:
+        """The decision a real call would get, without spending or recording it.
+
+        Read-only: a would-be denial returns ``allowed=False`` but writes no
+        ``connector.quota_exceeded`` audit row, no ``a:`` usage marker and no
+        rate-limit metric, so ``dt connector governor --explain`` cannot claim
+        a call was refused when none was attempted.
+        """
         decision = self.acquire(connector, action, lane=lane, dry_run=True)
         document = decision.as_dict()
         document["hint"] = _HINTS.get(decision.reason, _HINTS[""])
