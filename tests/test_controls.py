@@ -886,9 +886,18 @@ class AutoFreezeTriggerRecordTest(ControlsCase):
         # The chain keeps one row per (surface, second) ...
         rows = self._auth_rows()
         self.assertEqual(len(rows), 1)
-        self.assertIn("unauthorized", rows[0]["detail"])
-        # ... while the durable counter records every attempt, including the
-        # ones the row deduped, so the trigger can see the burst.
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["reason"], "unauthorized")
+        self.assertEqual(detail["counter"], controls.AUTH_FAILURE_COUNTER)
+        self.assertEqual(detail["bucket"], moment[:19])
+        # ... while the durable counter row it points at records every attempt,
+        # including the ones the row deduped, with the aggregated count.
+        counter_row = self.conn.execute(
+            "SELECT value FROM control_counters WHERE name = ? AND bucket = ?",
+            (detail["counter"], detail["bucket"]),
+        ).fetchone()
+        self.assertEqual(counter_row["value"], 25)
+        # The trigger reads that counter, so it can see the burst.
         self.assertEqual(
             controls.recent_counter_total(
                 self.conn,
