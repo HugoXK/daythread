@@ -1743,33 +1743,54 @@ def today_page(
             or '<li class="empty">Nothing waiting. The agent will pause anything '
             "that needs you.</li>",
         ),
-        '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-approval>{} · <a href="/ui/approvals">{}</a></li>'.format(
-                    esc(run.get("risk", "risk")),
-                    esc(
-                        runtime.redact_for_display(
-                            run.get("intent", run.get("tool", "run"))
-                        )
-                    ),
-                )
-                for run in view["approvals"]
-            )
-            or '<li class="muted">No pending approvals.</li>'
+        '<section class="panel" aria-labelledby="memory">'
+        '<div class="panel-head"><h2 id="memory">Memory</h2>'
+        '<a class="panel-link" href="/ui/facts">All facts</a></div>'
+        '<ul class="memory-list">{}</ul></section>'.format(
+            "".join(memory_rows)
+            or '<li class="muted">No memory yet.</li>'
         ),
-        '<h2 id="consent">Standing consent</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-consent>{} {} · <span class="muted">{}</span>'
-                "</li>".format(
-                    esc(row["action"]), esc(row["resource"]), esc(row["expires_at"] or "-")
-                )
-                for row in view["consents"]
-            )
-            or '<li class="muted">No standing consent.</li>'
+        '</div><div class="col col-side">',
+        '<section class="panel" aria-labelledby="agent">'
+        '<div class="panel-head"><h2 id="agent">Agent activity</h2>'
+        '<a class="panel-link" href="/ui/runs">All runs</a></div>'
+        '<ul class="agent-list">{}</ul></section>'.format(
+            "".join(agent_rows)
+            or '<li class="muted">No activity yet.</li>'
         ),
-        '<h2 id="connectors">Connectors</h2><p class="muted">{}</p>'.format(
-            " · ".join(esc(name) for name in view["connector_names"]) or "No connectors."
+        '<section class="panel" aria-labelledby="proactivity">'
+        '<div class="panel-head"><h2 id="proactivity">Proactivity</h2>'
+        '<a class="panel-link" href="/ui/proactivity">Report</a></div>'
+        '<p class="metric-line"><strong>{}</strong> interrupts · '
+        "{} deferred · {} false positives</p>"
+        "{}"
+        '<p class="muted budget-note">{} of {} interrupt budget used today.</p>'
+        "</section>".format(
+            report["interrupts"],
+            report["deferred"]["total"],
+            report["false_positives"],
+            _meter(
+                today_budget.get("sent") or 0,
+                today_budget.get("max_sent") or 0,
+                "{} of {} interrupts used today".format(
+                    today_budget.get("sent") or 0,
+                    today_budget.get("max_sent") or 0,
+                ),
+            ),
+            today_budget.get("sent") or 0,
+            today_budget.get("max_sent") or 0,
         ),
+        '<section class="panel" aria-labelledby="connections">'
+        '<div class="panel-head"><h2 id="connections">Connections</h2>'
+        '<span class="muted">{}/{}</span></div>'
+        '<ul class="conn-list">{}</ul>'
+        '<p class="muted conn-note">Read-only status. Tokens stay in the local '
+        "vault.</p></section>".format(
+            len(connected),
+            len(connector_items),
+            conn_rows or '<li class="muted">No connectors connected.</li>',
+        ),
+        "</div></div>",
         '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '
         "to open the command palette.</p>",
         '<dialog id="palette" aria-label="Command palette">'
@@ -1786,12 +1807,27 @@ def today_page(
     )
 
 
+
 _COPY_TRACE_SCRIPT = """
 document.querySelectorAll("[data-copy]").forEach(function (button) {
   button.addEventListener("click", function () {
     var target = document.getElementById(button.getAttribute("data-copy"));
-    if (target && navigator.clipboard) {
-      navigator.clipboard.writeText(target.textContent || "");
+    if (!target) { return; }
+    var text = target.textContent || "";
+    function done(ok) {
+      var old = button.textContent;
+      button.textContent = ok ? "Copied" : "Select and copy";
+      button.classList.toggle("is-done", ok);
+      window.setTimeout(function () {
+        button.textContent = old;
+        button.classList.remove("is-done");
+      }, 1600);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); },
+        function () { done(false); });
+    } else {
+      done(false);
     }
   });
 });
