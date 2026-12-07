@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from daythread import crypto, oauth
+from daythread import connectors, crypto, oauth
 from daythread.db import connect, init_db, set_setting
 
 
@@ -89,6 +89,22 @@ class OAuthTest(unittest.TestCase):
         config = oauth.get_oauth_config(self.conn, "microsoft", ["offline_access"], self.home)
         self.assertIn("login.microsoftonline.com", config.auth_url)
         self.assertIn("login.microsoftonline.com", config.token_url)
+
+    def test_github_provider_config(self):
+        set_setting(self.conn, "oauth.github.client_id", "gh-client")
+        spec = connectors.get_connector("github.notifications")
+        config = oauth.get_oauth_config(self.conn, "github", spec.scopes, self.home)
+        self.assertEqual(config.auth_url, "https://github.com/login/oauth/authorize")
+        self.assertEqual(
+            config.token_url, "https://github.com/login/oauth/access_token"
+        )
+        self.assertEqual(config.scopes, ["notifications"])
+        url = oauth.build_authorization_url(
+            config, "http://127.0.0.1:1/callback", "state", "challenge"
+        )
+        params = parse_qs(urlparse(url).query)
+        self.assertEqual(params["scope"], ["notifications"])
+        self.assertEqual(params["code_challenge_method"], ["S256"])
 
     def test_callback_server(self):
         server = oauth.CallbackServer(

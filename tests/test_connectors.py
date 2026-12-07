@@ -1,10 +1,42 @@
+import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import connectors
 from daythread.db import connect, init_db
 from daythread.errors import ProviderError
+
+
+class FakeGitHubEndpoint:
+    """Answer the GitHub notifications endpoint the sync reads."""
+
+    def __init__(self):
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        return json.dumps(
+            [
+                {
+                    "id": "77",
+                    "unread": True,
+                    "reason": "review_requested",
+                    "updated_at": "2026-12-07T09:30:00Z",
+                    "subject": {
+                        "title": "Add the GitHub connector",
+                        "type": "PullRequest",
+                        "url": "https://api.github.com/repos/HugoXK/daythread/pulls/415",
+                    },
+                    "repository": {
+                        "full_name": "HugoXK/daythread",
+                        "html_url": "https://github.com/HugoXK/daythread",
+                    },
+                }
+            ]
+        ).encode("utf-8")
 
 
 class ConnectorTest(unittest.TestCase):
@@ -26,6 +58,7 @@ class ConnectorTest(unittest.TestCase):
                 "mock.gmail",
                 "google.calendar",
                 "google.gmail",
+                "github.notifications",
                 "microsoft.calendar",
                 "microsoft.mail",
             }
@@ -95,6 +128,68 @@ class ConnectorTest(unittest.TestCase):
     def test_unknown(self):
         with self.assertRaises(KeyError):
             connectors.connect(self.conn, "nope")
+
+    def test_github_manifest_is_read_only(self):
+        spec = connectors.get_connector("github.notifications")
+        self.assertEqual(spec.auth, "oauth2")
+        self.assertEqual(spec.oauth_provider, "github")
+        self.assertEqual(spec.scopes, ["notifications"])
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(spec.action_handlers, {})
+
+    def test_github_sync_maps_notifications(self):
+        opener = FakeGitHubEndpoint()
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_github_notifications(
+            now, {"access_token": "secret"}, opener
+        )
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["kind"], "message")
+        self.assertEqual(item["external_id"], "notification:77")
+        self.assertEqual(item["payload"]["sender"], "HugoXK/daythread")
+        self.assertEqual(item["payload"]["subject"], "Add the GitHub connector")
+        self.assertEqual(item["payload"]["snippet"], "review_requested · PullRequest")
+        self.assertEqual(
+            item["payload"]["body"],
+            "https://github.com/HugoXK/daythread/pull/415",
+        )
+        self.assertTrue(item["payload"]["unread"])
+        request = opener.requests[0]
+        self.assertEqual(request.get_header("X-github-api-version"), "2022-11-28")
+        self.assertIn("/notifications?all=false&per_page=50", request.full_url)
+        self.assertNotIn("secret", request.full_url)
+
+    def test_github_sync_persists_messages(self):
+        self.conn.execute(
+            """
+            INSERT INTO connectors(
+                id, version, status, scopes, connected_at, last_sync, token_ref, error
+            ) VALUES('github.notifications', '1.0.0', 'connected', '[]',
+                     '2026-12-07T00:00:00+00:00', NULL, NULL, NULL)
+            """
+        )
+        self.conn.commit()
+        with mock.patch.object(
+            connectors, "_get_token", return_value={"access_token": "secret"}
+        ):
+            result = connectors.sync(
+                self.conn, "github.notifications", opener=FakeGitHubEndpoint()
+            )
+        self.assertEqual(result["items"], 1)
+        self.assertEqual(result["inserted"], 1)
+        message = self.conn.execute("SELECT * FROM messages").fetchone()
+        self.assertEqual(message["subject"], "Add the GitHub connector")
+        self.assertEqual(message["taint"], "untrusted")
+        self.assertEqual(
+            message["body"], "https://github.com/HugoXK/daythread/pull/415"
+        )
+
+    def test_granted_scopes_accepts_github_comma_form(self):
+        granted = connectors._granted_scopes("notifications, read:user")
+        self.assertEqual(granted, ["notifications", "read:user"])
+        self.assertTrue(connectors.oauth_scopes_ok(["notifications"], granted))
+        self.assertFalse(connectors.oauth_scopes_ok(["repo"], granted))
 
 
 if __name__ == "__main__":

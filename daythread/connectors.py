@@ -1263,6 +1263,105 @@ def _action_microsoft_mail_send(conn, home, token, args, opener=None):
     )
 
 
+GITHUB_API = "https://api.github.com"
+GITHUB_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
+
+
+def _json_list(payload: Any) -> List[Any]:
+    """``payload`` when it is a JSON array, else an empty list.
+
+    ``_http_json`` parses whatever the provider returned. GitHub answers its
+    list endpoints with an array, so callers must not assume a mapping.
+    """
+    return payload if isinstance(payload, list) else []
+
+
+def _github_repo_name(value: Any) -> str:
+    """``/repos/owner/repo`` or ``owner/repo`` -> ``owner/repo``, else ``""``."""
+    text = str(value or "").strip().rstrip("/")
+    if "/repos/" in text:
+        text = text.split("/repos/", 1)[1]
+    parts = [part for part in text.split("/") if part]
+    return "/".join(parts[-2:]) if len(parts) >= 2 else ""
+
+
+def _github_web_url(value: Any) -> str:
+    """Map an ``api.github.com`` object URL to its human page, else ``""``."""
+    prefix = "https://api.github.com/repos/"
+    url = str(value or "").strip()
+    if not url.startswith(prefix):
+        return ""
+    path = url[len(prefix):].replace("/pulls/", "/pull/")
+    return "https://github.com/" + path
+
+
+def _sync_github_notifications(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read unread GitHub notifications in one bounded pass.
+
+    This is the read half of the GitHub connector: it asks only for unread
+    notification threads and never calls a write endpoint or follows a
+    notification's ``subject.url``. GitHub answers with an array, not the
+    mapping ``_http_json`` is annotated with, hence ``_json_list``.
+
+    GitHub paginates with a ``Link`` header rather than a JSON cursor, so the
+    pass takes the first page. Re-reading that page is safe: the connector item
+    store is keyed by the provider id, so a repeated thread is a no-op rather
+    than a duplicate. Link-header paging is a documented follow-up.
+    """
+    threads = _json_list(
+        _http_json(
+            GITHUB_API + "/notifications?all=false&per_page=50",
+            token,
+            opener,
+            extra_headers=GITHUB_HEADERS,
+        )
+    )
+    items: List[Dict[str, Any]] = []
+    for thread in threads:
+        if not isinstance(thread, dict) or thread.get("id") is None:
+            continue
+        subject = thread.get("subject") if isinstance(thread.get("subject"), dict) else {}
+        repository = (
+            thread.get("repository")
+            if isinstance(thread.get("repository"), dict)
+            else {}
+        )
+        repo = _github_repo_name(repository.get("full_name"))
+        reason = str(thread.get("reason") or "").strip()
+        subject_type = str(subject.get("type") or "").strip()
+        body = _github_web_url(subject.get("url")) or str(
+            repository.get("html_url") or ""
+        )
+        items.append(
+            {
+                "kind": "message",
+                "external_id": "notification:{}".format(thread.get("id")),
+                "payload": {
+                    "sender": repo or "GitHub",
+                    "subject": str(subject.get("title") or "").strip()
+                    or "GitHub notification",
+                    "snippet": " · ".join(
+                        part for part in (reason, subject_type) if part
+                    )
+                    or "notification",
+                    "body": body,
+                    "ts": thread.get("updated_at") or now.isoformat(),
+                    "unread": thread.get("unread", True),
+                    "subject_type": subject_type,
+                },
+            }
+        )
+    return items
+
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -1339,6 +1438,17 @@ REGISTRY: Dict[str, ConnectorSpec] = {
             "create_draft": _action_google_gmail_draft,
             "send": _action_google_gmail_send,
         },
+    ),
+    "github.notifications": ConnectorSpec(
+        id="github.notifications",
+        name="GitHub Notifications",
+        version="1.0.0",
+        auth="oauth2",
+        scopes=["notifications"],
+        actions=[{"name": "list_notifications", "risk": "read"}],
+        sync=_sync_github_notifications,
+        description="Read unread GitHub notification threads (read-only).",
+        oauth_provider="github",
     ),
     "microsoft.calendar": ConnectorSpec(
         id="microsoft.calendar",
@@ -1671,9 +1781,8 @@ def _get_token(
             )
         granted = token.get("scope") or token.get("scopes")
         if granted:
-            if isinstance(granted, str):
-                granted = granted.split()
-            if not oauth_scopes_ok(spec.scopes, list(granted)):
+            granted = _granted_scopes(granted)
+            if not oauth_scopes_ok(spec.scopes, granted):
                 raise ValidationError(
                     "connector {} is missing scopes; re-authorize: dt connector auth {}".format(
                         target, target
@@ -1694,6 +1803,21 @@ def oauth_scopes_ok(required, granted) -> bool:
             continue
         return False
     return True
+
+
+def _granted_scopes(value: Any) -> List[str]:
+    """Normalise the ``scope`` field of a token response to a list.
+
+    Google and Microsoft join scopes with spaces; GitHub joins them with
+    commas (``"notifications, read:user"``). Splitting on both separators keeps
+    the scope check honest for every provider instead of reading
+    ``"notifications,"`` as a scope name.
+    """
+    if isinstance(value, str):
+        return [part for part in re.split(r"[,\s]+", value) if part]
+    if isinstance(value, (list, tuple)):
+        return [str(part) for part in value if str(part).strip()]
+    return []
 
 
 def revoke(conn: sqlite3.Connection, home: Optional[Any], connector_id: str) -> Dict[str, Any]:
