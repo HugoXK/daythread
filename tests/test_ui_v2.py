@@ -2,6 +2,7 @@
 
 import html
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -12,8 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import runtime, ui
-from daythread.db import connect, init_db, set_setting
+from daythread import ledger, runtime, ui
+from daythread.db import canonical, connect, init_db, set_setting
 from daythread.server import ApiServer
 
 
@@ -451,6 +452,21 @@ class RunsLedger(UiV2Test):
         self.conn.commit()
         return run
 
+    def anchor_run(self, run, key="device"):
+        """Recreate the checkpoint under a device key and export an anchor."""
+        self.conn.execute(
+            "DELETE FROM ledger_checkpoints WHERE run_id = ?", (run["id"],)
+        )
+        self.conn.commit()
+        ledger.checkpoint_run(self.conn, run["id"], key=key, final=True)
+        self.conn.commit()
+        ledger.write_anchor(
+            ledger.anchor_path(self.home),
+            self.conn,
+            key=key,
+            run_ids=[run["id"]],
+        )
+
     def test_runs_list_links_to_detail_and_filters_by_state(self):
         completed = self.completed_note()
         pending = self.pending(intent="send the deck")
@@ -461,6 +477,7 @@ class RunsLedger(UiV2Test):
         self.assertIn('data-run-row="{}"'.format(completed["id"]), body)
         self.assertIn('href="/ui/runs/{}"'.format(completed["id"]), body)
         self.assertIn("pending_approval", body)
+        self.assertIn("data-run-window", body)
         status, _, filtered = self.get("/ui/runs?state=pending_approval")
         self.assertEqual(status, 200)
         self.assertIn('data-run-row="{}"'.format(pending["id"]), filtered)
@@ -481,11 +498,62 @@ class RunsLedger(UiV2Test):
         self.conn.commit()
         status, _, body = self.get("/ui/runs/{}".format(run["id"]))
         self.assertEqual(status, 200)
-        self.assertIn('data-ledger-status="verified"', body)
+        self.assertIn('data-ledger-status="unanchored"', body)
+        self.assertIn("not anchored", body)
+        self.assertNotIn("ledger verified", body)
         self.assertIn('data-step="0"', body)
         self.assertIn("prev_hash", body)
         self.assertNotIn("s3cr3t-value", body)
         self.assertIn("[redacted]", body)
+
+    def test_signed_anchor_is_reported_as_anchored(self):
+        run = self.completed_note()
+        self.anchor_run(run)
+        with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: "device"}):
+            status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="anchored"', body)
+        self.assertIn("anchored · chain verified", body)
+
+    def test_rehashing_a_forgery_cannot_look_anchored(self):
+        run = self.completed_note()
+        self.anchor_run(run)
+        steps = ledger.get_steps(self.conn, run["id"])
+        prev = ""
+        for step in steps:
+            payload = step["payload"]
+            if int(step["seq"]) == 0:
+                payload = {"pwned": True}
+            step["payload"] = payload
+            step["prev_hash"] = prev
+            digest = ledger.recomputed_hash(step)
+            self.conn.execute(
+                "UPDATE run_steps SET payload = ?, prev_hash = ?, hash = ? "
+                "WHERE run_id = ? AND seq = ?",
+                (canonical(payload), prev, digest, run["id"], step["seq"]),
+            )
+            prev = digest
+        self.conn.commit()
+        with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: "device"}):
+            status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="checkpoint-mismatch"', body)
+        self.assertNotIn('data-ledger-status="anchored"', body)
+        self.assertNotIn("chain verified", body)
+
+    def test_failed_run_shows_its_reason(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "../escape.md", "content": "nope"},
+        )
+        self.conn.commit()
+        self.assertEqual(run["state"], "failed")
+        status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn("data-run-error", body)
+        self.assertIn(html.escape(run["error"]), body)
 
     def test_detail_redacts_a_dlp_pattern_and_names_the_rule(self):
         secret = "AKIAIOSFODNN7EXAMPLE"
@@ -522,6 +590,12 @@ class RunsLedger(UiV2Test):
         self.assertEqual(self.get("/ui/runs/" + "0" * 32)[0], 404)
         self.assertEqual(self.get("/ui/runs/not-a-run")[0], 404)
         run = self.completed_note()
+        status, headers, _ = self.post("/ui/runs", {})
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("Allow"), "GET")
+        status, headers, _ = self.post("/ui/runs/{}".format(run["id"]), {})
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("Allow"), "GET")
         status, _, _ = self.post("/ui/runs/{}/undo".format(run["id"]), {})
         self.assertEqual(status, 404)
         set_setting(self.conn, "api.ui_enabled", "0")

@@ -350,9 +350,16 @@ def _make_handler(
                 if path.startswith("/ui/approvals/"):
                     self._handle_ui_approval(path, method, conn, request_id)
                     return
-                if path == "/ui/runs" and method == "GET":
+                if path == "/ui/runs":
                     if not _ui_enabled(conn):
                         self._problem(error_for_code("not_found"), request_id)
+                        return
+                    if method != "GET":
+                        self._problem(
+                            error_for_code("method_not_allowed"),
+                            request_id,
+                            extra_headers={"Allow": "GET"},
+                        )
                         return
                     page_nonce = ui.nonce()
                     self._html(
@@ -1086,7 +1093,9 @@ def _make_handler(
                 return
             page_nonce = ui.nonce()
             try:
-                document = ui.run_detail_page(conn, page_nonce, match.group(1))
+                document = ui.run_detail_page(
+                    conn, page_nonce, match.group(1), home=home
+                )
             except KeyError:
                 self._problem_page(error_for_code("not_found"), request_id)
                 return

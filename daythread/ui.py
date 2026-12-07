@@ -37,6 +37,8 @@ __all__ = [
     "fuzzy_match",
     "nonce",
     "palette_items",
+    "run_detail_page",
+    "runs_page",
     "today_page",
     "today_view",
 ]
@@ -1123,11 +1125,91 @@ def _json_block(value: Any, limit: int = 4000) -> str:
     return esc(text)
 
 
+def _checkpoint_matches_steps(
+    conn, run_id: str, checkpoint: Dict[str, Any]
+) -> bool:
+    """True only when the stored checkpoint still folds the stored steps."""
+    start = int(checkpoint["start_seq"])
+    end = int(checkpoint["end_seq"])
+    window = ledger.get_steps_between(conn, run_id, start, end)
+    if [int(step["seq"]) for step in window] != list(range(start, end + 1)):
+        return False
+    try:
+        ledger.refuse_tampered_window(run_id, window)
+    except ledger.LedgerProofError:
+        return False
+    leaves = [ledger.leaf_hash(step) for step in window]
+    return ledger.merkle_root(leaves) == checkpoint["root_hash"]
+
+
+def _ledger_status(
+    conn,
+    home,
+    run_id: str,
+    steps: List[Dict[str, Any]],
+    verification: Dict[str, Any],
+):
+    """Badge state for a run: chain consistency *and* external attestation.
+
+    ``verify_run_detailed`` only proves the rows agree with each other; a
+    rehashed forgery passes it. A stored checkpoint pins the old root, and an
+    anchor outside the database pins the checkpoint, so both are checked
+    before the page is allowed to call a run anchored.
+    """
+    if not steps:
+        return "empty", "", "no steps to verify"
+    if not verification["ok"]:
+        return "tampered", "bad", "ledger tampered"
+    checkpoints = ledger.list_checkpoints(conn, run_id)
+    if not checkpoints:
+        return "unanchored", "warn", "chain verified · not anchored"
+    for checkpoint in checkpoints:
+        if not _checkpoint_matches_steps(conn, run_id, checkpoint):
+            return (
+                "checkpoint-mismatch",
+                "bad",
+                "checkpoint does not match current steps",
+            )
+    latest = checkpoints[-1]
+    try:
+        anchor = ledger.load_anchor(ledger.anchor_path(home))
+    except FileNotFoundError:
+        anchor = None
+    except ledger.LedgerProofError:
+        return "anchor-tampered", "bad", "anchor file is unreadable"
+    status = ledger.anchor_status(
+        anchor,
+        str(latest["id"]),
+        str(latest["root_hash"]),
+        run_id=run_id,
+        seq=int(latest["end_seq"]),
+    )
+    badges = {
+        "anchored": ("anchored", "ok", "anchored · chain verified"),
+        "unanchored": ("unanchored", "warn", "chain verified · not anchored"),
+        "anchor-unverified": (
+            "anchor-unverified",
+            "warn",
+            "chain verified · anchor unverified (no device key)",
+        ),
+        "anchor-tampered": ("anchor-tampered", "bad", "anchor tampered"),
+        "anchor-mismatch": (
+            "anchor-mismatch",
+            "bad",
+            "anchor does not match this run",
+        ),
+    }
+    return badges.get(
+        status, ("unanchored", "warn", "chain verified · not anchored")
+    )
+
+
 def runs_page(conn, page_nonce: str, state: str = "") -> str:
     """Read-only run history: every action, newest first, linking to the ledger."""
     if state not in _RUN_STATE_CHOICES:
         state = ""
     history = runtime.list_runs(conn, limit=200)
+    total = int(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
     counts: Dict[str, int] = {}
     for run in history:
         counts[run["state"]] = counts.get(run["state"], 0) + 1
@@ -1174,6 +1256,12 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
         '<p class="muted">Every action the agent took, newest first. '
         "Open a run to inspect its steps, hashes, and ledger verification.</p>",
         '<p class="muted" data-run-summary>{}</p>'.format(summary),
+        '<p class="muted" data-run-window>Showing {} of {} runs{}.'
+        " Counts cover this window.</p>".format(
+            len(history),
+            total,
+            " (newest 200)" if total > len(history) else "",
+        ),
         '<form class="filters" method="get" action="/ui/runs">'
         '<label class="muted" for="run-state">State</label> '
         '<select id="run-state" name="state">{options}</select> '
@@ -1187,7 +1275,7 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
     return _shell("Runs", page_nonce, "\n".join(body), {"count": len(runs)}, "")
 
 
-def run_detail_page(conn, page_nonce: str, run_id: str) -> str:
+def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
     """One run as a trust record: metadata, recomputed chain, and steps."""
     # This is a reader surface, so build it from the display copy: DLP
     # findings and credential-named keys are masked in args, intent, plan and
@@ -1195,12 +1283,9 @@ def run_detail_page(conn, page_nonce: str, run_id: str) -> str:
     run = runtime.display_run(runtime.get_run(conn, run_id))
     verification = ledger.verify_run_detailed(conn, run_id)
     steps = run.get("steps") or []
-    if not steps:
-        ledger_status, ledger_class, ledger_label = "empty", "", "no steps to verify"
-    elif verification["ok"]:
-        ledger_status, ledger_class, ledger_label = "verified", "ok", "ledger verified"
-    else:
-        ledger_status, ledger_class, ledger_label = "tampered", "bad", "ledger tampered"
+    ledger_status, ledger_class, ledger_label = _ledger_status(
+        conn, home, run_id, steps, verification
+    )
     run_state = str(run.get("state") or "unknown")
     errors = "".join(
         "<li><code>{}</code></li>".format(esc(error))
@@ -1237,6 +1322,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str) -> str:
         '<div class="card" data-run-meta>'
         '<p><span class="badge {cls}">{state}</span> · {risk} · {taint}</p>'
         "<p><strong>{intent}</strong></p>"
+        '{error}'
         '<p class="muted"><code>{tool}</code> · created {created} · updated {updated}</p>'
         '<p class="muted">run <code>{id}</code> · trace <code>{trace}</code></p>'
         "</div>"
@@ -1246,6 +1332,13 @@ def run_detail_page(conn, page_nonce: str, run_id: str) -> str:
         risk=esc(run.get("risk") or "risk"),
         taint=esc(run.get("taint") or "trusted"),
         intent=esc(run.get("intent") or run.get("tool") or "run"),
+        error=(
+            '<p data-run-error><span class="badge bad">error</span> {}</p>'.format(
+                esc(run.get("error"))
+            )
+            if run.get("error")
+            else ""
+        ),
         tool=esc(run.get("tool") or ""),
         created=esc(run.get("created_at") or ""),
         updated=esc(run.get("updated_at") or ""),
