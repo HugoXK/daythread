@@ -962,20 +962,38 @@ non-empty `--reason`, and is reported by `/v1/health`, `/metrics`, and
 `dt controls`. Clearing is per scope (`dt unfreeze --scope sync`) or all at
 once; the cleared row is kept for the audit record.
 
-**Auto-freeze** closes `external` without a human at the keyboard when a storm
-is detected. The one wired trigger today is `breaker_storm`: the durable
-`breaker.opened` audit rows are counted over a window, and reaching the
-threshold inserts one `freezes` row (reason `auto_freeze:breaker_storm`), writes
-one `ops.auto_freeze` audit row with actor `system` and the observed count, and
-queues one `auto_freeze` notification. While any freeze is active the engine
-writes nothing further, so a repeating storm stays frozen and does not notify
-again; only a human `dt unfreeze` clears it, and the next storm is a new
-episode. The documented defaults are `threshold=3` and `window_seconds=300`,
-overridable with the settings `controls.auto_freeze.breaker_storm.threshold` and
-`controls.auto_freeze.breaker_storm.window_seconds` (a missing, unparseable, or
-non-positive value falls back to the documented default). The card's other two
-triggers, repeated auth failures and ledger tamper, are not wired yet: neither
-has a durable signal to count, so counting them would be invented state.
+**Auto-freeze** closes `external` without a human at the keyboard when one of
+three triggers crosses its documented threshold.
+
+- `breaker_storm` counts the durable `breaker.opened` audit rows over a window.
+- `auth_failure` counts rejected credentials: a wrong bearer token on any
+  `/v1/*` route (target `api`, reason `unauthorized`) or a delivery whose
+  signature does not verify (target `webhook:<source>`, reason
+  `invalid_signature`). The row never carries the presented token or secret.
+  Rejections inside the same second on the same surface collapse into the row
+  already written for that second, so a credential spray cannot grow the
+  append-only audit chain one row per attempt. A durable per-second
+  `control_counters` row records every attempt in the same transaction, and the
+  trigger sums that counter over the window, so a burst of many rejected
+  credentials in one second still reaches the threshold.
+- `ledger_tamper` counts `ops.ledger_tamper` rows, written the first time
+  `verify_run_detailed()` localizes a step whose body no longer matches its
+  stored `hash` (target `run:<id>`, detail `first_bad_seq`, `expected`,
+  `actual`). Verifying the same damaged run again is the same detection and adds
+  no row; a detection on another run is a new one.
+
+Reaching a threshold inserts one `freezes` row (reason
+`auto_freeze:<trigger>`), writes one `ops.auto_freeze` audit row with actor
+`system` and the observed count, and queues one `auto_freeze` notification.
+While any freeze is active the engine writes nothing further, so a repeating
+storm stays frozen and does not notify again; only a human `dt unfreeze` clears
+it, and the next crossing is a new episode. The documented defaults are
+`breaker_storm` 3 / 300 s, `auth_failure` 5 / 300 s and `ledger_tamper` 1 /
+300 s, overridable with the settings `controls.auto_freeze.<trigger>.threshold`
+and `controls.auto_freeze.<trigger>.window_seconds` (a missing, unparseable, or
+non-positive value falls back to the documented default). A fault reading the
+freeze store is not swallowed: the operation that fed the counter is refused
+instead, and the runtime gate keeps denying through the usual fail-closed read.
 
 An automatic freeze is visible as its own state, not just as a generic freeze:
 `/v1/health` `controls.auto_freeze` carries `armed` (the documented

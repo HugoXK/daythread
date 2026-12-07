@@ -61,7 +61,7 @@ class MigrationTest(Base):
         self.conn.execute("UPDATE meta SET value = '27' WHERE key = 'schema_version'")
         self.conn.commit()
         self.assertFalse(exists())
-        self.assertEqual(migrations.migrate(self.conn), 35)
+        self.assertEqual(migrations.migrate(self.conn), 36)
         self.assertTrue(exists())
         self.assertEqual(self.count(), 0)
 

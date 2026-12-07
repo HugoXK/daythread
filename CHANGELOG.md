@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Auto-freeze now has all three triggers of #121 slice 6 (#407). `auth_failure`
+  counts rejected credentials, not seconds: a rejection still writes at most one
+  `ops.auth_failed` row per surface and second (target `api` for a wrong bearer
+  token, `webhook:<source>` for an unverified signature; the presented
+  credential is never stored), while a durable per-second `control_counters`
+  row records every attempt in the same transaction. The trigger reads that
+  counter, so a credential burst in one second reaches the threshold instead of
+  collapsing to one event. `ledger_tamper` counts `ops.ledger_tamper` rows,
+  written when `verify_run_detailed()` localizes a step body that no longer
+  matches its stored hash (target `run:<id>`, detail
+  `first_bad_seq`/`expected`/`actual`, deduped per run and step). Defaults are
+  `auth_failure` 5 / 300 s and `ledger_tamper` 1 / 300 s under
+  `controls.auto_freeze.<trigger>.*`. A freeze-store fault refuses the
+  verification as `LedgerProofError` (and the recorder still raises
+  `ControlStateUnavailable`) instead of being swallowed; the trust page renders
+  the refusal as tampered rather than answering 500. `docs/CLI.md` describes the
+  triggers, their defaults and the new audit actions.
+
 - An automatic freeze is now visible as such (#406): `/v1/health`
   `controls.auto_freeze` reports the armed `threshold`/`window_seconds` pair and
   the observed count per wired trigger, plus the newest episode (`trigger`,
