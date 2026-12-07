@@ -1328,10 +1328,15 @@ dt audit sink --check
 dt audit sink --flush
 ```
 
-The local `audit` table is the queue: after each committed write the sink sends
-the next batch, and the cursor advances only after a 2xx. A crash or refusal
-replays it; a failure increments `audit.sink_errors` without rolling back or
-dropping the local row, and `dt audit sink --flush` retries.
+The local `audit` table is the queue. A committed write only records the row;
+`audit()` never opens a socket, so a slow or blackholed SIEM cannot add latency
+to the CLI, HTTP server, or scheduler. `dt audit sink --flush` drains the queue,
+a maintenance tick drains it as well, and `audit.sink.background=1` (default
+off) adds a bounded in-process flusher on its own thread with
+`audit.sink.batch_size`, so no separate daemon or systemd unit is required. The
+cursor advances only after a 2xx. A crash or refusal replays it; a failure
+increments `audit.sink_errors` without rolling back or dropping the local row,
+and `dt audit sink --flush` retries.
 
 ### Retention
 

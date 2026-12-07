@@ -1,7 +1,9 @@
 """Optional OTLP/HTTP audit sink.
 
-Off unless ``audit.sink.enabled=1``. It runs after the local row commits and
-never gates it: the database is the queue and failures only increment metrics.
+Off unless ``audit.sink.enabled=1``. The local row commits first and the
+database is the queue: an audit append never opens a socket. Draining happens
+through ``dt audit sink --flush``, a maintenance tick, or the opt-in
+``audit.sink.background=1`` worker; failures only increment metrics.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +29,12 @@ LAST_SEQ_METRIC = "audit.sink.last_seq"
 SENT_METRIC = "audit.sink_sent"
 ERROR_METRIC = "audit.sink_errors"
 TOKEN_ENV = "DAYTHREAD_AUDIT_SINK_TOKEN"
+BACKGROUND_MAX_BATCHES = 10
+
+_BACKGROUND_LOCK = threading.Lock()
+_BACKGROUND_WAKE = threading.Event()
+_BACKGROUND_DB: Optional[str] = None
+_BACKGROUND_THREAD: Optional[threading.Thread] = None
 
 
 def _flag(value: Optional[str], default: bool = False) -> bool:
@@ -99,6 +108,7 @@ def config(conn: sqlite3.Connection) -> Dict[str, Any]:
     """Resolved, secret-free config: ``has_token``, never the token."""
     return {
         "enabled": _flag(get_setting(conn, "audit.sink.enabled", "0")),
+        "background": _flag(get_setting(conn, "audit.sink.background", "0")),
         "endpoint": get_setting(conn, "audit.sink.endpoint", "") or "",
         "allow_hosts": list(_allowed_hosts(conn)),
         "batch_size": _positive_int(
@@ -276,10 +286,77 @@ def status(conn: sqlite3.Connection) -> Dict[str, Any]:
     return cfg
 
 
-def publish(conn: sqlite3.Connection) -> None:
-    """Best-effort flush after a commit; disabled opens no socket."""
+def _db_path(conn: sqlite3.Connection) -> Optional[str]:
     try:
-        if _flag(get_setting(conn, "audit.sink.enabled", "0")):
-            flush(conn)
-    except Exception:  # noqa: BLE001 - a sink fault cannot replace a local row
-        obs.get_logger(__name__).warning("audit sink publish skipped")
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        if row["name"] == "main":
+            return str(row["file"] or "") or None
+    return None
+
+
+def _background_enabled(conn: sqlite3.Connection) -> bool:
+    return _flag(get_setting(conn, "audit.sink.enabled", "0")) and _flag(
+        get_setting(conn, "audit.sink.background", "0")
+    )
+
+
+def notify(conn: sqlite3.Connection) -> None:
+    """Record pending work for the opt-in background flusher.
+
+    This is the only sink hook on the append path and it never opens a socket:
+    the database row is the queue. When ``audit.sink.background=1`` a daemon
+    thread owns its own connection and performs the bounded flush; otherwise
+    the row waits for ``dt audit sink --flush`` or a maintenance tick.
+    """
+    try:
+        if not _background_enabled(conn):
+            return
+        path = _db_path(conn)
+        if not path:
+            return
+        global _BACKGROUND_DB, _BACKGROUND_THREAD
+        with _BACKGROUND_LOCK:
+            _BACKGROUND_DB = path
+            thread = _BACKGROUND_THREAD
+            if thread is None or not thread.is_alive():
+                thread = threading.Thread(
+                    target=_background_loop,
+                    name="daythread-audit-sink",
+                    daemon=True,
+                )
+                _BACKGROUND_THREAD = thread
+                thread.start()
+        _BACKGROUND_WAKE.set()
+    except Exception:  # noqa: BLE001 - notification cannot replace a local row
+        obs.get_logger(__name__).warning("audit sink notification skipped")
+
+
+def _background_loop() -> None:
+    while True:
+        _BACKGROUND_WAKE.wait()
+        _BACKGROUND_WAKE.clear()
+        with _BACKGROUND_LOCK:
+            path = _BACKGROUND_DB
+        if not path:
+            continue
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            from .db import connect
+
+            conn = connect(path)
+            if not _background_enabled(conn):
+                continue
+            flush_all(conn, max_batches=BACKGROUND_MAX_BATCHES)
+        except Exception:  # noqa: BLE001 - the worker must survive any sink fault
+            obs.get_logger(__name__).warning("audit sink background flush skipped")
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+def publish(conn: sqlite3.Connection) -> None:
+    """Compatibility hook; it only wakes the opt-in worker and sends nothing."""
+    notify(conn)

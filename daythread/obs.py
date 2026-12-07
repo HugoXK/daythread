@@ -217,11 +217,12 @@ def audit(
             # A checkpoint problem must never lose the audit row that was just
             # written; the next append retries the window.
             get_logger(__name__).warning("audit checkpoint failed; window stays open")
-        # The optional sink is deliberately after the commit and swallows its
-        # own failures: an unreachable SIEM never costs a local audit row.
+        # The commit is the durable record. The sink hook only queues work for
+        # its opt-in background thread; it never opens a socket here, so a slow
+        # SIEM cannot add latency to the caller.
         from . import audit_sink
 
-        audit_sink.publish(conn)
+        audit_sink.notify(conn)
     return audit_id
 
 

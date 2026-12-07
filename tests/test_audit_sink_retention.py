@@ -1,6 +1,7 @@
 import io
 import json
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -71,6 +72,50 @@ class SinkTest(unittest.TestCase):
         self.assertGreaterEqual(status["pending"], 1)
         self.assertTrue(status["has_token"])
         self.assertNotIn("top-secret-token-value", json.dumps(status))
+
+    def test_enabled_sink_with_background_off_never_delays_audit(self):
+        # The endpoint is blackholed and the timeout is deliberately huge: if
+        # the append path touched the sink, every write below would stall.
+        self.enable()
+        set_setting(self.conn, "audit.sink.background", "0")
+        set_setting(self.conn, "audit.sink.timeout", "30")
+        set_setting(self.conn, "audit.sink.endpoint", "https://192.0.2.1/v1/logs")
+        set_setting(self.conn, "audit.sink.allow_hosts", "192.0.2.1")
+        opened = []
+
+        def blackholed(request):
+            opened.append(request)
+            raise AssertionError("audit() must not open the sink")
+
+        before = self.count()
+        started = time.perf_counter()
+        with mock.patch("daythread.audit_sink.net.open", blackholed):
+            for index in range(20):
+                obs.audit(self.conn, "sink.nonblocking", detail={"index": index})
+        elapsed = time.perf_counter() - started
+        self.assertEqual(opened, [])
+        self.assertEqual(self.count(), before + 20)
+        self.assertLess(elapsed, 5.0)
+
+    def test_explicit_flush_drains_the_queue_and_advances_the_cursor_once(self):
+        self.enable(batch_size=1000)
+        for index in range(5):
+            obs.audit(self.conn, "sink.explicit", detail={"index": index})
+        total = self.count()
+        high = int(
+            self.conn.execute("SELECT MAX(seq) AS seq FROM audit").fetchone()["seq"]
+        )
+        first = audit_sink.flush(self.conn, opener=self.opener())
+        self.assertIsNone(first["error"])
+        self.assertEqual(first["sent"], total)
+        self.assertEqual(first["last_seq"], high)
+        self.assertEqual(
+            int(obs.snapshot(self.conn)[audit_sink.LAST_SEQ_METRIC]), high
+        )
+        second = audit_sink.flush(self.conn, opener=self.opener())
+        self.assertEqual(second["sent"], 0)
+        self.assertEqual(second["last_seq"], high)
+        self.assertEqual(len(self.seen), 1)
 
     def test_endpoint_outside_the_allowlist_is_refused_and_counted(self):
         self.enable(host="other.example.test")

@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
-from . import connectors, obs
+from . import audit_sink, connectors, obs
 
 FINAL_RUN_STATES = (
     "completed",
@@ -91,6 +91,11 @@ def prune(
         "DELETE FROM runs WHERE id IN ({})".format(run_ids_sql),
         run_params,
     ).rowcount
+
+    # The maintenance tick is an explicit drain path. Doing it before the
+    # prune lets a successful sink advance its cursor first; a failed sink
+    # leaves the cursor unchanged, so the retention guard below keeps its rows.
+    audit_sink.flush_all(conn)
 
     # Audit rows are only pruned behind a verified export and outside the
     # newest checkpoint window; the helper records the new chain floor so
