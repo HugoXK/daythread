@@ -1370,9 +1370,9 @@ def _read_local_feed(path: Path) -> bytes:
     """Read a regular file under a byte cap without following a symlink.
 
     ``Path.read_bytes`` reads the whole file before the caller can check its
-    size, so a large or slow special file could exhaust memory or block.
+    size, so a special file is opened non-blocking and refused unless regular.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
         handle = os.open(str(path), flags)
     except OSError as exc:
@@ -1427,9 +1427,8 @@ def _sync_local_rss(
 ) -> List[Dict[str, Any]]:
     """Read a local RSS 2.0 or Atom file without opening a socket.
 
-    ``connect`` seeds the path into ``connector_state``; a DTD or entity
-    declaration is refused before parsing, and the item store makes a repeated
-    entry a no-op.
+    ``connect`` seeds the path into ``connector_state``; a DTD or entity is
+    refused before parsing, and the item store makes a repeated entry a no-op.
     """
     raw_path = str((state or {}).get("path") or "").strip()
     if not raw_path:
@@ -1825,8 +1824,7 @@ def connect(
                 "{} is not a readable file: dt config set connector.{}.path "
                 "/absolute/path".format(path, connector_id)
             )
-        # The sync callable only receives (now, token, opener, state), so the
-        # validated path is seeded into connector_state here.
+        # The sync callable cannot read settings, so seed the path into state.
         local_state = get_state(conn, connector_id)
         local_state["path"] = str(path)
         save_state(conn, connector_id, local_state)

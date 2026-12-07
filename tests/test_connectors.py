@@ -198,12 +198,15 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("symlink", str(caught.exception))
 
     def test_local_rss_refuses_a_non_regular_file(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
         directory = Path(self.tmp.name) / "feed-dir"
         directory.mkdir()
-        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
-        with self.assertRaises(ProviderError) as caught:
-            connectors._sync_local_rss(now, state={"path": str(directory)})
-        self.assertIn("not a regular file", str(caught.exception))
+        targets = [directory, Path(self.tmp.name) / "feed.fifo"]
+        os.mkfifo(targets[1])
+        for target in targets:
+            with self.assertRaises(ProviderError) as caught:
+                connectors._sync_local_rss(now, state={"path": str(target)})
+            self.assertIn("not a regular file", str(caught.exception))
 
     def test_local_rss_refuses_a_file_over_the_byte_cap_before_reading_it(self):
         path = self._write_feed("big.xml", "<rss")

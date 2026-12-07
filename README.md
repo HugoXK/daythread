@@ -52,12 +52,11 @@ coverage, 75% gate), not feature breadth.
   (`daythread://today`, memory facts), and prompts. Sensitive resources are
   blocked. Read-only by default.
 - **Connectors**: manifest-based registry, mock providers, **OAuth2 + PKCE**
-  with a loopback callback, encrypted token storage and refresh, Google and
-  Microsoft 365 Calendar/Mail adapters, Feishu/Lark Calendar and Tasks
-  adapters, a read-only local RSS/Atom file adapter, read sync with
-  retry/backoff, pagination, and incremental cursors (Google `syncToken`,
-  Microsoft `deltaLink`), and approval-gated write actions (create/move events,
-  draft/send mail, create tasks).
+  with a loopback callback, encrypted token storage and refresh, Google,
+  Microsoft 365, Feishu/Lark Calendar and Tasks adapters, a read-only local
+  RSS/Atom file adapter, read sync with retry/backoff, pagination, incremental
+  cursors (Google `syncToken`, Microsoft `deltaLink`), and approval-gated
+  write actions (create/move events, draft/send mail, create tasks).
 - **Skills**: declarative plans with explicit capabilities, builtin skills,
   install/uninstall, and validation.
 - **Backup/restore**: checksummed versioned bundles, secret redaction, verify,
