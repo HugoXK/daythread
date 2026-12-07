@@ -1176,6 +1176,8 @@ def _ledger_status(
                 None,
             )
     latest = checkpoints[-1]
+    if home is None:
+        return "unanchored", "warn", "unanchored · no anchor", latest
     try:
         anchor = ledger.load_anchor(ledger.anchor_path(home))
     except FileNotFoundError:
@@ -1248,17 +1250,27 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
     summary = " · ".join(
         "{} {}".format(esc(name), count) for name, count in sorted(counts.items())
     ) or "no runs yet"
+    window = len(history)
+    if state:
+        window_note = (
+            "Showing {} of {} {} runs in the newest {} of {} runs. "
+            "Counts cover this window.".format(
+                len(runs), counts.get(state, 0), esc(state), window, total
+            )
+        )
+    else:
+        window_note = "Showing {} of {} runs{}. Counts cover this window.".format(
+            window,
+            total,
+            " (newest 200)" if total > window else "",
+        )
     body = [
         "<h1>Runs</h1>",
         '<p class="muted">Every action the agent took, newest first. '
-        "Open a run to inspect its steps, hashes, and ledger verification.</p>",
+        "Open a run to inspect its steps, hashes, and ledger plus anchor "
+        "verification.</p>",
         '<p class="muted" data-run-summary>{}</p>'.format(summary),
-        '<p class="muted" data-run-window>Showing {} of {} runs{}.'
-        " Counts cover this window.</p>".format(
-            len(history),
-            total,
-            " (newest 200)" if total > len(history) else "",
-        ),
+        '<p class="muted" data-run-window>{}</p>'.format(window_note),
         '<form class="filters" method="get" action="/ui/runs">'
         '<label class="muted" for="run-state">State</label> '
         '<select id="run-state" name="state">{options}</select> '
@@ -1379,7 +1391,8 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         '<p><span class="badge {cls}">{label}</span> · {steps} step(s)</p>'
         "{checkpoint}{findings}{first_bad}"
         '<p class="muted">The chain is recomputed from every step hash and '
-        "prev_hash on each page load; nothing is trusted from the run row. "
+        "prev_hash on each page load, then checked against the stored "
+        "checkpoints and the signed anchor; nothing is trusted from the run row. "
         '<a href="#steps" data-proof-link>Inspect the proof steps</a>.</p>'
         "{errors}</div>"
     ).format(

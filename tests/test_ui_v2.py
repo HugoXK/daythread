@@ -467,6 +467,25 @@ class RunsLedger(UiV2Test):
             run_ids=[run["id"]],
         )
 
+    def rehash_forgery(self, run):
+        """Rewrite seq 0 and rehash the whole chain so it is self-consistent."""
+        steps = ledger.get_steps(self.conn, run["id"])
+        prev = ""
+        for step in steps:
+            payload = step["payload"]
+            if int(step["seq"]) == 0:
+                payload = {"pwned": True}
+            step["payload"] = payload
+            step["prev_hash"] = prev
+            digest = ledger.recomputed_hash(step)
+            self.conn.execute(
+                "UPDATE run_steps SET payload = ?, prev_hash = ?, hash = ? "
+                "WHERE run_id = ? AND seq = ?",
+                (canonical(payload), prev, digest, run["id"], step["seq"]),
+            )
+            prev = digest
+        self.conn.commit()
+
     def test_runs_list_links_to_detail_and_filters_by_state(self):
         completed = self.completed_note()
         pending = self.pending(intent="send the deck")
@@ -478,8 +497,12 @@ class RunsLedger(UiV2Test):
         self.assertIn('href="/ui/runs/{}"'.format(completed["id"]), body)
         self.assertIn("pending_approval", body)
         self.assertIn("data-run-window", body)
+        self.assertIn("Showing 2 of 2 runs", body)
+        self.assertIn("runs_page", ui.__all__)
+        self.assertIn("run_detail_page", ui.__all__)
         status, _, filtered = self.get("/ui/runs?state=pending_approval")
         self.assertEqual(status, 200)
+        self.assertIn("Showing 1 of 1 pending_approval runs", filtered)
         self.assertIn('data-run-row="{}"'.format(pending["id"]), filtered)
         self.assertNotIn('data-run-row="{}"'.format(completed["id"]), filtered)
 
@@ -544,22 +567,7 @@ class RunsLedger(UiV2Test):
     def test_rehashing_a_forgery_cannot_look_verified(self):
         run = self.completed_note()
         self.anchor_run(run)
-        steps = ledger.get_steps(self.conn, run["id"])
-        prev = ""
-        for step in steps:
-            payload = step["payload"]
-            if int(step["seq"]) == 0:
-                payload = {"pwned": True}
-            step["payload"] = payload
-            step["prev_hash"] = prev
-            digest = ledger.recomputed_hash(step)
-            self.conn.execute(
-                "UPDATE run_steps SET payload = ?, prev_hash = ?, hash = ? "
-                "WHERE run_id = ? AND seq = ?",
-                (canonical(payload), prev, digest, run["id"], step["seq"]),
-            )
-            prev = digest
-        self.conn.commit()
+        self.rehash_forgery(run)
         with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: "device"}):
             status, _, body = self.get("/ui/runs/{}".format(run["id"]))
         self.assertEqual(status, 200)
@@ -567,6 +575,49 @@ class RunsLedger(UiV2Test):
         self.assertNotIn('data-ledger-status="verified"', body)
         self.assertNotIn("verified · anchored", body)
         self.assertIn("checkpoint does not match current steps", body)
+
+    def test_rehashed_forgery_without_checkpoints_stays_unanchored(self):
+        run = self.completed_note()
+        self.conn.execute(
+            "DELETE FROM ledger_checkpoints WHERE run_id = ?", (run["id"],)
+        )
+        self.conn.commit()
+        self.rehash_forgery(run)
+        status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="unanchored"', body)
+        self.assertIn("unanchored · no anchor", body)
+        self.assertNotIn('data-ledger-status="verified"', body)
+        self.assertNotIn("verified · anchored", body)
+
+    def test_anchor_mismatch_is_tampered(self):
+        run = self.completed_note()
+        self.anchor_run(run)
+        path = ledger.anchor_path(self.home)
+        anchor = ledger.load_anchor(path)
+        for entry in anchor["checkpoints"]:
+            entry["run_id"] = "f" * 32
+        body = {
+            "format": anchor.get("format"),
+            "updated_at": anchor.get("updated_at"),
+            "checkpoints": anchor.get("checkpoints"),
+        }
+        resolved = ledger.resolve_ledger_key("device")
+        anchor["hmac"] = ledger._sign(resolved, canonical(body))
+        path.write_text(json.dumps(anchor), encoding="utf-8")
+        with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: "device"}):
+            status, _, page = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="tampered"', page)
+        self.assertIn("tampered · anchor mismatch", page)
+        self.assertNotIn('data-ledger-status="verified"', page)
+
+    def test_detail_builder_without_a_home_does_not_crash(self):
+        run = self.completed_note()
+        document = ui.run_detail_page(self.conn, "test-nonce", run["id"])
+        self.assertIn('data-ledger-status="unanchored"', document)
+        self.assertIn("unanchored · no anchor", document)
+        self.assertIn("data-checkpoint", document)
 
     def test_failed_run_shows_its_reason(self):
         run = runtime.propose(
