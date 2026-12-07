@@ -10,10 +10,12 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
@@ -1263,6 +1265,170 @@ def _action_microsoft_mail_send(conn, home, token, args, opener=None):
     )
 
 
+LOCAL_FEED_MAX_BYTES = 8 * 1024 * 1024
+ATOM_NS = "{http://www.w3.org/2005/Atom}"
+_DTD_RE = re.compile(br"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _local_connector_path(conn: sqlite3.Connection, connector_id: str) -> Path:
+    """The configured absolute path for a local connector, or a refusal."""
+    setting = "connector.{}.path".format(connector_id)
+    raw = str(get_setting(conn, setting, "") or "").strip()
+    if not raw:
+        raise ValidationError(
+            "set {} first: dt config set {} /absolute/path".format(setting, setting)
+        )
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise ValidationError("{} must be an absolute path: {!r}".format(setting, raw))
+    return path
+
+
+def _feed_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _feed_plain(value: Any, limit: int = 280) -> str:
+    """A tag-stripped, whitespace-collapsed preview of a feed body.
+
+    Feed bodies routinely carry escaped HTML. The UI escapes whatever it
+    renders, so this is presentation only: removing tags keeps the snippet
+    readable, and the size cap stops an entry from filling the row.
+    """
+    text = _TAG_RE.sub(" ", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def _feed_time(value: Any, fallback: datetime) -> str:
+    """Normalise an RSS RFC 822 or Atom RFC 3339 timestamp to UTC ISO."""
+    text = _feed_text(value)
+    if not text:
+        return fallback.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return fallback.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _feed_entries(root: ET.Element) -> List[Dict[str, Any]]:
+    """Flatten RSS 2.0 items or Atom entries into one shape."""
+    entries: List[Dict[str, Any]] = []
+    channel = root.find("channel")
+    if root.tag == "rss" or channel is not None:
+        if channel is None:
+            return entries
+        sender = _feed_text(channel.findtext("title")) or "Local feed"
+        for item in channel.findall("item"):
+            link = _feed_text(item.findtext("link"))
+            entries.append(
+                {
+                    "sender": sender,
+                    "title": item.findtext("title"),
+                    "link": link,
+                    "guid": _feed_text(item.findtext("guid")) or link,
+                    "summary": item.findtext("description") or "",
+                    "published": item.findtext("pubDate"),
+                }
+            )
+        return entries
+    if root.tag == ATOM_NS + "feed":
+        sender = _feed_text(root.findtext(ATOM_NS + "title")) or "Local feed"
+        for entry in root.findall(ATOM_NS + "entry"):
+            link = ""
+            for candidate in entry.findall(ATOM_NS + "link"):
+                if candidate.get("rel", "alternate") == "alternate":
+                    link = str(candidate.get("href") or "")
+                    break
+            entries.append(
+                {
+                    "sender": sender,
+                    "title": entry.findtext(ATOM_NS + "title"),
+                    "link": link,
+                    "guid": _feed_text(entry.findtext(ATOM_NS + "id")) or link,
+                    "summary": entry.findtext(ATOM_NS + "summary")
+                    or entry.findtext(ATOM_NS + "content")
+                    or "",
+                    "published": entry.findtext(ATOM_NS + "published")
+                    or entry.findtext(ATOM_NS + "updated"),
+                }
+            )
+        return entries
+    raise ProviderError("local feed is neither RSS nor Atom")
+
+
+def _sync_local_rss(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a local RSS 2.0 or Atom file without opening a socket.
+
+    The path is seeded into ``connector_state`` by :func:`connect`, so the sync
+    callable keeps the registry's signature and never needs the database. A DTD
+    or entity declaration is refused before parsing: the standard library's
+    parser expands entities, and a local file is still input a user may not have
+    authored. The file is size-capped and re-read each pass; the item store
+    makes a repeated entry a no-op.
+    """
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.rss has no configured path; set connector.local.rss.path "
+            "and run dt connector connect local.rss"
+        )
+    path = Path(raw_path)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ProviderError(
+            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+        )
+    if len(data) > LOCAL_FEED_MAX_BYTES:
+        raise ProviderError(
+            "local feed {} is larger than the {} byte limit".format(
+                path, LOCAL_FEED_MAX_BYTES
+            )
+        )
+    if _DTD_RE.search(data):
+        raise ProviderError(
+            "local feed {} declares a DTD or entity; refusing entity expansion".format(
+                path
+            )
+        )
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ProviderError("local feed {} is not well-formed XML: {}".format(path, exc))
+    items: List[Dict[str, Any]] = []
+    for entry in _feed_entries(root)[:100]:
+        title = _feed_text(entry.get("title")) or "(untitled entry)"
+        link = str(entry.get("link") or "")
+        stamp = _feed_time(entry.get("published"), now)
+        external = _feed_text(entry.get("guid")) or "{}:{}".format(title, stamp)
+        items.append(
+            {
+                "kind": "message",
+                "external_id": "entry:{}".format(external),
+                "payload": {
+                    "sender": entry.get("sender") or "Local feed",
+                    "subject": title,
+                    "snippet": _feed_plain(entry.get("summary")),
+                    "body": link,
+                    "ts": stamp,
+                },
+            }
+        )
+    return items
+
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -1287,6 +1453,16 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         actions=[{"name": "list_messages", "risk": "read"}],
         sync=_sync_gmail,
         description="Deterministic local mail provider for development.",
+    ),
+    "local.rss": ConnectorSpec(
+        id="local.rss",
+        name="Local RSS / Atom",
+        version="1.0.0",
+        auth="local",
+        scopes=["feed.read"],
+        actions=[{"name": "list_entries", "risk": "read"}],
+        sync=_sync_local_rss,
+        description="Read entries from a local RSS 2.0 or Atom file; no network.",
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",
@@ -1599,7 +1775,19 @@ def connect(
                 connector_id, connector_id
             )
         )
-    if spec.auth != "mock" and not token_ref:
+    if spec.auth == "local":
+        path = _local_connector_path(conn, connector_id)
+        if not path.is_file():
+            raise ValidationError(
+                "{} is not a readable file: dt config set connector.{}.path "
+                "/absolute/path".format(path, connector_id)
+            )
+        # The sync callable only receives (now, token, opener, state), so the
+        # validated path is seeded into connector_state here.
+        local_state = get_state(conn, connector_id)
+        local_state["path"] = str(path)
+        save_state(conn, connector_id, local_state)
+    elif spec.auth != "mock" and not token_ref:
         raise ValueError("connector {} requires a token_ref".format(connector_id))
     now = utc_now()
     row = conn.execute("SELECT * FROM connectors WHERE id = ?", (connector_id,)).fetchone()

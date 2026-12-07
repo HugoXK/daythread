@@ -1,10 +1,11 @@
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from daythread import connectors
-from daythread.db import connect, init_db
-from daythread.errors import ProviderError
+from daythread.db import connect, init_db, set_setting
+from daythread.errors import ProviderError, ValidationError
 
 
 class ConnectorTest(unittest.TestCase):
@@ -26,6 +27,7 @@ class ConnectorTest(unittest.TestCase):
                 "mock.gmail",
                 "google.calendar",
                 "google.gmail",
+                "local.rss",
                 "microsoft.calendar",
                 "microsoft.mail",
             }
@@ -95,6 +97,123 @@ class ConnectorTest(unittest.TestCase):
     def test_unknown(self):
         with self.assertRaises(KeyError):
             connectors.connect(self.conn, "nope")
+
+    def _write_feed(self, name, text):
+        path = Path(self.tmp.name) / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_local_rss_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.rss")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(spec.action_handlers, {})
+
+    def test_local_rss_maps_rss_and_atom_entries(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        rss = self._write_feed("feed.xml", RSS_FIXTURE)
+        atom = self._write_feed("feed.atom", ATOM_FIXTURE)
+
+        rss_items = connectors._sync_local_rss(now, state={"path": str(rss)})
+        self.assertEqual(len(rss_items), 1)
+        self.assertEqual(rss_items[0]["external_id"], "entry:post-1")
+        self.assertEqual(rss_items[0]["payload"]["sender"], "Example engineering")
+        self.assertEqual(rss_items[0]["payload"]["subject"], "Ship the connector")
+        self.assertEqual(
+            rss_items[0]["payload"]["snippet"],
+            "A short note about the release.",
+        )
+        self.assertEqual(
+            rss_items[0]["payload"]["body"], "https://example.com/posts/1"
+        )
+        self.assertEqual(rss_items[0]["payload"]["ts"], "2026-12-07T09:30:00+00:00")
+
+        atom_items = connectors._sync_local_rss(now, state={"path": str(atom)})
+        self.assertEqual(len(atom_items), 1)
+        self.assertEqual(atom_items[0]["external_id"], "entry:urn:entry:2")
+        self.assertEqual(atom_items[0]["payload"]["sender"], "Example atom")
+        self.assertEqual(atom_items[0]["payload"]["subject"], "Atom entry")
+        self.assertEqual(atom_items[0]["payload"]["snippet"], "Summary text")
+        self.assertEqual(
+            atom_items[0]["payload"]["body"], "https://example.com/atom/2"
+        )
+        self.assertEqual(atom_items[0]["payload"]["ts"], "2026-12-07T10:00:00+00:00")
+
+    def test_local_rss_connect_seeds_the_path_and_sync_is_idempotent(self):
+        path = self._write_feed("feed.xml", RSS_FIXTURE)
+        set_setting(self.conn, "connector.local.rss.path", str(path))
+        connected = connectors.connect(self.conn, "local.rss")
+        self.assertEqual(connected["status"], "connected")
+        self.assertEqual(connectors.get_state(self.conn, "local.rss")["path"], str(path))
+        first = connectors.sync(self.conn, "local.rss")
+        second = connectors.sync(self.conn, "local.rss")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        message = self.conn.execute("SELECT * FROM messages").fetchone()
+        self.assertEqual(message["subject"], "Ship the connector")
+        self.assertEqual(message["taint"], "untrusted")
+
+    def test_local_rss_connect_requires_an_absolute_path(self):
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.rss")
+        self.assertIn("connector.local.rss.path", str(caught.exception))
+        set_setting(self.conn, "connector.local.rss.path", "relative/feed.xml")
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.rss")
+        self.assertIn("absolute path", str(caught.exception))
+
+    def test_local_rss_refuses_a_dtd_before_parsing(self):
+        path = self._write_feed(
+            "entity.xml",
+            '<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY x "boom">]>'
+            "<rss version=\"2.0\"><channel><title>t</title>"
+            "<item><title>&x;</title></item></channel></rss>",
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with self.assertRaises(ProviderError) as caught:
+            connectors._sync_local_rss(now, state={"path": str(path)})
+        self.assertIn("DTD or entity", str(caught.exception))
+
+    def test_local_rss_reports_malformed_and_missing_files(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        malformed = self._write_feed("broken.xml", "<rss")
+        with self.assertRaises(ProviderError) as caught:
+            connectors._sync_local_rss(now, state={"path": str(malformed)})
+        self.assertIn("not well-formed XML", str(caught.exception))
+        with self.assertRaises(ProviderError) as caught:
+            connectors._sync_local_rss(
+                now, state={"path": str(Path(self.tmp.name) / "missing.xml")}
+            )
+        self.assertIn("cannot be read", str(caught.exception))
+
+
+RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example engineering</title>
+    <item>
+      <title>Ship the connector</title>
+      <link>https://example.com/posts/1</link>
+      <guid>post-1</guid>
+      <description>&lt;p&gt;A &lt;b&gt;short&lt;/b&gt; note about the release.&lt;/p&gt;</description>
+      <pubDate>Mon, 07 Dec 2026 09:30:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
+"""
+
+ATOM_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Example atom</title>
+  <entry>
+    <title>Atom entry</title>
+    <id>urn:entry:2</id>
+    <link rel="alternate" href="https://example.com/atom/2"/>
+    <summary>Summary text</summary>
+    <updated>2026-12-07T10:00:00Z</updated>
+  </entry>
+</feed>
+"""
 
 
 if __name__ == "__main__":
