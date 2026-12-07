@@ -1154,21 +1154,26 @@ def _ledger_status(
     ``verify_run_detailed`` only proves the rows agree with each other; a
     rehashed forgery passes it. A stored checkpoint pins the old root, and an
     anchor outside the database pins the checkpoint, so both are checked
-    before the page is allowed to call a run anchored.
+    before the page is allowed to call a run verified.
+
+    Rendered labels follow #409 AC3: only ``anchored`` is ``verified``;
+    ``unanchored`` and ``anchor-unverified`` stay ``unanchored`` with
+    distinct reasons; every tamper is ``tampered``.
     """
     if not steps:
-        return "empty", "", "no steps to verify"
+        return "empty", "", "no steps to verify", None
     if not verification["ok"]:
-        return "tampered", "bad", "ledger tampered"
+        return "tampered", "bad", "ledger tampered", None
     checkpoints = ledger.list_checkpoints(conn, run_id)
     if not checkpoints:
-        return "unanchored", "warn", "chain verified · not anchored"
+        return "unanchored", "warn", "unanchored · no anchor", None
     for checkpoint in checkpoints:
         if not _checkpoint_matches_steps(conn, run_id, checkpoint):
             return (
-                "checkpoint-mismatch",
+                "tampered",
                 "bad",
                 "checkpoint does not match current steps",
+                None,
             )
     latest = checkpoints[-1]
     try:
@@ -1176,7 +1181,7 @@ def _ledger_status(
     except FileNotFoundError:
         anchor = None
     except ledger.LedgerProofError:
-        return "anchor-tampered", "bad", "anchor file is unreadable"
+        return "tampered", "bad", "anchor file is unreadable", latest
     status = ledger.anchor_status(
         anchor,
         str(latest["id"]),
@@ -1185,23 +1190,15 @@ def _ledger_status(
         seq=int(latest["end_seq"]),
     )
     badges = {
-        "anchored": ("anchored", "ok", "anchored · chain verified"),
-        "unanchored": ("unanchored", "warn", "chain verified · not anchored"),
-        "anchor-unverified": (
-            "anchor-unverified",
-            "warn",
-            "chain verified · anchor unverified (no device key)",
-        ),
-        "anchor-tampered": ("anchor-tampered", "bad", "anchor tampered"),
-        "anchor-mismatch": (
-            "anchor-mismatch",
-            "bad",
-            "anchor does not match this run",
-        ),
+        "anchored": ("verified", "ok", "verified · anchored"),
+        "unanchored": ("unanchored", "warn", "unanchored · no anchor"),
+        "anchor-unverified": ("unanchored", "warn", "unanchored · no key"),
+        "anchor-tampered": ("tampered", "bad", "tampered · bad anchor"),
+        "anchor-mismatch": ("tampered", "bad", "tampered · anchor mismatch"),
     }
     return badges.get(
-        status, ("unanchored", "warn", "chain verified · not anchored")
-    )
+        status, ("unanchored", "warn", "unanchored · no anchor")
+    ) + (latest,)
 
 
 def runs_page(conn, page_nonce: str, state: str = "") -> str:
@@ -1283,7 +1280,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
     run = runtime.display_run(runtime.get_run(conn, run_id))
     verification = ledger.verify_run_detailed(conn, run_id)
     steps = run.get("steps") or []
-    ledger_status, ledger_class, ledger_label = _ledger_status(
+    ledger_status, ledger_class, ledger_label, checkpoint = _ledger_status(
         conn, home, run_id, steps, verification
     )
     run_state = str(run.get("state") or "unknown")
@@ -1364,18 +1361,33 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
                 else ""
             ),
         )
+    checkpoint_note = ""
+    if checkpoint:
+        checkpoint_note = (
+            '<p class="muted" data-checkpoint="{id}">Checkpoint '
+            "<code>{short_id}</code> · seq {start}–{end} · root "
+            "<code>{root}</code></p>"
+        ).format(
+            id=esc(checkpoint["id"]),
+            short_id=esc(_short_hash(checkpoint["id"])),
+            start=esc(checkpoint["start_seq"]),
+            end=esc(checkpoint["end_seq"]),
+            root=esc(_short_hash(checkpoint["root_hash"])),
+        )
     ledger_card = (
         '<div class="card" data-ledger-status="{status}">'
         '<p><span class="badge {cls}">{label}</span> · {steps} step(s)</p>'
-        "{findings}{first_bad}"
+        "{checkpoint}{findings}{first_bad}"
         '<p class="muted">The chain is recomputed from every step hash and '
-        "prev_hash on each page load; nothing is trusted from the run row.</p>"
+        "prev_hash on each page load; nothing is trusted from the run row. "
+        '<a href="#steps" data-proof-link>Inspect the proof steps</a>.</p>'
         "{errors}</div>"
     ).format(
         status=esc(ledger_status),
         cls=esc(ledger_class),
         label=esc(ledger_label),
         steps=len(steps),
+        checkpoint=checkpoint_note,
         findings=finding_note,
         first_bad=first_bad_line,
         errors='<ul class="plain">' + errors + "</ul>" if errors else "",

@@ -499,23 +499,49 @@ class RunsLedger(UiV2Test):
         status, _, body = self.get("/ui/runs/{}".format(run["id"]))
         self.assertEqual(status, 200)
         self.assertIn('data-ledger-status="unanchored"', body)
-        self.assertIn("not anchored", body)
-        self.assertNotIn("ledger verified", body)
+        self.assertIn("unanchored · no anchor", body)
+        self.assertNotIn("verified · anchored", body)
         self.assertIn('data-step="0"', body)
         self.assertIn("prev_hash", body)
         self.assertNotIn("s3cr3t-value", body)
         self.assertIn("[redacted]", body)
 
-    def test_signed_anchor_is_reported_as_anchored(self):
+    def test_signed_anchor_is_reported_as_verified(self):
         run = self.completed_note()
         self.anchor_run(run)
         with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: "device"}):
             status, _, body = self.get("/ui/runs/{}".format(run["id"]))
         self.assertEqual(status, 200)
-        self.assertIn('data-ledger-status="anchored"', body)
-        self.assertIn("anchored · chain verified", body)
+        self.assertIn('data-ledger-status="verified"', body)
+        self.assertIn("verified · anchored", body)
+        self.assertIn("data-checkpoint", body)
+        self.assertIn("data-proof-link", body)
 
-    def test_rehashing_a_forgery_cannot_look_anchored(self):
+    def test_anchor_without_a_key_is_unanchored_not_verified(self):
+        run = self.completed_note()
+        self.anchor_run(run)
+        with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: ""}):
+            status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="unanchored"', body)
+        self.assertIn("unanchored · no key", body)
+        self.assertNotIn("verified · anchored", body)
+
+    def test_a_tampered_anchor_file_is_tampered(self):
+        run = self.completed_note()
+        self.anchor_run(run)
+        path = ledger.anchor_path(self.home)
+        anchor = ledger.load_anchor(path)
+        anchor["hmac"] = "hmac-sha256:" + "0" * 64
+        path.write_text(json.dumps(anchor), encoding="utf-8")
+        with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: "device"}):
+            status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="tampered"', body)
+        self.assertIn("tampered · bad anchor", body)
+        self.assertNotIn('data-ledger-status="verified"', body)
+
+    def test_rehashing_a_forgery_cannot_look_verified(self):
         run = self.completed_note()
         self.anchor_run(run)
         steps = ledger.get_steps(self.conn, run["id"])
@@ -537,9 +563,10 @@ class RunsLedger(UiV2Test):
         with mock.patch.dict(os.environ, {ledger.LEDGER_KEY_ENV: "device"}):
             status, _, body = self.get("/ui/runs/{}".format(run["id"]))
         self.assertEqual(status, 200)
-        self.assertIn('data-ledger-status="checkpoint-mismatch"', body)
-        self.assertNotIn('data-ledger-status="anchored"', body)
-        self.assertNotIn("chain verified", body)
+        self.assertIn('data-ledger-status="tampered"', body)
+        self.assertNotIn('data-ledger-status="verified"', body)
+        self.assertNotIn("verified · anchored", body)
+        self.assertIn("checkpoint does not match current steps", body)
 
     def test_failed_run_shows_its_reason(self):
         run = runtime.propose(
