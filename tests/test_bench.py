@@ -147,5 +147,43 @@ class SuiteSpanTest(unittest.TestCase):
         self.assertEqual(summary["suite_metrics"]["p99_ms"], 200.0)
 
 
+class ScenarioChildProfileOrderTest(unittest.TestCase):
+    """#433: the profile's allocation window must not cover fixture seeding."""
+
+    def test_tracemalloc_starts_after_seeding_and_before_the_steps(self):
+        events = []
+        scenario = {
+            "name": "order",
+            "seed": {"facts": [], "notes": [], "tasks": [], "calendar": [],
+                     "signals": []},
+            "steps": [
+                {"tool": "memory.write", "args": {}},
+                {"tool": "memory.read", "args": {}},
+            ],
+            "expect": {"run_states": ["ok", "ok"]},
+        }
+        conn = mock.MagicMock()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict("os.environ", {bench.PROFILE_ENV: "1"}), \
+                mock.patch("daythread.bench._install_scenario_guards"), \
+                mock.patch("daythread.bench._load_one", return_value=scenario), \
+                mock.patch("daythread.bench.connect", return_value=conn), \
+                mock.patch("daythread.bench.init_db"), \
+                mock.patch("daythread.bench._seed_scenario",
+                           side_effect=lambda *a, **k: events.append("seed")), \
+                mock.patch("daythread.bench.tracemalloc.start",
+                           side_effect=lambda: events.append("tracemalloc.start")), \
+                mock.patch("daythread.bench.runtime.propose",
+                           side_effect=lambda *a, **k: (
+                               events.append("step") or {"state": "ok"})), \
+                mock.patch("daythread.bench._self_metrics", return_value={}), \
+                redirect_stdout(io.StringIO()):
+            code = bench._scenario_child("scenario.json", tmp.name)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            events, ["seed", "tracemalloc.start", "step", "step"])
+
+
 if __name__ == "__main__":
     unittest.main()

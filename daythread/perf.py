@@ -8,7 +8,6 @@ the finished SQLite file to explain the hot statements.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -200,6 +199,3 @@ def run_profile(
     profile["pass"] = scenario_ok and plan_ok
     return profile
 
-
-def dumps(profile: Dict[str, Any]) -> str:
-    return json.dumps(profile, indent=2, sort_keys=True)

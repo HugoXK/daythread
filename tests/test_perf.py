@@ -131,5 +131,12 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(document["scenario"], "memory-smoke")
 
 
+class PerfSurfaceTest(unittest.TestCase):
+    """#433: one JSON writer, the CLI's, instead of a second uncalled helper."""
+
+    def test_the_uncalled_dumps_helper_is_gone(self):
+        self.assertFalse(hasattr(perf, "dumps"))
+
+
 if __name__ == "__main__":
     unittest.main()
