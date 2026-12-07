@@ -206,14 +206,28 @@ def health_line(conn) -> str:
     return "ok · {} runs · {} pending".format(total, pending)
 
 
-def _brief_items(data: Dict[str, Any]) -> List[str]:
+def _brief_items(data: Dict[str, Any]) -> List[Dict[str, str]]:
     items = []
     for event in (data.get("calendar") or [])[:3]:
-        items.append("{} · {}".format(event.get("start", "")[:16], event.get("title", "")))
+        items.append(
+            {
+                "kind": "event",
+                "when": str(event.get("start", ""))[:16],
+                "title": str(event.get("title", "")),
+            }
+        )
     for task in (data.get("tasks") or [])[:3]:
-        items.append("task · {}".format(task.get("title", "")))
+        items.append(
+            {"kind": "task", "when": "", "title": str(task.get("title", ""))}
+        )
     for fact in (data.get("commitments") or [])[:2]:
-        items.append("commitment · {}".format(_compact(fact.get("object", ""), 80)))
+        items.append(
+            {
+                "kind": "commitment",
+                "when": "",
+                "title": _compact(fact.get("object", ""), 80),
+            }
+        )
     return items
 
 
@@ -329,6 +343,26 @@ h3{font-size:15px;line-height:1.35;letter-spacing:-.01em;font-weight:600;margin:
 .badge.warn{color:var(--warn);border-color:rgba(242,192,99,.35);background:rgba(242,192,99,.08)}
 .badge.bad{color:var(--bad);border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.08)}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.panel .chips{margin:0}
+.nav-label{display:block;padding:14px 10px 6px;font-size:10px;text-transform:uppercase;letter-spacing:.14em;color:var(--faint);font-weight:600}
+header.top nav .nav-label:first-child{padding-top:0}
+.brief .brief-item{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--border)}
+.brief .brief-item:first-child{border-top:0;padding-top:0}
+.brief time{color:var(--faint);font-size:12px;min-width:98px;font-variant-numeric:tabular-nums}
+.brief .badge{justify-content:center;min-width:86px}
+.run-window{margin:-6px 0 0;font-size:12px}
+.list-head{display:grid;grid-template-columns:164px minmax(0,1fr) 70px 20px;gap:12px;align-items:center;padding:0 16px 8px;font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
+.run-row{display:grid;grid-template-columns:164px minmax(0,1fr) 70px 20px;gap:12px;align-items:center;padding:12px 16px}
+.run-row>p{margin:0}
+.run-row>.badge{justify-self:start}
+.run-main{min-width:0;display:flex;flex-direction:column;gap:3px}
+.run-title{color:var(--text);font-weight:600;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-title:hover{color:var(--accent)}
+.run-sub{display:flex;flex-wrap:wrap;gap:7px;align-items:center;color:var(--faint);font-size:12px}
+.run-sub .sep{opacity:.45}
+.run-risk{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint)}
+.run-go{color:var(--faint);text-align:right;transition:transform .15s,color .15s}
+.run-row:hover .run-go{color:var(--accent);transform:translateX(2px)}
 form.filters{display:flex;align-items:center;gap:10px;margin:14px 0 18px}
 form.filters label{font-size:12px;color:var(--muted)}
 summary{cursor:pointer;padding:6px 0;color:var(--muted);font-size:12px}
@@ -382,10 +416,20 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
  header.top nav{flex-direction:row;flex-wrap:wrap;gap:4px;overflow:visible}
  header.top nav a{min-height:32px;padding:6px 9px;white-space:nowrap}
  header.top nav a[aria-current=page]{box-shadow:inset 0 -2px 0 var(--accent)}
+ .nav-label{display:none}
  .rail-foot{display:none}
  main{padding:24px 18px 64px}
  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
  .cols,.detail-grid{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:700px){
+ .list-head{display:none}
+ .run-row{grid-template-columns:minmax(0,1fr) auto;gap:8px 12px}
+ .run-main{grid-column:1/-1;grid-row:2}
+ .run-risk{grid-row:1;grid-column:2;justify-self:end}
+ .run-go{display:none}
+ .brief .brief-item{flex-wrap:wrap}
+ .brief time{min-width:0}
 }
 @media (max-width:560px){
  h1{font-size:24px}
@@ -453,25 +497,41 @@ _LOGO = (
 )
 
 _NAV = (
-    ("Today", "/ui"),
-    ("Approvals", "/ui/approvals"),
-    ("Runs", "/ui/runs"),
-    ("Proactivity", "/ui/proactivity"),
-    ("Commitments", "/ui/commitments"),
-    ("Conflicts", "/ui/conflicts"),
-    ("Memory", "/ui/facts"),
+    (
+        "Workspace",
+        (
+            ("Today", "/ui"),
+            ("Runs", "/ui/runs"),
+            ("Approvals", "/ui/approvals"),
+            ("Commitments", "/ui/commitments"),
+        ),
+    ),
+    (
+        "Insight",
+        (
+            ("Proactivity", "/ui/proactivity"),
+            ("Conflicts", "/ui/conflicts"),
+            ("Memory", "/ui/facts"),
+        ),
+    ),
 )
 
 
 def _nav_links(active: str) -> str:
-    return "".join(
-        '<a href="{href}"{current}>{label}</a>'.format(
-            href=esc(href),
-            current=' aria-current="page"' if label == active else "",
-            label=esc(label),
+    groups = []
+    for label, items in _NAV:
+        links = "".join(
+            '<a href="{href}"{current}>{name}</a>'.format(
+                href=esc(href),
+                current=' aria-current="page"' if name == active else "",
+                name=esc(name),
+            )
+            for name, href in items
         )
-        for label, href in _NAV
-    )
+        groups.append(
+            '<span class="nav-label">{}</span>{}'.format(esc(label), links)
+        )
+    return "".join(groups)
 
 
 def _shell(
@@ -646,9 +706,19 @@ def today_page(
         ),
         '<section class="panel" data-brief aria-labelledby="brief">'
         '<h2 id="brief">Brief</h2><p class="headline">{}</p>'
-        '<ul class="plain">{}</ul></section>'.format(
+        '<ul class="plain brief">{}</ul></section>'.format(
             esc(view["headline"]),
-            "".join("<li>{}</li>".format(esc(item)) for item in view["items"])
+            "".join(
+                '<li class="brief-item"><span class="badge">{}</span>'
+                '{}{}</li>'.format(
+                    esc(item["kind"]),
+                    '<time>{}</time>'.format(esc(item["when"]))
+                    if item["when"]
+                    else "",
+                    esc(item["title"]),
+                )
+                for item in view["items"]
+            )
             or '<li class="muted">Nothing scheduled.</li>',
         ),
         '<div class="cols"><div class="col">',
@@ -706,8 +776,13 @@ def today_page(
             or '<li class="muted">No standing consent.</li>'
         ),
         '<section class="panel" aria-labelledby="connectors">'
-        '<h2 id="connectors">Connectors</h2><p class="muted">{}</p></section>'.format(
-            " · ".join(esc(name) for name in view["connector_names"]) or "No connectors."
+        '<h2 id="connectors">Connectors</h2>'
+        '<div class="chips">{}</div></section>'.format(
+            "".join(
+                '<span class="badge">{}</span>'.format(esc(name))
+                for name in view["connector_names"]
+            )
+            or '<p class="muted">No connectors.</p>'
         ),
         "</div></div>",
         '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '
@@ -1260,6 +1335,11 @@ def _short_hash(value: Any) -> str:
     return text[:12] + "…" if len(text) > 12 else (text or "—")
 
 
+def _short_time(value: Any) -> str:
+    text = str(value or "")
+    return text[:16].replace("T", " ") if text else "—"
+
+
 def _json_block(value: Any, limit: int = 4000) -> str:
     text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
     if len(text) > limit:
@@ -1360,23 +1440,28 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
         run_id = str(run.get("id") or "")
         run_state = str(run.get("state") or "unknown")
         rows.append(
-            '<li class="row" data-run-row="{id}">'
-            '<p class="muted"><span class="badge {cls}">{state}</span>'
-            " · {risk} · {created}</p>"
-            '<p><strong><a href="/ui/runs/{id}">{intent}</a></strong></p>'
-            '<p class="muted"><code>{tool}</code> · <code>{id}</code></p>'
+            '<li class="row run-row" data-run-row="{id}">'
+            '<span class="badge {cls}">{state}</span>'
+            '<div class="run-main">'
+            '<a class="run-title" href="/ui/runs/{id}">{intent}</a>'
+            '<span class="run-sub"><code>{tool}</code><span class="sep">·</span>'
+            "{created}<span class=\"sep\">·</span><code>{short}</code></span>"
+            "</div>"
+            '<span class="run-risk">{risk}</span>'
+            '<span class="run-go" aria-hidden="true">→</span>'
             "</li>".format(
                 id=esc(run_id),
                 cls=esc(_state_class(run_state)),
                 state=esc(run_state),
                 risk=esc(run.get("risk") or "risk"),
-                created=esc(run.get("created_at") or ""),
+                created=esc(_short_time(run.get("created_at"))),
                 intent=esc(
                     runtime.redact_for_display(
                         run.get("intent") or run.get("tool") or "run"
                     )
                 ),
                 tool=esc(run.get("tool") or ""),
+                short=esc(_short_hash(run_id)),
             )
         )
     options = ['<option value="">all states</option>']
@@ -1417,13 +1502,15 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
         "verification.</p>"
         "</div></header>",
         '<div class="chips" data-run-summary>{}</div>'.format(summary),
-        '<p class="muted" data-run-window>{}</p>'.format(window_note),
+        '<p class="muted run-window" data-run-window>{}</p>'.format(window_note),
         '<form class="filters" method="get" action="/ui/runs">'
         '<label class="muted" for="run-state">State</label> '
         '<select id="run-state" name="state">{options}</select> '
         '<button type="submit">Filter</button></form>'.format(
             options="".join(options)
         ),
+        '<div class="list-head run-row" aria-hidden="true">'
+        "<span>State</span><span>Run</span><span>Risk</span><span></span></div>",
         '<ul class="plain" data-runs>',
         "".join(rows) or '<li class="muted">No runs match this filter.</li>',
         "</ul>",
@@ -1497,8 +1584,8 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
             else ""
         ),
         tool=esc(run.get("tool") or ""),
-        created=esc(run.get("created_at") or ""),
-        updated=esc(run.get("updated_at") or ""),
+        created=esc(_short_time(run.get("created_at"))),
+        updated=esc(_short_time(run.get("updated_at"))),
         id=esc(run_id),
         trace=esc(run.get("trace_id") or "—"),
     )
@@ -1562,7 +1649,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
             esc(_short_hash(run_id)),
             state=esc(run_state),
             tool=esc(run.get("tool") or ""),
-            created=esc(run.get("created_at") or ""),
+            created=esc(_short_time(run.get("created_at"))),
         ),
         '<div class="detail-grid">',
         meta,
