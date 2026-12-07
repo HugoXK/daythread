@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -185,6 +186,35 @@ class ConnectorTest(unittest.TestCase):
                 now, state={"path": str(Path(self.tmp.name) / "missing.xml")}
             )
         self.assertIn("cannot be read", str(caught.exception))
+
+    def test_local_rss_refuses_a_symlink(self):
+        real = self._write_feed("real.xml", RSS_FIXTURE)
+        link = Path(self.tmp.name) / "link.xml"
+        os.symlink(real, link)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with self.assertRaises(ProviderError) as caught:
+            connectors._sync_local_rss(now, state={"path": str(link)})
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_local_rss_refuses_a_non_regular_file(self):
+        directory = Path(self.tmp.name) / "feed-dir"
+        directory.mkdir()
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with self.assertRaises(ProviderError) as caught:
+            connectors._sync_local_rss(now, state={"path": str(directory)})
+        self.assertIn("not a regular file", str(caught.exception))
+
+    def test_local_rss_refuses_a_file_over_the_byte_cap_before_reading_it(self):
+        path = self._write_feed("big.xml", "<rss")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        original = connectors.LOCAL_FEED_MAX_BYTES
+        connectors.LOCAL_FEED_MAX_BYTES = 3
+        try:
+            with self.assertRaises(ProviderError) as caught:
+                connectors._sync_local_rss(now, state={"path": str(path)})
+        finally:
+            connectors.LOCAL_FEED_MAX_BYTES = original
+        self.assertIn("byte limit", str(caught.exception))
 
 
 RSS_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>

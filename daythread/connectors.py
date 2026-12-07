@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -1363,6 +1366,61 @@ def _feed_entries(root: ET.Element) -> List[Dict[str, Any]]:
     raise ProviderError("local feed is neither RSS nor Atom")
 
 
+def _read_local_feed(path: Path) -> bytes:
+    """Read one regular file with a hard byte cap and no symlink following.
+
+    ``Path.read_bytes`` reads the whole file before the caller can compare its
+    size, so a large or slow special file could exhaust memory or block. The
+    descriptor is opened ``O_NOFOLLOW``, checked to be a regular file, and
+    drained in 64 KiB chunks that stop at the cap.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        handle = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ProviderError(
+                "local feed {} is a symlink; point at the real file".format(path)
+            )
+        raise ProviderError(
+            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+        )
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode):
+            raise ProviderError("local feed {} is not a regular file".format(path))
+        if info.st_size > LOCAL_FEED_MAX_BYTES:
+            raise ProviderError(
+                "local feed {} is larger than the {} byte limit".format(
+                    path, LOCAL_FEED_MAX_BYTES
+                )
+            )
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(handle, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > LOCAL_FEED_MAX_BYTES:
+                raise ProviderError(
+                    "local feed {} is larger than the {} byte limit".format(
+                        path, LOCAL_FEED_MAX_BYTES
+                    )
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise ProviderError(
+            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+        )
+    finally:
+        try:
+            os.close(handle)
+        except OSError:
+            pass
+
+
 def _sync_local_rss(
     now: datetime,
     token: Optional[Dict[str, Any]] = None,
@@ -1385,18 +1443,7 @@ def _sync_local_rss(
             "and run dt connector connect local.rss"
         )
     path = Path(raw_path)
-    try:
-        data = path.read_bytes()
-    except OSError as exc:
-        raise ProviderError(
-            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
-        )
-    if len(data) > LOCAL_FEED_MAX_BYTES:
-        raise ProviderError(
-            "local feed {} is larger than the {} byte limit".format(
-                path, LOCAL_FEED_MAX_BYTES
-            )
-        )
+    data = _read_local_feed(path)
     if _DTD_RE.search(data):
         raise ProviderError(
             "local feed {} declares a DTD or entity; refusing entity expansion".format(
