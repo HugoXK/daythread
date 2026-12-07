@@ -38,6 +38,7 @@ from .db import get_setting
 __all__ = [
     "approval_diff",
     "approvals_page",
+    "connections_page",
     "csrf_ok",
     "csrf_token",
     "facts_page",
@@ -2619,27 +2620,96 @@ def _connector_recent(rows: List[Dict[str, Any]]) -> str:
                     str(payload.get("sender") or ""),
                     str(payload.get("subject") or "(no subject)"),
                 )
+                if part
             )
         else:
-            actions.append(
-                '<form class="inline" method="post" action="/ui/facts/{id}">'
-                '<input type="hidden" name="csrf" value="{csrf}">'
-                '<input type="hidden" name="action" value="archive">'
-                '<button type="submit">Archive</button></form>'.format(
-                    id=esc(fact["id"]), csrf=esc(csrf)
-                )
+            text = str(payload.get("title") or row.get("external_id") or kind)
+        lines.append(
+            '<li><span class="badge tag">{kind}</span>'
+            "<span>{text}</span></li>".format(
+                kind=esc(kind),
+                text=esc(text),
             )
-        actions.append(
-            '<form class="inline" method="post" action="/ui/facts/{id}">'
-            '<input type="hidden" name="csrf" value="{csrf}">'
-            '<input type="hidden" name="action" value="importance">'
-            '<input type="number" name="importance" min="0" max="1" step="0.05" '
-            'value="{importance}" aria-label="importance"> '
-            '<button type="submit">Set importance</button></form>'.format(
-                id=esc(fact["id"]),
-                csrf=esc(csrf),
-                importance=esc(format(float(fact["importance"]), ".2f")),
+        )
+    return (
+        '<details class="conn-recent"><summary>Last {count} synced '
+        "{noun}</summary><ul>{lines}</ul></details>"
+    ).format(
+        count=len(rows),
+        noun="item" if len(rows) == 1 else "items",
+        lines="".join(lines),
+    )
+
+
+def _connector_card(
+    item: Dict[str, Any], csrf: str, conn, stored: int = 0, recent=None
+) -> str:
+    connector_id = str(item.get("id") or "")
+    provider = _CONNECTOR_PROVIDER.get(connector_id, "local")
+    oauth_provider = str(item.get("oauth_provider") or provider)
+    status = str(item.get("status") or "available")
+    auth = str(item.get("auth") or "local")
+    error = item.get("error")
+    tone = "ok" if status == "connected" else ("bad" if error else "tag")
+    survey = (
+        '<dl class="connector-facts">'
+        "<div><dt>Last sync</dt><dd>{last}</dd></div>"
+        "<div><dt>Stored</dt><dd>{stored}</dd></div>"
+        "<div><dt>Actions</dt><dd>{actions}</dd></div>"
+        "<div><dt>Scopes</dt><dd>{scopes}</dd></div></dl>"
+    ).format(
+        last=esc(_ago(item.get("last_sync")) or "never"),
+        stored=int(stored),
+        actions=len(item.get("actions") or []),
+        scopes=len(item.get("scopes") or []),
+    )
+    if error:
+        action = _connector_form(connector_id, csrf, "sync", "Retry sync")
+    elif status == "connected":
+        action = _connector_form(connector_id, csrf, "sync", "Sync now")
+    elif auth == "mock":
+        action = _connector_form(connector_id, csrf, "connect", "Connect demo")
+    elif _oauth_ready(conn, oauth_provider):
+        action = (
+            _connector_form(connector_id, csrf, "authorize", "Authorize in browser")
+            + "<details class=\"cli-more\"><summary>or authorize from the terminal"
+            "</summary><div class=\"cli\">"
+            '<code id="cmd-{id}">dt connector auth {id}</code>'
+            '<button class="mini" type="button" data-copy="cmd-{id}">Copy</button>'
+            "</div></details>"
+            '<p class="authorize-hint">Approve access at {label}. The token stays '
+            "in the encrypted vault and refreshes automatically.</p>"
+        ).format(
+            id=esc(connector_id),
+            label=esc(_PROVIDER_LABEL.get(provider, provider)),
+        )
+    else:
+        config_key = "oauth.{}.client_id".format(oauth_provider)
+        action = (
+            '<div class="cli">'
+            '<code id="setup-{id}">dt config set {key} &lt;client-id&gt;</code>'
+            '<button class="mini" type="button" data-copy="setup-{id}">Copy</button>'
+            "</div>"
+            '<p class="authorize-hint">Set the client id once, then reload this '
+            "page to authorize in the browser. Needs {setup}.</p>"
+        ).format(
+            id=esc(connector_id),
+            key=esc(config_key),
+            setup=esc(_CONNECTOR_SETUP.get(oauth_provider, "an OAuth client")),
+        )
+    secondary = ""
+    if status == "connected" or error:
+        if auth == "oauth2" and _oauth_ready(conn, oauth_provider):
+            secondary += _connector_form(
+                connector_id, csrf, "authorize", "Re-authorize"
             )
+        secondary += (
+            '<details class="danger-more"><summary>Disconnect</summary>'
+            + _connector_form(
+                connector_id, csrf, "disconnect", "Clear this connection"
+            )
+            + '<p class="authorize-hint">Removes the stored token. Synced rows '
+            "stay until connector data is deleted.</p></details>"
         )
         rows.append(
             '<li class="card" data-fact="{id}">'
