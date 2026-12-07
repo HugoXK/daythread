@@ -668,7 +668,13 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
         errors = 0
         for _ in range(repeat):
             record = run_scenario(data, seed=seed, python=python, hash_seed=hash_seed)
-            durations.append(float(record.get("ms") or 0.0))
+            # Suite percentiles compare scenario work with a baseline that
+            # was recorded on the child span; the parent wall adds
+            # interpreter start and imports. Fall back to the wall only
+            # when a child reports no scenario clock (#421 review B3).
+            durations.append(
+                float(record.get("scenario_ms") or record.get("ms") or 0.0)
+            )
             errors += 0 if record.get("pass") else 1
             effective_timeout = record.get("timeout_ms")
             timeout_clamped = bool(record.get("timeout_clamped"))

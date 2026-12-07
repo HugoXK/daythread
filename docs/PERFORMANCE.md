@@ -18,6 +18,10 @@ that child process actually consumed:
 the parent's clock around the child process, so it includes the interpreter
 start and imports that `cpu_ms` also covers; `scenario_ms` starts later and is
 only useful for comparing scenario work. `wall_ms` is never the scenario span.
+`dt bench --suite` samples that same child span (`scenario_ms`), so a suite
+percentile stays comparable with a baseline and interpreter start cannot be
+read as a regression; a child that reports no scenario clock falls back to
+its whole-child wall.
 
 A scenario path or a scenario name from `bench/scenarios/` is accepted, for
 example:
