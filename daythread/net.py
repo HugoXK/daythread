@@ -238,6 +238,11 @@ def normalize_allowlist_entry(entry: str) -> str:
     return _canonical_host_part(entry)
 
 
+def host_matches(host: str, pattern: str) -> bool:
+    """Public form of the allowlist matcher shared by the sink and egress guard."""
+    return _host_matches(host, pattern)
+
+
 def _host_matches(host: str, pattern: str) -> bool:
     try:
         host = _canonical_host_part(host)
