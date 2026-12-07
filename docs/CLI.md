@@ -1311,7 +1311,8 @@ count and SHA-256.
 
 `--since/--until/--actor/--action` filter the listing and the export; `--verify`
 always checks the whole chain. Metrics: `audit.rows`, `audit.verify_ms`,
-`audit.export_rows`, `audit.sink_sent`, `audit.sink_errors`.
+`audit.export_rows`, `audit.sink_sent`, `audit.sink_errors`,
+`audit.sink_refused`.
 
 ### SIEM sink (opt-in)
 
@@ -1334,9 +1335,14 @@ to the CLI, HTTP server, or scheduler. `dt audit sink --flush` drains the queue,
 a maintenance tick drains it as well, and `audit.sink.background=1` (default
 off) adds a bounded in-process flusher on its own thread with
 `audit.sink.batch_size`, so no separate daemon or systemd unit is required. The
-cursor advances only after a 2xx. A crash or refusal replays it; a failure
-increments `audit.sink_errors` without rolling back or dropping the local row,
-and `dt audit sink --flush` retries.
+cursor advances only after a 2xx. The sink is an external send, so every drain
+path first consults the same egress controls as connectors and MCP:
+`dt freeze external` and `dt safe-mode on` both refuse it before any socket
+opens and increment `audit.sink_refused`, leaving `audit.sink.last_seq` and the
+queued rows untouched so they drain after `dt unfreeze` or `dt safe-mode off`.
+`dt audit sink` reports `gate: refused (frozen|safe_mode)`. A crash or refusal
+replays it; a delivery failure increments `audit.sink_errors` without rolling
+back or dropping the local row, and `dt audit sink --flush` retries.
 
 ### Retention
 

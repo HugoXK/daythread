@@ -7,7 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import audit_sink, maintenance, migrations, obs
+from daythread import audit_sink, controls, maintenance, migrations, obs
 from daythread.cli import main
 from daythread.db import connect, get_setting, set_setting
 
@@ -160,6 +160,111 @@ class SinkTest(unittest.TestCase):
         self.assertIsNone(retried["error"])
         self.assertGreater(retried["sent"], 0)
         self.assertEqual(len(self.seen), 2)
+
+    def test_freeze_external_refuses_flush_and_keeps_the_cursor(self):
+        self.enable()
+        controls.freeze(self.conn, "external", "incident drill")
+        cursor = int(obs.snapshot(self.conn).get(audit_sink.LAST_SEQ_METRIC, -1.0))
+        obs.audit(self.conn, "sink.frozen", detail={"note": "queued under freeze"})
+
+        result = audit_sink.flush(self.conn, opener=self.opener())
+
+        self.assertEqual(self.seen, [])
+        self.assertEqual(result["sent"], 0)
+        self.assertEqual(result["refused"], "frozen")
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["last_seq"], cursor)
+        self.assertEqual(
+            int(obs.snapshot(self.conn).get(audit_sink.LAST_SEQ_METRIC, -1.0)), cursor
+        )
+        self.assertEqual(obs.snapshot(self.conn)[audit_sink.REFUSED_METRIC], 1.0)
+        self.assertTrue(obs.verify_audit(self.conn)["ok"])
+
+        controls.unfreeze(self.conn, "external")
+        retried = audit_sink.flush(self.conn, opener=self.opener())
+        self.assertIsNone(retried["error"])
+        self.assertIsNone(retried["refused"])
+        self.assertGreater(retried["sent"], 0)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_safe_mode_refuses_flush_and_keeps_the_cursor(self):
+        self.enable()
+        controls.enter_safe_mode(self.conn, actor="tester")
+        cursor = int(obs.snapshot(self.conn).get(audit_sink.LAST_SEQ_METRIC, -1.0))
+        obs.audit(self.conn, "sink.safe_mode", detail={"note": "queued in safe mode"})
+
+        result = audit_sink.flush(self.conn, opener=self.opener())
+
+        self.assertEqual(self.seen, [])
+        self.assertEqual(result["sent"], 0)
+        self.assertEqual(result["refused"], "safe_mode")
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["last_seq"], cursor)
+        self.assertEqual(
+            int(obs.snapshot(self.conn).get(audit_sink.LAST_SEQ_METRIC, -1.0)), cursor
+        )
+        self.assertTrue(obs.verify_audit(self.conn)["ok"])
+
+        controls.leave_safe_mode(self.conn, actor="tester", confirm=True)
+        retried = audit_sink.flush(self.conn, opener=self.opener())
+        self.assertIsNone(retried["error"])
+        self.assertIsNone(retried["refused"])
+        self.assertGreater(retried["sent"], 0)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_freeze_covers_the_flush_all_and_background_worker_paths(self):
+        self.enable(batch_size=1)
+        controls.freeze(self.conn, "external", "incident drill")
+        cursor = int(obs.snapshot(self.conn).get(audit_sink.LAST_SEQ_METRIC, -1.0))
+        obs.audit(self.conn, "sink.background.frozen")
+        # Enable the worker only after the row is queued, so no real global
+        # thread starts; the test drives one loop iteration itself.
+        set_setting(self.conn, "audit.sink.background", "1")
+
+        drained = audit_sink.flush_all(self.conn, opener=self.opener())
+
+        self.assertEqual(self.seen, [])
+        self.assertEqual(drained["sent"], 0)
+        self.assertEqual(drained["batches"], 0)
+        self.assertEqual(drained["refused"], "frozen")
+        self.assertIsNone(drained["error"])
+        self.assertEqual(
+            int(obs.snapshot(self.conn).get(audit_sink.LAST_SEQ_METRIC, -1.0)), cursor
+        )
+
+        worker = connect(self.home / "daythread.db")
+        woke = {"first": True}
+
+        def wait_once():
+            if woke["first"]:
+                woke["first"] = False
+                return True
+            raise KeyboardInterrupt
+
+        wake = mock.Mock()
+        wake.wait.side_effect = wait_once
+        opened = []
+
+        def blackholed(request):
+            opened.append(request)
+            raise AssertionError("the frozen worker must not open a socket")
+
+        try:
+            with mock.patch.object(
+                audit_sink, "_BACKGROUND_DB", str(self.home / "daythread.db")
+            ), mock.patch.object(audit_sink, "_BACKGROUND_WAKE", wake), mock.patch(
+                "daythread.audit_sink.net.open", blackholed
+            ), mock.patch("daythread.db.connect", return_value=worker):
+                with self.assertRaises(KeyboardInterrupt):
+                    audit_sink._background_loop()
+        finally:
+            worker.close()
+
+        self.assertEqual(opened, [])
+        self.assertGreaterEqual(obs.snapshot(self.conn)[audit_sink.REFUSED_METRIC], 2.0)
+        self.assertEqual(
+            int(obs.snapshot(self.conn).get(audit_sink.LAST_SEQ_METRIC, -1.0)), cursor
+        )
 
     def test_flush_all_drains_more_than_one_batch(self):
         obs.audit(self.conn, "batch.one")

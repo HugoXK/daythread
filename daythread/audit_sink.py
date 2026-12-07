@@ -19,7 +19,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
-from . import net, obs
+from . import controls, net, obs
 from .db import canonical, get_setting, json_load
 from .errors import EgressDenied, ValidationError
 
@@ -28,6 +28,7 @@ DEFAULT_TIMEOUT = 5.0
 LAST_SEQ_METRIC = "audit.sink.last_seq"
 SENT_METRIC = "audit.sink_sent"
 ERROR_METRIC = "audit.sink_errors"
+REFUSED_METRIC = "audit.sink_refused"
 TOKEN_ENV = "DAYTHREAD_AUDIT_SINK_TOKEN"
 BACKGROUND_MAX_BATCHES = 10
 
@@ -128,11 +129,30 @@ def _policy(conn: sqlite3.Connection) -> net.EgressPolicy:
 
 
 def validate(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """Fail closed before any socket opens."""
+    """Resolve and validate the configuration; it never opens a socket.
+
+    The egress decision itself is :func:`refuse_reason`, consulted by
+    :func:`flush` before it reads the queue or calls :func:`_send`.
+    """
     cfg = config(conn)
     if cfg["enabled"]:
         net.parse_url(_endpoint(conn), _policy(conn))
     return cfg
+
+
+def refuse_reason(conn: sqlite3.Connection) -> Optional[str]:
+    """Why the sink may not send right now, or ``None`` when it may.
+
+    ``dt freeze external`` and local-only safe mode are the product's emergency
+    egress stops; the sink is an external send like any other, so it must not
+    open a socket while either is active.  Both helpers fail closed, so an
+    unreadable controls store refuses here instead of silently restoring egress.
+    """
+    if controls.safe_mode_enabled(conn):
+        return "safe_mode"
+    if controls.frozen(conn, "external"):
+        return "frozen"
+    return None
 
 
 def _timestamp_nanos(value: Any) -> str:
@@ -222,12 +242,22 @@ def _send(conn: sqlite3.Connection, rows: list, cfg: Dict[str, Any], opener) -> 
 
 
 def flush(conn: sqlite3.Connection, *, opener=None) -> Dict[str, Any]:
-    """Send the next batch; a failure is counted, never raised."""
-    result = {"enabled": False, "sent": 0, "last_seq": -1, "error": None}
+    """Send the next batch; a failure or refusal is counted, never raised."""
+    result = {
+        "enabled": False, "sent": 0, "last_seq": -1, "error": None, "refused": None
+    }
     try:
         cfg = validate(conn)
         result["enabled"] = cfg["enabled"]
         if not cfg["enabled"]:
+            return result
+        refused = refuse_reason(conn)
+        if refused is not None:
+            # A refusal is a skip, not a delivery failure: the rows stay queued
+            # and the cursor stays put, so they drain once the control clears.
+            result["last_seq"] = int(obs.snapshot(conn).get(LAST_SEQ_METRIC, -1.0))
+            result["refused"] = refused
+            obs.incr(conn, REFUSED_METRIC, 1.0)
             return result
         last_seq = int(obs.snapshot(conn).get(LAST_SEQ_METRIC, -1.0))
         result["last_seq"] = last_seq
@@ -253,21 +283,28 @@ def flush(conn: sqlite3.Connection, *, opener=None) -> Dict[str, Any]:
 
 
 def flush_all(conn: sqlite3.Connection, *, opener=None, max_batches: int = 100):
-    """Drain the queue, stopping on the first failure or empty batch."""
+    """Drain the queue, stopping on the first refusal, failure or empty batch."""
     sent = batches = 0
     error = None
+    refused = None
     enabled = False
     last_seq = int(obs.snapshot(conn).get(LAST_SEQ_METRIC, -1.0))
     for _ in range(max(1, int(max_batches))):
         result = flush(conn, opener=opener)
         enabled, last_seq = bool(result["enabled"]), int(result["last_seq"])
-        if not result["enabled"] or result["error"] or not result["sent"]:
+        if (
+            not result["enabled"]
+            or result["refused"]
+            or result["error"]
+            or not result["sent"]
+        ):
             error = result["error"]
+            refused = result["refused"]
             break
         sent += int(result["sent"])
         batches += 1
     return {"enabled": enabled, "sent": sent, "batches": batches,
-            "last_seq": last_seq, "error": error}
+            "last_seq": last_seq, "error": error, "refused": refused}
 
 
 def status(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -275,6 +312,8 @@ def status(conn: sqlite3.Connection) -> Dict[str, Any]:
     cfg = config(conn)
     try:
         cfg = validate(conn)
+        if cfg.get("enabled"):
+            cfg["refused"] = refuse_reason(conn)
     except Exception as exc:  # noqa: BLE001 - status reports, it does not raise
         cfg["error"] = str(exc)
     last_seq = int(obs.snapshot(conn).get(LAST_SEQ_METRIC, -1.0))
@@ -349,6 +388,8 @@ def _background_loop() -> None:
             conn = connect(path)
             if not _background_enabled(conn):
                 continue
+            # flush_all -> flush consults the freeze/safe-mode gate before any
+            # socket, so the opt-in worker obeys the same egress controls.
             flush_all(conn, max_batches=BACKGROUND_MAX_BATCHES)
         except Exception:  # noqa: BLE001 - the worker must survive any sink fault
             obs.get_logger(__name__).warning("audit sink background flush skipped")

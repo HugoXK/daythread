@@ -2456,10 +2456,15 @@ def _audit_sink(args: argparse.Namespace, conn) -> None:
     if args.as_json:
         _print_json(result)
     elif args.flush:
+        if result.get("refused"):
+            note = " REFUSED ({})".format(result["refused"])
+        elif result["error"]:
+            note = " FAILED ({})".format(result["error"])
+        else:
+            note = ""
         print(
             "audit sink flush{}: {} row(s), {} batch(es), last_seq {}".format(
-                " FAILED ({})".format(result["error"]) if result["error"] else "",
-                result["sent"], result["batches"], result["last_seq"],
+                note, result["sent"], result["batches"], result["last_seq"],
             ),
             file=sys.stderr if result["error"] else sys.stdout,
         )
@@ -2473,6 +2478,8 @@ def _audit_sink(args: argparse.Namespace, conn) -> None:
             ", ".join(result.get("allow_hosts") or []) or "-",
             result["last_seq"], result["pending"],
         ))
+        if result.get("refused"):
+            print("gate: refused ({})".format(result["refused"]))
         if result.get("error"):
             print("error: {}".format(result["error"]))
     if (args.flush and result["error"]) or (args.check and result.get("error")):
