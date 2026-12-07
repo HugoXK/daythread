@@ -17,6 +17,16 @@
   fail-closed health document and reports empty auto-freeze state without
   failing the probe or the scrape. Additive only: no new writes, no migration,
   no change to gate decisions.
+- Audit #57 gains an opt-in OTLP/HTTP sink and gated retention. The sink is off
+  by default, contacts only an allowlisted endpoint, redacts `detail`, and never
+  exposes its token; the local table is the queue and an append never opens a
+  socket. `dt audit sink --flush`, a maintenance tick, or the opt-in bounded
+  `audit.sink.background=1` worker drains it; the cursor advances only after a
+  2xx, and failures increment `audit.sink_errors` without dropping a row.
+  `dt freeze external` and safe mode refuse a drain before any socket, count
+  `audit.sink_refused`, and leave the cursor and rows for after they clear.
+  `dt maintenance prune` removes only an exported contiguous prefix, keeps the
+  newest checkpoint and chain floor, and leaves filtered, partial, or unsent rows.
 - Auto-freeze (#121, slice 6): a storm of circuit-breaker openings now closes
   the `external` scope without a human. The engine counts the durable
   `breaker.opened` audit rows over a documented window (`threshold=3`,
