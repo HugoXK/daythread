@@ -1,6 +1,6 @@
 {
   "title": "connector manifest v1",
-  "$comment": "Version 1 of the connector manifest document. The validator in daythread/connector_schema.py implements exactly the keywords used here and refuses a document that uses any other keyword, so this file is the closed contract: an unknown manifest key is refused at every level (additionalProperties is false throughout), and a schema directive the code does not implement is refused when this file loads.",
+  "$comment": "Version 1 of the connector manifest document. The validator in daythread/connector_schema.py implements exactly the keywords used here and refuses a document that uses any other keyword. additionalProperties is false at the manifest root, in every action and in rate_limits; input and output are the exceptions, where the connector chooses its own field names and only the value must name a supported field type. A schema directive the code does not implement is refused when this file loads.",
   "type": "object",
   "required": [
     "id",

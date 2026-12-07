@@ -604,6 +604,10 @@ def _make_handler(
                     self._handle_webhook(path, conn, request_id)
                     return
                 if not self._authorized():
+                    # #407: a rejected bearer check is a durable signal, not a
+                    # forgotten 401.  The row carries the surface and the reason
+                    # only; the presented token is never part of it.
+                    controls.record_auth_failure(conn, "api", "unauthorized")
                     self._problem(error_for_code("unauthorized"), request_id)
                     return
                 try:
@@ -1852,6 +1856,7 @@ def _make_handler(
                 *,
                 verified: bool = False,
                 event_id: Optional[str] = None,
+                auth_failure: bool = False,
             ) -> None:
                 try:
                     webhook.record_failure(
@@ -1866,6 +1871,13 @@ def _make_handler(
                         timestamp=verification["timestamp"],
                         nonce=verification["nonce"],
                     )
+                    if auth_failure:
+                        # #407: the rejected credential is a durable signal,
+                        # recorded before the 4xx like the bearer path.  The
+                        # deduped row and its per-second counter commit here.
+                        controls.record_auth_failure(
+                            conn, "webhook:{}".format(source), reason
+                        )
                 except Exception:
                     # A rejection we cannot durably record must look like a
                     # failure to the provider, or the event is silently lost.
@@ -1876,7 +1888,7 @@ def _make_handler(
             if not webhook.verify_request(
                 secret, raw, self.headers, mode=mode, max_age=max_age
             ):
-                reject("invalid_signature", "invalid_signature")
+                reject("invalid_signature", "invalid_signature", auth_failure=True)
                 return
             obs.incr(conn, "webhooks.verified")
             try:

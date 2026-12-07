@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Auto-freeze now has all three triggers of #121 slice 6 (#407). `auth_failure`
+  counts rejected credentials, not seconds: a rejection still writes at most one
+  `ops.auth_failed` row per surface and second (target `api` for a wrong bearer
+  token, `webhook:<source>` for an unverified signature; the presented
+  credential is never stored), while a durable per-second `control_counters`
+  row records every attempt in the same transaction. The trigger reads that
+  counter, so a credential burst in one second reaches the threshold instead of
+  collapsing to one event. `ledger_tamper` counts `ops.ledger_tamper` rows,
+  written when `verify_run_detailed()` localizes a step body that no longer
+  matches its stored hash (target `run:<id>`, detail
+  `first_bad_seq`/`expected`/`actual`, deduped per run and step). Defaults are
+  `auth_failure` 5 / 300 s and `ledger_tamper` 1 / 300 s under
+  `controls.auto_freeze.<trigger>.*`. A freeze-store fault refuses the
+  verification as `LedgerProofError` (and the recorder still raises
+  `ControlStateUnavailable`) instead of being swallowed; the trust page renders
+  the refusal as tampered rather than answering 500. `docs/CLI.md` describes the
+  triggers, their defaults and the new audit actions.
+
 - An automatic freeze is now visible as such (#406): `/v1/health`
   `controls.auto_freeze` reports the armed `threshold`/`window_seconds` pair and
   the observed count per wired trigger, plus the newest episode (`trigger`,
@@ -17,6 +35,16 @@
   fail-closed health document and reports empty auto-freeze state without
   failing the probe or the scrape. Additive only: no new writes, no migration,
   no change to gate decisions.
+- Audit #57 gains an opt-in OTLP/HTTP sink and gated retention. The sink is off
+  by default, contacts only an allowlisted endpoint, redacts `detail`, and never
+  exposes its token; the local table is the queue and an append never opens a
+  socket. `dt audit sink --flush`, a maintenance tick, or the opt-in bounded
+  `audit.sink.background=1` worker drains it; the cursor advances only after a
+  2xx, and failures increment `audit.sink_errors` without dropping a row.
+  `dt freeze external` and safe mode refuse a drain before any socket, count
+  `audit.sink_refused`, and leave the cursor and rows for after they clear.
+  `dt maintenance prune` removes only an exported contiguous prefix, keeps the
+  newest checkpoint and chain floor, and leaves filtered, partial, or unsent rows.
 - Auto-freeze (#121, slice 6): a storm of circuit-breaker openings now closes
   the `external` scope without a human. The engine counts the durable
   `breaker.opened` audit rows over a documented window (`threshold=3`,

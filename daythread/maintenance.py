@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
-from . import connectors
+from . import audit_sink, connectors, obs
 
 FINAL_RUN_STATES = (
     "completed",
@@ -93,9 +93,16 @@ def prune(
         run_params,
     ).rowcount
 
-    # The audit table is deliberately absent here: deleting a row would break
-    # the v20 hash chain (seq gap) and `dt audit --verify` would fail. Retention
-    # needs an export/anchor gate and lands as a separate change (#57 follow-up).
+    # The maintenance tick is an explicit drain path. Doing it before the
+    # prune lets a successful sink advance its cursor first; a failed sink
+    # leaves the cursor unchanged, so the retention guard below keeps its rows.
+    audit_sink.flush_all(conn)
+
+    # Audit rows are only pruned behind a verified export and outside the
+    # newest checkpoint window; the helper records the new chain floor so
+    # `dt audit --verify` still proves everything that remains.
+    removed.update(obs.prune_audit(conn, older_than_days=older_than_days))
+
     simple = (
         ("events", "ts"),
         ("model_usage", "ts"),

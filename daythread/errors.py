@@ -67,6 +67,7 @@ _TAXONOMY = {
     "precondition_failed": (412, "conflict", False, "The fact changed since that ETag; `GET /v1/facts/<id>` again and retry with the fresh tag.", "Precondition failed"),
     "invalid_host": (400, "usage", False, "Request the API through the loopback host printed by `dt serve`.", "Invalid host"),
     "connector_manifest_invalid": (400, "usage", False, "Fix the manifest field named in the detail; `dt connector validate <path>` reports the JSON path and the expected shape.", "Invalid connector manifest"),
+    "connector_manifest_unreadable": (500, "internal", True, "Retry when the file or mount is reachable again; if it persists, copy the manifest to local disk and rerun `dt connector validate <path>`.", "Connector manifest unreadable"),
 }
 _SECRET_KEYS = (
     "token",
@@ -214,6 +215,19 @@ class ManifestInvalid(ValidationError):
     """
 
     code = "connector_manifest_invalid"
+
+
+class ManifestUnreadable(ManifestInvalid):
+    """The manifest file could not be read because the filesystem failed.
+
+    Kept under :class:`ManifestInvalid` so callers that handle a refused
+    manifest keep handling this one, but it is not the user's input to fix:
+    the catalogue maps it to an internal, retryable error (#403). The code is
+    the distinction the operator sees; the class only keeps the call sites
+    compatible.
+    """
+
+    code = "connector_manifest_unreadable"
 
 
 class NotFoundError(DaythreadError, KeyError):
