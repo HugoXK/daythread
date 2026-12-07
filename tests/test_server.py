@@ -165,7 +165,13 @@ class ServerTest(unittest.TestCase):
         status, facts = self.request("GET", "/v1/facts")
         self.assertEqual(status, 200)
         self.assertEqual(len(facts), 1)
-        status, _ = self.request("DELETE", "/v1/facts/{}".format(fact["id"]))
+        _, _, headers = self.request_full("GET", "/v1/facts/{}".format(fact["id"]))
+        etag = next(value for key, value in headers.items() if key.lower() == "etag")
+        status, _ = self.request_full(
+            "DELETE",
+            "/v1/facts/{}".format(fact["id"]),
+            headers={"If-Match": etag},
+        )[:2]
         self.assertEqual(status, 200)
 
     def test_run_approval_flow(self):

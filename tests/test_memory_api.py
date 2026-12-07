@@ -35,8 +35,8 @@ class MemoryApiTest(unittest.TestCase):
         self.server.stop()
         self.tmp.cleanup()
 
-    def request(self, method, path, payload=None, auth=True):
-        headers = {}
+    def request(self, method, path, payload=None, auth=True, headers=None):
+        headers = dict(headers or {})
         if auth:
             headers["Authorization"] = "Bearer {}".format(self.token)
         data = None
@@ -55,6 +55,11 @@ class MemoryApiTest(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             body = exc.read()
             return exc.code, json.loads(body) if body else {}, dict(exc.headers)
+
+    def etag(self, fact_id):
+        status, _, headers = self.request("GET", "/v1/facts/{}".format(fact_id))
+        self.assertEqual(status, 200)
+        return next(value for key, value in headers.items() if key.lower() == "etag")
 
     def add(self, predicate="role", value="founder", **extra):
         payload = {
@@ -164,41 +169,59 @@ class MemoryApiTest(unittest.TestCase):
 
     def test_pin_archive_restore_and_importance_endpoints(self):
         fact = self.add()
-        status, pinned, _ = self.request("POST", "/v1/facts/{}/pin".format(fact["id"]))
+        etag = self.etag(fact["id"])
+        status, pinned, headers = self.request(
+            "POST", "/v1/facts/{}/pin".format(fact["id"]),
+            headers={"If-Match": etag},
+        )
         self.assertEqual(status, 200)
         self.assertTrue(pinned["pinned"])
-        status, body, _ = self.request("POST", "/v1/facts/{}/archive".format(fact["id"]), {"reason": "old"})
+        etag = headers["ETag"]
+        status, body, headers = self.request(
+            "POST", "/v1/facts/{}/archive".format(fact["id"]),
+            {"reason": "old"}, headers={"If-Match": etag},
+        )
         self.assertEqual(status, 200)
         self.assertTrue(body["archived_at"])
+        etag = headers["ETag"]
         status, listed, _ = self.request("GET", "/v1/facts")
         self.assertEqual(listed, [])
         status, listed, _ = self.request("GET", "/v1/facts?include_archived=1")
         self.assertEqual(len(listed), 1)
-        status, body, _ = self.request("POST", "/v1/facts/{}/importance".format(fact["id"]), {"importance": 0.9})
+        status, body, headers = self.request(
+            "POST", "/v1/facts/{}/importance".format(fact["id"]),
+            {"importance": 0.9}, headers={"If-Match": etag},
+        )
         self.assertEqual(status, 200)
         self.assertEqual(body["importance"], 0.9)
+        etag = headers["ETag"]
         status, body, _ = self.request(
             "POST",
             "/v1/facts/{}/importance".format(fact["id"]),
             {"importance": True},
+            headers={"If-Match": etag},
         )
         self.assertEqual(status, 400)
         self.assertEqual(body["code"], "validation_error")
-        status, body, _ = self.request("POST", "/v1/facts/{}/restore".format(fact["id"]))
+        status, body, _ = self.request(
+            "POST", "/v1/facts/{}/restore".format(fact["id"]),
+            headers={"If-Match": etag},
+        )
         self.assertEqual(status, 200)
         self.assertIsNone(body["archived_at"])
         self.assertEqual(len(self.request("GET", "/v1/facts")[1]), 1)
 
     def test_lifecycle_validation_and_auth(self):
         fact = self.add()
+        etag = self.etag(fact["id"])
         cases = [
-            ("/v1/facts/{}/importance".format(fact["id"]), {"importance": 2}),
-            ("/v1/facts/{}/importance".format(fact["id"]), {"importance": "x"}),
-            ("/v1/facts/{}/archive".format("missing"), {"reason": "x"}),
-            ("/v1/facts/{}/pin".format("missing"), None),
+            ("/v1/facts/{}/importance".format(fact["id"]), {"importance": 2}, {"If-Match": etag}),
+            ("/v1/facts/{}/importance".format(fact["id"]), {"importance": "x"}, {"If-Match": etag}),
+            ("/v1/facts/{}/archive".format("missing"), {"reason": "x"}, None),
+            ("/v1/facts/{}/pin".format("missing"), None, None),
         ]
-        for path, payload in cases:
-            status, body, _ = self.request("POST", path, payload)
+        for path, payload, headers in cases:
+            status, body, _ = self.request("POST", path, payload, headers=headers)
             self.assertIn(status, (400, 404))
             self.assertIn(body["code"], ("validation_error", "not_found"))
         status, body, _ = self.request("GET", "/v1/facts", auth=False)

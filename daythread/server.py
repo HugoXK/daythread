@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Dict, NamedTuple, Optional, Tuple, Union, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -50,6 +50,26 @@ from .db import connect, get_setting, init_db, is_initialized
 from .errors import DaythreadError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
+
+
+class _Tagged(NamedTuple):
+    """A route result that also carries response headers (``ETag``, ``Allow``)."""
+
+    status: int
+    payload: Any
+    headers: Dict[str, str]
+
+
+def _fact_etag(payload: Any) -> str:
+    """A strong validator over exactly the representation the client read.
+
+    Facts have no integer version, and some lifecycle writes (pin) change the
+    row without touching ``updated_at``; hashing the serialized fact makes every
+    visible change produce a new tag and keeps the validator honest.
+    """
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return '"{}"'.format(hashlib.sha256(encoded).hexdigest())
+
 
 HTML_CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
@@ -601,7 +621,16 @@ def _make_handler(
                     self._text(200, _prometheus(conn), request_id)
                     return
                 body = self._read_body() if method == "POST" else {}
-                status, payload = self._route(method, path, query, body, conn)
+                result = self._route(method, path, query, body, conn)
+                if isinstance(result, _Tagged):
+                    self._json(
+                        result.status,
+                        result.payload,
+                        request_id,
+                        extra_headers=result.headers,
+                    )
+                    return
+                status, payload = result
                 self._json(status, payload, request_id)
             except DaythreadError as exc:
                 self._problem(exc, request_id)
@@ -614,6 +643,23 @@ def _make_handler(
                 net.pop_bind(net_tokens)
                 conn.close()
 
+        def _require_if_match(
+            self, conn: sqlite3.Connection, fact_id: str
+        ) -> None:
+            """Enforce the fact precondition: 404, then 428 or 412, never a blind write."""
+            current = _fact_etag(memory.get_fact(conn, fact_id))
+            supplied = (self.headers.get("If-Match") or "").strip()
+            if not supplied:
+                raise error_for_code(
+                    "precondition_required",
+                    "send If-Match: the ETag from GET /v1/facts/{}".format(fact_id),
+                )
+            if supplied != "*" and supplied != current:
+                raise error_for_code(
+                    "precondition_failed",
+                    "fact {} changed since that ETag; GET it again".format(fact_id),
+                )
+
         def _route(
             self,
             method: str,
@@ -621,7 +667,7 @@ def _make_handler(
             query: Dict[str, list],
             body: Dict[str, Any],
             conn: sqlite3.Connection,
-        ) -> Tuple[int, Any]:
+        ) -> Union[Tuple[int, Any], _Tagged]:
             if method == "GET" and path == "/v1/version":
                 return 200, {"version": __version__}
             if method == "GET" and path == "/v1/openapi.json":
@@ -788,35 +834,43 @@ def _make_handler(
                     )
                 if len(parts) != 4:
                     raise KeyError(path)
-                return 200, memory.get_fact(conn, fact_id)
+                fact = memory.get_fact(conn, fact_id)
+                return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
             if method == "POST" and path.startswith("/v1/facts/"):
                 parts = path.split("/")
                 if len(parts) != 5:
                     raise KeyError(path)
                 fact_id = parts[3]
                 action = parts[4]
-                if action == "pin":
-                    return 200, memory.pin_fact(conn, fact_id, pinned=True)
-                if action == "unpin":
-                    return 200, memory.pin_fact(conn, fact_id, pinned=False)
+                if action in ("pin", "unpin"):
+                    self._require_if_match(conn, fact_id)
+                    fact = memory.pin_fact(conn, fact_id, pinned=action == "pin")
+                    return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 if action == "archive":
-                    return 200, memory.archive_fact(
+                    self._require_if_match(conn, fact_id)
+                    fact = memory.archive_fact(
                         conn, fact_id, reason=str(body.get("reason") or "manual")
                     )
+                    return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 if action == "restore":
-                    return 200, memory.restore_fact(conn, fact_id)
+                    self._require_if_match(conn, fact_id)
+                    fact = memory.restore_fact(conn, fact_id)
+                    return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 if action == "importance":
                     if "importance" not in body:
                         raise ValueError("importance is required")
-                    return 200, memory.set_importance(
-                        conn, fact_id, body["importance"]
-                    )
+                    self._require_if_match(conn, fact_id)
+                    fact = memory.set_importance(conn, fact_id, body["importance"])
+                    return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 raise KeyError(path)
             if method == "DELETE" and path.startswith("/v1/facts/"):
                 parts = path.split("/")
                 if len(parts) != 4:
                     raise KeyError(path)
-                return 200, memory.delete_fact(conn, parts[3])
+                fact_id = parts[3]
+                self._require_if_match(conn, fact_id)
+                fact = memory.delete_fact(conn, fact_id)
+                return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
             if method == "GET" and path == "/v1/budget":
                 run_id = query.get("run", [None])[0]
                 wants_day = query.get("day", ["0"])[0] in ("1", "true", "yes")
@@ -2128,8 +2182,16 @@ def _openapi() -> Dict[str, Any]:
                 "post": {"summary": "Add a fact"},
             },
             "/v1/facts/{id}": {
-                "get": {"summary": "Get a fact"},
-                "delete": {"summary": "Tombstone a fact"},
+                "get": {
+                    "summary": "Get a fact",
+                    "responses": {
+                        "200": {
+                            "description": "The fact and its current validator",
+                            "headers": {"ETag": {"schema": {"type": "string"}}},
+                        }
+                    },
+                },
+                "delete": dict(summary="Tombstone a fact", **_fact_write_contract()),
             },
             "/v1/budget": {
                 "get": {"summary": "Show the run or day budget envelope"},
@@ -2154,12 +2216,20 @@ def _openapi() -> Dict[str, Any]:
                     ],
                 }
             },
-            "/v1/facts/{id}/pin": {"post": {"summary": "Pin a fact"}},
-            "/v1/facts/{id}/unpin": {"post": {"summary": "Unpin a fact"}},
-            "/v1/facts/{id}/archive": {"post": {"summary": "Archive a fact"}},
-            "/v1/facts/{id}/restore": {"post": {"summary": "Restore an archived fact"}},
+            "/v1/facts/{id}/pin": {
+                "post": dict(summary="Pin a fact", **_fact_write_contract())
+            },
+            "/v1/facts/{id}/unpin": {
+                "post": dict(summary="Unpin a fact", **_fact_write_contract())
+            },
+            "/v1/facts/{id}/archive": {
+                "post": dict(summary="Archive a fact", **_fact_write_contract())
+            },
+            "/v1/facts/{id}/restore": {
+                "post": dict(summary="Restore an archived fact", **_fact_write_contract())
+            },
             "/v1/facts/{id}/importance": {
-                "post": {"summary": "Set a fact's importance"}
+                "post": dict(summary="Set a fact's importance", **_fact_write_contract())
             },
             "/v1/conflicts": {
                 "get": {"summary": "List conflict clusters"}
@@ -2322,6 +2392,30 @@ def _document_problem_responses(document: Dict[str, Any]) -> Dict[str, Any]:
 
 def _limit() -> Dict[str, Any]:
     return {"name": "limit", "in": "query", "schema": {"type": "integer", "maximum": 200}}
+
+
+def _if_match() -> Dict[str, Any]:
+    return {
+        "name": "If-Match",
+        "in": "header",
+        "required": True,
+        "description": (
+            "Strong ETag returned by GET /v1/facts/{id}. `*` matches any current "
+            "state; a stale value is refused with 412, a missing one with 428."
+        ),
+        "schema": {"type": "string"},
+    }
+
+
+def _fact_write_contract() -> Dict[str, Any]:
+    """The precondition fragment shared by every mutating fact route."""
+    return {
+        "parameters": [_if_match()],
+        "responses": {
+            "412": {"description": "If-Match did not match the current fact"},
+            "428": {"description": "If-Match was not supplied"},
+        },
+    }
 
 
 def _offset() -> Dict[str, Any]:

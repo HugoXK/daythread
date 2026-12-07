@@ -40,9 +40,9 @@ written.
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
 | GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`); `q` runs hybrid ranking, `q`+`explain=1` returns the `daythread.fact_search.v1` payload |
-| GET/DELETE | `/v1/facts/{id}` | get/tombstone |
+| GET/DELETE | `/v1/facts/{id}` | get (returns `ETag`)/tombstone (`If-Match` required) |
 | GET | `/v1/facts/{id}/score?half_life=N` | deterministic, content-free score breakdown |
-| POST | `/v1/facts/{id}/pin\|unpin\|archive\|restore\|importance` | lifecycle actions |
+| POST | `/v1/facts/{id}/pin\|unpin\|archive\|restore\|importance` | lifecycle actions (`If-Match` required) |
 | GET | `/v1/conflicts` | clusters, diffs, advisory suggestions (`include_sensitive`, `include_resolved`, `subject`, `predicate`) |
 | GET | `/v1/conflicts/{id}` | one cluster (`include_sensitive`) |
 | POST | `/v1/conflicts/{id}/resolve` | confirmed `mode` (`keep` + `fact_id`, `merge` + `value`, or `time_range`), optional `reason`; `time_range` takes no boundaries from the caller (see below) |
@@ -128,14 +128,34 @@ member's open end stays open. The response states what it applied:
 `resolution.order` is the order used and `resolution.boundaries` maps each member to
 `{"from": stored start, "to": end set}`.
 
+## Conditional fact writes
+
+`GET /v1/facts/{id}` returns `ETag: "<sha256>"`, a strong validator over the
+exact fact body. Every mutating fact route (`DELETE /v1/facts/{id}` and
+`POST .../pin|unpin|archive|restore|importance`) requires that value in
+`If-Match`:
+
+- missing header: `428 precondition_required`;
+- a header that does not match the current fact: `412 precondition_failed`, and
+  nothing is written;
+- `If-Match: *` matches any existing fact. Use it deliberately, not to skip a
+  re-read.
+
+A successful write returns the new `ETag`, so a client can chain a pin with an
+importance change without a second GET. The validator covers the whole row,
+including `pinned`, `archived_at` and `deleted_at`: a pin changes the tag even
+though it leaves `updated_at` untouched. Facts are the first resource on this
+contract; cursor pagination and fact `Idempotency-Key` support stay in #106.
+
 ## Errors
 
 ```json
 {"error": "validation_error", "detail": "...", "request_id": "..."}
 ```
 
-`400` validation, `401` auth/signature, `404` not found, `429` rate limit,
-`500` internal (no internal detail), `502` provider/relay failure.
+`400` validation, `401` auth/signature, `404` not found, `412` stale
+precondition, `428` missing precondition, `429` rate limit, `500` internal (no
+internal detail), `502` provider/relay failure.
 
 ## Rate limits and pagination
 
