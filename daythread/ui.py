@@ -275,48 +275,121 @@ def today_view(conn) -> Dict[str, Any]:
 
 
 _CSS = """
-:root{--bg:#0b0f17;--panel:#141a26;--line:#556a90;--text:#eef2f8;--muted:#94a3b8;--accent:#7aa2ff;--ok:#5bd6a2;--bad:#ff7a90}
+:root{--bg:#08090a;--panel:#121316;--panel-2:#17181c;--panel-3:#0c0d0f;--line:#5d6676;--border:#24262c;--border-strong:#33363f;--text:#f4f5f7;--muted:#a8aeb8;--faint:#7f8792;--accent:#9aa4ff;--accent-strong:#7c88ff;--accent-soft:rgba(154,164,255,.12);--ok:#5fe0a0;--warn:#f2c063;--bad:#ff93a6;--radius:12px;--radius-sm:8px}
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text)}
-a{color:var(--accent)}
+html{color-scheme:dark}
+body{margin:0;font:14px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
+a{color:var(--accent);text-underline-offset:2px}
+a:hover{color:var(--accent-strong)}
 .skip{position:absolute;left:-9999px}
 .skip:focus{left:8px;top:8px;background:var(--panel);padding:8px}
-header.top{display:flex;gap:16px;align-items:center;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
-.brand{font-weight:700;letter-spacing:.04em}
-nav a{margin-right:12px;text-decoration:none}
-main{max-width:860px;margin:0 auto;padding:22px 20px 60px}
-h1{font-size:20px;margin:0 0 4px}
-h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:26px 0 8px}
-.health{font-family:ui-monospace,monospace;color:var(--ok)}
-.badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:0 8px;font-size:12px}
-.badge.ok{color:var(--ok);border-color:var(--ok)}
-.badge.bad{color:var(--bad);border-color:var(--bad)}
-form.filters{margin:8px 0 14px}
-select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#0b1220;color:var(--text)}
-summary{cursor:pointer;padding:4px 0}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px}
-.card.warning{border-color:var(--bad);background:#2a151b}
-code{font-family:ui-monospace,monospace;font-size:12px}
+header.top{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:26px;padding:22px 14px;background:var(--panel-3);border-right:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 10px;font-size:15px;font-weight:600;letter-spacing:-.01em;color:var(--text);text-decoration:none}
+.brand svg{flex:none;color:var(--accent)}
+.brand:hover{color:var(--text)}
+header.top nav{display:flex;flex-direction:column;gap:2px;overflow-y:auto}
+header.top nav a{display:flex;align-items:center;min-height:34px;padding:7px 10px;border-radius:var(--radius-sm);color:var(--muted);text-decoration:none;font-size:13px;font-weight:500;letter-spacing:.005em}
+header.top nav a:hover{background:var(--panel-2);color:var(--text)}
+header.top nav a[aria-current=page]{background:var(--accent-soft);color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
+.rail-foot{margin-top:auto;display:flex;align-items:center;gap:8px;padding:10px;font-size:12px;color:var(--faint)}
+.rail-foot .pulse{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(95,224,160,.12)}
+main{min-width:0;max-width:1120px;width:100%;margin:0 auto;padding:34px 40px 80px}
+h1{font-size:28px;line-height:1.2;letter-spacing:-.03em;font-weight:600;margin:0 0 6px}
+h1+p.muted{max-width:72ch;margin:0 0 28px}
+h2{font-size:11px;line-height:1.2;text-transform:uppercase;letter-spacing:.12em;color:var(--faint);font-weight:600;margin:30px 0 10px}
+h3{font-size:15px;line-height:1.35;letter-spacing:-.01em;font-weight:600;margin:2px 0 8px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin:0 0 22px}
+.page-head h1{margin:0 0 4px}
+.page-head p{margin:0}
+.eyebrow{margin:0 0 8px;font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--faint);font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 26px}
+.stat{display:flex;flex-direction:column;gap:5px;padding:14px 16px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);text-decoration:none;transition:border-color .15s,background .15s}
+.stat:hover{border-color:var(--border-strong);background:var(--panel-2);color:var(--text)}
+.stat-label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
+.stat-value{font-size:24px;line-height:1.1;font-weight:600;letter-spacing:-.02em}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
+.col{display:flex;flex-direction:column;gap:18px;min-width:0}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px}
+.panel h2{margin:0 0 12px}
+.panel .card{background:transparent;border:0;border-top:1px solid var(--border);border-radius:0;padding:11px 0 0;margin:0}
+.panel .card:first-child{border-top:0;padding-top:0}
+.panel ul.plain{gap:0}
+.panel li.card{border-top:1px solid var(--border);padding:11px 0}
+.panel li.card:first-child{border-top:0;padding-top:0}
+.headline{font-size:16px;line-height:1.5;font-weight:500;margin:0 0 10px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;margin:0 0 10px}
+.card.warning{border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.06)}
+.card[role=note]{border-left:3px solid var(--accent);color:var(--muted);font-size:12px;line-height:1.6;padding:11px 14px}
+.card[role=note] code{color:var(--text)}
+.health{font-family:inherit;color:var(--ok);font-weight:600}
+.health::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:1px}
+.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;line-height:1.5;letter-spacing:.02em;color:var(--muted);background:var(--panel-3);vertical-align:middle;white-space:nowrap}
+.badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.9}
+.badge.ok{color:var(--ok);border-color:rgba(95,224,160,.35);background:rgba(95,224,160,.08)}
+.badge.warn{color:var(--warn);border-color:rgba(242,192,99,.35);background:rgba(242,192,99,.08)}
+.badge.bad{color:var(--bad);border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.08)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+form.filters{display:flex;align-items:center;gap:10px;margin:14px 0 18px}
+form.filters label{font-size:12px;color:var(--muted)}
+summary{cursor:pointer;padding:6px 0;color:var(--muted);font-size:12px}
+summary:hover{color:var(--text)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cdd2db}
 .muted{color:var(--muted)}
-ul.plain{list-style:none;margin:0;padding:0}
-li.row{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
-li.row.sel{outline:2px solid var(--accent);outline-offset:2px}
-a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,li.row:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-pre.diff{overflow:auto;background:#0a0e16;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px}
-table.variants{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0}
-table.variants th,table.variants td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-form.inline{display:inline-block;margin:4px 8px 0 0}
-input[type=text],input[type=number]{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#0b1220;color:var(--text)}
+.faint{color:var(--faint)}
+ul.plain{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+li.row{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;margin:0;transition:border-color .15s,background .15s}
+li.row:hover{border-color:var(--border-strong);background:var(--panel-2)}
+li.row.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-soft)}
+li.row>p{margin:0 0 6px}
+li.row>p:last-child{margin-bottom:0}
+li.row>h3{margin-top:2px}
+li.row>form{display:flex;gap:8px;margin-top:12px}
+li.muted{color:var(--muted);border:1px dashed var(--border);border-radius:var(--radius);padding:18px;text-align:center;font-size:13px}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+pre.diff{overflow:auto;background:var(--panel-3);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;margin:8px 0;font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c7cdd8;white-space:pre-wrap;overflow-wrap:anywhere}
+table.variants{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0}
+table.variants th,table.variants td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--border);vertical-align:top}
+table.variants th{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
+form.inline{display:inline-flex;gap:6px;align-items:center;margin:4px 8px 0 0}
+select,input[type=text],input[type=number],input[type=search]{font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:var(--panel-3);color:var(--text)}
 input[type=number]{width:5.5em}
-button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:6px 10px;background:#1b2434;color:var(--text);cursor:pointer}
-button[value=approve]{border-color:var(--ok)}
-button[value=reject]{border-color:var(--bad)}
-dialog{border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--text);padding:0;width:min(620px,92vw)}
-dialog input{width:100%;padding:12px 14px;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--text);font:inherit}
+button{font:inherit;font-size:13px;font-weight:600;border:1px solid var(--border-strong);border-radius:var(--radius-sm);padding:7px 12px;background:var(--panel-2);color:var(--text);cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+button:hover{background:var(--panel-3);border-color:var(--faint)}
+button[value=approve]{background:var(--accent);border-color:var(--accent);color:#0a0b10}
+button[value=approve]:hover{background:var(--accent-strong);border-color:var(--accent-strong)}
+button[value=reject]{background:transparent;border-color:rgba(255,147,166,.4);color:var(--bad)}
+button[value=reject]:hover{background:rgba(255,147,166,.08);border-color:var(--bad)}
+.detail-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start}
+.bar{display:inline-block;width:120px;height:6px;background:var(--panel-3);border:1px solid var(--border);border-radius:999px;overflow:hidden;vertical-align:middle;margin:0 8px}
+.bar span{display:block;height:100%;background:var(--accent)}
+.error{max-width:760px;padding:24px;background:var(--panel);border:1px solid rgba(255,147,166,.3);border-radius:var(--radius)}
+.error h1{font-size:22px;color:var(--bad)}
+.error .detail{font-size:15px;color:var(--text)}
+.error .next{color:var(--muted)}
+.error .trace,.error .code{margin-top:18px;color:var(--faint);font-size:12px}
+dialog{border:1px solid var(--border-strong);border-radius:14px;background:var(--panel);color:var(--text);padding:0;width:min(620px,92vw);box-shadow:0 24px 80px rgba(0,0,0,.55)}
+dialog::backdrop{background:rgba(0,0,0,.55)}
+dialog input{width:100%;padding:14px 16px;border:0;border-bottom:1px solid var(--border);background:transparent;color:var(--text);font:inherit}
 dialog ul{list-style:none;margin:0;padding:6px;max-height:50vh;overflow:auto}
-dialog li{padding:8px 10px;border-radius:8px}
-dialog li[aria-selected=true]{background:#1f2b40}
-kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+dialog li{padding:9px 11px;border-radius:var(--radius-sm)}
+dialog li[aria-selected=true]{background:var(--accent-soft);color:var(--text)}
+kbd{border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:5px;padding:0 4px;font-size:11px;font-family:inherit;color:var(--muted)}
+button kbd{color:inherit;border-color:currentColor;opacity:.7}
+@media (max-width:900px){
+ body{display:block}
+ header.top{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 14px;border-right:0;border-bottom:1px solid var(--border);overflow:visible}
+ .brand{padding:0 4px;white-space:nowrap}
+ header.top nav{flex-direction:row;flex-wrap:wrap;gap:4px;overflow:visible}
+ header.top nav a{min-height:32px;padding:6px 9px;white-space:nowrap}
+ header.top nav a[aria-current=page]{box-shadow:inset 0 -2px 0 var(--accent)}
+ .rail-foot{display:none}
+ main{padding:24px 18px 64px}
+ .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .cols,.detail-grid{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:560px){
+ h1{font-size:24px}
+}
 @media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
 """
 
@@ -371,6 +444,36 @@ def _embed_banner(embed_token: Optional[str]) -> str:
     return _EMBED_ON_WARNING if embed_token is not None else _EMBED_OFF_NOTICE
 
 
+_LOGO = (
+    '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" '
+    'aria-hidden="true"><path d="M4 14 14 4" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round"/><circle cx="4" cy="14" r="2.4" '
+    'fill="currentColor"/><circle cx="14" cy="4" r="2.4" fill="currentColor"/>'
+    "</svg>"
+)
+
+_NAV = (
+    ("Today", "/ui"),
+    ("Approvals", "/ui/approvals"),
+    ("Runs", "/ui/runs"),
+    ("Proactivity", "/ui/proactivity"),
+    ("Commitments", "/ui/commitments"),
+    ("Conflicts", "/ui/conflicts"),
+    ("Memory", "/ui/facts"),
+)
+
+
+def _nav_links(active: str) -> str:
+    return "".join(
+        '<a href="{href}"{current}>{label}</a>'.format(
+            href=esc(href),
+            current=' aria-current="page"' if label == active else "",
+            label=esc(label),
+        )
+        for label, href in _NAV
+    )
+
+
 def _shell(
     title: str,
     page_nonce: str,
@@ -382,6 +485,7 @@ def _shell(
     auth_script = ""
     if embed_token is not None:
         auth_script = _AUTH_JS.replace("__TOKEN__", _script_payload(embed_token))
+    active = "Runs" if title.startswith("Run ") else title
     return (
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
@@ -389,13 +493,10 @@ def _shell(
         "<title>{title} · Daythread</title>\n"
         '<style nonce="{nonce}">{css}</style>\n</head>\n<body>\n'
         '<a class="skip" href="#main">Skip to content</a>\n'
-        '<header class="top"><span class="brand">Daythread</span><nav>'
-        '<a href="/ui">Today</a><a href="/ui/approvals">Approvals</a>'
-        '<a href="/ui/runs">Runs</a>'
-        '<a href="/ui/proactivity">Proactivity</a>'
-        '<a href="/ui/commitments">Commitments</a>'
-        '<a href="/ui/conflicts">Conflicts</a><a href="/ui/facts">Memory</a>'
-        "</nav></header>\n"
+        '<header class="top"><a class="brand" href="/ui" aria-label="Daythread home">'
+        "{logo}<span>Daythread</span></a><nav>{nav}</nav>"
+        '<div class="rail-foot"><span class="pulse" aria-hidden="true"></span>'
+        "Local · loopback only</div></header>\n"
         '<main id="main">\n{body}\n</main>\n'
         '<script type="application/json" id="dt-data" nonce="{nonce}">{payload}</script>\n'
         '<script nonce="{nonce}">{script}</script>\n</body>\n</html>\n'
@@ -406,6 +507,8 @@ def _shell(
         body=body,
         payload=_script_payload(payload),
         script=auth_script + script,
+        logo=_LOGO,
+        nav=_nav_links(active),
     )
 
 
@@ -519,42 +622,46 @@ def today_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     view = today_view(conn)
+    report = view["report"]["counts"]
     parts = [
-        _embed_banner(embed_token),
+        '<header class="page-head"><div><p class="eyebrow">Your day</p>'
+        "<h1>Today</h1>"
+        '<p class="muted">{} · health: <span class="health">{}</span></p>'
+        "</div></header>".format(esc(view["date"]), esc(view["health"])),
         _controls_banner(conn),
-        "<h1>Today</h1>",
-        '<p class="muted">{} · health: <span class="health">{}</span></p>'.format(
-            esc(view["date"]), esc(view["health"])
+        _embed_banner(embed_token),
+        '<div class="stats">'
+        '<a class="stat" href="#approvals"><span class="stat-label">Approvals</span>'
+        '<span class="stat-value">{}</span></a>'
+        '<a class="stat" href="#actions"><span class="stat-label">Next actions</span>'
+        '<span class="stat-value">{}</span></a>'
+        '<a class="stat" href="#commitments"><span class="stat-label">Commitments</span>'
+        '<span class="stat-value">{}</span></a>'
+        '<a class="stat" href="/ui/proactivity"><span class="stat-label">Interrupts</span>'
+        '<span class="stat-value">{}</span></a></div>'.format(
+            len(view["approvals"]),
+            len(view["actions"]),
+            len(view["commitments"]),
+            report["interrupts"],
         ),
-        '<h2 id="brief">Brief</h2><div class="card" data-brief><p>{}</p><ul class="plain">{}</ul></div>'.format(
+        '<section class="panel" data-brief aria-labelledby="brief">'
+        '<h2 id="brief">Brief</h2><p class="headline">{}</p>'
+        '<ul class="plain">{}</ul></section>'.format(
             esc(view["headline"]),
             "".join("<li>{}</li>".format(esc(item)) for item in view["items"])
             or '<li class="muted">Nothing scheduled.</li>',
         ),
-        '<h2 id="proactivity">Proactivity this week</h2>'
-        '<div class="card" data-proactivity><p>{} interrupts · {} deferred · {} false positives</p>'
-        '<p><a href="/ui/proactivity">Open the weekly report</a></p></div>'.format(
-            view["report"]["counts"]["interrupts"],
-            view["report"]["counts"]["deferred"]["total"],
-            view["report"]["counts"]["false_positives"],
-        ),
-        '<h2 id="commitments">Commitments</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-commitment>{} · {}</li>'.format(
-                    esc(item["status"]), esc(item["description"])
-                )
-                for item in view["commitments"]
-            )
-            or '<li class="muted">No commitments.</li>'
-        ),
-        '<h2 id="actions">Next actions</h2><ul class="plain">{}</ul>'.format(
+        '<div class="cols"><div class="col">',
+        '<section class="panel" aria-labelledby="actions">'
+        '<h2 id="actions">Next actions</h2><ul class="plain">{}</ul></section>'.format(
             "".join(
                 '<li class="card" data-action>{}</li>'.format(esc(action["label"]))
                 for action in view["actions"]
             )
             or '<li class="muted">No suggested action.</li>'
         ),
-        '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul>'.format(
+        '<section class="panel" aria-labelledby="approvals">'
+        '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul></section>'.format(
             "".join(
                 '<li class="card" data-approval>{} · <a href="/ui/approvals">{}</a></li>'.format(
                     esc(run.get("risk", "risk")),
@@ -568,7 +675,27 @@ def today_page(
             )
             or '<li class="muted">No pending approvals.</li>'
         ),
-        '<h2 id="consent">Standing consent</h2><ul class="plain">{}</ul>'.format(
+        '<section class="panel" aria-labelledby="commitments">'
+        '<h2 id="commitments">Commitments</h2><ul class="plain">{}</ul></section>'.format(
+            "".join(
+                '<li class="card" data-commitment>{} · {}</li>'.format(
+                    esc(item["status"]), esc(item["description"])
+                )
+                for item in view["commitments"]
+            )
+            or '<li class="muted">No commitments.</li>'
+        ),
+        "</div><div class=\"col\">",
+        '<section class="panel" aria-labelledby="proactivity">'
+        '<h2 id="proactivity">Proactivity this week</h2>'
+        '<div class="card" data-proactivity><p>{} interrupts · {} deferred · {} false positives</p>'
+        '<p><a href="/ui/proactivity">Open the weekly report</a></p></div></section>'.format(
+            report["interrupts"],
+            report["deferred"]["total"],
+            report["false_positives"],
+        ),
+        '<section class="panel" aria-labelledby="consent">'
+        '<h2 id="consent">Standing consent</h2><ul class="plain">{}</ul></section>'.format(
             "".join(
                 '<li class="card" data-consent>{} {} · <span class="muted">{}</span>'
                 "</li>".format(
@@ -578,9 +705,11 @@ def today_page(
             )
             or '<li class="muted">No standing consent.</li>'
         ),
-        '<h2 id="connectors">Connectors</h2><p class="muted">{}</p>'.format(
+        '<section class="panel" aria-labelledby="connectors">'
+        '<h2 id="connectors">Connectors</h2><p class="muted">{}</p></section>'.format(
             " · ".join(esc(name) for name in view["connector_names"]) or "No connectors."
         ),
+        "</div></div>",
         '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '
         "to open the command palette.</p>",
         '<dialog id="palette" aria-label="Command palette">'
@@ -767,9 +896,12 @@ def conflicts_page(
         all_selected=selected["all"],
     )
     body = [
-        "<h1>Conflicts</h1>",
-        '<p class="muted" role="status" aria-live="polite" data-conflict-count>'
-        "{} conflicts in view.</p>".format(len(clusters)),
+        (
+            '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
+            "<h1>Conflicts</h1>"
+            '<p class="muted" role="status" aria-live="polite" data-conflict-count>'
+            "{} conflicts in view.</p></div></header>"
+        ).format(len(clusters)),
         '<p class="muted">Same entity and predicate, different values. '
         "Review the diff, then keep, merge, or split by time range."
         + (
@@ -867,10 +999,11 @@ def facts_page(conn, csrf: str, page_nonce: str) -> str:
             )
         )
     body = [
-        "<h1>Memory</h1>",
+        '<header class="page-head"><div><p class="eyebrow">Knowledge</p>'
+        "<h1>Memory</h1>"
         '<p class="muted">Pin facts that must not decay, archive them without '
         "deleting, or tune importance. Archived facts stay searchable with "
-        "<code>dt fact list --include-archived</code>.</p>",
+        "<code>dt fact list --include-archived</code>.</p></div></header>",
         '<ul class="plain">',
         "".join(rows) or '<li class="muted">No facts yet.</li>',
         "</ul>",
@@ -933,8 +1066,10 @@ def proactivity_page(
     ) or '<li class="muted">No muted topics.</li>'
     body = [
         _embed_banner(embed_token),
-        "<h1>Proactivity</h1>",
-        '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'.format(
+        '<header class="page-head"><div><p class="eyebrow">Transparency</p>'
+        "<h1>Proactivity</h1>"
+        '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'
+        "</div></header>".format(
             esc(report["week_start"]),
             esc(report["week_end"]),
             esc(report["timezone"]),
@@ -955,7 +1090,7 @@ def proactivity_page(
     ]
     if report.get("incomplete"):
         body.insert(
-            3,
+            2,
             '<p class="card warning">Incomplete: {}</p>'.format(
                 esc(report.get("incomplete_reason", "unknown"))
             ),
@@ -984,9 +1119,11 @@ def commitments_page(
         )
     body = [
         _embed_banner(embed_token),
-        "<h1>Commitments</h1>",
+        '<header class="page-head"><div><p class="eyebrow">Commitments</p>'
+        "<h1>Commitments</h1>"
         '<p class="muted">Proposals stay untracked until you confirm them. '
-        "Due reminders become candidates, never sends.</p>",
+        "Due reminders become candidates, never sends.</p></div></header>",
+        '<h2 id="tracked">Tracked commitments</h2>',
         '<ul class="plain" data-commitments>{}</ul>'.format(
             "".join(rows) or '<li class="muted">No commitments.</li>'
         ),
@@ -1072,11 +1209,14 @@ def approvals_page(
             ),
         )
     body = [
-        _embed_banner(embed_token),
-        "<h1>Approvals</h1>",
-        decision,
+        '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
+        "<h1>Approvals</h1>"
         '<p class="muted">Move with <kbd>j</kbd>/<kbd>k</kbd>, approve with <kbd>a</kbd>, '
-        "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>",
+        "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>"
+        "</div></header>",
+        _embed_banner(embed_token),
+        decision,
+        '<h2 id="queue">Awaiting review</h2>',
         '<ul class="plain">',
         "".join(rows) or '<li class="muted">No pending approvals.</li>',
         "</ul>",
@@ -1108,6 +1248,8 @@ _RUN_STATE_CHOICES = (
 def _state_class(state: str) -> str:
     if state in ("completed", "undone"):
         return "ok"
+    if state in ("pending_approval", "running", "queued"):
+        return "warn"
     if state in ("failed", "undo_failed", "denied", "rejected", "cancelled"):
         return "bad"
     return ""
@@ -1247,9 +1389,12 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
                 count=counts.get(choice, 0),
             )
         )
-    summary = " · ".join(
-        "{} {}".format(esc(name), count) for name, count in sorted(counts.items())
-    ) or "no runs yet"
+    summary = "".join(
+        '<span class="badge {cls}">{name} <b>{count}</b></span>'.format(
+            cls=esc(_state_class(name)), name=esc(name), count=count
+        )
+        for name, count in sorted(counts.items())
+    ) or '<span class="badge">no runs yet</span>'
     window = len(history)
     if state:
         window_note = (
@@ -1265,11 +1410,13 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
             " (newest 200)" if total > window else "",
         )
     body = [
-        "<h1>Runs</h1>",
+        '<header class="page-head"><div><p class="eyebrow">Observability</p>'
+        "<h1>Runs</h1>"
         '<p class="muted">Every action the agent took, newest first. '
         "Open a run to inspect its steps, hashes, and ledger plus anchor "
-        "verification.</p>",
-        '<p class="muted" data-run-summary>{}</p>'.format(summary),
+        "verification.</p>"
+        "</div></header>",
+        '<div class="chips" data-run-summary>{}</div>'.format(summary),
         '<p class="muted" data-run-window>{}</p>'.format(window_note),
         '<form class="filters" method="get" action="/ui/runs">'
         '<label class="muted" for="run-state">State</label> '
@@ -1329,6 +1476,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         )
     meta = (
         '<div class="card" data-run-meta>'
+        '<p class="eyebrow">Overview</p>'
         '<p><span class="badge {cls}">{state}</span> · {risk} · {taint}</p>'
         "<p><strong>{intent}</strong></p>"
         '{error}'
@@ -1388,6 +1536,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         )
     ledger_card = (
         '<div class="card" data-ledger-status="{status}">'
+        '<p class="eyebrow">Ledger</p>'
         '<p><span class="badge {cls}">{label}</span> · {steps} step(s)</p>'
         "{checkpoint}{findings}{first_bad}"
         '<p class="muted">The chain is recomputed from every step hash and '
@@ -1406,11 +1555,19 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         errors='<ul class="plain">' + errors + "</ul>" if errors else "",
     )
     body = [
-        '<p class="muted"><a href="/ui/runs">← All runs</a></p>',
-        "<h1>Run {}</h1>".format(esc(_short_hash(run_id))),
+        '<p class="eyebrow"><a href="/ui/runs">← All runs</a></p>',
+        '<header class="page-head"><div><h1>Run {}</h1>'
+        '<p class="muted">{state} · <code>{tool}</code> · {created}</p></div>'
+        "</header>".format(
+            esc(_short_hash(run_id)),
+            state=esc(run_state),
+            tool=esc(run.get("tool") or ""),
+            created=esc(run.get("created_at") or ""),
+        ),
+        '<div class="detail-grid">',
         meta,
-        '<h2 id="ledger">Ledger</h2>',
         ledger_card,
+        "</div>",
         '<h2 id="steps">Steps</h2>',
         '<ul class="plain" data-steps>',
         "".join(step_rows) or '<li class="muted">No steps recorded.</li>',
