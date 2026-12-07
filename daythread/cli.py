@@ -25,6 +25,7 @@ from . import (
     brief,
     budgets,
     compliance,
+    connector_governor,
     connector_schema,
     connectors,
     consent,
@@ -821,6 +822,32 @@ def build_parser() -> argparse.ArgumentParser:
     # global `dt --json connector validate ...` form working: an absent
     # subcommand flag must not overwrite the value the global one set.
     connector_validate.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_limits = connector_sub.add_parser(
+        "limits", help="show the quota seeded for a connector's actions"
+    )
+    connector_limits.add_argument("id", nargs="?", default=None)
+    connector_limits.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_governor_parser = connector_sub.add_parser(
+        "governor", help="explain the rate governor's decision for one connector action"
+    )
+    connector_governor_parser.add_argument("id")
+    connector_governor_parser.add_argument("action")
+    connector_governor_parser.add_argument(
+        "--lane",
+        choices=connector_governor.LANES,
+        default=connector_governor.BACKGROUND,
+        help="interactive calls may use the burst lane; background calls may not",
+    )
+    connector_governor_parser.add_argument(
+        "--explain", action="store_true", help="print the decision without spending a slot"
+    )
+    connector_governor_parser.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
@@ -3006,6 +3033,55 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             for item in items:
                 print("{}  {:<10} {}".format(item["external_id"], item["kind"], item["payload"]))
+    elif args.connector_cmd == "limits":
+        items = connector_governor.list_limits(conn, args.id)
+        if args.as_json:
+            _print_json(items)
+        else:
+            for item in items:
+                suffix = (
+                    "  retry_after={}".format(item["retry_after"])
+                    if item["retry_after"]
+                    else ""
+                )
+                print(
+                    "{:<18} {:<18} rpm={:<6} daily={:<7} burst={:<4}{}".format(
+                        item["connector"],
+                        item["action"],
+                        item["rpm"],
+                        item["daily"],
+                        item["burst"],
+                        suffix,
+                    )
+                )
+    elif args.connector_cmd == "governor":
+        if args.explain:
+            document = connector_governor.explain(
+                conn, args.id, args.action, lane=args.lane
+            )
+            document["spent"] = False
+        else:
+            decision = connector_governor.ConnectorGovernor(conn).require(
+                args.id, args.action, lane=args.lane
+            )
+            document = decision.as_dict()
+            document["spent"] = True
+        if args.as_json:
+            _print_json(document)
+        else:
+            print(
+                "{} {}/{} lane={} {}/{} this minute, {}/{} today ({})".format(
+                    "allowed" if document["allowed"] else "denied",
+                    document["connector"],
+                    document["action"],
+                    document["lane"],
+                    document["minute_count"],
+                    document["rpm"],
+                    document["daily_count"],
+                    document["daily"],
+                    document["hint"] if "hint" in document else document["reason"],
+                )
+            )
 
 
 def _skill(args: argparse.Namespace, conn, home: Path) -> None:

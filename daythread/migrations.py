@@ -2205,6 +2205,41 @@ def _migrate_v36(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v37(conn: sqlite3.Connection) -> None:
+    # #88: per-connector, per-action rate governance.  ``connector_limits`` is
+    # the effective quota (seeded from a manifest, changeable only by an
+    # operator) and ``connector_usage`` the counters, keyed by a clock-derived
+    # window string: ``m:<UTC minute>`` for the per-minute bucket, ``d:<UTC
+    # day>`` for the daily budget and ``a:<window>:<reason>:<action>`` for the
+    # one-audit-row-per-window denial marker.  No backfill: an empty table means
+    # "no quota consumed", which is the truth on upgrade; the first governed
+    # call seeds the row.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS connector_limits (
+            connector   TEXT NOT NULL,
+            action      TEXT NOT NULL,
+            rpm         INTEGER NOT NULL,
+            daily       INTEGER NOT NULL,
+            burst       INTEGER NOT NULL,
+            retry_after TEXT NOT NULL DEFAULT '',
+            updated_at  TEXT NOT NULL,
+            PRIMARY KEY (connector, action)
+        );
+        CREATE TABLE IF NOT EXISTS connector_usage (
+            connector    TEXT NOT NULL,
+            action       TEXT NOT NULL,
+            window_start TEXT NOT NULL,
+            count        INTEGER NOT NULL,
+            PRIMARY KEY (connector, action, window_start)
+        );
+        CREATE INDEX IF NOT EXISTS idx_connector_usage_window
+            ON connector_usage(window_start);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2268,6 +2303,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
     ),
     Migration(35, "webhook dead-letter queue and renewal state", _migrate_v35),
     Migration(36, "per-second control counters", _migrate_v36),
+    # v37 creates two tables and backfills nothing, but the schema-version bump
+    # makes the store unreadable to a v36 binary (MigrationDriftError), so a
+    # revert is only safe on a restored copy (#88).
+    Migration(
+        37,
+        "connector quotas and usage windows",
+        _migrate_v37,
+        destructive=True,
+    ),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

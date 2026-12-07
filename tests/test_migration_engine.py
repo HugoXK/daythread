@@ -59,8 +59,8 @@ class RegistryTest(unittest.TestCase):
         # adds the saga compensation state and index; v33 adds the per-entity
         # taint sources; v34 adds the local embedding store; v35 adds the webhook
         # dead-letter queue and renewal state; v36 adds the per-second control
-        # counters.
-        self.assertEqual(migrations.LATEST_VERSION, 36)
+        # counters; v37 adds the connector quotas and usage windows.
+        self.assertEqual(migrations.LATEST_VERSION, 37)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:
