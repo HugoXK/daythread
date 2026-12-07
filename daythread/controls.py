@@ -64,6 +64,10 @@ AUTO_FREEZE_SCOPE = "external"
 # functions below so ``auto_freeze_status``/``/metrics`` read one fixed map.
 AUTH_FAILED_ACTION = "ops.auth_failed"
 LEDGER_TAMPER_ACTION = "ops.ledger_tamper"
+# The deduped audit row above is one row per (surface, second), so it cannot
+# count a credential spray.  ``control_counters`` carries the attempt total per
+# second instead; the auth trigger reads this key (#407 finding 1).
+AUTH_FAILURE_COUNTER = "auth_failure.attempts"
 # The operator-facing name and the audit action each wired trigger counts.  Both
 # maps are fixed by code, never by settings or rows: a metric label or a banner
 # line must not be able to grow a new value from stored data (#406).
@@ -421,6 +425,97 @@ def recent_event_count(
     return int(row[0])
 
 
+def _counter_second(now: Optional[str]) -> str:
+    """The whole second a counter bucket and the deduped row share (no offset)."""
+    return (now or _now())[:19]
+
+
+def _counter_cutoff(window_seconds: int, now: Optional[str]) -> str:
+    reference = _counter_second(now)
+    return (
+        datetime.fromisoformat(reference) - timedelta(seconds=int(window_seconds))
+    ).isoformat()
+
+
+def record_counter(
+    conn: sqlite3.Connection,
+    name: str,
+    now: Optional[str] = None,
+    amount: int = 1,
+) -> int:
+    """Add ``amount`` to the durable per-second counter ``name``.
+
+    The row is ``(name, bucket, value)`` and the upsert is atomic, so a burst
+    of rejected credentials in one second is one row with the full total.  The
+    caller owns the transaction: the counter and the deduped audit row commit
+    together, and a fault rolls both back.
+    """
+    bucket = _counter_second(now)
+    conn.execute(
+        "INSERT INTO control_counters(name, bucket, value) VALUES(?, ?, ?) "
+        "ON CONFLICT(name, bucket) DO UPDATE SET value = value + excluded.value",
+        (name, bucket, int(amount)),
+    )
+    row = conn.execute(
+        "SELECT value FROM control_counters WHERE name = ? AND bucket = ?",
+        (name, bucket),
+    ).fetchone()
+    return int(row[0])
+
+
+def prune_counter(
+    conn: sqlite3.Connection,
+    name: str,
+    window_seconds: int,
+    now: Optional[str] = None,
+) -> None:
+    """Drop buckets that can no longer contribute to the window.
+
+    Bounds the table to one row per second inside the window instead of one row
+    per second forever.  The caller owns the transaction.
+    """
+    conn.execute(
+        "DELETE FROM control_counters WHERE name = ? AND bucket < ?",
+        (name, _counter_cutoff(window_seconds, now)),
+    )
+
+
+def recent_counter_total(
+    conn: sqlite3.Connection,
+    name: str,
+    window_seconds: int,
+    now: Optional[str] = None,
+) -> int:
+    """The durable attempt total for ``name`` inside ``window_seconds``."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(value), 0) FROM control_counters "
+        "WHERE name = ? AND bucket >= ?",
+        (name, _counter_cutoff(window_seconds, now)),
+    ).fetchone()
+    return int(row[0])
+
+
+def auto_freeze_observed(
+    conn: sqlite3.Connection,
+    trigger: str,
+    window_seconds: int,
+    now: Optional[str] = None,
+) -> int:
+    """What a trigger counts in the window.
+
+    The auth trigger counts rejected credentials, not deduped rows: the audit
+    row is one per second for the chain, while the counter sees every attempt.
+    ``max`` keeps counts written before the counter existed visible.  The other
+    triggers still count their audit rows.
+    """
+    rows = recent_event_count(
+        conn, AUTO_FREEZE_TRIGGER_ACTIONS[trigger], window_seconds, now=now
+    )
+    if trigger != "auth_failure":
+        return rows
+    return max(rows, recent_counter_total(conn, AUTH_FAILURE_COUNTER, window_seconds, now=now))
+
+
 def auto_freeze_trigger(reason: Optional[str]) -> Optional[str]:
     """The trigger named by an auto-freeze reason, or ``None`` for prose."""
     if not isinstance(reason, str) or not reason.startswith(AUTO_FREEZE_REASON_PREFIX):
@@ -548,28 +643,52 @@ def record_auth_failure(
     or secret is never part of the row.  Rejections inside the same second on
     the same surface collapse into the row already written for that second: the
     audit chain is append-only, so a credential spray must not append one row
-    per attempt, while each distinct second still moves the count.
+    per attempt.  The durable ``control_counters`` row for that second carries
+    the attempt total instead, and the auth trigger reads it, so a burst of
+    *credentials* (not a burst of seconds) reaches the threshold (#407).
 
     A freeze-state fault is not swallowed: it propagates so the caller refuses
     the operation instead of pretending the counter was fed (#407 AC8).
     """
-    moment = (now or _now())[:19]
-    existing = conn.execute(
-        "SELECT 1 FROM audit WHERE action = ? AND target = ? "
-        "AND substr(ts, 1, 19) = ? LIMIT 1",
-        (AUTH_FAILED_ACTION, target, moment),
-    ).fetchone()
-    if existing is None:
-        obs.audit(
-            conn,
-            AUTH_FAILED_ACTION,
-            actor="system",
-            target=target,
-            detail={"reason": reason},
-            ts=moment,
-        )
+    moment = _counter_second(now)
     settings = auto_freeze_settings(conn, "auth_failure")
-    observed = recent_event_count(conn, AUTH_FAILED_ACTION, settings["window_seconds"])
+    # One unit: the attempt counter and the deduped chain row commit together.
+    # A burst increments the counter every time while the audit row stays one
+    # per (surface, second), so the freeze sees attempts and the chain stays
+    # append-only.  A savepoint keeps any transaction the caller already opened.
+    conn.execute("SAVEPOINT record_auth_failure")
+    try:
+        record_counter(conn, AUTH_FAILURE_COUNTER, now=moment)
+        existing = conn.execute(
+            "SELECT 1 FROM audit WHERE action = ? AND target = ? "
+            "AND substr(ts, 1, 19) = ? LIMIT 1",
+            (AUTH_FAILED_ACTION, target, moment),
+        ).fetchone()
+        if existing is None:
+            obs.audit(
+                conn,
+                AUTH_FAILED_ACTION,
+                actor="system",
+                target=target,
+                detail={
+                    "reason": reason,
+                    "counter": AUTH_FAILURE_COUNTER,
+                    "bucket": moment,
+                },
+                ts=moment,
+                commit=False,
+            )
+        prune_counter(
+            conn, AUTH_FAILURE_COUNTER, settings["window_seconds"], now=moment
+        )
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT record_auth_failure")
+        conn.execute("RELEASE SAVEPOINT record_auth_failure")
+        raise
+    conn.execute("RELEASE SAVEPOINT record_auth_failure")
+    observed = auto_freeze_observed(
+        conn, "auth_failure", settings["window_seconds"], now=moment
+    )
     return maybe_auto_freeze(conn, "auth_failure", observed)
 
 
@@ -584,8 +703,18 @@ def record_ledger_tamper(
     Deduped per ``(run_id, first_bad_seq)``: verifying the same damaged run
     again is the same detection, not a second one, so it adds no row and no
     count.  A tamper at a different step is a new detection.
+
+    A caller that hands over a ``first_bad`` without a numeric ``seq`` gets a
+    ``ValidationError`` naming the value: the alternative is a ``TypeError``
+    escaping a verification path without saying which row was wrong.
     """
-    seq = int(first_bad["seq"])
+    raw_seq = first_bad.get("seq") if isinstance(first_bad, dict) else None
+    try:
+        seq = int(raw_seq)
+    except (TypeError, ValueError):
+        raise ValidationError(
+            "ledger tamper detail has no numeric seq: {!r}".format(raw_seq)
+        )
     target = "run:{}".format(run_id)
     recorded = False
     for row in conn.execute(
@@ -703,10 +832,8 @@ def auto_freeze_status(conn: sqlite3.Connection) -> Dict[str, Any]:
                     "trigger": trigger,
                     "threshold": settings["threshold"],
                     "window_seconds": settings["window_seconds"],
-                    "observed": recent_event_count(
-                        conn,
-                        AUTO_FREEZE_TRIGGER_ACTIONS[trigger],
-                        settings["window_seconds"],
+                    "observed": auto_freeze_observed(
+                        conn, trigger, settings["window_seconds"]
                     ),
                 }
             )

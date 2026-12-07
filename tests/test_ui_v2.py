@@ -664,6 +664,19 @@ class RunsLedger(UiV2Test):
         self.assertIn("data-first-bad", body)
         self.assertIn("ledger tampered", body)
 
+    def test_tamper_with_an_unreadable_freeze_store_renders_not_500(self):
+        run = self.completed_note()
+        self.conn.execute(
+            "UPDATE run_steps SET hash = ? WHERE run_id = ? AND seq = 0",
+            ("0" * 64, run["id"]),
+        )
+        self.conn.execute("ALTER TABLE freezes RENAME TO freezes_gone")
+        self.conn.commit()
+        status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="tampered"', body)
+        self.assertIn("auto-freeze state is unreadable", body)
+
     def test_unknown_run_and_read_only_route_fail_closed(self):
         self.assertEqual(self.get("/ui/runs/" + "0" * 32)[0], 404)
         self.assertEqual(self.get("/ui/runs/not-a-run")[0], 404)

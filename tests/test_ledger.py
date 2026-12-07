@@ -279,7 +279,7 @@ class CheckpointTest(unittest.TestCase):
         )
 
     def test_migration_v19_creates_the_table(self):
-        self.assertEqual(LATEST_VERSION, 34)
+        self.assertEqual(LATEST_VERSION, 35)
         row = self.conn.execute(
             "SELECT version FROM schema_migrations WHERE version = 19"
         ).fetchone()
@@ -1137,12 +1137,21 @@ class LedgerTamperAuditTest(unittest.TestCase):
         )
         self.assertEqual(len(self._rows()), 2)
 
-    def test_an_unreadable_freeze_store_is_not_swallowed(self):
-        from daythread import controls
+    def test_an_unreadable_freeze_store_refuses_the_verdict(self):
+        """The detection is durable, but verification refuses a clean answer.
 
+        ``#407`` propagates a freeze-state fault instead of pretending the
+        counter was fed.  Callers of the verification surface already handle
+        ``LedgerProofError`` (the CLI and the trust page), so the fault is
+        translated to that documented refusal rather than escaping as a bare
+        ``RuntimeError``.
+        """
         self.conn.execute("ALTER TABLE freezes RENAME TO freezes_gone")
         self.conn.commit()
         self._tamper(2)
-        with self.assertRaises(controls.ControlStateUnavailable):
+        with self.assertRaises(LedgerProofError) as caught:
             verify_run_detailed(self.conn, self.run["id"])
+        self.assertIn("auto-freeze state is unreadable", str(caught.exception))
+        # The tamper row was written before the freeze read faulted.
+        self.assertEqual(len(self._rows()), 1)
 

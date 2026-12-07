@@ -199,10 +199,12 @@ class FreezeTest(ControlsCase):
         self.assertEqual(code, 0)
         self.assertIn("cleared external", out)
 
-    def test_a_missing_freezes_table_on_a_v34_store_refuses(self):
+    def test_a_missing_freezes_table_on_a_current_store_refuses(self):
         from daythread import migrations
 
-        self.assertEqual(migrations.current_version(self.conn), 34)
+        self.assertEqual(
+            migrations.current_version(self.conn), migrations.LATEST_VERSION
+        )
         self.conn.execute("DROP TABLE freezes")
         with self.assertRaises(PolicyDeniedError) as caught:
             controls.refuse_if_frozen(self.conn, "external", "message.send")
@@ -868,6 +870,65 @@ class AutoFreezeTriggerRecordTest(ControlsCase):
             for item in controls.auto_freeze_status(self.conn)["armed"]
         }
         self.assertEqual(armed["auth_failure"], 3)
+
+    def test_a_burst_in_one_second_reaches_the_threshold(self):
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("controls.auto_freeze.auth_failure.threshold", "25"),
+        )
+        self.conn.commit()
+        moment = self._stamp(0)
+        for _ in range(25):
+            controls.record_auth_failure(
+                self.conn, "api", "unauthorized", now=moment
+            )
+        # The chain keeps one row per (surface, second) ...
+        rows = self._auth_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("unauthorized", rows[0]["detail"])
+        # ... while the durable counter records every attempt, including the
+        # ones the row deduped, so the trigger can see the burst.
+        self.assertEqual(
+            controls.recent_counter_total(
+                self.conn,
+                controls.AUTH_FAILURE_COUNTER,
+                300,
+                now=moment,
+            ),
+            25,
+        )
+        freezes = controls.active_freezes(self.conn)
+        self.assertEqual(len(freezes), 1)
+        self.assertEqual(
+            controls.auto_freeze_trigger(freezes[0]["reason"]), "auth_failure"
+        )
+        detail = json.loads(
+            self.conn.execute(
+                "SELECT detail FROM audit WHERE action = 'ops.auto_freeze'"
+            ).fetchone()["detail"]
+        )
+        self.assertEqual(detail["observed"], 25)
+        armed = {
+            item["trigger"]: item["observed"]
+            for item in controls.auto_freeze_status(self.conn)["armed"]
+        }
+        self.assertEqual(armed["auth_failure"], 25)
+
+    def test_a_tamper_detail_without_a_numeric_seq_is_refused(self):
+        for bad in (None, "not-a-number", {}):
+            with self.assertRaises(ValidationError) as caught:
+                controls.record_ledger_tamper(
+                    self.conn, "run:demo", {"seq": bad, "kind": "hash"}
+                )
+            self.assertIn("numeric seq", str(caught.exception))
+            self.assertIn(repr(bad), str(caught.exception))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'ops.ledger_tamper'"
+            ).fetchone()[0],
+            0,
+        )
 
     def test_five_auth_failures_freeze_external_once(self):
         for offset in range(5):

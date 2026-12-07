@@ -1305,8 +1305,18 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
     # findings and credential-named keys are masked in args, intent, plan and
     # every step payload. The verifier still reads the raw ledger rows.
     run = runtime.display_run(runtime.get_run(conn, run_id))
-    verification = ledger.verify_run_detailed(conn, run_id)
     steps = run.get("steps") or []
+    try:
+        verification = ledger.verify_run_detailed(conn, run_id)
+    except ledger.LedgerProofError as exc:
+        # A tamper whose freeze state is unreadable refuses the verdict; the
+        # trust page must render that refusal as tampered, not answer 500.
+        verification = {
+            "ok": False,
+            "errors": [str(exc)],
+            "first_bad": None,
+            "steps": len(steps),
+        }
     ledger_status, ledger_class, ledger_label, checkpoint = _ledger_status(
         conn, home, run_id, steps, verification
     )

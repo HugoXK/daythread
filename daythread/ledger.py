@@ -1005,10 +1005,17 @@ def verify_run_detailed(
         # #407: this is the single detection point, so every caller (CLI verify,
         # undo, compensate, connector undo, receipt) leaves one durable row and
         # feeds the auto-freeze counter.  The row is deduped per run and first
-        # bad step; a freeze-state fault propagates to the caller on purpose.
+        # bad step.  A freeze-state fault still refuses the verdict, but as the
+        # documented proof error callers already handle, not a bare RuntimeError.
         from . import controls
 
-        controls.record_ledger_tamper(conn, run_id, first_bad)
+        try:
+            controls.record_ledger_tamper(conn, run_id, first_bad)
+        except controls.ControlStateUnavailable as exc:
+            raise LedgerProofError(
+                "tamper detected at step {} but the auto-freeze state is "
+                "unreadable: {}".format(first_bad["seq"], exc)
+            ) from exc
     return {
         "ok": not errors,
         "errors": errors,

@@ -966,14 +966,16 @@ once; the cleared row is kept for the audit record.
 three triggers crosses its documented threshold.
 
 - `breaker_storm` counts the durable `breaker.opened` audit rows over a window.
-- `auth_failure` counts the `ops.auth_failed` rows written when a credential
-  check is rejected: a wrong bearer token on any `/v1/*` route (target `api`,
-  reason `unauthorized`) or a delivery whose signature does not verify (target
-  `webhook:<source>`, reason `invalid_signature`). The row never carries the
-  presented token or secret. Rejections inside the same second on the same
-  surface collapse into the row already written for that second, so a credential
-  spray cannot grow the append-only audit chain one row per attempt, while each
-  distinct second still moves the count.
+- `auth_failure` counts rejected credentials: a wrong bearer token on any
+  `/v1/*` route (target `api`, reason `unauthorized`) or a delivery whose
+  signature does not verify (target `webhook:<source>`, reason
+  `invalid_signature`). The row never carries the presented token or secret.
+  Rejections inside the same second on the same surface collapse into the row
+  already written for that second, so a credential spray cannot grow the
+  append-only audit chain one row per attempt. A durable per-second
+  `control_counters` row records every attempt in the same transaction, and the
+  trigger sums that counter over the window, so a burst of many rejected
+  credentials in one second still reaches the threshold.
 - `ledger_tamper` counts `ops.ledger_tamper` rows, written the first time
   `verify_run_detailed()` localizes a step whose body no longer matches its
   stored `hash` (target `run:<id>`, detail `first_bad_seq`, `expected`,
