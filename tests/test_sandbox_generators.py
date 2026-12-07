@@ -5,6 +5,7 @@ no Mac, no Docker daemon, and no test that skips on the platform that runs it.
 """
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -253,6 +254,80 @@ class GeneratorTest(unittest.TestCase):
             sandbox.seatbelt_profile(
                 SandboxProfile(fs_write=()), self.home, self.step, run_db=run_db)
         self.assertIn("symlink", str(caught.exception))
+
+    def test_seatbelt_refuses_a_hardlinked_run_database(self):
+        """#430: a hardlink at the ``--db`` name must be refused, not granted.
+
+        A hardlink has no symlink bit to check: ``os.link`` makes
+        ``$HOME/daythread.db`` another name for ``$HOME/.ssh/authorized_keys``
+        on the same inode, so resolving and then granting it by literal hands
+        the profile a write grant on a file it never declared.  ``st_nlink``
+        is the only thing that shows it.
+        """
+        secrets = self.home / ".ssh"
+        secrets.mkdir()
+        target = secrets / "authorized_keys"
+        target.write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        os.link(str(target), str(self.home / "daythread.db"))
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step,
+                run_db=self.home / "daythread.db")
+        message = str(caught.exception)
+        self.assertIn("run database", message)
+        self.assertIn("hardlink", message)
+
+    def test_seatbelt_refuses_a_hardlinked_wal_sibling(self):
+        """#430: the ``-wal`` name gets the same hardlink check as ``--db``.
+
+        The loop, not the single database check, is what has to hold: a
+        sibling hardlinked onto a file outside the home resolves to its own
+        in-home name, so only ``st_nlink`` shows the inode that would be
+        granted.
+        """
+        run_db = self.home / "daythread.db"
+        run_db.write_text("", encoding="utf-8")
+        outside = Path(tempfile.mkdtemp(prefix="daythread-hardlink-"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        target = outside / "authorized_keys"
+        target.write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        os.link(str(target), str(run_db) + "-wal")
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step, run_db=run_db)
+        message = str(caught.exception)
+        self.assertIn("run database", message)
+        self.assertIn("hardlink", message)
+
+    def test_seatbelt_refuses_a_hardlinked_shm_sibling(self):
+        """#430: the ``-shm`` name is checked in the same loop as ``-wal``."""
+        run_db = self.home / "daythread.db"
+        run_db.write_text("", encoding="utf-8")
+        outside = Path(tempfile.mkdtemp(prefix="daythread-hardlink-"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        target = outside / "authorized_keys"
+        target.write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        os.link(str(target), str(run_db) + "-shm")
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step, run_db=run_db)
+        message = str(caught.exception)
+        self.assertIn("run database", message)
+        self.assertIn("hardlink", message)
+
+    def test_seatbelt_grants_an_ordinary_run_database(self):
+        """Control: a single-link database still yields all three literals."""
+        run_db = self.home / "daythread.db"
+        run_db.write_text("", encoding="utf-8")
+        policy = sandbox.seatbelt_profile(
+            SandboxProfile(fs_write=()), self.home, self.step, run_db=run_db)
+        literals = self._literals(self._block(policy, "(allow file-write*"))
+        for path in [run_db] + [
+            Path(str(run_db) + suffix) for suffix in ("-wal", "-shm")
+        ]:
+            self.assertIn(str(path), literals)
 
     def test_seatbelt_refuses_a_run_database_outside_the_run_home(self):
         """A real file outside the home is refused for the same reason."""
