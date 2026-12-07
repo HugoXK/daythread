@@ -117,5 +117,35 @@ class BenchTest(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+class SuiteSpanTest(unittest.TestCase):
+    """#421 review B3: suite percentiles use the child span, not process start."""
+
+    def test_suite_samples_use_the_child_scenario_span(self):
+        data = [
+            {"name": "one", "suite": "memory"},
+            {"name": "two", "suite": "memory"},
+            {"name": "legacy", "suite": "memory"},
+        ]
+        records = [
+            {"name": "one", "pass": True, "ms": 1000.0, "scenario_ms": 100.0,
+             "timeout_ms": 5000, "timeout_clamped": False},
+            {"name": "two", "pass": True, "ms": 900.0, "scenario_ms": 90.0,
+             "timeout_ms": 5000, "timeout_clamped": False},
+            # A child that reports no scenario clock still yields a sample,
+            # from the whole-child wall, instead of a zero.
+            {"name": "legacy", "pass": True, "ms": 200.0, "scenario_ms": None,
+             "timeout_ms": 5000, "timeout_clamped": False},
+        ]
+        with mock.patch("daythread.bench.load_scenarios", return_value=data), \
+                mock.patch("daythread.bench.run_scenario", side_effect=records):
+            summary = bench.run_bench("memory", repeat=1)
+        self.assertEqual(
+            [item["durations_ms"] for item in summary["scenarios"]],
+            [[100.0], [90.0], [200.0]],
+        )
+        self.assertEqual(summary["suite_metrics"]["p50_ms"], 100.0)
+        self.assertEqual(summary["suite_metrics"]["p99_ms"], 200.0)
+
+
 if __name__ == "__main__":
     unittest.main()

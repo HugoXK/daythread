@@ -16,6 +16,12 @@ done
 fixture lives under `bench/scenarios/<suite>/`, and every suite has its own baseline so a
 regression names the area that moved.
 
+Suite samples are timed on the child's scenario span (`scenario_ms`), not on the
+whole-child wall: the baseline files were recorded on that window, and adding
+interpreter start plus imports to every sample would report a regression on an
+unchanged tree. The profile's `wall_ms` stays the whole-child clock; a child that
+reports no scenario clock falls back to its wall so a sample is never zero.
+
 ## What the job decides
 
 - **SLO breach blocks on every host** — `error_rate > 0`, or `p95_ms` above the baseline's
