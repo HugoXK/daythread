@@ -360,6 +360,7 @@ header.top nav .nav-label:first-child{padding-top:0}
 .run-title:hover{color:var(--accent)}
 .run-sub{display:flex;flex-wrap:wrap;gap:7px;align-items:center;color:var(--faint);font-size:12px}
 .run-sub .sep{opacity:.45}
+.run-id::before{content:"·";margin-right:7px;opacity:.45}
 .run-risk{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint)}
 .run-go{color:var(--faint);text-align:right;transition:transform .15s,color .15s}
 .run-row:hover .run-go{color:var(--accent);transform:translateX(2px)}
@@ -428,6 +429,7 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
  .run-main{grid-column:1/-1;grid-row:2}
  .run-risk{grid-row:1;grid-column:2;justify-self:end}
  .run-go{display:none}
+ .run-id::before{content:"";margin:0}
  .brief .brief-item{flex-wrap:wrap}
  .brief time{min-width:0}
 }
@@ -1445,7 +1447,7 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
             '<div class="run-main">'
             '<a class="run-title" href="/ui/runs/{id}">{intent}</a>'
             '<span class="run-sub"><code>{tool}</code><span class="sep">·</span>'
-            "{created}<span class=\"sep\">·</span><code>{short}</code></span>"
+            '{created}<code class="run-id">{short}</code></span>'
             "</div>"
             '<span class="run-risk">{risk}</span>'
             '<span class="run-go" aria-hidden="true">→</span>'
