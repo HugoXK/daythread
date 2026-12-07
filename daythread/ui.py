@@ -1997,9 +1997,12 @@ def conflicts_page(
         all_selected=selected["all"],
     )
     body = [
-        "<h1>Conflicts</h1>",
-        '<p class="muted" role="status" aria-live="polite" data-conflict-count>'
-        "{} conflicts in view.</p>".format(len(clusters)),
+        (
+            '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
+            "<h1>Conflicts</h1>"
+            '<p class="muted" role="status" aria-live="polite" data-conflict-count>'
+            "{} conflicts in view.</p></div></header>"
+        ).format(len(clusters)),
         '<p class="muted">Same entity and predicate, different values. '
         "Review the diff, then keep, merge, or split by time range."
         + (
@@ -3450,7 +3453,10 @@ def approvals_page(
             )
         rows.append(
             '<li class="row{selected}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
-            '<p class="muted">{risk} · {created}</p><h3>{intent}</h3>'
+            '<p class="card-meta">'
+            '<span class="badge {rcls}">{risk}</span>'
+            "<time>{created}</time></p>"
+            "<h3>{intent}</h3>"
             "{finding_note}"
             '<pre class="diff" data-diff>{diff}</pre>'
             '<form method="post" action="/ui/approvals/{run_id}">'
@@ -3463,7 +3469,8 @@ def approvals_page(
                 run_id=esc(run.get("id", "")),
                 label=esc(run.get("intent", "")),
                 risk=esc(run.get("risk", "risk")),
-                created=esc(run.get("created_at", "")),
+                rcls=esc(_risk_class(run.get("risk"))),
+                created=esc(_short_time(run.get("created_at", ""))),
                 intent=esc(run.get("intent", run.get("tool", "run"))),
                 finding_note=finding_note,
                 diff=esc(diff),
@@ -3487,11 +3494,14 @@ def approvals_page(
             ),
         )
     body = [
-        _embed_banner(embed_token),
-        "<h1>Approvals</h1>",
-        decision,
+        '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
+        "<h1>Approvals</h1>"
         '<p class="muted">Move with <kbd>j</kbd>/<kbd>k</kbd>, approve with <kbd>a</kbd>, '
-        "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>",
+        "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>"
+        "</div></header>",
+        _embed_banner(embed_token),
+        decision,
+        '<h2 id="queue">Awaiting review</h2>',
         '<ul class="plain">',
         "".join(rows) or '<li class="muted">No pending approvals.</li>',
         "</ul>",
@@ -3523,14 +3533,27 @@ _RUN_STATE_CHOICES = (
 def _state_class(state: str) -> str:
     if state in ("completed", "undone"):
         return "ok"
+    if state in ("pending_approval", "running", "queued"):
+        return "warn"
     if state in ("failed", "undo_failed", "denied", "rejected", "cancelled"):
         return "bad"
     return ""
 
 
+def _state_label(state: str) -> str:
+    if state == "pending_approval":
+        return "pending"
+    return state.replace("_", " ")
+
+
 def _short_hash(value: Any) -> str:
     text = str(value or "")
     return text[:12] + "…" if len(text) > 12 else (text or "—")
+
+
+def _short_time(value: Any) -> str:
+    text = str(value or "")
+    return text[:16].replace("T", " ") if text else "—"
 
 
 def _json_block(value: Any, limit: int = 4000) -> str:
@@ -3633,17 +3656,22 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
         run_id = str(run.get("id") or "")
         run_state = str(run.get("state") or "unknown")
         rows.append(
-            '<li class="row" data-run-row="{id}">'
-            '<p class="muted"><span class="badge {cls}">{state}</span>'
-            " · {risk} · {created}</p>"
-            '<p><strong><a href="/ui/runs/{id}">{intent}</a></strong></p>'
-            '<p class="muted"><code>{tool}</code> · <code>{id}</code></p>'
+            '<li class="row run-row" data-run-row="{id}">'
+            '<span class="badge {cls}">{state}</span>'
+            '<div class="run-main">'
+            '<a class="run-title" href="/ui/runs/{id}">{intent}</a>'
+            '<span class="run-sub"><code>{tool}</code><span class="sep">·</span>'
+            "{created}</span>"
+            "</div>"
+            '<span class="badge {rcls} run-risk">{risk}</span>'
+            '<span class="run-go" aria-hidden="true">→</span>'
             "</li>".format(
                 id=esc(run_id),
                 cls=esc(_state_class(run_state)),
                 state=esc(run_state),
+                rcls=esc(_risk_class(run.get("risk"))),
                 risk=esc(run.get("risk") or "risk"),
-                created=esc(run.get("created_at") or ""),
+                created=esc(_short_time(run.get("created_at"))),
                 intent=esc(
                     runtime.redact_for_display(
                         run.get("intent") or run.get("tool") or "run"
@@ -3662,9 +3690,12 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
                 count=counts.get(choice, 0),
             )
         )
-    summary = " · ".join(
-        "{} {}".format(esc(name), count) for name, count in sorted(counts.items())
-    ) or "no runs yet"
+    summary = "".join(
+        '<span class="badge {cls}">{name} <b>{count}</b></span>'.format(
+            cls=esc(_state_class(name)), name=esc(name), count=count
+        )
+        for name, count in sorted(counts.items())
+    ) or '<span class="badge">no runs yet</span>'
     window = len(history)
     if state:
         window_note = (
@@ -3680,18 +3711,22 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
             " (newest 200)" if total > window else "",
         )
     body = [
-        "<h1>Runs</h1>",
+        '<header class="page-head"><div><p class="eyebrow">Observability</p>'
+        "<h1>Runs</h1>"
         '<p class="muted">Every action the agent took, newest first. '
         "Open a run to inspect its steps, hashes, and ledger plus anchor "
-        "verification.</p>",
-        '<p class="muted" data-run-summary>{}</p>'.format(summary),
-        '<p class="muted" data-run-window>{}</p>'.format(window_note),
+        "verification.</p>"
+        "</div></header>",
+        '<div class="chips" data-run-summary>{}</div>'.format(summary),
+        '<p class="muted run-window" data-run-window>{}</p>'.format(window_note),
         '<form class="filters" method="get" action="/ui/runs">'
         '<label class="muted" for="run-state">State</label> '
         '<select id="run-state" name="state">{options}</select> '
         '<button type="submit">Filter</button></form>'.format(
             options="".join(options)
         ),
+        '<div class="list-head run-row" aria-hidden="true">'
+        "<span>State</span><span>Run</span><span>Risk</span><span></span></div>",
         '<ul class="plain" data-runs>',
         "".join(rows) or '<li class="muted">No runs match this filter.</li>',
         "</ul>",
@@ -3731,8 +3766,10 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
     for step in steps:
         step_rows.append(
             '<li class="row" data-step="{seq}">'
-            '<p class="muted">#{seq} · {kind}</p>'
-            '<pre class="diff">hash      {hash}\nprev_hash {prev}</pre>'
+            '<p class="step-head"><span class="badge tag">#{seq}</span>'
+            '<span class="kind">{kind}</span></p>'
+            '<dl class="hashes"><dt>hash</dt><dd><code>{hash}</code></dd>'
+            "<dt>prev_hash</dt><dd><code>{prev}</code></dd></dl>"
             "<details><summary>Payload</summary>"
             '<pre class="diff">{payload}</pre></details></li>'.format(
                 seq=esc(step.get("seq")),
@@ -3744,6 +3781,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         )
     meta = (
         '<div class="card" data-run-meta>'
+        '<p class="eyebrow">Overview</p>'
         '<p><span class="badge {cls}">{state}</span> · {risk} · {taint}</p>'
         "<p><strong>{intent}</strong></p>"
         '{error}'
@@ -3764,8 +3802,8 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
             else ""
         ),
         tool=esc(run.get("tool") or ""),
-        created=esc(run.get("created_at") or ""),
-        updated=esc(run.get("updated_at") or ""),
+        created=esc(_short_time(run.get("created_at"))),
+        updated=esc(_short_time(run.get("updated_at"))),
         id=esc(run_id),
         trace=esc(run.get("trace_id") or "—"),
     )
@@ -3803,6 +3841,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         )
     ledger_card = (
         '<div class="card" data-ledger-status="{status}">'
+        '<p class="eyebrow">Ledger</p>'
         '<p><span class="badge {cls}">{label}</span> · {steps} step(s)</p>'
         "{checkpoint}{findings}{first_bad}"
         '<p class="muted">The chain is recomputed from every step hash and '
@@ -3821,11 +3860,19 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         errors='<ul class="plain">' + errors + "</ul>" if errors else "",
     )
     body = [
-        '<p class="muted"><a href="/ui/runs">← All runs</a></p>',
-        "<h1>Run {}</h1>".format(esc(_short_hash(run_id))),
+        '<p class="eyebrow"><a href="/ui/runs">← All runs</a></p>',
+        '<header class="page-head"><div><h1>Run {}</h1>'
+        '<p class="muted">{state} · <code>{tool}</code> · {created}</p></div>'
+        "</header>".format(
+            esc(_short_hash(run_id)),
+            state=esc(run_state),
+            tool=esc(run.get("tool") or ""),
+            created=esc(_short_time(run.get("created_at"))),
+        ),
+        '<div class="detail-grid">',
         meta,
-        '<h2 id="ledger">Ledger</h2>',
         ledger_card,
+        "</div>",
         '<h2 id="steps">Steps</h2>',
         '<ul class="plain" data-steps>',
         "".join(step_rows) or '<li class="muted">No steps recorded.</li>',
