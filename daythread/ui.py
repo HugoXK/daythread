@@ -40,6 +40,7 @@ __all__ = [
     "approvals_page",
     "csrf_ok",
     "csrf_token",
+    "facts_page",
     "fuzzy_match",
     "inbox_page",
     "nonce",
@@ -2363,22 +2364,260 @@ def _fact_actions(fact: Dict[str, Any], csrf: str) -> str:
     if fact["archived_at"]:
         actions.append(
             '<form class="inline" method="post" action="/ui/facts/{id}">'
-            '<input type="hidden" name="csrf" value="{csrf}">'
-            '<input type="hidden" name="action" value="{action}">'
-            '<button type="submit">{label}</button></form>'.format(
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="restore">'
+            '<button type="submit">Restore</button></form>'.format(
                 id=esc(fact["id"]),
-                csrf=esc(csrf),
-                action=pin_action,
-                label=pin_label,
+                csrf=_csrf_field(csrf),
+                next_field=_next_field("/ui/facts"),
             )
         )
-        if fact["archived_at"]:
-            actions.append(
-                '<form class="inline" method="post" action="/ui/facts/{id}">'
-                '<input type="hidden" name="csrf" value="{csrf}">'
-                '<input type="hidden" name="action" value="restore">'
-                '<button type="submit">Restore</button></form>'.format(
-                    id=esc(fact["id"]), csrf=esc(csrf)
+    else:
+        actions.append(
+            '<form class="inline" method="post" action="/ui/facts/{id}">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="archive">'
+            '<button type="submit">Archive</button></form>'.format(
+                id=esc(fact["id"]),
+                csrf=_csrf_field(csrf),
+                next_field=_next_field("/ui/facts"),
+            )
+        )
+    actions.append(
+        '<form class="inline" method="post" action="/ui/facts/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="importance">'
+        '<input type="number" name="importance" min="0" max="1" step="0.05" '
+        'value="{importance}" aria-label="importance"> '
+        '<button type="submit">Set importance</button></form>'.format(
+            id=esc(fact["id"]),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field("/ui/facts"),
+            importance=esc(format(float(fact["importance"]), ".2f")),
+        )
+    )
+    return "".join(actions)
+
+
+def _fact_row(fact: Dict[str, Any], csrf: str) -> str:
+    flags = []
+    if fact.get("archived_at"):
+        flags.append("archived")
+    if fact.get("pinned"):
+        flags.append("pinned")
+    if fact.get("decay_exempt"):
+        flags.append("decay exempt")
+    provenance = fact.get("provenance") or []
+    evidence_count = len(provenance) if isinstance(provenance, list) else 0
+    updated = _brief_time(fact.get("updated_at"))
+    meta = [
+        _confidence(fact.get("confidence")),
+        "score {:.2f}".format(float(fact.get("score") or 0.0)),
+        "source {}".format(fact.get("created_by") or "unknown"),
+        "{} evidence".format(evidence_count),
+    ]
+    if updated and updated != "—":
+        meta.append("updated {}".format(updated))
+    meta_text = " · ".join(meta)
+    if flags:
+        meta_text += " · " + ", ".join(flags)
+    return (
+        '<li class="memory-fact" data-fact="{id}">'
+        '<div class="memory-line"><span class="memory-predicate">{predicate}</span>'
+        '<span class="memory-value">{value}</span></div>'
+        '<p class="memory-meta">{meta}</p>'
+        '<div class="memory-actions">{actions}</div></li>'
+    ).format(
+        id=esc(fact["id"]),
+        predicate=esc(fact["predicate"]),
+        value=esc(_compact(fact.get("object"), 240)),
+        meta=esc(meta_text),
+        actions=_fact_actions(fact, csrf),
+    )
+
+
+def facts_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    q: str = "",
+    subject: str = "",
+    embed_token: Optional[str] = None,
+) -> str:
+    query = str(q or "").strip()[:200]
+    subject_filter = str(subject or "").strip()[:120]
+    if query:
+        facts = memory.search_facts(
+            conn, query, include_archived=True, limit=120
+        )
+    else:
+        facts = memory.list_facts(
+            conn,
+            subject_id=subject_filter or None,
+            include_sensitive=False,
+            include_archived=True,
+            limit=300,
+        )
+
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    for fact in facts:
+        key = (
+            str(fact.get("subject_type") or "entity"),
+            str(fact.get("subject_id") or "unknown"),
+        )
+        groups.setdefault(key, []).append(fact)
+    ordered = sorted(
+        groups.items(), key=lambda entry: (-len(entry[1]), entry[0][1].lower())
+    )
+
+    panels = []
+    for (subject_type, subject_id), group in ordered:
+        rendered = "".join(_fact_row(fact, csrf) for fact in group)
+        panels.append(
+            '<section class="panel memory-group" '
+            'aria-labelledby="memory-{anchor}">'
+            '<div class="panel-head"><h2 id="memory-{anchor}">'
+            "{subject_type} · {subject_id}</h2>"
+            '<span class="muted">{count}</span></div>'
+            '<ul class="memory-facts">{rows}</ul></section>'.format(
+                anchor=esc(
+                    hashlib.sha256(
+                        (subject_type + "/" + subject_id).encode("utf-8")
+                    ).hexdigest()[:12]
+                ),
+                subject_type=esc(subject_type),
+                subject_id=esc(subject_id),
+                count=_count(len(group), "fact"),
+                rows=rendered,
+            )
+        )
+
+    search = (
+        '<form class="filters memory-search" method="get" action="/ui/facts">'
+        '<label>Search <input type="search" name="q" value="{query}" '
+        'placeholder="maya, deck, timezone…" autocomplete="off"></label>'
+        '<button type="submit">Search</button>'
+        "{clear}</form>"
+    ).format(
+        query=esc(query),
+        clear='<a class="head-link" href="/ui/facts">Clear</a>' if query else "",
+    )
+
+    if query:
+        context = (
+            "{} matching “{}”. Ranked by lexical, structured and recency "
+            "signals from the same index the API uses.".format(
+                _count(len(facts), "fact"), esc(query)
+            )
+        )
+    elif subject_filter:
+        context = "{} for {}.".format(
+            _count(len(facts), "fact"), esc(subject_filter)
+        )
+    else:
+        context = (
+            "Everything the agent remembers, grouped by the person, project or "
+            "routine it is about. Provenance stays attached to every fact."
+        )
+
+    empty_message = (
+        "No facts match “{}”. Try a person, project or predicate.".format(
+            esc(query)
+        )
+        if query
+        else "No facts yet. Add one with <code>dt fact add</code>; it will "
+        "appear here with its source and confidence."
+    )
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Knowledge</p>'
+        "<h1>Memory</h1>"
+        '<p class="muted">{}</p></div></header>'.format(context),
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        search,
+        '<p class="queue-summary">{}</p>'.format(
+            "{} across {} subject{}".format(
+                _count(len(facts), "fact"),
+                len(ordered),
+                "" if len(ordered) == 1 else "s",
+            )
+        ),
+        "".join(panels) or '<section class="panel empty-panel"><p>{}</p>'
+        "</section>".format(empty_message),
+        '<p class="muted">Pin keeps a fact from decaying; archive hides it from '
+        "retrieval without deleting it; importance feeds the decay score. "
+        "Sensitive facts stay behind the API flag.</p>",
+    ]
+    return _shell(
+        "Memory",
+        page_nonce,
+        "\n".join(body),
+        {"count": len(facts), "query": query},
+        "",
+        embed_token=embed_token,
+    )
+
+
+_CONNECTOR_SETUP = {
+    "google": "a Google Cloud OAuth client (Calendar + Gmail scopes)",
+    "microsoft": "an Entra app registration (Calendar + Mail scopes)",
+    "feishu": "a Feishu open-platform app",
+    "lark": "a Lark open-platform app",
+}
+
+
+def _connector_form(connector_id: str, csrf: str, action: str, label: str) -> str:
+    return (
+        '<form class="inline" method="post" action="/ui/connectors/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="{action}">'
+        '<button type="submit">{label}</button></form>'
+    ).format(
+        id=esc(connector_id),
+        csrf=_csrf_field(csrf),
+        next_field=_next_field("/ui/connections"),
+        action=esc(action),
+        label=esc(label),
+    )
+
+
+def _oauth_ready(conn, provider: str) -> bool:
+    """A browser flow needs a client id before it can build a consent URL."""
+    try:
+        value = get_setting(conn, "oauth.{}.client_id".format(provider), "")
+    except Exception:  # noqa: BLE001 - the page still renders without settings
+        return False
+    return bool(str(value or "").strip())
+
+
+def _connector_recent(rows: List[Dict[str, Any]]) -> str:
+    """The last few rows a sync stored, as a collapsible receipt."""
+    if not rows:
+        return ""
+    lines = []
+    for row in rows:
+        payload = row.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        kind = str(row.get("kind") or "item")
+        if kind == "calendar":
+            when = str(payload.get("start") or "")[:16].replace("T", " ")
+            text = " · ".join(
+                part
+                for part in (str(payload.get("title") or "(untitled)"), when)
+                if part
+            )
+        elif kind == "message":
+            text = " · ".join(
+                part
+                for part in (
+                    str(payload.get("sender") or ""),
+                    str(payload.get("subject") or "(no subject)"),
                 )
             )
         else:
