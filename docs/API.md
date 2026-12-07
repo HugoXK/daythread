@@ -1,8 +1,8 @@
 # HTTP API
 
 Base URL: `http://127.0.0.1:8765` (or `https://` with `--certfile/--keyfile`).
-All endpoints except `/v1/health`, the `/ui` shell (`GET /ui`, `GET /ui/approvals`,
-and the CSRF-protected `POST /ui/approvals/{id}`), and `/v1/webhooks/{source}` require:
+All endpoints except `/v1/health`, the `/ui` shell (the `GET /ui...` pages and
+the CSRF-protected `POST /ui/approvals/{id}`), and `/v1/webhooks/{source}` require:
 
 ```http
 Authorization: Bearer <token>
@@ -73,6 +73,8 @@ written.
 | GET | `/ui/commitments` | commitment list (loopback) |
 | GET | `/ui/approvals` | approvals page (loopback) |
 | POST | `/ui/approvals/{id}` | approve/reject a run (`csrf` form field) |
+| GET | `/ui/runs` | run history with state filter (loopback) |
+| GET | `/ui/runs/{id}` | run detail, step hashes, and ledger verification (loopback) |
 | POST | `/v1/webhooks/{source}` | signed webhook ingestion |
 | GET/POST | `/v1/webhooks/subscriptions` | list/create subscriptions |
 | GET/DELETE | `/v1/webhooks/subscriptions/{source}` | get/delete a subscription |
