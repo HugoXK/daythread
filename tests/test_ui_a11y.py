@@ -17,7 +17,18 @@ from daythread import controls, runtime
 from daythread.db import connect, init_db
 from daythread.server import ApiServer
 
-PAGES = ("/ui", "/ui/approvals", "/ui/proactivity", "/ui/commitments", "/ui/conflicts", "/ui/facts")
+PAGES = (
+    "/ui",
+    "/ui/inbox",
+    "/ui/tasks",
+    "/ui/approvals",
+    "/ui/proactivity",
+    "/ui/commitments",
+    "/ui/conflicts",
+    "/ui/facts",
+    "/ui/connections",
+    "/ui/trust",
+)
 
 # (foreground, background, minimum ratio) read back from :root, so a colour
 # change is re-measured instead of trusted.  Body text 4.5:1, borders 3:1.
@@ -102,6 +113,15 @@ class A11yTest(unittest.TestCase):
                 "--{} on --{} is {:.2f}:1".format(foreground, background, ratio),
             )
 
+    def test_no_inline_style_attributes(self):
+        # The CSP allows only nonce-bearing <style> blocks, so an inline
+        # ``style`` attribute is silently dropped by the browser. Meters use
+        # <progress> instead; this keeps the rule from regressing.
+        for path in PAGES:
+            status, _, body = self.get(path)
+            self.assertEqual(status, 200, path)
+            self.assertNotIn(' style="', body, path)
+
     def test_reduced_motion_block(self):
         match = re.search(r"@media \(prefers-reduced-motion: reduce\)\{(.*?)\}", self.css(), re.S)
         self.assertIsNotNone(match, "no prefers-reduced-motion block in the served CSS")
@@ -148,6 +168,33 @@ class A11yTest(unittest.TestCase):
         self.assertIn('role="status" aria-live="polite"', body)
         self.assertIn('tabindex="-1" autofocus data-decision="approve"', body)
         self.assertIn("Approved run <code>{}</code>".format(run["id"]), body)
+
+    def test_icons_are_inline_and_self_contained(self):
+        _, _, body = self.get("/ui")
+        links = re.findall(r'<a href="(/ui[^"]*)"[^>]*>(.*?)</a>', body, re.S)
+        self.assertTrue(links, "no navigation links found")
+        for href, inner in links:
+            if "nav-icon" in inner:
+                self.assertIn("aria-hidden=\"true\"", inner, href)
+        # Every rail entry draws its own icon; nothing is fetched from a CDN.
+        self.assertEqual(
+            len(re.findall(r'class="icon nav-icon"', body)), 11,
+            "expected one inline icon per navigation entry",
+        )
+        self.assertNotIn("<img", body)
+        self.assertNotRegex(body, r'(?:src|href)="https?://')
+
+    def test_connector_marks_use_local_geometry(self):
+        status, _, body = self.get("/ui/connections")
+        self.assertEqual(status, 200)
+        for provider in ("google", "gmail", "microsoft", "feishu", "lark", "mock"):
+            self.assertIn(
+                'class="provider-mark provider-{}"'.format(provider), body,
+                "missing {} mark".format(provider),
+            )
+        self.assertNotIn("<img", body)
+        self.assertNotIn(" style=", body)
+        self.assertIn("data-copy=", body)
 
     def test_axe_never_becomes_a_dependency(self):
         pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
