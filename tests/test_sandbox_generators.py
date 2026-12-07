@@ -277,6 +277,46 @@ class GeneratorTest(unittest.TestCase):
         self.assertIn("run database", message)
         self.assertIn("hardlink", message)
 
+    def test_seatbelt_refuses_a_hardlinked_wal_sibling(self):
+        """#430: the ``-wal`` name gets the same hardlink check as ``--db``.
+
+        The loop, not the single database check, is what has to hold: a
+        sibling hardlinked onto a file outside the home resolves to its own
+        in-home name, so only ``st_nlink`` shows the inode that would be
+        granted.
+        """
+        run_db = self.home / "daythread.db"
+        run_db.write_text("", encoding="utf-8")
+        outside = Path(tempfile.mkdtemp(prefix="daythread-hardlink-"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        target = outside / "authorized_keys"
+        target.write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        os.link(str(target), str(run_db) + "-wal")
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step, run_db=run_db)
+        message = str(caught.exception)
+        self.assertIn("run database", message)
+        self.assertIn("hardlink", message)
+
+    def test_seatbelt_refuses_a_hardlinked_shm_sibling(self):
+        """#430: the ``-shm`` name is checked in the same loop as ``-wal``."""
+        run_db = self.home / "daythread.db"
+        run_db.write_text("", encoding="utf-8")
+        outside = Path(tempfile.mkdtemp(prefix="daythread-hardlink-"))
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        target = outside / "authorized_keys"
+        target.write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        os.link(str(target), str(run_db) + "-shm")
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step, run_db=run_db)
+        message = str(caught.exception)
+        self.assertIn("run database", message)
+        self.assertIn("hardlink", message)
+
     def test_seatbelt_grants_an_ordinary_run_database(self):
         """Control: a single-link database still yields all three literals."""
         run_db = self.home / "daythread.db"
