@@ -88,6 +88,21 @@ def _compact(value: Any, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _count(number: int, noun: str) -> str:
+    return "{} {}{}".format(number, noun, "" if number == 1 else "s")
+
+
+def _brief_time(value: Any) -> str:
+    text = str(value or "")
+    if len(text) >= 16:
+        return text[5:10].replace("-", "/") + " " + text[11:16]
+    return text
+
+
+def _risk_class(risk: Any) -> str:
+    return "warn" if str(risk or "") in ("external", "destructive") else "tag"
+
+
 def _score(query: str, text: str) -> Optional[int]:
     q, t = query.lower().strip(), text.lower()
     if not q:
@@ -212,7 +227,7 @@ def _brief_items(data: Dict[str, Any]) -> List[Dict[str, str]]:
         items.append(
             {
                 "kind": "event",
-                "when": str(event.get("start", ""))[:16],
+                "when": _brief_time(event.get("start", "")),
                 "title": str(event.get("title", "")),
             }
         )
@@ -266,10 +281,10 @@ def today_view(conn) -> Dict[str, Any]:
         "sections": record["sections"],
         "report": report,
         "commitments": commitments.list_commitments(conn),
-        "headline": "{} events · {} tasks due · {} commitments".format(
-            len(data.get("calendar") or []),
-            len(data.get("tasks") or []),
-            len(data.get("commitments") or []),
+        "headline": "{} · {} due · {}".format(
+            _count(len(data.get("calendar") or []), "event"),
+            _count(len(data.get("tasks") or []), "task"),
+            _count(len(data.get("commitments") or []), "commitment"),
         ),
         "items": _brief_items(data),
         "actions": _next_actions(conn, data),
@@ -289,70 +304,81 @@ def today_view(conn) -> Dict[str, Any]:
 
 
 _CSS = """
-:root{--bg:#08090a;--panel:#121316;--panel-2:#17181c;--panel-3:#0c0d0f;--line:#5d6676;--border:#24262c;--border-strong:#33363f;--text:#f4f5f7;--muted:#a8aeb8;--faint:#7f8792;--accent:#9aa4ff;--accent-strong:#7c88ff;--accent-soft:rgba(154,164,255,.12);--ok:#5fe0a0;--warn:#f2c063;--bad:#ff93a6;--radius:12px;--radius-sm:8px}
+:root{--bg:#0a0b0d;--panel:#14151a;--panel-2:#1a1b21;--panel-3:#0e0f12;--line:#5d6676;--border:#26282f;--border-strong:#363943;--text:#f5f6f8;--muted:#a6acb7;--faint:#7f8794;--accent:#a3adff;--accent-strong:#8892ff;--accent-soft:rgba(163,173,255,.12);--ok:#5fe0a0;--warn:#f2c063;--bad:#ff93a6;--radius:12px;--radius-sm:8px;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 18px 40px -24px rgba(0,0,0,.8)}
 *{box-sizing:border-box}
-html{color-scheme:dark}
-body{margin:0;font:14px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
+html{color-scheme:dark;scrollbar-color:#3a3d47 transparent;scrollbar-width:thin}
+body{margin:0;font:14px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;background:radial-gradient(1100px 520px at 58% -12%,rgba(124,136,255,.07),transparent 62%),var(--bg);color:var(--text);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
+::selection{background:rgba(163,173,255,.22);color:var(--text)}
 a{color:var(--accent);text-underline-offset:2px}
 a:hover{color:var(--accent-strong)}
 .skip{position:absolute;left:-9999px}
 .skip:focus{left:8px;top:8px;background:var(--panel);padding:8px}
-header.top{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:26px;padding:22px 14px;background:var(--panel-3);border-right:1px solid var(--border)}
-.brand{display:flex;align-items:center;gap:10px;padding:2px 10px;font-size:15px;font-weight:600;letter-spacing:-.01em;color:var(--text);text-decoration:none}
-.brand svg{flex:none;color:var(--accent)}
+header.top{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:24px;padding:20px 14px 18px;background:linear-gradient(180deg,rgba(255,255,255,.015),transparent 180px),var(--panel-3);border-right:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:11px;padding:0 8px;font-size:15px;font-weight:600;letter-spacing:-.015em;color:var(--text);text-decoration:none}
+.brand-mark{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;background:linear-gradient(160deg,rgba(163,173,255,.22),rgba(163,173,255,.06));border:1px solid rgba(163,173,255,.28);color:var(--accent);box-shadow:0 1px 0 rgba(255,255,255,.06) inset}
+.brand-mark svg{display:block}
 .brand:hover{color:var(--text)}
-header.top nav{display:flex;flex-direction:column;gap:2px;overflow-y:auto}
-header.top nav a{display:flex;align-items:center;min-height:34px;padding:7px 10px;border-radius:var(--radius-sm);color:var(--muted);text-decoration:none;font-size:13px;font-weight:500;letter-spacing:.005em}
-header.top nav a:hover{background:var(--panel-2);color:var(--text)}
-header.top nav a[aria-current=page]{background:var(--accent-soft);color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
-.rail-foot{margin-top:auto;display:flex;align-items:center;gap:8px;padding:10px;font-size:12px;color:var(--faint)}
+header.top nav{display:flex;flex-direction:column;gap:1px;overflow-y:auto}
+header.top nav a{position:relative;display:flex;align-items:center;min-height:34px;padding:7px 10px;border-radius:8px;color:var(--muted);text-decoration:none;font-size:13px;font-weight:500;letter-spacing:.005em;transition:background .15s,color .15s}
+header.top nav a:hover{background:rgba(255,255,255,.035);color:var(--text)}
+header.top nav a[aria-current=page]{background:linear-gradient(90deg,rgba(163,173,255,.16),rgba(163,173,255,.05));color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
+.rail-foot{margin-top:auto;display:flex;align-items:center;gap:8px;padding:10px 8px 2px;font-size:11px;letter-spacing:.01em;color:var(--faint);border-top:1px solid var(--border)}
 .rail-foot .pulse{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(95,224,160,.12)}
-main{min-width:0;max-width:1120px;width:100%;margin:0 auto;padding:34px 40px 80px}
-h1{font-size:28px;line-height:1.2;letter-spacing:-.03em;font-weight:600;margin:0 0 6px}
-h1+p.muted{max-width:72ch;margin:0 0 28px}
-h2{font-size:11px;line-height:1.2;text-transform:uppercase;letter-spacing:.12em;color:var(--faint);font-weight:600;margin:30px 0 10px}
-h3{font-size:15px;line-height:1.35;letter-spacing:-.01em;font-weight:600;margin:2px 0 8px}
-.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin:0 0 22px}
-.page-head h1{margin:0 0 4px}
+main{min-width:0;max-width:1160px;width:100%;margin:0 auto;padding:40px 44px 88px}
+h1{font-size:30px;line-height:1.15;letter-spacing:-.035em;font-weight:600;margin:0 0 6px}
+h1+p.muted{max-width:70ch;margin:0 0 30px}
+h2{font-size:11px;line-height:1.2;text-transform:uppercase;letter-spacing:.13em;color:var(--faint);font-weight:600;margin:32px 0 11px}
+h3{font-size:15px;line-height:1.4;letter-spacing:-.012em;font-weight:600;margin:2px 0 8px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin:0 0 26px}
+.page-head h1{margin:0 0 5px}
 .page-head p{margin:0}
-.eyebrow{margin:0 0 8px;font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--faint);font-weight:600}
+.eyebrow{margin:0 0 9px;font-size:10px;text-transform:uppercase;letter-spacing:.15em;color:var(--faint);font-weight:600}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 26px}
-.stat{display:flex;flex-direction:column;gap:5px;padding:14px 16px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);text-decoration:none;transition:border-color .15s,background .15s}
-.stat:hover{border-color:var(--border-strong);background:var(--panel-2);color:var(--text)}
-.stat-label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
-.stat-value{font-size:24px;line-height:1.1;font-weight:600;letter-spacing:-.02em}
-.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
-.col{display:flex;flex-direction:column;gap:18px;min-width:0}
-.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px}
-.panel h2{margin:0 0 12px}
+.stat{position:relative;display:flex;flex-direction:column;gap:7px;padding:15px 16px 14px;background:linear-gradient(180deg,var(--panel-2),var(--panel));border:1px solid var(--border);border-radius:var(--radius);color:var(--text);text-decoration:none;box-shadow:var(--shadow);transition:border-color .15s,transform .15s,background .15s}
+.stat:hover{border-color:var(--border-strong);background:linear-gradient(180deg,#1d1e25,var(--panel));transform:translateY(-1px);color:var(--text)}
+.stat-label{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
+.stat-value{font-size:26px;line-height:1;font-weight:600;letter-spacing:-.03em}
+.cols{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:20px;align-items:start}
+.col{display:flex;flex-direction:column;gap:20px;min-width:0}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;box-shadow:var(--shadow)}
+.panel h2{margin:0 0 14px}
 .panel .card{background:transparent;border:0;border-top:1px solid var(--border);border-radius:0;padding:11px 0 0;margin:0}
 .panel .card:first-child{border-top:0;padding-top:0}
 .panel ul.plain{gap:0}
 .panel li.card{border-top:1px solid var(--border);padding:11px 0}
 .panel li.card:first-child{border-top:0;padding-top:0}
 .headline{font-size:16px;line-height:1.5;font-weight:500;margin:0 0 10px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;margin:0 0 10px}
+.card{background:var(--panel-3);border:1px solid var(--border);border-radius:10px;padding:13px 15px;margin:0 0 10px}
 .card.warning{border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.06)}
-.card[role=note]{border-left:3px solid var(--accent);color:var(--muted);font-size:12px;line-height:1.6;padding:11px 14px}
+.card[role=note]{border-left:2px solid rgba(163,173,255,.6);background:rgba(163,173,255,.025);color:var(--muted);font-size:11.5px;line-height:1.6;padding:9px 12px}
 .card[role=note] code{color:var(--text)}
-.health{font-family:inherit;color:var(--ok);font-weight:600}
+.entry{display:flex;align-items:center;gap:10px}
+.entry>span:last-child,.entry>a{min-width:0}
+.action-card{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.action-card .action-go{color:var(--faint);transition:transform .15s,color .15s}
+.action-card:hover .action-go{color:var(--accent);transform:translateX(2px)}
+.health{font-family:inherit;color:var(--ok);font-weight:600;white-space:nowrap}
 .health::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:1px}
-.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;line-height:1.5;letter-spacing:.02em;color:var(--muted);background:var(--panel-3);vertical-align:middle;white-space:nowrap}
+.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;line-height:1.55;letter-spacing:.02em;color:var(--muted);background:var(--panel-3);vertical-align:middle;white-space:nowrap}
 .badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.9}
+.badge.tag{color:var(--muted);background:var(--panel-2);border-color:var(--border)}
+.badge.tag::before{display:none}
 .badge.ok{color:var(--ok);border-color:rgba(95,224,160,.35);background:rgba(95,224,160,.08)}
 .badge.warn{color:var(--warn);border-color:rgba(242,192,99,.35);background:rgba(242,192,99,.08)}
 .badge.bad{color:var(--bad);border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.08)}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
-.panel .chips{margin:0}
-.nav-label{display:block;padding:14px 10px 6px;font-size:10px;text-transform:uppercase;letter-spacing:.14em;color:var(--faint);font-weight:600}
+.panel .chips{margin:0;gap:7px}
+.chips b{font-weight:600;color:var(--text)}
+.nav-label{display:block;padding:16px 10px 7px;font-size:9.5px;text-transform:uppercase;letter-spacing:.16em;color:var(--faint);font-weight:600}
 header.top nav .nav-label:first-child{padding-top:0}
-.brief .brief-item{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--border)}
+.brief .brief-item{display:grid;grid-template-columns:82px minmax(0,1fr);gap:4px 12px;align-items:center;padding:9px 0;border-top:1px solid var(--border)}
 .brief .brief-item:first-child{border-top:0;padding-top:0}
-.brief time{color:var(--faint);font-size:12px;min-width:98px;font-variant-numeric:tabular-nums}
-.brief .badge{justify-content:center;min-width:86px}
-.run-window{margin:-6px 0 0;font-size:12px}
-.list-head{display:grid;grid-template-columns:164px minmax(0,1fr) 70px 20px;gap:12px;align-items:center;padding:0 16px 8px;font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
-.run-row{display:grid;grid-template-columns:164px minmax(0,1fr) 70px 20px;gap:12px;align-items:center;padding:12px 16px}
+.brief time{grid-column:1;color:var(--faint);font-size:11.5px;font-variant-numeric:tabular-nums}
+.brief .badge{grid-column:1;justify-self:start}
+.brief .brief-title{grid-column:2;grid-row:1/span 2;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.run-window{margin:-8px 0 0;font-size:12px;color:var(--faint)}
+.list-head{display:grid;grid-template-columns:164px minmax(0,1fr) 96px 20px;gap:12px;align-items:center;padding:0 16px 8px;font-size:10px;text-transform:uppercase;letter-spacing:.11em;color:var(--faint);font-weight:600}
+.run-row{display:grid;grid-template-columns:164px minmax(0,1fr) 96px 20px;gap:12px;align-items:center;padding:12px 16px}
 .run-row>p{margin:0}
 .run-row>.badge{justify-self:start}
 .run-main{min-width:0;display:flex;flex-direction:column;gap:3px}
@@ -360,43 +386,59 @@ header.top nav .nav-label:first-child{padding-top:0}
 .run-title:hover{color:var(--accent)}
 .run-sub{display:flex;flex-wrap:wrap;gap:7px;align-items:center;color:var(--faint);font-size:12px}
 .run-sub .sep{opacity:.45}
-.run-id::before{content:"·";margin-right:7px;opacity:.45}
-.run-risk{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint)}
+.run-risk{justify-self:end;font-size:10px;text-transform:uppercase;letter-spacing:.06em}
 .run-go{color:var(--faint);text-align:right;transition:transform .15s,color .15s}
 .run-row:hover .run-go{color:var(--accent);transform:translateX(2px)}
-form.filters{display:flex;align-items:center;gap:10px;margin:14px 0 18px}
+form.filters{display:flex;align-items:center;gap:10px;margin:16px 0 20px}
 form.filters label{font-size:12px;color:var(--muted)}
 summary{cursor:pointer;padding:6px 0;color:var(--muted);font-size:12px}
 summary:hover{color:var(--text)}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cdd2db}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cfd4dd}
 .muted{color:var(--muted)}
 .faint{color:var(--faint)}
 ul.plain{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
 li.row{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;margin:0;transition:border-color .15s,background .15s}
 li.row:hover{border-color:var(--border-strong);background:var(--panel-2)}
-li.row.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-soft)}
+li.row.sel{border-color:rgba(163,173,255,.55);box-shadow:0 0 0 1px var(--accent-soft),0 18px 40px -30px rgba(0,0,0,.9)}
 li.row>p{margin:0 0 6px}
 li.row>p:last-child{margin-bottom:0}
 li.row>h3{margin-top:2px}
-li.row>form{display:flex;gap:8px;margin-top:12px}
-li.muted{color:var(--muted);border:1px dashed var(--border);border-radius:var(--radius);padding:18px;text-align:center;font-size:13px}
+li.row>form{display:flex;gap:8px;margin-top:14px}
+li.muted{color:var(--faint);border:1px solid var(--border);border-radius:10px;padding:26px 18px;text-align:center;font-size:12.5px;background:rgba(255,255,255,.012)}
 a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-pre.diff{overflow:auto;background:var(--panel-3);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;margin:8px 0;font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c7cdd8;white-space:pre-wrap;overflow-wrap:anywhere}
+pre.diff{overflow:auto;background:var(--panel-3);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;margin:8px 0;font:12px/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c7cdd8;white-space:pre-wrap;overflow-wrap:anywhere}
 table.variants{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0}
 table.variants th,table.variants td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--border);vertical-align:top}
 table.variants th{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
 form.inline{display:inline-flex;gap:6px;align-items:center;margin:4px 8px 0 0}
 select,input[type=text],input[type=number],input[type=search]{font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:var(--panel-3);color:var(--text)}
 input[type=number]{width:5.5em}
-button{font:inherit;font-size:13px;font-weight:600;border:1px solid var(--border-strong);border-radius:var(--radius-sm);padding:7px 12px;background:var(--panel-2);color:var(--text);cursor:pointer;transition:background .15s,border-color .15s,color .15s}
-button:hover{background:var(--panel-3);border-color:var(--faint)}
-button[value=approve]{background:var(--accent);border-color:var(--accent);color:#0a0b10}
-button[value=approve]:hover{background:var(--accent-strong);border-color:var(--accent-strong)}
-button[value=reject]{background:transparent;border-color:rgba(255,147,166,.4);color:var(--bad)}
-button[value=reject]:hover{background:rgba(255,147,166,.08);border-color:var(--bad)}
+button{font:inherit;font-size:13px;font-weight:600;border:1px solid var(--border-strong);border-radius:8px;padding:7px 12px;background:linear-gradient(180deg,var(--panel-2),var(--panel));color:var(--text);cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+button:hover{background:var(--panel-2);border-color:var(--faint)}
+button[value=approve]{background:linear-gradient(180deg,#aeb7ff,#8f99ff);border-color:#8f99ff;color:#0a0b10}
+button[value=approve]:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-color:#a3adff}
+button[value=reject]{background:transparent;border-color:rgba(255,147,166,.32);color:var(--bad)}
+button[value=reject]:hover{background:rgba(255,147,166,.07);border-color:rgba(255,147,166,.6)}
+.card-meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:0 0 8px;font-size:12px}
+.card-meta time{color:var(--faint);font-variant-numeric:tabular-nums}
+.step-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px}
+.step-head .kind{font-weight:600;letter-spacing:-.01em}
+.hashes{display:grid;grid-template-columns:84px minmax(0,1fr);gap:5px 12px;margin:0 0 8px;font-size:12px}
+.hashes dt{color:var(--faint);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.hashes dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.hashes dd code{white-space:normal;overflow-wrap:anywhere}
 .detail-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start}
-.bar{display:inline-block;width:120px;height:6px;background:var(--panel-3);border:1px solid var(--border);border-radius:999px;overflow:hidden;vertical-align:middle;margin:0 8px}
-.bar span{display:block;height:100%;background:var(--accent)}
+.plain.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.plain.facts .card{margin:0;display:flex;flex-direction:column;gap:4px}
+.plain.facts .card>p{margin:0}
+.plain.facts .card>div{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+.bar{display:inline-block;width:120px;height:6px;background:var(--panel);border:1px solid var(--border);border-radius:999px;overflow:hidden;vertical-align:middle;margin:0 8px}
+.bar span{display:block;height:100%;background:linear-gradient(90deg,var(--accent-strong),var(--accent))}
+.card ul.plain{gap:0;margin-top:6px}
+.card ul.plain li{padding:8px 0;border-top:1px solid var(--border);font-size:13px}
+.card ul.plain li:first-child{border-top:0;padding-top:0}
+.card ul.plain li:last-child{padding-bottom:0}
+.card[data-proactivity-report]>p{margin:0 0 8px}
 .error{max-width:760px;padding:24px;background:var(--panel);border:1px solid rgba(255,147,166,.3);border-radius:var(--radius)}
 .error h1{font-size:22px;color:var(--bad)}
 .error .detail{font-size:15px;color:var(--text)}
@@ -412,16 +454,18 @@ kbd{border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:
 button kbd{color:inherit;border-color:currentColor;opacity:.7}
 @media (max-width:900px){
  body{display:block}
- header.top{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 14px;border-right:0;border-bottom:1px solid var(--border);overflow:visible}
- .brand{padding:0 4px;white-space:nowrap}
- header.top nav{flex-direction:row;flex-wrap:wrap;gap:4px;overflow:visible}
+ header.top{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 14px;border-right:0;border-bottom:1px solid var(--border);overflow:visible;background:rgba(14,15,18,.92);backdrop-filter:blur(12px)}
+ .brand{padding:0 2px;white-space:nowrap}
+ .brand-mark{width:26px;height:26px;border-radius:8px}
+ header.top nav{flex-direction:row;flex-wrap:wrap;gap:3px;overflow:visible}
  header.top nav a{min-height:32px;padding:6px 9px;white-space:nowrap}
- header.top nav a[aria-current=page]{box-shadow:inset 0 -2px 0 var(--accent)}
+ header.top nav a[aria-current=page]{box-shadow:inset 0 -2px 0 var(--accent);background:transparent}
  .nav-label{display:none}
  .rail-foot{display:none}
- main{padding:24px 18px 64px}
+ main{padding:26px 20px 64px}
  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
  .cols,.detail-grid{grid-template-columns:minmax(0,1fr)}
+ .plain.facts{grid-template-columns:minmax(0,1fr)}
 }
 @media (max-width:700px){
  .list-head{display:none}
@@ -429,9 +473,9 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
  .run-main{grid-column:1/-1;grid-row:2}
  .run-risk{grid-row:1;grid-column:2;justify-self:end}
  .run-go{display:none}
- .run-id::before{content:"";margin:0}
- .brief .brief-item{flex-wrap:wrap}
- .brief time{min-width:0}
+ .brief .brief-item{grid-template-columns:minmax(0,1fr);gap:5px}
+ .brief .brief-title{grid-column:1;grid-row:auto}
+ .panel{padding:16px}
 }
 @media (max-width:560px){
  h1{font-size:24px}
@@ -556,7 +600,7 @@ def _shell(
         '<style nonce="{nonce}">{css}</style>\n</head>\n<body>\n'
         '<a class="skip" href="#main">Skip to content</a>\n'
         '<header class="top"><a class="brand" href="/ui" aria-label="Daythread home">'
-        "{logo}<span>Daythread</span></a><nav>{nav}</nav>"
+        '<span class="brand-mark">{logo}</span><span>Daythread</span></a><nav>{nav}</nav>'
         '<div class="rail-foot"><span class="pulse" aria-hidden="true"></span>'
         "Local · loopback only</div></header>\n"
         '<main id="main">\n{body}\n</main>\n'
@@ -706,28 +750,31 @@ def today_page(
             len(view["commitments"]),
             report["interrupts"],
         ),
+        '<div class="cols"><div class="col col-main">',
         '<section class="panel" data-brief aria-labelledby="brief">'
         '<h2 id="brief">Brief</h2><p class="headline">{}</p>'
         '<ul class="plain brief">{}</ul></section>'.format(
             esc(view["headline"]),
             "".join(
-                '<li class="brief-item"><span class="badge">{}</span>'
-                '{}{}</li>'.format(
+                '<li class="brief-item"><span class="badge tag">{}</span>'
+                "{}{}</li>".format(
                     esc(item["kind"]),
                     '<time>{}</time>'.format(esc(item["when"]))
                     if item["when"]
                     else "",
-                    esc(item["title"]),
+                    '<span class="brief-title">{}</span>'.format(esc(item["title"])),
                 )
                 for item in view["items"]
             )
             or '<li class="muted">Nothing scheduled.</li>',
         ),
-        '<div class="cols"><div class="col">',
         '<section class="panel" aria-labelledby="actions">'
         '<h2 id="actions">Next actions</h2><ul class="plain">{}</ul></section>'.format(
             "".join(
-                '<li class="card" data-action>{}</li>'.format(esc(action["label"]))
+                '<li class="card action-card" data-action>'
+                '<span>{}</span><span class="action-go" aria-hidden="true">→</span></li>'.format(
+                    esc(action["label"])
+                )
                 for action in view["actions"]
             )
             or '<li class="muted">No suggested action.</li>'
@@ -735,9 +782,12 @@ def today_page(
         '<section class="panel" aria-labelledby="approvals">'
         '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul></section>'.format(
             "".join(
-                '<li class="card" data-approval>{} · <a href="/ui/approvals">{}</a></li>'.format(
-                    esc(run.get("risk", "risk")),
-                    esc(
+                '<li class="card entry" data-approval>'
+                '<span class="badge {rcls}">{risk}</span>'
+                '<a href="/ui/approvals">{intent}</a></li>'.format(
+                    rcls=esc(_risk_class(run.get("risk"))),
+                    risk=esc(run.get("risk", "risk")),
+                    intent=esc(
                         runtime.redact_for_display(
                             run.get("intent", run.get("tool", "run"))
                         )
@@ -750,14 +800,15 @@ def today_page(
         '<section class="panel" aria-labelledby="commitments">'
         '<h2 id="commitments">Commitments</h2><ul class="plain">{}</ul></section>'.format(
             "".join(
-                '<li class="card" data-commitment>{} · {}</li>'.format(
+                '<li class="card entry" data-commitment>'
+                '<span class="badge tag">{}</span><span>{}</span></li>'.format(
                     esc(item["status"]), esc(item["description"])
                 )
                 for item in view["commitments"]
             )
             or '<li class="muted">No commitments.</li>'
         ),
-        "</div><div class=\"col\">",
+        '</div><div class="col col-side">',
         '<section class="panel" aria-labelledby="proactivity">'
         '<h2 id="proactivity">Proactivity this week</h2>'
         '<div class="card" data-proactivity><p>{} interrupts · {} deferred · {} false positives</p>'
@@ -781,7 +832,7 @@ def today_page(
         '<h2 id="connectors">Connectors</h2>'
         '<div class="chips">{}</div></section>'.format(
             "".join(
-                '<span class="badge">{}</span>'.format(esc(name))
+                '<span class="badge tag">{}</span>'.format(esc(name))
                 for name in view["connector_names"]
             )
             or '<p class="muted">No connectors.</p>'
@@ -1081,7 +1132,7 @@ def facts_page(conn, csrf: str, page_nonce: str) -> str:
         '<p class="muted">Pin facts that must not decay, archive them without '
         "deleting, or tune importance. Archived facts stay searchable with "
         "<code>dt fact list --include-archived</code>.</p></div></header>",
-        '<ul class="plain">',
+        '<ul class="plain facts">',
         "".join(rows) or '<li class="muted">No facts yet.</li>',
         "</ul>",
     ]
@@ -1142,7 +1193,6 @@ def proactivity_page(
         for topic in counts["top_muted_topics"]
     ) or '<li class="muted">No muted topics.</li>'
     body = [
-        _embed_banner(embed_token),
         '<header class="page-head"><div><p class="eyebrow">Transparency</p>'
         "<h1>Proactivity</h1>"
         '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'
@@ -1152,6 +1202,7 @@ def proactivity_page(
             esc(report["timezone"]),
             esc(report["checksum"][:16]),
         ),
+        _embed_banner(embed_token),
         '<h2 id="interrupts">Interrupts</h2>',
         '<div class="card" data-proactivity-report><p>{} interrupts · {} deferred · {} false positives</p>'
         "<ul class=\"plain\">{}</ul></div>".format(
@@ -1183,23 +1234,29 @@ def commitments_page(
     for item in items:
         rows.append(
             '<li class="row" data-commitment="{id}">'
-            '<p class="muted">{status} · due {due}{clarify}</p>'
+            '<p class="card-meta"><span class="badge {cls}">{status}</span>'
+            '<span class="muted">due {due}</span>{clarify}</p>'
             "<h3>{description}</h3>"
             '<p class="muted">{counterparty}</p></li>'.format(
                 id=esc(item["id"]),
                 status=esc(item["status"]),
+                cls=esc(_state_class(str(item["status"])) or "tag"),
                 due=esc(item.get("due_at") or item.get("due_raw") or "unset"),
-                clarify=" · needs clarification" if item.get("needs_clarification") else "",
+                clarify=(
+                    '<span class="badge warn">needs clarification</span>'
+                    if item.get("needs_clarification")
+                    else ""
+                ),
                 description=esc(item["description"]),
                 counterparty=esc(item.get("counterparty") or "no counterparty"),
             )
         )
     body = [
-        _embed_banner(embed_token),
         '<header class="page-head"><div><p class="eyebrow">Commitments</p>'
         "<h1>Commitments</h1>"
         '<p class="muted">Proposals stay untracked until you confirm them. '
         "Due reminders become candidates, never sends.</p></div></header>",
+        _embed_banner(embed_token),
         '<h2 id="tracked">Tracked commitments</h2>',
         '<ul class="plain" data-commitments>{}</ul>'.format(
             "".join(rows) or '<li class="muted">No commitments.</li>'
@@ -1249,7 +1306,10 @@ def approvals_page(
             )
         rows.append(
             '<li class="row{selected}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
-            '<p class="muted">{risk} · {created}</p><h3>{intent}</h3>'
+            '<p class="card-meta">'
+            '<span class="badge {rcls}">{risk}</span>'
+            "<time>{created}</time></p>"
+            "<h3>{intent}</h3>"
             "{finding_note}"
             '<pre class="diff" data-diff>{diff}</pre>'
             '<form method="post" action="/ui/approvals/{run_id}">'
@@ -1262,7 +1322,8 @@ def approvals_page(
                 run_id=esc(run.get("id", "")),
                 label=esc(run.get("intent", "")),
                 risk=esc(run.get("risk", "risk")),
-                created=esc(run.get("created_at", "")),
+                rcls=esc(_risk_class(run.get("risk"))),
+                created=esc(_short_time(run.get("created_at", ""))),
                 intent=esc(run.get("intent", run.get("tool", "run"))),
                 finding_note=finding_note,
                 diff=esc(diff),
@@ -1447,14 +1508,15 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
             '<div class="run-main">'
             '<a class="run-title" href="/ui/runs/{id}">{intent}</a>'
             '<span class="run-sub"><code>{tool}</code><span class="sep">·</span>'
-            '{created}<code class="run-id">{short}</code></span>'
+            "{created}</span>"
             "</div>"
-            '<span class="run-risk">{risk}</span>'
+            '<span class="badge {rcls} run-risk">{risk}</span>'
             '<span class="run-go" aria-hidden="true">→</span>'
             "</li>".format(
                 id=esc(run_id),
                 cls=esc(_state_class(run_state)),
                 state=esc(run_state),
+                rcls=esc(_risk_class(run.get("risk"))),
                 risk=esc(run.get("risk") or "risk"),
                 created=esc(_short_time(run.get("created_at"))),
                 intent=esc(
@@ -1463,7 +1525,6 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
                     )
                 ),
                 tool=esc(run.get("tool") or ""),
-                short=esc(_short_hash(run_id)),
             )
         )
     options = ['<option value="">all states</option>']
@@ -1552,8 +1613,10 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
     for step in steps:
         step_rows.append(
             '<li class="row" data-step="{seq}">'
-            '<p class="muted">#{seq} · {kind}</p>'
-            '<pre class="diff">hash      {hash}\nprev_hash {prev}</pre>'
+            '<p class="step-head"><span class="badge tag">#{seq}</span>'
+            '<span class="kind">{kind}</span></p>'
+            '<dl class="hashes"><dt>hash</dt><dd><code>{hash}</code></dd>'
+            "<dt>prev_hash</dt><dd><code>{prev}</code></dd></dl>"
             "<details><summary>Payload</summary>"
             '<pre class="diff">{payload}</pre></details></li>'.format(
                 seq=esc(step.get("seq")),
