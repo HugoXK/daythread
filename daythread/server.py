@@ -350,6 +350,25 @@ def _make_handler(
                 if path.startswith("/ui/approvals/"):
                     self._handle_ui_approval(path, method, conn, request_id)
                     return
+                if path == "/ui/runs" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.runs_page(
+                            conn,
+                            page_nonce,
+                            state=(query.get("state", [""])[0] or "")[:40],
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path.startswith("/ui/runs/"):
+                    self._handle_ui_run(path, method, conn, request_id)
+                    return
                 if path == "/ui/conflicts" and method == "GET":
                     if not _ui_enabled(conn):
                         self._problem(error_for_code("not_found"), request_id)
@@ -1047,6 +1066,31 @@ def _make_handler(
             if request_id:
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
+
+        def _handle_ui_run(
+            self, path: str, method: str, conn, request_id: str
+        ) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            match = re.match(r"^/ui/runs/([0-9a-f]{32})$", path)
+            if not match:
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            if method != "GET":
+                self._problem(
+                    error_for_code("method_not_allowed"),
+                    request_id,
+                    extra_headers={"Allow": "GET"},
+                )
+                return
+            page_nonce = ui.nonce()
+            try:
+                document = ui.run_detail_page(conn, page_nonce, match.group(1))
+            except KeyError:
+                self._problem_page(error_for_code("not_found"), request_id)
+                return
+            self._html(200, document, request_id, page_nonce)
 
         def _handle_ui_conflict(self, path: str, conn, request_id: str) -> None:
             if not _ui_enabled(conn):

@@ -439,5 +439,96 @@ class ApprovalPreviewMarkers(UiV2Test):
         self.assertIn("preview redacted after a redactor error", body)
 
 
+class RunsLedger(UiV2Test):
+    def completed_note(self, content="three directions"):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {"path": "launch.md", "content": content},
+            intent="capture",
+        )
+        self.conn.commit()
+        return run
+
+    def test_runs_list_links_to_detail_and_filters_by_state(self):
+        completed = self.completed_note()
+        pending = self.pending(intent="send the deck")
+        status, _, body = self.get("/ui/runs")
+        self.assertEqual(status, 200)
+        self.assertIn('href="/ui/runs"', body)
+        self.assertIn('data-runs', body)
+        self.assertIn('data-run-row="{}"'.format(completed["id"]), body)
+        self.assertIn('href="/ui/runs/{}"'.format(completed["id"]), body)
+        self.assertIn("pending_approval", body)
+        status, _, filtered = self.get("/ui/runs?state=pending_approval")
+        self.assertEqual(status, 200)
+        self.assertIn('data-run-row="{}"'.format(pending["id"]), filtered)
+        self.assertNotIn('data-run-row="{}"'.format(completed["id"]), filtered)
+
+    def test_detail_recomputes_ledger_and_redacts_credentials(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "note.write",
+            {
+                "path": "launch.md",
+                "content": "three directions",
+                "token": "s3cr3t-value",
+            },
+            intent="capture",
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-ledger-status="verified"', body)
+        self.assertIn('data-step="0"', body)
+        self.assertIn("prev_hash", body)
+        self.assertNotIn("s3cr3t-value", body)
+        self.assertIn("[redacted]", body)
+
+    def test_detail_redacts_a_dlp_pattern_and_names_the_rule(self):
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": "token {}".format(secret),
+            },
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret, body)
+        self.assertIn("[REDACTED:aws_access_key]", body)
+        self.assertIn("data-dlp-findings", body)
+
+    def test_tampered_ledger_is_visible(self):
+        run = self.completed_note()
+        self.conn.execute(
+            "UPDATE run_steps SET hash = ? WHERE run_id = ? AND seq = 0",
+            ("0" * 64, run["id"]),
+        )
+        self.conn.commit()
+        _, _, body = self.get("/ui/runs/{}".format(run["id"]))
+        self.assertIn('data-ledger-status="tampered"', body)
+        self.assertIn("data-first-bad", body)
+        self.assertIn("ledger tampered", body)
+
+    def test_unknown_run_and_read_only_route_fail_closed(self):
+        self.assertEqual(self.get("/ui/runs/" + "0" * 32)[0], 404)
+        self.assertEqual(self.get("/ui/runs/not-a-run")[0], 404)
+        run = self.completed_note()
+        status, _, _ = self.post("/ui/runs/{}/undo".format(run["id"]), {})
+        self.assertEqual(status, 404)
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get("/ui/runs")[0], 404)
+        self.assertEqual(self.get("/ui/runs/{}".format(run["id"]))[0], 404)
+
+
 if __name__ == "__main__":
     unittest.main()

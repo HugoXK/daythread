@@ -16,7 +16,17 @@ import json
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from . import brief, commitments, consent, controls, memory, planner, proactivity, runtime
+from . import (
+    brief,
+    commitments,
+    consent,
+    controls,
+    ledger,
+    memory,
+    planner,
+    proactivity,
+    runtime,
+)
 from . import connectors as connectors_module
 
 __all__ = [
@@ -276,6 +286,12 @@ main{max-width:860px;margin:0 auto;padding:22px 20px 60px}
 h1{font-size:20px;margin:0 0 4px}
 h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:26px 0 8px}
 .health{font-family:ui-monospace,monospace;color:var(--ok)}
+.badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:0 8px;font-size:12px}
+.badge.ok{color:var(--ok);border-color:var(--ok)}
+.badge.bad{color:var(--bad);border-color:var(--bad)}
+form.filters{margin:8px 0 14px}
+select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#0b1220;color:var(--text)}
+summary{cursor:pointer;padding:4px 0}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px}
 .card.warning{border-color:var(--bad);background:#2a151b}
 code{font-family:ui-monospace,monospace;font-size:12px}
@@ -367,11 +383,13 @@ def _shell(
     return (
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<meta name="description" content="Daythread: local-first, auditable personal agent.">\n'
         "<title>{title} · Daythread</title>\n"
         '<style nonce="{nonce}">{css}</style>\n</head>\n<body>\n'
         '<a class="skip" href="#main">Skip to content</a>\n'
         '<header class="top"><span class="brand">Daythread</span><nav>'
         '<a href="/ui">Today</a><a href="/ui/approvals">Approvals</a>'
+        '<a href="/ui/runs">Runs</a>'
         '<a href="/ui/proactivity">Proactivity</a>'
         '<a href="/ui/commitments">Commitments</a>'
         '<a href="/ui/conflicts">Conflicts</a><a href="/ui/facts">Memory</a>'
@@ -1068,4 +1086,230 @@ def approvals_page(
         {"count": len(runs)},
         _APPROVALS_JS,
         embed_token=embed_token,
+    )
+
+
+_RUN_STATE_CHOICES = (
+    "pending_approval",
+    "approved",
+    "running",
+    "completed",
+    "failed",
+    "denied",
+    "rejected",
+    "undone",
+    "undo_failed",
+    "cancelled",
+)
+
+
+def _state_class(state: str) -> str:
+    if state in ("completed", "undone"):
+        return "ok"
+    if state in ("failed", "undo_failed", "denied", "rejected", "cancelled"):
+        return "bad"
+    return ""
+
+
+def _short_hash(value: Any) -> str:
+    text = str(value or "")
+    return text[:12] + "…" if len(text) > 12 else (text or "—")
+
+
+def _json_block(value: Any, limit: int = 4000) -> str:
+    text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return esc(text)
+
+
+def runs_page(conn, page_nonce: str, state: str = "") -> str:
+    """Read-only run history: every action, newest first, linking to the ledger."""
+    if state not in _RUN_STATE_CHOICES:
+        state = ""
+    history = runtime.list_runs(conn, limit=200)
+    counts: Dict[str, int] = {}
+    for run in history:
+        counts[run["state"]] = counts.get(run["state"], 0) + 1
+    runs = [run for run in history if not state or run["state"] == state]
+    rows = []
+    for run in runs:
+        run_id = str(run.get("id") or "")
+        run_state = str(run.get("state") or "unknown")
+        rows.append(
+            '<li class="row" data-run-row="{id}">'
+            '<p class="muted"><span class="badge {cls}">{state}</span>'
+            " · {risk} · {created}</p>"
+            '<p><strong><a href="/ui/runs/{id}">{intent}</a></strong></p>'
+            '<p class="muted"><code>{tool}</code> · <code>{id}</code></p>'
+            "</li>".format(
+                id=esc(run_id),
+                cls=esc(_state_class(run_state)),
+                state=esc(run_state),
+                risk=esc(run.get("risk") or "risk"),
+                created=esc(run.get("created_at") or ""),
+                intent=esc(
+                    runtime.redact_for_display(
+                        run.get("intent") or run.get("tool") or "run"
+                    )
+                ),
+                tool=esc(run.get("tool") or ""),
+            )
+        )
+    options = ['<option value="">all states</option>']
+    for choice in _RUN_STATE_CHOICES:
+        options.append(
+            '<option value="{value}"{selected}>{label} ({count})</option>'.format(
+                value=esc(choice),
+                selected=" selected" if state == choice else "",
+                label=esc(choice),
+                count=counts.get(choice, 0),
+            )
+        )
+    summary = " · ".join(
+        "{} {}".format(esc(name), count) for name, count in sorted(counts.items())
+    ) or "no runs yet"
+    body = [
+        "<h1>Runs</h1>",
+        '<p class="muted">Every action the agent took, newest first. '
+        "Open a run to inspect its steps, hashes, and ledger verification.</p>",
+        '<p class="muted" data-run-summary>{}</p>'.format(summary),
+        '<form class="filters" method="get" action="/ui/runs">'
+        '<label class="muted" for="run-state">State</label> '
+        '<select id="run-state" name="state">{options}</select> '
+        '<button type="submit">Filter</button></form>'.format(
+            options="".join(options)
+        ),
+        '<ul class="plain" data-runs>',
+        "".join(rows) or '<li class="muted">No runs match this filter.</li>',
+        "</ul>",
+    ]
+    return _shell("Runs", page_nonce, "\n".join(body), {"count": len(runs)}, "")
+
+
+def run_detail_page(conn, page_nonce: str, run_id: str) -> str:
+    """One run as a trust record: metadata, recomputed chain, and steps."""
+    # This is a reader surface, so build it from the display copy: DLP
+    # findings and credential-named keys are masked in args, intent, plan and
+    # every step payload. The verifier still reads the raw ledger rows.
+    run = runtime.display_run(runtime.get_run(conn, run_id))
+    verification = ledger.verify_run_detailed(conn, run_id)
+    steps = run.get("steps") or []
+    if not steps:
+        ledger_status, ledger_class, ledger_label = "empty", "", "no steps to verify"
+    elif verification["ok"]:
+        ledger_status, ledger_class, ledger_label = "verified", "ok", "ledger verified"
+    else:
+        ledger_status, ledger_class, ledger_label = "tampered", "bad", "ledger tampered"
+    run_state = str(run.get("state") or "unknown")
+    errors = "".join(
+        "<li><code>{}</code></li>".format(esc(error))
+        for error in verification.get("errors") or []
+    )
+    first_bad = verification.get("first_bad")
+    first_bad_line = ""
+    if first_bad:
+        first_bad_line = (
+            '<p class="muted" data-first-bad>First bad step: seq {seq} · {kind}'
+            " · expected <code>{expected}</code> · actual <code>{actual}</code></p>"
+        ).format(
+            seq=esc(first_bad.get("seq")),
+            kind=esc(first_bad.get("kind")),
+            expected=esc(_short_hash(first_bad.get("expected"))),
+            actual=esc(_short_hash(first_bad.get("actual"))),
+        )
+    step_rows = []
+    for step in steps:
+        step_rows.append(
+            '<li class="row" data-step="{seq}">'
+            '<p class="muted">#{seq} · {kind}</p>'
+            '<pre class="diff">hash      {hash}\nprev_hash {prev}</pre>'
+            "<details><summary>Payload</summary>"
+            '<pre class="diff">{payload}</pre></details></li>'.format(
+                seq=esc(step.get("seq")),
+                kind=esc(step.get("kind")),
+                hash=esc(step.get("hash")),
+                prev=esc(step.get("prev_hash") or "—"),
+                payload=_json_block(step.get("payload") or {}),
+            )
+        )
+    meta = (
+        '<div class="card" data-run-meta>'
+        '<p><span class="badge {cls}">{state}</span> · {risk} · {taint}</p>'
+        "<p><strong>{intent}</strong></p>"
+        '<p class="muted"><code>{tool}</code> · created {created} · updated {updated}</p>'
+        '<p class="muted">run <code>{id}</code> · trace <code>{trace}</code></p>'
+        "</div>"
+    ).format(
+        cls=esc(_state_class(run_state)),
+        state=esc(run_state),
+        risk=esc(run.get("risk") or "risk"),
+        taint=esc(run.get("taint") or "trusted"),
+        intent=esc(run.get("intent") or run.get("tool") or "run"),
+        tool=esc(run.get("tool") or ""),
+        created=esc(run.get("created_at") or ""),
+        updated=esc(run.get("updated_at") or ""),
+        id=esc(run_id),
+        trace=esc(run.get("trace_id") or "—"),
+    )
+    findings = run.get("findings") or []
+    dlp_info = run.get("dlp") or {}
+    finding_note = ""
+    if findings or dlp_info.get("error"):
+        kinds = ", ".join(
+            sorted({str(finding.get("kind") or "finding") for finding in findings})
+        ) or "none"
+        finding_note = (
+            '<p class="muted" data-dlp-findings="{payload}">DLP findings: {kinds}'
+            "{error}</p>"
+        ).format(
+            payload=esc(json.dumps(findings, ensure_ascii=False, sort_keys=True)),
+            kinds=esc(kinds),
+            error=esc(
+                " (preview redacted after a redactor error)"
+                if dlp_info.get("error")
+                else ""
+            ),
+        )
+    ledger_card = (
+        '<div class="card" data-ledger-status="{status}">'
+        '<p><span class="badge {cls}">{label}</span> · {steps} step(s)</p>'
+        "{findings}{first_bad}"
+        '<p class="muted">The chain is recomputed from every step hash and '
+        "prev_hash on each page load; nothing is trusted from the run row.</p>"
+        "{errors}</div>"
+    ).format(
+        status=esc(ledger_status),
+        cls=esc(ledger_class),
+        label=esc(ledger_label),
+        steps=len(steps),
+        findings=finding_note,
+        first_bad=first_bad_line,
+        errors='<ul class="plain">' + errors + "</ul>" if errors else "",
+    )
+    body = [
+        '<p class="muted"><a href="/ui/runs">← All runs</a></p>',
+        "<h1>Run {}</h1>".format(esc(_short_hash(run_id))),
+        meta,
+        '<h2 id="ledger">Ledger</h2>',
+        ledger_card,
+        '<h2 id="steps">Steps</h2>',
+        '<ul class="plain" data-steps>',
+        "".join(step_rows) or '<li class="muted">No steps recorded.</li>',
+        "</ul>",
+        '<p class="muted">Undo stays in the CLI while this view is read-only: '
+        "<code>dt undo {}</code> verifies the chain before it applies anything.</p>".format(
+            esc(run_id)
+        ),
+        "<details><summary>Arguments</summary>"
+        '<pre class="diff">{}</pre></details>'.format(_json_block(run.get("args") or {})),
+        "<details><summary>Plan</summary>"
+        '<pre class="diff">{}</pre></details>'.format(_json_block(run.get("plan") or {})),
+    ]
+    return _shell(
+        "Run {}".format(_short_hash(run_id)),
+        page_nonce,
+        "\n".join(body),
+        {"run_id": run_id, "ledger": ledger_status},
+        "",
     )

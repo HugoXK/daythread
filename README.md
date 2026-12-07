@@ -479,8 +479,10 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
   CSRF token derived from it instead. An operator can opt in for a process with
   `dt ui --embed-token` or persistently with
   `dt config set api.ui_embed_token 1`; the page then states that the token is
-  in the page and may remain in browser history or caches. Disable the shell with
-  `api.ui_enabled=0`, which closes both pages and the approval route.
+  in the page and may remain in browser history or caches. The Runs view lists
+  every action and recomputes each run's hash chain on open, so a tampered step
+  is visible; undo remains `dt undo <id>`. Disable the shell with
+  `api.ui_enabled=0`, which closes every dashboard page and the approval route.
 - **Release**: SHA256SUMS + SBOM; the manifest includes the SBOM SHA256 and is
   HMAC- or Ed25519-signed. The DSSE/in-toto attestation is verifiable with
   `scripts/attest.py --verify`.
