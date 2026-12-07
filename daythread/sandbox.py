@@ -204,6 +204,9 @@ def _run_db_literals(run_db: Path, home: Path) -> List[Path]:
     resolved and then granted by literal even for a profile that declares no
     write root at all.  Every one of the three names is therefore refused if it
     is a symlink or resolves outside the run home, before any grant is written.
+    A hardlink has no symlink bit to check, so a candidate that exists with
+    ``st_nlink > 1`` is refused too (#430): it is a second name for an inode
+    that another path reaches, and granting it by literal grants that file.
     """
     home_resolved = Path(os.path.realpath(str(home)))
     literals: List[Path] = []
@@ -215,6 +218,14 @@ def _run_db_literals(run_db: Path, home: Path) -> List[Path]:
                 "sandbox-exec grants the run database by literal, and {} is a "
                 "symlink; the run is refused rather than granting its target, "
                 "so the child could not open --db".format(candidate))
+        if candidate.exists():
+            links = os.stat(str(candidate)).st_nlink
+            if links > 1:
+                raise SandboxUnsupported(
+                    "sandbox-exec grants the run database by literal, and {} is "
+                    "a hardlink ({} names share its inode); the run is refused "
+                    "rather than granting every name onto that file, so the "
+                    "child could not open --db".format(candidate, links))
         resolved = candidate.resolve()
         if not _path_covered(resolved, [str(home_resolved)]):
             raise SandboxUnsupported(
