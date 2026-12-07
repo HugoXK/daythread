@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -17,12 +18,13 @@ from datetime import datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from . import (
     __version__,
+    backup,
     brief,
     budgets,
     commitments,
@@ -33,11 +35,13 @@ from . import (
     migrations,
     models,
     net,
+    oauth,
     obs,
     proactivity,
     receipt,
     runtime,
     scheduler,
+    tasks,
     ui,
     webhook,
 )
@@ -425,6 +429,113 @@ def _make_handler(
                     return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
+                    return
+                if path == "/ui/inbox" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.inbox_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                            kind=(query.get("kind", [""])[0] or "")[:40],
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/tasks" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.tasks_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/tasks" and method == "POST":
+                    self._handle_ui_task_create(conn, request_id)
+                    return
+                if path.startswith("/ui/tasks/") and method == "POST":
+                    self._handle_ui_task(path, conn, request_id)
+                    return
+                if path.startswith("/ui/commitments/") and method == "POST":
+                    self._handle_ui_commitment(path, conn, request_id)
+                    return
+                if path == "/ui/connections" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    raw_flash = _read_cookie(
+                        self.headers.get("Cookie"), _CONNECTOR_COOKIE
+                    )
+                    self._html(
+                        200,
+                        ui.connections_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                            notice=_connector_notice(raw_flash),
+                        ),
+                        request_id,
+                        page_nonce,
+                        extra_headers=(
+                            {
+                                "Set-Cookie": "{}={}; Path=/ui; Max-Age=0; "
+                                "HttpOnly; SameSite=Strict".format(
+                                    _CONNECTOR_COOKIE, ""
+                                )
+                            }
+                            if raw_flash
+                            else None
+                        ),
+                    )
+                    return
+                if path.startswith("/ui/connectors/") and method == "POST":
+                    self._handle_ui_connector(path, conn, request_id)
+                    return
+                if path == "/ui/trust" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.trust_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                            home=home,
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/trust" and method == "POST":
+                    self._handle_ui_trust(conn, request_id)
                     return
                 if (
                     method == "POST"
