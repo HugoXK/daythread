@@ -39,6 +39,7 @@ def stats(conn: sqlite3.Connection) -> Dict[str, Any]:
         "scheduler_runs",
         "webhook_events",
         "webhook_subscriptions",
+        "webhook_dlq",
     )
     counts = {}
     for table in tables:
@@ -108,6 +109,7 @@ def prune(
         ("scheduler_runs", "started_at"),
         ("model_cache", "expires_at"),
         ("webhook_events", "ts"),
+        ("webhook_dlq", "created_at"),
     )
     for table, column in simple:
         removed[table] = conn.execute(

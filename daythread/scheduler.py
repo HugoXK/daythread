@@ -62,41 +62,28 @@ def tick(
                 keep_recent_runs=int(get_setting(conn, "maintenance.keep_runs", "200") or 200),
             )
             warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
-            expiring = webhook.list_subscriptions(
-                conn,
-                include_inactive=False,
-                expiring_days=warn_days,
-                now=moment,
+            renewals = webhook.scan_renewals(
+                conn, home, now=moment, warn_days=warn_days
             )
-            for item in expiring:
-                title = "Webhook subscription expiring: {}".format(item["source"])
-                if _has_queued_notification(conn, "webhook_expiry", title):
-                    continue
-                _notify(
-                    conn,
-                    home,
-                    kind="webhook_expiry",
-                    title=title,
-                    body="source {} expires at {}".format(
-                        item["source"], item.get("expires_at") or "-"
-                    ),
-                    delivered=False,
-                    moment=moment,
-                )
-            if expiring:
+            expiring_sources = sorted(
+                item["source"]
+                for item in renewals
+                if item["action"] in ("reminded", "already_reminded")
+            )
+            if expiring_sources:
                 obs.audit(
                     conn,
                     "webhook.expiry.warned",
                     actor="scheduler",
-                    target=",".join(sorted(item["source"] for item in expiring)),
-                    detail={"days": warn_days, "count": len(expiring)},
+                    target=",".join(expiring_sources),
+                    detail={"days": warn_days, "count": len(expiring_sources)},
                 )
             detail = {
                 "decayed_facts": decayed,
                 "archived_facts": archived,
                 "pinned_facts": lifecycle["pinned"],
                 "pruned": pruned,
-                "webhook_expiry_warnings": len(expiring),
+                "webhook_expiry_warnings": len(expiring_sources),
             }
             status = "ok"
         else:
