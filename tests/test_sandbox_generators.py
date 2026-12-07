@@ -221,6 +221,50 @@ class GeneratorTest(unittest.TestCase):
                 writes = self._paths(self._block(policy, "(allow file-write*"))
                 self.assertNotIn(str(self.home), writes)
 
+    def test_seatbelt_refuses_a_symlinked_run_database(self):
+        """#423: a symlink at the ``--db`` name must be refused, not followed.
+
+        ``$HOME/daythread.db`` -> ``$HOME/.ssh/authorized_keys`` would otherwise
+        resolve to the target and be granted by literal in both blocks, so a
+        profile that declares no write root gets a literal write grant on a file
+        the sandbox was supposed to keep out of reach.
+        """
+        secrets = self.home / ".ssh"
+        secrets.mkdir()
+        target = secrets / "authorized_keys"
+        target.write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        (self.home / "daythread.db").symlink_to(target)
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step,
+                run_db=self.home / "daythread.db")
+        message = str(caught.exception)
+        self.assertIn("run database", message)
+        self.assertIn("symlink", message)
+
+    def test_seatbelt_refuses_a_symlinked_wal_sibling(self):
+        """The ``-wal``/``-shm`` names get the same check as the database."""
+        run_db = self.home / "daythread.db"
+        run_db.write_text("", encoding="utf-8")
+        target = self.home / "somewhere-else"
+        target.write_text("", encoding="utf-8")
+        Path(str(run_db) + "-wal").symlink_to(target)
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step, run_db=run_db)
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_seatbelt_refuses_a_run_database_outside_the_run_home(self):
+        """A real file outside the home is refused for the same reason."""
+        outside = Path(tempfile.mkdtemp(prefix="daythread-outside-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        target = outside / "daythread.db"
+        target.write_text("", encoding="utf-8")
+        with self.assertRaises(SandboxUnsupported) as caught:
+            sandbox.seatbelt_profile(
+                SandboxProfile(fs_write=()), self.home, self.step, run_db=target)
+        self.assertIn("outside", str(caught.exception))
+
     def test_seatbelt_limits_fail_closed(self):
         with self.assertRaises(SandboxUnsupported) as caught:
             self._policy(profile_limits())
