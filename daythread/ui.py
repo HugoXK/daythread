@@ -51,6 +51,7 @@ __all__ = [
     "tasks_page",
     "today_page",
     "today_view",
+    "trust_page",
 ]
 
 XSS_PAYLOADS = (
@@ -3044,16 +3045,138 @@ def trust_page(
                 ),
             )
         )
+
+    backup_items = []
+    backup_count = 0
+    backup_dir = Path(home) / "backups" if home is not None else None
+    if backup_dir is not None and backup_dir.is_dir():
+        try:
+            files = sorted(
+                backup_dir.glob("*.json"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            files = []
+        backup_count = len(files)
+        for path in files[:6]:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            backup_items.append(
+                '<li class="backup-row"><code>{name}</code>'
+                '<span class="muted">{size} KB</span></li>'.format(
+                    name=esc(path.name), size=max(1, int(round(size / 1024)))
+                )
+            )
+    backups = "".join(backup_items) or '<li class="empty">No backups yet.</li>'
+
+    safe_on = bool(state.get("safe_mode"))
+    if safe_on:
+        safe_action = (
+            '<form class="inline" method="post" action="/ui/trust">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="safe_off">'
+            '<input type="hidden" name="confirm" value="1">'
+            '<button type="submit">Leave safe mode</button></form>'
+        ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+    else:
+        safe_action = (
+            '<form class="inline" method="post" action="/ui/trust">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="safe_on">'
+            '<button type="submit">Enter safe mode</button></form>'
+        ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+
+    freeze_form = (
+        '<form class="freeze-form" method="post" action="/ui/trust">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="freeze">'
+        '<label class="field"><span>Scope</span><select name="scope">'
+        '<option value="external">external</option>'
+        '<option value="proactivity">proactivity</option>'
+        '<option value="sync">sync</option>'
+        '<option value="all">all</option></select></label>'
+        '<label class="field"><span>Reason</span>'
+        '<input type="text" name="reason" required maxlength="200" '
+        'placeholder="why this must stop"></label>'
+        '<button type="submit">Freeze</button></form>'
+    ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+
+    backup_form = ""
+    if home is not None:
+        backup_form = (
+            '<form class="inline" method="post" action="/ui/trust">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="backup">'
+            '<button type="submit">Create backup now</button></form>'
+        ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+
     body = [
-        "<h1>Memory</h1>",
-        '<p class="muted">Pin facts that must not decay, archive them without '
-        "deleting, or tune importance. Archived facts stay searchable with "
-        "<code>dt fact list --include-archived</code>.</p>",
-        '<ul class="plain">',
-        "".join(rows) or '<li class="muted">No facts yet.</li>',
-        "</ul>",
+        '<header class="page-head"><div><p class="eyebrow">System</p>'
+        "<h1>Trust &amp; safety</h1>"
+        '<p class="muted">The kill switch, safe mode, spend caps and backups. '
+        "Every change is audited with the operator as actor.</p></div></header>",
+        _embed_banner(embed_token),
+        '<div class="stats stats-4">'
+        '<div class="stat"><span class="stat-label">Safe mode</span>'
+        '<span class="stat-value">{safe}</span></div>'
+        '<div class="stat"><span class="stat-label">Frozen scopes</span>'
+        '<span class="stat-value">{frozen}</span></div>'
+        '<div class="stat"><span class="stat-label">Budget today</span>'
+        '<span class="stat-value">{spent}</span></div>'
+        '<div class="stat"><span class="stat-label">Backups</span>'
+        '<span class="stat-value">{backups}</span></div></div>'.format(
+            safe="On" if safe_on else "Off",
+            frozen=len(freezes),
+            spent=_format_money(day_budget.get("used", {}).get("usd", 0.0)),
+            backups=backup_count,
+        ),
+        '<div class="cols trust-cols"><div class="col col-main">',
+        '<section class="panel" data-trust aria-labelledby="safe-mode">'
+        '<div class="panel-head"><h2 id="safe-mode">Safe mode</h2>'
+        '<span class="badge {tone}">{state}</span></div>'
+        "<p>Local-only mode refuses connectors, webhooks, MCP and model egress. "
+        "Leaving it restores the previous egress policy.</p>{action}</section>".format(
+            tone="bad" if safe_on else "ok",
+            state="engaged" if safe_on else "off",
+            action=safe_action,
+        ),
+        '<section class="panel" aria-labelledby="freezes">'
+        '<div class="panel-head"><h2 id="freezes">Kill switch</h2>'
+        '<span class="muted">{}</span></div>'
+        '<ul class="freeze-list">{}</ul>{}'
+        "</section>".format(_count(len(freezes), "active freeze"), freeze_rows, freeze_form),
+        '<section class="panel" aria-labelledby="budget">'
+        '<div class="panel-head"><h2 id="budget">Daily budget</h2>'
+        '<span class="muted">UTC day</span></div>'
+        '<div class="budget-list">{}</div>'
+        '<p class="muted">Caps come from <code>dt budget set --scope day</code>; '
+        "runs stop before they exceed them.</p></section>".format(
+            "".join(budget_rows)
+        ),
+        "</div><div class=\"col col-side\">",
+        '<section class="panel" aria-labelledby="flags">'
+        '<div class="panel-head"><h2 id="flags">Feature flags</h2></div>'
+        '<ul class="flag-list">{}</ul></section>'.format(flag_rows),
+        '<section class="panel" data-backups aria-labelledby="backups">'
+        '<div class="panel-head"><h2 id="backups">Backups</h2>{}</div>'
+        '<ul class="backup-list">{}</ul>'
+        '<p class="muted">Backups are written to <code>backups/</code> under the '
+        "Daythread home and can be restored with <code>dt backup restore</code>."
+        "</p></section>".format(backup_form, backups),
+        "</div></div>",
     ]
-    return _shell("Memory", page_nonce, "\n".join(body), {"count": len(facts)}, "")
+    return _shell(
+        "Trust",
+        page_nonce,
+        "\n".join(body),
+        {"safe_mode": safe_on, "frozen": state.get("frozen", [])},
+        "",
+        embed_token=embed_token,
+    )
+
 
 
 def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
@@ -3081,11 +3204,12 @@ def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
 
 
 def _bar(sent: int, maximum: int) -> str:
-    width = int(round(100 * sent / maximum)) if maximum else 0
-    return (
-        '<div class="bar" role="img" aria-label="{sent} of {maximum} interrupts">'
-        '<span style="width:{width}%"></span></div>'
-    ).format(sent=sent, maximum=maximum, width=max(0, min(width, 100)))
+    return _meter(
+        sent,
+        maximum,
+        "{} of {} interrupts".format(sent, maximum),
+        css="bar",
+    )
 
 
 def proactivity_page(
@@ -3110,14 +3234,16 @@ def proactivity_page(
         for topic in counts["top_muted_topics"]
     ) or '<li class="muted">No muted topics.</li>'
     body = [
-        _embed_banner(embed_token),
-        "<h1>Proactivity</h1>",
-        '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'.format(
+        '<header class="page-head"><div><p class="eyebrow">Transparency</p>'
+        "<h1>Proactivity</h1>"
+        '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'
+        "</div></header>".format(
             esc(report["week_start"]),
             esc(report["week_end"]),
             esc(report["timezone"]),
             esc(report["checksum"][:16]),
         ),
+        _embed_banner(embed_token),
         '<h2 id="interrupts">Interrupts</h2>',
         '<div class="card" data-proactivity-report><p>{} interrupts · {} deferred · {} false positives</p>'
         "<ul class=\"plain\">{}</ul></div>".format(
@@ -3133,7 +3259,7 @@ def proactivity_page(
     ]
     if report.get("incomplete"):
         body.insert(
-            3,
+            2,
             '<p class="card warning">Incomplete: {}</p>'.format(
                 esc(report.get("incomplete_reason", "unknown"))
             ),
@@ -3141,35 +3267,146 @@ def proactivity_page(
     return _shell("Proactivity", page_nonce, "\n".join(body), {"report": report}, "")
 
 
+def _commitment_actions(item: Dict[str, Any], csrf: str) -> str:
+    status = str(item.get("status") or "")
+    identifier = esc(item.get("id") or "")
+    csrf_field = _csrf_field(csrf)
+    next_field = _next_field("/ui/commitments")
+    if status == "proposed":
+        due = str(item.get("due_at") or item.get("due_raw") or "")[:10]
+        return (
+            '<form class="commitment-action" method="post" '
+            'action="/ui/commitments/{id}">{csrf}{next}'
+            '<input type="hidden" name="action" value="confirm">'
+            '<label class="inline-field">Due <input type="date" name="due" '
+            'value="{due}" required></label>'
+            '<button type="submit">Confirm</button></form>'
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="drop">'
+            '<button type="submit">Drop</button></form>'
+        ).format(
+            id=identifier,
+            csrf=csrf_field,
+            next=next_field,
+            due=esc(due),
+        )
+    if status == "active":
+        return (
+            '<form class="commitment-action" method="post" '
+            'action="/ui/commitments/{id}">{csrf}{next}'
+            '<input type="hidden" name="action" value="snooze">'
+            '<label class="inline-field">Until <input type="date" name="until" '
+            'required></label>'
+            '<button type="submit">Snooze</button></form>'
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="complete">'
+            '<button type="submit">Complete</button></form>'
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="drop">'
+            '<button type="submit">Drop</button></form>'
+        ).format(id=identifier, csrf=csrf_field, next=next_field)
+    if status == "needs_review":
+        return (
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="drop">'
+            '<button type="submit">Drop</button></form>'
+        ).format(id=identifier, csrf=csrf_field, next=next_field)
+    return ""
+
+
 def commitments_page(
-    conn, page_nonce: str, embed_token: Optional[str] = None
+    conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     items = commitments.list_commitments(conn)
-    rows = []
-    for item in items:
-        rows.append(
-            '<li class="row" data-commitment="{id}">'
-            '<p class="muted">{status} · due {due}{clarify}</p>'
-            "<h3>{description}</h3>"
-            '<p class="muted">{counterparty}</p></li>'.format(
-                id=esc(item["id"]),
-                status=esc(item["status"]),
-                due=esc(item.get("due_at") or item.get("due_raw") or "unset"),
-                clarify=" · needs clarification" if item.get("needs_clarification") else "",
-                description=esc(item["description"]),
-                counterparty=esc(item.get("counterparty") or "no counterparty"),
+    order = ("proposed", "active", "needs_review", "snoozed", "done", "dropped")
+    labels = {
+        "proposed": "Proposed",
+        "active": "Active",
+        "needs_review": "Needs review",
+        "snoozed": "Snoozed",
+        "done": "Completed",
+        "dropped": "Dropped",
+    }
+    sections = []
+    for status in order:
+        group = [item for item in items if item.get("status") == status]
+        if not group:
+            continue
+        rows = []
+        for item in group:
+            raw_due = item.get("due_at") or item.get("due_raw") or ""
+            due = _brief_time(str(raw_due)[:10]) if raw_due else "unset"
+            clarify = (
+                '<span class="badge warn">needs clarification</span>'
+                if item.get("needs_clarification")
+                else ""
+            )
+            reason = ""
+            if item.get("review_reason"):
+                reason = '<p class="review-reason">{}</p>'.format(
+                    esc(item["review_reason"])
+                )
+            rows.append(
+                '<li class="row commitment-row" id="commitment-{id}" '
+                'data-commitment="{id}">'
+                '<p class="card-meta"><span class="badge {cls}">{status}</span>'
+                '<span class="muted">due {due}</span>{clarify}</p>'
+                "<h3>{description}</h3>"
+                '<p class="muted">{direction} · {counterparty}</p>{reason}'
+                "<div class=\"commitment-actions\">{actions}</div></li>".format(
+                    id=esc(item["id"]),
+                    status=esc(item["status"]),
+                    cls=esc(_state_class(str(item["status"])) or "tag"),
+                    due=esc(due),
+                    clarify=clarify,
+                    description=esc(item["description"]),
+                    direction=esc(item.get("direction") or "outbound"),
+                    counterparty=esc(
+                        item.get("counterparty") or "no counterparty"
+                    ),
+                    reason=reason,
+                    actions=_commitment_actions(item, csrf),
+                )
+            )
+        sections.append(
+            '<section class="commitment-section" aria-labelledby="status-{key}">'
+            '<div class="panel-head"><h2 id="status-{key}">{label}</h2>'
+            '<span class="muted">{count}</span></div>'
+            '<ul class="plain" data-commitments>{rows}</ul></section>'.format(
+                key=status,
+                label=esc(labels[status]),
+                count=_count(len(group), "commitment"),
+                rows="".join(rows),
             )
         )
     body = [
-        _embed_banner(embed_token),
-        "<h1>Commitments</h1>",
+        '<header class="page-head"><div><p class="eyebrow">Follow-through</p>'
+        "<h1>Commitments</h1>"
         '<p class="muted">Proposals stay untracked until you confirm them. '
-        "Due reminders become candidates, never sends.</p>",
-        '<ul class="plain" data-commitments>{}</ul>'.format(
-            "".join(rows) or '<li class="muted">No commitments.</li>'
-        ),
+        "Confirm, snooze, complete or drop without leaving the page; due "
+        "reminders become candidates, never sends.</p></div>"
+        '<div class="head-meta"><a class="head-link" href="/ui/inbox">'
+        'Inbox <span aria-hidden="true">→</span></a></div></header>',
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        "".join(sections)
+        or '<section class="commitment-section">'
+        '<ul class="plain" data-commitments>'
+        '<li class="muted">No commitments. They appear here when you record '
+        "one or a run proposes one.</li></ul></section>",
     ]
-    return _shell("Commitments", page_nonce, "\n".join(body), {"count": len(items)}, "")
+    return _shell(
+        "Commitments",
+        page_nonce,
+        "\n".join(body),
+        {"count": len(items)},
+        "",
+        embed_token=embed_token,
+    )
 
 
 
