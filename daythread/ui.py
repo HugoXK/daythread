@@ -41,10 +41,12 @@ __all__ = [
     "csrf_ok",
     "csrf_token",
     "fuzzy_match",
+    "inbox_page",
     "nonce",
     "palette_items",
     "run_detail_page",
     "runs_page",
+    "tasks_page",
     "today_page",
     "today_view",
 ]
@@ -2015,25 +2017,350 @@ def conflicts_page(
 
 
 
-def facts_page(conn, csrf: str, page_nonce: str) -> str:
-    facts = memory.list_facts(
-        conn,
-        include_sensitive=False,
-        include_archived=True,
-        limit=200,
+def _task_row(
+    task: Dict[str, Any],
+    csrf: str,
+    next_url: str = "/ui/tasks",
+    done: bool = False,
+    editable: bool = False,
+) -> str:
+    title = task.get("title") or "Untitled task"
+    when = "Done" if done else _task_when(task.get("due"))
+    tone = "tag"
+    if not done:
+        if when == "Overdue":
+            tone = "bad"
+        elif when == "Today":
+            tone = "warn"
+    action = "reopen" if done else "complete"
+    label = "Reopen" if done else "Complete"
+    due = str(task.get("due") or "")
+    origin = ""
+    if task.get("source_run"):
+        origin = '<a class="task-origin" href="/ui/runs/{id}">from run</a>'.format(
+            id=esc(task["source_run"])
+        )
+    meta = " · ".join(part for part in (esc(due) if due else "", origin) if part)
+    edit = ""
+    if editable and not done:
+        edit = (
+            '<details class="task-edit"><summary>Edit</summary>'
+            '<form class="task-edit-form" method="post" action="/ui/tasks/{id}">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="edit">'
+            '<label class="field"><span>Title</span>'
+            '<input type="text" name="title" value="{title}" required '
+            'maxlength="500"></label>'
+            '<label class="field"><span>Due</span>'
+            '<input type="date" name="due" value="{due_date}"></label>'
+            '<button type="submit">Save</button></form></details>'
+        ).format(
+            id=esc(task.get("id") or ""),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field(next_url),
+            title=esc(title),
+            due_date=esc(due[:10]),
+        )
+    return (
+        '<li class="task-row{finished}" data-task="{id}">'
+        '<form class="task-toggle" method="post" action="/ui/tasks/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="{action}">'
+        '<button class="task-check" type="submit" title="{label}" '
+        'aria-label="{label} task: {title}"></button></form>'
+        '<span class="task-body"><span class="task-title">{title}</span>'
+        '<span class="task-meta">{meta}</span></span>'
+        '<span class="badge {tone}">{when}</span>{edit}</li>'
+    ).format(
+        finished=" is-done" if done else "",
+        id=esc(task.get("id") or ""),
+        csrf=_csrf_field(csrf),
+        next_field=_next_field(next_url),
+        action=action,
+        label=label,
+        title=esc(title),
+        meta=meta,
+        tone=tone,
+        when=esc(when),
+        edit=edit,
     )
+
+
+def _task_bucket(task: Dict[str, Any], today: date) -> str:
+    text = str(task.get("due") or "").strip()
+    if not text:
+        return "someday"
+    parsed = _parse_moment(text)
+    day = parsed.date() if parsed is not None else None
+    if day is None:
+        try:
+            day = date.fromisoformat(text[:10])
+        except ValueError:
+            return "someday"
+    if day < today:
+        return "overdue"
+    if day == today:
+        return "today"
+    return "upcoming"
+
+
+def tasks_page(
+    conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
+) -> str:
+    today = datetime.now().astimezone().date()
+    counts = tasks_module.summary(conn, today=today)
+    items = tasks_module.list_tasks(conn, include_done=True, limit=500)
+    open_tasks = [item for item in items if item["status"] != "done"]
+    done_tasks = [item for item in items if item["status"] == "done"][:12]
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        "overdue": [],
+        "today": [],
+        "upcoming": [],
+        "someday": [],
+    }
+    for task in open_tasks:
+        buckets[_task_bucket(task, today)].append(task)
+
+    create = (
+        '<section class="panel task-create-panel" aria-labelledby="new-task">'
+        '<div class="panel-head"><h2 id="new-task">New task</h2>'
+        '<span class="muted">stored locally</span></div>'
+        '<form class="task-create" method="post" action="/ui/tasks">'
+        "{csrf}{next_field}"
+        '<label class="field"><span>Task</span>'
+        '<input type="text" name="title" required maxlength="500" '
+        'placeholder="What needs doing?" autocomplete="off"></label>'
+        '<label class="field field-due"><span>Due</span>'
+        '<input type="date" name="due"></label>'
+        '<button class="primary" type="submit">Add task</button>'
+        "</form></section>"
+    ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/tasks"))
+
+    sections = []
+    labels = (
+        ("overdue", "Overdue", "nothing is late"),
+        ("today", "Today", "no tasks due today"),
+        ("upcoming", "Upcoming", "nothing scheduled ahead"),
+        ("someday", "No date", "capture now, schedule later"),
+    )
+    for key, name, empty in labels:
+        group = buckets[key]
+        if not group:
+            continue
+        rows = "".join(
+            _task_row(task, csrf, "/ui/tasks", editable=True) for task in group
+        )
+        sections.append(
+            '<section class="panel task-group" aria-labelledby="group-{key}">'
+            '<div class="panel-head"><h2 id="group-{key}">{name}</h2>'
+            '<span class="muted">{count}</span></div>'
+            '<ul class="task-list">{rows}</ul></section>'.format(
+                key=key,
+                name=esc(name),
+                count=_count(len(group), "task"),
+                rows=rows,
+            )
+        )
+
+    done_block = ""
+    if done_tasks:
+        done_block = (
+            '<details class="panel done-block"><summary>{count} completed</summary>'
+            '<ul class="task-list">{rows}</ul></details>'.format(
+                count=_count(counts["done"], "task"),
+                rows="".join(
+                    _task_row(task, csrf, "/ui/tasks", done=True)
+                    for task in done_tasks
+                ),
+            )
+        )
+
+    empty = ""
+    if not open_tasks:
+        empty = (
+            '<section class="panel empty-panel"><h2>All clear</h2>'
+            '<p>No open tasks. Capture the next small step above, or let a run '
+            "propose one through the approval gate.</p>"
+            '<p class="muted">Tasks are syncable user data; completing one is '
+            "recorded as a sync op.</p></section>"
+        )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Follow-through</p>'
+        "<h1>Tasks</h1>"
+        '<p class="muted">The promises you made to yourself, separate from what '
+        "the agent ran. Overdue first, then today, then the rest.</p></div>"
+        '<div class="head-meta"><a class="head-link" href="/ui/inbox">'
+        'Inbox <span aria-hidden="true">→</span></a></div></header>',
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        '<div class="stats stats-4">'
+        '<div class="stat"><span class="stat-label">Open</span>'
+        '<span class="stat-value">{open}</span></div>'
+        '<div class="stat"><span class="stat-label">Overdue</span>'
+        '<span class="stat-value">{overdue}</span></div>'
+        '<div class="stat"><span class="stat-label">Due today</span>'
+        '<span class="stat-value">{today}</span></div>'
+        '<div class="stat"><span class="stat-label">Completed</span>'
+        '<span class="stat-value">{done}</span></div></div>'.format(
+            open=counts["open"],
+            overdue=counts["overdue"],
+            today=counts["today"],
+            done=counts["done"],
+        ),
+        create,
+        empty,
+        "".join(sections)
+        or '<p class="muted">Nothing open. Add a task above.</p>',
+        done_block,
+    ]
+    return _shell(
+        "Tasks",
+        page_nonce,
+        "\n".join(part for part in body if part),
+        {"counts": counts},
+        "",
+        embed_token=embed_token,
+    )
+
+
+def inbox_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+    kind: str = "",
+) -> str:
+    data = inbox.summary(conn)
+    counts = data["by_kind"]
+    chosen = str(kind or "")
+    if chosen not in ("approval", "conflict", "commitment", "task"):
+        chosen = ""
+    items = [
+        item for item in data["items"] if not chosen or item["kind"] == chosen
+    ]
+
+    filters = []
+    for label, key in (
+        ("All", ""),
+        ("Approvals", "approval"),
+        ("Conflicts", "conflict"),
+        ("Commitments", "commitment"),
+        ("Tasks", "task"),
+    ):
+        count = len(data["items"]) if not key else counts.get(key, 0)
+        filters.append(
+            '<a class="chip{active}" href="/ui/inbox{query}"{current}>'
+            "{label} <span>{count}</span></a>".format(
+                active=" is-active" if chosen == key else "",
+                query="" if not key else "?kind=" + key,
+                current=' aria-current="page"' if chosen == key else "",
+                label=esc(label),
+                count=count,
+            )
+        )
+
     rows = []
-    for fact in facts:
-        flags = []
-        if fact["archived_at"]:
-            flags.append("archived")
-        if fact["pinned"]:
-            flags.append("pinned")
-        if fact["decay_exempt"]:
-            flags.append("decay exempt")
-        actions = []
-        pin_action = "unpin" if fact["pinned"] else "pin"
-        pin_label = "Unpin" if fact["pinned"] else "Pin"
+    for item in items:
+        marker = ' data-{kind}="{id}"'.format(
+            kind=item["kind"], id=esc(item["id"])
+        )
+        if item["kind"] == "task":
+            action = (
+                '<form class="queue-action" method="post" action="/ui/tasks/{id}">'
+                "{csrf}{next_field}"
+                '<input type="hidden" name="action" value="complete">'
+                '<button type="submit">Complete</button></form>'
+            ).format(
+                id=esc(item["id"]),
+                csrf=_csrf_field(csrf),
+                next_field=_next_field("/ui/inbox"),
+            )
+        else:
+            action = (
+                '<a class="queue-cta" href="{href}">{cta} →</a>'
+            ).format(href=esc(item["href"]), cta=esc(item["cta"]))
+        rows.append(
+            '<li class="queue-item"{marker}>'
+            '<span class="badge {tone}">{badge}</span>'
+            '<span class="queue-main"><a class="queue-title" href="{href}">'
+            "{title}</a><span class=\"queue-meta\">{meta}</span></span>"
+            "{action}</li>".format(
+                marker=marker,
+                tone=esc(item["tone"] or "tag"),
+                badge=esc(item["badge"]),
+                href=esc(item["href"]),
+                title=esc(item["title"]),
+                meta=esc(item["meta"]),
+                action=action,
+            )
+        )
+
+    summary = " · ".join(
+        _count(count, kind)
+        for kind, count in sorted(counts.items())
+    ) or "nothing waiting"
+    if chosen:
+        queue_html = "".join(rows) or (
+            '<li class="empty">No {label} right now. '
+            '<a href="/ui/inbox">Show all {total} open items</a>.</li>'
+        ).format(
+            label=esc(chosen),
+            total=len(data["items"]),
+        )
+    else:
+        queue_html = "".join(rows) or (
+            '<li class="empty">Inbox zero. Nothing needs a decision right '
+            "now.</li>"
+        )
+    view_line = "{} · {} in view".format(summary, len(items))
+    if chosen:
+        view_line = "showing {} · {}".format(chosen, _count(len(items), "item"))
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Decisions</p>'
+        "<h1>Inbox</h1>"
+        '<p class="muted">Every approval, conflict, commitment and overdue task '
+        "in one queue. Each item keeps its own rules; tasks can be completed "
+        "here, everything else opens its own page.</p></div></header>",
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        '<p class="queue-summary" role="status" aria-live="polite">'
+        "{}</p>".format(esc(view_line)),
+        '<nav class="chips" aria-label="Filter inbox">{}</nav>'.format(
+            "".join(filters)
+        ),
+        '<ul class="queue inbox-queue">{}</ul>'.format(queue_html),
+        '<p class="muted">Approvals open the full run diff. Conflicts show every '
+        "variant. Commitments can be confirmed, snoozed, completed or dropped "
+        "on their own page.</p>",
+    ]
+    return _shell(
+        "Inbox",
+        page_nonce,
+        "\n".join(body),
+        {"counts": counts, "total": data["total"]},
+        "",
+        embed_token=embed_token,
+    )
+
+
+def _fact_actions(fact: Dict[str, Any], csrf: str) -> str:
+    actions = []
+    pin_action = "unpin" if fact["pinned"] else "pin"
+    pin_label = "Unpin" if fact["pinned"] else "Pin"
+    actions.append(
+        '<form class="inline" method="post" action="/ui/facts/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="{action}">'
+        '<button type="submit">{label}</button></form>'.format(
+            id=esc(fact["id"]),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field("/ui/facts"),
+            action=pin_action,
+            label=pin_label,
+        )
+    )
+    if fact["archived_at"]:
         actions.append(
             '<form class="inline" method="post" action="/ui/facts/{id}">'
             '<input type="hidden" name="csrf" value="{csrf}">'
