@@ -193,6 +193,37 @@ def _run_db_refusal(
     )
 
 
+def _run_db_literals(run_db: Path, home: Path) -> List[Path]:
+    """The database literals for the seatbelt harness, containment-checked (#423).
+
+    ``_run_isolated`` hands the child ``--db <home>/daythread.db`` and
+    ``tool_runner`` writes events, so the policy needs a literal grant for that
+    file and for the ``-wal``/``-shm`` siblings SQLite creates beside it.
+    Resolving those names without a check turns a symlink into a grant on its
+    target: ``$HOME/daythread.db`` -> ``$HOME/.ssh/authorized_keys`` would be
+    resolved and then granted by literal even for a profile that declares no
+    write root at all.  Every one of the three names is therefore refused if it
+    is a symlink or resolves outside the run home, before any grant is written.
+    """
+    home_resolved = Path(os.path.realpath(str(home)))
+    literals: List[Path] = []
+    for candidate in [Path(run_db)] + [
+        Path(str(run_db) + suffix) for suffix in ("-wal", "-shm")
+    ]:
+        if candidate.is_symlink():
+            raise SandboxUnsupported(
+                "sandbox-exec grants the run database by literal, and {} is a "
+                "symlink; the run is refused rather than granting its target, "
+                "so the child could not open --db".format(candidate))
+        resolved = candidate.resolve()
+        if not _path_covered(resolved, [str(home_resolved)]):
+            raise SandboxUnsupported(
+                "sandbox-exec binds only the run home; the run database {} is "
+                "outside it, so the child could not open --db".format(resolved))
+        literals.append(resolved)
+    return literals
+
+
 def enforceability(
     profile: sandbox_profile.SandboxProfile, backend_name: str
 ) -> Optional[str]:
@@ -499,8 +530,7 @@ def seatbelt_profile(
     # without a database literal, so the child died at its first SQLite open.
     granted_writes = [str(item) for item in writes]
     if run_db is not None:
-        db = Path(run_db).resolve()
-        for path in [db] + [Path(str(db) + suffix) for suffix in ("-wal", "-shm")]:
+        for path in _run_db_literals(run_db, home):
             if not _path_covered(path, granted_writes):
                 harness.append(str(path))
     # Harness grant: the step temp directory (#335). ``_child_env`` points the
