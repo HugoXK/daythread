@@ -10,6 +10,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 
 | code | status | category | retryable | what to do |
 | --- | --- | --- | --- | --- |
+| [`approval_scope`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#approval_scope) | 409 | conflict | no | Re-read the approval: it was already consumed, or it is bound to a different session than the one presenting it. |
 | [`approval_stale`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#approval_stale) | 409 | conflict | no | Re-read the run and approve the new diff: the plan changed after the approval was recorded. |
 | [`backup_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#backup_error) | 400 | internal | no | Check the backup path and free space, then run `dt backup create` again. |
 | [`bench_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#bench_error) | 500 | internal | no | Fix the failing bench scenario; `dt bench --json` names the case. |

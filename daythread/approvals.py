@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Union
 from uuid import uuid4
 
 from .db import row_to_dict, utc_now
@@ -35,6 +35,27 @@ APPROVED = "approved"
 REJECTED = "rejected"
 EXPIRED = "expired"
 STALE = "stale"
+
+#: How a decision may be used.  ``once`` authorises one completed run,
+#: ``session`` authorises runs presented from the session it was bound to, and
+#: ``standing`` also writes a consent row in the same transaction.
+ONCE = "once"
+SESSION = "session"
+STANDING = "standing"
+SCOPES = (ONCE, SESSION, STANDING)
+DEFAULT_SCOPE = ONCE
+
+#: A decision normally lives a day.  The per-risk override makes the riskiest
+#: approvals short (an hour) and the read-only ones cheap to re-request.
+DEFAULT_TTL_SECONDS = 24 * 60 * 60
+RISK_TTL_SECONDS = {
+    "read": 72 * 60 * 60,
+    "write": DEFAULT_TTL_SECONDS,
+    "external": DEFAULT_TTL_SECONDS,
+    "destructive": 60 * 60,
+}
+
+_DURATIONS = (("d", 24 * 60 * 60), ("h", 60 * 60), ("m", 60), ("s", 1))
 
 _COLUMNS = (
     "id",
@@ -55,6 +76,86 @@ _COLUMNS = (
     "legacy",
     "created_at",
 )
+
+
+def ttl_seconds(risk: str, expires_in: Optional[str] = None) -> int:
+    """The lifetime of a decision for ``risk``, or the explicit ``expires_in``.
+
+    ``expires_in`` accepts the same durations consent grants use (``90s``,
+    ``30m``, ``12h``, ``7d``).  Anything else is a programming error, so it
+    raises ``ValueError`` instead of falling back to a default.
+    """
+    if expires_in is not None:
+        text = str(expires_in).strip().lower()
+        for unit, seconds in _DURATIONS:
+            if text.endswith(unit) and text[:-1].isdigit():
+                amount = int(text[:-1])
+                if amount <= 0:
+                    raise ValueError("expires_in must be a positive duration")
+                return amount * seconds
+        raise ValueError(
+            "expires_in must look like 90s, 30m, 12h, or 7d (got {!r})".format(
+                expires_in
+            )
+        )
+    return RISK_TTL_SECONDS.get(str(risk or ""), DEFAULT_TTL_SECONDS)
+
+
+def expiry_for(
+    risk: str,
+    now: Optional[datetime] = None,
+    expires_in: Optional[str] = None,
+) -> str:
+    """The ISO timestamp a decision made at ``now`` expires at."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (moment + timedelta(seconds=ttl_seconds(risk, expires_in))).isoformat()
+
+
+def _as_datetime(value: Union[datetime, str, None]) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def receipt_payload(binding: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields a receipt proves, in a stable order.
+
+    Only what the decision rests on: the canonical approval, the diff hash, and
+    how the approval may be used.  Ledger bookkeeping (``created_at``,
+    ``receipt_json``, ``legacy``) stays out so a receipt is a statement about
+    the decision, not about the row.
+    """
+    return {
+        "approval_id": str(binding.get("id") or ""),
+        "run_id": str(binding.get("run_id") or ""),
+        "step_id": binding.get("step_id"),
+        "action": str(binding.get("action") or ""),
+        "resource": str(binding.get("resource") or ""),
+        "risk": str(binding.get("risk") or ""),
+        "taint": str(binding.get("taint") or ""),
+        "diff_hash": str(binding.get("diff_hash") or ""),
+        "scope": str(binding.get("scope") or DEFAULT_SCOPE),
+        "session_id": binding.get("session_id"),
+        "status": str(binding.get("status") or ""),
+        "approver": binding.get("approver"),
+        "decided_at": binding.get("decided_at"),
+        "expires_at": binding.get("expires_at"),
+        "consumed_at": binding.get("consumed_at"),
+    }
 
 
 def diff_hash(diff_json: str) -> str:
@@ -146,11 +247,34 @@ def mark_approved(
     approval_id: str,
     approver: str,
     decided_at: Optional[str] = None,
+    *,
+    scope: Optional[str] = None,
+    session_id: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> None:
-    """Bind the decision to the approver and the time; caller commits."""
+    """Bind the decision to the approver, the time, and how it may be used.
+
+    ``scope``/``session_id``/``expires_at`` are optional so a caller from before
+    #359 keeps working: a row written that way reads as ``once`` with no
+    deadline, exactly like its pre-v38 behaviour.  Caller commits.
+    """
     conn.execute(
-        "UPDATE approvals SET status = ?, approver = ?, decided_at = ? WHERE id = ?",
-        (APPROVED, approver, decided_at or utc_now(), approval_id),
+        "UPDATE approvals SET status = ?, approver = ?, decided_at = ?,"
+        " scope = COALESCE(?, scope), session_id = COALESCE(?, session_id),"
+        " expires_at = COALESCE(?, expires_at), note = COALESCE(?, note)"
+        " WHERE id = ? AND status = ?",
+        (
+            APPROVED,
+            approver,
+            decided_at or utc_now(),
+            scope,
+            session_id,
+            expires_at,
+            note,
+            approval_id,
+            PENDING,
+        ),
     )
 
 
@@ -175,19 +299,44 @@ def mark_expired(conn: sqlite3.Connection, approval_id: str) -> None:
 
 
 def is_expired(
-    binding: Dict[str, Any], now: Optional[datetime] = None
+    binding: Dict[str, Any],
+    now: Optional[Union[datetime, str]] = None,
 ) -> bool:
-    """Whether ``expires_at`` has passed; NULL never expires."""
+    """Whether ``expires_at`` has passed; NULL never expires.
+
+    ``now`` may be a datetime or the ISO string an injected clock returns, so a
+    test can move the clock without patching this module.
+    """
     value = binding.get("expires_at")
     if not value:
         return False
-    try:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
+    moment = _as_datetime(value)
+    if moment is None:
+        # An unreadable deadline fails closed: the decision is spent.
         return True
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment <= (now or datetime.now(timezone.utc))
+    anchor = _as_datetime(now) or datetime.now(timezone.utc)
+    return moment <= anchor
+
+
+def consume(
+    conn: sqlite3.Connection,
+    approval_id: str,
+    now: Optional[str] = None,
+) -> bool:
+    """Spend a ``once`` approval; ``True`` only for the first caller.
+
+    The conditional UPDATE is the single winner: two executors replaying the
+    same approved run cannot both record a consumption.  Caller commits.
+    """
+    cursor = conn.execute(
+        "UPDATE approvals SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
+        (now or utc_now(), approval_id),
+    )
+    return cursor.rowcount == 1
+
+
+def is_consumed(binding: Dict[str, Any]) -> bool:
+    return bool(binding.get("consumed_at"))
 
 
 def mark_rejected(

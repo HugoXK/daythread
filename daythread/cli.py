@@ -31,6 +31,7 @@ from . import (
     connectors,
     consent,
     controls,
+    crypto,
     dlp,
     entities,
     evidence,
@@ -618,6 +619,34 @@ def build_parser() -> argparse.ArgumentParser:
     approve_p = sub.add_parser("approve", help="approve a pending run")
     approve_p.add_argument("run_id")
     approve_p.add_argument(
+        "--scope",
+        choices=("once", "session", "standing"),
+        default=None,
+        help=(
+            "how often the decision may be used: once (default) authorises one "
+            "completed run, session binds it to --session, standing also writes "
+            "a consent grant"
+        ),
+    )
+    approve_p.add_argument(
+        "--expires-in",
+        default=None,
+        metavar="DURATION",
+        help="lifetime of the decision, e.g. 30m/12h/7d (default: 24h, 1h for destructive)",
+    )
+    approve_p.add_argument(
+        "--session",
+        default=None,
+        metavar="ID",
+        help="session id a --scope session decision is bound to",
+    )
+    approve_p.add_argument(
+        "--note",
+        default=None,
+        metavar="TEXT",
+        help="why this decision was made; recorded on the approval row",
+    )
+    approve_p.add_argument(
         "--standing",
         metavar="JSON",
         help='also grant standing consent, e.g. \'{"action":"message.send",'
@@ -634,6 +663,13 @@ def build_parser() -> argparse.ArgumentParser:
             continue
         command = sub.add_parser(name, help=help_text)
         command.add_argument("run_id")
+        if name == "resume":
+            command.add_argument(
+                "--session",
+                default=None,
+                metavar="ID",
+                help="session id, required to resume a session-scoped approval",
+            )
 
     compensate_p = sub.add_parser(
         "compensate", help="compensate the succeeded steps of a failed run"
@@ -697,6 +733,8 @@ def build_parser() -> argparse.ArgumentParser:
     receipt_p.add_argument("--out", default=None, metavar="PATH", help="write the receipt to PATH")
     receipt_p.add_argument("--verify", action="store_true",
                            help="recompute the receipt chain and exit non-zero on tampering")
+    receipt_p.add_argument("--approval-receipt", action="store_true",
+                           help="export the run's decision as an HMAC-signed approval receipt")
     receipt_p.add_argument("--input", default=None, metavar="PATH",
                            help="verify a JSON receipt exported with `dt --json receipt "
                                 "<run_id> --out <path>` instead of a local run")
@@ -1407,7 +1445,16 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
             if not isinstance(standing, dict):
                 raise ValidationError("--standing must be a JSON object")
         _print_run(
-            runtime.approve(conn, home, args.run_id, standing=standing),
+            runtime.approve(
+                conn,
+                home,
+                args.run_id,
+                standing=standing,
+                scope=args.scope,
+                expires_in=getattr(args, "expires_in", None),
+                session_id=getattr(args, "session", None),
+                note=getattr(args, "note", None),
+            ),
             args.as_json,
             steps=True,
         )
@@ -1428,7 +1475,13 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
             steps=True,
         )
     elif cmd == "resume":
-        _print_run(runtime.resume_run(conn, home, args.run_id), args.as_json, steps=True)
+        _print_run(
+            runtime.resume_run(
+                conn, home, args.run_id, session_id=getattr(args, "session", None)
+            ),
+            args.as_json,
+            steps=True,
+        )
     elif cmd == "cancel":
         _print_run(runtime.cancel_run(conn, args.run_id), args.as_json, steps=True)
     elif cmd == "ledger":
@@ -2562,18 +2615,36 @@ def _audit_sink(args: argparse.Namespace, conn) -> None:
 
 def _receipt(args: argparse.Namespace, conn) -> None:
     if args.verify:
+        if getattr(args, "approval_receipt", False):
+            raise ValueError(
+                "receipt --verify reads an exported file; pass --input PATH, not --approval-receipt"
+            )
         _verify_receipt(args, conn)
         return
     if not args.run_id:
         raise ValueError("receipt needs a run id (or --input PATH --verify)")
-    data = receipt.build_receipt(conn, args.run_id)
-    text = receipt.to_json(data) if args.as_json else receipt.to_markdown(data)
+    if getattr(args, "approval_receipt", False):
+        # A signed document is always JSON: Markdown would have to re-serialise
+        # it, and the verifier only reads the JSON form.
+        data = receipt.build_approval_receipt(
+            conn, args.run_id, _approval_receipt_key(args)
+        )
+        text = receipt.to_json(data)
+    else:
+        data = receipt.build_receipt(conn, args.run_id)
+        text = receipt.to_json(data) if args.as_json else receipt.to_markdown(data)
     print(text)
     if args.out:
         try:
             Path(args.out).expanduser().write_text(text + "\n", encoding="utf-8")
         except OSError as exc:
             raise ValueError("cannot write receipt: {}".format(exc))
+
+
+def _approval_receipt_key(args: argparse.Namespace) -> bytes:
+    """The HMAC key for approval receipts, derived from the device master key."""
+    home = Path(args.home).expanduser().resolve()
+    return receipt.approval_receipt_key(crypto.load_or_create_master_key(home))
 
 
 def _verify_receipt(args: argparse.Namespace, conn) -> None:
@@ -2594,7 +2665,12 @@ def _verify_receipt(args: argparse.Namespace, conn) -> None:
                     "dt --json receipt <run_id> --out <path>"
                 )
             raise ValueError("receipt is not valid JSON: {}".format(exc))
-        result = receipt.verify_receipt(data)
+        if isinstance(data, dict) and data.get("kind") == "approval-receipt":
+            result = receipt.verify_approval_receipt(
+                data, _approval_receipt_key(args)
+            )
+        else:
+            result = receipt.verify_receipt(data)
     else:
         if not args.run_id:
             raise ValueError("receipt --verify needs a run id or --input PATH")
