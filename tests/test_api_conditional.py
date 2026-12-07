@@ -2,11 +2,13 @@
 
 import json
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+import daythread.memory as memory
 from daythread.db import connect, init_db
 from daythread.server import ApiServer
 
@@ -130,6 +132,90 @@ class ConditionalFactApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertTrue(body["pinned"])
+
+    def test_if_match_list_accepts_a_member_that_matches(self):
+        fact = self.add()
+        etag = self.etag(fact["id"])
+        status, body, headers = self.request(
+            "POST",
+            "/v1/facts/{}/importance".format(fact["id"]),
+            {"importance": 0.9},
+            # A quoted tag may contain a comma, so the split must respect the
+            # quotes; the current tag is the second member.
+            headers={"If-Match": '"a,b", {}'.format(etag)},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["importance"], 0.9)
+        self.assertNotEqual(headers["ETag"], etag)
+
+    def test_if_match_rejects_the_weak_form_of_the_current_tag(self):
+        fact = self.add()
+        etag = self.etag(fact["id"])
+        status, body, _ = self.request(
+            "POST", "/v1/facts/{}/pin".format(fact["id"]),
+            headers={"If-Match": "W/{}".format(etag)},
+        )
+        self.assertEqual(status, 412)
+        self.assertEqual(body["code"], "precondition_failed")
+
+    def test_concurrent_same_tag_writes_let_exactly_one_win(self):
+        fact = self.add()
+        etag = self.etag(fact["id"])
+        original = memory.set_importance
+        entered = threading.Event()
+        lock = threading.Lock()
+        arrivals = [0]
+        outcomes = {}
+
+        def paused_set_importance(conn, fact_id, importance):
+            with lock:
+                arrivals[0] += 1
+                if arrivals[0] == 2:
+                    entered.set()
+            # Hold the first writer just after the precondition check. At the
+            # old parent both requests reach this point and both write. With
+            # one conditional write the loser is still waiting for the write
+            # lock, then re-reads and gets 412.
+            entered.wait(1.0)
+            return original(conn, fact_id, importance)
+
+        def writer(value):
+            outcomes[value] = self.request(
+                "POST",
+                "/v1/facts/{}/importance".format(fact["id"]),
+                {"importance": value},
+                headers={"If-Match": etag},
+            )
+
+        memory.set_importance = paused_set_importance
+        try:
+            threads = [
+                threading.Thread(target=writer, args=(0.9,)),
+                threading.Thread(target=writer, args=(0.1,)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(15)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+        finally:
+            memory.set_importance = original
+
+        self.assertEqual(
+            sorted(outcome[0] for outcome in outcomes.values()), [200, 412]
+        )
+        loser = next(
+            value for value, outcome in outcomes.items() if outcome[0] == 412
+        )
+        winner = next(
+            value for value, outcome in outcomes.items() if outcome[0] == 200
+        )
+        self.assertEqual(outcomes[loser][1]["code"], "precondition_failed")
+        status, current, _ = self.request(
+            "GET", "/v1/facts/{}".format(fact["id"])
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(current["importance"], winner)
 
     def test_delete_requires_the_current_tag(self):
         fact = self.add()

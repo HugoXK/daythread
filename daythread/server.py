@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple, Union, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -69,6 +69,46 @@ def _fact_etag(payload: Any) -> str:
     """
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return '"{}"'.format(hashlib.sha256(encoded).hexdigest())
+
+
+def _entity_tags(value: str) -> list[str]:
+    """Split an ``If-Match`` value into its comma-separated entity-tags.
+
+    RFC 9110 allows a list (``"a", "b"``) and an opaque tag may itself contain
+    a comma, so only commas outside the quoted tag are separators.
+    """
+    tags = []
+    current = []
+    in_quotes = False
+    for char in value:
+        if char == '"':
+            in_quotes = not in_quotes
+            current.append(char)
+        elif char == "," and not in_quotes:
+            tags.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    tags.append("".join(current).strip())
+    return tags
+
+
+def _if_match_satisfied(supplied: str, current: str) -> bool:
+    """Apply RFC 9110's strong comparison to a whole ``If-Match`` field.
+
+    ``*`` matches any current representation. Any member of a list may match,
+    but a weak tag (``W/"..."``) never does: ``If-Match`` requires the strong
+    comparison function.
+    """
+    supplied = supplied.strip()
+    if supplied == "*":
+        return True
+    for tag in _entity_tags(supplied):
+        if not tag or tag[:2].upper() == "W/":
+            continue
+        if tag == current:
+            return True
+    return False
 
 
 HTML_CONTENT_SECURITY_POLICY = (
@@ -658,11 +698,35 @@ def _make_handler(
                     "precondition_required",
                     "send If-Match: the ETag from GET /v1/facts/{}".format(fact_id),
                 )
-            if supplied != "*" and supplied != current:
+            if not _if_match_satisfied(supplied, current):
                 raise error_for_code(
                     "precondition_failed",
                     "fact {} changed since that ETag; GET it again".format(fact_id),
                 )
+
+        def _conditional_write(
+            self,
+            conn: sqlite3.Connection,
+            fact_id: str,
+            write: Callable[[], Any],
+        ) -> Any:
+            """Run the precondition and the write under one SQLite write lock.
+
+            ``BEGIN IMMEDIATE`` takes the database's single writer slot before
+            the tag is read. A second request carrying the same tag waits for
+            this one to commit, re-reads the new row, and gets 412 instead of
+            overwriting a value it never saw. That is the difference between a
+            check followed by an unrelated UPDATE and a conditional write.
+            """
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._require_if_match(conn, fact_id)
+                result = write()
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
 
         def _route(
             self,
@@ -847,24 +911,40 @@ def _make_handler(
                 fact_id = parts[3]
                 action = parts[4]
                 if action in ("pin", "unpin"):
-                    self._require_if_match(conn, fact_id)
-                    fact = memory.pin_fact(conn, fact_id, pinned=action == "pin")
+                    fact = self._conditional_write(
+                        conn,
+                        fact_id,
+                        lambda: memory.pin_fact(
+                            conn, fact_id, pinned=action == "pin"
+                        ),
+                    )
                     return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 if action == "archive":
-                    self._require_if_match(conn, fact_id)
-                    fact = memory.archive_fact(
-                        conn, fact_id, reason=str(body.get("reason") or "manual")
+                    fact = self._conditional_write(
+                        conn,
+                        fact_id,
+                        lambda: memory.archive_fact(
+                            conn, fact_id, reason=str(body.get("reason") or "manual")
+                        ),
                     )
                     return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 if action == "restore":
-                    self._require_if_match(conn, fact_id)
-                    fact = memory.restore_fact(conn, fact_id)
+                    fact = self._conditional_write(
+                        conn,
+                        fact_id,
+                        lambda: memory.restore_fact(conn, fact_id),
+                    )
                     return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 if action == "importance":
                     if "importance" not in body:
                         raise ValueError("importance is required")
-                    self._require_if_match(conn, fact_id)
-                    fact = memory.set_importance(conn, fact_id, body["importance"])
+                    fact = self._conditional_write(
+                        conn,
+                        fact_id,
+                        lambda: memory.set_importance(
+                            conn, fact_id, body["importance"]
+                        ),
+                    )
                     return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
                 raise KeyError(path)
             if method == "DELETE" and path.startswith("/v1/facts/"):
@@ -872,8 +952,11 @@ def _make_handler(
                 if len(parts) != 4:
                     raise KeyError(path)
                 fact_id = parts[3]
-                self._require_if_match(conn, fact_id)
-                fact = memory.delete_fact(conn, fact_id)
+                fact = self._conditional_write(
+                    conn,
+                    fact_id,
+                    lambda: memory.delete_fact(conn, fact_id),
+                )
                 return _Tagged(200, fact, {"ETag": _fact_etag(fact)})
             if method == "GET" and path == "/v1/budget":
                 run_id = query.get("run", [None])[0]
