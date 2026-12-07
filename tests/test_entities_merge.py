@@ -378,8 +378,8 @@ class DryRunTest(MergeTestBase):
 
 class MigrationTest(MergeTestBase):
     def test_v29_is_registered_and_applies_to_a_v28_database(self):
-        self.assertEqual(migrations.LATEST_VERSION, 34)
-        self.assertEqual(migrations.current_version(self.conn), 34)
+        self.assertEqual(migrations.LATEST_VERSION, 35)
+        self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_moves)")}
         self.assertEqual(columns, {"merge_id", "kind", "row_id", "from_entity", "to_entity"})
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_splits)")}
@@ -390,9 +390,9 @@ class MigrationTest(MergeTestBase):
         self.conn.execute("DROP TABLE entity_merge_moves")
         self.conn.execute("DROP TABLE entity_merge_splits")
         # v30 (approvals), v31 (flags/freezes), v32 (saga compensation), v33
-        # (taint sources) and v34 (embedding store) come after this branch's own
-        # entry; the wind-back has to remove them too, or the drift guard sees
-        # schema_migrations ahead of meta.
+        # (taint sources), v34 (embedding store) and v35 (connector quotas) come
+        # after this branch's own entry; the wind-back has to remove them too, or
+        # the drift guard sees schema_migrations ahead of meta.
         self.conn.execute("DROP TABLE approvals")
         self.conn.execute("DROP TABLE flags")
         self.conn.execute("DROP TABLE freezes")
@@ -400,12 +400,14 @@ class MigrationTest(MergeTestBase):
         self.conn.execute("DROP TABLE taint_sources")
         self.conn.execute("DROP TABLE fact_embeddings")
         self.conn.execute("DROP TABLE embedding_meta")
+        self.conn.execute("DROP TABLE connector_limits")
+        self.conn.execute("DROP TABLE connector_usage")
         self.conn.execute(
-            "DELETE FROM schema_migrations WHERE version IN (29, 30, 31, 32, 33, 34)"
+            "DELETE FROM schema_migrations WHERE version IN (29, 30, 31, 32, 33, 34, 35)"
         )
         self.conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
         self.conn.commit()
-        self.assertEqual(migrations.migrate(self.conn), 34)
+        self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
         self.assertEqual(
             self.scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
                         "AND name IN ('entity_merge_moves', 'entity_merge_splits')"),

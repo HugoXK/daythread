@@ -104,6 +104,51 @@ unknown key would mean accepting an unenforced declaration.
   a keyword this validator does not implement, loading the schema raises
   `schema uses unsupported keyword '<keyword>'`. A directive is never ignored.
 
+## Rate limits and the governor
+
+A manifest's `rate_limits` is the connector's declaration; the governor
+(`daythread/connector_governor.py`) is what spends it. `requests_per_minute`
+is the per-action budget for a UTC minute and `burst` is the extra
+slots an **interactive** call may use; a **background** call never touches the
+burst lane, so a sync cannot starve a call the user just made. `per` is
+recorded by the manifest but not used for keying yet — quotas are per
+`(connector, action)`.
+
+- **Windows are keys, not clocks.** A slot is counted under `m:<UTC minute>`
+  (`m:2026-12-07T04:41`) and `d:<UTC day>` (`d:2026-12-07`). A clock that jumps
+  backwards or forwards lands in a different key, so no arithmetic on elapsed
+  time is involved and a jump can never refill or underflow a bucket.
+- **State survives a restart.** Counters live in `connector_usage`, the
+  effective quota in `connector_limits` (migration 35), so a restart inside a
+  window does not refill it.
+- **A connector cannot raise its own quota.** Re-seeding from a manifest that
+  asks for a higher `rpm`, `daily` or `burst` keeps the stored row and logs a
+  warning; a stricter manifest is applied. Raising is an operator action
+  (`set_limits(..., actor=...)`, audited as `connector.quota_configured`).
+- **Provider backoff is persisted.** `Retry-After` is parsed defensively —
+  a digit string longer than nine characters is capped at one day instead of
+  being converted, and negative, fractional or non-numeric values are ignored —
+  and the deadline is stored so it also survives a restart.
+- **Denials fail closed and are audited once.** An exhausted window raises
+  `EgressDenied` (`code: egress_denied`, `reason` = `minute_quota`,
+  `daily_quota`, `retry_after` or `governor_unavailable`) and writes one
+  `connector.quota_exceeded` audit row per window, not one per refused call. If
+  the governor's own tables are unreadable, external calls are refused instead
+  of allowed.
+- **Counters:** `connector.rate_limited`, `connector.quota_used`,
+  `connector.governor_wait_ms`, `connector.burst_rejections`.
+
+```
+dt connector limits mock.gmail
+dt connector governor mock.gmail list_messages --explain --json
+dt connector governor mock.gmail list_messages --lane interactive --json   # spends a slot
+```
+
+Defaults when a manifest declares nothing: `rpm=60`, `daily=10000`, `burst=10`,
+overridable with `connectors.default_rpm`, `connectors.default_daily` and
+`connectors.default_burst` settings. Corrupt counter rows are reset to zero with
+a warning rather than trusted.
+
 ## Tests
 
 `tests/test_connector_schema.py` covers the valid document and its digest, every
@@ -112,6 +157,12 @@ the same schema (so the schema and the generated manifests cannot drift), the
 command's exit codes and both output modes, the absence of a database file and of
 a socket on the validate path, and the schema loading from an installed
 layout (a zip on `sys.path`, which is how a wheel behaves).
+
+`tests/test_connectors.py::GovernorTest` covers the governor: exact pass/deny
+counts at `rpm=10`, window reset, restart without refill, the interactive burst
+lane, clock jumps, corrupt state, a dropped usage table (fails closed),
+one audit row per denied window, input validation, the seed-raises refusal, and
+both CLI commands.
 
 Out of scope for this slice: the adapter protocol, conformance and cassette
 harnesses, the example third-party connector's code, `connector_versions`, and

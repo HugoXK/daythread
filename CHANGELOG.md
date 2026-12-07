@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Connector calls are now quota-governed (#88): `daythread/connector_governor.py`
+  spends a per-`(connector, action)` budget from a fixed UTC-minute window
+  (`requests_per_minute` from the manifest, plus `burst` for interactive calls
+  only) and a UTC-day budget, with the counters in `connector_usage` and the
+  quota in `connector_limits` (migration 35) so a restart does not refill a
+  bucket. Windows are keys (`m:<minute>`, `d:<day>`), so a clock jump moves to a
+  different window instead of breaking elapsed-time arithmetic; provider
+  `Retry-After` is capped and persisted; a denial raises `EgressDenied` with
+  `reason` `minute_quota`/`daily_quota`/`retry_after`/`governor_unavailable` and
+  writes one `connector.quota_exceeded` audit row per window; unreadable
+  governor state fails closed. A manifest may lower its own quota but a re-seed
+  that would raise it keeps the stored row. New: `dt connector limits [id]`,
+  `dt connector governor <id> <action> [--lane] [--explain]`, and the metrics
+  `connector.rate_limited`, `connector.quota_used`, `connector.governor_wait_ms`,
+  `connector.burst_rejections`.
 - An automatic freeze is now visible as such (#406): `/v1/health`
   `controls.auto_freeze` reports the armed `threshold`/`window_seconds` pair and
   the observed count per wired trigger, plus the newest episode (`trigger`,
