@@ -7,7 +7,8 @@
 
 | Command | Purpose |
 |---|---|
-| `dt init` / `migrate` / `doctor` | initialize, migrate, inspect local state |
+| `dt init` / `migrate` | initialize and migrate the local database |
+| `dt doctor [--json]` | inspect local state, integrity, keychain, scheduler, and disk |
 | `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
 | `dt outbound check --to\|--url\|--repo\|--connector` | offline outbound-target classification |
@@ -19,6 +20,22 @@
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 | `dt redteam [--fast] [--out report.json]` | offline red-team corpus (see below) |
+
+## Doctor report
+
+`dt doctor --json` prints one `daythread.doctor.v1` document: version, schema
+version and drift, integrity, writability, token presence, sandbox backend and
+per-tool refusals, model egress, webhooks, net policy, UI flag, policy,
+entity/count totals, OS keychain availability, the latest scheduler tick, and
+free/total disk. The human output keeps its existing lines and appends
+`keychain`, `scheduler`, and `disk_free`.
+
+The JSON report carries **no path and no secret**: `home` and `db` are
+existence/size booleans and the API token is reported only as `api_token:
+true`. `keychain` names the OS helper that is installed (`security` on macOS,
+`secret-tool` on Linux), not a claim that the token is stored there; the token
+is still the `0600` file. A platform where free space cannot be read reports
+`disk: null`, never `0`.
 
 ## Bench suites and baselines
 

@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import sys
 import tempfile
 import traceback
@@ -63,7 +64,15 @@ from . import (
     webhook,
 )
 from .crypto import SecretVault
-from .db import canonical, connect, get_setting, init_db, is_initialized, set_setting
+from .db import (
+    canonical,
+    connect,
+    get_setting,
+    init_db,
+    is_initialized,
+    row_to_dict,
+    set_setting,
+)
 from .errors import (
     BenchError,
     DaythreadError,
@@ -303,7 +312,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--fail-on", choices=dlp.FAIL_ON_CHOICES, default="any",
         help="which findings exit 3 (default: any)",
     )
-    sub.add_parser("doctor", help="check local state and integrity")
+    doctor = sub.add_parser("doctor", help="check local state and integrity")
+    doctor.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable report with no paths or secrets",
+    )
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
 
     config = sub.add_parser("config", help="show or set local settings")
@@ -1288,7 +1301,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "dlp":
         args.exit_code = _dlp(args)
     elif cmd == "doctor":
-        _doctor(conn, home, db_path)
+        _doctor(conn, home, db_path, as_json=getattr(args, "as_json", False))
     elif cmd == "config":
         _config(args, conn)
     elif cmd == "demo":
@@ -3683,7 +3696,8 @@ def _net(args: argparse.Namespace, conn) -> None:
             print(host)
 
 
-def _doctor(conn, home: Path, db_path: Path) -> None:
+def _doctor_report(conn, home: Path, db_path: Path) -> Dict[str, Any]:
+    """The machine-readable doctor report; carries no token, secret, or path."""
     version = migrations.current_version(conn)
     integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
     counts = {}
@@ -3699,76 +3713,166 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
         "mcp_servers",
     ):
         counts[table] = conn.execute("SELECT COUNT(*) FROM {}".format(table)).fetchone()[0]
-    latest = migrations.LATEST_VERSION
-    print("home:        {}".format(home))
-    print("db:          {}".format(db_path))
-    print("schema:      v{}{}".format(version, " (latest)" if version == latest else " (expected v{})".format(latest)))
     registry = migrations.status(conn)
-    print("registry:    {} applied rows, {} drift{}".format(
-        len(registry["applied"]),
-        len(registry["drift"]),
-        " (run dt db verify)" if registry["drift"] else "",
-    ))
-    print("integrity:   {}".format(integrity))
-    print("writable:    {}".format(os.access(home, os.W_OK)))
-    print("api_token:   {}".format((home / "api_token").exists()))
     sandbox_backend = get_setting(conn, "sandbox.backend", "none")
-    print("sandbox:     {}".format(sandbox_backend))
+    sandbox_linux: Dict[str, Any] = {}
     if sandbox_backend == "landlock":
-        from . import sandbox_linux
+        from . import sandbox_linux as landlock
 
-        dims = sandbox_linux.dimensions()
-        print("sandbox_linux: {}".format(" ".join(
-            "{}={}".format(key, dims[key]) for key in sorted(dims)
-        )))
+        sandbox_linux = dict(landlock.dimensions())
     from .sandbox_profile import DEFAULT_PROFILE
     from .tools import TOOLS
 
     isolated = [spec for spec in TOOLS.values() if spec.isolated]
     declared = [spec for spec in isolated if spec.sandbox_profile != DEFAULT_PROFILE]
-    print(
-        "sandbox_tools: {} tools, {} isolated, {} declare a profile".format(
-            len(TOOLS), len(isolated), len(declared)
-        )
-    )
+    tools = []
     for spec in declared:
-        # Per tool, not per host: a profile this backend cannot express fails
-        # closed at spawn, so the refusal is reported here instead of found
-        # when the step runs. ``enforceability()`` returns None for ``none``
-        # because that backend can run the plan; the rendering still has to
-        # say it enforces nothing, or the line claims a control that is off.
         if sandbox_backend in ("", "none", "off"):
             verdict = "not enforced: backend none: isolation disabled"
         else:
             reason = sandbox.enforceability(spec.sandbox_profile, sandbox_backend)
             verdict = "enforceable" if reason is None else "refused: {}".format(reason)
-        print("sandbox_tool: {} {}".format(spec.name, verdict))
-    print("model_egress:{}".format(get_setting(conn, "model.egress", "allow")))
+        tools.append({"name": spec.name, "verdict": verdict})
     subscriptions = webhook.list_subscriptions(conn)
     active = [item for item in subscriptions if item.get("status") == "active"]
     paused = [item for item in subscriptions if item.get("status") != "active"]
     warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
     expiring = webhook.list_subscriptions(conn, expiring_days=warn_days)
     renew_required = len([item for item in subscriptions if item.get("renew_required")])
-    print("webhooks:    {} active, {} paused, {} renewal-due<={}d (advisory), {} renew-required".format(
-        len(active), len(paused), len(expiring), warn_days, renew_required
-    ))
     egress = net.policy_from(conn)
-    print("net:         private={} http={} allow_hosts={}".format(
-        "allow" if egress.allow_private else "deny",
-        "allow" if egress.allow_http else "deny",
-        ",".join(sorted(egress.allow_hosts)) or "-",
-    ))
-    print("ui:          {}".format(get_setting(conn, "api.ui_enabled", "1")))
-    print("policy:      {}".format(json.dumps(policy.load_policy(conn), sort_keys=True)))
     aliases = conn.execute("SELECT COUNT(*) FROM entity_aliases").fetchone()[0]
     unnormalized = len(entities.audit_aliases(conn))
-    print("entities:    {} aliases, {} unnormalized{}".format(
-        aliases,
-        unnormalized,
-        " (write aliases through entities.add_alias)" if unnormalized else "",
+    last_tick = conn.execute(
+        "SELECT job, status, started_at, finished_at FROM scheduler_runs"
+        " ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    try:
+        usage = shutil.disk_usage(home)
+        disk = {
+            "free_mb": round(usage.free / (1024.0 * 1024.0), 1),
+            "total_mb": round(usage.total / (1024.0 * 1024.0), 1),
+        }
+    except OSError:
+        disk = None
+    keychain = (
+        "macos-security" if shutil.which("security")
+        else "linux-secret-tool" if shutil.which("secret-tool")
+        else "unavailable"
+    )
+    return {
+        "format": "daythread.doctor.v1",
+        "version": __version__,
+        "home": {"exists": home.exists(), "writable": os.access(home, os.W_OK)},
+        "db": {
+            "exists": db_path.exists(),
+            "bytes": db_path.stat().st_size if db_path.exists() else 0,
+        },
+        "schema": {
+            "version": version,
+            "latest": migrations.LATEST_VERSION,
+            "drift": len(registry["drift"]),
+        },
+        "integrity": integrity,
+        "writable": os.access(home, os.W_OK),
+        "api_token": (home / "api_token").exists(),
+        "sandbox": {
+            "backend": sandbox_backend,
+            "linux": sandbox_linux,
+            "tools": len(TOOLS),
+            "isolated": len(isolated),
+            "declared": len(declared),
+            "refusals": tools,
+        },
+        "model_egress": get_setting(conn, "model.egress", "allow"),
+        "webhooks": {
+            "active": len(active),
+            "paused": len(paused),
+            "expiring": len(expiring),
+            "warn_days": warn_days,
+            "renew_required": renew_required,
+        },
+        "net": {
+            "allow_private": egress.allow_private,
+            "allow_http": egress.allow_http,
+            "allow_hosts": sorted(egress.allow_hosts),
+        },
+        "ui": get_setting(conn, "api.ui_enabled", "1"),
+        "policy": policy.load_policy(conn),
+        "entities": {"aliases": aliases, "unnormalized": unnormalized},
+        "counts": counts,
+        # OS keychain availability, not a claim that a token is stored there:
+        # the API token is still the 0600 file reported by api_token.
+        "keychain": keychain,
+        "scheduler_last_tick": row_to_dict(last_tick) if last_tick else None,
+        "disk": disk,
+    }
+
+
+def _doctor(conn, home: Path, db_path: Path, as_json: bool = False) -> None:
+    if as_json:
+        _print_json(_doctor_report(conn, home, db_path))
+        return
+    report = _doctor_report(conn, home, db_path)
+    version = report["schema"]["version"]
+    latest = report["schema"]["latest"]
+    print("home:        {}".format(home))
+    print("db:          {}".format(db_path))
+    print("schema:      v{}{}".format(version, " (latest)" if version == latest else " (expected v{})".format(latest)))
+    print("registry:    {} applied rows, {} drift{}".format(
+        len(migrations.status(conn)["applied"]),
+        report["schema"]["drift"],
+        " (run dt db verify)" if report["schema"]["drift"] else "",
     ))
-    print("counts:      {}".format(json.dumps(counts, sort_keys=True)))
+    print("integrity:   {}".format(report["integrity"]))
+    print("writable:    {}".format(report["writable"]))
+    print("api_token:   {}".format(report["api_token"]))
+    sandbox_report = report["sandbox"]
+    print("sandbox:     {}".format(sandbox_report["backend"]))
+    if sandbox_report["linux"]:
+        print("sandbox_linux: {}".format(" ".join(
+            "{}={}".format(key, sandbox_report["linux"][key])
+            for key in sorted(sandbox_report["linux"])
+        )))
+    print(
+        "sandbox_tools: {} tools, {} isolated, {} declare a profile".format(
+            sandbox_report["tools"], sandbox_report["isolated"],
+            sandbox_report["declared"]
+        )
+    )
+    for item in sandbox_report["refusals"]:
+        print("sandbox_tool: {} {}".format(item["name"], item["verdict"]))
+    print("model_egress:{}".format(report["model_egress"]))
+    hooks = report["webhooks"]
+    print("webhooks:    {} active, {} paused, {} renewal-due<={}d (advisory), {} renew-required".format(
+        hooks["active"], hooks["paused"], hooks["expiring"],
+        hooks["warn_days"], hooks["renew_required"],
+    ))
+    network = report["net"]
+    print("net:         private={} http={} allow_hosts={}".format(
+        "allow" if network["allow_private"] else "deny",
+        "allow" if network["allow_http"] else "deny",
+        ",".join(network["allow_hosts"]) or "-",
+    ))
+    print("ui:          {}".format(report["ui"]))
+    print("policy:      {}".format(json.dumps(report["policy"], sort_keys=True)))
+    print("entities:    {} aliases, {} unnormalized{}".format(
+        report["entities"]["aliases"],
+        report["entities"]["unnormalized"],
+        " (write aliases through entities.add_alias)"
+        if report["entities"]["unnormalized"] else "",
+    ))
+    print("counts:      {}".format(json.dumps(report["counts"], sort_keys=True)))
+    print("keychain:    {}".format(report["keychain"]))
+    tick = report["scheduler_last_tick"]
+    print("scheduler:   {}".format(
+        "none" if tick is None else "{} {} at {}".format(
+            tick["job"], tick["status"], tick["started_at"]))
+    )
+    disk = report["disk"]
+    print("disk_free:   {}".format(
+        "unsupported" if disk is None else "{} MB of {} MB".format(
+            disk["free_mb"], disk["total_mb"]))
+    )
 
 
 def _redteam(args: argparse.Namespace) -> None:
