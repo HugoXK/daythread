@@ -398,6 +398,178 @@ class UiBannerTest(ControlsCase):
         self.assertNotIn("data-controls", self._page())
 
 
+class AutoFreezeStatusTest(ControlsCase):
+    """#406: the auto-freeze read surface for /v1/health and the banner."""
+
+    def _storm(self, count):
+        for index in range(count):
+            obs.audit(
+                self.conn,
+                "breaker.opened",
+                actor="system",
+                target="tool-{}".format(index % 2),
+                detail={"tool": "tool-{}".format(index % 2)},
+            )
+        self.conn.commit()
+
+    def test_before_any_episode_last_is_null_and_armed_shows_the_documented_pair(self):
+        document = controls.auto_freeze_status(self.conn)
+        self.assertIsNone(document["last"])
+        self.assertEqual(
+            document["armed"],
+            [
+                {
+                    "trigger": "breaker_storm",
+                    "threshold": 3,
+                    "window_seconds": 300,
+                    "observed": 0,
+                }
+            ],
+        )
+
+    def test_armed_observed_counts_the_window(self):
+        self._storm(2)
+        document = controls.auto_freeze_status(self.conn)
+        self.assertEqual(document["armed"][0]["observed"], 2)
+
+    def test_last_carries_the_episode_detail_while_active(self):
+        self._storm(4)
+        controls.auto_freeze(self.conn, "breaker_storm", 4)
+        document = controls.auto_freeze_status(self.conn)
+        last = document["last"]
+        self.assertEqual(last["trigger"], "breaker_storm")
+        self.assertEqual(last["observed"], 4)
+        self.assertEqual(last["threshold"], 3)
+        self.assertEqual(last["window_seconds"], 300)
+        self.assertTrue(last["active"])
+        self.assertTrue(last["freeze_id"])
+        self.assertTrue(last["created_at"])
+        freeze = controls.active_freezes(self.conn)[0]
+        self.assertEqual(last["freeze_id"], freeze["id"])
+        self.assertEqual(last["created_at"], freeze["created_at"])
+
+    def test_last_stays_after_unfreeze_and_is_inactive(self):
+        self._storm(3)
+        controls.auto_freeze(self.conn, "breaker_storm", 3)
+        controls.unfreeze(self.conn, "all")
+        document = controls.auto_freeze_status(self.conn)
+        self.assertEqual(document["last"]["trigger"], "breaker_storm")
+        self.assertFalse(document["last"]["active"])
+
+    def test_a_manual_freeze_is_not_an_auto_freeze_episode(self):
+        controls.freeze(self.conn, "external", "incident 42")
+        self.assertIsNone(controls.auto_freeze_status(self.conn)["last"])
+
+    def test_an_unknown_reason_never_becomes_last(self):
+        controls.freeze(self.conn, "external", "auto_freeze:made_up")
+        self.assertIsNone(controls.auto_freeze_status(self.conn)["last"])
+
+    def test_an_unreadable_store_reads_empty_instead_of_raising(self):
+        self.conn.execute("ALTER TABLE freezes DROP COLUMN cleared_by")
+        self.assertEqual(controls.auto_freeze_status(self.conn), {"armed": [], "last": None})
+
+    def _corrupt_detail(self, values):
+        row = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'ops.auto_freeze' ORDER BY ts DESC"
+        ).fetchone()
+        detail = json.loads(row[0])
+        detail.update(values)
+        self.conn.execute(
+            "UPDATE audit SET detail = ? WHERE action = 'ops.auto_freeze'",
+            (json.dumps(detail),),
+        )
+        self.conn.commit()
+
+    def test_a_detail_with_the_wrong_types_falls_back_to_the_current_settings(self):
+        # #406 F1: the key is present but the value is not an int.  Rendering it
+        # must not raise: the read surface falls back to the armed pair instead.
+        self._storm(4)
+        controls.auto_freeze(self.conn, "breaker_storm", 4)
+        self._corrupt_detail(
+            {"observed": "seven", "threshold": None, "window_seconds": [300]}
+        )
+        last = controls.auto_freeze_status(self.conn)["last"]
+        self.assertEqual(last["trigger"], "breaker_storm")
+        self.assertEqual(last["observed"], 0)
+        self.assertEqual(last["threshold"], 3)
+        self.assertEqual(last["window_seconds"], 300)
+        self.assertTrue(last["active"])
+
+    def test_a_detail_that_is_not_an_object_is_skipped_not_raised(self):
+        self._storm(3)
+        controls.auto_freeze(self.conn, "breaker_storm", 3)
+        self.conn.execute(
+            "UPDATE audit SET detail = ? WHERE action = 'ops.auto_freeze'",
+            ("[1, 2, 3]",),
+        )
+        self.conn.commit()
+        last = controls.auto_freeze_status(self.conn)["last"]
+        self.assertEqual(
+            (last["observed"], last["threshold"], last["window_seconds"]),
+            (0, 3, 300),
+        )
+
+    def test_episode_totals_count_each_trigger(self):
+        self._storm(3)
+        controls.auto_freeze(self.conn, "breaker_storm", 3)
+        self.assertEqual(controls.auto_freeze_totals(self.conn), {"breaker_storm": 1})
+        controls.unfreeze(self.conn, "all")
+        controls.auto_freeze(self.conn, "breaker_storm", 5)
+        self.assertEqual(controls.auto_freeze_totals(self.conn), {"breaker_storm": 2})
+
+
+class AutoFreezeBannerTest(ControlsCase):
+    def _page(self):
+        from daythread import ui
+
+        return ui.today_page(self.conn, "csrf", "nonce")
+
+    def _storm(self, count):
+        for index in range(count):
+            obs.audit(
+                self.conn,
+                "breaker.opened",
+                actor="system",
+                target="tool-2",
+                detail={"tool": "tool-2"},
+            )
+        self.conn.commit()
+
+    def test_auto_freeze_banner_says_it_was_automatic_with_the_numbers(self):
+        self._storm(4)
+        controls.auto_freeze(self.conn, "breaker_storm", 4)
+        page = self._page()
+        self.assertIn(
+            "External actions frozen automatically: breaker storm "
+            "(4 openings in 300 s).",
+            page,
+        )
+        self.assertNotIn("auto_freeze:breaker_storm", page)
+        self.assertNotIn("dismiss", page.lower())
+
+    def test_auto_banner_without_audit_detail_falls_back_to_the_fixed_label(self):
+        self.conn.execute(
+            "INSERT INTO freezes(id, scope, reason, created_at) VALUES(?, ?, ?, ?)",
+            ("freeze-no-detail", "external", "auto_freeze:breaker_storm", "2026-01-01T00:00:00+00:00"),
+        )
+        self.conn.commit()
+        page = self._page()
+        self.assertIn("External actions frozen automatically: breaker storm.", page)
+        self.assertNotIn("auto_freeze:breaker_storm", page)
+
+    def test_manual_freeze_text_is_unchanged(self):
+        controls.freeze(self.conn, "external", "incident 42")
+        self.assertIn("Frozen (external): incident 42", self._page())
+        self.assertNotIn("frozen automatically", self._page())
+
+    def test_manual_reason_is_escaped(self):
+        controls.freeze(self.conn, "external", '<script>alert("x")</script> & <b>')
+        page = self._page()
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertIn("&amp;", page)
+
+
 class StatusTest(ControlsCase):
     def test_status_document_covers_all_three(self):
         controls.set_flag(self.conn, "crdt_sync", True)

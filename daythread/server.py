@@ -261,9 +261,17 @@ def _make_handler(
                 if path == "/v1/health":
                     payload = {"ok": True, "version": __version__}
                     try:
-                        payload["controls"] = controls.status(conn)
+                        document = controls.status(conn)
+                        document["auto_freeze"] = controls.auto_freeze_status(conn)
+                        payload["controls"] = document
                     except Exception:  # noqa: BLE001 - a status line must not fail health
-                        payload["controls"] = {"safe_mode": False, "frozen": [], "freezes": [], "flags": {}}
+                        payload["controls"] = {
+                            "safe_mode": False,
+                            "frozen": [],
+                            "freezes": [],
+                            "flags": {},
+                            "auto_freeze": {"armed": [], "last": None},
+                        }
                     self._json(200, payload, request_id)
                     return
                 if path == "/ui" and method == "GET":
@@ -1398,6 +1406,30 @@ def _prometheus(conn: sqlite3.Connection) -> str:
     lines.append("# TYPE daythread_frozen_scope gauge")
     for scope in ctl["frozen"]:
         lines.append('daythread_frozen_scope{{scope="{}"}} 1'.format(scope))
+    enabled_flags = ctl.get("flags") or {}
+    lines.append("# TYPE daythread_flag gauge")
+    for name in sorted(controls.FLAG_DEFAULTS):
+        lines.append(
+            'daythread_flag{{name="{}"}} {}'.format(
+                name, 1 if enabled_flags.get(name) else 0
+            )
+        )
+    auto = controls.auto_freeze_status(conn)
+    totals = controls.auto_freeze_totals(conn)
+    last = auto.get("last") or {}
+    lines.append("# TYPE daythread_auto_freeze_total counter")
+    for trigger in controls.AUTO_FREEZE_TRIGGERS:
+        lines.append(
+            'daythread_auto_freeze_total{{trigger="{}"}} {}'.format(
+                trigger, totals.get(trigger, 0)
+            )
+        )
+    lines.append("# TYPE daythread_auto_freeze_active gauge")
+    for trigger in controls.AUTO_FREEZE_TRIGGERS:
+        active = 1 if last.get("trigger") == trigger and last.get("active") else 0
+        lines.append(
+            'daythread_auto_freeze_active{{trigger="{}"}} {}'.format(trigger, active)
+        )
     lines.append("# TYPE daythread_webhook_subscriptions gauge")
     for status in ("active", "paused"):
         count = conn.execute(

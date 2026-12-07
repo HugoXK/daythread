@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- An automatic freeze is now visible as such (#406): `/v1/health`
+  `controls.auto_freeze` reports the armed `threshold`/`window_seconds` pair and
+  the observed count per wired trigger, plus the newest episode (`trigger`,
+  `observed`, `threshold`, `window_seconds`, `freeze_id`, `created_at`,
+  `active`; it stays after `dt unfreeze` with `active: false`). `/metrics` adds
+  `daythread_flag{name}` for every documented flag,
+  `daythread_auto_freeze_total{trigger}` (one per recorded episode, monotonic)
+  and `daythread_auto_freeze_active{trigger}`, with labels bounded by the code's
+  own `FLAG_DEFAULTS`/`AUTO_FREEZE_TRIGGERS`. The banner says
+  `External actions frozen automatically: breaker storm (N openings in W s).`
+  instead of the raw reason token, keeps the manual and safe-mode text
+  byte-for-byte, and stays non-dismissable. An unreadable controls store keeps the
+  fail-closed health document and reports empty auto-freeze state without
+  failing the probe or the scrape. Additive only: no new writes, no migration,
+  no change to gate decisions.
 - Auto-freeze (#121, slice 6): a storm of circuit-breaker openings now closes
   the `external` scope without a human. The engine counts the durable
   `breaker.opened` audit rows over a documented window (`threshold=3`,

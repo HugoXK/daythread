@@ -19,6 +19,7 @@ new value; nothing here needs network access.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -55,6 +56,11 @@ AUTO_FREEZE_DEFAULTS: Dict[str, Dict[str, int]] = {
 }
 AUTO_FREEZE_REASON_PREFIX = "auto_freeze:"
 AUTO_FREEZE_SCOPE = "external"
+# The operator-facing name and the audit action each wired trigger counts.  Both
+# maps are fixed by code, never by settings or rows: a metric label or a banner
+# line must not be able to grow a new value from stored data (#406).
+AUTO_FREEZE_TRIGGER_LABELS: Dict[str, str] = {"breaker_storm": "breaker storm"}
+AUTO_FREEZE_TRIGGER_ACTIONS: Dict[str, str] = {"breaker_storm": "breaker.opened"}
 
 
 def _now() -> str:
@@ -506,6 +512,148 @@ def maybe_auto_freeze(
     if int(observed) < settings["threshold"]:
         return None
     return auto_freeze(conn, trigger, observed)
+
+
+def auto_freeze_label(trigger: str) -> str:
+    """The fixed operator-facing name of ``trigger`` (never stored data)."""
+    return AUTO_FREEZE_TRIGGER_LABELS.get(trigger, trigger)
+
+
+def _auto_freeze_details(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
+    """The ``ops.auto_freeze`` audit details, keyed by ``freeze_id``.
+
+    The row is the durable episode record; the detail carries the numbers the
+    freeze saw.  A malformed or missing detail is skipped, not raised: this is a
+    read surface, and the health probe must not fail because one row is odd.
+    """
+    details: Dict[str, Dict[str, Any]] = {}
+    try:
+        rows = conn.execute(
+            "SELECT detail FROM audit WHERE action = ? ORDER BY ts DESC",
+            ("ops.auto_freeze",),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise ControlStateUnavailable(
+            "auto-freeze audit unreadable: {}".format(exc)
+        ) from exc
+    for row in rows:
+        raw = row["detail"] if not isinstance(row, tuple) else row[0]
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                continue
+        if not isinstance(raw, dict):
+            continue
+        freeze_id = raw.get("freeze_id")
+        if isinstance(freeze_id, str) and freeze_id not in details:
+            details[freeze_id] = raw
+    return details
+
+
+def auto_freeze_totals(conn: sqlite3.Connection) -> Dict[str, int]:
+    """How many recorded auto-freeze episodes each wired trigger has.
+
+    Monotonic because the audit row is immutable: a repeating storm while the
+    scope is frozen writes nothing, so the count moves once per episode.
+    """
+    counts = {trigger: 0 for trigger in AUTO_FREEZE_TRIGGERS}
+    try:
+        rows = conn.execute(
+            "SELECT detail FROM audit WHERE action = ?", ("ops.auto_freeze",)
+        ).fetchall()
+    except sqlite3.Error:
+        return counts
+    for row in rows:
+        raw = row["detail"] if not isinstance(row, tuple) else row[0]
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                continue
+        if isinstance(raw, dict):
+            trigger = raw.get("trigger")
+            if trigger in counts:
+                counts[trigger] += 1
+    return counts
+
+
+def auto_freeze_status(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """The auto-freeze document behind ``/v1/health`` and the banner (#406).
+
+    ``armed`` is the documented threshold pair plus the count in the window for
+    every wired trigger; ``last`` is the newest recorded episode, active or
+    cleared.  An unreadable store reads as empty instead of raising: the health
+    probe keeps its own fail-closed document and this key must not fail it.
+    """
+    try:
+        armed = []
+        for trigger in AUTO_FREEZE_TRIGGERS:
+            settings = auto_freeze_settings(conn, trigger)
+            armed.append(
+                {
+                    "trigger": trigger,
+                    "threshold": settings["threshold"],
+                    "window_seconds": settings["window_seconds"],
+                    "observed": recent_event_count(
+                        conn,
+                        AUTO_FREEZE_TRIGGER_ACTIONS[trigger],
+                        settings["window_seconds"],
+                    ),
+                }
+            )
+        last = _last_auto_freeze(conn)
+    except (ControlStateUnavailable, sqlite3.Error):
+        return {"armed": [], "last": None}
+    return {"armed": armed, "last": last}
+
+
+def _detail_int(detail: Dict[str, Any], key: str) -> Optional[int]:
+    """The detail's ``key`` when it is a real int, else ``None``.
+
+    The rows are stored data: a key present with a string, a list, ``None`` or
+    a bool is malformed, not a reason to raise out of the health probe (#406
+    F1).  ``None`` tells the caller to fall back to the current settings pair.
+    """
+    value = detail.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _last_auto_freeze(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+    """The newest freeze row whose reason is a known auto-freeze trigger."""
+    rows = conn.execute(
+        "SELECT id, scope, reason, created_at, cleared_at, cleared_by FROM freezes "
+        "ORDER BY created_at DESC, id DESC"
+    ).fetchall()
+    if not rows:
+        return None
+    details = _auto_freeze_details(conn)
+    for row in rows:
+        item = dict(row)
+        trigger = auto_freeze_trigger(item["reason"])
+        if trigger is None:
+            continue
+        detail = details.get(item["id"], {})
+        settings = auto_freeze_settings(conn, trigger)
+        observed = _detail_int(detail, "observed")
+        threshold = _detail_int(detail, "threshold")
+        window_seconds = _detail_int(detail, "window_seconds")
+        return {
+            "trigger": trigger,
+            "observed": observed if observed is not None else 0,
+            "threshold": threshold if threshold is not None else settings["threshold"],
+            "window_seconds": (
+                window_seconds
+                if window_seconds is not None
+                else settings["window_seconds"]
+            ),
+            "freeze_id": item["id"],
+            "created_at": item["created_at"],
+            "active": item["cleared_at"] is None,
+        }
+    return None
 
 
 # ----------------------------------------------------------------------- safe mode
