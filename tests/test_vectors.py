@@ -290,7 +290,7 @@ class MigrationV34Test(unittest.TestCase):
         memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
         memory.add_fact(self.conn, "person", "sam", "role", "engineer")
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
-        self.assertEqual(migrations.LATEST_VERSION, 34)
+        self.assertEqual(migrations.LATEST_VERSION, 36)
         self.assertEqual(vectors.count(self.conn), 0)
         tables = {
             row["name"]
@@ -305,7 +305,7 @@ class MigrationV34Test(unittest.TestCase):
         v34 = next(item for item in migrations.MIGRATIONS if item.version == 34)
         self.assertTrue(v34.destructive)
         self.assertEqual(migrations.migrate(self.conn, target=33, snapshot=False), 33)
-        self.assertEqual(migrations.migrate(self.conn), 34)
+        self.assertEqual(migrations.migrate(self.conn, target=34), 34)
         snapshots = list(
             (self.home / "backups").glob("pre-migrate-v33-to-v34-*.db")
         )

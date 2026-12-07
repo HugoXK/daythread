@@ -1065,6 +1065,25 @@ def build_parser() -> argparse.ArgumentParser:
     webhook_sign.add_argument("--payload", required=True)
     webhook_events = webhook_sub.add_parser("events", help="list webhook events")
     webhook_events.add_argument("--limit", type=int, default=50)
+    webhook_dlq = webhook_sub.add_parser("dlq", help="list dead-letter deliveries")
+    webhook_dlq.add_argument("--limit", type=int, default=50)
+    webhook_dlq.add_argument("--status", choices=list(webhook.DLQ_STATUSES), default=None)
+    webhook_replay = webhook_sub.add_parser("replay", help="replay dead-letter deliveries")
+    webhook_replay.add_argument("dlq_id", nargs="?", default=None)
+    webhook_replay.add_argument("--all-failed", action="store_true", dest="all_failed")
+    webhook_replay.add_argument(
+        "--body-file",
+        default=None,
+        help="file with the original delivery body (required for replay)",
+    )
+    webhook_replay.add_argument(
+        "--signature",
+        default=None,
+        help="the original signature header value (required for replay)",
+    )
+    webhook_renew = webhook_sub.add_parser("renew", help="extend a subscription expiry")
+    webhook_renew.add_argument("source")
+    webhook_renew.add_argument("--days", type=int, default=30)
     webhook_sub_cmd = webhook_sub.add_parser("sub", help="manage webhook subscriptions")
     webhook_sub_sub = webhook_sub_cmd.add_subparsers(dest="webhook_sub_cmd", required=True)
     webhook_sub_add = webhook_sub_sub.add_parser("add", help="create a subscription")
@@ -1074,6 +1093,7 @@ def build_parser() -> argparse.ArgumentParser:
     webhook_sub_add.add_argument("--secret", default=None)
     webhook_sub_add.add_argument("--events", default=None, help="comma separated event list stored for the provider (not enforced locally)")
     webhook_sub_add.add_argument("--expires", default=None, help="ISO date kept as a renewal reminder (not enforced locally)")
+    webhook_sub_add.add_argument("--renew-mode", choices=list(webhook.RENEW_MODES), default="manual")
     webhook_sub_ls = webhook_sub_sub.add_parser("ls", help="list subscriptions")
     webhook_sub_ls.add_argument("--active", action="store_true", dest="sub_active")
     webhook_sub_ls.add_argument("--expiring-days", type=int, default=None)
@@ -3682,8 +3702,9 @@ def _doctor(conn, home: Path, db_path: Path) -> None:
     paused = [item for item in subscriptions if item.get("status") != "active"]
     warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
     expiring = webhook.list_subscriptions(conn, expiring_days=warn_days)
-    print("webhooks:    {} active, {} paused, {} renewal-due<={}d (advisory)".format(
-        len(active), len(paused), len(expiring), warn_days
+    renew_required = len([item for item in subscriptions if item.get("renew_required")])
+    print("webhooks:    {} active, {} paused, {} renewal-due<={}d (advisory), {} renew-required".format(
+        len(active), len(paused), len(expiring), warn_days, renew_required
     ))
     egress = net.policy_from(conn)
     print("net:         private={} http={} allow_hosts={}".format(
@@ -4045,6 +4066,69 @@ def _webhook(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             for item in items:
                 print("{}  {:<14} {}".format(item["ts"], item["source"], item["dedupe_key"] or "-"))
+    elif args.webhook_cmd == "dlq":
+        items = webhook.list_dlq(conn, limit=args.limit, status=args.status)
+        if args.as_json:
+            _print_json(items)
+        else:
+            for item in items:
+                print(
+                    "{}  {:<14} {:<9} {:<24} attempts={}".format(
+                        item["created_at"],
+                        item["source"],
+                        item["status"],
+                        item["reason"],
+                        item["attempts"],
+                    )
+                )
+    elif args.webhook_cmd == "replay":
+        body = None
+        if args.body_file:
+            try:
+                body = Path(args.body_file).read_bytes()
+            except OSError as exc:
+                raise ValidationError(
+                    "cannot read --body-file: {}".format(exc)
+                ) from exc
+        result = webhook.replay_dlq(
+            conn,
+            dlq_id=args.dlq_id,
+            all_failed=bool(args.all_failed),
+            home=home,
+            body=body,
+            signature=args.signature,
+        )
+        if args.as_json:
+            _print_json(result)
+        else:
+            for item in result["results"]:
+                if item.get("refused"):
+                    print(
+                        "replay {} refused {}: the original body and signature "
+                        "must be supplied with --body-file and --signature".format(
+                            item["id"], item["refused"]
+                        )
+                    )
+                elif item.get("error"):
+                    print("replay failed {}: {}".format(item["id"], item["error"]))
+                else:
+                    print(
+                        "replay {} applied={} duplicate={}".format(
+                            item["id"], item["applied"], item["duplicate"]
+                        )
+                    )
+    elif args.webhook_cmd == "renew":
+        subscription = webhook.renew_subscription(
+            conn, home, args.source, days=args.days
+        )
+        if args.as_json:
+            _print_json(subscription)
+        else:
+            print(
+                "renewed {} until {}".format(
+                    subscription["source"], subscription.get("expires_at")
+                )
+            )
     elif args.webhook_cmd == "sub":
         _webhook_sub(args, conn, home)
 
@@ -4067,6 +4151,7 @@ def _webhook_sub(args: argparse.Namespace, conn, home: Path) -> None:
                 secret=secret or None,
                 events=events,
                 expires_at=args.expires,
+                renew_mode=args.renew_mode,
             )
         except ValidationError as exc:
             raise ValueError(str(exc))
