@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from daythread import commitments, connectors, controls, memory, runtime, tasks
-from daythread.db import connect, init_db
+from daythread.db import connect, init_db, set_setting
 from daythread.server import ApiServer
 
 
@@ -339,6 +339,38 @@ class ConnectionsPageTest(WorkspaceTest):
         _, _, body = self.get("/ui/connections")
         self.assertIn("dt config set oauth.google.client_id", body)
         self.assertNotIn("Authorize in browser", body)
+
+    def test_local_connector_card_offers_a_working_connect_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.rss"', body)
+        self.assertIn("dt config set connector.local.rss.path", body)
+        self.assertIn("Connect local file", body)
+        self.assertNotIn("oauth.local.client_id", body)
+
+    def test_local_connector_connects_from_the_page(self):
+        feed = self.home / "feed.xml"
+        feed.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<rss version="2.0"><channel><title>t</title>'
+            "<item><title>entry</title></item></channel></rss>",
+            encoding="utf-8",
+        )
+        set_setting(self.conn, "connector.local.rss.path", str(feed))
+        csrf = self.csrf("/ui/connections")
+        status, headers, _ = self.post(
+            "/ui/connectors/local.rss", {"csrf": csrf, "action": "connect"}
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/connections")
+        self.assertEqual(self.connector("local.rss")["status"], "connected")
+
+    def test_local_connector_connect_reports_a_missing_path(self):
+        csrf = self.csrf("/ui/connections")
+        status, _, body = self.post(
+            "/ui/connectors/local.rss", {"csrf": csrf, "action": "connect"}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("connector.local.rss.path", body)
 
     def test_authorize_redirects_to_the_provider(self):
         csrf = self.csrf("/ui/connections")

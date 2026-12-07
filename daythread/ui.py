@@ -2673,6 +2673,18 @@ def _connector_card(
         action = _connector_form(connector_id, csrf, "sync", "Sync now")
     elif auth == "mock":
         action = _connector_form(connector_id, csrf, "connect", "Connect demo")
+    elif auth == "local":
+        action = (
+            '<div class="cli">'
+            '<code id="setup-{id}">dt config set connector.{id}.path '
+            "&lt;absolute-path&gt;</code>"
+            '<button class="mini" type="button" data-copy="setup-{id}">Copy</button>'
+            "</div>"
+            + _connector_form(connector_id, csrf, "connect", "Connect local file")
+            + '<p class="authorize-hint">Point at one RSS 2.0 or Atom file. '
+            "Daythread reads it in place, opens no socket, and stores entries "
+            "only after you connect.</p>"
+        ).format(id=esc(connector_id))
     elif _oauth_ready(conn, oauth_provider):
         action = (
             _connector_form(connector_id, csrf, "authorize", "Authorize in browser")

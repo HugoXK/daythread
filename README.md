@@ -54,7 +54,7 @@ coverage, 75% gate), not feature breadth.
 - **Connectors**: manifest-based registry, mock providers, **OAuth2 + PKCE**
   with a loopback callback, encrypted token storage and refresh, Google and
   Microsoft 365 Calendar/Mail adapters, Feishu/Lark Calendar and Tasks
-  adapters, a read-only GitHub notifications adapter, read sync with
+  adapters, read-only GitHub and local RSS/Atom adapters, read sync with
   retry/backoff, pagination, and incremental cursors (Google `syncToken`,
   Microsoft `deltaLink`), and approval-gated write actions (create/move events,
   draft/send mail, create tasks).
@@ -271,6 +271,11 @@ dt config set oauth.github.client_secret_ref "env:GITHUB_CLIENT_SECRET"
 dt connector auth github.notifications --no-browser
 dt connector sync github.notifications
 dt connector state github.notifications
+
+# Local RSS / Atom (no OAuth, no network).
+dt config set connector.local.rss.path "/absolute/path/feed.xml"
+dt connector connect local.rss
+dt connector sync local.rss
 
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"
