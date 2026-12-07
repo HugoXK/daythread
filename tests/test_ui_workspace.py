@@ -295,3 +295,191 @@ class CommitmentsPageTest(WorkspaceTest):
             )[0],
             404,
         )
+
+
+class ConnectionsPageTest(WorkspaceTest):
+    def test_connect_sync_and_policy_errors(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="mock.gcal"', body)
+        self.assertIn("Connect", body)
+        csrf = self.csrf("/ui/connections")
+
+        status, headers, _ = self.post(
+            "/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"}
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/connections")
+        self.assertEqual(self.connector("mock.gcal")["status"], "connected")
+
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "sync"})[0],
+            303,
+        )
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gmail", {"csrf": csrf, "action": "sync"})[0],
+            400,
+        )
+        self.assertEqual(
+            self.post("/ui/connectors/missing", {"csrf": csrf, "action": "connect"})[0],
+            404,
+        )
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gmail", {"csrf": "bogus", "action": "connect"})[0],
+            403,
+        )
+
+        controls.enter_safe_mode(self.conn)
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gmail", {"csrf": csrf, "action": "connect"})[0],
+            403,
+        )
+        self.assertEqual(self.connector("mock.gmail")["status"], "available")
+
+    def test_oauth_page_explains_the_missing_client_id(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn("dt config set oauth.google.client_id", body)
+        self.assertNotIn("Authorize in browser", body)
+
+    def test_authorize_redirects_to_the_provider(self):
+        csrf = self.csrf("/ui/connections")
+        seen = {}
+
+        def fake(worker, home, connector_id, open_browser=False, on_url=None, **kw):
+            seen["connector"] = connector_id
+            seen["open_browser"] = open_browser
+            on_url("https://accounts.example.test/consent?state=abc")
+
+        with mock.patch("daythread.server.oauth.authorize", side_effect=fake):
+            status, headers, _ = self.post(
+                "/ui/connectors/google.calendar",
+                {"csrf": csrf, "action": "authorize"},
+            )
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            headers.get("Location"),
+            "https://accounts.example.test/consent?state=abc",
+        )
+        self.assertEqual(seen, {"connector": "google.calendar", "open_browser": False})
+
+    def test_authorize_rejects_non_oauth_and_unconfigured_providers(self):
+        csrf = self.csrf("/ui/connections")
+        self.assertEqual(
+            self.post(
+                "/ui/connectors/mock.gcal",
+                {"csrf": csrf, "action": "authorize"},
+            )[0],
+            400,
+        )
+        status, _, body = self.post(
+            "/ui/connectors/google.calendar",
+            {"csrf": csrf, "action": "authorize"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("oauth.google.client_id", body)
+
+
+class ConnectionsSyncTest(WorkspaceTest):
+    def test_sync_flash_is_one_shot_and_reports_counts(self):
+        csrf = self.csrf("/ui/connections")
+        self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"})
+        status, headers, _ = self.post(
+            "/ui/connectors/mock.gcal", {"csrf": csrf, "action": "sync"}
+        )
+        self.assertEqual(status, 303)
+        cookie = headers.get("Set-Cookie") or ""
+        self.assertTrue(
+            cookie.startswith("dt_ui_connector=sync:mock.gcal:"), cookie
+        )
+        value = cookie.split(";", 1)[0]
+        status, page_headers, page = self.get(
+            "/ui/connections", {"Cookie": value}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("data-sync-notice", page)
+        self.assertIn("Synced", page)
+        self.assertIn("Mock Google Calendar", page)
+        self.assertIn("<dt>Stored</dt>", page)
+        self.assertIn("Last 2 synced items", page)
+        self.assertIn("Weekly sync", page)
+        self.assertIn("Max-Age=0", page_headers.get("Set-Cookie") or "")
+        _, _, again = self.get("/ui/connections")
+        self.assertNotIn("data-sync-notice", again)
+
+    def test_disconnect_clears_the_connection(self):
+        csrf = self.csrf("/ui/connections")
+        self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"})
+        status, headers, _ = self.post(
+            "/ui/connectors/mock.gcal",
+            {"csrf": csrf, "action": "disconnect"},
+        )
+        self.assertEqual(status, 303)
+        self.assertTrue(
+            (headers.get("Set-Cookie") or "").startswith(
+                "dt_ui_connector=off:mock.gcal"
+            )
+        )
+        self.assertEqual(self.connector("mock.gcal")["status"], "disconnected")
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="mock.gcal"', body)
+        self.assertIn("Connect demo", body)
+        self.assertIn("disconnected", body)
+
+
+class TrustPageTest(WorkspaceTest):
+    def test_freeze_safe_mode_and_backup(self):
+        _, _, body = self.get("/ui/trust")
+        self.assertIn("data-trust", body)
+        self.assertIn("data-backups", body)
+        csrf = self.csrf("/ui/trust")
+
+        status, _, _ = self.post(
+            "/ui/trust",
+            {"csrf": csrf, "action": "freeze", "scope": "external", "reason": "testing"},
+        )
+        self.assertEqual(status, 303)
+        state = controls.status(self.conn)
+        self.assertEqual([item["scope"] for item in state["freezes"]], ["external"])
+        _, _, body = self.get("/ui/trust")
+        self.assertIn("testing", body)
+
+        self.assertEqual(
+            self.post(
+                "/ui/trust",
+                {"csrf": csrf, "action": "unfreeze", "scope": "external"},
+            )[0],
+            303,
+        )
+        self.assertEqual(controls.status(self.conn)["freezes"], [])
+
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "safe_on"})[0], 303
+        )
+        self.assertTrue(controls.status(self.conn)["safe_mode"])
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "safe_off"})[0], 400
+        )
+        self.assertTrue(controls.status(self.conn)["safe_mode"])
+        self.assertEqual(
+            self.post(
+                "/ui/trust",
+                {"csrf": csrf, "action": "safe_off", "confirm": "1"},
+            )[0],
+            303,
+        )
+        self.assertFalse(controls.status(self.conn)["safe_mode"])
+
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "backup"})[0], 303
+        )
+        backups = list((self.home / "backups").glob("*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "explode"})[0], 400
+        )
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": "bogus", "action": "safe_on"})[0], 403
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
