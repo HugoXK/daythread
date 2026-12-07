@@ -223,6 +223,40 @@ class BudgetEgressDocTest(unittest.TestCase):
         self.assertIn("`measured` and `estimated` totals", section)
 
 
+class SandboxDocAgreementTest(unittest.TestCase):
+    """#341 F3: the field table must not contradict the backend table."""
+
+    def _sandbox(self):
+        return (ROOT / "docs" / "security" / "SANDBOX.md").read_text(encoding="utf-8")
+
+    def test_the_field_table_does_not_revive_the_blanket_refusal(self):
+        """Only `bwrap` refuses a declared `fs_read`; the old row said all three.
+
+        `sandbox-exec` turns it into `(allow file-read*)` subpaths, `docker`
+        into read-only mounts, and `landlock` into read rules, which is what the
+        backend table below already said. The field row is the stale one.
+        """
+        text = self._sandbox()
+        self.assertNotIn(
+            "refused by name on `sandbox-exec`/`docker`/`bwrap`, whose legacy "
+            "surface",
+            text,
+        )
+        self.assertIn("`bwrap` keeps one whole-home surface", text)
+
+    def test_the_narrowed_write_paragraph_names_the_read_write_asymmetry(self):
+        """A read grant is not a write grant (#341 F1), and the doc must say so."""
+        section = " ".join(self._sandbox().split())
+        self.assertIn("a read grant is readable but **not** writable", section)
+        self.assertIn("decided from `fs_write` alone", section)
+
+    def test_the_docker_section_documents_the_single_mount(self):
+        """#341 F2: the read root equal to a write root is mounted once."""
+        section = " ".join(self._sandbox().split())
+        self.assertIn("Duplicate mount point", section)
+        self.assertIn("is mounted once, read-write", section)
+
+
 class ChangelogTest(unittest.TestCase):
     def test_unreleased_section_names_the_dt_net_surface(self):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

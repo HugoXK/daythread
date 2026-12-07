@@ -59,7 +59,7 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(spec.id, connector_id)
             self.assertTrue(spec.name)
             self.assertTrue(spec.version)
-            self.assertIn(spec.auth, ("mock", "oauth2"))
+            self.assertIn(spec.auth, ("mock", "oauth2", "local"))
             self.assertTrue(spec.scopes)
             self.assertTrue(spec.actions)
             if spec.auth == "oauth2":
