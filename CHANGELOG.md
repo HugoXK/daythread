@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Auto-freeze now has all three triggers of #121 slice 6 (#407). `auth_failure`
+  counts the new `ops.auth_failed` rows (one per rejected bearer check, target
+  `api`, reason `unauthorized`, and one per unverified webhook signature, target
+  `webhook:<source>`, reason `invalid_signature`; the presented credential is
+  never stored, and rejections inside one second on one surface collapse into
+  one row). `ledger_tamper` counts `ops.ledger_tamper` rows, written when
+  `verify_run_detailed()` localizes a step body that no longer matches its
+  stored hash (target `run:<id>`, detail `first_bad_seq`/`expected`/`actual`,
+  deduped per run and step). Both are counted with the existing
+  `recent_event_count()` and the existing `auto_freeze()`; defaults are
+  `auth_failure` 5 / 300 s and `ledger_tamper` 1 / 300 s under
+  `controls.auto_freeze.<trigger>.*`. A freeze-store fault propagates from the
+  recorders instead of being swallowed. `docs/CLI.md` describes the triggers,
+  their defaults and the new audit actions.
+
 - An automatic freeze is now visible as such (#406): `/v1/health`
   `controls.auto_freeze` reports the armed `threshold`/`window_seconds` pair and
   the observed count per wired trigger, plus the newest episode (`trigger`,

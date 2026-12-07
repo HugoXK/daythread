@@ -123,16 +123,20 @@ def audit(
     detail: Optional[Dict[str, Any]] = None,
     trace_id: Optional[str] = None,
     commit: bool = True,
+    ts: Optional[str] = None,
 ) -> str:
     """Append one audit row and extend the hash chain.
 
     ``commit=False`` keeps the insert inside the caller's transaction (the
-    migration runner writes its own ``schema.migrate`` row that way).  A database
+    migration runner writes its own ``schema.migrate`` row that way).  ``ts``
+    pins the row's second; only callers that dedupe inside one second use it
+    (#407).  A database
     whose audit table predates v20 falls back to an unchained insert so the old
     schema keeps working.
     """
     audit_id = uuid4().hex
-    ts = utc_now()
+    if ts is None:
+        ts = utc_now()
     redacted = redact(detail or {})
     if not _has_chain(conn):
         conn.execute(

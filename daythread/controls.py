@@ -46,21 +46,37 @@ SAFE_MODE_OFF = "0"
 
 # Auto-freeze (#121 slice 6).  A trigger is armed by a documented threshold pair
 # in ``settings``: ``controls.auto_freeze.<trigger>.threshold`` and ``.window_seconds``.
-# Only ``breaker_storm`` is wired here; the card's other two triggers (repeated
-# auth failures, ledger tamper) have no durable signal to count yet, so they are
-# deliberately absent instead of silently never firing.
+# All three triggers the slice names are wired: ``breaker_storm`` counts the
+# durable ``breaker.opened`` rows, while repeated auth failures and ledger tamper
+# are counted from the rows the recorders below persist (#407).
 AUTO_FREEZE_PREFIX = "controls.auto_freeze"
-AUTO_FREEZE_TRIGGERS = ("breaker_storm",)
+AUTO_FREEZE_TRIGGERS = ("breaker_storm", "auth_failure", "ledger_tamper")
 AUTO_FREEZE_DEFAULTS: Dict[str, Dict[str, int]] = {
     "breaker_storm": {"threshold": 3, "window_seconds": 300},
+    "auth_failure": {"threshold": 5, "window_seconds": 300},
+    # One detected tamper is already an incident: there is no benign rate of a
+    # run body that no longer matches its stored hash.
+    "ledger_tamper": {"threshold": 1, "window_seconds": 300},
 }
 AUTO_FREEZE_REASON_PREFIX = "auto_freeze:"
 AUTO_FREEZE_SCOPE = "external"
+# The audit action each trigger counts (#407).  Declared before the recorder
+# functions below so ``auto_freeze_status``/``/metrics`` read one fixed map.
+AUTH_FAILED_ACTION = "ops.auth_failed"
+LEDGER_TAMPER_ACTION = "ops.ledger_tamper"
 # The operator-facing name and the audit action each wired trigger counts.  Both
 # maps are fixed by code, never by settings or rows: a metric label or a banner
 # line must not be able to grow a new value from stored data (#406).
-AUTO_FREEZE_TRIGGER_LABELS: Dict[str, str] = {"breaker_storm": "breaker storm"}
-AUTO_FREEZE_TRIGGER_ACTIONS: Dict[str, str] = {"breaker_storm": "breaker.opened"}
+AUTO_FREEZE_TRIGGER_LABELS: Dict[str, str] = {
+    "breaker_storm": "breaker storm",
+    "auth_failure": "repeated auth failures",
+    "ledger_tamper": "ledger tamper",
+}
+AUTO_FREEZE_TRIGGER_ACTIONS: Dict[str, str] = {
+    "breaker_storm": "breaker.opened",
+    "auth_failure": AUTH_FAILED_ACTION,
+    "ledger_tamper": LEDGER_TAMPER_ACTION,
+}
 
 
 def _now() -> str:
@@ -517,6 +533,98 @@ def maybe_auto_freeze(
 def auto_freeze_label(trigger: str) -> str:
     """The fixed operator-facing name of ``trigger`` (never stored data)."""
     return AUTO_FREEZE_TRIGGER_LABELS.get(trigger, trigger)
+
+
+def record_auth_failure(
+    conn: sqlite3.Connection,
+    target: str,
+    reason: str,
+    now: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Persist one rejected credential check and feed the auto-freeze counter.
+
+    ``target`` is the surface that rejected the credential (``api`` or
+    ``webhook:<source>``) and ``reason`` is the error code; the presented token
+    or secret is never part of the row.  Rejections inside the same second on
+    the same surface collapse into the row already written for that second: the
+    audit chain is append-only, so a credential spray must not append one row
+    per attempt, while each distinct second still moves the count.
+
+    A freeze-state fault is not swallowed: it propagates so the caller refuses
+    the operation instead of pretending the counter was fed (#407 AC8).
+    """
+    moment = (now or _now())[:19]
+    existing = conn.execute(
+        "SELECT 1 FROM audit WHERE action = ? AND target = ? "
+        "AND substr(ts, 1, 19) = ? LIMIT 1",
+        (AUTH_FAILED_ACTION, target, moment),
+    ).fetchone()
+    if existing is None:
+        obs.audit(
+            conn,
+            AUTH_FAILED_ACTION,
+            actor="system",
+            target=target,
+            detail={"reason": reason},
+            ts=moment,
+        )
+    settings = auto_freeze_settings(conn, "auth_failure")
+    observed = recent_event_count(conn, AUTH_FAILED_ACTION, settings["window_seconds"])
+    return maybe_auto_freeze(conn, "auth_failure", observed)
+
+
+def record_ledger_tamper(
+    conn: sqlite3.Connection,
+    run_id: str,
+    first_bad: Dict[str, Any],
+    now: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Persist one detected ledger tamper and feed the auto-freeze counter.
+
+    Deduped per ``(run_id, first_bad_seq)``: verifying the same damaged run
+    again is the same detection, not a second one, so it adds no row and no
+    count.  A tamper at a different step is a new detection.
+    """
+    seq = int(first_bad["seq"])
+    target = "run:{}".format(run_id)
+    recorded = False
+    for row in conn.execute(
+        "SELECT detail FROM audit WHERE action = ? AND target = ?",
+        (LEDGER_TAMPER_ACTION, target),
+    ).fetchall():
+        raw = row[0]
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                continue
+        if (
+            isinstance(raw, dict)
+            and raw.get("run_id") == run_id
+            and raw.get("first_bad_seq") == seq
+        ):
+            recorded = True
+            break
+    if not recorded:
+        obs.audit(
+            conn,
+            LEDGER_TAMPER_ACTION,
+            actor="system",
+            target=target,
+            detail={
+                "run_id": run_id,
+                "first_bad_seq": seq,
+                "kind": first_bad.get("kind"),
+                "expected": first_bad.get("expected"),
+                "actual": first_bad.get("actual"),
+            },
+            ts=(now or _now())[:19],
+        )
+    settings = auto_freeze_settings(conn, "ledger_tamper")
+    observed = recent_event_count(
+        conn, LEDGER_TAMPER_ACTION, settings["window_seconds"]
+    )
+    return maybe_auto_freeze(conn, "ledger_tamper", observed)
 
 
 def _auto_freeze_details(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:

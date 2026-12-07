@@ -434,6 +434,10 @@ def _make_handler(
                     self._handle_webhook(path, conn, request_id)
                     return
                 if not self._authorized():
+                    # #407: a rejected bearer check is a durable signal, not a
+                    # forgotten 401.  The row carries the surface and the reason
+                    # only; the presented token is never part of it.
+                    controls.record_auth_failure(conn, "api", "unauthorized")
                     self._problem(error_for_code("unauthorized"), request_id)
                     return
                 try:
@@ -1255,6 +1259,9 @@ def _make_handler(
             if not webhook.verify_request(
                 secret, raw, self.headers, mode=mode, max_age=max_age
             ):
+                controls.record_auth_failure(
+                    conn, "webhook:{}".format(source), "invalid_signature"
+                )
                 self._problem(error_for_code("invalid_signature"), request_id)
                 return
             limit = int(get_setting(conn, "webhook.rate_limit_per_minute", "120") or 120)
