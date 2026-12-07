@@ -63,7 +63,7 @@ from . import (
     webhook,
 )
 from .crypto import SecretVault
-from .db import connect, get_setting, init_db, is_initialized, set_setting
+from .db import canonical, connect, get_setting, init_db, is_initialized, set_setting
 from .errors import (
     BenchError,
     DaythreadError,
@@ -4469,7 +4469,19 @@ def _demo(conn, home: Path, args: argparse.Namespace) -> None:
         ("self", "hugo", "commitment", "send the deck to Maya by Friday"),
     ]
     for subject_type, subject_id, predicate, value in facts:
-        memory.add_fact(conn, subject_type, subject_id, predicate, value)
+        # ``dt demo`` is documented as safe to re-run; without this guard a
+        # second run creates a duplicate active fact for every row.
+        existing = conn.execute(
+            """
+            SELECT 1 FROM facts
+            WHERE subject_type = ? AND subject_id = ? AND predicate = ?
+              AND object = ? AND deleted_at IS NULL AND superseded_by IS NULL
+            LIMIT 1
+            """,
+            (subject_type, subject_id, predicate, canonical(value)),
+        ).fetchone()
+        if existing is None:
+            memory.add_fact(conn, subject_type, subject_id, predicate, value)
 
     connectors.connect(conn, "mock.gcal")
     connectors.connect(conn, "mock.gmail")
@@ -4490,6 +4502,7 @@ def _demo(conn, home: Path, args: argparse.Namespace) -> None:
         "calendar.add",
         {"title": "Design review", "start": (now + timedelta(hours=2)).isoformat()},
         intent="demo calendar",
+        idempotency_key="demo:calendar:v1",
     )
     runtime.propose(
         conn,
@@ -4497,6 +4510,7 @@ def _demo(conn, home: Path, args: argparse.Namespace) -> None:
         "task.create",
         {"title": "Send investor update", "due": today},
         intent="demo task",
+        idempotency_key="demo:task:v1",
     )
     draft = runtime.propose(
         conn,
@@ -4504,6 +4518,7 @@ def _demo(conn, home: Path, args: argparse.Namespace) -> None:
         "message.draft",
         {"to": "maya@example.com", "subject": "Deck", "body": "Latest version attached."},
         intent="demo draft",
+        idempotency_key="demo:draft:v1",
     )
     external = runtime.propose(
         conn,
@@ -4511,6 +4526,7 @@ def _demo(conn, home: Path, args: argparse.Namespace) -> None:
         "message.send",
         {"to": "maya@example.com", "subject": "Deck", "body": "Latest version attached."},
         intent="demo external send",
+        idempotency_key="demo:send:v1",
     )
     proactive = proactivity.proactive(conn, now=now, deliver=False)
 

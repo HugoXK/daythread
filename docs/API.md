@@ -2,7 +2,7 @@
 
 Base URL: `http://127.0.0.1:8765` (or `https://` with `--certfile/--keyfile`).
 All endpoints except `/v1/health`, the `/ui` shell (the `GET /ui...` pages and
-the CSRF-protected `POST /ui/approvals/{id}`), and `/v1/webhooks/{source}` require:
+the CSRF-protected `POST /ui/...` forms), and `/v1/webhooks/{source}` require:
 
 ```http
 Authorization: Bearer <token>
@@ -69,12 +69,23 @@ written.
 | GET | `/v1/metrics` | JSON metrics |
 | GET | `/metrics` | Prometheus text |
 | GET | `/ui` | Today shell (loopback) |
+| GET | `/ui/inbox` | approvals, conflicts, commitments and due tasks in one queue (loopback) |
+| GET | `/ui/tasks` | tasks grouped by due date (loopback) |
+| POST | `/ui/tasks` | create a task (`csrf`, `title`, optional `due`) |
+| POST | `/ui/tasks/{id}` | complete or reopen a task (`csrf`, `action`) |
 | GET | `/ui/proactivity` | weekly transparency report (loopback) |
-| GET | `/ui/commitments` | commitment list (loopback) |
+| GET | `/ui/commitments` | commitment list with inline decisions (loopback) |
+| POST | `/ui/commitments/{id}` | confirm, snooze, complete or drop (`csrf`, `action`) |
 | GET | `/ui/approvals` | approvals page (loopback) |
 | POST | `/ui/approvals/{id}` | approve/reject a run (`csrf` form field) |
 | GET | `/ui/runs` | run history with state filter (loopback) |
 | GET | `/ui/runs/{id}` | run detail, step hashes, and ledger verification (loopback) |
+| GET | `/ui/facts` | memory workbench grouped by subject, with `q` search (loopback) |
+| POST | `/ui/facts/{id}` | pin, archive, restore or set importance (`csrf`, `action`) |
+| GET | `/ui/connections` | connector status, last sync and errors (loopback) |
+| POST | `/ui/connectors/{id}` | `connect` a mock provider, `authorize` an OAuth provider (303 to its consent URL), or `sync` a connected one (`csrf`, `action`) |
+| GET | `/ui/trust` | safe mode, freezes, flags, budget and backups (loopback) |
+| POST | `/ui/trust` | safe mode, freeze/unfreeze or create a backup (`csrf`, `action`) |
 | POST | `/v1/webhooks/{source}` | signed webhook ingestion |
 | GET/POST | `/v1/webhooks/subscriptions` | list/create subscriptions |
 | GET/DELETE | `/v1/webhooks/subscriptions/{source}` | get/delete a subscription |
