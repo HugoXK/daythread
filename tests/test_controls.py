@@ -468,6 +468,47 @@ class AutoFreezeStatusTest(ControlsCase):
         self.conn.execute("ALTER TABLE freezes DROP COLUMN cleared_by")
         self.assertEqual(controls.auto_freeze_status(self.conn), {"armed": [], "last": None})
 
+    def _corrupt_detail(self, values):
+        row = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'ops.auto_freeze' ORDER BY ts DESC"
+        ).fetchone()
+        detail = json.loads(row[0])
+        detail.update(values)
+        self.conn.execute(
+            "UPDATE audit SET detail = ? WHERE action = 'ops.auto_freeze'",
+            (json.dumps(detail),),
+        )
+        self.conn.commit()
+
+    def test_a_detail_with_the_wrong_types_falls_back_to_the_current_settings(self):
+        # #406 F1: the key is present but the value is not an int.  Rendering it
+        # must not raise: the read surface falls back to the armed pair instead.
+        self._storm(4)
+        controls.auto_freeze(self.conn, "breaker_storm", 4)
+        self._corrupt_detail(
+            {"observed": "seven", "threshold": None, "window_seconds": [300]}
+        )
+        last = controls.auto_freeze_status(self.conn)["last"]
+        self.assertEqual(last["trigger"], "breaker_storm")
+        self.assertEqual(last["observed"], 0)
+        self.assertEqual(last["threshold"], 3)
+        self.assertEqual(last["window_seconds"], 300)
+        self.assertTrue(last["active"])
+
+    def test_a_detail_that_is_not_an_object_is_skipped_not_raised(self):
+        self._storm(3)
+        controls.auto_freeze(self.conn, "breaker_storm", 3)
+        self.conn.execute(
+            "UPDATE audit SET detail = ? WHERE action = 'ops.auto_freeze'",
+            ("[1, 2, 3]",),
+        )
+        self.conn.commit()
+        last = controls.auto_freeze_status(self.conn)["last"]
+        self.assertEqual(
+            (last["observed"], last["threshold"], last["window_seconds"]),
+            (0, 3, 300),
+        )
+
     def test_episode_totals_count_each_trigger(self):
         self._storm(3)
         controls.auto_freeze(self.conn, "breaker_storm", 3)

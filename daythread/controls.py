@@ -608,6 +608,19 @@ def auto_freeze_status(conn: sqlite3.Connection) -> Dict[str, Any]:
     return {"armed": armed, "last": last}
 
 
+def _detail_int(detail: Dict[str, Any], key: str) -> Optional[int]:
+    """The detail's ``key`` when it is a real int, else ``None``.
+
+    The rows are stored data: a key present with a string, a list, ``None`` or
+    a bool is malformed, not a reason to raise out of the health probe (#406
+    F1).  ``None`` tells the caller to fall back to the current settings pair.
+    """
+    value = detail.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _last_auto_freeze(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     """The newest freeze row whose reason is a known auto-freeze trigger."""
     rows = conn.execute(
@@ -624,12 +637,17 @@ def _last_auto_freeze(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
             continue
         detail = details.get(item["id"], {})
         settings = auto_freeze_settings(conn, trigger)
+        observed = _detail_int(detail, "observed")
+        threshold = _detail_int(detail, "threshold")
+        window_seconds = _detail_int(detail, "window_seconds")
         return {
             "trigger": trigger,
-            "observed": int(detail.get("observed", 0) or 0),
-            "threshold": int(detail.get("threshold", settings["threshold"])),
-            "window_seconds": int(
-                detail.get("window_seconds", settings["window_seconds"])
+            "observed": observed if observed is not None else 0,
+            "threshold": threshold if threshold is not None else settings["threshold"],
+            "window_seconds": (
+                window_seconds
+                if window_seconds is not None
+                else settings["window_seconds"]
             ),
             "freeze_id": item["id"],
             "created_at": item["created_at"],

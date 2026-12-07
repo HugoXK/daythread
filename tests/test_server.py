@@ -362,6 +362,50 @@ class ServerTest(unittest.TestCase):
         self.assertIn("error", body["controls"])
         self.assertEqual(body["controls"]["auto_freeze"], {"armed": [], "last": None})
 
+    def _corrupt_auto_freeze_detail(self, values):
+        conn = connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT detail FROM audit WHERE action = 'ops.auto_freeze' "
+                "ORDER BY ts DESC"
+            ).fetchone()
+            detail = json.loads(row[0])
+            detail.update(values)
+            conn.execute(
+                "UPDATE audit SET detail = ? WHERE action = 'ops.auto_freeze'",
+                (json.dumps(detail),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_health_keeps_the_controls_document_with_a_malformed_detail(self):
+        # #406 F1: a present-but-mistyped detail is not a store fault.  The
+        # document keeps its real values and the episode falls back to settings.
+        self._auto_freeze(4)
+        self._corrupt_auto_freeze_detail(
+            {"observed": "seven", "threshold": None, "window_seconds": [300]}
+        )
+        status, body = self.request("GET", "/v1/health")
+        self.assertEqual(status, 200)
+        self.assertNotIn("error", body["controls"])
+        self.assertEqual(body["controls"]["frozen"], ["external"])
+        last = body["controls"]["auto_freeze"]["last"]
+        self.assertEqual(last["trigger"], "breaker_storm")
+        self.assertEqual(last["observed"], 0)
+        self.assertEqual(last["threshold"], 3)
+        self.assertEqual(last["window_seconds"], 300)
+        self.assertTrue(last["active"])
+
+    def test_metrics_survive_a_malformed_auto_freeze_detail(self):
+        self._auto_freeze(4)
+        self._corrupt_auto_freeze_detail({"threshold": {"not": "an int"}})
+        text = self._metrics_text()
+        self.assertIn('daythread_auto_freeze_total{trigger="breaker_storm"} 1', text)
+        self.assertIn('daythread_auto_freeze_active{trigger="breaker_storm"} 1', text)
+        self.assertIn("daythread_safe_mode 0", text)
+        self.assertNotIn("Traceback", text)
+
     def test_metrics_export_flags_and_auto_freeze_families(self):
         from daythread import controls
 
