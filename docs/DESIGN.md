@@ -3,6 +3,7 @@
 > **Status**: Draft v0.1<br>
 > **Owner**: Hugo Xu<br>
 > **Scope**: 开源核心客户端/daemon/连接器 SDK/协议/评测<br>
+> **UI**: tokens, page templates and connector surfaces live in [`UI.md`](UI.md).<br>
 > **One-liner**: *Your day, dawn to dusk — local-first, auditable, yours.*
 
 > **文档边界**：本文件是**公开技术设计**，只包含架构、接口、数据模型、安全、评测、部署与社区治理。<br>
