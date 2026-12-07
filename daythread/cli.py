@@ -1100,17 +1100,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sync_status.add_argument("--json", action="store_true")
     sync_conflicts = sync_sub.add_parser(
-        "conflicts", help="list conflicts recorded instead of overwritten"
+        "conflicts", help="list or resolve conflicts recorded instead of overwritten"
     )
     sync_conflicts.add_argument("--all", action="store_true", help="include resolved")
     sync_conflicts.add_argument("--json", action="store_true")
     sync_conflicts.add_argument(
+        "--include-sensitive",
+        action="store_true",
+        dest="include_sensitive",
+        help="render pii/health/secret payloads; without it they list as locked",
+    )
+    sync_conflicts.add_argument(
         "--show-payload",
         action="store_true",
         help=(
-            "print the recorded peer payload; never available for a row whose "
-            "entity was erased"
+            "print the recorded peer payload as stored; gated by the same "
+            "sensitivity rule and never available for an erased entity"
         ),
+    )
+    sync_conflicts_sub = sync_conflicts.add_subparsers(dest="conflicts_cmd")
+    sync_conflicts_resolve = sync_conflicts_sub.add_parser(
+        "resolve", help="pick a side (keep_local or keep_remote) and record it"
+    )
+    sync_conflicts_resolve.add_argument("conflict_id")
+    sync_conflicts_resolve.add_argument(
+        "--mode", choices=list(syncops.RESOLVE_MODES), required=True
+    )
+    sync_conflicts_resolve.add_argument(
+        "--expected-local-version",
+        type=int,
+        required=True,
+        help="the local_version the conflict row showed when you fetched it",
+    )
+    sync_conflicts_resolve.add_argument("--note", default="")
+    sync_conflicts_resolve.add_argument(
+        "--include-sensitive",
+        action="store_true",
+        dest="include_sensitive",
+        help="required to resolve a pii/health/secret row",
+    )
+    sync_conflicts_resolve.add_argument(
+        "--json", action="store_true", dest="as_json"
     )
 
     webhook_p = sub.add_parser("webhook", help="signed webhook ingestion")
@@ -4154,37 +4184,12 @@ def _sync_since(value: str):
     return parsed
 
 
-def _conflict_view(row, show_payload: bool):
-    """The public shape of one recorded conflict (C4).
-
-    No payload bytes for any row by default, in text and in ``--json`` alike: a
-    conflict record is a review surface, not an export. ``--show-payload`` is
-    the only opt-in, and it is never honoured for ``reason = 'erased'`` -- the
-    audit row that a peer write collided with an erasure must not become a way
-    to read the erased value back.
-    """
-    view = {
-        "id": row["id"],
-        "entity_table": row["entity_table"],
-        "entity_id": row["entity_id"],
-        "op_id": row["op_id"],
-        "device_id": row["device_id"],
-        "base_version": row["base_version"],
-        "local_version": row["local_version"],
-        "remote_version": row["remote_version"],
-        "reason": row.get("reason") or "rival_live",
-        # Dismissed is a state, not a stored column: the erased row is created
-        # resolved (C2), so the public shape reports it without a v25 column
-        # that C3 does not declare.
-        "resolution": "dismissed" if row["resolved_at"] else "unresolved",
-        "created_at": row["created_at"],
-        "resolved_at": row["resolved_at"],
-    }
-    if view["reason"] == "erased":
-        view["payload"] = "withheld (entity erased)"
-    elif show_payload:
-        view["payload"] = row.get("payload_json")
-    return view
+def _render_conflict_value(value: Any) -> str:
+    """One stored conflict value on one line, truncated to keep rows readable."""
+    if value is None:
+        return "-"
+    text = str(value).replace("\n", "\\n")
+    return text if len(text) <= 80 else text[:77] + "..."
 
 
 def _sync(args: argparse.Namespace, conn, home: Path) -> None:
@@ -4206,9 +4211,41 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
             print("erased: {}".format(data["erased"]))
         return
     if args.sync_cmd == "conflicts":
-        rows = syncops.conflicts(conn, unresolved_only=not args.all)
+        include_sensitive = bool(getattr(args, "include_sensitive", False))
         show_payload = bool(getattr(args, "show_payload", False))
-        views = [_conflict_view(row, show_payload) for row in rows]
+        if getattr(args, "conflicts_cmd", None) == "resolve":
+            view = syncops.resolve_conflict(
+                conn,
+                args.conflict_id,
+                args.mode,
+                expected_local_version=args.expected_local_version,
+                note=args.note,
+                include_sensitive=include_sensitive,
+            )
+            if getattr(args, "as_json", False) or getattr(args, "json", False):
+                _print_json(view)
+            else:
+                resolution = view["resolution"] or {}
+                print(
+                    "resolved {id} ({mode}): {table} {entity} now v{version}"
+                    " — losing payload {losing}".format(
+                        id=view["id"],
+                        mode=resolution.get("mode", args.mode),
+                        table=view["entity_table"],
+                        entity=view["entity_id"],
+                        version=syncops.latest_version(
+                            conn, view["entity_table"], view["entity_id"]
+                        ),
+                        losing=str(resolution.get("losing_payload_hash") or "none")[:12],
+                    )
+                )
+            return
+        views = syncops.list_conflicts(
+            conn,
+            include_resolved=args.all,
+            include_sensitive=include_sensitive,
+            show_payload=show_payload,
+        )
         if args.json:
             _print_json(views)
         elif not views:
@@ -4220,6 +4257,34 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
                     "remote v{remote_version} (base {base_version}) "
                     "reason {reason} op {op_id}".format(**row)
                 )
+                if row["resolution"] is not None and row["reason"] != "erased":
+                    print(
+                        "  resolution: {mode} by {by} at {at}{note}".format(
+                            mode=row["resolution"]["mode"],
+                            by=row["resolution"]["by"],
+                            at=row["resolution"]["at"],
+                            note=" ({})".format(row["resolution"]["note"])
+                            if row["resolution"]["note"]
+                            else "",
+                        )
+                    )
+                local = row.get("local")
+                remote = row.get("remote")
+                if local == "locked" or remote == "locked":
+                    print("  locked: pass --include-sensitive to render both sides")
+                elif isinstance(local, dict) and isinstance(remote, dict):
+                    changed = remote.get("changed") or {}
+                    for field in sorted(changed):
+                        if field == "id":
+                            continue
+                        shown = _render_conflict_value(local.get(field))
+                        print(
+                            "  {field}: local={local} remote={remote}".format(
+                                field=field,
+                                local=shown,
+                                remote=_render_conflict_value(changed[field]),
+                            )
+                        )
                 if "payload" in row:
                     print("  payload: {}".format(row["payload"]))
         return

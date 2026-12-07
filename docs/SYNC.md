@@ -193,6 +193,64 @@ and the full-database invariant — is specified in
 design record: this head implements the four-rule split it describes but not
 yet the erased-entity rules.
 
+## Resolving a recorded divergence
+
+A recorded row is readable and resolvable instead of being a dead end
+(`#82`). One row carries both sides: `local` (the live row's stored columns),
+`remote` (`device_id`, `version` and `changed`, the fields the peer's op
+carries), `sensitivity`, and `resolution` (`null` while open). Values are
+reported exactly as stored, so a `facts` row shows the JSON-encoded `object`
+(`"kept by A"`, quotes included); `memory.get_fact` / `dt fact show` decode it.
+A row whose sensitivity is `pii`, `health` or `secret` renders `local` and
+`remote` as `locked` until `--include-sensitive` (`include_sensitive=1` over
+HTTP); `--show-payload` adds the raw recorded peer payload under the same rule.
+An erased row (`reason = "erased"`) renders `withheld (entity erased)` in every
+mode and is listed only with `--all` / `include_resolved=1`; a `missing_row`
+row whose local row is gone reports `local: "missing"` instead of a dict.
+
+Two actions, and only two:
+
+- `keep_local` re-records the current local row as a new op on top of the
+  conflicted version, so the peer converges on the local value on its next pull.
+- `keep_remote` applies the fields the peer's op carries over the local row
+  (the same present-columns rule the applier uses — a column the op does not
+  carry is left alone), then records the merged row as a new op. It is a choice
+  of side, not a field merge: when the peer's op carries a whole-row rewrite, a
+  column the peer never edited takes the peer's copy of it.
+
+`--expected-local-version` must equal the entity's current version; a write made
+after the listing was fetched is refused with `409 sync_conflict_stale` and
+nothing is written, so a stale viewer cannot silently discard a newer row. A
+sensitive row without the unlock flag is `403 sync_conflict_locked`; a row whose
+entity was erased since is `409 sync_conflict_gone` even when it is listed; a
+note over 500 characters, a missing or negative version, or an unknown mode is
+`400 validation_error`.
+
+The decision is written once and to existing places only (no new core table):
+`sync_conflicts.resolved_at` closes the row, `resolution` is read back from one
+`sync.conflict.resolved` audit row naming the conflict id, and the losing bytes
+stay identifiable by hash — `losing_payload_hash` is the peer payload's hash for
+`keep_local` and the superseded local op's `reflected_hash` for `keep_remote` —
+without copying those bytes anywhere. `sync status` counts only open rows, so
+the count goes down when the choice is made.
+
+The op collision and the fact cluster are two records, not one: `dt sync
+conflicts` handles an op that was skipped, `dt fact conflicts` handles rival
+values already in the local `facts` table, and resolving either does not close
+the other. Sync resolution also never merges two rival rows field by field —
+that is the merge engine's work (`#78`).
+
+`/ui/conflicts` shows the same rows in their own Sync section, with a
+Keep local / Keep remote button pair per row (CSRF token and the response nonce
+like every other form). A locked row renders the lock and no button; opening
+the page with `include_sensitive=1` is the explicit opt-in that unlocks both the
+values and the buttons.
+
+HTTP: `GET /v1/sync/conflicts[?include_resolved=1&include_sensitive=1]`,
+`GET /v1/sync/conflicts/{id}`, and
+`POST /v1/sync/conflicts/{id}/resolve` with `{"mode", "expected_local_version",
+"note", "include_sensitive": false}`; the CLI `--json` rows are the API rows.
+
 ## Compaction (deliberately deferred)
 
 Acknowledged compaction — folding old ops into a snapshot after every known
@@ -223,7 +281,11 @@ a slow device still needs.
 
 - `dt sync status [--json]` — per-table version, op count, push cursor, device
   count, applied ops, conflicts.
-- `dt sync conflicts [--all] [--json]` — conflicts recorded, never overwritten.
+- `dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]`
+  — conflicts recorded, never overwritten.
+- `dt sync conflicts resolve <id> --mode keep_local|keep_remote
+  --expected-local-version N [--note TEXT] [--include-sensitive]` —
+  record the choice, close the row, re-record so both devices converge.
 - `dt sync push --full` — uploads the v1 full payload (bootstrap or recovery).
 - `dt sync pull --full` — forgets this peer's cursors and applied ids, then
   re-reads its bundle. Ops this database already reflected are skipped as

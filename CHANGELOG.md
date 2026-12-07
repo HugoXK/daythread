@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- A recorded sync divergence is now resolvable (#82): `dt sync conflicts` shows
+  both sides (a `pii`/`health`/`secret` row lists `locked` until
+  `--include-sensitive`, and an `erased` row never renders bytes), and
+  `dt sync conflicts resolve <id> --mode keep_local|keep_remote
+  --expected-local-version N [--note TEXT]` records the choice as one
+  `sync.conflict.resolved` audit row, closes the row, and re-records the winner
+  as a new op so both devices converge. `409 sync_conflict_stale` refuses a
+  decision made against a version that moved, `403 sync_conflict_locked` and
+  `409 sync_conflict_gone` cover the sensitive and erased rows, and the losing
+  bytes stay identifiable by `losing_payload_hash`. New routes
+  `GET /v1/sync/conflicts[?include_resolved=1&include_sensitive=1]`,
+  `GET /v1/sync/conflicts/{id}` and `POST /v1/sync/conflicts/{id}/resolve`;
+  `/ui/conflicts` carries the rows in a Sync section with the same two actions;
+  no new core table. `docs/SYNC-STATE-MACHINE.md` C4 is amended: the default
+  listing renders both sides for a `normal` row, so the pin becomes "no value
+  for a locked row without `--include-sensitive`, no bytes for an `erased` row
+  in any mode".
 - The seatbelt and Docker backends now treat a read grant as readable but not
   writable (#341). `sandbox-exec` decides coverage of `(allow file-write*)` from
   `fs_write` alone, so `fs_read=("$HOME",)` no longer empties the harness grant

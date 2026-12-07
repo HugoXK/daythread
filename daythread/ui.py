@@ -30,6 +30,7 @@ from . import (
     planner,
     proactivity,
     runtime,
+    syncops,
 )
 from . import connectors as connectors_module
 from . import tasks as tasks_module
@@ -1840,6 +1841,108 @@ document.querySelectorAll("[data-copy]").forEach(function (button) {
 """
 
 
+def _sync_value(value: Any) -> str:
+    """One stored value on one line, bounded so a card stays readable."""
+    text = "-" if value is None else str(value)
+    text = text.replace("\n", " ")
+    return text if len(text) <= 160 else text[:157] + "..."
+
+def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
+    """The sync plane's rows on `/ui/conflicts` (`#82`).
+
+    A separate section, not the same list as the fact clusters: an op that was
+    skipped is a different record from rival values already in `facts`, and
+    resolving one does not close the other. A row above `normal` sensitivity
+    stays locked and offers no button, because the resolve path would refuse it.
+    """
+    try:
+        rows = syncops.list_conflicts(conn, include_sensitive=include_sensitive)
+    except Exception:
+        # A page must still render if the sync tables are unreadable; the API
+        # route is where that condition is reported by name.
+        return '<h2>Sync conflicts</h2><p class="muted">Sync state is unreadable.</p>'
+    cards = []
+    for row in rows:
+        header = (
+            "<p class=\"muted\">{table} \u00b7 {entity} \u00b7 local v{local} vs "
+            "remote v{remote} \u00b7 {reason} \u00b7 {sensitivity}</p>"
+        ).format(
+            table=esc(str(row["entity_table"])),
+            entity=esc(str(row["entity_id"])[:16]),
+            local=esc(str(row["local_version"])),
+            remote=esc(str(row["remote_version"])),
+            reason=esc(str(row["reason"])),
+            sensitivity=esc(str(row["sensitivity"])),
+        )
+        if not isinstance(row.get("local"), dict):
+            cards.append(
+                '<li class="card" data-sync-conflict="{id}">{header}'
+                '<p class="muted">Sensitive ({sensitivity}); values stay locked. '
+                '<a href="/ui/conflicts?include_sensitive=1">Review with an explicit '
+                "opt-in</a> before resolving.</p></li>".format(
+                    id=esc(str(row["id"])),
+                    header=header,
+                    sensitivity=esc(str(row["sensitivity"])),
+                )
+            )
+            continue
+        changed = row["remote"].get("changed") or {}
+        cells = []
+        for field in sorted(changed):
+            if field == "id":
+                continue
+            cells.append(
+                "<tr><td><code>{field}</code></td><td>{local}</td>"
+                "<td>{remote}</td></tr>".format(
+                    field=esc(field),
+                    local=esc(_sync_value(row["local"].get(field))),
+                    remote=esc(_sync_value(changed[field])),
+                )
+            )
+        sensitive_hidden = (
+            '<input type="hidden" name="include_sensitive" value="1">'
+            if include_sensitive and row["sensitivity"] != "normal"
+            else ""
+        )
+        forms = "".join(
+            '<form class="inline" method="post" action="/ui/sync-conflicts/{id}">'
+            '<input type="hidden" name="csrf" value="{csrf}">'
+            '<input type="hidden" name="mode" value="{mode}">'
+            '<input type="hidden" name="expected_local_version" value="{version}">'
+            "{sensitive}"
+            "<button type=\"submit\">{label}</button></form>".format(
+                id=esc(str(row["id"])),
+                csrf=esc(csrf),
+                mode=mode,
+                version=esc(str(row["local_version"])),
+                sensitive=sensitive_hidden,
+                label="Keep local" if mode == "keep_local" else "Keep remote",
+            )
+            for mode in syncops.RESOLVE_MODES
+        )
+        cards.append(
+            '<li class="card" data-sync-conflict="{id}">{header}'
+            '<table class="variants"><thead><tr><th>field</th><th>local</th>'
+            "<th>remote</th></tr></thead><tbody>{cells}</tbody></table>"
+            "<p class=\"muted\">Advisory only: nothing changes until you choose; "
+            "the choice closes the row and propagates as a new op.</p>"
+            "<div>{forms}</div></li>".format(
+                id=esc(str(row["id"])),
+                header=header,
+                cells="".join(cells) or '<tr><td colspan="3">no fields</td></tr>',
+                forms=forms,
+            )
+        )
+    return (
+        "<h2>Sync conflicts</h2>"
+        '<p class="muted">Ops a peer sent that this device recorded instead of '
+        "applying. Resolving one here does not close a fact conflict above, and "
+        "the fact list does not close these.</p>"
+        '<ul class="plain">{}</ul>'.format(
+            "".join(cards) or '<li class="muted">No sync conflicts.</li>'
+        )
+    )
+
 def conflicts_page(
     conn,
     csrf: str,
@@ -2016,6 +2119,7 @@ def conflicts_page(
         '<ul class="plain">',
         "".join(cards) or '<li class="muted">No open conflicts.</li>',
         "</ul>",
+        _sync_conflict_section(conn, csrf, include_sensitive),
     ]
     return _shell(
         "Conflicts", page_nonce, "\n".join(body), {"count": len(clusters)}, ""
