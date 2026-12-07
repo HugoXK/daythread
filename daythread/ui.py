@@ -602,37 +602,68 @@ def health_line(conn) -> str:
     return "ok · {} runs · {} pending".format(total, pending)
 
 
-def _brief_items(data: Dict[str, Any]) -> List[str]:
+def _brief_items(data: Dict[str, Any]) -> List[Dict[str, str]]:
     items = []
     for event in (data.get("calendar") or [])[:3]:
-        items.append("{} · {}".format(event.get("start", "")[:16], event.get("title", "")))
+        items.append(
+            {
+                "kind": "event",
+                "when": _brief_time(event.get("start", "")),
+                "title": str(event.get("title", "")),
+            }
+        )
     for task in (data.get("tasks") or [])[:3]:
-        items.append("task · {}".format(task.get("title", "")))
+        items.append(
+            {"kind": "task", "when": "", "title": str(task.get("title", ""))}
+        )
     for fact in (data.get("commitments") or [])[:2]:
-        items.append("commitment · {}".format(_compact(fact.get("object", ""), 80)))
+        items.append(
+            {
+                "kind": "commitment",
+                "when": "",
+                "title": _compact(fact.get("object", ""), 80),
+            }
+        )
     return items
 
 
 def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, str]]:
-    actions = []
-    for item in data.get("candidates") or []:
+    """The shortest honest route to a clear desk, not a generic suggestion.
+
+    The queue already knows which approval, commitment or overdue task is
+    first; use that. Signals are only a fallback, because a page whose first
+    suggestion is "inspect the ledger" teaches the operator to ignore it.
+    """
+    actions: List[Dict[str, str]] = []
+    seen = set()
+    for item in inbox.collect(conn):
+        label = str(item.get("title") or "Untitled")
+        if label in seen:
+            continue
+        seen.add(label)
         actions.append(
             {
-                "label": item.get("title") or item.get("kind") or "candidate",
+                "label": label,
+                "href": str(item.get("href") or "/ui/inbox"),
+                "kind": str(item.get("kind") or "task"),
             }
         )
-    if len(actions) < limit:
-        for task in data.get("tasks") or []:
-            actions.append({"label": task.get("title", "task")})
-    if len(actions) < limit:
-        for run in data.get("pending_approvals") or []:
-            actions.append(
-                {
-                    "label": "approve · {}".format(
-                        runtime.redact_for_display(run.get("intent", run.get("tool", "")))
-                    )
-                }
-            )
+        if len(actions) >= limit:
+            break
+    if not actions:
+        for item in data.get("candidates") or []:
+            label = str(item.get("title") or item.get("kind") or "candidate")
+            if label in seen:
+                continue
+            seen.add(label)
+            actions.append({"label": label, "href": "/ui/proactivity", "kind": "signal"})
+            if len(actions) >= limit:
+                break
+    if not actions:
+        actions = [
+            {"label": "Plan the week", "href": "/ui/proactivity", "kind": "signal"},
+            {"label": "Inspect the latest ledger", "href": "/ui/runs", "kind": "run"},
+        ]
     return actions[:limit]
 
 
@@ -642,30 +673,57 @@ def today_view(conn) -> Dict[str, Any]:
     report = proactivity.weekly_report(
         conn, week="current", home=None, deliver=False, persist=False
     )
+    events = data.get("calendar") or []
+    tasks = data.get("tasks") or []
+    recent_runs = runtime.list_runs(conn, limit=6)
+    recent_facts = memory.recent_facts(conn, limit=6)
+    connector_items = connectors_module.list_connectors(conn)
+    conflicts = memory.list_conflict_clusters(conn, include_resolved=False)
+    open_commitments = [
+        item
+        for item in commitments.list_commitments(conn)
+        if item.get("status") in ("proposed", "active", "needs_review", "snoozed")
+    ]
+    inbox_items = inbox.collect(conn)
+    task_counts = tasks_module.summary(conn)
     return {
         "date": data["date"],
         "brief": record,
         "sections": record["sections"],
         "report": report,
         "commitments": commitments.list_commitments(conn),
-        "headline": "{} events · {} tasks due · {} commitments".format(
-            len(data.get("calendar") or []),
-            len(data.get("tasks") or []),
-            len(data.get("commitments") or []),
+        "open_commitments": open_commitments,
+        "inbox": inbox_items,
+        "inbox_counts": {
+            kind: sum(1 for item in inbox_items if item["kind"] == kind)
+            for kind in ("approval", "conflict", "commitment", "task")
+        },
+        "task_counts": task_counts,
+        "headline": "{} · {} due · {}".format(
+            _count(len(events), "event"),
+            _count(len(tasks), "task"),
+            _count(len(open_commitments), "commitment"),
         ),
+        "agenda": _agenda(events),
+        "next_event": _next_event(events),
+        "tasks": tasks,
+        "recent_runs": recent_runs,
+        "recent_facts": recent_facts,
+        "connectors": connector_items,
+        "connector_names": [
+            item.get("name") or item.get("id") or "connector"
+            for item in connector_items
+        ],
+        "conflicts": conflicts,
         "items": _brief_items(data),
         "actions": _next_actions(conn, data),
         "approvals": data.get("pending_approvals") or [],
         "health": health_line(conn),
         "consents": consent.list_consents(conn, include_inactive=False),
-        "connector_names": [
-            item.get("name") or item.get("id") or "connector"
-            for item in connectors_module.list_connectors(conn)
-        ],
         "palette": palette_items(
             runs=runtime.list_runs(conn, limit=20),
             facts=memory.recent_facts(conn, limit=20),
-            connectors=connectors_module.list_connectors(conn),
+            connectors=connector_items,
         ),
     }
 
@@ -1404,40 +1462,286 @@ def today_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     view = today_view(conn)
+    report = view["report"]["counts"]
+    agenda = view["agenda"]
+    tasks = view["tasks"]
+    task_counts = view["task_counts"]
+    inbox_items = view["inbox"]
+    inbox_counts = view["inbox_counts"]
+    recent_runs = view["recent_runs"]
+    recent_facts = view["recent_facts"]
+    connector_items = view["connectors"]
+    next_event = view["next_event"]
+    connected = [item for item in connector_items if item.get("status") == "connected"]
+
+    waiting_parts = []
+    if inbox_counts.get("approval"):
+        waiting_parts.append(_count(inbox_counts["approval"], "approval"))
+    if inbox_counts.get("conflict"):
+        waiting_parts.append(_count(inbox_counts["conflict"], "conflict"))
+    if inbox_counts.get("commitment"):
+        waiting_parts.append(_count(inbox_counts["commitment"], "commitment"))
+    if inbox_counts.get("task"):
+        waiting_parts.append(
+            "{} overdue task{}".format(
+                inbox_counts["task"], "" if inbox_counts["task"] == 1 else "s"
+            )
+        )
+    waiting = _sentence(waiting_parts)
+    waiting_total = len(inbox_items)
+    summary = (
+        "{} {} you.".format(waiting, "needs" if waiting_total == 1 else "need")
+        if waiting
+        else "Nothing is waiting on you."
+    )
+    if task_counts["open"]:
+        summary += " {} open task{}.".format(
+            task_counts["open"], "" if task_counts["open"] == 1 else "s"
+        )
+
+    focus = view["actions"][0] if view["actions"] else None
+    if focus is not None:
+        focus_card = (
+            '<a class="focus-card" data-action href="{href}">'
+            '<span class="focus-kicker">{kind}</span>'
+            '<span class="focus-label">{label}</span>'
+            '<span class="focus-go">Open <span aria-hidden="true">→</span></span></a>'
+        ).format(
+            href=esc(focus["href"]),
+            kind=esc(focus["kind"]),
+            label=esc(focus["label"]),
+        )
+    else:
+        focus_card = '<p class="empty focus-empty">Nothing waiting. Enjoy the quiet.</p>'
+
+    if next_event:
+        hero_time = '<p class="hero-time">{}<span>{}</span></p>'.format(
+            esc(next_event["when"]), esc(next_event["countdown"])
+        )
+        hero_title = '<h2 class="hero-title">{}</h2>'.format(
+            esc(next_event["title"])
+        )
+        hero_meta = '<p class="hero-meta">{}</p>'.format(esc(next_event["meta"]))
+        hero_class = "hero"
+    else:
+        hero_time = '<p class="hero-time">Clear<span>no events left today</span></p>'
+        hero_title = '<h2 class="hero-title">Nothing else on the calendar.</h2>'
+        hero_meta = (
+            '<p class="hero-meta">Protect the open block for focused work, '
+            "or clear one review item.</p>"
+        )
+        hero_class = "hero hero-clear"
+
+    hero = (
+        '<section class="{cls}" aria-labelledby="next-up">'
+        '<div class="hero-main"><p class="eyebrow" id="next-up">Next up</p>'
+        "{when}{title}{meta}</div>"
+        '<div class="hero-side"><p class="eyebrow">Do this next</p>{focus}'
+        '<div class="brief-stats">'
+        '<a class="brief-stat" href="#queue"><strong>{needs}</strong>'
+        "<span>{needs_label}</span></a>"
+        '<a class="brief-stat" href="#tasks"><strong>{tasks}</strong>'
+        "<span>{tasks_label}</span></a>"
+        '<a class="brief-stat" href="/ui/runs"><strong>{runs}</strong>'
+        "<span>{runs_label}</span></a>"
+        "</div></div></section>"
+    ).format(
+        cls=hero_class,
+        when=hero_time,
+        title=hero_title,
+        meta=hero_meta,
+        focus=focus_card,
+        needs=waiting_total,
+        needs_label="needs you" if waiting_total == 1 else "need you",
+        tasks=task_counts["open"],
+        tasks_label="open task" if task_counts["open"] == 1 else "open tasks",
+        runs=len(recent_runs),
+        runs_label="recent run" if len(recent_runs) == 1 else "recent runs",
+    )
+
+    agenda_rows = []
+    for row in agenda:
+        is_next = bool(
+            next_event
+            and row["when"] == next_event["when"]
+            and row["title"] == next_event["title"]
+        )
+        agenda_rows.append(
+            '<li class="agenda-row{next}">'
+            '<span class="agenda-time">{when}</span>'
+            '<span class="agenda-rail" aria-hidden="true">'
+            '<span class="agenda-dot"></span></span>'
+            '<span class="agenda-body"><span class="agenda-title">{title}</span>'
+            '<span class="agenda-meta">{meta}</span></span></li>'.format(
+                next=" is-next" if is_next else "",
+                when=esc(row["when"]),
+                title=esc(row["title"]),
+                meta=esc(row["meta"]),
+            )
+        )
+
+    task_rows = []
+    for task in tasks[:6]:
+        task_rows.append(_task_row(task, csrf, "/ui"))
+
+    queue_rows = []
+    for item in inbox_items[:6]:
+        queue_rows.append(
+            '<li><a class="queue-item" data-{kind}="{id}" href="{href}">'
+            '<span class="badge {tone}">{badge}</span>'
+            '<span class="queue-main"><span class="queue-title">{title}</span>'
+            '<span class="queue-meta">{meta}</span></span>'
+            '<span class="queue-cta">{cta} →</span></a></li>'.format(
+                kind=item["kind"],
+                id=esc(item["id"]),
+                href=esc(item["href"]),
+                tone=esc(item["tone"] or "tag"),
+                badge=esc(item["badge"]),
+                title=esc(item["title"]),
+                meta=esc(item["meta"]),
+                cta=esc(item["cta"]),
+            )
+        )
+
+    agent_rows = []
+    for run in recent_runs[:4]:
+        state = str(run.get("state") or "unknown")
+        agent_rows.append(
+            '<li class="agent-row">'
+            '<span class="badge {cls}">{state}</span>'
+            '<span class="agent-main">'
+            '<a class="agent-title" href="/ui/runs/{id}">{intent}</a>'
+            '<span class="agent-time">{when}</span></span></li>'.format(
+                cls=esc(_state_class(state)),
+                state=esc(_state_label(state)),
+                id=esc(run.get("id") or ""),
+                intent=esc(
+                    runtime.redact_for_display(
+                        run.get("intent") or run.get("tool") or "run"
+                    )
+                ),
+                when=esc(_ago(run.get("created_at"))),
+            )
+        )
+
+    memory_rows = []
+    seen_facts = set()
+    for fact in recent_facts:
+        key = (
+            fact.get("subject_id"),
+            fact.get("predicate"),
+            json.dumps(fact.get("object"), sort_keys=True, default=str),
+        )
+        if key in seen_facts:
+            continue
+        seen_facts.add(key)
+        memory_rows.append(
+            '<li class="memory-row">'
+            '<span class="memory-subject">{subject}</span>'
+            '<span class="memory-fact">{predicate} · {value}</span></li>'.format(
+                subject=esc(fact.get("subject_id") or "memory"),
+                predicate=esc(fact.get("predicate") or "fact"),
+                value=esc(_compact(fact.get("object"), 72)),
+            )
+        )
+        if len(memory_rows) >= 4:
+            break
+
+    budget_rows = report["budget"]
+    today_budget = next(
+        (row for row in budget_rows if row.get("date") == view["date"]),
+        {"sent": 0, "max_sent": 3},
+    )
+    conn_rows = "".join(
+        '<li class="conn-row"><span class="dot {dot}" aria-hidden="true"></span>'
+        '<span class="conn-name">{name}</span>'
+        '<span class="conn-meta">{state}</span></li>'.format(
+            dot="ok" if item.get("status") == "connected" else ("bad" if item.get("error") else ""),
+            name=esc(item.get("name") or item.get("id") or "connector"),
+            state=esc(item.get("status") or "available"),
+        )
+        for item in connected[:4]
+    )
+
+    onboarding = ""
+    if (
+        not agenda
+        and not task_counts["open"]
+        and not inbox_items
+        and not recent_facts
+        and not recent_runs
+    ):
+        onboarding = (
+            '<section class="panel setup" aria-labelledby="setup">'
+            '<div class="panel-head"><h2 id="setup">Start here</h2>'
+            '<span class="muted">three small steps</span></div>'
+            '<ol class="setup-list">'
+            "<li><span class=\"setup-step\">1</span><div><strong>Connect a calendar</strong>"
+            "<p>Authorize a provider, then run <code>dt connector sync</code> so "
+            "events and tasks appear here.</p></div></li>"
+            "<li><span class=\"setup-step\">2</span><div><strong>Teach it one fact</strong>"
+            "<p>Add a person, project, or preference with <code>dt fact add</code>. "
+            "Memory shows its source and confidence.</p></div></li>"
+            "<li><span class=\"setup-step\">3</span><div><strong>Propose an action</strong>"
+            "<p>Run <code>dt act</code> or <code>dt plan</code>. Anything external "
+            "stops at the approval gate.</p></div></li>"
+            "</ol></section>"
+        )
+
     parts = [
-        _embed_banner(embed_token),
+        '<header class="page-head today-head"><div>'
+        '<p class="eyebrow">{day} · {clock} local</p>'
+        "<h1>Good {greeting}.</h1>"
+        '<p class="muted">{summary}</p>'
+        '<p class="health-line">health: <span class="health">{health}</span></p>'
+        "</div><div class=\"head-meta\">"
+        '<span class="badge ok">Morning brief</span>'
+        '<a class="head-link" href="/ui/inbox">Inbox <span aria-hidden="true">→</span></a>'
+        '<a class="head-link" href="/ui/runs">Activity <span aria-hidden="true">→</span></a>'
+        "</div></header>".format(
+            day=esc(_day_label()),
+            clock=esc(_clock_label()),
+            greeting=esc(_greeting().lower()),
+            summary=esc(summary),
+            health=esc(view["health"]),
+        ),
         _controls_banner(conn),
-        "<h1>Today</h1>",
-        '<p class="muted">{} · health: <span class="health">{}</span></p>'.format(
-            esc(view["date"]), esc(view["health"])
-        ),
-        '<h2 id="brief">Brief</h2><div class="card" data-brief><p>{}</p><ul class="plain">{}</ul></div>'.format(
-            esc(view["headline"]),
-            "".join("<li>{}</li>".format(esc(item)) for item in view["items"])
+        _embed_banner(embed_token),
+        hero,
+        '<div class="cols"><div class="col col-main">',
+        '<section class="panel" data-brief aria-labelledby="schedule">'
+        '<div class="panel-head"><h2 id="schedule">'
+        + _icon("calendar")
+        + "Today</h2>"
+        '<span class="muted">{}</span></div>'
+        '<ul class="agenda">{}</ul>'
+        "{}"
+        "</section>".format(
+            _count(len(agenda), "event"),
+            "".join(agenda_rows)
             or '<li class="muted">Nothing scheduled.</li>',
-        ),
-        '<h2 id="proactivity">Proactivity this week</h2>'
-        '<div class="card" data-proactivity><p>{} interrupts · {} deferred · {} false positives</p>'
-        '<p><a href="/ui/proactivity">Open the weekly report</a></p></div>'.format(
-            view["report"]["counts"]["interrupts"],
-            view["report"]["counts"]["deferred"]["total"],
-            view["report"]["counts"]["false_positives"],
-        ),
-        '<h2 id="commitments">Commitments</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-commitment>{} · {}</li>'.format(
-                    esc(item["status"]), esc(item["description"])
+            (
+                '<div class="task-block"><div class="panel-head">'
+                '<h2 id="tasks">'
+                + _icon("tasks")
+                + "Open tasks</h2>"
+                '<span class="muted">{}</span></div>'
+                '<ul class="task-list">{}</ul></div>'.format(
+                    _count(len(tasks), "task"), "".join(task_rows)
                 )
-                for item in view["commitments"]
-            )
-            or '<li class="muted">No commitments.</li>'
+                if tasks
+                else '<p class="muted" id="tasks">No open tasks.</p>'
+            ),
         ),
-        '<h2 id="actions">Next actions</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-action>{}</li>'.format(esc(action["label"]))
-                for action in view["actions"]
-            )
-            or '<li class="muted">No suggested action.</li>'
+        onboarding,
+        '<section class="panel" aria-labelledby="queue">'
+        '<div class="panel-head"><h2 id="queue">Needs you</h2>'
+        '<a class="panel-link" href="/ui/inbox">Inbox · {}</a></div>'
+        '<ul class="queue">{}</ul></section>'.format(
+            len(inbox_items),
+            "".join(queue_rows)
+            or '<li class="empty">Nothing waiting. The agent will pause anything '
+            "that needs you.</li>",
         ),
         '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul>'.format(
             "".join(
