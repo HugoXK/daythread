@@ -14,13 +14,17 @@ import hmac
 import html as html_module
 import json
 import secrets
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from . import (
     brief,
+    budgets,
     commitments,
     consent,
     controls,
+    inbox,
     ledger,
     memory,
     planner,
@@ -28,19 +32,26 @@ from . import (
     runtime,
 )
 from . import connectors as connectors_module
+from . import tasks as tasks_module
+from .db import get_setting
 
 __all__ = [
     "approval_diff",
     "approvals_page",
+    "connections_page",
     "csrf_ok",
     "csrf_token",
+    "facts_page",
     "fuzzy_match",
+    "inbox_page",
     "nonce",
     "palette_items",
     "run_detail_page",
     "runs_page",
+    "tasks_page",
     "today_page",
     "today_view",
+    "trust_page",
 ]
 
 XSS_PAYLOADS = (
@@ -86,6 +97,396 @@ def _compact(value: Any, limit: int = 120) -> str:
     )
     text = text.replace("\r", " ").replace("\n", " ")
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _count(number: int, noun: str) -> str:
+    return "{} {}{}".format(number, noun, "" if number == 1 else "s")
+
+
+def _meter(value: Any, maximum: Any, label: str, css: str = "budget") -> str:
+    """Render a usage meter as ``<progress>``.
+
+    A ``style="width:N%"`` attribute would be stripped by the page's
+    nonce-based CSP, so the native element carries the value instead.
+    """
+    try:
+        used = float(value or 0)
+        limit = float(maximum or 0)
+    except (TypeError, ValueError):
+        used, limit = 0.0, 0.0
+    pct = 0 if limit <= 0 else max(0, min(100, int(round(100 * used / limit))))
+    return (
+        '<progress class="{css}" max="100" value="{pct}" '
+        'aria-label="{label}">{pct}%</progress>'
+    ).format(css=esc(css), pct=pct, label=esc(label))
+
+
+def _csrf_field(csrf: str) -> str:
+    return '<input type="hidden" name="csrf" value="{}">'.format(esc(csrf))
+
+
+def _next_field(next_url: Optional[str]) -> str:
+    """Only same-shell paths may be returned to; anything else becomes /ui."""
+    target = str(next_url or "")
+    if not (target == "/ui" or target.startswith("/ui/")) or target.startswith("//"):
+        target = "/ui"
+    return '<input type="hidden" name="next" value="{}">'.format(esc(target))
+
+
+def _confidence(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "unknown confidence"
+    return "{:.0f}% confidence".format(max(0.0, min(1.0, number)) * 100)
+
+
+def _fact_subject(fact: Dict[str, Any]) -> str:
+    kind = str(fact.get("subject_type") or "entity")
+    name = str(fact.get("subject_id") or "unknown")
+    return "{} · {}".format(kind, name)
+
+
+# A small, dependency-free icon set. Paths are drawn on a 24×24 grid with a
+# 1.7px stroke and currentColor, so one definition serves the rail, buttons and
+# inline links. No sprite request, no third-party asset, no nonce problem.
+_ICON_PATHS = {
+    "today": (
+        '<circle cx="12" cy="12" r="3.6"/><path d="M12 2.5v2M12 19.5v2'
+        'M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2'
+        'M4.6 19.4L6 18M18 6l1.4-1.4"/>'
+    ),
+    "inbox": (
+        '<path d="M4.5 5.5h15v13h-15z"/><path d="M4.5 13h4l2 3h3l2-3h4"/>'
+    ),
+    "tasks": (
+        '<rect x="4.5" y="4.5" width="15" height="15" rx="3.2"/>'
+        '<path d="M8.4 12.2l2.4 2.4 4.8-5"/>'
+    ),
+    "runs": '<path d="M3.5 12h3.6l2.6-7 3.8 14 2.7-7h4.3"/>',
+    "approvals": (
+        '<path d="M12 3.2l6.8 2.8v5.6c0 3.9-2.8 6.7-6.8 8.6-4-1.9-6.8-4.7-6.8-8.6V6z"/>'
+        '<path d="M9.2 12l2 2 3.8-4"/>'
+    ),
+    "commitments": (
+        '<circle cx="12" cy="12" r="8.2"/><path d="M8.6 12.2l2.3 2.3 4.6-4.8"/>'
+    ),
+    "conflicts": (
+        '<path d="M5 5v4.5A3.5 3.5 0 008.5 13H19"/>'
+        '<path d="M5 19v-4.5A3.5 3.5 0 018.5 11H19"/>'
+        '<path d="M16 10l3 3-3 3"/>'
+    ),
+    "memory": (
+        '<path d="M12 3.5l1.7 4.3 4.3 1.7-4.3 1.7L12 15.5l-1.7-4.3L6 9.5l4.3-1.7z"/>'
+        '<path d="M18.5 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>'
+    ),
+    "proactivity": '<path d="M13.4 2.8L4.8 14h5.3l-1 7.2L18.8 10h-5.4z"/>',
+    "connections": (
+        '<path d="M9 7V3.5M15 7V3.5"/><path d="M6.8 7h10.4v4.1a5.2 5.2 0 01-10.4 0z"/>'
+        '<path d="M12 16.3v4.2"/>'
+    ),
+    "trust": (
+        '<rect x="5" y="10" width="14" height="10.5" rx="3"/>'
+        '<path d="M8.5 10V7.3a3.5 3.5 0 017 0V10"/>'
+    ),
+    "calendar": (
+        '<rect x="4" y="5.5" width="16" height="14.5" rx="2.8"/>'
+        '<path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>'
+    ),
+    "mail": (
+        '<rect x="3.5" y="5.5" width="17" height="13" rx="2.8"/>'
+        '<path d="M4 7l8 6 8-6"/>'
+    ),
+    "check": '<path d="M5 12.5l4.2 4.2L19 7"/>',
+    "arrow": '<path d="M5 12h13M13 6l6 6-6 6"/>',
+    "sync": (
+        '<path d="M20 7v5h-5M4 17v-5h5"/>'
+        '<path d="M6.1 8.2A7.2 7.2 0 0118.9 10M17.9 15.8A7.2 7.2 0 015.1 14"/>'
+    ),
+    "copy": (
+        '<rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/>'
+        '<path d="M15.5 8.5V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7.5a2 2 0 002 2h2.5"/>'
+    ),
+    "plus": '<path d="M12 5v14M5 12h14"/>',
+    "clock": '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+}
+
+
+def _icon(name: str, size: int = 16, css: str = "") -> str:
+    """One inline SVG from the local set, sized in CSS pixels."""
+    path = _ICON_PATHS.get(name)
+    if path is None:
+        return ""
+    return (
+        '<svg class="icon {css}" width="{size}" height="{size}" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="1.7" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" '
+        'focusable="false">{path}</svg>'
+    ).format(css=esc(css), size=int(size), path=path)
+
+
+# Provider and connector marks are deliberately simple drawings rather than
+# fetched logos: the shell is offline-first and its CSP forbids remote images.
+_CONNECTOR_MARKS = {
+    "google": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<path d="M29.7 16.3c0-.9-.1-1.8-.2-2.7H16.2v5.1h7.6c-.3 1.8-1.3 3.3'
+        '-2.8 4.3v3.6h4.5c2.7-2.5 4.2-6.1 4.2-10.3z" fill="#4285f4"/>'
+        '<path d="M16.2 30c3.7 0 6.8-1.2 9-3.4l-4.5-3.6c-1.2.8-2.8 1.3-4.5 '
+        '1.3-3.5 0-6.5-2.3-7.5-5.5H3.9v3.7C6.1 27.1 10.8 30 16.2 30z" '
+        'fill="#34a853"/>'
+        '<path d="M8.7 18.8a8.5 8.5 0 010-5.6V9.5H3.9a14 14 0 000 13z" '
+        'fill="#fbbc05"/>'
+        '<path d="M16.2 7.7c2 0 3.8.7 5.2 2l3.9-3.9C23 3.6 20 2.3 16.2 2.3 '
+        '9.8 2.3 6.1 5.5 3.9 9.5l4.8 3.7c1-3.2 4-5.5 7.5-5.5z" fill="#ea4335"/>'
+        "</svg>"
+    ),
+    "gmail": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="6" width="26" height="20" rx="4.5" fill="#fff" '
+        'stroke="#dadce0" stroke-width="1.2"/>'
+        '<path d="M4.5 8.5L16 17l11.5-8.5" fill="none" stroke="#ea4335" '
+        'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<path d="M4.5 24V9.5l5.2 4" fill="none" stroke="#4285f4" stroke-width="2.2"/>'
+        '<path d="M27.5 24V9.5l-5.2 4" fill="none" stroke="#34a853" stroke-width="2.2"/></svg>'
+    ),
+    "microsoft": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="4" y="4" width="10.5" height="10.5" fill="#f25022"/>'
+        '<rect x="17.5" y="4" width="10.5" height="10.5" fill="#7fba00"/>'
+        '<rect x="4" y="17.5" width="10.5" height="10.5" fill="#00a4ef"/>'
+        '<rect x="17.5" y="17.5" width="10.5" height="10.5" fill="#ffb900"/></svg>'
+    ),
+    "feishu": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3370ff"/>'
+        '<path d="M8.8 21.8c5.9-1.3 9.5-4 13-11-3.6 1.5-6.3 2.4-8.6 3.3'
+        '-2.3.9-3.5 2.4-3.2 4 .3 1.6 1.7 2.4 3.6 2.3-1.2 1-3.2 1.5-4.8 1.4z" '
+        'fill="#fff"/></svg>'
+    ),
+    "lark": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#0fbfc4"/>'
+        '<path d="M8.4 21.8c5.2-.8 8.9-3.3 12.4-10.2-2.9 1.4-5.4 2.2-7.6 2.9'
+        '-2.3.8-3.4 2.2-3.1 3.8.3 1.5 1.7 2.3 3.5 2.2-1.5 1-3.2 1.4-5.2 1.3z" '
+        'fill="#fff"/></svg>'
+    ),
+    "mock": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<path d="M12 8h8M13 8v5.2L9.8 19a3.4 3.4 0 002.9 5h6.6a3.4 3.4 0 '
+        '002.9-5l-3.2-5.8V8" fill="none" stroke="#c7cbd4" stroke-width="1.8" '
+        'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    ),
+    "local": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<rect x="9" y="9" width="14" height="11" rx="2" fill="none" '
+        'stroke="#c7cbd4" stroke-width="1.8"/>'
+        '<path d="M12 24h8M16 20v4" stroke="#c7cbd4" stroke-width="1.8" '
+        'stroke-linecap="round"/></svg>'
+    ),
+}
+
+_CONNECTOR_PROVIDER = {
+    "google.calendar": "google",
+    "google.gmail": "gmail",
+    "microsoft.calendar": "microsoft",
+    "microsoft.mail": "microsoft",
+    "feishu.calendar": "feishu",
+    "feishu.tasks": "feishu",
+    "lark.calendar": "lark",
+    "lark.tasks": "lark",
+    "mock.gcal": "mock",
+    "mock.gmail": "mock",
+}
+
+_PROVIDER_LABEL = {
+    "google": "Google",
+    "gmail": "Google",
+    "microsoft": "Microsoft 365",
+    "feishu": "Feishu",
+    "lark": "Lark",
+    "mock": "Demo",
+    "local": "Local",
+}
+
+
+def _connector_mark(connector_id: str, compact: bool = False) -> str:
+    provider = _CONNECTOR_PROVIDER.get(str(connector_id), "local")
+    mark = _CONNECTOR_MARKS.get(provider, _CONNECTOR_MARKS["local"])
+    return (
+        '<span class="provider-mark provider-{provider}{compact}" '
+        'aria-hidden="true">{mark}</span>'
+    ).format(
+        provider=esc(provider),
+        compact=" is-compact" if compact else "",
+        mark=mark,
+    )
+
+
+
+def _parse_moment(value: Any) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone()
+
+
+def _brief_time(value: Any) -> str:
+    text = str(value or "")
+    parsed = _parse_moment(text)
+    if parsed is None:
+        return text
+    if len(text) == 10:
+        return parsed.strftime("%b %d")
+    return parsed.strftime("%H:%M")
+
+
+def _clock_label(moment: Optional[datetime] = None) -> str:
+    return (moment or datetime.now().astimezone()).strftime("%H:%M")
+
+
+def _day_label(moment: Optional[datetime] = None) -> str:
+    today = (moment or datetime.now().astimezone()).strftime("%A, %B %d")
+    return today.replace(" 0", " ", 1)
+
+
+def _greeting(moment: Optional[datetime] = None) -> str:
+    hour = (moment or datetime.now().astimezone()).hour
+    if hour < 12:
+        return "Morning"
+    if hour < 18:
+        return "Afternoon"
+    return "Evening"
+
+
+def _minutes_until(moment: datetime) -> str:
+    minutes = int((moment - datetime.now().astimezone()).total_seconds() // 60)
+    if minutes <= 0:
+        return "now"
+    if minutes < 60:
+        return "in {} min".format(minutes)
+    hours, rest = divmod(minutes, 60)
+    return "in {} h{}".format(hours, " {} min".format(rest) if rest else "")
+
+
+def _duration(start: Any, end: Any) -> str:
+    first, last = _parse_moment(start), _parse_moment(end)
+    if first is None or last is None:
+        return ""
+    minutes = int((last - first).total_seconds() // 60)
+    if minutes <= 0:
+        return ""
+    if minutes < 60:
+        return "{} min".format(minutes)
+    hours, rest = divmod(minutes, 60)
+    return "{} h{}".format(hours, " {} min".format(rest) if rest else "")
+
+
+def _next_event(events: Iterable[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    now = datetime.now().astimezone()
+    best = None
+    for event in events:
+        start = _parse_moment(event.get("start"))
+        if start is None:
+            continue
+        end = _parse_moment(event.get("end")) or start
+        if end < now:
+            continue
+        if best is None or start < best[0]:
+            best = (start, end, event)
+    if best is None:
+        return None
+    start, _end, event = best
+    connector = str(event.get("connector") or "").strip()
+    meta = [connector or "Calendar"]
+    length = _duration(event.get("start"), event.get("end"))
+    if length:
+        meta.append(length)
+    return {
+        "title": str(event.get("title") or "Untitled event"),
+        "when": _clock_label(start),
+        "countdown": _minutes_until(start),
+        "meta": " · ".join(meta),
+    }
+
+
+def _agenda(events: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows = []
+    for event in events:
+        start = _parse_moment(event.get("start"))
+        connector = str(event.get("connector") or "").strip()
+        meta = [connector or "Calendar"]
+        length = _duration(event.get("start"), event.get("end"))
+        if length:
+            meta.append(length)
+        rows.append(
+            {
+                "sort": start.timestamp() if start else float("inf"),
+                "when": _clock_label(start) if start else "—",
+                "title": str(event.get("title") or "Untitled event"),
+                "meta": " · ".join(meta),
+            }
+        )
+    return sorted(rows, key=lambda row: row["sort"])
+
+
+def _task_when(due: Any) -> str:
+    text = str(due or "").strip()
+    if not text:
+        return "Anytime"
+    parsed = _parse_moment(text)
+    if parsed is not None:
+        day = parsed.date()
+    else:
+        try:
+            day = datetime.fromisoformat(text[:10]).date()
+        except ValueError:
+            return text[:16]
+    today = datetime.now().astimezone().date()
+    if day < today:
+        return "Overdue"
+    if day == today:
+        return "Today"
+    return _brief_time(day.isoformat())
+
+
+def _ago(value: Any) -> str:
+    moment = _parse_moment(value)
+    if moment is None:
+        return str(value or "")
+    seconds = int((datetime.now().astimezone() - moment).total_seconds())
+    if seconds < 0:
+        return _minutes_until(moment)
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return "{}m ago".format(seconds // 60)
+    if seconds < 86400:
+        return "{}h ago".format(seconds // 3600)
+    return "{}d ago".format(seconds // 86400)
+
+
+def _sentence(parts: Iterable[str]) -> str:
+    items = list(parts)
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return "{} and {}".format(items[0], items[1])
+    return "{}, and {}".format(", ".join(items[:-1]), items[-1])
+
+
+def _risk_class(risk: Any) -> str:
+    return "warn" if str(risk or "") in ("external", "destructive") else "tag"
 
 
 def _score(query: str, text: str) -> Optional[int]:
@@ -206,37 +607,68 @@ def health_line(conn) -> str:
     return "ok · {} runs · {} pending".format(total, pending)
 
 
-def _brief_items(data: Dict[str, Any]) -> List[str]:
+def _brief_items(data: Dict[str, Any]) -> List[Dict[str, str]]:
     items = []
     for event in (data.get("calendar") or [])[:3]:
-        items.append("{} · {}".format(event.get("start", "")[:16], event.get("title", "")))
+        items.append(
+            {
+                "kind": "event",
+                "when": _brief_time(event.get("start", "")),
+                "title": str(event.get("title", "")),
+            }
+        )
     for task in (data.get("tasks") or [])[:3]:
-        items.append("task · {}".format(task.get("title", "")))
+        items.append(
+            {"kind": "task", "when": "", "title": str(task.get("title", ""))}
+        )
     for fact in (data.get("commitments") or [])[:2]:
-        items.append("commitment · {}".format(_compact(fact.get("object", ""), 80)))
+        items.append(
+            {
+                "kind": "commitment",
+                "when": "",
+                "title": _compact(fact.get("object", ""), 80),
+            }
+        )
     return items
 
 
 def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, str]]:
-    actions = []
-    for item in data.get("candidates") or []:
+    """The shortest honest route to a clear desk, not a generic suggestion.
+
+    The queue already knows which approval, commitment or overdue task is
+    first; use that. Signals are only a fallback, because a page whose first
+    suggestion is "inspect the ledger" teaches the operator to ignore it.
+    """
+    actions: List[Dict[str, str]] = []
+    seen = set()
+    for item in inbox.collect(conn):
+        label = str(item.get("title") or "Untitled")
+        if label in seen:
+            continue
+        seen.add(label)
         actions.append(
             {
-                "label": item.get("title") or item.get("kind") or "candidate",
+                "label": label,
+                "href": str(item.get("href") or "/ui/inbox"),
+                "kind": str(item.get("kind") or "task"),
             }
         )
-    if len(actions) < limit:
-        for task in data.get("tasks") or []:
-            actions.append({"label": task.get("title", "task")})
-    if len(actions) < limit:
-        for run in data.get("pending_approvals") or []:
-            actions.append(
-                {
-                    "label": "approve · {}".format(
-                        runtime.redact_for_display(run.get("intent", run.get("tool", "")))
-                    )
-                }
-            )
+        if len(actions) >= limit:
+            break
+    if not actions:
+        for item in data.get("candidates") or []:
+            label = str(item.get("title") or item.get("kind") or "candidate")
+            if label in seen:
+                continue
+            seen.add(label)
+            actions.append({"label": label, "href": "/ui/proactivity", "kind": "signal"})
+            if len(actions) >= limit:
+                break
+    if not actions:
+        actions = [
+            {"label": "Plan the week", "href": "/ui/proactivity", "kind": "signal"},
+            {"label": "Inspect the latest ledger", "href": "/ui/runs", "kind": "run"},
+        ]
     return actions[:limit]
 
 
@@ -246,77 +678,501 @@ def today_view(conn) -> Dict[str, Any]:
     report = proactivity.weekly_report(
         conn, week="current", home=None, deliver=False, persist=False
     )
+    events = data.get("calendar") or []
+    tasks = data.get("tasks") or []
+    recent_runs = runtime.list_runs(conn, limit=6)
+    recent_facts = memory.recent_facts(conn, limit=6)
+    connector_items = connectors_module.list_connectors(conn)
+    conflicts = memory.list_conflict_clusters(conn, include_resolved=False)
+    open_commitments = [
+        item
+        for item in commitments.list_commitments(conn)
+        if item.get("status") in ("proposed", "active", "needs_review", "snoozed")
+    ]
+    inbox_items = inbox.collect(conn)
+    task_counts = tasks_module.summary(conn)
     return {
         "date": data["date"],
         "brief": record,
         "sections": record["sections"],
         "report": report,
         "commitments": commitments.list_commitments(conn),
-        "headline": "{} events · {} tasks due · {} commitments".format(
-            len(data.get("calendar") or []),
-            len(data.get("tasks") or []),
-            len(data.get("commitments") or []),
+        "open_commitments": open_commitments,
+        "inbox": inbox_items,
+        "inbox_counts": {
+            kind: sum(1 for item in inbox_items if item["kind"] == kind)
+            for kind in ("approval", "conflict", "commitment", "task")
+        },
+        "task_counts": task_counts,
+        "headline": "{} · {} due · {}".format(
+            _count(len(events), "event"),
+            _count(len(tasks), "task"),
+            _count(len(open_commitments), "commitment"),
         ),
+        "agenda": _agenda(events),
+        "next_event": _next_event(events),
+        "tasks": tasks,
+        "recent_runs": recent_runs,
+        "recent_facts": recent_facts,
+        "connectors": connector_items,
+        "connector_names": [
+            item.get("name") or item.get("id") or "connector"
+            for item in connector_items
+        ],
+        "conflicts": conflicts,
         "items": _brief_items(data),
         "actions": _next_actions(conn, data),
         "approvals": data.get("pending_approvals") or [],
         "health": health_line(conn),
         "consents": consent.list_consents(conn, include_inactive=False),
-        "connector_names": [
-            item.get("name") or item.get("id") or "connector"
-            for item in connectors_module.list_connectors(conn)
-        ],
         "palette": palette_items(
             runs=runtime.list_runs(conn, limit=20),
             facts=memory.recent_facts(conn, limit=20),
-            connectors=connectors_module.list_connectors(conn),
+            connectors=connector_items,
         ),
     }
 
 
 _CSS = """
-:root{--bg:#0b0f17;--panel:#141a26;--line:#556a90;--text:#eef2f8;--muted:#94a3b8;--accent:#7aa2ff;--ok:#5bd6a2;--bad:#ff7a90}
+:root{--bg:#0a0b0d;--panel:#14151a;--panel-2:#1a1b21;--panel-3:#0e0f12;--line:#5d6676;--border:#26282f;--border-strong:#363943;--text:#f5f6f8;--muted:#a6acb7;--faint:#7f8794;--accent:#a3adff;--accent-strong:#8892ff;--accent-soft:rgba(163,173,255,.12);--ok:#5fe0a0;--warn:#f2c063;--bad:#ff93a6;--radius:12px;--radius-sm:8px;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 18px 40px -24px rgba(0,0,0,.8)}
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text)}
-a{color:var(--accent)}
+html{color-scheme:dark;scrollbar-color:#3a3d47 transparent;scrollbar-width:thin}
+body{margin:0;font:14px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;background:radial-gradient(1100px 520px at 58% -12%,rgba(124,136,255,.07),transparent 62%),var(--bg);color:var(--text);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
+::selection{background:rgba(163,173,255,.22);color:var(--text)}
+a{color:var(--accent);text-underline-offset:2px}
+a:hover{color:var(--accent-strong)}
 .skip{position:absolute;left:-9999px}
 .skip:focus{left:8px;top:8px;background:var(--panel);padding:8px}
-header.top{display:flex;gap:16px;align-items:center;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
-.brand{font-weight:700;letter-spacing:.04em}
-nav a{margin-right:12px;text-decoration:none}
-main{max-width:860px;margin:0 auto;padding:22px 20px 60px}
-h1{font-size:20px;margin:0 0 4px}
-h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:26px 0 8px}
-.health{font-family:ui-monospace,monospace;color:var(--ok)}
-.badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:0 8px;font-size:12px}
-.badge.ok{color:var(--ok);border-color:var(--ok)}
-.badge.bad{color:var(--bad);border-color:var(--bad)}
-form.filters{margin:8px 0 14px}
-select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#0b1220;color:var(--text)}
-summary{cursor:pointer;padding:4px 0}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px}
-.card.warning{border-color:var(--bad);background:#2a151b}
-code{font-family:ui-monospace,monospace;font-size:12px}
+.icon{display:inline-block;flex:none;vertical-align:-3px}
+.panel-head h2 .icon,.panel h2 .icon{color:var(--faint);margin-right:7px;vertical-align:-2px}
+header.top nav a{gap:9px}
+header.top nav a .nav-icon{color:var(--faint);opacity:.9;transition:color .15s,opacity .15s}
+header.top nav a:hover .nav-icon,header.top nav a[aria-current=page] .nav-icon{color:var(--accent);opacity:1}
+header.top{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:24px;padding:20px 14px 18px;background:linear-gradient(180deg,rgba(255,255,255,.015),transparent 180px),var(--panel-3);border-right:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:11px;padding:0 8px;font-size:15px;font-weight:600;letter-spacing:-.015em;color:var(--text);text-decoration:none}
+.brand-mark{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;background:linear-gradient(160deg,rgba(163,173,255,.22),rgba(163,173,255,.06));border:1px solid rgba(163,173,255,.28);color:var(--accent);box-shadow:0 1px 0 rgba(255,255,255,.06) inset}
+.brand-mark svg{display:block}
+.brand:hover{color:var(--text)}
+header.top nav{display:flex;flex-direction:column;gap:1px;overflow-y:auto}
+header.top nav a{position:relative;display:flex;align-items:center;min-height:34px;padding:7px 10px;border-radius:8px;color:var(--muted);text-decoration:none;font-size:13px;font-weight:500;letter-spacing:.005em;transition:background .15s,color .15s}
+header.top nav a:hover{background:rgba(255,255,255,.035);color:var(--text)}
+header.top nav a[aria-current=page]{background:linear-gradient(90deg,rgba(163,173,255,.16),rgba(163,173,255,.05));color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
+.rail-foot{margin-top:auto;display:flex;align-items:center;gap:8px;padding:10px 8px 2px;font-size:11px;letter-spacing:.01em;color:var(--faint);border-top:1px solid var(--border)}
+.rail-foot .pulse{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(95,224,160,.12)}
+main{min-width:0;max-width:1160px;width:100%;margin:0 auto;padding:40px 44px 88px}
+h1{font-size:30px;line-height:1.15;letter-spacing:-.035em;font-weight:600;margin:0 0 6px}
+h1+p.muted{max-width:70ch;margin:0 0 30px}
+h2{font-size:11px;line-height:1.2;text-transform:uppercase;letter-spacing:.13em;color:var(--faint);font-weight:600;margin:32px 0 11px}
+h3{font-size:15px;line-height:1.4;letter-spacing:-.012em;font-weight:600;margin:2px 0 8px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin:0 0 26px}
+.page-head h1{margin:0 0 5px}
+.page-head p{margin:0}
+.eyebrow{margin:0 0 9px;font-size:10px;text-transform:uppercase;letter-spacing:.15em;color:var(--faint);font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 26px}
+.stat{position:relative;display:flex;flex-direction:column;gap:7px;padding:15px 16px 14px;background:linear-gradient(180deg,var(--panel-2),var(--panel));border:1px solid var(--border);border-radius:var(--radius);color:var(--text);text-decoration:none;box-shadow:var(--shadow);transition:border-color .15s,transform .15s,background .15s}
+.stat:hover{border-color:var(--border-strong);background:linear-gradient(180deg,#1d1e25,var(--panel));transform:translateY(-1px);color:var(--text)}
+.stat-label{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
+.stat-value{font-size:26px;line-height:1;font-weight:600;letter-spacing:-.03em}
+.cols{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:20px;align-items:start}
+.col{display:flex;flex-direction:column;gap:20px;min-width:0}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;box-shadow:var(--shadow)}
+.panel h2{margin:0 0 14px}
+.panel .card{background:transparent;border:0;border-top:1px solid var(--border);border-radius:0;padding:11px 0 0;margin:0}
+.panel .card:first-child{border-top:0;padding-top:0}
+.panel ul.plain{gap:0}
+.panel li.card{border-top:1px solid var(--border);padding:11px 0}
+.panel li.card:first-child{border-top:0;padding-top:0}
+.headline{font-size:16px;line-height:1.5;font-weight:500;margin:0 0 10px}
+.card{background:var(--panel-3);border:1px solid var(--border);border-radius:10px;padding:13px 15px;margin:0 0 10px}
+.card.warning{border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.06)}
+.card[role=note]{border-left:2px solid rgba(163,173,255,.6);background:rgba(163,173,255,.025);color:var(--muted);font-size:11.5px;line-height:1.6;padding:9px 12px}
+.card[role=note] code{color:var(--text)}
+.token-note{margin:0 0 20px;border:1px solid var(--border);border-left:2px solid rgba(163,173,255,.45);border-radius:8px;background:rgba(163,173,255,.018);color:var(--faint);font-size:11px;line-height:1.55}
+.token-note summary{padding:7px 12px;color:var(--faint);font-size:11px;list-style-position:inside}
+.token-note summary:hover{color:var(--muted)}
+.token-note p{margin:0;padding:0 12px 9px;color:var(--faint)}
+.token-note code{color:var(--muted)}
+.entry{display:flex;align-items:center;gap:10px}
+.entry>span:last-child,.entry>a{min-width:0}
+.action-card{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px;padding:6px 0;color:var(--text);text-decoration:none}
+.action-card:hover{color:var(--accent)}
+.action-card .action-go{color:var(--faint);transition:transform .15s,color .15s}
+.action-card:hover .action-go{color:var(--accent);transform:translateX(2px)}
+.health{font-family:inherit;color:var(--ok);font-weight:600;white-space:nowrap}
+.health::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:1px}
+.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;line-height:1.55;letter-spacing:.02em;color:var(--muted);background:var(--panel-3);vertical-align:middle;white-space:nowrap}
+.badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.9}
+.badge.tag{color:var(--muted);background:var(--panel-2);border-color:var(--border)}
+.badge.tag::before{display:none}
+.badge.ok{color:var(--ok);border-color:rgba(95,224,160,.35);background:rgba(95,224,160,.08)}
+.badge.warn{color:var(--warn);border-color:rgba(242,192,99,.35);background:rgba(242,192,99,.08)}
+.badge.bad{color:var(--bad);border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.08)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.panel .chips{margin:0;gap:7px}
+.chips b{font-weight:600;color:var(--text)}
+.nav-label{display:block;padding:16px 10px 7px;font-size:9.5px;text-transform:uppercase;letter-spacing:.16em;color:var(--faint);font-weight:600}
+header.top nav .nav-label:first-child{padding-top:0}
+.brief .brief-item{display:grid;grid-template-columns:82px minmax(0,1fr);gap:4px 12px;align-items:center;padding:9px 0;border-top:1px solid var(--border)}
+.brief .brief-item:first-child{border-top:0;padding-top:0}
+.brief time{grid-column:1;color:var(--faint);font-size:11.5px;font-variant-numeric:tabular-nums}
+.brief .badge{grid-column:1;justify-self:start}
+.brief .brief-title{grid-column:2;grid-row:1/span 2;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.run-window{margin:-8px 0 0;font-size:12px;color:var(--faint)}
+.list-head{display:grid;grid-template-columns:164px minmax(0,1fr) 96px 20px;gap:12px;align-items:center;padding:0 16px 8px;font-size:10px;text-transform:uppercase;letter-spacing:.11em;color:var(--faint);font-weight:600}
+.run-row{display:grid;grid-template-columns:164px minmax(0,1fr) 96px 20px;gap:12px;align-items:center;padding:12px 16px}
+.run-row>p{margin:0}
+.run-row>.badge{justify-self:start}
+.run-main{min-width:0;display:flex;flex-direction:column;gap:3px}
+.run-title{color:var(--text);font-weight:600;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-title:hover{color:var(--accent)}
+.run-sub{display:flex;flex-wrap:wrap;gap:7px;align-items:center;color:var(--faint);font-size:12px}
+.run-sub .sep{opacity:.45}
+.run-risk{justify-self:end;font-size:10px;text-transform:uppercase;letter-spacing:.06em}
+.run-go{color:var(--faint);text-align:right;transition:transform .15s,color .15s}
+.run-row:hover .run-go{color:var(--accent);transform:translateX(2px)}
+form.filters{display:flex;align-items:center;gap:10px;margin:16px 0 20px}
+form.filters label{font-size:12px;color:var(--muted)}
+summary{cursor:pointer;padding:6px 0;color:var(--muted);font-size:12px}
+summary:hover{color:var(--text)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cfd4dd}
 .muted{color:var(--muted)}
-ul.plain{list-style:none;margin:0;padding:0}
-li.row{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
-li.row.sel{outline:2px solid var(--accent);outline-offset:2px}
-a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,li.row:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-pre.diff{overflow:auto;background:#0a0e16;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px}
-table.variants{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0}
-table.variants th,table.variants td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-form.inline{display:inline-block;margin:4px 8px 0 0}
-input[type=text],input[type=number]{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#0b1220;color:var(--text)}
+.faint{color:var(--faint)}
+ul.plain{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+ul.notes{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+ul.notes li{position:relative;padding-left:16px;font-size:12.5px;line-height:1.6;color:var(--muted)}
+ul.notes li:before{content:"";position:absolute;left:2px;top:.62em;width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:.5}
+li.row{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;margin:0;transition:border-color .15s,background .15s}
+li.row:hover{border-color:var(--border-strong);background:var(--panel-2)}
+li.row.sel{border-color:rgba(163,173,255,.55);box-shadow:0 0 0 1px var(--accent-soft),0 18px 40px -30px rgba(0,0,0,.9)}
+li.row>p{margin:0 0 6px}
+li.row>p:last-child{margin-bottom:0}
+li.row>h3{margin-top:2px}
+li.row>form{display:flex;gap:8px;margin-top:14px}
+li.muted{color:var(--faint);border:1px solid var(--border);border-radius:10px;padding:26px 18px;text-align:center;font-size:12.5px;background:rgba(255,255,255,.012)}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+pre.diff{overflow:auto;background:var(--panel-3);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;margin:8px 0;font:12px/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c7cdd8;white-space:pre-wrap;overflow-wrap:anywhere}
+table.variants{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0}
+table.variants th,table.variants td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--border);vertical-align:top}
+table.variants th{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
+form.inline{display:inline-flex;gap:6px;align-items:center;margin:4px 8px 0 0}
+select,input[type=text],input[type=number],input[type=search]{font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:var(--panel-3);color:var(--text)}
 input[type=number]{width:5.5em}
-button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:6px 10px;background:#1b2434;color:var(--text);cursor:pointer}
-button[value=approve]{border-color:var(--ok)}
-button[value=reject]{border-color:var(--bad)}
-dialog{border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--text);padding:0;width:min(620px,92vw)}
-dialog input{width:100%;padding:12px 14px;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--text);font:inherit}
+button{font:inherit;font-size:13px;font-weight:600;border:1px solid var(--border-strong);border-radius:8px;padding:7px 12px;background:linear-gradient(180deg,var(--panel-2),var(--panel));color:var(--text);cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+button:hover{background:var(--panel-2);border-color:var(--faint)}
+button[value=approve]{background:linear-gradient(180deg,#aeb7ff,#8f99ff);border-color:#8f99ff;color:#0a0b10}
+button[value=approve]:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-color:#a3adff}
+button[value=reject]{background:transparent;border-color:rgba(255,147,166,.32);color:var(--bad)}
+button[value=reject]:hover{background:rgba(255,147,166,.07);border-color:rgba(255,147,166,.6)}
+.card-meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:0 0 8px;font-size:12px}
+.card-meta time{color:var(--faint);font-variant-numeric:tabular-nums}
+.step-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px}
+.step-head .kind{font-weight:600;letter-spacing:-.01em}
+.hashes{display:grid;grid-template-columns:84px minmax(0,1fr);gap:5px 12px;margin:0 0 8px;font-size:12px}
+.hashes dt{color:var(--faint);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.hashes dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.hashes dd code{white-space:normal;overflow-wrap:anywhere}
+.detail-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start}
+.plain.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.plain.facts .card{margin:0;display:flex;flex-direction:column;gap:4px}
+.plain.facts .card>p{margin:0}
+.plain.facts .card>div{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+progress.bar{display:inline-block;width:120px;height:6px;padding:0;appearance:none;-webkit-appearance:none;background:var(--panel);border:1px solid var(--border);border-radius:999px;overflow:hidden;vertical-align:middle;margin:0 8px}
+progress.bar::-webkit-progress-bar{background:var(--panel);border-radius:999px}
+progress.bar::-webkit-progress-value{background:linear-gradient(90deg,var(--accent-strong),var(--accent));border-radius:999px}
+progress.bar::-moz-progress-bar{background:var(--accent);border-radius:999px}
+.card ul.plain{gap:0;margin-top:6px}
+.card ul.plain li{padding:8px 0;border-top:1px solid var(--border);font-size:13px}
+.card ul.plain li:first-child{border-top:0;padding-top:0}
+.card ul.plain li:last-child{padding-bottom:0}
+.card[data-proactivity-report]>p{margin:0 0 8px}
+.error{max-width:760px;padding:24px;background:var(--panel);border:1px solid rgba(255,147,166,.3);border-radius:var(--radius)}
+.error h1{font-size:22px;color:var(--bad)}
+.error .detail{font-size:15px;color:var(--text)}
+.error .next{color:var(--muted)}
+.error .trace,.error .code{margin-top:18px;color:var(--faint);font-size:12px}
+dialog{border:1px solid var(--border-strong);border-radius:14px;background:var(--panel);color:var(--text);padding:0;width:min(620px,92vw);box-shadow:0 24px 80px rgba(0,0,0,.55)}
+dialog::backdrop{background:rgba(0,0,0,.55)}
+dialog input{width:100%;padding:14px 16px;border:0;border-bottom:1px solid var(--border);background:transparent;color:var(--text);font:inherit}
 dialog ul{list-style:none;margin:0;padding:6px;max-height:50vh;overflow:auto}
-dialog li{padding:8px 10px;border-radius:8px}
-dialog li[aria-selected=true]{background:#1f2b40}
-kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+dialog li{padding:9px 11px;border-radius:var(--radius-sm)}
+dialog li[aria-selected=true]{background:var(--accent-soft);color:var(--text)}
+kbd{border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:5px;padding:0 4px;font-size:11px;font-family:inherit;color:var(--muted)}
+button kbd{color:inherit;border-color:currentColor;opacity:.7}
+.today-head{align-items:flex-start}
+.today-head>div:first-child{min-width:0}
+.today-head h1+p.muted{margin-bottom:3px}
+.health-line{margin:0;font-size:11.5px;color:var(--faint)}
+.health-line .health{color:var(--ok);font-weight:600}
+.head-meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:6px}
+.head-link{display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:0 2px;font-size:12px;color:var(--muted);text-decoration:none;white-space:nowrap}
+.head-link:hover{color:var(--text)}
+.hero{position:relative;display:grid;grid-template-columns:minmax(0,1.55fr) minmax(280px,1fr);gap:28px;padding:26px 28px;margin:0 0 22px;background:radial-gradient(520px 210px at 8% -20%,rgba(163,173,255,.14),transparent 68%),linear-gradient(155deg,#1b1c23,#121318 62%);border:1px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+.hero::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.02));pointer-events:none}
+.hero-main{position:relative;z-index:1;min-width:0}
+.hero .eyebrow{margin-bottom:14px}
+.hero-time{display:flex;align-items:baseline;gap:12px;margin:0 0 9px;font-size:38px;line-height:.95;letter-spacing:-.045em;font-weight:600}
+.hero-time span{font-size:11.5px;font-weight:600;letter-spacing:.03em;color:var(--accent);white-space:nowrap}
+.hero-title{margin:0 0 6px;font-size:20px;line-height:1.3;letter-spacing:-.025em;text-transform:none;color:var(--text)}
+.hero-meta{margin:0;color:var(--muted);font-size:12.5px;line-height:1.55}
+.hero-side{position:relative;z-index:1;display:flex;flex-direction:column;gap:11px;min-width:0}
+.hero-side>.eyebrow{margin:0}
+.focus-card{display:flex;flex-direction:column;gap:5px;padding:14px 15px;border:1px solid rgba(163,173,255,.38);border-radius:12px;background:linear-gradient(160deg,rgba(163,173,255,.15),rgba(163,173,255,.04));color:var(--text);text-decoration:none;transition:border-color .15s,background .15s,transform .15s}
+.focus-card:hover{border-color:rgba(163,173,255,.6);background:linear-gradient(160deg,rgba(163,173,255,.2),rgba(163,173,255,.06));color:var(--text);transform:translateY(-1px)}
+.focus-kicker{font-size:9px;text-transform:uppercase;letter-spacing:.12em;color:var(--accent);font-weight:700}
+.focus-label{font-size:14px;line-height:1.4;font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere}
+.focus-go{display:flex;align-items:center;gap:5px;margin-top:2px;font-size:11.5px;color:var(--muted)}
+.focus-empty{padding:12px 0}
+.brief-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:auto}
+.brief-stat{display:flex;flex-direction:column;gap:2px;padding:9px 10px;border:1px solid var(--border);border-radius:9px;background:rgba(10,11,13,.32);color:var(--text);text-decoration:none;transition:border-color .15s,background .15s}
+.brief-stat:hover{border-color:var(--border-strong);background:rgba(10,11,13,.55);color:var(--text)}
+.brief-stat strong{font-size:18px;line-height:1;letter-spacing:-.03em}
+.brief-stat span{font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:600;line-height:1.3}
+.hero-clear .hero-time{font-size:30px}
+.panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 14px}
+.panel-head h2{margin:0}
+.panel-head .muted{font-size:11px;color:var(--faint);white-space:nowrap}
+.panel-link{display:inline-flex;align-items:center;min-height:24px;padding:0 2px;font-size:11.5px;color:var(--muted);text-decoration:none;white-space:nowrap}
+.panel-link:hover{color:var(--accent)}
+.agenda{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.agenda-row{display:grid;grid-template-columns:64px 18px minmax(0,1fr);gap:0 10px;align-items:start;padding:13px 0;border-top:1px solid var(--border)}
+.agenda-row:first-child{border-top:0;padding-top:0}
+.agenda-time{padding-top:1px;font-size:11.5px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
+.agenda-rail{position:relative;display:flex;justify-content:center;padding-top:5px;align-self:stretch}
+.agenda-rail::before{content:"";position:absolute;top:0;bottom:-13px;width:1px;background:var(--border)}
+.agenda-row:last-child .agenda-rail::before{display:none}
+.agenda-dot{position:relative;z-index:1;width:7px;height:7px;border-radius:50%;background:#5f6472;box-shadow:0 0 0 3px rgba(255,255,255,.02)}
+.agenda-row.is-next .agenda-dot{background:var(--ok);box-shadow:0 0 0 3px rgba(95,224,160,.13)}
+.agenda-body{display:flex;flex-direction:column;gap:2px;min-width:0}
+.agenda-title{font-size:13.5px;line-height:1.45;font-weight:600;letter-spacing:-.005em;overflow-wrap:anywhere}
+.agenda-row.is-next .agenda-title{color:var(--text)}
+.agenda-meta{font-size:11.5px;color:var(--faint);overflow-wrap:anywhere}
+.task-block{margin-top:18px;padding-top:16px;border-top:1px solid var(--border-strong)}
+.task-block .panel-head{margin-bottom:4px}
+.queue{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.queue-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--panel-3);color:var(--text);text-decoration:none;transition:border-color .15s,background .15s}
+.queue-item:hover{border-color:var(--border-strong);background:var(--panel-2);color:var(--text)}
+.queue-item>.badge{grid-column:1;grid-row:1;justify-self:start}
+.queue-main{grid-column:1;grid-row:2;display:flex;flex-direction:column;gap:2px;min-width:0}
+.queue-title{font-weight:600;font-size:13px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queue-meta{font-size:11.5px;color:var(--faint);overflow-wrap:anywhere}
+.queue-cta{grid-column:2;grid-row:1/span 2;align-self:center;margin-left:auto;color:var(--faint);font-size:11.5px;white-space:nowrap}
+.queue-item:hover .queue-cta{color:var(--accent)}
+.empty{text-align:left;color:var(--faint);border:0;padding:8px 0;font-size:12.5px;line-height:1.6}
+.agent-list,.memory-list,.conn-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.agent-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px;align-items:start;padding:9px 0;border-top:1px solid var(--border)}
+.agent-row:first-child{border-top:0;padding-top:0}
+.agent-main{display:flex;flex-direction:column;gap:1px;min-width:0}
+.agent-title{display:inline-flex;align-items:center;min-height:24px;padding:1px 0;color:var(--text);font-size:12.5px;font-weight:500;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-title:hover{color:var(--accent)}
+.agent-time{font-size:10.5px;color:var(--faint);white-space:nowrap}
+.memory-row{display:flex;flex-direction:column;gap:1px;padding:9px 0;border-top:1px solid var(--border)}
+.memory-row:first-child{border-top:0;padding-top:0}
+.memory-subject{font-size:12.5px;font-weight:600;letter-spacing:-.005em}
+.memory-fact{font-size:11.5px;color:var(--faint);line-height:1.5;overflow-wrap:anywhere}
+.metric-line{margin:0 0 12px;font-size:12.5px;color:var(--muted)}
+.metric-line strong{color:var(--text);font-size:16px;letter-spacing:-.02em}
+progress.budget{display:block;width:100%;height:5px;padding:0;appearance:none;-webkit-appearance:none;border-radius:999px;background:var(--panel-3);border:1px solid var(--border);overflow:hidden}
+progress.budget::-webkit-progress-bar{background:var(--panel-3);border-radius:999px}
+progress.budget::-webkit-progress-value{background:linear-gradient(90deg,var(--accent-strong),var(--accent));border-radius:999px}
+progress.budget::-moz-progress-bar{background:var(--accent);border-radius:999px}
+.budget-note{margin:8px 0 0;font-size:11px;color:var(--faint)}
+.conn-row{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--border);font-size:12px}
+.conn-row:first-child{border-top:0;padding-top:0}
+.dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--faint)}
+.dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(95,224,160,.1)}
+.dot.bad{background:var(--bad)}
+.conn-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.conn-meta{margin-left:auto;font-size:10.5px;color:var(--faint);white-space:nowrap}
+.conn-note{margin:10px 0 0;font-size:10.5px;color:var(--faint)}
+.setup{margin-bottom:20px;background:linear-gradient(180deg,rgba(163,173,255,.05),transparent 80%),var(--panel)}
+.setup-list{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.setup-list li{display:flex;gap:10px;align-items:flex-start}
+.setup-step{display:grid;place-items:center;flex:none;width:20px;height:20px;border-radius:50%;border:1px solid var(--border-strong);font-size:10px;color:var(--faint)}
+.setup-list strong{font-size:12.5px;font-weight:600}
+.setup-list p{margin:3px 0 0;font-size:11.5px;line-height:1.55;color:var(--faint)}
+.stats-4{margin-bottom:20px}
+.task-create-panel,.task-group,.memory-group{margin-bottom:16px}
+.task-create{display:grid;grid-template-columns:minmax(0,1fr) 168px auto;gap:10px;align-items:end}
+.field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.field>span{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
+.field input,.field select{width:100%}
+button.primary{background:linear-gradient(180deg,#aeb7ff,#8f99ff);border-color:#8f99ff;color:#0a0b10}
+button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-color:#a3adff}
+.task-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.task-row{display:flex;align-items:center;gap:11px;flex-wrap:wrap;padding:11px 0;border-top:1px solid var(--border);min-width:0}
+.task-edit{flex:1 0 100%;margin:0}
+.task-edit>summary{margin-left:35px;padding:3px 0;font-size:11px;color:var(--faint)}
+.task-edit-form{display:grid;grid-template-columns:minmax(0,1fr) 150px auto;gap:8px;align-items:end;margin:8px 0 2px 35px}
+.task-row:first-child{border-top:0;padding-top:0}
+.task-row.is-done{opacity:.62}
+.task-toggle{margin:0;display:flex;flex:none}
+.task-check{position:relative;flex:none;width:24px;height:24px;padding:0;border-radius:50%;border:1.5px solid var(--border-strong);background:var(--panel-3);box-shadow:none}
+.task-check::after{content:"";position:absolute;left:8px;top:5px;width:5px;height:9px;border:1.5px solid transparent;border-top:0;border-left:0;transform:rotate(42deg)}
+.task-check:hover{border-color:var(--accent);background:var(--accent-soft)}
+.task-row.is-done .task-check{background:var(--ok);border-color:var(--ok)}
+.task-row.is-done .task-check::after{border-color:#0a0b10}
+.task-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.task-title{font-size:13.5px;line-height:1.45;overflow-wrap:anywhere}
+.task-row.is-done .task-title{text-decoration:line-through;color:var(--faint)}
+.task-meta{font-size:10.5px;color:var(--faint);overflow-wrap:anywhere}
+.task-origin{color:var(--faint)}
+.task-row>.badge{margin-left:auto;flex:none}
+.done-block{margin-top:16px}
+.done-block summary{padding:0;font-size:12px;color:var(--muted)}
+.done-block .task-list{margin-top:12px}
+.empty-panel h2{text-transform:none;letter-spacing:-.015em;font-size:16px;color:var(--text);margin:0 0 8px}
+.empty-panel p{margin:0 0 6px;color:var(--muted);font-size:12.5px;line-height:1.6}
+.queue-summary{margin:0 0 14px;font-size:11.5px;color:var(--faint)}
+.chips a.chip{display:inline-flex;align-items:center;gap:7px;min-height:32px;padding:5px 11px;border:1px solid var(--border);border-radius:999px;background:var(--panel-3);color:var(--muted);text-decoration:none;font-size:12px;font-weight:500;transition:border-color .15s,background .15s,color .15s}
+.chips a.chip:hover{border-color:var(--border-strong);color:var(--text)}
+.chips a.chip.is-active{border-color:rgba(163,173,255,.5);background:var(--accent-soft);color:var(--text)}
+.chips a.chip span{font-size:10.5px;color:var(--faint);font-variant-numeric:tabular-nums}
+.chips a.chip.is-active span{color:var(--accent)}
+.inbox-queue .queue-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:center;padding:12px 14px}
+.inbox-queue .queue-item>.badge{grid-column:1;grid-row:1/span 2;align-self:center;justify-self:start}
+.inbox-queue .queue-main{grid-column:2;grid-row:1/span 2;display:flex;flex-direction:column;gap:2px;min-width:0}
+.inbox-queue .queue-title{display:block;width:100%;font-size:13px;font-weight:600;color:var(--text);text-decoration:none;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
+.inbox-queue .queue-title:hover{color:var(--accent)}
+.inbox-queue .queue-cta,.inbox-queue .queue-action{grid-column:3;grid-row:1/span 2;align-self:center;margin:0;white-space:nowrap}
+.queue-action button{padding:5px 10px;min-height:32px;font-size:12px}
+.memory-search{display:flex;align-items:flex-end;flex-wrap:wrap;gap:10px;margin:0 0 18px}
+.memory-search label{display:flex;flex-direction:column;gap:4px;flex:1 1 360px;max-width:440px;font-size:11px;color:var(--faint)}
+.memory-search input[type=search]{width:100%}
+.memory-group h2{text-transform:none;letter-spacing:-.01em;font-size:13.5px;color:var(--text);margin:0}
+.memory-facts{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.memory-fact{padding:12px 0;border-top:1px solid var(--border)}
+.memory-fact:first-child{border-top:0;padding-top:0}
+.memory-line{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px}
+.memory-predicate{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
+.memory-value{font-size:13.5px;line-height:1.45;font-weight:500;overflow-wrap:anywhere}
+.memory-meta{margin:4px 0 7px;font-size:10.5px;line-height:1.5;color:var(--faint)}
+.memory-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px}
+.memory-actions form.inline{margin:0}
+.memory-actions button{padding:5px 10px;min-height:30px;font-size:11.5px}
+.memory-actions input[type=number]{width:4.6em;padding:5px 6px;font-size:12px}
+.provider-mark{display:grid;place-items:center;width:34px;height:34px;flex:none;border-radius:9px;overflow:hidden;background:var(--panel-2);border:1px solid var(--border)}
+.provider-mark svg{display:block;width:100%;height:100%}
+.provider-mark.is-compact{width:20px;height:20px;border-radius:6px;border:0;background:transparent}
+.provider-section{margin:0 0 24px}
+.provider-head{display:flex;align-items:center;gap:10px;margin:0 0 12px}
+.provider-head h2{margin:0}
+.provider-head .muted{margin-left:auto;font-size:11px}
+.connector-card.is-demo{border-style:dashed}
+.connector-head .provider-mark{margin-top:1px}
+.connector-ident{display:flex;align-items:center;gap:11px;min-width:0}
+.cli{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:2px 0 0;min-width:0}
+.cli code{flex:1 1 220px;min-width:0;padding:7px 9px;border:1px solid var(--border);border-radius:8px;background:var(--panel-3);overflow-wrap:anywhere}
+.cli-more{margin:2px 0 0}
+.cli-more summary{font-size:11.5px;color:var(--faint)}
+.cli-more .cli{margin-top:6px}
+.danger-more{margin-left:auto}
+.danger-more summary{font-size:11.5px;color:var(--faint)}
+.danger-more form.inline{margin:6px 0 0}
+.danger-more button{color:var(--bad);border-color:rgba(255,147,166,.35)}
+.conn-notice{margin:0 0 16px;padding:10px 13px;border:1px solid rgba(95,224,160,.35);border-radius:10px;background:rgba(95,224,160,.08);font-size:12.5px;line-height:1.55;color:var(--text)}
+.conn-notice strong{font-weight:600}
+button.mini{min-height:30px;padding:4px 9px;font-size:11.5px;font-weight:600}
+button.mini.is-done{color:var(--ok);border-color:rgba(95,224,160,.4)}
+.authorize-hint{margin:6px 0 0;font-size:11.5px;line-height:1.5;color:var(--faint)}
+.connector-grid{list-style:none;margin:0 0 18px;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.connector-card{display:flex;flex-direction:column;gap:8px;min-width:0;padding:17px 18px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
+.connector-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.connector-head h3{margin:0 0 2px;font-size:14.5px}
+.connector-sub{margin:0;font-size:10.5px;color:var(--faint);overflow-wrap:anywhere}
+.connector-desc{margin:0;font-size:12.5px;line-height:1.58;color:var(--muted)}
+.connector-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:2px 0;padding:9px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
+.connector-facts dt{font-size:9px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
+.connector-facts dd{margin:2px 0 0;font-size:12px}
+.conn-recent{margin:0}
+.conn-recent summary{font-size:11px;color:var(--faint)}
+.conn-recent ul{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-direction:column;gap:4px}
+.conn-recent li{display:flex;align-items:baseline;gap:7px;min-width:0;font-size:11.5px;line-height:1.45;color:var(--muted)}
+.conn-recent li>span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.conn-recent .badge{flex:none;font-size:9.5px;padding:1px 7px}
+.conn-error{margin:0;font-size:11.5px;line-height:1.5;color:var(--bad);overflow-wrap:anywhere}
+.connector-actions{display:flex;align-items:center;gap:8px;margin-top:auto;padding-top:2px;flex-wrap:wrap}
+.connector-actions form.inline{margin:0}
+.connector-actions button{min-height:32px;padding:5px 11px;font-size:12px}
+.trust-cols{margin-top:2px}
+.freeze-list,.flag-list,.backup-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.freeze-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px 10px;align-items:center;padding:10px 0;border-top:1px solid var(--border)}
+.freeze-row:first-child{border-top:0;padding-top:0}
+.freeze-main{display:flex;flex-direction:column;gap:1px;min-width:0}
+.freeze-reason{font-size:12.5px;overflow-wrap:anywhere}
+.freeze-meta{font-size:10.5px;color:var(--faint)}
+.freeze-row form.inline{margin:0}
+.freeze-row button{min-height:30px;padding:5px 9px;font-size:11.5px}
+.freeze-form{display:grid;grid-template-columns:150px minmax(0,1fr) auto;gap:10px;align-items:end;margin-top:14px;padding-top:14px;border-top:1px solid var(--border)}
+.flag-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);font-size:12.5px}
+.flag-row:first-child{border-top:0;padding-top:0}
+.budget-list{display:flex;flex-direction:column;gap:13px}
+.budget-row{display:grid;grid-template-columns:70px minmax(0,1fr);gap:3px 12px;align-items:center}
+.budget-label{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
+.budget-value{text-align:right;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.budget-row .budget{grid-column:1/-1}
+.backup-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);font-size:11.5px}
+.backup-row:first-child{border-top:0;padding-top:0}
+.backup-row code{font-size:11px;overflow-wrap:anywhere}
+.commitment-section{margin-bottom:18px}
+.commitment-row .commitment-actions{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;margin-top:12px}
+.commitment-actions form{margin:0}
+.commitment-action{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px}
+.inline-field{display:inline-flex;flex-direction:column;gap:3px;font-size:9.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
+.inline-field input{padding:5px 8px;font-size:12px;text-transform:none;letter-spacing:normal;font-weight:400}
+.review-reason{margin:6px 0 0;font-size:12px;line-height:1.5;color:var(--bad);overflow-wrap:anywhere}
+@media (max-width:900px){
+ body{display:block}
+ header.top{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 14px;border-right:0;border-bottom:1px solid var(--border);overflow:visible;background:rgba(14,15,18,.92);backdrop-filter:blur(12px)}
+ .brand{padding:0 2px;white-space:nowrap}
+ .brand-mark{width:26px;height:26px;border-radius:8px}
+ header.top nav{flex:1 1 100%;flex-direction:row;flex-wrap:nowrap;gap:3px;width:100%;overflow-x:auto;overflow-y:hidden;padding-bottom:2px;scrollbar-width:none}
+ header.top nav::-webkit-scrollbar{display:none}
+ header.top nav a{flex:none;min-height:32px;padding:6px 9px;white-space:nowrap}
+ header.top nav a[aria-current=page]{box-shadow:inset 0 -2px 0 var(--accent);background:transparent}
+ .nav-label{display:none}
+ .rail-foot{display:none}
+ main{padding:26px 20px 64px}
+ .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .cols,.detail-grid{grid-template-columns:minmax(0,1fr)}
+ .plain.facts{grid-template-columns:minmax(0,1fr)}
+ .hero{grid-template-columns:minmax(0,1fr);gap:20px;padding:22px}
+ .setup-list{grid-template-columns:minmax(0,1fr)}
+ .connector-grid{grid-template-columns:minmax(0,1fr)}
+ .today-head{flex-direction:column;align-items:flex-start;gap:12px}
+ .head-meta{padding-top:0}
+}
+@media (max-width:700px){
+ .list-head{display:none}
+ .run-row{grid-template-columns:minmax(0,1fr) auto;gap:8px 12px}
+ .run-main{grid-column:1/-1;grid-row:2}
+ .run-risk{grid-row:1;grid-column:2;justify-self:end}
+ .run-go{display:none}
+ .brief .brief-item{grid-template-columns:minmax(0,1fr);gap:5px}
+ .brief .brief-title{grid-column:1;grid-row:auto}
+ .panel{padding:16px}
+ .agenda-row{grid-template-columns:54px 16px minmax(0,1fr);gap:0 8px}
+ .queue-cta{display:none}
+ .queue-item{padding:11px 12px}
+ .task-create{grid-template-columns:minmax(0,1fr) 150px auto}
+ .freeze-form{grid-template-columns:132px minmax(0,1fr) auto}
+}
+@media (max-width:560px){
+ h1{font-size:24px}
+ .task-create{grid-template-columns:minmax(0,1fr)}
+ .task-create .field-due{max-width:180px}
+ .task-edit-form{grid-template-columns:minmax(0,1fr);margin-left:0}
+ .task-edit>summary{margin-left:0}
+ .freeze-form{grid-template-columns:minmax(0,1fr)}
+ .inbox-queue .queue-item{grid-template-columns:minmax(0,1fr) auto;gap:4px 10px}
+ .inbox-queue .queue-item>.badge{grid-column:1;grid-row:1;justify-self:start}
+ .inbox-queue .queue-main{grid-column:1;grid-row:2}
+ .inbox-queue .queue-cta,.inbox-queue .queue-action{grid-column:2;grid-row:1/span 2}
+ .hero{padding:18px}
+ .hero-time{font-size:30px;gap:9px}
+ .hero-time span{font-size:10.5px}
+ .agenda-row{grid-template-columns:48px 14px minmax(0,1fr);gap:0 7px}
+ .agenda-time{font-size:11px}
+}
 @media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
 """
 
@@ -327,13 +1183,14 @@ def _script_payload(value: Any) -> str:
 
 
 _EMBED_OFF_NOTICE = (
-    '<div class="card" role="note" data-embed-token-off>'
-    "Token embedding is off (<code>api.ui_embed_token=0</code>): this page does "
+    '<details class="token-note" data-embed-token-off>'
+    "<summary>Local mode · API bearer token is not embedded in this page</summary>"
+    "<p>Token embedding is off (<code>api.ui_embed_token=0</code>): this page does "
     "not carry the API bearer token. To load a session that embeds it, run "
     "<code>dt ui --embed-token</code> or set <code>api.ui_embed_token=1</code> "
     "first; that opt-in puts the token in the page and may leave it in browser "
-    "history and caches."
-    "</div>\n"
+    "history and caches.</p>"
+    "</details>\n"
 )
 
 _EMBED_ON_WARNING = (
@@ -371,6 +1228,82 @@ def _embed_banner(embed_token: Optional[str]) -> str:
     return _EMBED_ON_WARNING if embed_token is not None else _EMBED_OFF_NOTICE
 
 
+_LOGO = (
+    '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" '
+    'aria-hidden="true"><path d="M4 14 14 4" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round"/><circle cx="4" cy="14" r="2.4" '
+    'fill="currentColor"/><circle cx="14" cy="4" r="2.4" fill="currentColor"/>'
+    "</svg>"
+)
+
+_NAV = (
+    (
+        "Workspace",
+        (
+            ("Today", "/ui"),
+            ("Inbox", "/ui/inbox"),
+            ("Tasks", "/ui/tasks"),
+            ("Runs", "/ui/runs"),
+        ),
+    ),
+    (
+        "Review",
+        (
+            ("Approvals", "/ui/approvals"),
+            ("Commitments", "/ui/commitments"),
+            ("Conflicts", "/ui/conflicts"),
+        ),
+    ),
+    (
+        "Knowledge",
+        (
+            ("Memory", "/ui/facts"),
+            ("Proactivity", "/ui/proactivity"),
+        ),
+    ),
+    (
+        "System",
+        (
+            ("Connections", "/ui/connections"),
+            ("Trust", "/ui/trust"),
+        ),
+    ),
+)
+
+
+_NAV_ICONS = {
+    "Today": "today",
+    "Inbox": "inbox",
+    "Tasks": "tasks",
+    "Runs": "runs",
+    "Approvals": "approvals",
+    "Commitments": "commitments",
+    "Conflicts": "conflicts",
+    "Memory": "memory",
+    "Proactivity": "proactivity",
+    "Connections": "connections",
+    "Trust": "trust",
+}
+
+
+def _nav_links(active: str) -> str:
+    groups = []
+    for label, items in _NAV:
+        links = "".join(
+            '<a href="{href}"{current}>{icon}<span>{name}</span></a>'.format(
+                href=esc(href),
+                current=' aria-current="page"' if name == active else "",
+                icon=_icon(_NAV_ICONS.get(name, "arrow"), css="nav-icon"),
+                name=esc(name),
+            )
+            for name, href in items
+        )
+        groups.append(
+            '<span class="nav-label">{}</span>{}'.format(esc(label), links)
+        )
+    return "".join(groups)
+
+
 def _shell(
     title: str,
     page_nonce: str,
@@ -382,6 +1315,7 @@ def _shell(
     auth_script = ""
     if embed_token is not None:
         auth_script = _AUTH_JS.replace("__TOKEN__", _script_payload(embed_token))
+    active = "Runs" if title.startswith("Run ") else title
     return (
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
@@ -389,13 +1323,10 @@ def _shell(
         "<title>{title} · Daythread</title>\n"
         '<style nonce="{nonce}">{css}</style>\n</head>\n<body>\n'
         '<a class="skip" href="#main">Skip to content</a>\n'
-        '<header class="top"><span class="brand">Daythread</span><nav>'
-        '<a href="/ui">Today</a><a href="/ui/approvals">Approvals</a>'
-        '<a href="/ui/runs">Runs</a>'
-        '<a href="/ui/proactivity">Proactivity</a>'
-        '<a href="/ui/commitments">Commitments</a>'
-        '<a href="/ui/conflicts">Conflicts</a><a href="/ui/facts">Memory</a>'
-        "</nav></header>\n"
+        '<header class="top"><a class="brand" href="/ui" aria-label="Daythread home">'
+        '<span class="brand-mark">{logo}</span><span>Daythread</span></a><nav>{nav}</nav>'
+        '<div class="rail-foot"><span class="pulse" aria-hidden="true"></span>'
+        "Local · loopback only</div></header>\n"
         '<main id="main">\n{body}\n</main>\n'
         '<script type="application/json" id="dt-data" nonce="{nonce}">{payload}</script>\n'
         '<script nonce="{nonce}">{script}</script>\n</body>\n</html>\n'
@@ -405,7 +1336,9 @@ def _shell(
         css=_CSS,
         body=body,
         payload=_script_payload(payload),
-        script=auth_script + script,
+        script=auth_script + _COPY_TRACE_SCRIPT + script,
+        logo=_LOGO,
+        nav=_nav_links(active),
     )
 
 
@@ -534,68 +1467,335 @@ def today_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     view = today_view(conn)
+    report = view["report"]["counts"]
+    agenda = view["agenda"]
+    tasks = view["tasks"]
+    task_counts = view["task_counts"]
+    inbox_items = view["inbox"]
+    inbox_counts = view["inbox_counts"]
+    recent_runs = view["recent_runs"]
+    recent_facts = view["recent_facts"]
+    connector_items = view["connectors"]
+    next_event = view["next_event"]
+    connected = [item for item in connector_items if item.get("status") == "connected"]
+
+    waiting_parts = []
+    if inbox_counts.get("approval"):
+        waiting_parts.append(_count(inbox_counts["approval"], "approval"))
+    if inbox_counts.get("conflict"):
+        waiting_parts.append(_count(inbox_counts["conflict"], "conflict"))
+    if inbox_counts.get("commitment"):
+        waiting_parts.append(_count(inbox_counts["commitment"], "commitment"))
+    if inbox_counts.get("task"):
+        waiting_parts.append(
+            "{} overdue task{}".format(
+                inbox_counts["task"], "" if inbox_counts["task"] == 1 else "s"
+            )
+        )
+    waiting = _sentence(waiting_parts)
+    waiting_total = len(inbox_items)
+    summary = (
+        "{} {} you.".format(waiting, "needs" if waiting_total == 1 else "need")
+        if waiting
+        else "Nothing is waiting on you."
+    )
+    if task_counts["open"]:
+        summary += " {} open task{}.".format(
+            task_counts["open"], "" if task_counts["open"] == 1 else "s"
+        )
+
+    focus = view["actions"][0] if view["actions"] else None
+    if focus is not None:
+        focus_card = (
+            '<a class="focus-card" data-action href="{href}">'
+            '<span class="focus-kicker">{kind}</span>'
+            '<span class="focus-label">{label}</span>'
+            '<span class="focus-go">Open <span aria-hidden="true">→</span></span></a>'
+        ).format(
+            href=esc(focus["href"]),
+            kind=esc(focus["kind"]),
+            label=esc(focus["label"]),
+        )
+    else:
+        focus_card = '<p class="empty focus-empty">Nothing waiting. Enjoy the quiet.</p>'
+
+    if next_event:
+        hero_time = '<p class="hero-time">{}<span>{}</span></p>'.format(
+            esc(next_event["when"]), esc(next_event["countdown"])
+        )
+        hero_title = '<h2 class="hero-title">{}</h2>'.format(
+            esc(next_event["title"])
+        )
+        hero_meta = '<p class="hero-meta">{}</p>'.format(esc(next_event["meta"]))
+        hero_class = "hero"
+    else:
+        hero_time = '<p class="hero-time">Clear<span>no events left today</span></p>'
+        hero_title = '<h2 class="hero-title">Nothing else on the calendar.</h2>'
+        hero_meta = (
+            '<p class="hero-meta">Protect the open block for focused work, '
+            "or clear one review item.</p>"
+        )
+        hero_class = "hero hero-clear"
+
+    hero = (
+        '<section class="{cls}" aria-labelledby="next-up">'
+        '<div class="hero-main"><p class="eyebrow" id="next-up">Next up</p>'
+        "{when}{title}{meta}</div>"
+        '<div class="hero-side"><p class="eyebrow">Do this next</p>{focus}'
+        '<div class="brief-stats">'
+        '<a class="brief-stat" href="#queue"><strong>{needs}</strong>'
+        "<span>{needs_label}</span></a>"
+        '<a class="brief-stat" href="#tasks"><strong>{tasks}</strong>'
+        "<span>{tasks_label}</span></a>"
+        '<a class="brief-stat" href="/ui/runs"><strong>{runs}</strong>'
+        "<span>{runs_label}</span></a>"
+        "</div></div></section>"
+    ).format(
+        cls=hero_class,
+        when=hero_time,
+        title=hero_title,
+        meta=hero_meta,
+        focus=focus_card,
+        needs=waiting_total,
+        needs_label="needs you" if waiting_total == 1 else "need you",
+        tasks=task_counts["open"],
+        tasks_label="open task" if task_counts["open"] == 1 else "open tasks",
+        runs=len(recent_runs),
+        runs_label="recent run" if len(recent_runs) == 1 else "recent runs",
+    )
+
+    agenda_rows = []
+    for row in agenda:
+        is_next = bool(
+            next_event
+            and row["when"] == next_event["when"]
+            and row["title"] == next_event["title"]
+        )
+        agenda_rows.append(
+            '<li class="agenda-row{next}">'
+            '<span class="agenda-time">{when}</span>'
+            '<span class="agenda-rail" aria-hidden="true">'
+            '<span class="agenda-dot"></span></span>'
+            '<span class="agenda-body"><span class="agenda-title">{title}</span>'
+            '<span class="agenda-meta">{meta}</span></span></li>'.format(
+                next=" is-next" if is_next else "",
+                when=esc(row["when"]),
+                title=esc(row["title"]),
+                meta=esc(row["meta"]),
+            )
+        )
+
+    task_rows = []
+    for task in tasks[:6]:
+        task_rows.append(_task_row(task, csrf, "/ui"))
+
+    queue_rows = []
+    for item in inbox_items[:6]:
+        queue_rows.append(
+            '<li><a class="queue-item" data-{kind}="{id}" href="{href}">'
+            '<span class="badge {tone}">{badge}</span>'
+            '<span class="queue-main"><span class="queue-title">{title}</span>'
+            '<span class="queue-meta">{meta}</span></span>'
+            '<span class="queue-cta">{cta} →</span></a></li>'.format(
+                kind=item["kind"],
+                id=esc(item["id"]),
+                href=esc(item["href"]),
+                tone=esc(item["tone"] or "tag"),
+                badge=esc(item["badge"]),
+                title=esc(item["title"]),
+                meta=esc(item["meta"]),
+                cta=esc(item["cta"]),
+            )
+        )
+
+    agent_rows = []
+    for run in recent_runs[:4]:
+        state = str(run.get("state") or "unknown")
+        agent_rows.append(
+            '<li class="agent-row">'
+            '<span class="badge {cls}">{state}</span>'
+            '<span class="agent-main">'
+            '<a class="agent-title" href="/ui/runs/{id}">{intent}</a>'
+            '<span class="agent-time">{when}</span></span></li>'.format(
+                cls=esc(_state_class(state)),
+                state=esc(_state_label(state)),
+                id=esc(run.get("id") or ""),
+                intent=esc(
+                    runtime.redact_for_display(
+                        run.get("intent") or run.get("tool") or "run"
+                    )
+                ),
+                when=esc(_ago(run.get("created_at"))),
+            )
+        )
+
+    memory_rows = []
+    seen_facts = set()
+    for fact in recent_facts:
+        key = (
+            fact.get("subject_id"),
+            fact.get("predicate"),
+            json.dumps(fact.get("object"), sort_keys=True, default=str),
+        )
+        if key in seen_facts:
+            continue
+        seen_facts.add(key)
+        memory_rows.append(
+            '<li class="memory-row">'
+            '<span class="memory-subject">{subject}</span>'
+            '<span class="memory-fact">{predicate} · {value}</span></li>'.format(
+                subject=esc(fact.get("subject_id") or "memory"),
+                predicate=esc(fact.get("predicate") or "fact"),
+                value=esc(_compact(fact.get("object"), 72)),
+            )
+        )
+        if len(memory_rows) >= 4:
+            break
+
+    budget_rows = report["budget"]
+    today_budget = next(
+        (row for row in budget_rows if row.get("date") == view["date"]),
+        {"sent": 0, "max_sent": 3},
+    )
+    conn_rows = "".join(
+        '<li class="conn-row"><span class="dot {dot}" aria-hidden="true"></span>'
+        '<span class="conn-name">{name}</span>'
+        '<span class="conn-meta">{state}</span></li>'.format(
+            dot="ok" if item.get("status") == "connected" else ("bad" if item.get("error") else ""),
+            name=esc(item.get("name") or item.get("id") or "connector"),
+            state=esc(item.get("status") or "available"),
+        )
+        for item in connected[:4]
+    )
+
+    onboarding = ""
+    if (
+        not agenda
+        and not task_counts["open"]
+        and not inbox_items
+        and not recent_facts
+        and not recent_runs
+    ):
+        onboarding = (
+            '<section class="panel setup" aria-labelledby="setup">'
+            '<div class="panel-head"><h2 id="setup">Start here</h2>'
+            '<span class="muted">three small steps</span></div>'
+            '<ol class="setup-list">'
+            "<li><span class=\"setup-step\">1</span><div><strong>Connect a calendar</strong>"
+            "<p>Authorize a provider, then run <code>dt connector sync</code> so "
+            "events and tasks appear here.</p></div></li>"
+            "<li><span class=\"setup-step\">2</span><div><strong>Teach it one fact</strong>"
+            "<p>Add a person, project, or preference with <code>dt fact add</code>. "
+            "Memory shows its source and confidence.</p></div></li>"
+            "<li><span class=\"setup-step\">3</span><div><strong>Propose an action</strong>"
+            "<p>Run <code>dt act</code> or <code>dt plan</code>. Anything external "
+            "stops at the approval gate.</p></div></li>"
+            "</ol></section>"
+        )
+
     parts = [
-        _embed_banner(embed_token),
+        '<header class="page-head today-head"><div>'
+        '<p class="eyebrow">{day} · {clock} local</p>'
+        "<h1>Good {greeting}.</h1>"
+        '<p class="muted">{summary}</p>'
+        '<p class="health-line">health: <span class="health">{health}</span></p>'
+        "</div><div class=\"head-meta\">"
+        '<span class="badge ok">Morning brief</span>'
+        '<a class="head-link" href="/ui/inbox">Inbox <span aria-hidden="true">→</span></a>'
+        '<a class="head-link" href="/ui/runs">Activity <span aria-hidden="true">→</span></a>'
+        "</div></header>".format(
+            day=esc(_day_label()),
+            clock=esc(_clock_label()),
+            greeting=esc(_greeting().lower()),
+            summary=esc(summary),
+            health=esc(view["health"]),
+        ),
         _controls_banner(conn),
-        "<h1>Today</h1>",
-        '<p class="muted">{} · health: <span class="health">{}</span></p>'.format(
-            esc(view["date"]), esc(view["health"])
-        ),
-        '<h2 id="brief">Brief</h2><div class="card" data-brief><p>{}</p><ul class="plain">{}</ul></div>'.format(
-            esc(view["headline"]),
-            "".join("<li>{}</li>".format(esc(item)) for item in view["items"])
+        _embed_banner(embed_token),
+        hero,
+        '<div class="cols"><div class="col col-main">',
+        '<section class="panel" data-brief aria-labelledby="schedule">'
+        '<div class="panel-head"><h2 id="schedule">'
+        + _icon("calendar")
+        + "Today</h2>"
+        '<span class="muted">{}</span></div>'
+        '<ul class="agenda">{}</ul>'
+        "{}"
+        "</section>".format(
+            _count(len(agenda), "event"),
+            "".join(agenda_rows)
             or '<li class="muted">Nothing scheduled.</li>',
-        ),
-        '<h2 id="proactivity">Proactivity this week</h2>'
-        '<div class="card" data-proactivity><p>{} interrupts · {} deferred · {} false positives</p>'
-        '<p><a href="/ui/proactivity">Open the weekly report</a></p></div>'.format(
-            view["report"]["counts"]["interrupts"],
-            view["report"]["counts"]["deferred"]["total"],
-            view["report"]["counts"]["false_positives"],
-        ),
-        '<h2 id="commitments">Commitments</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-commitment>{} · {}</li>'.format(
-                    esc(item["status"]), esc(item["description"])
+            (
+                '<div class="task-block"><div class="panel-head">'
+                '<h2 id="tasks">'
+                + _icon("tasks")
+                + "Open tasks</h2>"
+                '<span class="muted">{}</span></div>'
+                '<ul class="task-list">{}</ul></div>'.format(
+                    _count(len(tasks), "task"), "".join(task_rows)
                 )
-                for item in view["commitments"]
-            )
-            or '<li class="muted">No commitments.</li>'
+                if tasks
+                else '<p class="muted" id="tasks">No open tasks.</p>'
+            ),
         ),
-        '<h2 id="actions">Next actions</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-action>{}</li>'.format(esc(action["label"]))
-                for action in view["actions"]
-            )
-            or '<li class="muted">No suggested action.</li>'
+        onboarding,
+        '<section class="panel" aria-labelledby="queue">'
+        '<div class="panel-head"><h2 id="queue">Needs you</h2>'
+        '<a class="panel-link" href="/ui/inbox">Inbox · {}</a></div>'
+        '<ul class="queue">{}</ul></section>'.format(
+            len(inbox_items),
+            "".join(queue_rows)
+            or '<li class="empty">Nothing waiting. The agent will pause anything '
+            "that needs you.</li>",
         ),
-        '<h2 id="approvals">Pending approvals</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-approval>{} · <a href="/ui/approvals">{}</a></li>'.format(
-                    esc(run.get("risk", "risk")),
-                    esc(
-                        runtime.redact_for_display(
-                            run.get("intent", run.get("tool", "run"))
-                        )
-                    ),
-                )
-                for run in view["approvals"]
-            )
-            or '<li class="muted">No pending approvals.</li>'
+        '<section class="panel" aria-labelledby="memory">'
+        '<div class="panel-head"><h2 id="memory">Memory</h2>'
+        '<a class="panel-link" href="/ui/facts">All facts</a></div>'
+        '<ul class="memory-list">{}</ul></section>'.format(
+            "".join(memory_rows)
+            or '<li class="muted">No memory yet.</li>'
         ),
-        '<h2 id="consent">Standing consent</h2><ul class="plain">{}</ul>'.format(
-            "".join(
-                '<li class="card" data-consent>{} {} · <span class="muted">{}</span>'
-                "</li>".format(
-                    esc(row["action"]), esc(row["resource"]), esc(row["expires_at"] or "-")
-                )
-                for row in view["consents"]
-            )
-            or '<li class="muted">No standing consent.</li>'
+        '</div><div class="col col-side">',
+        '<section class="panel" aria-labelledby="agent">'
+        '<div class="panel-head"><h2 id="agent">Agent activity</h2>'
+        '<a class="panel-link" href="/ui/runs">All runs</a></div>'
+        '<ul class="agent-list">{}</ul></section>'.format(
+            "".join(agent_rows)
+            or '<li class="muted">No activity yet.</li>'
         ),
-        '<h2 id="connectors">Connectors</h2><p class="muted">{}</p>'.format(
-            " · ".join(esc(name) for name in view["connector_names"]) or "No connectors."
+        '<section class="panel" aria-labelledby="proactivity">'
+        '<div class="panel-head"><h2 id="proactivity">Proactivity</h2>'
+        '<a class="panel-link" href="/ui/proactivity">Report</a></div>'
+        '<p class="metric-line"><strong>{}</strong> interrupts · '
+        "{} deferred · {} false positives</p>"
+        "{}"
+        '<p class="muted budget-note">{} of {} interrupt budget used today.</p>'
+        "</section>".format(
+            report["interrupts"],
+            report["deferred"]["total"],
+            report["false_positives"],
+            _meter(
+                today_budget.get("sent") or 0,
+                today_budget.get("max_sent") or 0,
+                "{} of {} interrupts used today".format(
+                    today_budget.get("sent") or 0,
+                    today_budget.get("max_sent") or 0,
+                ),
+            ),
+            today_budget.get("sent") or 0,
+            today_budget.get("max_sent") or 0,
         ),
+        '<section class="panel" aria-labelledby="connections">'
+        '<div class="panel-head"><h2 id="connections">Connections</h2>'
+        '<span class="muted">{}/{}</span></div>'
+        '<ul class="conn-list">{}</ul>'
+        '<p class="muted conn-note">Read-only status. Tokens stay in the local '
+        "vault.</p></section>".format(
+            len(connected),
+            len(connector_items),
+            conn_rows or '<li class="muted">No connectors connected.</li>',
+        ),
+        "</div></div>",
         '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '
         "to open the command palette.</p>",
         '<dialog id="palette" aria-label="Command palette">'
@@ -612,12 +1812,27 @@ def today_page(
     )
 
 
+
 _COPY_TRACE_SCRIPT = """
 document.querySelectorAll("[data-copy]").forEach(function (button) {
   button.addEventListener("click", function () {
     var target = document.getElementById(button.getAttribute("data-copy"));
-    if (target && navigator.clipboard) {
-      navigator.clipboard.writeText(target.textContent || "");
+    if (!target) { return; }
+    var text = target.textContent || "";
+    function done(ok) {
+      var old = button.textContent;
+      button.textContent = ok ? "Copied" : "Select and copy";
+      button.classList.toggle("is-done", ok);
+      window.setTimeout(function () {
+        button.textContent = old;
+        button.classList.remove("is-done");
+      }, 1600);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); },
+        function () { done(false); });
+    } else {
+      done(false);
     }
   });
 });
@@ -782,9 +1997,12 @@ def conflicts_page(
         all_selected=selected["all"],
     )
     body = [
-        "<h1>Conflicts</h1>",
-        '<p class="muted" role="status" aria-live="polite" data-conflict-count>'
-        "{} conflicts in view.</p>".format(len(clusters)),
+        (
+            '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
+            "<h1>Conflicts</h1>"
+            '<p class="muted" role="status" aria-live="polite" data-conflict-count>'
+            "{} conflicts in view.</p></div></header>"
+        ).format(len(clusters)),
         '<p class="muted">Same entity and predicate, different values. '
         "Review the diff, then keep, merge, or split by time range."
         + (
@@ -805,92 +2023,1163 @@ def conflicts_page(
 
 
 
-def facts_page(conn, csrf: str, page_nonce: str) -> str:
-    facts = memory.list_facts(
-        conn,
-        include_sensitive=False,
-        include_archived=True,
-        limit=200,
+def _task_row(
+    task: Dict[str, Any],
+    csrf: str,
+    next_url: str = "/ui/tasks",
+    done: bool = False,
+    editable: bool = False,
+) -> str:
+    title = task.get("title") or "Untitled task"
+    when = "Done" if done else _task_when(task.get("due"))
+    tone = "tag"
+    if not done:
+        if when == "Overdue":
+            tone = "bad"
+        elif when == "Today":
+            tone = "warn"
+    action = "reopen" if done else "complete"
+    label = "Reopen" if done else "Complete"
+    due = str(task.get("due") or "")
+    origin = ""
+    if task.get("source_run"):
+        origin = '<a class="task-origin" href="/ui/runs/{id}">from run</a>'.format(
+            id=esc(task["source_run"])
+        )
+    meta = " · ".join(part for part in (esc(due) if due else "", origin) if part)
+    edit = ""
+    if editable and not done:
+        edit = (
+            '<details class="task-edit"><summary>Edit</summary>'
+            '<form class="task-edit-form" method="post" action="/ui/tasks/{id}">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="edit">'
+            '<label class="field"><span>Title</span>'
+            '<input type="text" name="title" value="{title}" required '
+            'maxlength="500"></label>'
+            '<label class="field"><span>Due</span>'
+            '<input type="date" name="due" value="{due_date}"></label>'
+            '<button type="submit">Save</button></form></details>'
+        ).format(
+            id=esc(task.get("id") or ""),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field(next_url),
+            title=esc(title),
+            due_date=esc(due[:10]),
+        )
+    return (
+        '<li class="task-row{finished}" data-task="{id}">'
+        '<form class="task-toggle" method="post" action="/ui/tasks/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="{action}">'
+        '<button class="task-check" type="submit" title="{label}" '
+        'aria-label="{label} task: {title}"></button></form>'
+        '<span class="task-body"><span class="task-title">{title}</span>'
+        '<span class="task-meta">{meta}</span></span>'
+        '<span class="badge {tone}">{when}</span>{edit}</li>'
+    ).format(
+        finished=" is-done" if done else "",
+        id=esc(task.get("id") or ""),
+        csrf=_csrf_field(csrf),
+        next_field=_next_field(next_url),
+        action=action,
+        label=label,
+        title=esc(title),
+        meta=meta,
+        tone=tone,
+        when=esc(when),
+        edit=edit,
     )
-    rows = []
-    for fact in facts:
-        flags = []
-        if fact["archived_at"]:
-            flags.append("archived")
-        if fact["pinned"]:
-            flags.append("pinned")
-        if fact["decay_exempt"]:
-            flags.append("decay exempt")
-        actions = []
-        pin_action = "unpin" if fact["pinned"] else "pin"
-        pin_label = "Unpin" if fact["pinned"] else "Pin"
-        actions.append(
-            '<form class="inline" method="post" action="/ui/facts/{id}">'
-            '<input type="hidden" name="csrf" value="{csrf}">'
-            '<input type="hidden" name="action" value="{action}">'
-            '<button type="submit">{label}</button></form>'.format(
-                id=esc(fact["id"]),
-                csrf=esc(csrf),
-                action=pin_action,
-                label=pin_label,
+
+
+def _task_bucket(task: Dict[str, Any], today: date) -> str:
+    text = str(task.get("due") or "").strip()
+    if not text:
+        return "someday"
+    parsed = _parse_moment(text)
+    day = parsed.date() if parsed is not None else None
+    if day is None:
+        try:
+            day = date.fromisoformat(text[:10])
+        except ValueError:
+            return "someday"
+    if day < today:
+        return "overdue"
+    if day == today:
+        return "today"
+    return "upcoming"
+
+
+def tasks_page(
+    conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
+) -> str:
+    today = datetime.now().astimezone().date()
+    counts = tasks_module.summary(conn, today=today)
+    items = tasks_module.list_tasks(conn, include_done=True, limit=500)
+    open_tasks = [item for item in items if item["status"] != "done"]
+    done_tasks = [item for item in items if item["status"] == "done"][:12]
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        "overdue": [],
+        "today": [],
+        "upcoming": [],
+        "someday": [],
+    }
+    for task in open_tasks:
+        buckets[_task_bucket(task, today)].append(task)
+
+    create = (
+        '<section class="panel task-create-panel" aria-labelledby="new-task">'
+        '<div class="panel-head"><h2 id="new-task">New task</h2>'
+        '<span class="muted">stored locally</span></div>'
+        '<form class="task-create" method="post" action="/ui/tasks">'
+        "{csrf}{next_field}"
+        '<label class="field"><span>Task</span>'
+        '<input type="text" name="title" required maxlength="500" '
+        'placeholder="What needs doing?" autocomplete="off"></label>'
+        '<label class="field field-due"><span>Due</span>'
+        '<input type="date" name="due"></label>'
+        '<button class="primary" type="submit">Add task</button>'
+        "</form></section>"
+    ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/tasks"))
+
+    sections = []
+    labels = (
+        ("overdue", "Overdue", "nothing is late"),
+        ("today", "Today", "no tasks due today"),
+        ("upcoming", "Upcoming", "nothing scheduled ahead"),
+        ("someday", "No date", "capture now, schedule later"),
+    )
+    for key, name, empty in labels:
+        group = buckets[key]
+        if not group:
+            continue
+        rows = "".join(
+            _task_row(task, csrf, "/ui/tasks", editable=True) for task in group
+        )
+        sections.append(
+            '<section class="panel task-group" aria-labelledby="group-{key}">'
+            '<div class="panel-head"><h2 id="group-{key}">{name}</h2>'
+            '<span class="muted">{count}</span></div>'
+            '<ul class="task-list">{rows}</ul></section>'.format(
+                key=key,
+                name=esc(name),
+                count=_count(len(group), "task"),
+                rows=rows,
             )
         )
-        if fact["archived_at"]:
-            actions.append(
-                '<form class="inline" method="post" action="/ui/facts/{id}">'
-                '<input type="hidden" name="csrf" value="{csrf}">'
-                '<input type="hidden" name="action" value="restore">'
-                '<button type="submit">Restore</button></form>'.format(
-                    id=esc(fact["id"]), csrf=esc(csrf)
-                )
+
+    done_block = ""
+    if done_tasks:
+        done_block = (
+            '<details class="panel done-block"><summary>{count} completed</summary>'
+            '<ul class="task-list">{rows}</ul></details>'.format(
+                count=_count(counts["done"], "task"),
+                rows="".join(
+                    _task_row(task, csrf, "/ui/tasks", done=True)
+                    for task in done_tasks
+                ),
+            )
+        )
+
+    empty = ""
+    if not open_tasks:
+        empty = (
+            '<section class="panel empty-panel"><h2>All clear</h2>'
+            '<p>No open tasks. Capture the next small step above, or let a run '
+            "propose one through the approval gate.</p>"
+            '<p class="muted">Tasks are syncable user data; completing one is '
+            "recorded as a sync op.</p></section>"
+        )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Follow-through</p>'
+        "<h1>Tasks</h1>"
+        '<p class="muted">The promises you made to yourself, separate from what '
+        "the agent ran. Overdue first, then today, then the rest.</p></div>"
+        '<div class="head-meta"><a class="head-link" href="/ui/inbox">'
+        'Inbox <span aria-hidden="true">→</span></a></div></header>',
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        '<div class="stats stats-4">'
+        '<div class="stat"><span class="stat-label">Open</span>'
+        '<span class="stat-value">{open}</span></div>'
+        '<div class="stat"><span class="stat-label">Overdue</span>'
+        '<span class="stat-value">{overdue}</span></div>'
+        '<div class="stat"><span class="stat-label">Due today</span>'
+        '<span class="stat-value">{today}</span></div>'
+        '<div class="stat"><span class="stat-label">Completed</span>'
+        '<span class="stat-value">{done}</span></div></div>'.format(
+            open=counts["open"],
+            overdue=counts["overdue"],
+            today=counts["today"],
+            done=counts["done"],
+        ),
+        create,
+        empty,
+        "".join(sections)
+        or '<p class="muted">Nothing open. Add a task above.</p>',
+        done_block,
+    ]
+    return _shell(
+        "Tasks",
+        page_nonce,
+        "\n".join(part for part in body if part),
+        {"counts": counts},
+        "",
+        embed_token=embed_token,
+    )
+
+
+def inbox_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+    kind: str = "",
+) -> str:
+    data = inbox.summary(conn)
+    counts = data["by_kind"]
+    chosen = str(kind or "")
+    if chosen not in ("approval", "conflict", "commitment", "task"):
+        chosen = ""
+    items = [
+        item for item in data["items"] if not chosen or item["kind"] == chosen
+    ]
+
+    filters = []
+    for label, key in (
+        ("All", ""),
+        ("Approvals", "approval"),
+        ("Conflicts", "conflict"),
+        ("Commitments", "commitment"),
+        ("Tasks", "task"),
+    ):
+        count = len(data["items"]) if not key else counts.get(key, 0)
+        filters.append(
+            '<a class="chip{active}" href="/ui/inbox{query}"{current}>'
+            "{label} <span>{count}</span></a>".format(
+                active=" is-active" if chosen == key else "",
+                query="" if not key else "?kind=" + key,
+                current=' aria-current="page"' if chosen == key else "",
+                label=esc(label),
+                count=count,
+            )
+        )
+
+    rows = []
+    for item in items:
+        marker = ' data-{kind}="{id}"'.format(
+            kind=item["kind"], id=esc(item["id"])
+        )
+        if item["kind"] == "task":
+            action = (
+                '<form class="queue-action" method="post" action="/ui/tasks/{id}">'
+                "{csrf}{next_field}"
+                '<input type="hidden" name="action" value="complete">'
+                '<button type="submit">Complete</button></form>'
+            ).format(
+                id=esc(item["id"]),
+                csrf=_csrf_field(csrf),
+                next_field=_next_field("/ui/inbox"),
             )
         else:
-            actions.append(
-                '<form class="inline" method="post" action="/ui/facts/{id}">'
-                '<input type="hidden" name="csrf" value="{csrf}">'
-                '<input type="hidden" name="action" value="archive">'
-                '<button type="submit">Archive</button></form>'.format(
-                    id=esc(fact["id"]), csrf=esc(csrf)
-                )
+            action = (
+                '<a class="queue-cta" href="{href}">{cta} →</a>'
+            ).format(href=esc(item["href"]), cta=esc(item["cta"]))
+        rows.append(
+            '<li class="queue-item"{marker}>'
+            '<span class="badge {tone}">{badge}</span>'
+            '<span class="queue-main"><a class="queue-title" href="{href}">'
+            "{title}</a><span class=\"queue-meta\">{meta}</span></span>"
+            "{action}</li>".format(
+                marker=marker,
+                tone=esc(item["tone"] or "tag"),
+                badge=esc(item["badge"]),
+                href=esc(item["href"]),
+                title=esc(item["title"]),
+                meta=esc(item["meta"]),
+                action=action,
             )
+        )
+
+    summary = " · ".join(
+        _count(count, kind)
+        for kind, count in sorted(counts.items())
+    ) or "nothing waiting"
+    if chosen:
+        queue_html = "".join(rows) or (
+            '<li class="empty">No {label} right now. '
+            '<a href="/ui/inbox">Show all {total} open items</a>.</li>'
+        ).format(
+            label=esc(chosen),
+            total=len(data["items"]),
+        )
+    else:
+        queue_html = "".join(rows) or (
+            '<li class="empty">Inbox zero. Nothing needs a decision right '
+            "now.</li>"
+        )
+    view_line = "{} · {} in view".format(summary, len(items))
+    if chosen:
+        view_line = "showing {} · {}".format(chosen, _count(len(items), "item"))
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Decisions</p>'
+        "<h1>Inbox</h1>"
+        '<p class="muted">Every approval, conflict, commitment and overdue task '
+        "in one queue. Each item keeps its own rules; tasks can be completed "
+        "here, everything else opens its own page.</p></div></header>",
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        '<p class="queue-summary" role="status" aria-live="polite">'
+        "{}</p>".format(esc(view_line)),
+        '<nav class="chips" aria-label="Filter inbox">{}</nav>'.format(
+            "".join(filters)
+        ),
+        '<ul class="queue inbox-queue">{}</ul>'.format(queue_html),
+        '<p class="muted">Approvals open the full run diff. Conflicts show every '
+        "variant. Commitments can be confirmed, snoozed, completed or dropped "
+        "on their own page.</p>",
+    ]
+    return _shell(
+        "Inbox",
+        page_nonce,
+        "\n".join(body),
+        {"counts": counts, "total": data["total"]},
+        "",
+        embed_token=embed_token,
+    )
+
+
+def _fact_actions(fact: Dict[str, Any], csrf: str) -> str:
+    actions = []
+    pin_action = "unpin" if fact["pinned"] else "pin"
+    pin_label = "Unpin" if fact["pinned"] else "Pin"
+    actions.append(
+        '<form class="inline" method="post" action="/ui/facts/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="{action}">'
+        '<button type="submit">{label}</button></form>'.format(
+            id=esc(fact["id"]),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field("/ui/facts"),
+            action=pin_action,
+            label=pin_label,
+        )
+    )
+    if fact["archived_at"]:
         actions.append(
             '<form class="inline" method="post" action="/ui/facts/{id}">'
-            '<input type="hidden" name="csrf" value="{csrf}">'
-            '<input type="hidden" name="action" value="importance">'
-            '<input type="number" name="importance" min="0" max="1" step="0.05" '
-            'value="{importance}" aria-label="importance"> '
-            '<button type="submit">Set importance</button></form>'.format(
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="restore">'
+            '<button type="submit">Restore</button></form>'.format(
                 id=esc(fact["id"]),
-                csrf=esc(csrf),
-                importance=esc(format(float(fact["importance"]), ".2f")),
+                csrf=_csrf_field(csrf),
+                next_field=_next_field("/ui/facts"),
             )
         )
-        rows.append(
-            '<li class="card" data-fact="{id}">'
-            '<p><strong>{subject}</strong> · {predicate} = {value}</p>'
-            '<p class="muted"><code>{id}</code> · score {score:.3f} · '
-            "importance {importance:.2f}{flags}</p>"
-            "<div>{actions}</div></li>".format(
+    else:
+        actions.append(
+            '<form class="inline" method="post" action="/ui/facts/{id}">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="archive">'
+            '<button type="submit">Archive</button></form>'.format(
                 id=esc(fact["id"]),
-                subject=esc(fact["subject_id"]),
-                predicate=esc(fact["predicate"]),
-                value=esc(fact["object"]),
-                score=float(fact["score"]),
-                importance=float(fact["importance"]),
-                flags=" · " + ", ".join(flags) if flags else "",
-                actions="".join(actions),
+                csrf=_csrf_field(csrf),
+                next_field=_next_field("/ui/facts"),
             )
         )
-    body = [
-        "<h1>Memory</h1>",
-        '<p class="muted">Pin facts that must not decay, archive them without '
-        "deleting, or tune importance. Archived facts stay searchable with "
-        "<code>dt fact list --include-archived</code>.</p>",
-        '<ul class="plain">',
-        "".join(rows) or '<li class="muted">No facts yet.</li>',
-        "</ul>",
+    actions.append(
+        '<form class="inline" method="post" action="/ui/facts/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="importance">'
+        '<input type="number" name="importance" min="0" max="1" step="0.05" '
+        'value="{importance}" aria-label="importance"> '
+        '<button type="submit">Set importance</button></form>'.format(
+            id=esc(fact["id"]),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field("/ui/facts"),
+            importance=esc(format(float(fact["importance"]), ".2f")),
+        )
+    )
+    return "".join(actions)
+
+
+def _fact_row(fact: Dict[str, Any], csrf: str) -> str:
+    flags = []
+    if fact.get("archived_at"):
+        flags.append("archived")
+    if fact.get("pinned"):
+        flags.append("pinned")
+    if fact.get("decay_exempt"):
+        flags.append("decay exempt")
+    provenance = fact.get("provenance") or []
+    evidence_count = len(provenance) if isinstance(provenance, list) else 0
+    updated = _brief_time(fact.get("updated_at"))
+    meta = [
+        _confidence(fact.get("confidence")),
+        "score {:.2f}".format(float(fact.get("score") or 0.0)),
+        "source {}".format(fact.get("created_by") or "unknown"),
+        "{} evidence".format(evidence_count),
     ]
-    return _shell("Memory", page_nonce, "\n".join(body), {"count": len(facts)}, "")
+    if updated and updated != "—":
+        meta.append("updated {}".format(updated))
+    meta_text = " · ".join(meta)
+    if flags:
+        meta_text += " · " + ", ".join(flags)
+    return (
+        '<li class="memory-fact" data-fact="{id}">'
+        '<div class="memory-line"><span class="memory-predicate">{predicate}</span>'
+        '<span class="memory-value">{value}</span></div>'
+        '<p class="memory-meta">{meta}</p>'
+        '<div class="memory-actions">{actions}</div></li>'
+    ).format(
+        id=esc(fact["id"]),
+        predicate=esc(fact["predicate"]),
+        value=esc(_compact(fact.get("object"), 240)),
+        meta=esc(meta_text),
+        actions=_fact_actions(fact, csrf),
+    )
+
+
+def facts_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    q: str = "",
+    subject: str = "",
+    embed_token: Optional[str] = None,
+) -> str:
+    query = str(q or "").strip()[:200]
+    subject_filter = str(subject or "").strip()[:120]
+    if query:
+        facts = memory.search_facts(
+            conn, query, include_archived=True, limit=120
+        )
+    else:
+        facts = memory.list_facts(
+            conn,
+            subject_id=subject_filter or None,
+            include_sensitive=False,
+            include_archived=True,
+            limit=300,
+        )
+
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    for fact in facts:
+        key = (
+            str(fact.get("subject_type") or "entity"),
+            str(fact.get("subject_id") or "unknown"),
+        )
+        groups.setdefault(key, []).append(fact)
+    ordered = sorted(
+        groups.items(), key=lambda entry: (-len(entry[1]), entry[0][1].lower())
+    )
+
+    panels = []
+    for (subject_type, subject_id), group in ordered:
+        rendered = "".join(_fact_row(fact, csrf) for fact in group)
+        panels.append(
+            '<section class="panel memory-group" '
+            'aria-labelledby="memory-{anchor}">'
+            '<div class="panel-head"><h2 id="memory-{anchor}">'
+            "{subject_type} · {subject_id}</h2>"
+            '<span class="muted">{count}</span></div>'
+            '<ul class="memory-facts">{rows}</ul></section>'.format(
+                anchor=esc(
+                    hashlib.sha256(
+                        (subject_type + "/" + subject_id).encode("utf-8")
+                    ).hexdigest()[:12]
+                ),
+                subject_type=esc(subject_type),
+                subject_id=esc(subject_id),
+                count=_count(len(group), "fact"),
+                rows=rendered,
+            )
+        )
+
+    search = (
+        '<form class="filters memory-search" method="get" action="/ui/facts">'
+        '<label>Search <input type="search" name="q" value="{query}" '
+        'placeholder="maya, deck, timezone…" autocomplete="off"></label>'
+        '<button type="submit">Search</button>'
+        "{clear}</form>"
+    ).format(
+        query=esc(query),
+        clear='<a class="head-link" href="/ui/facts">Clear</a>' if query else "",
+    )
+
+    if query:
+        context = (
+            "{} matching “{}”. Ranked by lexical, structured and recency "
+            "signals from the same index the API uses.".format(
+                _count(len(facts), "fact"), esc(query)
+            )
+        )
+    elif subject_filter:
+        context = "{} for {}.".format(
+            _count(len(facts), "fact"), esc(subject_filter)
+        )
+    else:
+        context = (
+            "Everything the agent remembers, grouped by the person, project or "
+            "routine it is about. Provenance stays attached to every fact."
+        )
+
+    empty_message = (
+        "No facts match “{}”. Try a person, project or predicate.".format(
+            esc(query)
+        )
+        if query
+        else "No facts yet. Add one with <code>dt fact add</code>; it will "
+        "appear here with its source and confidence."
+    )
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Knowledge</p>'
+        "<h1>Memory</h1>"
+        '<p class="muted">{}</p></div></header>'.format(context),
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        search,
+        '<p class="queue-summary">{}</p>'.format(
+            "{} across {} subject{}".format(
+                _count(len(facts), "fact"),
+                len(ordered),
+                "" if len(ordered) == 1 else "s",
+            )
+        ),
+        "".join(panels) or '<section class="panel empty-panel"><p>{}</p>'
+        "</section>".format(empty_message),
+        '<p class="muted">Pin keeps a fact from decaying; archive hides it from '
+        "retrieval without deleting it; importance feeds the decay score. "
+        "Sensitive facts stay behind the API flag.</p>",
+    ]
+    return _shell(
+        "Memory",
+        page_nonce,
+        "\n".join(body),
+        {"count": len(facts), "query": query},
+        "",
+        embed_token=embed_token,
+    )
+
+
+_CONNECTOR_SETUP = {
+    "google": "a Google Cloud OAuth client (Calendar + Gmail scopes)",
+    "microsoft": "an Entra app registration (Calendar + Mail scopes)",
+    "feishu": "a Feishu open-platform app",
+    "lark": "a Lark open-platform app",
+}
+
+
+def _connector_form(connector_id: str, csrf: str, action: str, label: str) -> str:
+    return (
+        '<form class="inline" method="post" action="/ui/connectors/{id}">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="{action}">'
+        '<button type="submit">{label}</button></form>'
+    ).format(
+        id=esc(connector_id),
+        csrf=_csrf_field(csrf),
+        next_field=_next_field("/ui/connections"),
+        action=esc(action),
+        label=esc(label),
+    )
+
+
+def _oauth_ready(conn, provider: str) -> bool:
+    """A browser flow needs a client id before it can build a consent URL."""
+    try:
+        value = get_setting(conn, "oauth.{}.client_id".format(provider), "")
+    except Exception:  # noqa: BLE001 - the page still renders without settings
+        return False
+    return bool(str(value or "").strip())
+
+
+def _connector_recent(rows: List[Dict[str, Any]]) -> str:
+    """The last few rows a sync stored, as a collapsible receipt."""
+    if not rows:
+        return ""
+    lines = []
+    for row in rows:
+        payload = row.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        kind = str(row.get("kind") or "item")
+        if kind == "calendar":
+            when = str(payload.get("start") or "")[:16].replace("T", " ")
+            text = " · ".join(
+                part
+                for part in (str(payload.get("title") or "(untitled)"), when)
+                if part
+            )
+        elif kind == "message":
+            text = " · ".join(
+                part
+                for part in (
+                    str(payload.get("sender") or ""),
+                    str(payload.get("subject") or "(no subject)"),
+                )
+                if part
+            )
+        else:
+            text = str(payload.get("title") or row.get("external_id") or kind)
+        lines.append(
+            '<li><span class="badge tag">{kind}</span>'
+            "<span>{text}</span></li>".format(
+                kind=esc(kind),
+                text=esc(text),
+            )
+        )
+    return (
+        '<details class="conn-recent"><summary>Last {count} synced '
+        "{noun}</summary><ul>{lines}</ul></details>"
+    ).format(
+        count=len(rows),
+        noun="item" if len(rows) == 1 else "items",
+        lines="".join(lines),
+    )
+
+
+def _connector_card(
+    item: Dict[str, Any], csrf: str, conn, stored: int = 0, recent=None
+) -> str:
+    connector_id = str(item.get("id") or "")
+    provider = _CONNECTOR_PROVIDER.get(connector_id, "local")
+    oauth_provider = str(item.get("oauth_provider") or provider)
+    status = str(item.get("status") or "available")
+    auth = str(item.get("auth") or "local")
+    error = item.get("error")
+    tone = "ok" if status == "connected" else ("bad" if error else "tag")
+    survey = (
+        '<dl class="connector-facts">'
+        "<div><dt>Last sync</dt><dd>{last}</dd></div>"
+        "<div><dt>Stored</dt><dd>{stored}</dd></div>"
+        "<div><dt>Actions</dt><dd>{actions}</dd></div>"
+        "<div><dt>Scopes</dt><dd>{scopes}</dd></div></dl>"
+    ).format(
+        last=esc(_ago(item.get("last_sync")) or "never"),
+        stored=int(stored),
+        actions=len(item.get("actions") or []),
+        scopes=len(item.get("scopes") or []),
+    )
+    if error:
+        action = _connector_form(connector_id, csrf, "sync", "Retry sync")
+    elif status == "connected":
+        action = _connector_form(connector_id, csrf, "sync", "Sync now")
+    elif auth == "mock":
+        action = _connector_form(connector_id, csrf, "connect", "Connect demo")
+    elif _oauth_ready(conn, oauth_provider):
+        action = (
+            _connector_form(connector_id, csrf, "authorize", "Authorize in browser")
+            + "<details class=\"cli-more\"><summary>or authorize from the terminal"
+            "</summary><div class=\"cli\">"
+            '<code id="cmd-{id}">dt connector auth {id}</code>'
+            '<button class="mini" type="button" data-copy="cmd-{id}">Copy</button>'
+            "</div></details>"
+            '<p class="authorize-hint">Approve access at {label}. The token stays '
+            "in the encrypted vault and refreshes automatically.</p>"
+        ).format(
+            id=esc(connector_id),
+            label=esc(_PROVIDER_LABEL.get(provider, provider)),
+        )
+    else:
+        config_key = "oauth.{}.client_id".format(oauth_provider)
+        action = (
+            '<div class="cli">'
+            '<code id="setup-{id}">dt config set {key} &lt;client-id&gt;</code>'
+            '<button class="mini" type="button" data-copy="setup-{id}">Copy</button>'
+            "</div>"
+            '<p class="authorize-hint">Set the client id once, then reload this '
+            "page to authorize in the browser. Needs {setup}.</p>"
+        ).format(
+            id=esc(connector_id),
+            key=esc(config_key),
+            setup=esc(_CONNECTOR_SETUP.get(oauth_provider, "an OAuth client")),
+        )
+    secondary = ""
+    if status == "connected" or error:
+        if auth == "oauth2" and _oauth_ready(conn, oauth_provider):
+            secondary += _connector_form(
+                connector_id, csrf, "authorize", "Re-authorize"
+            )
+        secondary += (
+            '<details class="danger-more"><summary>Disconnect</summary>'
+            + _connector_form(
+                connector_id, csrf, "disconnect", "Clear this connection"
+            )
+            + '<p class="authorize-hint">Removes the stored token. Synced rows '
+            "stay until connector data is deleted.</p></details>"
+        )
+    error_html = (
+        '<p class="conn-error">{}</p>'.format(esc(error)) if error else ""
+    )
+    recent_html = _connector_recent(list(recent or []))
+    return (
+        '<li class="connector-card{extra}" data-connector="{id}">'
+        '<div class="connector-head"><div class="connector-ident">{mark}'
+        "<div><h3>{name}</h3>"
+        '<p class="connector-sub">{provider} · {auth}</p></div></div>'
+        '<span class="badge {tone}">{status}</span></div>'
+        '<p class="connector-desc">{description}</p>'
+        "{survey}{recent}{error}"
+        '<div class="connector-actions">{action}{secondary}</div></li>'
+    ).format(
+        extra=" is-demo" if auth == "mock" else "",
+        id=esc(connector_id),
+        mark=_connector_mark(connector_id),
+        name=esc(item.get("name") or connector_id),
+        provider=esc(_PROVIDER_LABEL.get(provider, provider)),
+        auth=esc(auth),
+        tone=tone,
+        status=esc(status),
+        description=esc(item.get("description") or "No description."),
+        survey=survey,
+        recent=recent_html,
+        error=error_html,
+        action=action,
+        secondary=secondary,
+    )
+
+
+def _connector_section(
+    key: str,
+    title: str,
+    note: str,
+    group: List[Dict[str, Any]],
+    csrf: str,
+    conn,
+    stored: Dict[str, int],
+    recent: Dict[str, List[Dict[str, Any]]],
+) -> str:
+    if not group:
+        return ""
+    cards = "".join(
+        _connector_card(
+            item,
+            csrf,
+            conn,
+            stored.get(str(item.get("id") or ""), 0),
+            recent.get(str(item.get("id") or ""), []),
+        )
+        for item in group
+    )
+    return (
+        '<section class="provider-section" aria-labelledby="providers-{key}">'
+        '<div class="provider-head"><h2 id="providers-{key}">{title}</h2>'
+        '<span class="muted">{note}</span></div>'
+        '<ul class="connector-grid">{cards}</ul></section>'
+    ).format(
+        key=esc(key),
+        title=esc(title),
+        note=esc(note),
+        cards=cards,
+    )
+
+
+def connections_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+    notice: Optional[Dict[str, Any]] = None,
+) -> str:
+    items = connectors_module.list_connectors(conn)
+    stored = {
+        str(row["connector"]): int(row["n"])
+        for row in conn.execute(
+            "SELECT connector, COUNT(*) AS n FROM connector_items "
+            "GROUP BY connector"
+        ).fetchall()
+    }
+    recent: Dict[str, List[Dict[str, Any]]] = {}
+    for row in conn.execute(
+        """
+        SELECT connector, kind, external_id, payload FROM (
+            SELECT connector, kind, external_id, payload,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY connector ORDER BY ts DESC, id DESC
+                   ) AS rn
+            FROM connector_items
+        ) WHERE rn <= 3 ORDER BY connector, rn
+        """
+    ).fetchall():
+        recent.setdefault(str(row["connector"]), []).append(
+            {
+                "kind": row["kind"],
+                "external_id": row["external_id"],
+                "payload": row["payload"],
+            }
+        )
+
+    def rank(item: Dict[str, Any]) -> int:
+        if item.get("error"):
+            return 0
+        if item.get("status") == "connected":
+            return 1
+        if item.get("auth") == "mock":
+            return 3
+        return 2
+
+    items.sort(
+        key=lambda item: (rank(item), str(item.get("name") or item.get("id")).lower())
+    )
+    broken = [item for item in items if item.get("error")]
+    connected = [
+        item
+        for item in items
+        if not item.get("error") and item.get("status") == "connected"
+    ]
+    available = [
+        item
+        for item in items
+        if not item.get("error")
+        and item.get("status") != "connected"
+        and item.get("auth") != "mock"
+    ]
+    demo = [
+        item
+        for item in items
+        if not item.get("error")
+        and item.get("status") != "connected"
+        and item.get("auth") == "mock"
+    ]
+
+    sections = [
+        _connector_section(
+            "attention",
+            "Needs attention",
+            _count(len(broken), "provider"),
+            broken,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+        _connector_section(
+            "connected",
+            "Connected",
+            _count(len(connected), "provider"),
+            connected,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+        _connector_section(
+            "available",
+            "Available",
+            "authorize once, then sync",
+            available,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+        _connector_section(
+            "demo",
+            "Demo",
+            "fixtures only · no network",
+            demo,
+            csrf,
+            conn,
+            stored,
+            recent,
+        ),
+    ]
+
+    notice_html = ""
+    if notice:
+        kind = str(notice.get("kind") or "")
+        connector_id = str(notice.get("id") or "")
+        name = next(
+            (
+                str(item.get("name") or connector_id)
+                for item in items
+                if str(item.get("id") or "") == connector_id
+            ),
+            connector_id,
+        )
+        if kind == "sync":
+            extra = ""
+            if notice.get("cap_hit"):
+                extra = " More rows are queued; sync again to drain them."
+            notice_html = (
+                '<p class="conn-notice" role="status" data-sync-notice>'
+                "Synced <strong>{name}</strong>: {inserted} new of {items} "
+                "fetched.{extra}</p>"
+            ).format(
+                name=esc(name),
+                inserted=int(notice.get("inserted") or 0),
+                items=int(notice.get("items") or 0),
+                extra=esc(extra),
+            )
+        elif kind == "disconnect":
+            notice_html = (
+                '<p class="conn-notice" role="status" data-sync-notice>'
+                "Disconnected <strong>{}</strong>. The stored token was "
+                "removed.</p>".format(esc(name))
+            )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">System</p>'
+        "<h1>Connections</h1>"
+        '<p class="muted">One place per provider the agent may read from. '
+        "Tokens stay in the encrypted local vault, every sync is audited, and a "
+        "freeze blocks the network call before it starts.</p></div>"
+        '<div class="head-meta"><a class="head-link" href="/ui/trust">'
+        'Trust <span aria-hidden="true">→</span></a></div></header>',
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        notice_html,
+        '<div class="stats stats-4">'
+        '<div class="stat"><span class="stat-label">Connected</span>'
+        '<span class="stat-value">{connected}</span></div>'
+        '<div class="stat"><span class="stat-label">Ready to add</span>'
+        '<span class="stat-value">{available}</span></div>'
+        '<div class="stat"><span class="stat-label">Errors</span>'
+        '<span class="stat-value">{broken}</span></div>'
+        '<div class="stat"><span class="stat-label">Registry</span>'
+        '<span class="stat-value">{total}</span></div></div>'.format(
+            connected=len(connected),
+            available=len(available),
+            broken=len(broken),
+            total=len(items),
+        ),
+        "".join(sections)
+        or '<p class="empty">No connectors registered.</p>',
+        '<section class="panel" aria-labelledby="provider-notes">'
+        '<div class="panel-head"><h2 id="provider-notes">How authorization works</h2>'
+        "</div><ul class=\"notes\">"
+        "<li>OAuth providers authorize in the browser, or from the terminal "
+        "with <code>dt connector auth &lt;id&gt;</code>. The agent token never "
+        "travels through the consent page; it is stored in the encrypted vault. "
+        "Set the client id once with "
+        "<code>dt config set oauth.&lt;provider&gt;.client_id ...</code>.</li>"
+        "<li>A failed sync keeps the last successful rows; Retry sync re-runs "
+        "the same connector without touching the token. Re-authorize when the "
+        "token is expired or its scopes changed.</li>"
+        "<li>Demo connectors never touch the network. They exist so a fresh "
+        "install has a working agenda before any account is linked.</li>"
+        "</ul></section>",
+    ]
+    return _shell(
+        "Connections",
+        page_nonce,
+        "\n".join(body),
+        {"connected": len(connected), "total": len(items)},
+        "",
+        embed_token=embed_token,
+    )
+
+
+def _format_money(value: Any) -> str:
+    try:
+        return "${:.2f}".format(float(value))
+    except (TypeError, ValueError):
+        return str(value or "—")
+
+
+def trust_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+    home: Optional[Path] = None,
+) -> str:
+    state = controls.status(conn)
+    day_budget = budgets.state(conn)["day"]
+    flags = controls.list_flags(conn)
+    freezes = state.get("freezes") or []
+
+    freeze_rows = "".join(
+        '<li class="freeze-row" data-freeze="{scope}">'
+        '<span class="badge bad">{scope}</span>'
+        '<span class="freeze-main"><span class="freeze-reason">{reason}</span>'
+        '<span class="freeze-meta">since {created}</span></span>'
+        '<form class="inline" method="post" action="/ui/trust">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="unfreeze">'
+        '<input type="hidden" name="scope" value="{scope}">'
+        '<button type="submit">Lift freeze</button></form></li>'.format(
+            scope=esc(item.get("scope") or "all"),
+            reason=esc(item.get("reason") or "no reason recorded"),
+            created=esc(_brief_time(item.get("created_at")) or "unknown"),
+            csrf=_csrf_field(csrf),
+            next_field=_next_field("/ui/trust"),
+        )
+        for item in freezes
+    ) or '<li class="empty">No scope is frozen.</li>'
+
+    flag_rows = "".join(
+        '<li class="flag-row"><span>{name}</span>'
+        '<span class="badge {tone}">{value}</span></li>'.format(
+            name=esc(item.get("name") or "flag"),
+            tone="ok" if item.get("enabled") else "tag",
+            value="on" if item.get("enabled") else "off",
+        )
+        for item in flags
+    ) or '<li class="empty">No feature flags recorded.</li>'
+
+    budget_rows = []
+    for dimension in ("tokens", "usd", "call"):
+        used = day_budget.get("used", {}).get(dimension, 0.0)
+        limit = day_budget.get("limits", {}).get(dimension)
+        if dimension == "usd":
+            used_text, limit_text = _format_money(used), _format_money(limit)
+        else:
+            used_text = "{:,.0f}".format(float(used or 0))
+            limit_text = "no cap" if limit is None else "{:,.0f}".format(float(limit))
+        budget_rows.append(
+            '<div class="budget-row"><span class="budget-label">{dimension}</span>'
+            '<span class="budget-value">{used} / {limit}</span>'
+            "{meter}</div>".format(
+                dimension=esc(dimension),
+                used=esc(used_text),
+                limit=esc(limit_text),
+                meter=_meter(
+                    used,
+                    limit,
+                    "{} of {} {} used".format(used_text, limit_text, dimension),
+                ),
+            )
+        )
+
+    backup_items = []
+    backup_count = 0
+    backup_dir = Path(home) / "backups" if home is not None else None
+    if backup_dir is not None and backup_dir.is_dir():
+        try:
+            files = sorted(
+                backup_dir.glob("*.json"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            files = []
+        backup_count = len(files)
+        for path in files[:6]:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            backup_items.append(
+                '<li class="backup-row"><code>{name}</code>'
+                '<span class="muted">{size} KB</span></li>'.format(
+                    name=esc(path.name), size=max(1, int(round(size / 1024)))
+                )
+            )
+    backups = "".join(backup_items) or '<li class="empty">No backups yet.</li>'
+
+    safe_on = bool(state.get("safe_mode"))
+    if safe_on:
+        safe_action = (
+            '<form class="inline" method="post" action="/ui/trust">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="safe_off">'
+            '<input type="hidden" name="confirm" value="1">'
+            '<button type="submit">Leave safe mode</button></form>'
+        ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+    else:
+        safe_action = (
+            '<form class="inline" method="post" action="/ui/trust">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="safe_on">'
+            '<button type="submit">Enter safe mode</button></form>'
+        ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+
+    freeze_form = (
+        '<form class="freeze-form" method="post" action="/ui/trust">'
+        "{csrf}{next_field}"
+        '<input type="hidden" name="action" value="freeze">'
+        '<label class="field"><span>Scope</span><select name="scope">'
+        '<option value="external">external</option>'
+        '<option value="proactivity">proactivity</option>'
+        '<option value="sync">sync</option>'
+        '<option value="all">all</option></select></label>'
+        '<label class="field"><span>Reason</span>'
+        '<input type="text" name="reason" required maxlength="200" '
+        'placeholder="why this must stop"></label>'
+        '<button type="submit">Freeze</button></form>'
+    ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+
+    backup_form = ""
+    if home is not None:
+        backup_form = (
+            '<form class="inline" method="post" action="/ui/trust">'
+            "{csrf}{next_field}"
+            '<input type="hidden" name="action" value="backup">'
+            '<button type="submit">Create backup now</button></form>'
+        ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/trust"))
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">System</p>'
+        "<h1>Trust &amp; safety</h1>"
+        '<p class="muted">The kill switch, safe mode, spend caps and backups. '
+        "Every change is audited with the operator as actor.</p></div></header>",
+        _embed_banner(embed_token),
+        '<div class="stats stats-4">'
+        '<div class="stat"><span class="stat-label">Safe mode</span>'
+        '<span class="stat-value">{safe}</span></div>'
+        '<div class="stat"><span class="stat-label">Frozen scopes</span>'
+        '<span class="stat-value">{frozen}</span></div>'
+        '<div class="stat"><span class="stat-label">Budget today</span>'
+        '<span class="stat-value">{spent}</span></div>'
+        '<div class="stat"><span class="stat-label">Backups</span>'
+        '<span class="stat-value">{backups}</span></div></div>'.format(
+            safe="On" if safe_on else "Off",
+            frozen=len(freezes),
+            spent=_format_money(day_budget.get("used", {}).get("usd", 0.0)),
+            backups=backup_count,
+        ),
+        '<div class="cols trust-cols"><div class="col col-main">',
+        '<section class="panel" data-trust aria-labelledby="safe-mode">'
+        '<div class="panel-head"><h2 id="safe-mode">Safe mode</h2>'
+        '<span class="badge {tone}">{state}</span></div>'
+        "<p>Local-only mode refuses connectors, webhooks, MCP and model egress. "
+        "Leaving it restores the previous egress policy.</p>{action}</section>".format(
+            tone="bad" if safe_on else "ok",
+            state="engaged" if safe_on else "off",
+            action=safe_action,
+        ),
+        '<section class="panel" aria-labelledby="freezes">'
+        '<div class="panel-head"><h2 id="freezes">Kill switch</h2>'
+        '<span class="muted">{}</span></div>'
+        '<ul class="freeze-list">{}</ul>{}'
+        "</section>".format(_count(len(freezes), "active freeze"), freeze_rows, freeze_form),
+        '<section class="panel" aria-labelledby="budget">'
+        '<div class="panel-head"><h2 id="budget">Daily budget</h2>'
+        '<span class="muted">UTC day</span></div>'
+        '<div class="budget-list">{}</div>'
+        '<p class="muted">Caps come from <code>dt budget set --scope day</code>; '
+        "runs stop before they exceed them.</p></section>".format(
+            "".join(budget_rows)
+        ),
+        "</div><div class=\"col col-side\">",
+        '<section class="panel" aria-labelledby="flags">'
+        '<div class="panel-head"><h2 id="flags">Feature flags</h2></div>'
+        '<ul class="flag-list">{}</ul></section>'.format(flag_rows),
+        '<section class="panel" data-backups aria-labelledby="backups">'
+        '<div class="panel-head"><h2 id="backups">Backups</h2>{}</div>'
+        '<ul class="backup-list">{}</ul>'
+        '<p class="muted">Backups are written to <code>backups/</code> under the '
+        "Daythread home and can be restored with <code>dt backup restore</code>."
+        "</p></section>".format(backup_form, backups),
+        "</div></div>",
+    ]
+    return _shell(
+        "Trust",
+        page_nonce,
+        "\n".join(body),
+        {"safe_mode": safe_on, "frozen": state.get("frozen", [])},
+        "",
+        embed_token=embed_token,
+    )
+
 
 
 def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
@@ -918,11 +3207,12 @@ def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
 
 
 def _bar(sent: int, maximum: int) -> str:
-    width = int(round(100 * sent / maximum)) if maximum else 0
-    return (
-        '<div class="bar" role="img" aria-label="{sent} of {maximum} interrupts">'
-        '<span style="width:{width}%"></span></div>'
-    ).format(sent=sent, maximum=maximum, width=max(0, min(width, 100)))
+    return _meter(
+        sent,
+        maximum,
+        "{} of {} interrupts".format(sent, maximum),
+        css="bar",
+    )
 
 
 def proactivity_page(
@@ -947,14 +3237,16 @@ def proactivity_page(
         for topic in counts["top_muted_topics"]
     ) or '<li class="muted">No muted topics.</li>'
     body = [
-        _embed_banner(embed_token),
-        "<h1>Proactivity</h1>",
-        '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'.format(
+        '<header class="page-head"><div><p class="eyebrow">Transparency</p>'
+        "<h1>Proactivity</h1>"
+        '<p class="muted">{} to {} · {} · checksum <code>{}</code></p>'
+        "</div></header>".format(
             esc(report["week_start"]),
             esc(report["week_end"]),
             esc(report["timezone"]),
             esc(report["checksum"][:16]),
         ),
+        _embed_banner(embed_token),
         '<h2 id="interrupts">Interrupts</h2>',
         '<div class="card" data-proactivity-report><p>{} interrupts · {} deferred · {} false positives</p>'
         "<ul class=\"plain\">{}</ul></div>".format(
@@ -970,7 +3262,7 @@ def proactivity_page(
     ]
     if report.get("incomplete"):
         body.insert(
-            3,
+            2,
             '<p class="card warning">Incomplete: {}</p>'.format(
                 esc(report.get("incomplete_reason", "unknown"))
             ),
@@ -978,35 +3270,146 @@ def proactivity_page(
     return _shell("Proactivity", page_nonce, "\n".join(body), {"report": report}, "")
 
 
+def _commitment_actions(item: Dict[str, Any], csrf: str) -> str:
+    status = str(item.get("status") or "")
+    identifier = esc(item.get("id") or "")
+    csrf_field = _csrf_field(csrf)
+    next_field = _next_field("/ui/commitments")
+    if status == "proposed":
+        due = str(item.get("due_at") or item.get("due_raw") or "")[:10]
+        return (
+            '<form class="commitment-action" method="post" '
+            'action="/ui/commitments/{id}">{csrf}{next}'
+            '<input type="hidden" name="action" value="confirm">'
+            '<label class="inline-field">Due <input type="date" name="due" '
+            'value="{due}" required></label>'
+            '<button type="submit">Confirm</button></form>'
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="drop">'
+            '<button type="submit">Drop</button></form>'
+        ).format(
+            id=identifier,
+            csrf=csrf_field,
+            next=next_field,
+            due=esc(due),
+        )
+    if status == "active":
+        return (
+            '<form class="commitment-action" method="post" '
+            'action="/ui/commitments/{id}">{csrf}{next}'
+            '<input type="hidden" name="action" value="snooze">'
+            '<label class="inline-field">Until <input type="date" name="until" '
+            'required></label>'
+            '<button type="submit">Snooze</button></form>'
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="complete">'
+            '<button type="submit">Complete</button></form>'
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="drop">'
+            '<button type="submit">Drop</button></form>'
+        ).format(id=identifier, csrf=csrf_field, next=next_field)
+    if status == "needs_review":
+        return (
+            '<form class="inline" method="post" action="/ui/commitments/{id}">'
+            "{csrf}{next}"
+            '<input type="hidden" name="action" value="drop">'
+            '<button type="submit">Drop</button></form>'
+        ).format(id=identifier, csrf=csrf_field, next=next_field)
+    return ""
+
+
 def commitments_page(
-    conn, page_nonce: str, embed_token: Optional[str] = None
+    conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     items = commitments.list_commitments(conn)
-    rows = []
-    for item in items:
-        rows.append(
-            '<li class="row" data-commitment="{id}">'
-            '<p class="muted">{status} · due {due}{clarify}</p>'
-            "<h3>{description}</h3>"
-            '<p class="muted">{counterparty}</p></li>'.format(
-                id=esc(item["id"]),
-                status=esc(item["status"]),
-                due=esc(item.get("due_at") or item.get("due_raw") or "unset"),
-                clarify=" · needs clarification" if item.get("needs_clarification") else "",
-                description=esc(item["description"]),
-                counterparty=esc(item.get("counterparty") or "no counterparty"),
+    order = ("proposed", "active", "needs_review", "snoozed", "done", "dropped")
+    labels = {
+        "proposed": "Proposed",
+        "active": "Active",
+        "needs_review": "Needs review",
+        "snoozed": "Snoozed",
+        "done": "Completed",
+        "dropped": "Dropped",
+    }
+    sections = []
+    for status in order:
+        group = [item for item in items if item.get("status") == status]
+        if not group:
+            continue
+        rows = []
+        for item in group:
+            raw_due = item.get("due_at") or item.get("due_raw") or ""
+            due = _brief_time(str(raw_due)[:10]) if raw_due else "unset"
+            clarify = (
+                '<span class="badge warn">needs clarification</span>'
+                if item.get("needs_clarification")
+                else ""
+            )
+            reason = ""
+            if item.get("review_reason"):
+                reason = '<p class="review-reason">{}</p>'.format(
+                    esc(item["review_reason"])
+                )
+            rows.append(
+                '<li class="row commitment-row" id="commitment-{id}" '
+                'data-commitment="{id}">'
+                '<p class="card-meta"><span class="badge {cls}">{status}</span>'
+                '<span class="muted">due {due}</span>{clarify}</p>'
+                "<h3>{description}</h3>"
+                '<p class="muted">{direction} · {counterparty}</p>{reason}'
+                "<div class=\"commitment-actions\">{actions}</div></li>".format(
+                    id=esc(item["id"]),
+                    status=esc(item["status"]),
+                    cls=esc(_state_class(str(item["status"])) or "tag"),
+                    due=esc(due),
+                    clarify=clarify,
+                    description=esc(item["description"]),
+                    direction=esc(item.get("direction") or "outbound"),
+                    counterparty=esc(
+                        item.get("counterparty") or "no counterparty"
+                    ),
+                    reason=reason,
+                    actions=_commitment_actions(item, csrf),
+                )
+            )
+        sections.append(
+            '<section class="commitment-section" aria-labelledby="status-{key}">'
+            '<div class="panel-head"><h2 id="status-{key}">{label}</h2>'
+            '<span class="muted">{count}</span></div>'
+            '<ul class="plain" data-commitments>{rows}</ul></section>'.format(
+                key=status,
+                label=esc(labels[status]),
+                count=_count(len(group), "commitment"),
+                rows="".join(rows),
             )
         )
     body = [
-        _embed_banner(embed_token),
-        "<h1>Commitments</h1>",
+        '<header class="page-head"><div><p class="eyebrow">Follow-through</p>'
+        "<h1>Commitments</h1>"
         '<p class="muted">Proposals stay untracked until you confirm them. '
-        "Due reminders become candidates, never sends.</p>",
-        '<ul class="plain" data-commitments>{}</ul>'.format(
-            "".join(rows) or '<li class="muted">No commitments.</li>'
-        ),
+        "Confirm, snooze, complete or drop without leaving the page; due "
+        "reminders become candidates, never sends.</p></div>"
+        '<div class="head-meta"><a class="head-link" href="/ui/inbox">'
+        'Inbox <span aria-hidden="true">→</span></a></div></header>',
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        "".join(sections)
+        or '<section class="commitment-section">'
+        '<ul class="plain" data-commitments>'
+        '<li class="muted">No commitments. They appear here when you record '
+        "one or a run proposes one.</li></ul></section>",
     ]
-    return _shell("Commitments", page_nonce, "\n".join(body), {"count": len(items)}, "")
+    return _shell(
+        "Commitments",
+        page_nonce,
+        "\n".join(body),
+        {"count": len(items)},
+        "",
+        embed_token=embed_token,
+    )
 
 
 
@@ -1050,7 +3453,10 @@ def approvals_page(
             )
         rows.append(
             '<li class="row{selected}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
-            '<p class="muted">{risk} · {created}</p><h3>{intent}</h3>'
+            '<p class="card-meta">'
+            '<span class="badge {rcls}">{risk}</span>'
+            "<time>{created}</time></p>"
+            "<h3>{intent}</h3>"
             "{finding_note}"
             '<pre class="diff" data-diff>{diff}</pre>'
             '<form method="post" action="/ui/approvals/{run_id}">'
@@ -1063,7 +3469,8 @@ def approvals_page(
                 run_id=esc(run.get("id", "")),
                 label=esc(run.get("intent", "")),
                 risk=esc(run.get("risk", "risk")),
-                created=esc(run.get("created_at", "")),
+                rcls=esc(_risk_class(run.get("risk"))),
+                created=esc(_short_time(run.get("created_at", ""))),
                 intent=esc(run.get("intent", run.get("tool", "run"))),
                 finding_note=finding_note,
                 diff=esc(diff),
@@ -1087,11 +3494,14 @@ def approvals_page(
             ),
         )
     body = [
-        _embed_banner(embed_token),
-        "<h1>Approvals</h1>",
-        decision,
+        '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
+        "<h1>Approvals</h1>"
         '<p class="muted">Move with <kbd>j</kbd>/<kbd>k</kbd>, approve with <kbd>a</kbd>, '
-        "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>",
+        "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>"
+        "</div></header>",
+        _embed_banner(embed_token),
+        decision,
+        '<h2 id="queue">Awaiting review</h2>',
         '<ul class="plain">',
         "".join(rows) or '<li class="muted">No pending approvals.</li>',
         "</ul>",
@@ -1123,14 +3533,27 @@ _RUN_STATE_CHOICES = (
 def _state_class(state: str) -> str:
     if state in ("completed", "undone"):
         return "ok"
+    if state in ("pending_approval", "running", "queued"):
+        return "warn"
     if state in ("failed", "undo_failed", "denied", "rejected", "cancelled"):
         return "bad"
     return ""
 
 
+def _state_label(state: str) -> str:
+    if state == "pending_approval":
+        return "pending"
+    return state.replace("_", " ")
+
+
 def _short_hash(value: Any) -> str:
     text = str(value or "")
     return text[:12] + "…" if len(text) > 12 else (text or "—")
+
+
+def _short_time(value: Any) -> str:
+    text = str(value or "")
+    return text[:16].replace("T", " ") if text else "—"
 
 
 def _json_block(value: Any, limit: int = 4000) -> str:
@@ -1233,17 +3656,22 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
         run_id = str(run.get("id") or "")
         run_state = str(run.get("state") or "unknown")
         rows.append(
-            '<li class="row" data-run-row="{id}">'
-            '<p class="muted"><span class="badge {cls}">{state}</span>'
-            " · {risk} · {created}</p>"
-            '<p><strong><a href="/ui/runs/{id}">{intent}</a></strong></p>'
-            '<p class="muted"><code>{tool}</code> · <code>{id}</code></p>'
+            '<li class="row run-row" data-run-row="{id}">'
+            '<span class="badge {cls}">{state}</span>'
+            '<div class="run-main">'
+            '<a class="run-title" href="/ui/runs/{id}">{intent}</a>'
+            '<span class="run-sub"><code>{tool}</code><span class="sep">·</span>'
+            "{created}</span>"
+            "</div>"
+            '<span class="badge {rcls} run-risk">{risk}</span>'
+            '<span class="run-go" aria-hidden="true">→</span>'
             "</li>".format(
                 id=esc(run_id),
                 cls=esc(_state_class(run_state)),
                 state=esc(run_state),
+                rcls=esc(_risk_class(run.get("risk"))),
                 risk=esc(run.get("risk") or "risk"),
-                created=esc(run.get("created_at") or ""),
+                created=esc(_short_time(run.get("created_at"))),
                 intent=esc(
                     runtime.redact_for_display(
                         run.get("intent") or run.get("tool") or "run"
@@ -1262,9 +3690,12 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
                 count=counts.get(choice, 0),
             )
         )
-    summary = " · ".join(
-        "{} {}".format(esc(name), count) for name, count in sorted(counts.items())
-    ) or "no runs yet"
+    summary = "".join(
+        '<span class="badge {cls}">{name} <b>{count}</b></span>'.format(
+            cls=esc(_state_class(name)), name=esc(name), count=count
+        )
+        for name, count in sorted(counts.items())
+    ) or '<span class="badge">no runs yet</span>'
     window = len(history)
     if state:
         window_note = (
@@ -1280,18 +3711,22 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
             " (newest 200)" if total > window else "",
         )
     body = [
-        "<h1>Runs</h1>",
+        '<header class="page-head"><div><p class="eyebrow">Observability</p>'
+        "<h1>Runs</h1>"
         '<p class="muted">Every action the agent took, newest first. '
         "Open a run to inspect its steps, hashes, and ledger plus anchor "
-        "verification.</p>",
-        '<p class="muted" data-run-summary>{}</p>'.format(summary),
-        '<p class="muted" data-run-window>{}</p>'.format(window_note),
+        "verification.</p>"
+        "</div></header>",
+        '<div class="chips" data-run-summary>{}</div>'.format(summary),
+        '<p class="muted run-window" data-run-window>{}</p>'.format(window_note),
         '<form class="filters" method="get" action="/ui/runs">'
         '<label class="muted" for="run-state">State</label> '
         '<select id="run-state" name="state">{options}</select> '
         '<button type="submit">Filter</button></form>'.format(
             options="".join(options)
         ),
+        '<div class="list-head run-row" aria-hidden="true">'
+        "<span>State</span><span>Run</span><span>Risk</span><span></span></div>",
         '<ul class="plain" data-runs>',
         "".join(rows) or '<li class="muted">No runs match this filter.</li>',
         "</ul>",
@@ -1331,8 +3766,10 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
     for step in steps:
         step_rows.append(
             '<li class="row" data-step="{seq}">'
-            '<p class="muted">#{seq} · {kind}</p>'
-            '<pre class="diff">hash      {hash}\nprev_hash {prev}</pre>'
+            '<p class="step-head"><span class="badge tag">#{seq}</span>'
+            '<span class="kind">{kind}</span></p>'
+            '<dl class="hashes"><dt>hash</dt><dd><code>{hash}</code></dd>'
+            "<dt>prev_hash</dt><dd><code>{prev}</code></dd></dl>"
             "<details><summary>Payload</summary>"
             '<pre class="diff">{payload}</pre></details></li>'.format(
                 seq=esc(step.get("seq")),
@@ -1344,6 +3781,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         )
     meta = (
         '<div class="card" data-run-meta>'
+        '<p class="eyebrow">Overview</p>'
         '<p><span class="badge {cls}">{state}</span> · {risk} · {taint}</p>'
         "<p><strong>{intent}</strong></p>"
         '{error}'
@@ -1364,8 +3802,8 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
             else ""
         ),
         tool=esc(run.get("tool") or ""),
-        created=esc(run.get("created_at") or ""),
-        updated=esc(run.get("updated_at") or ""),
+        created=esc(_short_time(run.get("created_at"))),
+        updated=esc(_short_time(run.get("updated_at"))),
         id=esc(run_id),
         trace=esc(run.get("trace_id") or "—"),
     )
@@ -1403,6 +3841,7 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         )
     ledger_card = (
         '<div class="card" data-ledger-status="{status}">'
+        '<p class="eyebrow">Ledger</p>'
         '<p><span class="badge {cls}">{label}</span> · {steps} step(s)</p>'
         "{checkpoint}{findings}{first_bad}"
         '<p class="muted">The chain is recomputed from every step hash and '
@@ -1421,11 +3860,19 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         errors='<ul class="plain">' + errors + "</ul>" if errors else "",
     )
     body = [
-        '<p class="muted"><a href="/ui/runs">← All runs</a></p>',
-        "<h1>Run {}</h1>".format(esc(_short_hash(run_id))),
+        '<p class="eyebrow"><a href="/ui/runs">← All runs</a></p>',
+        '<header class="page-head"><div><h1>Run {}</h1>'
+        '<p class="muted">{state} · <code>{tool}</code> · {created}</p></div>'
+        "</header>".format(
+            esc(_short_hash(run_id)),
+            state=esc(run_state),
+            tool=esc(run.get("tool") or ""),
+            created=esc(_short_time(run.get("created_at"))),
+        ),
+        '<div class="detail-grid">',
         meta,
-        '<h2 id="ledger">Ledger</h2>',
         ledger_card,
+        "</div>",
         '<h2 id="steps">Steps</h2>',
         '<ul class="plain" data-steps>',
         "".join(step_rows) or '<li class="muted">No steps recorded.</li>',

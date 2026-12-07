@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import html as html_module
 import json
 import os
 import secrets
@@ -61,9 +62,23 @@ class OAuthConfig:
     redirect_port: int = 0
 
 
+def _safe_return_url(value: Optional[str]) -> Optional[str]:
+    """Only a well-formed http(s) URL may become a callback-page link."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return text
+
+
 class CallbackServer:
-    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
+    def __init__(
+        self, host: str = "127.0.0.1", port: int = 0, return_url: Optional[str] = None
+    ) -> None:
         self.host = host
+        self.return_url = _safe_return_url(return_url)
         self.result: Optional[Dict[str, Optional[str]]] = None
         self.event = threading.Event()
         owner = self
@@ -81,11 +96,17 @@ class CallbackServer:
                     "state": params.get("state", [None])[0],
                     "error": params.get("error", [None])[0],
                 }
-                body = b"Authorization received. You can close this window."
+                body = owner._page().encode("utf-8")
                 self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; "
+                    "base-uri 'none'; form-action 'none'",
+                )
                 self.end_headers()
                 self.wfile.write(body)
                 owner.event.set()
@@ -96,6 +117,38 @@ class CallbackServer:
         self.httpd = HTTPServer((host, port), Handler)
         self.port = int(self.httpd.server_address[1])
         self._thread: Optional[threading.Thread] = None
+
+    def _page(self) -> str:
+        failed = bool((self.result or {}).get("error"))
+        heading = "Authorization failed" if failed else "Authorization received"
+        lead = (
+            "The provider returned an error. Close this window and try again "
+            "from Daythread."
+            if failed
+            else "The token was stored in the local vault. You can close this "
+            "window and run a sync."
+        )
+        link = ""
+        if self.return_url:
+            link = '<p><a href="{url}">Return to Connections</a></p>'.format(
+                url=html_module.escape(self.return_url)
+            )
+        return (
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            "<title>%s · Daythread</title><style>"
+            ":root{color-scheme:dark}"
+            "body{margin:0;min-height:100vh;display:grid;place-items:center;"
+            "background:#0a0b0d;color:#f5f6f8;font:15px/1.6 ui-sans-serif,"
+            "system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}"
+            "main{max-width:420px;padding:28px 30px;border:1px solid #26282f;"
+            "border-radius:14px;background:#14151a}"
+            "h1{margin:0 0 10px;font-size:20px;letter-spacing:-.02em}"
+            "p{margin:0 0 12px;color:#a6acb7}"
+            "a{color:#a3adff}"
+            "</style></head><body><main><h1>%s</h1>"
+            "<p>%s</p>%s</main></body></html>"
+        ) % (heading, heading, lead, link)
 
     @property
     def redirect_uri(self) -> str:
@@ -290,6 +343,7 @@ def authorize(
     timeout: float = 300.0,
     on_url: Optional[Callable[[str], None]] = None,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    return_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     from .connectors import get_connector
     from .crypto import ensure_crypto
@@ -302,7 +356,9 @@ def authorize(
     config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
     verifier, challenge = pkce_pair()
     state = secrets.token_urlsafe(16)
-    server = CallbackServer(config.redirect_host, config.redirect_port).start()
+    server = CallbackServer(
+        config.redirect_host, config.redirect_port, return_url=return_url
+    ).start()
     try:
         url = build_authorization_url(
             config,

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -18,12 +19,13 @@ from datetime import datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from . import (
     __version__,
+    backup,
     brief,
     budgets,
     commitments,
@@ -34,11 +36,13 @@ from . import (
     migrations,
     models,
     net,
+    oauth,
     obs,
     proactivity,
     receipt,
     runtime,
     scheduler,
+    tasks,
     ui,
     webhook,
 )
@@ -67,6 +71,36 @@ SECURITY_HEADERS = {
 # The post/redirect/get flash for an approval decision: set on the 303, read
 # once by the page it lands on, and cleared by that response (A03-1, #378).
 _DECISION_COOKIE = "dt_ui_decision"
+_CONNECTOR_COOKIE = "dt_ui_connector"
+_CONNECTOR_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
+    """Parse the one-shot connector flash set by the POST handler.
+
+    Only the shapes this server writes are accepted; anything else is dropped
+    and the cookie cleared, so a crafted cookie cannot inject text into the
+    page.
+    """
+    parts = str(raw or "").split(":")
+    if (
+        len(parts) == 5
+        and parts[0] == "sync"
+        and _CONNECTOR_ID.match(parts[1])
+        and parts[2].isdigit()
+        and parts[3].isdigit()
+        and parts[4] in ("0", "1")
+    ):
+        return {
+            "kind": "sync",
+            "id": parts[1],
+            "inserted": int(parts[2]),
+            "items": int(parts[3]),
+            "cap_hit": parts[4] == "1",
+        }
+    if len(parts) == 2 and parts[0] == "off" and _CONNECTOR_ID.match(parts[1]):
+        return {"kind": "disconnect", "id": parts[1]}
+    return None
 
 
 def _read_cookie(header: Optional[str], name: str) -> str:
@@ -317,6 +351,7 @@ def _make_handler(
                         200,
                         ui.commitments_page(
                             conn,
+                            ui.csrf_token(csrf_secret, token),
                             page_nonce,
                             embed_token=_page_embed_token(conn, ui_embed_token, token),
                         ),
@@ -418,7 +453,14 @@ def _make_handler(
                     self._html(
                         200,
                         ui.facts_page(
-                            conn, ui.csrf_token(csrf_secret, token), page_nonce
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            q=(query.get("q", [""])[0] or "")[:200],
+                            subject=(query.get("subject", [""])[0] or "")[:120],
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
                         ),
                         request_id,
                         page_nonce,
@@ -426,6 +468,113 @@ def _make_handler(
                     return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
+                    return
+                if path == "/ui/inbox" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.inbox_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                            kind=(query.get("kind", [""])[0] or "")[:40],
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/tasks" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.tasks_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/tasks" and method == "POST":
+                    self._handle_ui_task_create(conn, request_id)
+                    return
+                if path.startswith("/ui/tasks/") and method == "POST":
+                    self._handle_ui_task(path, conn, request_id)
+                    return
+                if path.startswith("/ui/commitments/") and method == "POST":
+                    self._handle_ui_commitment(path, conn, request_id)
+                    return
+                if path == "/ui/connections" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    raw_flash = _read_cookie(
+                        self.headers.get("Cookie"), _CONNECTOR_COOKIE
+                    )
+                    self._html(
+                        200,
+                        ui.connections_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                            notice=_connector_notice(raw_flash),
+                        ),
+                        request_id,
+                        page_nonce,
+                        extra_headers=(
+                            {
+                                "Set-Cookie": "{}={}; Path=/ui; Max-Age=0; "
+                                "HttpOnly; SameSite=Strict".format(
+                                    _CONNECTOR_COOKIE, ""
+                                )
+                            }
+                            if raw_flash
+                            else None
+                        ),
+                    )
+                    return
+                if path.startswith("/ui/connectors/") and method == "POST":
+                    self._handle_ui_connector(path, conn, request_id)
+                    return
+                if path == "/ui/trust" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.trust_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                            home=home,
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
+                if path == "/ui/trust" and method == "POST":
+                    self._handle_ui_trust(conn, request_id)
                     return
                 if (
                     method == "POST"
@@ -1197,12 +1346,336 @@ def _make_handler(
             self.end_headers()
 
 
+        def _ui_form(self, request_id: str) -> Optional[Dict[str, list]]:
+            """Read and verify a UI form; ``None`` means a response was sent."""
+            try:
+                form = self._read_form()
+            except ValueError as exc:
+                self._problem_page(
+                    error_for_code("validation_error", str(exc)), request_id
+                )
+                return None
+            if not ui.csrf_ok(
+                csrf_secret, token, (form.get("csrf") or [""])[-1]
+            ):
+                self._problem_page(error_for_code("csrf_failed"), request_id)
+                return None
+            return form
+
+        def _ui_next(self, value: str) -> str:
+            """Only return inside the operator shell; never to another origin."""
+            target = str(value or "")
+            parsed = urlparse(target)
+            if parsed.scheme or parsed.netloc:
+                return "/ui"
+            if not (parsed.path == "/ui" or parsed.path.startswith("/ui/")):
+                return "/ui"
+            if "\\" in target or any(ord(ch) < 32 for ch in target):
+                return "/ui"
+            return target
+
+        def _redirect(
+            self,
+            location: str,
+            request_id: str,
+            cookie: Optional[str] = None,
+        ) -> None:
+            self.send_response(303)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
+            self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
+            if request_id:
+                self.send_header("X-Request-Id", request_id)
+            self.end_headers()
+
+        def _handle_ui_task_create(self, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+            title = (form.get("title") or [""])[-1]
+            due = (form.get("due") or [""])[-1] or None
+            try:
+                tasks.create_task(conn, title, due=due)
+            except (KeyError, ValueError) as exc:
+                self._problem_page(coerce_error(exc), request_id)
+                return
+            self._redirect(
+                self._ui_next((form.get("next") or ["/ui/tasks"])[-1]),
+                request_id,
+            )
+
+        def _handle_ui_task(self, path: str, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            task_id = path[len("/ui/tasks/"):]
+            if not re.match(r"^[A-Za-z0-9_-]{1,64}$", task_id):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+            action = (form.get("action") or [""])[-1]
+            try:
+                if action == "complete":
+                    tasks.complete_task(conn, task_id)
+                elif action == "reopen":
+                    tasks.reopen_task(conn, task_id)
+                elif action == "edit":
+                    tasks.update_task(
+                        conn,
+                        task_id,
+                        title=(form.get("title") or [""])[-1],
+                        due=(form.get("due") or [""])[-1] or None,
+                        change_due=True,
+                    )
+                else:
+                    self._problem_page(
+                        error_for_code("invalid_decision"), request_id
+                    )
+                    return
+            except KeyError:
+                self._problem_page(error_for_code("not_found"), request_id)
+                return
+            except ValueError as exc:
+                self._problem_page(error_for_code("conflict", str(exc)), request_id)
+                return
+            self._redirect(
+                self._ui_next((form.get("next") or ["/ui/tasks"])[-1]),
+                request_id,
+            )
+
+        def _handle_ui_commitment(self, path: str, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            commitment_id = path[len("/ui/commitments/"):]
+            if not re.match(r"^[A-Za-z0-9_-]{1,64}$", commitment_id):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+            action = (form.get("action") or [""])[-1]
+            try:
+                if action == "confirm":
+                    due = (form.get("due") or [""])[-1] or None
+                    commitments.confirm(conn, commitment_id, due_at=due)
+                elif action == "snooze":
+                    until = (form.get("until") or [""])[-1]
+                    if not until:
+                        until = (
+                            datetime.now(timezone.utc) + timedelta(days=1)
+                        ).date().isoformat()
+                    commitments.snooze(conn, commitment_id, until)
+                elif action == "complete":
+                    commitments.complete(
+                        conn,
+                        commitment_id,
+                        "ui:{}".format(uuid4().hex),
+                        source="user",
+                    )
+                elif action == "drop":
+                    commitments.drop(conn, commitment_id)
+                elif action == "followup":
+                    commitments.propose_followup(conn, home, commitment_id)
+                else:
+                    self._problem_page(
+                        error_for_code("invalid_decision"), request_id
+                    )
+                    return
+            except KeyError:
+                self._problem_page(error_for_code("not_found"), request_id)
+                return
+            except ValueError as exc:
+                self._problem_page(error_for_code("conflict", str(exc)), request_id)
+                return
+            self._redirect(
+                self._ui_next(
+                    (form.get("next") or ["/ui/commitments"])[-1]
+                ),
+                request_id,
+            )
+
+        def _ui_return_url(self) -> str:
+            """The loopback page the consent window should offer to return to."""
+            host, port = cast(ThreadingHTTPServer, self.server).server_address[:2]
+            host = str(host)
+            if host in ("0.0.0.0", "::", ""):
+                host = "127.0.0.1"
+            if ":" in host and not host.startswith("["):
+                host = "[{}]".format(host)
+            scheme = "https" if isinstance(self.request, ssl.SSLSocket) else "http"
+            return "{}://{}:{}/ui/connections".format(scheme, host, port)
+
+        def _start_oauth(self, connector_id: str, db_path: Any, home: Any) -> str:
+            """Start the loopback consent flow and return the provider URL.
+
+            ``oauth.authorize`` blocks until the callback arrives, so it runs on
+            its own thread and its own connection: the request connection is
+            closed as soon as the redirect is written. The first value on the
+            queue is either the consent URL or the reason it could not start.
+            """
+            started: "queue.Queue[Any]" = queue.Queue()
+
+            def run() -> None:
+                worker = connect(db_path)
+                try:
+                    oauth.authorize(
+                        worker,
+                        home,
+                        connector_id,
+                        open_browser=False,
+                        on_url=started.put,
+                        return_url=self._ui_return_url(),
+                    )
+                except Exception as exc:  # noqa: BLE001 - reported to the request
+                    started.put(exc)
+                finally:
+                    worker.close()
+
+            threading.Thread(
+                target=run, name="dt-oauth-{}".format(connector_id), daemon=True
+            ).start()
+            try:
+                first = started.get(timeout=10)
+            except queue.Empty:
+                raise ValidationError(
+                    "authorization did not start; check the OAuth client settings"
+                )
+            if isinstance(first, Exception):
+                raise first
+            return str(first)
+
+        def _handle_ui_connector(self, path: str, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            connector_id = path[len("/ui/connectors/"):]
+            if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", connector_id):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+            action = (form.get("action") or [""])[-1]
+            flash_cookie = None
+            try:
+                if action == "connect":
+                    spec = connectors.get_connector(connector_id)
+                    if spec.auth != "mock":
+                        raise ValidationError(
+                            "authorize {} from the CLI: "
+                            "dt connector auth {}".format(
+                                connector_id, connector_id
+                            )
+                        )
+                    connectors.connect(conn, connector_id)
+                elif action == "authorize":
+                    spec = connectors.get_connector(connector_id)
+                    if spec.auth != "oauth2":
+                        raise ValidationError(
+                            "connector {} does not use OAuth; connect it "
+                            "instead".format(connector_id)
+                        )
+                    self._redirect(
+                        self._start_oauth(connector_id, db_path, home),
+                        request_id,
+                    )
+                    return
+                elif action == "sync":
+                    result = connectors.sync(conn, connector_id, home=home)
+                    flash_cookie = (
+                        "{}={}:{}:{}:{}:{}; Path=/ui; Max-Age=30; "
+                        "HttpOnly; SameSite=Strict".format(
+                            _CONNECTOR_COOKIE,
+                            "sync",
+                            connector_id,
+                            int(result.get("inserted") or 0),
+                            int(result.get("items") or 0),
+                            1 if result.get("cap_hit") else 0,
+                        )
+                    )
+                elif action == "disconnect":
+                    connectors.disconnect(conn, connector_id, home=home)
+                    flash_cookie = (
+                        "{}={}:{}; Path=/ui; Max-Age=30; "
+                        "HttpOnly; SameSite=Strict".format(
+                            _CONNECTOR_COOKIE, "off", connector_id
+                        )
+                    )
+                else:
+                    self._problem_page(
+                        error_for_code("invalid_decision"), request_id
+                    )
+                    return
+            except (KeyError, ValueError) as exc:
+                self._problem_page(coerce_error(exc), request_id)
+                return
+            self._redirect(
+                self._ui_next(
+                    (form.get("next") or ["/ui/connections"])[-1]
+                ),
+                request_id,
+                cookie=flash_cookie,
+            )
+
+        def _handle_ui_trust(self, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+            action = (form.get("action") or [""])[-1]
+            scope = (form.get("scope") or ["external"])[-1]
+            reason = (form.get("reason") or ["operator action"])[-1]
+            try:
+                if action == "safe_on":
+                    controls.enter_safe_mode(conn)
+                elif action == "safe_off":
+                    if (form.get("confirm") or [""])[-1] != "1":
+                        raise ValidationError(
+                            "leaving safe mode needs an explicit confirmation"
+                        )
+                    controls.leave_safe_mode(conn, confirm=True)
+                elif action == "freeze":
+                    controls.freeze(conn, scope=scope, reason=reason)
+                elif action == "unfreeze":
+                    controls.unfreeze(conn, scope=scope)
+                elif action == "backup":
+                    backup.create_backup(conn, home)
+                else:
+                    self._problem_page(
+                        error_for_code("invalid_decision"), request_id
+                    )
+                    return
+            except (KeyError, ValueError) as exc:
+                self._problem_page(coerce_error(exc), request_id)
+                return
+            self._redirect(
+                self._ui_next((form.get("next") or ["/ui/trust"])[-1]),
+                request_id,
+            )
+
         def _handle_ui_fact(self, path: str, conn, request_id: str) -> None:
             if not _ui_enabled(conn):
                 self._problem(error_for_code("not_found"), request_id)
                 return
             fact_id = path[len("/ui/facts/"):]
-            form = self._read_form()
+            try:
+                form = self._read_form()
+            except ValueError as exc:
+                self._problem_page(
+                    error_for_code("validation_error", str(exc)), request_id
+                )
+                return
             if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
                 self._problem_page(error_for_code("csrf_failed"), request_id)
                 return
@@ -1229,7 +1702,10 @@ def _make_handler(
                 self._problem_page(error_for_code("conflict", str(exc)), request_id)
                 return
             self.send_response(303)
-            self.send_header("Location", "/ui/facts")
+            self.send_header(
+                "Location",
+                self._ui_next((form.get("next") or ["/ui/facts"])[-1]),
+            )
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)

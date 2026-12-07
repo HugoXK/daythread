@@ -1977,6 +1977,38 @@ def task_rows_pinned_by_retention(
     return pinned
 
 
+def _record_sync_failure(
+    conn: sqlite3.Connection, connector_id: str, exc: BaseException
+) -> None:
+    """Keep the last sync failure on the connector row for the UI and CLI.
+
+    A provider outage used to be visible only in the request that hit it: the
+    Connections page then showed a healthy connector until the next attempt.
+    Persisting the redacted message makes "Needs attention" survive the
+    redirect and gives Retry sync something to explain. Best effort by design;
+    the original exception is what the caller must see.
+    """
+    message = (_redact_tokens(str(exc).strip(), "") or type(exc).__name__)[:400]
+    try:
+        conn.execute(
+            "UPDATE connectors SET error = ? WHERE id = ?",
+            (message, connector_id),
+        )
+        conn.commit()
+        obs.audit(
+            conn,
+            "connector.sync_failed",
+            actor="agent",
+            target=connector_id,
+            detail={"error": message[:200]},
+        )
+    except Exception:  # noqa: BLE001 - never mask the provider failure
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def sync(
     conn: sqlite3.Connection,
     connector_id: str,
@@ -1994,17 +2026,22 @@ def sync(
     if row is None or row["status"] != "connected":
         raise ValueError("connector {} is not connected".format(connector_id))
     moment = now or datetime.now(timezone.utc)
-    token = _get_token(conn, spec, home, opener, connector_id)
+    try:
+        token = _get_token(conn, spec, home, opener, connector_id)
 
-    limit = int(get_setting(conn, "connector.max_items", "100") or 100)
-    state = get_state(conn, connector_id)
-    # The steady-state watermark is applied against the rows this connector
-    # already stores, so a task created in the watermark's second but never
-    # stored is not mistaken for an already-seen row. Read both before the sync
-    # runs, because an expired page token makes the connector rewrite its state.
-    task_cursor = _feishu_task_cursor(state)
-    task_floor = _feishu_task_floor(state)
-    listing = spec.sync(moment, token, opener, state)
+        limit = int(get_setting(conn, "connector.max_items", "100") or 100)
+        state = get_state(conn, connector_id)
+        # The steady-state watermark is applied against the rows this connector
+        # already stores, so a task created in the watermark's second but never
+        # stored is not mistaken for an already-seen row. Read both before the
+        # sync runs, because an expired page token makes the connector rewrite
+        # its state.
+        task_cursor = _feishu_task_cursor(state)
+        task_floor = _feishu_task_floor(state)
+        listing = spec.sync(moment, token, opener, state)
+    except Exception as exc:  # noqa: BLE001 - recorded, then re-raised unchanged
+        _record_sync_failure(conn, connector_id, exc)
+        raise
     if connector_id == "feishu.tasks":
         listing = _drop_stored_task_rows(
             conn, connector_id, listing, task_cursor, task_floor

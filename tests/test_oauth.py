@@ -91,15 +91,27 @@ class OAuthTest(unittest.TestCase):
         self.assertIn("login.microsoftonline.com", config.token_url)
 
     def test_callback_server(self):
-        server = oauth.CallbackServer(port=0).start()
+        server = oauth.CallbackServer(
+            port=0, return_url="http://127.0.0.1:8765/ui/connections"
+        ).start()
         try:
             url = "{}?code=abc&state=xyz".format(server.redirect_uri)
-            urllib.request.urlopen(url, timeout=5).read()
+            body = urllib.request.urlopen(url, timeout=5).read().decode("utf-8")
             result = server.wait_for_code(timeout=5)
         finally:
             server.stop()
         self.assertEqual(result["code"], "abc")
         self.assertEqual(result["state"], "xyz")
+        self.assertIn("Authorization received", body)
+        self.assertIn('href="http://127.0.0.1:8765/ui/connections"', body)
+
+    def test_callback_server_rejects_unsafe_return_urls(self):
+        for value in ("javascript:alert(1)", "//evil.example/x", ""):
+            self.assertIsNone(oauth._safe_return_url(value))
+        self.assertEqual(
+            oauth._safe_return_url("https://example.test/ui"),
+            "https://example.test/ui",
+        )
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_token_store(self):

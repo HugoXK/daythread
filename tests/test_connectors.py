@@ -4,6 +4,7 @@ from pathlib import Path
 
 from daythread import connectors
 from daythread.db import connect, init_db
+from daythread.errors import ProviderError
 
 
 class ConnectorTest(unittest.TestCase):
@@ -49,6 +50,37 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(result["inserted"], 2)
         rows = self.conn.execute("SELECT * FROM calendar_events").fetchall()
         self.assertEqual(len(rows), 2)
+
+    def test_sync_failure_is_recorded_and_cleared(self):
+        connectors.connect(self.conn, "mock.gcal")
+        spec = connectors.REGISTRY["mock.gcal"]
+        original = spec.sync
+
+        def fail(*_args, **_kwargs):
+            raise ProviderError("provider is down")
+
+        spec.sync = fail
+        try:
+            with self.assertRaises(ProviderError):
+                connectors.sync(self.conn, "mock.gcal")
+        finally:
+            spec.sync = original
+        row = self.conn.execute(
+            "SELECT error FROM connectors WHERE id = 'mock.gcal'"
+        ).fetchone()
+        self.assertIn("provider is down", row["error"])
+        failed = next(
+            item
+            for item in connectors.list_connectors(self.conn)
+            if item["id"] == "mock.gcal"
+        )
+        self.assertIn("provider is down", failed["error"])
+
+        connectors.sync(self.conn, "mock.gcal")
+        row = self.conn.execute(
+            "SELECT error FROM connectors WHERE id = 'mock.gcal'"
+        ).fetchone()
+        self.assertIsNone(row["error"])
 
     def test_sync_requires_connection(self):
         with self.assertRaises(ValueError):
