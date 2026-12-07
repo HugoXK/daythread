@@ -26,7 +26,9 @@ dt --json connector validate examples/connectors/echo/connector.json
   document goes to stderr with `code: connector_manifest_invalid`.
 - An unreadable path is `not_found`, a symlink or a directory is a
   `validation_error`, and a manifest that does not match the schema is
-  `connector_manifest_invalid`.
+  `connector_manifest_invalid`. An environmental read failure (EIO, a failing
+  mount, a permission denial) is `connector_manifest_unreadable`: internal and
+  retryable, because retrying once the file is reachable again is the remedy.
 
 The digest is `sha256` of the *canonical parsed object*
 (`json.dumps(obj, sort_keys=True, separators=(",", ":"))`), never of the file

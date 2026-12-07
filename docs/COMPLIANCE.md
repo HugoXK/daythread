@@ -44,9 +44,10 @@ dt privacy purge --older-than 30                   # purge old tombstones
 ```
 
 Limitations: hard forget removes local facts/history and events containing the
-subject id. It does not reach provider-side data at Google/Microsoft/Feishu/Lark,
-model providers, another device paired through sync, or previously exported
-backups. Those must be handled at the provider/backup level.
+subject id. It does not reach provider-side data at
+Google/Microsoft/GitHub/Feishu/Lark, model providers, another device paired
+through sync, or previously exported backups. Those must be handled at the
+provider/backup level.
 
 ## 4. Retention
 
@@ -118,6 +119,7 @@ pruned. Facts are user data and are not pruned automatically.
 | OpenAI-compatible endpoint | optional remote model | opt-in |
 | Google Calendar/Gmail | optional connector | OAuth opt-in |
 | Microsoft 365 | optional connector | OAuth opt-in |
+| GitHub | optional connector | OAuth opt-in, read-only |
 | Feishu/Lark | optional connector | OAuth opt-in |
 | MCP servers | optional tools | explicit registration + allowlist |
 | E2EE relay | optional sync | self-hosted |
