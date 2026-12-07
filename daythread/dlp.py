@@ -9,8 +9,10 @@ truncated SHA-256 of the match, and the detector that fired, so a caller can
 locate a leak without printing it. `redact()` is the only way to remove a match
 from a string, and it substitutes the issue-mandated marker.
 
-This module only reports. Wiring findings into `runtime._decisions()` is a later
-slice (#54 c); nothing here changes what the runtime executes.
+This module reports; the runtime consumes what it reports. Every step,
+`runtime._decisions()` calls `_dlp_gate()`, which scans and maps findings through
+`dlp.mode`; section 8 of `docs/POLICY.md` is the contract. Scanning here changes
+nothing on its own — the gate is what acts on a finding.
 """
 
 from __future__ import annotations
