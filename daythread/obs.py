@@ -9,13 +9,14 @@ import os
 import sqlite3
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from . import ledger
-from .db import canonical, json_load, utc_now
-from .errors import LedgerCorruptError
+from .db import canonical, get_setting, json_load, set_setting, utc_now
+from .errors import LedgerCorruptError, ValidationError
 
 SENSITIVE_KEYS = ("token", "secret", "password", "authorization", "api_key", "cookie")
 
@@ -26,6 +27,16 @@ AUDIT_CHECKPOINT_EVERY = 256
 # `daythread.audit.v1`, so the flag is not emitted as a row field).
 LEGACY = 1
 CHAIN_COLUMNS = ("seq", "prev_hash", "hash", "legacy")
+
+# Retention floors are settings, not rows: they describe what this device
+# deliberately removed after an export. The row chain starts at floor_seq + 1
+# with floor_hash as its `prev_hash`; the checkpoint chain starts after the
+# last checkpoint deleted with the pruned prefix.
+FLOOR_SEQ = "audit.retention.floor_seq"
+FLOOR_HASH = "audit.retention.floor_hash"
+CHECKPOINT_FLOOR_END = "audit.retention.checkpoint_floor_end"
+CHECKPOINT_FLOOR_DIGEST = "audit.retention.checkpoint_floor_digest"
+EXPORTED_SEQ = "audit.retention.exported_seq"
 
 
 def new_trace_id() -> str:
@@ -57,6 +68,24 @@ def _has_chain(conn: sqlite3.Connection) -> bool:
     except sqlite3.OperationalError:
         return False
     return all(name in columns for name in CHAIN_COLUMNS)
+
+
+def _int_setting(conn: sqlite3.Connection, key: str, default: int) -> int:
+    value = get_setting(conn, key)
+    try:
+        return int(str(value)) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _retention_floor(conn: sqlite3.Connection) -> Tuple[int, str, int, str]:
+    """(row floor seq, row floor hash, checkpoint floor end, checkpoint digest)."""
+    return (
+        _int_setting(conn, FLOOR_SEQ, -1),
+        get_setting(conn, FLOOR_HASH, "") or "",
+        _int_setting(conn, CHECKPOINT_FLOOR_END, -1),
+        get_setting(conn, CHECKPOINT_FLOOR_DIGEST, "") or "",
+    )
 
 
 def _detail_object(raw: Any) -> Any:
@@ -111,7 +140,11 @@ def _last_link(conn: sqlite3.Connection) -> Tuple[int, str]:
         "SELECT seq, hash FROM audit WHERE seq IS NOT NULL ORDER BY seq DESC LIMIT 1"
     ).fetchone()
     if row is None:
-        return -1, ""
+        # A fully pruned prefix leaves no row to link from. The floor is the
+        # retained proof of where that prefix ended, so the next append must
+        # continue from it instead of silently restarting at seq 0.
+        floor_seq, floor_hash, _, _ = _retention_floor(conn)
+        return floor_seq, floor_hash
     return int(row["seq"]), str(row["hash"] or "")
 
 
@@ -184,6 +217,11 @@ def audit(
             # A checkpoint problem must never lose the audit row that was just
             # written; the next append retries the window.
             get_logger(__name__).warning("audit checkpoint failed; window stays open")
+        # The optional sink is deliberately after the commit and swallows its
+        # own failures: an unreachable SIEM never costs a local audit row.
+        from . import audit_sink
+
+        audit_sink.publish(conn)
     return audit_id
 
 
@@ -282,15 +320,19 @@ def verify_audit(conn: sqlite3.Connection) -> Dict[str, Any]:
         }
         result["verify_ms"] = int((time.perf_counter() - started) * 1000)
         return result
+    floor_seq, floor_hash, checkpoint_floor_end, checkpoint_floor_digest = (
+        _retention_floor(conn)
+    )
+    result["floor_seq"] = floor_seq
     rows = conn.execute(
         "SELECT rowid AS _rowid, * FROM audit ORDER BY rowid ASC"
     ).fetchall()
     result["rows"] = len(rows)
-    prev = ""
+    prev = floor_hash
     first_bad: Optional[Dict[str, Any]] = None
     for index, raw in enumerate(rows):
         row = dict(raw)
-        expected_seq = index
+        expected_seq = floor_seq + 1 + index
         if row["seq"] is None or row["hash"] is None or row["prev_hash"] is None:
             first_bad = {
                 "seq": expected_seq,
@@ -340,8 +382,11 @@ def verify_audit(conn: sqlite3.Connection) -> Dict[str, Any]:
     checkpoints = list_checkpoints(conn)
     result["checkpoints"] = len(checkpoints)
     checkpoint_errors: List[Dict[str, Any]] = []
-    previous_digest = ""
-    previous_end = -1
+    previous_digest = checkpoint_floor_digest
+    # A pruned prefix may end inside an unchained window before the first
+    # checkpoint was ever written; in that case the first checkpoint starts at
+    # the row floor, not at the (still -1) checkpoint floor.
+    previous_end = max(checkpoint_floor_end, floor_seq)
     for checkpoint in checkpoints:
         error = None
         if int(checkpoint["start_seq"]) != previous_end + 1:
@@ -495,11 +540,17 @@ def create_checkpoint(
             )
         previous_digest = audit_checkpoint_digest(existing[-1])
     else:
-        if start_seq != 0:
+        floor_seq, _, checkpoint_floor_end, checkpoint_floor_digest = (
+            _retention_floor(conn)
+        )
+        expected_start = max(floor_seq, checkpoint_floor_end) + 1
+        if start_seq != expected_start:
             raise ledger.LedgerProofError(
-                "first audit checkpoint must start at seq 0, got {}".format(start_seq)
+                "first audit checkpoint must start at seq {}, got {}".format(
+                    expected_start, start_seq
+                )
             )
-        previous_digest = ""
+        previous_digest = checkpoint_floor_digest
     root_hash = ledger.merkle_root(leaves)
     digest = _sha256(
         canonical(_checkpoint_body(start_seq, end_seq, root_hash, previous_digest))
@@ -554,7 +605,12 @@ def checkpoint_audit(
     if last is None or last["seq"] is None:
         return []
     existing = list_checkpoints(conn)
-    covered = int(existing[-1]["end_seq"]) if existing else -1
+    floor_seq, _, checkpoint_floor_end, _ = _retention_floor(conn)
+    covered = (
+        int(existing[-1]["end_seq"])
+        if existing
+        else max(floor_seq, checkpoint_floor_end)
+    )
     highest = int(last["seq"])
     created: List[Dict[str, Any]] = []
     start = covered + 1
@@ -654,6 +710,13 @@ def export_audit(
             # Leave the `.partial` file in place: it is visibly incomplete and a
             # later export overwrites it.
             raise
+    # Only a full export advances the retention watermark. A filtered export is
+    # useful evidence, but it does not prove the rows it skipped were preserved
+    # anywhere, so those rows must stay local.
+    if not any((since, until, actor, action)):
+        exported_seq = max((int(row["seq"]) for row in rows), default=-1)
+        if exported_seq > _int_setting(conn, EXPORTED_SEQ, -1):
+            set_setting(conn, EXPORTED_SEQ, str(exported_seq))
     set_metric(conn, "audit.export_rows", float(len(rows)))
     audit(
         conn,
@@ -674,6 +737,92 @@ def export_audit(
         "path": str(path) if path is not None else None,
         "text": payload,
     }
+
+
+def prune_audit(
+    conn: sqlite3.Connection, older_than_days: int = 90
+) -> Dict[str, int]:
+    """Prune only the exported, contiguous prefix that starts at the floor.
+
+    Nothing above ``exported_seq`` is removed, the newest checkpoint window is
+    kept as a local anchor, and only a contiguous run is deleted. The last
+    removed row's seq/hash become the new floor, so appends and verification
+    continue from it.
+    """
+    if not _has_chain(conn):
+        return {}
+    if int(older_than_days) < 0:
+        raise ValidationError("older_than_days must be >= 0")
+    exported = _int_setting(conn, EXPORTED_SEQ, -1)
+    floor_seq, floor_hash, _, _ = _retention_floor(conn)
+    if exported <= floor_seq:
+        return {}
+    last = conn.execute("SELECT MAX(seq) AS seq FROM audit").fetchone()
+    highest = int(last["seq"]) if last is not None and last["seq"] is not None else -1
+    checkpoints = list_checkpoints(conn)
+    anchor_start = int(checkpoints[-1]["start_seq"]) if checkpoints else highest + 1
+    upper = min(exported, anchor_start - 1)
+    if (get_setting(conn, "audit.sink.enabled", "0") or "").strip().lower() in (
+        "1", "true", "yes", "on"
+    ):
+        # An enabled sink owns every row above its cursor; retention must not
+        # turn a failing sink into silent loss.
+        cursor = conn.execute(
+            "SELECT value FROM metrics WHERE name = 'audit.sink.last_seq'"
+        ).fetchone()
+        upper = min(upper, int(cursor["value"]) if cursor else -1)
+    if upper <= floor_seq:
+        return {}
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=int(older_than_days))
+    ).replace(microsecond=0).isoformat()
+    candidates = conn.execute(
+        """SELECT seq, hash, (julianday(ts) < julianday(?)) AS old
+             FROM audit WHERE seq > ? AND seq <= ? ORDER BY seq ASC""",
+        (cutoff, floor_seq, upper),
+    )
+    new_floor, new_hash, removed_rows = floor_seq, floor_hash, 0
+    for row in candidates:
+        # A NULL (unparseable) timestamp stops the prefix instead of skipping
+        # the row and leaving a hole.
+        if not int(row["old"] or 0) or int(row["seq"]) != new_floor + 1:
+            break
+        new_floor, new_hash = int(row["seq"]), str(row["hash"] or "")
+        removed_rows += 1
+    if removed_rows == 0:
+        return {}
+    deleted = [c for c in checkpoints if int(c["end_seq"]) <= new_floor]
+    try:
+        conn.execute(
+            "DELETE FROM audit WHERE seq > ? AND seq <= ?", (floor_seq, new_floor)
+        )
+        removed_checkpoints = conn.execute(
+            "DELETE FROM audit_checkpoints WHERE end_seq <= ?", (new_floor,)
+        ).rowcount
+        # Deletes and floors share the transaction committed by `audit()`;
+        # a crash between them would otherwise leave an unexplained seq gap.
+        floors = [(FLOOR_SEQ, str(new_floor)), (FLOOR_HASH, new_hash)]
+        if deleted:
+            floors += [
+                (CHECKPOINT_FLOOR_END, str(new_floor)),
+                (CHECKPOINT_FLOOR_DIGEST, audit_checkpoint_digest(deleted[-1])),
+            ]
+        conn.executemany(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)", floors
+        )
+        audit(
+            conn, "audit.retention.pruned", actor="user",
+            detail={
+                "rows": removed_rows,
+                "checkpoints": int(removed_checkpoints),
+                "older_than_days": int(older_than_days),
+                "floor_seq": new_floor,
+            },
+        )
+    except BaseException:
+        conn.rollback()
+        raise
+    return {"audit": removed_rows, "audit_checkpoints": int(removed_checkpoints)}
 
 
 def verify_and_record(conn: sqlite3.Connection) -> Dict[str, Any]:

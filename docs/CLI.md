@@ -1273,6 +1273,7 @@ dt maintenance prune --older-than 90 --keep-runs 200 --vacuum
 dt audit [--limit N] [--since T] [--until T] [--actor A] [--action X]
 dt audit --verify
 dt audit export --format jsonl [--out PATH] [filters]
+dt audit sink [--flush] [--check]
 dt metrics | export [--format md|json] [--include-sensitive]
 dt config show | set <key> <value>
 ```
@@ -1310,10 +1311,35 @@ count and SHA-256.
 
 `--since/--until/--actor/--action` filter the listing and the export; `--verify`
 always checks the whole chain. Metrics: `audit.rows`, `audit.verify_ms`,
-`audit.export_rows` (the SIEM sink and `audit.sink_errors` are a follow-up).
-Audit retention is not enabled yet: `dt maintenance prune` leaves the audit
-table alone, because deleting rows before an export/anchor gate would break the
-chain. The last checkpoint and unexported rows are therefore never pruned.
+`audit.export_rows`, `audit.sink_sent`, `audit.sink_errors`.
+
+### SIEM sink (opt-in)
+
+The sink is off unless `audit.sink.enabled=1`. It posts OTLP/HTTP JSON logs to
+`audit.sink.endpoint`, and only a host in `audit.sink.allow_hosts` may be
+contacted; the URL must not embed credentials, and a public host needs HTTPS.
+
+```bash
+dt config set audit.sink.enabled 1
+dt config set audit.sink.endpoint https://siem.example.test/v1/logs
+dt config set audit.sink.allow_hosts siem.example.test
+export DAYTHREAD_AUDIT_SINK_TOKEN=...   # or audit.sink.token; never printed
+dt audit sink --check
+dt audit sink --flush
+```
+
+The local `audit` table is the queue: after each committed write the sink sends
+the next batch, and the cursor advances only after a 2xx. A crash or refusal
+replays it; a failure increments `audit.sink_errors` without rolling back or
+dropping the local row, and `dt audit sink --flush` retries.
+
+### Retention
+
+`dt maintenance prune` deletes only a contiguous old prefix covered by a
+**full** verified export. It keeps the newest checkpoint window, stores the
+last removed row as the chain floor, and audits `audit.retention.pruned`.
+Filtered or `.partial` exports never advance the watermark, and an enabled
+sink blocks deletion above its cursor.
 
 ## Environment
 
@@ -1325,6 +1351,7 @@ chain. The last checkpoint and unexported rows are therefore never pruned.
 | `DAYTHREAD_BACKUP_PASSPHRASE` | encrypted backup passphrase |
 | `DAYTHREAD_RELAY_TOKEN` | relay bearer token |
 | `DAYTHREAD_RELEASE_KEY` | HMAC release key |
+| `DAYTHREAD_AUDIT_SINK_TOKEN` | bearer token for the optional OTLP audit sink |
 | `DAYTHREAD_LOG_LEVEL` | structured log level |
 
 Exit code `0` on success, `1` on a handled error, non-zero from the OS for
