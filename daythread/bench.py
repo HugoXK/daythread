@@ -12,11 +12,18 @@ import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import connectors as connector_mod
 from . import memory, proactivity, receipt, runtime
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows has no getrusage
+    resource = None  # type: ignore[assignment]
+
 from .db import connect, init_db
 
 
@@ -164,6 +171,7 @@ ALL_SUITE = "all"
 DEFAULT_SCENARIO_TIMEOUT_MS = 5000
 MAX_SCENARIO_TIMEOUT_MS = 600000  # 10 minutes; bounds the schema and caller paths
 _RESULT_PREFIX = "BENCH_RESULT "
+PROFILE_ENV = "DAYTHREAD_BENCH_PROFILE"
 
 
 class BenchScenarioError(ValueError):
@@ -424,10 +432,31 @@ def _seed_scenario(conn, home: Path, seed: Dict[str, Any], source: str) -> None:
     conn.commit()
 
 
+def _self_metrics() -> Dict[str, Any]:
+    """The child's own CPU time, peak RSS, and traced allocation peak (#126).
+
+    ``probe`` runs never call this. RSS comes from ``ru_maxrss``, which is KiB
+    on Linux and bytes on macOS; a platform without ``resource`` reports None
+    instead of a fabricated number.
+    """
+    metrics: Dict[str, Any] = {"cpu_ms": None, "rss_mb": None, "alloc_peak_mb": None}
+    if resource is not None:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        metrics["cpu_ms"] = round((usage.ru_utime + usage.ru_stime) * 1000.0, 1)
+        divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+        metrics["rss_mb"] = round(usage.ru_maxrss / divisor, 2)
+    if tracemalloc.is_tracing():
+        _, peak = tracemalloc.get_traced_memory()
+        metrics["alloc_peak_mb"] = round(peak / (1024.0 * 1024.0), 2)
+    return metrics
+
+
 def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = "0") -> int:
     """Subprocess entry point: guard, seed, execute, assert; never a traceback."""
     home_path = Path(home).resolve()
     record: Dict[str, Any] = {"name": None, "pass": False, "error": None, "ms": None, "home": str(home_path)}
+    if os.environ.get(PROFILE_ENV) == "1":
+        tracemalloc.start()
     started = time.perf_counter()
     try:
         random.seed(int(seed))
@@ -467,6 +496,8 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = 
         record["error"] = "{}: {}".format(type(exc).__name__, exc)
     finally:
         record["ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        if os.environ.get(PROFILE_ENV) == "1":
+            record.update(_self_metrics())
     print(_RESULT_PREFIX + json.dumps(record, sort_keys=True))
     return 0 if record["pass"] else 3
 
@@ -491,7 +522,8 @@ def scenario_env(home_dir: Path, base: Optional[Dict[str, str]] = None,
 
 def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optional[int] = None,
                  python: Optional[str] = None, seed: int = 0,
-                 hash_seed: Optional[int] = None) -> Dict[str, Any]:
+                 hash_seed: Optional[int] = None,
+                 profile: bool = False) -> Dict[str, Any]:
     """Run one scenario in its own process and temp home. Never raises."""
     if isinstance(scenario, dict):
         _validate_scenario(scenario, str(scenario.get("_source") or "scenario"))
@@ -505,6 +537,8 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
     payload = {k: v for k, v in data.items() if k != "_source"}
     scenario_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     env = scenario_env(home_dir, hash_seed=hash_seed)
+    if profile:
+        env[PROFILE_ENV] = "1"
     entry = "import sys; from daythread.bench import _scenario_child; sys.exit(_scenario_child(*sys.argv[1:]))"
     command = [python or sys.executable, "-c", entry, str(scenario_file), str(home_dir),
                probe or "", str(int(seed))]
@@ -530,7 +564,8 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
         except ValueError:
             break
         if isinstance(child, dict):
-            for key in ("name", "pass", "error", "ms", "home"):
+            for key in ("name", "pass", "error", "ms", "home",
+                        "cpu_ms", "rss_mb", "alloc_peak_mb"):
                 if child.get(key) is not None:
                     record[key] = child[key]
         break
