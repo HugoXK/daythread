@@ -10,7 +10,7 @@ that child process actually consumed:
 | `scenario_ms` | the child's own scenario clock, after imports and before exit; kept separate from `wall_ms` |
 | `cpu_ms` | child user + system CPU from `getrusage(RUSAGE_SELF)` |
 | `rss_mb` | child peak RSS from `ru_maxrss`, normalised to MiB |
-| `alloc_peak_mb` | `tracemalloc` peak while the scenario executes |
+| `alloc_peak_mb` | `tracemalloc` peak while the scenario's steps execute, started after fixture seeding so fixture allocation is not counted |
 | `query_plans` | `EXPLAIN QUERY PLAN` for every hot statement |
 | `checks` | `scenario`, `query_plan`, and `rss` verdicts |
 

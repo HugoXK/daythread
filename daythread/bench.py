@@ -459,8 +459,6 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = 
     """Subprocess entry point: guard, seed, execute, assert; never a traceback."""
     home_path = Path(home).resolve()
     record: Dict[str, Any] = {"name": None, "pass": False, "error": None, "ms": None, "home": str(home_path)}
-    if os.environ.get(PROFILE_ENV) == "1":
-        tracemalloc.start()
     started = time.perf_counter()
     try:
         random.seed(int(seed))
@@ -484,6 +482,10 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = 
             init_db(conn)
             _seed_scenario(conn, home_path, data["seed"],
                            str(data.get("_source") or data["name"]))
+            # #433: the allocation window covers the scenario's steps, not the
+            # fixture seeding that runs before them.
+            if os.environ.get(PROFILE_ENV) == "1":
+                tracemalloc.start()
             states = [str(runtime.propose(conn, home_path, step["tool"], step["args"],
                                           intent="bench scenario {} step {}".format(
                                               data["name"], index)).get("state"))
