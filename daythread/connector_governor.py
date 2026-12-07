@@ -39,6 +39,12 @@ MAX_RETRY_AFTER = 86_400
 INTERACTIVE = "interactive"
 BACKGROUND = "background"
 LANES = (INTERACTIVE, BACKGROUND)
+#: The pseudo-action ``connectors.sync`` spends against.  A sync pass is a
+#: bulk operation that belongs to no declared manifest action, so it needs its
+#: own bucket: gating it on an action's quota would let a background drain eat
+#: the interactive budget, and gating it on nothing would leave the provider
+#: limit unenforced for the path that makes the most requests.
+SYNC_ACTION = "sync"
 
 AUDIT_ACTION = "connector.quota_exceeded"
 RESET_AUDIT_ACTION = "connector.quota_reset"
@@ -285,11 +291,12 @@ class ConnectorGovernor:
                     connector, action
                 )
             ) from None
-        known = {item.get("name") for item in spec.actions}
-        if action not in known:
-            raise ValidationError(
-                "connector governor: {} has no action {!r}".format(connector, action)
-            )
+        if action != SYNC_ACTION:
+            known = {item.get("name") for item in spec.actions}
+            if action not in known:
+                raise ValidationError(
+                    "connector governor: {} has no action {!r}".format(connector, action)
+                )
         defaults = self.defaults()
         self.conn.execute(
             "INSERT OR IGNORE INTO connector_limits"

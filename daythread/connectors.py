@@ -16,6 +16,8 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
@@ -25,13 +27,94 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-from . import controls, net, obs, syncops
+from . import connector_governor, controls, net, obs, syncops
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
-from .errors import ProviderError, ValidationError
+from .errors import EgressDenied, ProviderError, ValidationError
 
 HTTP_OPENER: Optional[Callable[[urllib.request.Request], Any]] = None
 HTTP_RETRIES = 3
 HTTP_RETRY_BASE = 0.1
+
+logger = obs.get_logger("daythread.connectors")
+
+
+@dataclass(frozen=True)
+class _GovernorLease:
+    """The governed connector call a provider request belongs to (#88).
+
+    The lease is bound by the two dispatch points (``call_action`` and ``sync``)
+    and read by ``_http_json``, which is the only place every provider request
+    passes through.  Carrying it in a ``ContextVar`` means a provider request
+    spends one slot even inside a paginated sync, without threading a
+    connector/action pair through forty call sites.
+    """
+
+    conn: sqlite3.Connection
+    connector: str
+    action: str
+    lane: str
+
+
+_GOVERNOR_LEASE: ContextVar[Optional[_GovernorLease]] = ContextVar(
+    "daythread_connector_governor", default=None
+)
+
+
+@contextmanager
+def _governed(
+    conn: sqlite3.Connection, connector_id: str, action: str, lane: str
+):
+    """Bind the governor lease for one dispatch; unbound code stays ungoverned."""
+    token = _GOVERNOR_LEASE.set(_GovernorLease(conn, connector_id, action, lane))
+    try:
+        yield
+    finally:
+        _GOVERNOR_LEASE.reset(token)
+
+
+def _spend_governed_slot() -> Optional[Dict[str, Any]]:
+    """Spend one slot of the bound lease, if any.
+
+    Fail closed: an unreadable quota table raises ``EgressDenied`` from the
+    governor, and that must reach the caller unchanged so a provider request is
+    never sent on an unenforced budget.  ``_http_json`` calls this before its
+    own ``try``, so it is not rewritten into a ``ProviderError``.
+    """
+    lease = _GOVERNOR_LEASE.get()
+    if lease is None:
+        return None
+    decision = connector_governor.ConnectorGovernor(lease.conn).require(
+        lease.connector, lease.action, lane=lease.lane
+    )
+    return decision.as_dict()
+
+
+def _observe_provider_headers(headers: Any) -> None:
+    """Persist a provider backoff without ever failing the provider call.
+
+    A 429 that names a ``Retry-After`` is a quota fact the next process needs,
+    so it is stored in ``connector_limits``.  Header bookkeeping is best effort:
+    a broken header or an unreadable table must not replace the provider error
+    the caller is about to see.
+    """
+    lease = _GOVERNOR_LEASE.get()
+    if lease is None or headers is None:
+        return
+    try:
+        pairs = dict(headers.items())
+    except (AttributeError, TypeError, ValueError):
+        return
+    try:
+        connector_governor.ConnectorGovernor(lease.conn).observe_headers(
+            lease.connector, lease.action, pairs
+        )
+    except Exception as exc:  # noqa: BLE001 - never mask the provider failure
+        logger.warning(
+            "connector governor: could not record provider headers for %s/%s: %s",
+            lease.connector,
+            lease.action,
+            exc,
+        )
 MAX_PAGES = 5
 
 
@@ -339,6 +422,10 @@ def _http_json(
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     last_error = None
     for attempt in range(HTTP_RETRIES):
+        # One slot per provider request, including a retry: the request that
+        # hits the provider is what a provider rate limit counts.  Raises
+        # ``EgressDenied`` from outside the ``try`` so a refusal keeps its type.
+        _spend_governed_slot()
         try:
             if opener is not None:
                 raw = opener(request)
@@ -354,6 +441,8 @@ def _http_json(
             return json.loads(text)
         except urllib.error.HTTPError as exc:
             last_error = exc
+            if exc.code == 429:
+                _observe_provider_headers(getattr(exc, "headers", None))
             if exc.code in (429, 500, 502, 503, 504) and attempt < HTTP_RETRIES - 1:
                 retry_after = 0
                 try:
@@ -2326,8 +2415,11 @@ def call_action(
         _validate_undo_declaration(spec, connector_id, action, declaration)
     if not isinstance(arguments, dict):
         raise ValidationError("arguments must be an object")
-    token = _get_token(conn, spec, home, opener, connector_id)
-    result = handler(conn, home, token, arguments, opener)
+    with _governed(
+        conn, connector_id, action, connector_governor.INTERACTIVE
+    ):
+        token = _get_token(conn, spec, home, opener, connector_id)
+        result = handler(conn, home, token, arguments, opener)
     undo = None
     irreversible = False
     irreversible_reason = ""
@@ -2530,7 +2622,16 @@ def sync(
         # its state.
         task_cursor = _feishu_task_cursor(state)
         task_floor = _feishu_task_floor(state)
-        listing = spec.sync(moment, token, opener, state)
+        with _governed(
+            conn, connector_id, connector_governor.SYNC_ACTION,
+            connector_governor.BACKGROUND,
+        ):
+            listing = spec.sync(moment, token, opener, state)
+    except EgressDenied:
+        # A refused budget is not a provider failure: the connector is healthy
+        # and the next window will work, so it must not set the error banner or
+        # count as an outage.
+        raise
     except Exception as exc:  # noqa: BLE001 - recorded, then re-raised unchanged
         _record_sync_failure(conn, connector_id, exc)
         raise

@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -954,6 +955,154 @@ class GovernorTest(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("error", err + out)
+
+
+class _JsonOpener:
+    """A provider that answers every request with the same JSON document."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        return json.dumps(self.payload).encode("utf-8")
+
+
+class _RateLimitedOpener:
+    """A provider that answers 429 with a Retry-After header, always."""
+
+    def __init__(self, retry_after="30"):
+        self.retry_after = retry_after
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        raise urllib.error.HTTPError(
+            request.full_url,
+            429,
+            "rate limited",
+            {"Retry-After": self.retry_after},
+            None,
+        )
+
+
+class GovernorWiringTest(unittest.TestCase):
+    """#88 wiring: the governor gates the real egress path, not only its own API."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        self.governor = governor.ConnectorGovernor(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _connect(self, connector_id):
+        self.conn.execute(
+            """
+            INSERT INTO connectors(
+                id, version, status, scopes, connected_at, last_sync, token_ref, error
+            ) VALUES(?, '1.0.0', 'connected', '[]',
+                     '2026-12-07T00:00:00+00:00', NULL, NULL, NULL)
+            """,
+            (connector_id,),
+        )
+        self.conn.commit()
+
+    def _github_sync(self, opener=None):
+        opener = opener or FakeGitHubEndpoint()
+        with mock.patch.object(
+            connectors, "_get_token", return_value={"access_token": "secret"}
+        ):
+            return connectors.sync(
+                self.conn, "github.notifications", opener=opener
+            )
+
+    def _draft(self, opener):
+        args = {"to": "someone@example.com", "subject": "s", "body": "b"}
+        return connectors.call_action(
+            self.conn, None, "google.gmail", "create_draft", args, opener=opener
+        )
+
+    def test_a_sync_pass_spends_the_background_bucket_per_provider_request(self):
+        self._connect("github.notifications")
+        self.governor.set_limits(
+            "github.notifications", governor.SYNC_ACTION, rpm=1, daily=100, burst=1
+        )
+        self.assertEqual(self._github_sync()["items"], 1)
+        with self.assertRaises(EgressDenied) as caught:
+            self._github_sync()
+        self.assertEqual(caught.exception.reason, "minute_quota")
+
+    def test_a_denied_sync_never_reaches_the_provider(self):
+        self._connect("github.notifications")
+        self.governor.set_limits(
+            "github.notifications", governor.SYNC_ACTION, rpm=1, daily=100, burst=1
+        )
+        self._github_sync()
+        opener = FakeGitHubEndpoint()
+        with self.assertRaises(EgressDenied):
+            self._github_sync(opener=opener)
+        self.assertEqual(opener.requests, [])
+
+    def test_an_action_spends_the_interactive_lane(self):
+        self._connect("google.gmail")
+        self.governor.set_limits(
+            "google.gmail", "create_draft", rpm=1, daily=100, burst=1
+        )
+        with mock.patch.object(
+            connectors, "_get_token", return_value={"access_token": "secret"}
+        ):
+            self.assertEqual(self._draft(_JsonOpener({"id": "d1"}))["result"], {"id": "d1"})
+            self.assertEqual(self._draft(_JsonOpener({"id": "d2"}))["result"], {"id": "d2"})
+            with self.assertRaises(EgressDenied) as caught:
+                self._draft(_JsonOpener({"id": "d3"}))
+        self.assertEqual(caught.exception.reason, "minute_quota")
+        self.assertFalse(
+            self.governor.explain(
+                "google.gmail", "create_draft", lane=governor.INTERACTIVE
+            )["allowed"]
+        )
+
+    def test_a_provider_429_stops_the_retry_storm_and_persists_the_deadline(self):
+        """A 429 with Retry-After is a quota fact: one request, then stop."""
+        self._connect("github.notifications")
+        self.governor.set_limits(
+            "github.notifications", governor.SYNC_ACTION, rpm=60, daily=1000, burst=10
+        )
+        opener = _RateLimitedOpener(retry_after="30")
+        with mock.patch.object(connectors.time, "sleep", return_value=None):
+            with self.assertRaises(EgressDenied) as caught:
+                self._github_sync(opener=opener)
+        self.assertEqual(caught.exception.reason, "retry_after")
+        self.assertEqual(
+            len(opener.requests), 1, "the governor must not retry into a known backoff"
+        )
+        row = self.conn.execute(
+            "SELECT retry_after FROM connector_limits"
+            " WHERE connector = 'github.notifications' AND action = ?",
+            (governor.SYNC_ACTION,),
+        ).fetchone()
+        self.assertTrue(row["retry_after"], "the provider deadline must survive the call")
+        second = FakeGitHubEndpoint()
+        with self.assertRaises(EgressDenied):
+            self._github_sync(opener=second)
+        self.assertEqual(second.requests, [])
+
+    def test_unreadable_governor_state_refuses_the_call(self):
+        self._connect("github.notifications")
+        self.conn.execute(
+            "ALTER TABLE connector_limits RENAME TO connector_limits_gone"
+        )
+        self.conn.commit()
+        opener = FakeGitHubEndpoint()
+        with self.assertRaises(EgressDenied) as caught:
+            self._github_sync(opener=opener)
+        self.assertEqual(caught.exception.reason, "governor_unavailable")
+        self.assertEqual(opener.requests, [])
 
 
 if __name__ == "__main__":
