@@ -2185,6 +2185,27 @@ def _migrate_v35(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v36(conn: sqlite3.Connection) -> None:
+    # #407 finding 1: rejected credentials are counted per second, separately
+    # from the deduped ``ops.auth_failed`` audit row.  The audit chain stays one
+    # row per (surface, second) while this table holds the attempt total, so a
+    # credential burst in one second reaches the auto-freeze threshold.  Old
+    # buckets are pruned by the recorder to the active window.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS control_counters (
+            name   TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            value  INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(name, bucket)
+        );
+        CREATE INDEX IF NOT EXISTS idx_control_counters_bucket
+            ON control_counters(name, bucket);
+        """,
+    )
+
+
+def _migrate_v37(conn: sqlite3.Connection) -> None:
     # #88: per-connector, per-action rate governance.  ``connector_limits`` is
     # the effective quota (seeded from a manifest, changeable only by an
     # operator) and ``connector_usage`` the counters, keyed by a clock-derived
@@ -2281,13 +2302,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         destructive=True,
     ),
     Migration(35, "webhook dead-letter queue and renewal state", _migrate_v35),
-    # v36 creates two tables and backfills nothing, but the schema-version bump
-    # makes the store unreadable to a v35 binary (MigrationDriftError), so a
+    Migration(36, "per-second control counters", _migrate_v36),
+    # v37 creates two tables and backfills nothing, but the schema-version bump
+    # makes the store unreadable to a v36 binary (MigrationDriftError), so a
     # revert is only safe on a restored copy (#88).
     Migration(
-        36,
+        37,
         "connector quotas and usage windows",
-        _migrate_v36,
+        _migrate_v37,
         destructive=True,
     ),
 )

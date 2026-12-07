@@ -121,7 +121,7 @@ recorded by the manifest but not used for keying yet — quotas are per
   backwards or forwards lands in a different key, so no arithmetic on elapsed
   time is involved and a jump can never refill or underflow a bucket.
 - **State survives a restart.** Counters live in `connector_usage`, the
-  effective quota in `connector_limits` (migration 35), so a restart inside a
+  effective quota in `connector_limits` (migration 37), so a restart inside a
   window does not refill it.
 - **A connector cannot raise its own quota.** Re-seeding from a manifest that
   asks for a higher `rpm`, `daily` or `burst` keeps the stored row and logs a

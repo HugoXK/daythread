@@ -1,6 +1,7 @@
 import json
 import re
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -707,6 +708,110 @@ class ServerTest(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(raw["args"]["password"], credential)
+
+
+class AuthFailureAuditTest(unittest.TestCase):
+    """#407: rejected credentials persist one row, and never the credential."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        conn = connect(self.db_path)
+        init_db(conn)
+        conn.close()
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        self.token = self.server.token
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    def _post(self, path, body, headers):
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}{}".format(self.server.port, path),
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    def _rows(self, action):
+        conn = connect(self.db_path)
+        try:
+            return conn.execute(
+                "SELECT target, detail, actor FROM audit WHERE action = ?", (action,)
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def test_a_rejected_bearer_leaves_one_row_without_the_token(self):
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}/v1/runs".format(self.server.port),
+            headers={"Authorization": "Bearer wrong-token-value"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(caught.exception.code, 401)
+        rows = self._rows("ops.auth_failed")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "api")
+        self.assertEqual(rows[0]["actor"], "system")
+        self.assertIn("unauthorized", rows[0]["detail"])
+        self.assertNotIn("wrong-token-value", rows[0]["detail"])
+
+    def _subscribe(self, source="demo", secret="s3cret"):
+        from daythread import webhook as webhook_module
+
+        conn = connect(self.db_path)
+        try:
+            webhook_module.create_subscription(conn, self.home, source, secret=secret)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_a_rejected_signature_leaves_one_row_with_the_source(self):
+        self._subscribe()
+        body = b'{"id": "x"}'
+        timestamp = str(int(time.time()))
+        status = self._post(
+            "/v1/webhooks/demo",
+            body,
+            {
+                "Content-Type": "application/json",
+                "X-Daythread-Timestamp": timestamp,
+                "X-Daythread-Signature": "sha256=deadbeef",
+            },
+        )
+        self.assertEqual(status, 401)
+        rows = self._rows("ops.auth_failed")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "webhook:demo")
+        self.assertIn("invalid_signature", rows[0]["detail"])
+        self.assertNotIn("s3cret", rows[0]["detail"])
+
+    def test_a_valid_delivery_writes_only_webhook_ingested(self):
+        from daythread import webhook as webhook_module
+
+        self._subscribe()
+        body = b'{"id": "x"}'
+        signed = webhook_module.sign("s3cret", body)
+        status = self._post(
+            "/v1/webhooks/demo",
+            body,
+            {
+                "Content-Type": "application/json",
+                "X-Daythread-Timestamp": signed["timestamp"],
+                "X-Daythread-Signature": signed["signature"],
+            },
+        )
+        self.assertEqual(status, 202)
+        self.assertEqual(self._rows("ops.auth_failed"), [])
+        self.assertEqual(len(self._rows("webhook.ingested")), 1)
 
 
 if __name__ == "__main__":
