@@ -22,7 +22,14 @@
   `dt connector limits [id]`,
   `dt connector governor <id> <action> [--lane] [--explain]`, and the metrics
   `connector.rate_limited`, `connector.quota_used`, `connector.governor_wait_ms`,
-  `connector.burst_rejections`.
+  `connector.burst_rejections`. The governor is wired into the production
+  egress path, not only into its own API: `call_action` binds an interactive
+  lease and `sync` a background one (a `ContextVar`, so unbound callers stay
+  ungoverned), `_http_json` spends one slot per provider request including
+  retries, a sync spends against a `sync` bucket that no interactive action
+  shares, and a 429 `Retry-After` is persisted and stops the retry loop. A
+  quota-refused sync no longer writes `connector.sync_failed` or the connector
+  error banner: it is a budget, not an outage.
 
 - Auto-freeze now has all three triggers of #121 slice 6 (#407). `auth_failure`
   counts rejected credentials, not seconds: a rejection still writes at most one

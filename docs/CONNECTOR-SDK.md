@@ -161,6 +161,35 @@ recorded by the manifest but not used for keying yet — quotas are per
 - **Counters:** `connector.rate_limited`, `connector.quota_used`,
   `connector.governor_wait_ms`, `connector.burst_rejections`.
 
+### Where the governor is enforced
+
+A quota that only the governor's own API enforces is not a quota. The two
+dispatch points in `daythread/connectors.py` bind a lease and every provider
+request spends from it:
+
+- `call_action` binds an **interactive** lease around the token lookup and the
+  handler; `sync` binds a **background** lease around the provider pass. The
+  lease travels in a `ContextVar`, so code that is not dispatched through one of
+  those two entry points (a unit test, an OAuth token refresh) makes its request
+  ungoverned instead of silently spending a connector's budget.
+- `_http_json` spends **one slot per provider request**, retries included: a
+  request that reaches the provider is what a provider rate limit counts, so a
+  paginated sync spends per page and a 1 rpm budget refuses the second page
+  rather than letting one "call" make fifty requests.
+- A sync pass spends against the `sync` pseudo-action, not against a declared
+  action: a background drain and an action the user just ran never share a
+  bucket. `dt connector limits <id>` lists the `sync` row after the first
+  governed sync seeds it.
+- A 429 that carries `Retry-After` stores the deadline and **stops the retry
+  loop**: the next attempt is refused as `retry_after` instead of hammering the
+  provider, and the deadline survives the process.
+- A refused sync is not a provider failure. `EgressDenied` is re-raised before
+  `_record_sync_failure`, so a quota refusal leaves the connector's error banner
+  and the `connector.sync_failed` audit to real outages.
+- An unreadable governor table makes `_http_json` raise `EgressDenied` with
+  `reason: governor_unavailable` before the request is built, so the call fails
+  closed rather than bypassing the budget.
+
 ```
 dt connector limits mock.gmail
 dt connector governor mock.gmail list_messages --explain --json
