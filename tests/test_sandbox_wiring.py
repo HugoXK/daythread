@@ -395,6 +395,33 @@ class SandboxWiringTest(unittest.TestCase):
                     self._plan("bwrap", profile=profile)
                 self.assertIn(field, str(caught.exception))
 
+    def test_a_read_only_home_still_grants_the_run_database_in_the_plan(self):
+        """#341 F1 at the plan level: a read grant is not a write grant.
+
+        `_run_isolated` always hands the child `--db <home>/daythread.db`, so
+        the plan's `file-write*` block must keep the database literals even
+        when `fs_read` already covers `$HOME`.
+        """
+        profile = SandboxProfile(fs_read=("$HOME",), fs_write=())
+        self.assertIsNone(sandbox.enforceability(profile, "sandbox-exec"))
+        lines = self._plan("sandbox-exec", profile=profile).argv[2].splitlines()
+        header = lines.index("(allow file-write*")
+        block = "\n".join(lines[header + 1:lines.index(")", header)])
+        self.assertIn(str(self.home / "daythread.db"), block)
+        self.assertNotIn(
+            "(subpath {})".format(json.dumps(str(self.home))), block,
+            "the read grant must not become a write subpath",
+        )
+
+    def test_the_docker_plan_mounts_a_read_only_home_once(self):
+        """#341 F2 at the plan level: one mount target per path."""
+        profile = SandboxProfile(fs_read=("$HOME",))
+        argv = list(self._plan("docker", profile=profile).argv)
+        mounts = [argv[i + 1] for i, item in enumerate(argv) if item == "-v"]
+        targets = [item.split(":")[1] for item in mounts]
+        self.assertEqual(len(targets), len(set(targets)), mounts)
+        self.assertIn("{}:{}".format(self.home, self.home), mounts)
+
     def test_env_allow_cannot_take_over_a_plan_name(self):
         for name in ("DAYTHREAD_HOME", "HOME", "PYTHONPATH", "TMPDIR", "USER"):
             with self.subTest(name=name):

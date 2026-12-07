@@ -28,8 +28,8 @@ Every field is optional; a missing field keeps the deny-by-default value.
 
 | field | default | meaning |
 |---|---|---|
-| `fs_read` | `[]` | extra read paths; nothing is granted implicitly — a caller that needs an interpreter or stdlib passes that path itself. A non-empty list is refused by name on `sandbox-exec`/`docker`/`bwrap`, whose legacy surface cannot express a read-only root |
-| `fs_write` | `["$HOME", "$TMP"]` | writable paths only; empty list means no writes. A declaration that does not cover `$HOME` is refused by name on `sandbox-exec`/`docker`/`bwrap` |
+| `fs_read` | `[]` | extra read paths; nothing is granted implicitly — a caller that needs an interpreter or stdlib passes that path itself. `docker` mounts each root read-only, `sandbox-exec` adds it as a `(subpath …)` of `(allow file-read*)`, and `landlock` adds it to its read rules. `bwrap` keeps one whole-home surface and refuses a non-empty list by name |
+| `fs_write` | `["$HOME", "$TMP"]` | writable paths only; empty list means no writes. A declaration that does not cover `$HOME` is refused by name on `docker`, `landlock` and `bwrap` (a directory grant cannot host the run database without widening the surface), while `sandbox-exec` enforces it and still grants the database by `(literal …)` |
 | `network_hosts` | `null` | tri-state: **absent/`null` is undeclared** (the tool's legacy `network` flag decides, as it always did); `[]` is a declared **no egress**; a list is a declared allowlist — never "any host" |
 | `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and a caller must pass it to `run_confined(env=...)` — the backend never filters the inherited environment by itself. Names the plan sets itself (`HOME`, `TMPDIR`, `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME`, `USER`) are refused at validation |
 | `max_memory_mb` | `null` | backend default when null |
@@ -93,15 +93,23 @@ is refused by name before a child exists.
 
 `sandbox-exec` enforces a narrowed declaration instead: the seatbelt policy is
 `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a
-write grant is readable) and over `fs_write`. It also grants the run database
-`$HOME/daythread.db` and the `-wal`/`-shm` siblings SQLite creates next to it
-by `(literal …)`, as harness files that `fs_write` does not imply: the child
-always opens `--db`, and `tool_runner` writes events, so a narrowed `fs_write`
-still opens the database while the rest of the home stays unwritable.
+write grant is readable) and over `fs_write`. The two blocks are not symmetric:
+a read grant is readable but **not** writable, so coverage of the write block is
+decided from `fs_write` alone — a `fs_read=("$HOME",)` does not satisfy it. The
+policy also grants the run database `$HOME/daythread.db` and the `-wal`/`-shm`
+siblings SQLite creates next to it by `(literal …)`, as harness files that
+`fs_write` does not imply: the child always opens `--db`, and `tool_runner`
+writes events, so a narrowed `fs_write` still opens the database while the rest
+of the home stays unwritable — including under a read-only `$HOME`, where the
+literal is the only thing that keeps the first SQLite open from being denied.
 
 Docker mounts `fs_read` read-only and `fs_write` read-write (a grant nested
 inside another, `$TMP` under the default `$HOME`, is mounted once as the
-parent), but it can only bind whole directories. A `fs_write` that leaves out
+parent), but it can only bind whole directories. A read root that is also a
+write root — `fs_read=("$HOME",)` against the default write surface — is
+mounted once, read-write: the read-only copy would repeat the same
+source:target pair and Docker refuses the container with `Duplicate mount
+point` (rc 125). A `fs_write` that leaves out
 `$HOME` — `()` or one subdirectory — cannot host the run database without
 widening the declaration to the whole home, so `docker` **refuses that shape by
 name** before the spawn instead of launching a container whose first SQLite

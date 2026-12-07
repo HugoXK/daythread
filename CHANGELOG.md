@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The seatbelt and Docker backends now treat a read grant as readable but not
+  writable (#341). `sandbox-exec` decides coverage of `(allow file-write*)` from
+  `fs_write` alone, so `fs_read=("$HOME",)` no longer empties the harness grant
+  and a narrowed `fs_write` still opens `--db` and its `-wal`/`-shm` siblings
+  under a read-only home; the step temp directory is granted for the same
+  reason. `docker` mounts a read root that is also a write root once, read-write,
+  instead of emitting the same source:target twice and being refused with
+  `Duplicate mount point` (rc 125). `docs/security/SANDBOX.md` now matches both
+  backends: the field rows state per-backend acceptance instead of one blanket
+  refusal, and the narrowed-`fs_write` paragraph states the read/write asymmetry.
 - Connector calls are now quota-governed (#88): `daythread/connector_governor.py`
   spends a per-`(connector, action)` budget from a fixed UTC-minute window
   (`requests_per_minute` from the manifest, plus `burst` for interactive calls
