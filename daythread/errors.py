@@ -63,6 +63,8 @@ _TAXONOMY = {
     "invalid_json": (400, "usage", False, "Send a JSON object as the request body (`GET /v1/openapi.json` lists shapes).", "Invalid JSON"),
     "payload_must_be_object": (400, "usage", False, "Wrap the request body in a JSON object; arrays and scalars are rejected.", "Payload must be an object"),
     "version_conflict": (409, "conflict", False, "Re-read the peer's state and retry the sync from the current version.", "Version conflict"),
+    "precondition_required": (428, "usage", False, "Read the fact and send its ETag in `If-Match`; the API does not accept an unconditional fact write.", "Precondition required"),
+    "precondition_failed": (412, "conflict", False, "The fact changed since that ETag; `GET /v1/facts/<id>` again and retry with the fresh tag.", "Precondition failed"),
     "invalid_host": (400, "usage", False, "Request the API through the loopback host printed by `dt serve`.", "Invalid host"),
     "connector_manifest_invalid": (400, "usage", False, "Fix the manifest field named in the detail; `dt connector validate <path>` reports the JSON path and the expected shape.", "Invalid connector manifest"),
     "connector_manifest_unreadable": (500, "internal", True, "Retry when the file or mount is reachable again; if it persists, copy the manifest to local disk and rerun `dt connector validate <path>`.", "Connector manifest unreadable"),
