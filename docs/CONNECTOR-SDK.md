@@ -47,6 +47,7 @@ Required: `id`, `name`, `version`, `auth`, `scopes`, `actions`.
 | `description` | string | up to 500 characters, display only |
 | `version` | string | `^\d+\.\d+\.\d+$` |
 | `auth` | string | one of `mock`, `oauth2`, `local`, `none` |
+| `local_path` | string | optional; `file` (the default) or `directory`. The shape of the local root a `local` connector reads: `connect` validates it before seeding the path, and the connection card labels itself from it |
 | `oauth_provider` | string | optional; empty or a lower-case dotted token (`google`) |
 | `scopes` | array of strings | unique, at most 64; the pattern allows provider scope URIs (`https://www.googleapis.com/auth/gmail.send`) and short tokens (`User.Read`) |
 | `actions` | array of actions | at most 64 |
