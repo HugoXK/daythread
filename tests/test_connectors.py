@@ -453,6 +453,52 @@ class ConnectorTest(unittest.TestCase):
             connectors.connect(self.conn, "local.files")
         self.assertIn("symlink", str(caught.exception))
 
+    def test_local_files_mirror_still_deletes_above_the_default_window(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(150):
+            (root / "n{:03d}.md".format(index)).write_text(
+                "# note {}\n\nbody {}".format(index, index), encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        connectors.sync(self.conn, "local.files")
+
+        (root / "n000.md").unlink()
+        result = connectors.sync(self.conn, "local.files")
+        # The default connector window is 100 of 150 notes; deletion must not be
+        # suppressed by the window cut, and the removed note must not linger.
+        self.assertEqual(result["removed"], 1)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertNotIn("file:n000.md", ids)
+        self.assertNotIn("file:n149.md", ids)
+        self.assertEqual(len(ids), 100)
+
+    def test_local_files_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "inside.md").write_text("# inside\n", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        connectors.sync(self.conn, "local.files")
+
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "secret.md").write_text("# secret\n", encoding="utf-8")
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.files")
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertEqual(ids, {"file:inside.md"})
+
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
         self.assertEqual(spec.auth, "oauth2")

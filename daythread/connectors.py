@@ -1837,12 +1837,31 @@ FILES_TEXT_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".org", ".adoc")
 FILES_PDF_SUFFIXES = (".pdf",)
 
 
-def _files_walk(root: Path) -> List[Path]:
-    """Regular note files under ``root``, relative path order, bounded.
+class _FilesListing(list):
+    """Files result that says whether the walk or the item cap truncated it.
+
+    ``sync`` slices every listing to ``connector.max_items`` before storing it,
+    so a mirror cannot infer completeness from the returned length. Only a pass
+    that saw the whole directory may delete a row; the flag travels with the
+    listing the way the GitHub and Feishu listings do.
+    """
+
+    def __init__(
+        self, items: List[Dict[str, Any]], complete: bool, capped: bool
+    ) -> None:
+        super(_FilesListing, self).__init__(items)
+        self.complete = complete
+        self.capped = capped
+
+
+def _files_walk(root: Path) -> Tuple[List[Path], bool]:
+    """Regular note files under ``root``, relative path order, and a cap flag.
 
     ``os.walk`` does not follow a symlinked directory; a symlinked file is
     skipped explicitly because the reader opens with ``O_NOFOLLOW``. Hidden
     directories and files are ignored so a repository's ``.git`` is not indexed.
+    The second return value is true when the scan budget stopped the walk, so
+    the caller knows the listing is not the whole directory.
     """
     found: List[Path] = []
     scanned = 0
@@ -1860,13 +1879,13 @@ def _files_walk(root: Path) -> List[Path]:
         for name in sorted(names):
             if scanned >= FILES_MAX_SCANNED:
                 break
+            scanned += 1
             if name.startswith("."):
                 continue
             path = here / name
             suffix = path.suffix.lower()
             if suffix not in FILES_TEXT_SUFFIXES and suffix not in FILES_PDF_SUFFIXES:
                 continue
-            scanned += 1
             try:
                 info = os.lstat(str(path))
             except OSError:
@@ -1876,7 +1895,7 @@ def _files_walk(root: Path) -> List[Path]:
             found.append(path)
         if scanned >= FILES_MAX_SCANNED:
             break
-    return found
+    return found, scanned >= FILES_MAX_SCANNED
 
 
 def _files_title(path: Path, text: str) -> str:
@@ -1898,7 +1917,14 @@ def _files_time(path: Path) -> str:
         mtime = os.lstat(str(path)).st_mtime
     except OSError:
         mtime = 0.0
-    return datetime.fromtimestamp(mtime, tz=timezone.utc).replace(microsecond=0).isoformat()
+    try:
+        return (
+            datetime.fromtimestamp(mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    except (OverflowError, OSError, ValueError):
+        return datetime(1970, 1, 1, tzinfo=timezone.utc).isoformat()
 
 
 def _action_local_files_list_documents(conn, home, token, args, opener=None):
@@ -1920,10 +1946,13 @@ def _sync_local_files(
             "and run dt connector connect local.files"
         )
     root = Path(raw_path)
-    if not root.is_dir():
-        raise ProviderError("local files {} is not a directory".format(root))
+    # ``is_dir()`` follows a symlink, so re-run the connect-time shape check at
+    # sync time; a root swapped for a link after connect must not index notes
+    # from outside the configured directory.
+    _require_local_directory(root, "local.files")
+    walked, scan_capped = _files_walk(root)
     items: List[Dict[str, Any]] = []
-    for path in _files_walk(root):
+    for path in walked:
         relative = path.relative_to(root).as_posix()
         suffix = path.suffix.lower()
         try:
@@ -1959,7 +1988,9 @@ def _sync_local_files(
         )
         if len(items) >= FILES_MAX_DOCUMENTS:
             break
-    return items
+    item_capped = len(items) >= FILES_MAX_DOCUMENTS
+    capped = scan_capped or item_capped
+    return _FilesListing(items, complete=not capped, capped=capped)
 
 
 REGISTRY: Dict[str, ConnectorSpec] = {
@@ -2299,6 +2330,7 @@ def manifest(connector_id: str) -> Dict[str, Any]:
         "actions": spec.actions,
         "description": spec.description,
         "oauth_provider": spec.oauth_provider,
+        "local_path": spec.local_path,
     }
 
 
@@ -2983,8 +3015,9 @@ def sync(
     removed = 0
     # Only a pass that saw the whole provider queue may delete: a full page or
     # a truncated window leaves the rows GitHub did not list this time intact.
-    if reconcile and complete and len(listing) <= len(items):
-        current = {item["external_id"] for item in items}
+    explicit_complete = hasattr(listing, "complete")
+    if reconcile and complete and (explicit_complete or len(listing) <= len(items)):
+        current = {item["external_id"] for item in listing}
         for external_id in sorted(stored - current):
             existing = conn.execute(
                 "SELECT kind FROM connector_items "
