@@ -1155,6 +1155,24 @@ mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
 same schema. See `docs/CONNECTOR-SDK.md`.
 
+### Local notes (no OAuth)
+
+`local.files` indexes Markdown and text files (`.md`, `.markdown`, `.txt`,
+`.rst`, `.org`, `.adoc`) under one absolute directory, eight levels deep. A PDF
+contributes its name, relative path, byte size, and mtime only; the content is
+not extracted. Symlinks, hidden paths, and special files are skipped, one pass
+stores at most 500 documents, and a text file over 512 KiB is skipped.
+
+```bash
+dt config set connector.local.files.path "/absolute/path/notes"
+dt connector connect local.files
+dt connector sync local.files
+dt connector call local.files list_documents
+```
+
+The connector is a state mirror: a note that changed is refreshed, and a note
+that was removed from the directory drops its stored item.
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by

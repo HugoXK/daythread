@@ -277,6 +277,12 @@ dt config set connector.local.rss.path "/absolute/path/feed.xml"
 dt connector connect local.rss
 dt connector sync local.rss
 
+# Local notes directory (no OAuth, no network).
+dt config set connector.local.files.path "/absolute/path/notes"
+dt connector connect local.files
+dt connector sync local.files
+dt connector call local.files list_documents
+
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"
 dt config set oauth.feishu.client_secret_ref "env:FEISHU_APP_SECRET"

@@ -381,6 +381,78 @@ class ConnectorTest(unittest.TestCase):
         result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
         self.assertEqual(result["result"]["count"], 1)
 
+    def test_local_files_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.files")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual(spec.local_path, "directory")
+        self.assertTrue(spec.reconcile)
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_documents"})
+
+    def test_local_files_maps_notes_and_pdf_metadata(self):
+        root = Path(self.tmp.name) / "notes"
+        (root / "sub").mkdir(parents=True)
+        (root / "readme.md").write_text("# Roadmap\n\nShip it.\n", encoding="utf-8")
+        (root / "sub" / "plain.txt").write_text("just text\n", encoding="utf-8")
+        (root / "paper.pdf").write_bytes(b"%PDF-1.4 fake")
+        (root / "ignore.png").write_bytes(b"not a note")
+        (root / ".hidden.md").write_text("# no", encoding="utf-8")
+        (root / "link.md").symlink_to(root / "readme.md")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_files(now, state={"path": str(root)})
+        by_id = {item["external_id"]: item["payload"] for item in items}
+        self.assertEqual(
+            set(by_id), {"file:readme.md", "file:sub/plain.txt", "file:paper.pdf"}
+        )
+        self.assertEqual(by_id["file:readme.md"]["title"], "Roadmap")
+        self.assertIn("Ship it.", by_id["file:readme.md"]["body"])
+        self.assertEqual(by_id["file:sub/plain.txt"]["snippet"], "just text")
+        self.assertEqual(by_id["file:paper.pdf"]["media"], "application/pdf")
+        self.assertEqual(by_id["file:paper.pdf"]["body"], "")
+        self.assertIn("not extracted", by_id["file:paper.pdf"]["snippet"])
+
+    def test_local_files_connect_syncs_and_mirrors_a_changed_directory(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "a.md").write_text("# A\n\nfirst", encoding="utf-8")
+        (root / "b.txt").write_text("second", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        first = connectors.sync(self.conn, "local.files")
+        self.assertEqual(first["inserted"], 2)
+
+        (root / "a.md").write_text("# A\n\nchanged", encoding="utf-8")
+        second = connectors.sync(self.conn, "local.files")
+        self.assertEqual(second["updated"], 2)
+        row = self.conn.execute(
+            "SELECT payload FROM connector_items WHERE connector = ? AND external_id = ?",
+            ("local.files", "file:a.md"),
+        ).fetchone()
+        self.assertIn("changed", row["payload"])
+
+        (root / "b.txt").unlink()
+        third = connectors.sync(self.conn, "local.files")
+        self.assertEqual(third["removed"], 1)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_files_connect_refuses_a_file_and_a_symlink(self):
+        regular = self._write_feed("not-a-directory", "hello")
+        set_setting(self.conn, "connector.local.files.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.files")
+        self.assertIn("not a directory", str(caught.exception))
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.files.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.files")
+        self.assertIn("symlink", str(caught.exception))
+
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
         self.assertEqual(spec.auth, "oauth2")

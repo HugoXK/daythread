@@ -134,6 +134,9 @@ class ConnectorSpec:
     # before and drops the local row when the provider no longer lists it.
     # The default keeps feed-like connectors append-only.
     reconcile: bool = False
+    # A local connector points at one file by default; a Maildir or a notes
+    # directory points at a directory. ``connect`` validates the shape.
+    local_path: str = "file"
 
 
 def _det_id(seed: str) -> str:
@@ -1560,6 +1563,29 @@ def _require_local_feed_file(path: Path, connector_id: str) -> None:
         )
 
 
+def _require_local_directory(path: Path, connector_id: str) -> None:
+    """Refuse at connect time a local connector path that is not a real directory."""
+    try:
+        info = os.lstat(str(path))
+    except OSError as exc:
+        raise ValidationError(
+            "{} is not a readable directory ({}): dt config set "
+            "connector.{}.path /absolute/directory".format(
+                path, exc.strerror or exc, connector_id
+            )
+        )
+    if stat.S_ISLNK(info.st_mode):
+        raise ValidationError(
+            "{} is a symlink; point at the real directory: dt config set "
+            "connector.{}.path /absolute/directory".format(path, connector_id)
+        )
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValidationError(
+            "{} is not a directory: dt config set connector.{}.path "
+            "/absolute/directory".format(path, connector_id)
+        )
+
+
 def _feed_text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
@@ -1694,32 +1720,35 @@ def _refuse_dtd_with_expat(data: bytes, path: Path) -> None:
         pass
 
 
-def _read_local_feed(path: Path) -> bytes:
+def _read_local_feed(
+    path: Path, noun: str = "local feed", limit: Optional[int] = None
+) -> bytes:
     """Read a regular file under a byte cap without following a symlink.
 
     ``Path.read_bytes`` reads the whole file before the caller can check its
     size, so a special file is opened non-blocking and refused unless regular.
+    ``noun`` only shapes the refusal text for the caller's file kind.
     """
+    if limit is None:
+        limit = LOCAL_FEED_MAX_BYTES
     flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
         handle = os.open(str(path), flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ProviderError(
-                "local feed {} is a symlink; point at the real file".format(path)
+                "{} {} is a symlink; point at the real file".format(noun, path)
             )
         raise ProviderError(
-            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+            "{} {} cannot be read: {}".format(noun, path, exc.strerror or exc)
         )
     try:
         info = os.fstat(handle)
         if not stat.S_ISREG(info.st_mode):
-            raise ProviderError("local feed {} is not a regular file".format(path))
-        if info.st_size > LOCAL_FEED_MAX_BYTES:
+            raise ProviderError("{} {} is not a regular file".format(noun, path))
+        if info.st_size > limit:
             raise ProviderError(
-                "local feed {} is larger than the {} byte limit".format(
-                    path, LOCAL_FEED_MAX_BYTES
-                )
+                "{} {} is larger than the {} byte limit".format(noun, path, limit)
             )
         chunks = []
         total = 0
@@ -1728,17 +1757,15 @@ def _read_local_feed(path: Path) -> bytes:
             if not chunk:
                 break
             total += len(chunk)
-            if total > LOCAL_FEED_MAX_BYTES:
+            if total > limit:
                 raise ProviderError(
-                    "local feed {} is larger than the {} byte limit".format(
-                        path, LOCAL_FEED_MAX_BYTES
-                    )
+                    "{} {} is larger than the {} byte limit".format(noun, path, limit)
                 )
             chunks.append(chunk)
         return b"".join(chunks)
     except OSError as exc:
         raise ProviderError(
-            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+            "{} {} cannot be read: {}".format(noun, path, exc.strerror or exc)
         )
     finally:
         try:
@@ -1799,6 +1826,142 @@ def _sync_local_rss(
     return items
 
 
+#: Local notes indexing bounds. One pass reads at most 500 documents out of a
+#: 5000-entry scan, eight directories deep; a text file is capped at 512 KiB and
+#: a PDF contributes metadata only. A symlink or special file is skipped.
+FILES_MAX_DOCUMENTS = 500
+FILES_MAX_SCANNED = 5000
+FILES_MAX_DEPTH = 8
+FILES_MAX_BYTES = 512 * 1024
+FILES_TEXT_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".org", ".adoc")
+FILES_PDF_SUFFIXES = (".pdf",)
+
+
+def _files_walk(root: Path) -> List[Path]:
+    """Regular note files under ``root``, relative path order, bounded.
+
+    ``os.walk`` does not follow a symlinked directory; a symlinked file is
+    skipped explicitly because the reader opens with ``O_NOFOLLOW``. Hidden
+    directories and files are ignored so a repository's ``.git`` is not indexed.
+    """
+    found: List[Path] = []
+    scanned = 0
+    for current, dirs, names in os.walk(str(root), followlinks=False):
+        here = Path(current)
+        depth = len(here.relative_to(root).parts)
+        dirs[:] = sorted(
+            name
+            for name in dirs
+            if not name.startswith(".")
+            and not os.path.islink(os.path.join(current, name))
+        )
+        if depth >= FILES_MAX_DEPTH:
+            dirs[:] = []
+        for name in sorted(names):
+            if scanned >= FILES_MAX_SCANNED:
+                break
+            if name.startswith("."):
+                continue
+            path = here / name
+            suffix = path.suffix.lower()
+            if suffix not in FILES_TEXT_SUFFIXES and suffix not in FILES_PDF_SUFFIXES:
+                continue
+            scanned += 1
+            try:
+                info = os.lstat(str(path))
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            found.append(path)
+        if scanned >= FILES_MAX_SCANNED:
+            break
+    return found
+
+
+def _files_title(path: Path, text: str) -> str:
+    """The first Markdown heading, else the first non-empty line, else the stem."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                return heading[:200]
+        return stripped[:200]
+    return path.stem[:200] or "(untitled note)"
+
+
+def _files_time(path: Path) -> str:
+    try:
+        mtime = os.lstat(str(path)).st_mtime
+    except OSError:
+        mtime = 0.0
+    return datetime.fromtimestamp(mtime, tz=timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _action_local_files_list_documents(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.files", kind="note")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_files(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Index Markdown/text notes in a directory; PDFs are metadata only."""
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.files has no configured path; set connector.local.files.path "
+            "and run dt connector connect local.files"
+        )
+    root = Path(raw_path)
+    if not root.is_dir():
+        raise ProviderError("local files {} is not a directory".format(root))
+    items: List[Dict[str, Any]] = []
+    for path in _files_walk(root):
+        relative = path.relative_to(root).as_posix()
+        suffix = path.suffix.lower()
+        try:
+            size = os.lstat(str(path)).st_size
+        except OSError:
+            continue
+        payload: Dict[str, Any] = {
+            "title": path.stem[:200] or "(untitled note)",
+            "path": relative[:400],
+            "ts": _files_time(path),
+            "bytes": int(size),
+        }
+        if suffix in FILES_PDF_SUFFIXES:
+            payload["media"] = "application/pdf"
+            payload["snippet"] = "PDF, {} bytes; content is not extracted".format(size)
+            payload["body"] = ""
+        else:
+            try:
+                data = _read_local_feed(path, noun="local file", limit=FILES_MAX_BYTES)
+            except ProviderError:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            payload["media"] = "text/plain"
+            payload["title"] = _files_title(path, text)
+            payload["snippet"] = re.sub(r"\s+", " ", text).strip()[:280]
+            payload["body"] = text[:4000]
+        items.append(
+            {
+                "kind": "note",
+                "external_id": "file:{}".format(relative),
+                "payload": payload,
+            }
+        )
+        if len(items) >= FILES_MAX_DOCUMENTS:
+            break
+    return items
+
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -1834,6 +1997,21 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         sync=_sync_local_rss,
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
         action_handlers={"list_entries": _action_local_rss_list_entries},
+    ),
+    "local.files": ConnectorSpec(
+        id="local.files",
+        name="Local notes",
+        version="1.0.0",
+        auth="local",
+        scopes=["files.read"],
+        actions=[{"name": "list_documents", "risk": "read"}],
+        sync=_sync_local_files,
+        description="Index Markdown and text files in a local directory; no network.",
+        local_path="directory",
+        reconcile=True,
+        action_handlers={
+            "list_documents": _action_local_files_list_documents,
+        },
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",
@@ -2161,7 +2339,10 @@ def connect(
         )
     if spec.auth == "local":
         path = _local_connector_path(conn, connector_id)
-        _require_local_feed_file(path, connector_id)
+        if spec.local_path == "directory":
+            _require_local_directory(path, connector_id)
+        else:
+            _require_local_feed_file(path, connector_id)
         # The sync callable cannot read settings, so seed the path into state.
         local_state = get_state(conn, connector_id)
         local_state["path"] = str(path)
@@ -2664,8 +2845,7 @@ def sync(
         stored = {
             row["external_id"]
             for row in conn.execute(
-                "SELECT external_id FROM connector_items "
-                "WHERE connector = ? AND kind = 'message'",
+                "SELECT external_id FROM connector_items WHERE connector = ?",
                 (connector_id,),
             ).fetchall()
         }
@@ -2804,19 +2984,25 @@ def sync(
     # Only a pass that saw the whole provider queue may delete: a full page or
     # a truncated window leaves the rows GitHub did not list this time intact.
     if reconcile and complete and len(listing) <= len(items):
-        current = {
-            item["external_id"] for item in items if item["kind"] == "message"
-        }
+        current = {item["external_id"] for item in items}
         for external_id in sorted(stored - current):
+            existing = conn.execute(
+                "SELECT kind FROM connector_items "
+                "WHERE connector = ? AND external_id = ?",
+                (connector_id, external_id),
+            ).fetchone()
+            if existing is None:
+                continue
             conn.execute(
                 "DELETE FROM connector_items "
-                "WHERE connector = ? AND kind = 'message' AND external_id = ?",
+                "WHERE connector = ? AND external_id = ?",
                 (connector_id, external_id),
             )
-            conn.execute(
-                "DELETE FROM messages WHERE id = ?",
-                (_det_id("{}:{}".format(connector_id, external_id)),),
-            )
+            if existing["kind"] == "message":
+                conn.execute(
+                    "DELETE FROM messages WHERE id = ?",
+                    (_det_id("{}:{}".format(connector_id, external_id)),),
+                )
             removed += 1
 
     # A task listing that failed its own page walk reports no clean boundary and
