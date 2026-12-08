@@ -3206,6 +3206,21 @@ def disconnect(
     return {"id": connector_id, "status": "disconnected"}
 
 
+def _mark_grant_revoked(
+    conn: sqlite3.Connection, connector_id: str, reason: str
+) -> None:
+    """Record a provider-side revocation, keeping the code for the UI."""
+    message = "provider revoked the grant ({})".format(reason)
+    conn.execute(
+        "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+        "error = ? WHERE id = ?",
+        (message, connector_id),
+    )
+    conn.commit()
+    obs.audit(conn, "connector.disconnected", actor="provider",
+              target=connector_id, detail={"reason": reason})
+
+
 def _get_token(
     conn: sqlite3.Connection,
     spec: ConnectorSpec,
@@ -3218,6 +3233,7 @@ def _get_token(
     if home is None:
         raise ValidationError("home is required for OAuth connectors")
     from .oauth import (
+        GrantRevoked,
         TokenStore,
         connector_lock,
         ensure_token,
@@ -3245,7 +3261,12 @@ def _get_token(
                 )
         if is_expired(token):
             config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
-            token = ensure_token(config, token, opener)
+            try:
+                token = ensure_token(config, token, opener)
+            except GrantRevoked as exc:
+                store.delete(target)
+                _mark_grant_revoked(conn, target, exc.reason)
+                raise GrantRevoked(exc.reason, target) from exc
             token = store.save(target, token, kind="refresh")
             record_audit(conn, "refresh", target, token)
         return token
@@ -3276,22 +3297,47 @@ def _granted_scopes(value: Any) -> List[str]:
     return []
 
 
-def revoke(conn: sqlite3.Connection, home: Optional[Any], connector_id: str) -> Dict[str, Any]:
-    spec = get_connector(connector_id)
+def revoke(
+    conn: sqlite3.Connection,
+    home: Optional[Any],
+    connector_id: str,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+) -> Dict[str, Any]:
+    """Best-effort provider revocation, then always delete the local token."""
+    try:
+        spec = get_connector(connector_id)
+    except KeyError:
+        raise ValidationError("unknown connector: {}".format(connector_id))
+    row = conn.execute(
+        "SELECT status FROM connectors WHERE id = ?", (connector_id,)
+    ).fetchone()
+    already = row is not None and row["status"] == "disconnected"
+    provider_revocation = "local-only"
     if spec.auth == "oauth2" and home is not None:
-        from .oauth import TokenStore, record_audit
+        from .oauth import TokenStore, get_oauth_config, record_audit, revoke_token
 
         store = TokenStore(conn, home)
-        token = store._load_quiet(connector_id)
-        store.delete(connector_id)
-        record_audit(conn, "revoke", connector_id, token)
-    conn.execute(
-        "UPDATE connectors SET status = 'disconnected', token_ref = NULL WHERE id = ?",
-        (connector_id,),
-    )
-    conn.commit()
-    obs.audit(conn, "connector.revoked", actor="user", target=connector_id)
-    return {"id": connector_id, "status": "disconnected"}
+        token = store.load(connector_id)
+        if token:
+            try:
+                config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
+                provider_revocation = revoke_token(spec.oauth_provider, token, config, opener)
+            except Exception:  # noqa: BLE001 - the user asked for the token gone
+                provider_revocation = "failed"
+            store.delete(connector_id)
+            record_audit(conn, "revoke", connector_id, token)
+    if not already:
+        conn.execute(
+            "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+            "error = NULL WHERE id = ?",
+            (connector_id,),
+        )
+        conn.commit()
+        obs.audit(conn, "connector.revoked", actor="user", target=connector_id,
+                  detail={"provider_revocation": provider_revocation})
+    return {"id": connector_id, "status": "disconnected",
+            "already_disconnected": already,
+            "provider_revocation": provider_revocation}
 
 
 def _action_metadata(spec: ConnectorSpec, action: str) -> Dict[str, Any]:

@@ -10,6 +10,7 @@ import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 from daythread import connectors, crypto, oauth
@@ -333,6 +334,176 @@ class OAuthAuditTest(unittest.TestCase):
         ])
         self.assertEqual(code, 1)
         self.assertIn("validation_error", err)
+
+
+def _http_error(url, status, body):
+    return urllib.error.HTTPError(
+        url, status, "provider error", {}, io.BytesIO(json.dumps(body).encode("utf-8"))
+    )
+
+
+class RevokedGrantEndpoint:
+    """A token endpoint that says the grant is gone."""
+
+    def __init__(self, code="invalid_grant"):
+        self.code = code
+        self.calls = 0
+
+    def __call__(self, request):
+        self.calls += 1
+        raise _http_error(request.full_url, 400, {"error": self.code})
+
+
+class TransientTokenEndpoint:
+    """A token endpoint that is down for every attempt."""
+
+    def __init__(self, status=503):
+        self.status = status
+        self.calls = 0
+
+    def __call__(self, request):
+        self.calls += 1
+        raise urllib.error.HTTPError(
+            request.full_url,
+            self.status,
+            "service unavailable",
+            {},
+            io.BytesIO(b"upstream down"),
+        )
+
+
+class CountingRevokeEndpoint:
+    """Count provider revocation requests; answer 204 with an empty body."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, request):
+        self.calls.append((request.get_method(), request.full_url))
+        return b""
+
+
+class OAuthRevocationTest(unittest.TestCase):
+    """#437: a retired grant disconnects; an outage does not; revoke is idempotent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db = self.home / "daythread.db"
+        self.conn = connect(self.db)
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _connect(self, connector_id, version, scope):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO connectors"
+            "(id, version, status, scopes, connected_at) "
+            "VALUES(?, ?, 'connected', '[]', '2026-01-01')",
+            (connector_id, version),
+        )
+        self.conn.commit()
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        oauth.TokenStore(self.conn, self.home).save(
+            connector_id,
+            {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "expires_at": past,
+                "scope": scope,
+            },
+        )
+
+    def test_invalid_grant_disconnects(self):
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        self._connect(
+            "google.calendar",
+            "1.0.0",
+            "https://www.googleapis.com/auth/calendar",
+        )
+        endpoint = RevokedGrantEndpoint()
+        spec = connectors.get_connector("google.calendar")
+        with self.assertRaises(oauth.GrantRevoked) as caught:
+            connectors._get_token(self.conn, spec, self.home, opener=endpoint)
+        self.assertEqual(caught.exception.reason, "invalid_grant")
+        self.assertEqual(caught.exception.connector_id, "google.calendar")
+        self.assertEqual(endpoint.calls, 1)
+        self.assertIsNone(
+            oauth.TokenStore(self.conn, self.home).load("google.calendar")
+        )
+        row = self.conn.execute(
+            "SELECT status, error FROM connectors WHERE id = 'google.calendar'"
+        ).fetchone()
+        self.assertEqual(row["status"], "disconnected")
+        self.assertIn("invalid_grant", row["error"])
+        audit = self.conn.execute(
+            "SELECT actor, detail FROM audit WHERE action = 'connector.disconnected'"
+        ).fetchone()
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit["actor"], "provider")
+        self.assertEqual(json.loads(audit["detail"])["reason"], "invalid_grant")
+
+    def test_transient_error_keeps_connector(self):
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        self._connect(
+            "google.calendar",
+            "1.0.0",
+            "https://www.googleapis.com/auth/calendar",
+        )
+        endpoint = TransientTokenEndpoint()
+        spec = connectors.get_connector("google.calendar")
+        with mock.patch("daythread.oauth._retry_delay", return_value=0):
+            with self.assertRaises(oauth.ProviderError) as caught:
+                connectors._get_token(self.conn, spec, self.home, opener=endpoint)
+        self.assertEqual(endpoint.calls, oauth.TOKEN_ATTEMPTS)
+        self.assertIn("after 3 attempt(s)", str(caught.exception))
+        self.assertIsNotNone(
+            oauth.TokenStore(self.conn, self.home).load("google.calendar")
+        )
+        row = self.conn.execute(
+            "SELECT status FROM connectors WHERE id = 'google.calendar'"
+        ).fetchone()
+        self.assertEqual(row["status"], "connected")
+
+    def test_revoke_is_idempotent(self):
+        set_setting(self.conn, "oauth.github.client_id", "gh-client")
+        self._connect(
+            "github.notifications", "1.0.0", "notifications"
+        )
+        endpoint = CountingRevokeEndpoint()
+        first = connectors.revoke(
+            self.conn, self.home, "github.notifications", opener=endpoint
+        )
+        second = connectors.revoke(
+            self.conn, self.home, "github.notifications", opener=endpoint
+        )
+        self.assertEqual(
+            [call for call in endpoint.calls if call[0] == "DELETE"],
+            [("DELETE", "https://api.github.com/applications/gh-client/token")],
+        )
+        self.assertFalse(first["already_disconnected"])
+        self.assertTrue(second["already_disconnected"])
+        self.assertIsNone(
+            oauth.TokenStore(self.conn, self.home).load("github.notifications")
+        )
+        count = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit WHERE action = 'connector.revoked'"
+        ).fetchone()["n"]
+        self.assertEqual(count, 1)
+
+        # A second CLI revoke is a no-op success with a stderr note.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = cli_main(["--home", str(self.home), "connector", "revoke",
+                         "github.notifications"])
+        self.assertEqual(code, 0)
+        self.assertIn("already disconnected", err.getvalue())
+
+    def test_unknown_connector_rejected(self):
+        with self.assertRaises(connectors.ValidationError):
+            connectors.revoke(self.conn, self.home, "nope")
 
 
 if __name__ == "__main__":

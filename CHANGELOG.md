@@ -31,6 +31,14 @@
   `last_error` when the adapter echoes its argv (#456). On `--preview` the
   persisted reason is only `adapter exited N`: adapter output is not stored, so
   no brief text reaches it whether the adapter echoes, quotes or serialises argv.
+- A provider `invalid_grant` / `unauthorized_client` now disconnects the
+  connector (#437): the token is deleted, the row is marked disconnected with
+  the provider code, an audit row names the provider, and the caller gets a
+  re-authorize error instead of a provider stack trace. Transient `5xx`/`429`/
+  timeout failures retry three times with backoff and never disconnect.
+  `dt connector revoke` is idempotent, calls the provider's revocation endpoint
+  when one exists, always deletes the local token, and a second revoke prints
+  `already disconnected` and exits 0.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when

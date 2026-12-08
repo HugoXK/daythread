@@ -3205,7 +3205,17 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         _connector_token(args, conn, home)
     elif args.connector_cmd == "revoke":
         result = connectors.revoke(conn, home, args.id)
-        _print_json(result) if args.as_json else print("revoked {}".format(result["id"]))
+        if args.as_json:
+            _print_json(result)
+        elif result["already_disconnected"]:
+            print("already disconnected {}".format(args.id), file=sys.stderr)
+        else:
+            if result["provider_revocation"] == "failed":
+                print(
+                    "warning: provider revocation failed; local token deleted",
+                    file=sys.stderr,
+                )
+            print("revoked {}".format(result["id"]))
     elif args.connector_cmd == "disconnect":
         result = connectors.disconnect(conn, args.id, home=home)
         _print_json(result) if args.as_json else print("disconnected {}".format(result["id"]))

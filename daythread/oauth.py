@@ -9,9 +9,11 @@ import html as html_module
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.request
 import webbrowser
@@ -136,6 +138,40 @@ def record_audit(
             connector_id,
             redact_secret_like(str(exc)),
         )
+
+GRANT_REVOKED_ERRORS = frozenset({"invalid_grant", "unauthorized_client"})
+TOKEN_ATTEMPTS = 3
+TOKEN_RETRY_BASE_SECONDS = 0.2
+
+# Providers with a token revocation endpoint; absent means local-only.
+PROVIDER_REVOCATION = {
+    "google": ("POST", "https://oauth2.googleapis.com/revoke", "form"),
+    "github": (
+        "DELETE",
+        "https://api.github.com/applications/{client_id}/token",
+        "json",
+    ),
+}
+
+
+class GrantRevoked(ValidationError):
+    """The provider retired the grant; retrying cannot help (unlike an outage)."""
+
+    def __init__(self, reason: str, connector_id: str = "") -> None:
+        self.reason = reason
+        self.connector_id = connector_id
+        if connector_id:
+            message = (
+                "connector {} was disconnected by the provider ({}); "
+                "re-authorize: dt connector auth {}".format(
+                    connector_id, reason, connector_id
+                )
+            )
+        else:
+            message = "the provider disconnected the grant ({}); re-authorize".format(
+                reason
+            )
+        super(GrantRevoked, self).__init__(message)
 
 
 @dataclass
@@ -510,37 +546,75 @@ def authorize(
     return token
 
 
+def _retry_delay(attempt: int) -> float:
+    """Bounded exponential backoff with jitter, in seconds."""
+    base = TOKEN_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+    return base + random.uniform(0, base / 2)
+
+
+def _grant_error(body: str) -> Optional[str]:
+    """The provider's grant-revoked error code in a token response body."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    code = payload.get("error") if isinstance(payload, dict) else None
+    return code if isinstance(code, str) and code in GRANT_REVOKED_ERRORS else None
+
+
 def _token_request(
     url: str,
     data: Dict[str, str],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
 ) -> Dict[str, Any]:
-    request = urllib.request.Request(
-        url,
-        data=urlencode(data).encode("utf-8"),
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        if opener is not None:
-            raw = opener(request)
-        else:
-            raw = net.fetch(request, timeout=30)
-        if hasattr(raw, "read"):
-            raw = raw.read()
-        payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:500]
-        raise ProviderError(
-            "OAuth token HTTP {}: {}".format(exc.code, redact_secret_like(detail))
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+    }
+    last_error = ""
+    for attempt in range(1, TOKEN_ATTEMPTS + 1):
+        request = urllib.request.Request(
+            url, data=urlencode(data).encode("utf-8"), headers=headers, method="POST"
         )
-    except Exception as exc:  # noqa: BLE001
-        raise ProviderError(
-            "OAuth token request failed: {}".format(redact_secret_like(str(exc)))
-        )
+        try:
+            if opener is not None:
+                raw = opener(request)
+            else:
+                raw = net.fetch(request, timeout=30)
+            if hasattr(raw, "read"):
+                raw = raw.read()
+            payload = json.loads(
+                raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            )
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+            reason = _grant_error(detail)
+            if reason:
+                # Transient retries cannot repair a grant the provider retired.
+                raise GrantRevoked(reason)
+            if exc.code >= 500 or exc.code == 429:
+                last_error = "OAuth token HTTP {}: {}".format(
+                    exc.code, redact_secret_like(detail[:200])
+                )
+            else:
+                raise ProviderError(
+                    "OAuth token HTTP {}: {}".format(
+                        exc.code, redact_secret_like(detail)
+                    )
+                )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = "OAuth token request failed: {}".format(
+                redact_secret_like(str(exc))
+            )
+        except Exception as exc:  # noqa: BLE001 - malformed body, not an outage
+            raise ProviderError(
+                "OAuth token request failed: {}".format(redact_secret_like(str(exc)))
+            )
+        if attempt < TOKEN_ATTEMPTS:
+            time.sleep(_retry_delay(attempt))
+            continue
+        raise ProviderError("{} after {} attempt(s)".format(last_error, attempt))
     if "access_token" not in payload:
         raise ProviderError("OAuth token response missing access_token")
     if "expires_in" in payload:
@@ -550,6 +624,44 @@ def _token_request(
         except (TypeError, ValueError):
             pass
     return payload
+
+
+def revoke_token(
+    provider: str,
+    token: Dict[str, Any],
+    config: OAuthConfig,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+) -> str:
+    """Ask the provider to invalidate the token; ``local-only`` when it cannot.
+
+    Returns ``"provider"`` after a successful call. The caller always deletes
+    the local token, so a missing endpoint or a failed call is not fatal.
+    """
+    endpoint = PROVIDER_REVOCATION.get(provider)
+    target = token.get("refresh_token") or token.get("access_token")
+    if endpoint is None or not target:
+        return "local-only"
+    method, url, style = endpoint
+    headers = {"Accept": "application/json"}
+    if style == "form":
+        body = urlencode({"token": target}).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    else:
+        url = url.format(client_id=config.client_id)
+        body = json.dumps({"access_token": token.get("access_token")}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        credentials = "{}:{}".format(config.client_id, config.client_secret or "")
+        headers["Authorization"] = "Basic " + base64.b64encode(
+            credentials.encode("utf-8")
+        ).decode("ascii")
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    if opener is not None:
+        raw = opener(request)
+    else:
+        raw = net.fetch(request, timeout=30)
+    if hasattr(raw, "read"):
+        raw.read()
+    return "provider"
 
 
 def _resolve_ref(conn, home: Path, ref: str) -> Optional[str]:
