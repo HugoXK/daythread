@@ -525,6 +525,67 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("plan-1@example.com", ids)
         self.assertEqual(len(items), connectors.MAILDIR_MAX_MESSAGES)
 
+    def test_unread_mail_older_than_the_newest_window_is_still_stored(self):
+        # 120 newer read messages in ``cur`` plus one older unread one in
+        # ``new``: slicing the window by timestamp alone drops the unread
+        # message, and no later pass would ever bring it back.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for index in range(120):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<read-{:03d}@example.com>".format(index))
+            (root / "cur" / "1700000000.R{:03d}.host:2,S".format(index)).write_text(
+                text, encoding="utf-8"
+            )
+        unread = MAILDIR_PLAIN_MESSAGE.replace(
+            "Mon, 07 Dec 2026 10:00:00 +0000", "Mon, 07 Dec 2026 08:00:00 +0000"
+        ).replace("<note-2@example.com>", "<unread-old@example.com>")
+        (root / "new" / "1600000000.U001.host").write_text(unread, encoding="utf-8")
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        connectors.sync(self.conn, "local.maildir")
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertIn("unread-old@example.com", ids)
+
+    def test_a_maildir_larger_than_the_window_drains_across_syncs(self):
+        # A fixed newest-first window re-reads the same page forever: the tail of
+        # the folder is never stored. Stored rows must leave the window so the
+        # next pass reaches them.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        total = 130
+        for index in range(total):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<bulk-{:03d}@example.com>".format(index))
+            (root / "new" / "{:010d}.B{:03d}.host".format(index, index)).write_text(
+                text, encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        first = connectors.sync(self.conn, "local.maildir")
+        second = connectors.sync(self.conn, "local.maildir")
+        self.assertEqual(first["inserted"], 100)
+        self.assertEqual(second["inserted"], total - 100)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], total)
+
     def test_local_maildir_refuses_a_root_swapped_for_a_symlink_after_connect(self):
         root = self._write_maildir(
             "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]

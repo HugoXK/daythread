@@ -1842,6 +1842,21 @@ def _sync_local_rss(
     return items
 
 
+class _MaildirListing(list):
+    """Sync result that says how many leading items are unread mail.
+
+    ``sync`` slices a listing to ``connector.max_items``. Maildir hands its
+    unread messages first and only then the newest read mail, so the slice keeps
+    unread mail ahead of read mail. A plain timestamp sort would let a newer read
+    message displace an older unread one out of the window, and no later pass
+    would bring it back.
+    """
+
+    def __init__(self, items: List[Dict[str, Any]], unread_ids) -> None:
+        super(_MaildirListing, self).__init__(items)
+        self.unread_ids = frozenset(unread_ids)
+
+
 #: Maildir sync bounds. One pass reads at most 200 newest messages out of a
 #: scanned window, and one message never exceeds 2 MiB; a larger or unreadable
 #: file is skipped rather than failing the whole folder.
@@ -2059,10 +2074,10 @@ def _sync_local_maildir(
         reverse=True,
     )
     selected = (unread + read)[:MAILDIR_MAX_MESSAGES]
-    selected.sort(
-        key=lambda item: (item["payload"]["ts"], item["external_id"]), reverse=True
-    )
-    return selected
+    # Unread first, newest first inside each group, and no timestamp re-sort:
+    # ``sync`` slices this list to ``connector.max_items``, and a plain date sort
+    # here would push older unread mail out of that slice for good.
+    return _MaildirListing(selected, (item["external_id"] for item in unread))
 
 
 ICS_HORIZON_DAYS = 90
@@ -3206,6 +3221,42 @@ def _record_sync_failure(
             pass
 
 
+def _drop_stored_maildir_rows(
+    conn: sqlite3.Connection,
+    connector_id: str,
+    listing: "_MaildirListing",
+) -> "_MaildirListing":
+    """Drop the maildir rows this connector already stores.
+
+    A Maildir pass is a fixed, newest-first window: read the same 200 messages
+    every time. Without this filter a folder holding more messages than
+    ``connector.max_items`` re-reads its first page forever, so everything below
+    that page — including unread mail — is never stored. Filtering the stored
+    rows hands the next pass the unseen ones, and the window advances until the
+    folder is drained.
+    """
+    ids = [item["external_id"] for item in listing]
+    if not ids:
+        return listing
+    unread_ids = getattr(listing, "unread_ids", frozenset())
+    stored: Set[str] = set()
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            """
+            SELECT external_id FROM connector_items
+            WHERE connector = ? AND kind = 'message' AND external_id IN ({})
+            """.format(marks),
+            [connector_id] + chunk,
+        ).fetchall()
+        stored.update(row["external_id"] for row in rows)
+    if not stored:
+        return listing
+    kept = [item for item in listing if item["external_id"] not in stored]
+    return _MaildirListing(kept, set(unread_ids) & {item["external_id"] for item in kept})
+
+
 def sync(
     conn: sqlite3.Connection,
     connector_id: str,
@@ -3252,6 +3303,8 @@ def sync(
         listing = _drop_stored_task_rows(
             conn, connector_id, listing, task_cursor, task_floor
         )
+    if connector_id == "local.maildir":
+        listing = _drop_stored_maildir_rows(conn, connector_id, listing)
     items = listing[:limit]
     # Tasks are listed newest-first, so ``items`` is the newest slice of the
     # window and ``oldest`` is the floor for the rows still waiting below it.
