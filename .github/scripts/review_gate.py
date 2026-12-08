@@ -835,6 +835,15 @@ def evaluate(
     labels = {
         str(label.get("name", "")) for label in (pull.get("labels") or [])
     }
+    if "state:hold" in labels:
+        # A hold outranks any verdict, and it must be visible: the required
+        # `review-gate` context goes red rather than the lane silently skipping
+        # the pull request. #414 merged with this label still applied because
+        # nothing in the merge path refused it.
+        return False, (
+            f"held: state:hold is applied at {head[:7]} — a hold refuses the "
+            "merge regardless of any PASS; lift the label to re-run the gate"
+        )
     security_note = ""
     if "risk:T3" in labels:
         # Fail-closed and tip-only: a T3 tip needs an accepted Security line

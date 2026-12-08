@@ -444,6 +444,60 @@ class ReviewGateTest(unittest.TestCase):
         self.assertEqual([post["name"] for post in posts], ["review-gate"])
         self.assertEqual(posts[0]["head_sha"], "a" * 40)
 
+    def test_state_hold_refuses_even_when_a_pass_exists(self):
+        # #414 merged with `state:hold` still applied and a PASS at the tip;
+        # the gate must refuse on the label, before it reads any verdict.
+        held = pull()
+        held["labels"] = [{"name": "state:hold"}, {"name": "review:approved"}]
+        fake = FakeApi(
+            issue_comments=[
+                {
+                    "user": {"login": "HugoXK-bot"},
+                    "body": "Verdict: PASS at " + HEAD,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ],
+            files=[{"filename": "daythread/runtime.py"}],
+        )
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(held, "HugoXK-bot", False)
+        self.assertFalse(ok)
+        self.assertIn("state:hold", detail)
+        self.assertIn("held", detail)
+
+    def test_no_hold_still_reads_the_verdict(self):
+        # Without the label the same fixture is a plain PASS, so the refusal
+        # comes from the hold and nothing else.
+        unheld = pull()
+        unheld["labels"] = [{"name": "needs-review"}]
+        fake = FakeApi(
+            issue_comments=[
+                {
+                    "user": {"login": "HugoXK-bot"},
+                    "body": "Verdict: PASS at " + HEAD,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ],
+            files=[{"filename": "daythread/runtime.py"}],
+        )
+        with patch.object(review_gate, "api", fake):
+            ok, detail = review_gate.evaluate(unheld, "HugoXK-bot", False)
+        self.assertTrue(ok)
+        self.assertIn("PASS", detail)
+
+    def test_review_gate_runs_when_the_hold_label_changes(self):
+        # The gate is a required check, so applying `state:hold` must re-run it
+        # immediately; otherwise a green result from before the hold would keep
+        # the merge button open until the next scheduled run.
+        workflow = (
+            Path(__file__).resolve().parents[1]
+            / ".github"
+            / "workflows"
+            / "review-gate.yml"
+        ).read_text()
+        self.assertIn("labeled", workflow)
+        self.assertIn("unlabeled", workflow)
+
     def test_inline_and_quoted_verdict_forms_are_already_non_parsing(self):
         old = "b" * 40
         self.assertIsNone(review_gate.parse_verdict("Earlier: Verdict: PASS at " + old))
