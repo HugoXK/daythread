@@ -484,8 +484,65 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(len(items), 2)
         self.assertFalse(any(item["external_id"] == "huge" for item in items))
         self.assertIn(
-            "1700000002.M3P3.host", [item["external_id"] for item in items]
+            "cur/1700000002.M3P3.host", [item["external_id"] for item in items]
         )
+
+    def test_local_maildir_survives_a_bogus_charset_and_a_huge_date(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_BAD_CHARSET_MESSAGE),
+                ("cur", "1700000001.M2P2.host:2,S", MAILDIR_HUGE_DATE_MESSAGE),
+                ("cur", "1700000002.M3P3.host:2,S", MAILDIR_MESSAGE),
+            ],
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        result = connectors.sync(self.conn, "local.maildir")
+        # One odd charset and one unrepresentable Date must not abort the folder.
+        self.assertEqual(result["inserted"], 3)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        bodies = {item["external_id"]: item["payload"] for item in listed["result"]["items"]}
+        self.assertIn("still readable", bodies["bad-charset@example.com"]["body"])
+
+    def test_local_maildir_reads_new_before_cur_so_unread_mail_is_not_starved(self):
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for index in range(connectors.MAILDIR_MAX_SCANNED + 5):
+            (root / "cur" / "{:010d}.M{}P1.host:2,S".format(index, index)).write_text(
+                MAILDIR_PLAIN_MESSAGE, encoding="utf-8"
+            )
+        (root / "new" / "9999999999.MZP1.host").write_text(
+            MAILDIR_MESSAGE, encoding="utf-8"
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        ids = {item["external_id"] for item in items}
+        self.assertIn("plan-1@example.com", ids)
+        self.assertEqual(len(items), connectors.MAILDIR_MAX_MESSAGES)
+
+    def test_local_maildir_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        outside = Path(self.tmp.name) / "outside"
+        (outside / "cur").mkdir(parents=True)
+        (outside / "new").mkdir()
+        (outside / "cur" / "leak").write_text(MAILDIR_PLAIN_MESSAGE, encoding="utf-8")
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.maildir")
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], 0)
 
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
@@ -1242,6 +1299,23 @@ Date: Mon, 07 Dec 2026 10:00:00 +0000
 Message-ID: <note-2@example.com>
 
 Just one line.
+"""
+
+MAILDIR_BAD_CHARSET_MESSAGE = """From: Odd <odd@example.com>
+Subject: Bogus charset
+Date: Mon, 07 Dec 2026 09:00:00 +0000
+Message-ID: <bad-charset@example.com>
+Content-Type: text/plain; charset=x-no-such-charset
+
+still readable
+"""
+
+MAILDIR_HUGE_DATE_MESSAGE = """From: Time <time@example.com>
+Subject: Huge date
+Date: Mon, 07 Dec 999999999999 09:30:00 +0000
+Message-ID: <huge-date@example.com>
+
+body
 """
 
 MAILDIR_NO_ID_MESSAGE = """From: Cy <cy@example.com>

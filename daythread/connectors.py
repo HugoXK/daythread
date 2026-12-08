@@ -1865,12 +1865,19 @@ def _maildir_files(root: Path) -> List[Path]:
     """
     found: List[Tuple[float, Path]] = []
     scanned = 0
-    for name in ("cur", "new"):
+    # ``new/`` holds unread mail and is small by construction; scan it before
+    # ``cur/`` so a large read folder cannot consume the budget and starve the
+    # messages this connector exists to surface. Within a folder, Maildir names
+    # begin with a delivery timestamp, so a reverse-name order keeps the newest
+    # files before the budget runs out.
+    for name in ("new", "cur"):
         folder = root / name
         if not _maildir_subdir(folder):
             continue
         try:
-            entries = sorted(folder.iterdir(), key=lambda entry: entry.name)
+            entries = sorted(
+                folder.iterdir(), key=lambda entry: entry.name, reverse=True
+            )
         except OSError:
             continue
         for entry in entries:
@@ -1905,7 +1912,12 @@ def _maildir_body(message: Any) -> str:
         if payload is None:
             continue
         charset = part.get_content_charset() or "utf-8"
-        text = payload.decode(charset, errors="replace")
+        try:
+            text = payload.decode(charset, errors="replace")
+        except LookupError:
+            # A bogus charset label is common in bulk mail; replace undecodable
+            # bytes rather than aborting the whole folder.
+            text = payload.decode("utf-8", errors="replace")
         return re.sub(r"\s+", " ", text).strip()[:MAILDIR_BODY_CHARS]
     return ""
 
@@ -1939,17 +1951,31 @@ def _maildir_time(message: Any, path: Path) -> str:
     if value:
         try:
             parsed = parsedate_to_datetime(str(value))
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError, OverflowError):
             parsed = None
         if parsed is not None:
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+            try:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return (
+                    parsed.astimezone(timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                )
+            except (OverflowError, OSError, ValueError):
+                pass
     try:
         mtime = os.lstat(str(path)).st_mtime
     except OSError:
         mtime = 0.0
-    return datetime.fromtimestamp(mtime, tz=timezone.utc).replace(microsecond=0).isoformat()
+    try:
+        return (
+            datetime.fromtimestamp(mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    except (OverflowError, OSError, ValueError):
+        return datetime(1970, 1, 1, tzinfo=timezone.utc).isoformat()
 
 
 def _action_local_maildir_list_messages(conn, home, token, args, opener=None):
@@ -1971,43 +1997,68 @@ def _sync_local_maildir(
             "and run dt connector connect local.maildir"
         )
     root = Path(raw_path)
-    if not root.is_dir():
-        raise ProviderError("maildir {} is not a directory".format(root))
-    items: List[Dict[str, Any]] = []
+    # ``is_dir()`` follows a symlink, so re-run the connect-time shape check at
+    # sync time: replacing the configured folder with a link after connect must
+    # not index mail from outside the configured path.
+    _require_local_maildir(root, "local.maildir")
+    built: List[Tuple[bool, Dict[str, Any]]] = []
     for path in _maildir_files(root):
         try:
+            # One unreadable, unparsable, or otherwise broken message is skipped;
+            # the rest of the folder still syncs, matching #87's per-item policy.
             data = _read_local_feed(
                 path, noun="maildir message", limit=MAILDIR_MAX_MESSAGE_BYTES
             )
-            message = BytesParser(policy=policy.default).parsebytes(data)
-        except (ProviderError, OSError, ValueError):
-            # One unreadable or unparsable message is skipped; the rest of the
-            # folder still syncs, matching #87's per-item failure policy.
-            continue
-        message_id = str(message.get("Message-ID") or "").strip().strip("<>")
-        subject = re.sub(r"\s+", " ", str(message.get("Subject") or "")).strip()
-        body = _maildir_body(message)
-        payload: Dict[str, Any] = {
-            "sender": re.sub(r"\s+", " ", str(message.get("From") or "")).strip()[:320],
-            "subject": subject[:200] or "(no subject)",
-            "snippet": body[:280],
-            "body": body,
-            "ts": _maildir_time(message, path),
-        }
-        attachments = _maildir_attachments(message)
-        if attachments:
-            payload["attachments"] = attachments
-        items.append(
-            {
-                "kind": "message",
-                "external_id": message_id or path.name,
-                "payload": payload,
+            # ``compat32`` keeps headers as raw strings: the modern policy parses
+            # a Date header eagerly and an out-of-range year would raise before
+            # ``_maildir_time`` can fall back to the file mtime.
+            message = BytesParser(policy=policy.compat32).parsebytes(data)
+            message_id = str(message.get("Message-ID") or "").strip().strip("<>")
+            subject = re.sub(r"\s+", " ", str(message.get("Subject") or "")).strip()
+            body = _maildir_body(message)
+            payload: Dict[str, Any] = {
+                "sender": re.sub(
+                    r"\s+", " ", str(message.get("From") or "")
+                ).strip()[:320],
+                "subject": subject[:200] or "(no subject)",
+                "snippet": body[:280],
+                "body": body,
+                "ts": _maildir_time(message, path),
             }
-        )
-    items.sort(
+            attachments = _maildir_attachments(message)
+            if attachments:
+                payload["attachments"] = attachments
+            built.append(
+                (
+                    path.parent.name == "new",
+                    {
+                        "kind": "message",
+                        "external_id": message_id
+                        or "{}/{}".format(path.parent.name, path.name),
+                        "payload": payload,
+                    },
+                )
+            )
+        except Exception:  # noqa: BLE001 - one bad message must not fail the folder
+            continue
+    # Unread mail is the reason this connector exists: keep it in the window
+    # even when older ``cur/`` mail carries a newer Date header, then fill the
+    # remaining slots with the newest read mail.
+    unread = sorted(
+        (item for is_new, item in built if is_new),
+        key=lambda item: (item["payload"]["ts"], item["external_id"]),
+        reverse=True,
+    )
+    read = sorted(
+        (item for is_new, item in built if not is_new),
+        key=lambda item: (item["payload"]["ts"], item["external_id"]),
+        reverse=True,
+    )
+    selected = (unread + read)[:MAILDIR_MAX_MESSAGES]
+    selected.sort(
         key=lambda item: (item["payload"]["ts"], item["external_id"]), reverse=True
     )
-    return items[:MAILDIR_MAX_MESSAGES]
+    return selected
 
 
 REGISTRY: Dict[str, ConnectorSpec] = {
@@ -2346,6 +2397,7 @@ def manifest(connector_id: str) -> Dict[str, Any]:
         "actions": spec.actions,
         "description": spec.description,
         "oauth_provider": spec.oauth_provider,
+        "local_path": spec.local_path,
     }
 
 
