@@ -21,7 +21,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -134,6 +136,9 @@ class ConnectorSpec:
     # before and drops the local row when the provider no longer lists it.
     # The default keeps feed-like connectors append-only.
     reconcile: bool = False
+    # A local connector points at one file by default; a Maildir points at a
+    # directory. ``connect`` validates the shape before seeding the path.
+    local_path: str = "file"
 
 
 def _det_id(seed: str) -> str:
@@ -1560,6 +1565,39 @@ def _require_local_feed_file(path: Path, connector_id: str) -> None:
         )
 
 
+def _require_local_maildir(path: Path, connector_id: str) -> None:
+    """Refuse at connect time a Maildir that is not a real directory.
+
+    The check is on the path itself, then on ``cur``/``new``: a symlinked root
+    is refused even if it resolves to a Maildir, and a symlinked subfolder is
+    ignored by the reader.
+    """
+    try:
+        info = os.lstat(str(path))
+    except OSError as exc:
+        raise ValidationError(
+            "{} is not a readable directory ({}): dt config set "
+            "connector.{}.path /absolute/maildir".format(
+                path, exc.strerror or exc, connector_id
+            )
+        )
+    if stat.S_ISLNK(info.st_mode):
+        raise ValidationError(
+            "{} is a symlink; point at the real directory: dt config set "
+            "connector.{}.path /absolute/maildir".format(path, connector_id)
+        )
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValidationError(
+            "{} is not a directory: dt config set connector.{}.path "
+            "/absolute/maildir".format(path, connector_id)
+        )
+    if not any(_maildir_subdir(path / name) for name in ("cur", "new")):
+        raise ValidationError(
+            "{} is not a Maildir (no cur/ or new/ directory): dt config set "
+            "connector.{}.path /absolute/maildir".format(path, connector_id)
+        )
+
+
 def _feed_text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
@@ -1694,32 +1732,35 @@ def _refuse_dtd_with_expat(data: bytes, path: Path) -> None:
         pass
 
 
-def _read_local_feed(path: Path) -> bytes:
+def _read_local_feed(
+    path: Path, noun: str = "local feed", limit: Optional[int] = None
+) -> bytes:
     """Read a regular file under a byte cap without following a symlink.
 
     ``Path.read_bytes`` reads the whole file before the caller can check its
     size, so a special file is opened non-blocking and refused unless regular.
+    ``noun`` only shapes the refusal text for the caller's file kind.
     """
+    if limit is None:
+        limit = LOCAL_FEED_MAX_BYTES
     flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
         handle = os.open(str(path), flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ProviderError(
-                "local feed {} is a symlink; point at the real file".format(path)
+                "{} {} is a symlink; point at the real file".format(noun, path)
             )
         raise ProviderError(
-            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+            "{} {} cannot be read: {}".format(noun, path, exc.strerror or exc)
         )
     try:
         info = os.fstat(handle)
         if not stat.S_ISREG(info.st_mode):
-            raise ProviderError("local feed {} is not a regular file".format(path))
-        if info.st_size > LOCAL_FEED_MAX_BYTES:
+            raise ProviderError("{} {} is not a regular file".format(noun, path))
+        if info.st_size > limit:
             raise ProviderError(
-                "local feed {} is larger than the {} byte limit".format(
-                    path, LOCAL_FEED_MAX_BYTES
-                )
+                "{} {} is larger than the {} byte limit".format(noun, path, limit)
             )
         chunks = []
         total = 0
@@ -1728,17 +1769,15 @@ def _read_local_feed(path: Path) -> bytes:
             if not chunk:
                 break
             total += len(chunk)
-            if total > LOCAL_FEED_MAX_BYTES:
+            if total > limit:
                 raise ProviderError(
-                    "local feed {} is larger than the {} byte limit".format(
-                        path, LOCAL_FEED_MAX_BYTES
-                    )
+                    "{} {} is larger than the {} byte limit".format(noun, path, limit)
                 )
             chunks.append(chunk)
         return b"".join(chunks)
     except OSError as exc:
         raise ProviderError(
-            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+            "{} {} cannot be read: {}".format(noun, path, exc.strerror or exc)
         )
     finally:
         try:
@@ -1799,6 +1838,178 @@ def _sync_local_rss(
     return items
 
 
+#: Maildir sync bounds. One pass reads at most 200 newest messages out of a
+#: scanned window, and one message never exceeds 2 MiB; a larger or unreadable
+#: file is skipped rather than failing the whole folder.
+MAILDIR_MAX_MESSAGES = 200
+MAILDIR_MAX_SCANNED = 2000
+MAILDIR_MAX_MESSAGE_BYTES = 2 * 1024 * 1024
+MAILDIR_BODY_CHARS = 2000
+
+
+def _maildir_subdir(folder: Path) -> bool:
+    """True for a real ``cur``/``new`` directory, false for a symlink or file."""
+    try:
+        info = os.lstat(str(folder))
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _maildir_files(root: Path) -> List[Path]:
+    """Regular message files under ``cur`` and ``new``, newest first.
+
+    A symlinked message or a special file is skipped: the reader opens with
+    ``O_NOFOLLOW``, so it could never be read anyway, and skipping it keeps a
+    planted link from failing (or silencing) the rest of the folder.
+    """
+    found: List[Tuple[float, Path]] = []
+    scanned = 0
+    for name in ("cur", "new"):
+        folder = root / name
+        if not _maildir_subdir(folder):
+            continue
+        try:
+            entries = sorted(folder.iterdir(), key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if scanned >= MAILDIR_MAX_SCANNED:
+                break
+            scanned += 1
+            try:
+                info = os.lstat(str(entry))
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            found.append((info.st_mtime, entry))
+        if scanned >= MAILDIR_MAX_SCANNED:
+            break
+    found.sort(key=lambda pair: (-pair[0], pair[1].name))
+    return [path for _, path in found]
+
+
+def _maildir_body(message: Any) -> str:
+    """The first inline text/plain part, whitespace-collapsed and capped."""
+    parts = list(message.walk()) if message.is_multipart() else [message]
+    for part in parts:
+        if part.get_content_type() != "text/plain":
+            continue
+        if "attachment" in str(part.get("Content-Disposition") or "").lower():
+            continue
+        try:
+            payload = part.get_payload(decode=True)
+        except Exception:  # noqa: BLE001 - a bad transfer encoding is one bad part
+            continue
+        if payload is None:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        text = payload.decode(charset, errors="replace")
+        return re.sub(r"\s+", " ", text).strip()[:MAILDIR_BODY_CHARS]
+    return ""
+
+
+def _maildir_attachments(message: Any) -> List[Dict[str, Any]]:
+    """Attachment metadata only; the bytes are counted, never stored."""
+    if not message.is_multipart():
+        return []
+    result: List[Dict[str, Any]] = []
+    for part in message.walk():
+        filename = part.get_filename()
+        if not filename:
+            continue
+        try:
+            size = len(part.get_payload(decode=True) or b"")
+        except Exception:  # noqa: BLE001 - metadata survives a bad payload
+            size = 0
+        result.append(
+            {
+                "filename": str(filename)[:200],
+                "content_type": part.get_content_type(),
+                "bytes": size,
+            }
+        )
+    return result
+
+
+def _maildir_time(message: Any, path: Path) -> str:
+    """The Date header in UTC, falling back to the file mtime."""
+    value = message.get("Date")
+    if value:
+        try:
+            parsed = parsedate_to_datetime(str(value))
+        except (TypeError, ValueError, IndexError):
+            parsed = None
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    try:
+        mtime = os.lstat(str(path)).st_mtime
+    except OSError:
+        mtime = 0.0
+    return datetime.fromtimestamp(mtime, tz=timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _action_local_maildir_list_messages(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.maildir", kind="message")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_maildir(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a Maildir folder without a socket, a send, or an attachment body."""
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.maildir has no configured path; set connector.local.maildir.path "
+            "and run dt connector connect local.maildir"
+        )
+    root = Path(raw_path)
+    if not root.is_dir():
+        raise ProviderError("maildir {} is not a directory".format(root))
+    items: List[Dict[str, Any]] = []
+    for path in _maildir_files(root):
+        try:
+            data = _read_local_feed(
+                path, noun="maildir message", limit=MAILDIR_MAX_MESSAGE_BYTES
+            )
+            message = BytesParser(policy=policy.default).parsebytes(data)
+        except (ProviderError, OSError, ValueError):
+            # One unreadable or unparsable message is skipped; the rest of the
+            # folder still syncs, matching #87's per-item failure policy.
+            continue
+        message_id = str(message.get("Message-ID") or "").strip().strip("<>")
+        subject = re.sub(r"\s+", " ", str(message.get("Subject") or "")).strip()
+        body = _maildir_body(message)
+        payload: Dict[str, Any] = {
+            "sender": re.sub(r"\s+", " ", str(message.get("From") or "")).strip()[:320],
+            "subject": subject[:200] or "(no subject)",
+            "snippet": body[:280],
+            "body": body,
+            "ts": _maildir_time(message, path),
+        }
+        attachments = _maildir_attachments(message)
+        if attachments:
+            payload["attachments"] = attachments
+        items.append(
+            {
+                "kind": "message",
+                "external_id": message_id or path.name,
+                "payload": payload,
+            }
+        )
+    items.sort(
+        key=lambda item: (item["payload"]["ts"], item["external_id"]), reverse=True
+    )
+    return items[:MAILDIR_MAX_MESSAGES]
+
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -1834,6 +2045,20 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         sync=_sync_local_rss,
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
         action_handlers={"list_entries": _action_local_rss_list_entries},
+    ),
+    "local.maildir": ConnectorSpec(
+        id="local.maildir",
+        name="Local Maildir",
+        version="1.0.0",
+        auth="local",
+        scopes=["mail.read"],
+        actions=[{"name": "list_messages", "risk": "read"}],
+        sync=_sync_local_maildir,
+        description="Read messages from a local Maildir; no network, no sending.",
+        local_path="directory",
+        action_handlers={
+            "list_messages": _action_local_maildir_list_messages,
+        },
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",
@@ -2161,7 +2386,10 @@ def connect(
         )
     if spec.auth == "local":
         path = _local_connector_path(conn, connector_id)
-        _require_local_feed_file(path, connector_id)
+        if spec.local_path == "directory":
+            _require_local_maildir(path, connector_id)
+        else:
+            _require_local_feed_file(path, connector_id)
         # The sync callable cannot read settings, so seed the path into state.
         local_state = get_state(conn, connector_id)
         local_state["path"] = str(path)

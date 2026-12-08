@@ -186,6 +186,14 @@ class ConnectorTest(unittest.TestCase):
         path.write_bytes(data)
         return path
 
+    def _write_maildir(self, name, messages):
+        root = Path(self.tmp.name) / name
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for box, filename, text in messages:
+            (root / box / filename).write_text(text, encoding="utf-8")
+        return root
+
     def test_local_rss_manifest_is_read_only(self):
         spec = connectors.get_connector("local.rss")
         self.assertEqual(spec.auth, "local")
@@ -380,6 +388,104 @@ class ConnectorTest(unittest.TestCase):
         connectors.sync(self.conn, "local.rss")
         result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
         self.assertEqual(result["result"]["count"], 1)
+
+    def test_local_maildir_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.maildir")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual(spec.local_path, "directory")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_messages"})
+
+    def test_local_maildir_maps_headers_body_and_attachment_metadata(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE),
+                ("new", "1700000001.M2P2.host", MAILDIR_PLAIN_MESSAGE),
+            ],
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        events = {item["external_id"]: item["payload"] for item in items}
+        plan = events["plan-1@example.com"]
+        self.assertEqual(plan["sender"], "Ada <ada@example.com>")
+        self.assertEqual(plan["subject"], "Quarterly plan")
+        self.assertEqual(plan["body"], "Let us review the plan.")
+        self.assertEqual(plan["ts"], "2026-12-07T09:30:00+00:00")
+        self.assertEqual(
+            plan["attachments"],
+            [{"filename": "plan.pdf", "content_type": "application/pdf", "bytes": 5}],
+        )
+        plain = events["note-2@example.com"]
+        self.assertEqual(plain["subject"], "A note")
+        self.assertNotIn("attachments", plain)
+
+    def test_local_maildir_connect_seeds_the_path_and_sync_is_idempotent(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.maildir")["path"], str(root)
+        )
+        first = connectors.sync(self.conn, "local.maildir")
+        second = connectors.sync(self.conn, "local.maildir")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_maildir_connect_refuses_a_non_maildir_path(self):
+        regular = self._write_feed("not-a-maildir", "hello")
+        set_setting(self.conn, "connector.local.maildir.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("not a directory", str(caught.exception))
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        set_setting(self.conn, "connector.local.maildir.path", str(empty))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("not a Maildir", str(caught.exception))
+
+    def test_local_maildir_refuses_a_symlinked_root_and_skips_a_linked_message(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.maildir.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("symlink", str(caught.exception))
+
+        inside = root / "cur" / "linked-message"
+        inside.symlink_to(root / "cur" / "1700000000.M1P1.host:2,S")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        self.assertEqual(len(items), 1)
+
+    def test_local_maildir_skips_one_bad_message_and_falls_back_to_the_filename(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE),
+                ("cur", "1700000002.M3P3.host", MAILDIR_NO_ID_MESSAGE),
+            ],
+        )
+        (root / "cur" / "huge").write_bytes(
+            b"From: x\n\n" + b"x" * (connectors.MAILDIR_MAX_MESSAGE_BYTES + 1)
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        self.assertEqual(len(items), 2)
+        self.assertFalse(any(item["external_id"] == "huge" for item in items))
+        self.assertIn(
+            "1700000002.M3P3.host", [item["external_id"] for item in items]
+        )
 
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
@@ -1107,3 +1213,40 @@ class GovernorWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MAILDIR_MESSAGE = """From: Ada <ada@example.com>
+To: me@example.com
+Subject: Quarterly plan
+Date: Mon, 07 Dec 2026 09:30:00 +0000
+Message-ID: <plan-1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b1"
+
+--b1
+Content-Type: text/plain; charset=utf-8
+
+Let us review the plan.
+--b1
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="plan.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0=
+--b1--
+"""
+
+MAILDIR_PLAIN_MESSAGE = """From: Bo <bo@example.com>
+Subject: A note
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <note-2@example.com>
+
+Just one line.
+"""
+
+MAILDIR_NO_ID_MESSAGE = """From: Cy <cy@example.com>
+Subject: No id
+Date: Mon, 07 Dec 2026 11:00:00 +0000
+
+Fallback identifier.
+"""
