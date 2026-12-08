@@ -44,6 +44,7 @@ from . import (
 from .db import canonical, connect, get_setting, json_load, row_to_dict, utc_now
 from .determinism import Clock, IdSource, uninjected_sources
 from .errors import (
+    ApprovalScopeError,
     ApprovalStaleError,
     BudgetChargeFailedError,
     BudgetExceededError,
@@ -1702,16 +1703,70 @@ def pending_runs(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     return runs
 
 
+def _derive_standing(
+    run: Dict[str, Any], expires_in: Optional[str] = None
+) -> Dict[str, Any]:
+    """The consent a ``--scope standing`` decision should write for this run.
+
+    The step's own (connector, action, resource) is the only target the gate
+    already knows how to match, so it is what the grant names instead of a
+    free-form pattern a caller could widen by hand.
+    """
+    steps = (run.get("plan") or {}).get("steps") or []
+    if not steps:
+        raise ValidationError(
+            "scope standing needs a --standing grant: the run has no step to derive one from"
+        )
+    derived = consent.extract(steps[0])
+    action = str(derived.get("action") or run.get("tool") or "")
+    resource = str(derived.get("resource") or "")
+    if not resource:
+        raise ValidationError(
+            "scope standing needs a --standing grant: {} carries no resource to bind".format(
+                action or "the step"
+            )
+        )
+    grant: Dict[str, Any] = {
+        "action": action,
+        "resource": resource,
+        "connector": derived.get("connector") or "local",
+    }
+    if expires_in is not None:
+        grant["expires_in"] = expires_in
+    return grant
+
+
 def approve(
     conn: sqlite3.Connection,
     home: Path,
     run_id: str,
     approver: str = "user",
     standing: Optional[Dict[str, Any]] = None,
+    *,
+    scope: Optional[str] = None,
+    expires_in: Optional[str] = None,
+    session_id: Optional[str] = None,
+    note: Optional[str] = None,
+    clock: Optional[Clock] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] != "pending_approval":
         raise ValueError("run {} is {}, not pending_approval".format(run_id, run["state"]))
+    chosen = (
+        scope
+        or (approvals.STANDING if standing is not None else approvals.DEFAULT_SCOPE)
+    )
+    chosen = str(chosen).strip().lower()
+    if chosen not in approvals.SCOPES:
+        raise ValidationError(
+            "unknown approval scope {!r}; use once, session, or standing".format(scope)
+        )
+    if chosen == approvals.SESSION and not str(session_id or "").strip():
+        raise ValidationError(
+            "scope session needs a session id; pass --session (or session in the API body)"
+        )
+    if chosen == approvals.STANDING and standing is None:
+        standing = _derive_standing(run, expires_in=expires_in)
     # Re-run the gate before approving: a target that was unknown when the run
     # was proposed may have been deny-listed since, and a DLP mode may have
     # tightened. A hard deny is never approvable, so it wins over the approval.
@@ -1754,10 +1809,12 @@ def approve(
                     binding["id"], run_id
                 )
             )
-    elif binding["status"] == approvals.STALE:
-        # The earlier refusal already told the approver this diff was replaced.
-        # Approving again is a decision on what `dt show` prints now, so bind a
-        # fresh record to that plan instead of reusing the stale hash.
+    elif binding["status"] in (approvals.STALE, approvals.EXPIRED):
+        # The earlier refusal already told the approver this decision was
+        # replaced (stale) or had run out (expired). Approving again is a
+        # decision on what `dt show` prints now, so bind a fresh PENDING record
+        # to that plan instead of reusing a hash/scope the approver never saw
+        # (#443: an expired row would otherwise be silently left untouched).
         plan_text = approvals.plan_text(conn, run_id)
         if plan_text is None:
             raise ValueError("run {} has no plan to bind".format(run_id))
@@ -1770,11 +1827,25 @@ def approve(
             taint=run_taint,
         )
         conn.commit()
+    # #359: the window starts at the decision, not at the request: an approval
+    # that sat unread for a day should not expire while the approver is looking
+    # at it, and an approval that was never decided never expires at all.
+    decided_at = clock.now() if clock is not None else utc_now()
+    decided_moment = datetime.fromisoformat(str(decided_at).replace("Z", "+00:00"))
+    expires_at = approvals.expiry_for(
+        run["risk"], now=decided_moment, expires_in=expires_in
+    )
     approval_detail: Dict[str, Any] = {
         "approver": approver,
         "approval_id": binding["id"],
         "diff_hash": binding["diff_hash"],
+        "scope": chosen,
+        "expires_at": expires_at,
     }
+    if chosen == approvals.SESSION:
+        approval_detail["session_id"] = session_id
+    if note:
+        approval_detail["note"] = note
     try:
         if standing is not None:
             # The grant, the state change, and the bound decision are written
@@ -1806,7 +1877,25 @@ def approve(
         # The decision is persisted in the same transaction as the state flip:
         # a crash between them would leave `approved` with a pending binding
         # and let execute_run() run a plan nobody bound (#354).
-        approvals.mark_approved(conn, binding["id"], approver)
+        updated = approvals.mark_approved(
+            conn,
+            binding["id"],
+            approver,
+            decided_at,
+            scope=chosen,
+            session_id=session_id if chosen == approvals.SESSION else None,
+            expires_at=expires_at,
+            note=note,
+        )
+        if updated != 1:
+            # The row stopped being pending between the read above and this
+            # write (another decision, or a concurrent expiry). Roll the state
+            # flip back instead of leaving `approved` with an unrecorded
+            # decision (#443).
+            raise ApprovalStaleError(
+                "approval {} for run {} was no longer pending; the decision "
+                "was not recorded".format(binding["id"], run_id)
+            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -1816,7 +1905,7 @@ def approve(
     append_step(conn, run_id, "approval", approval_detail)
     obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"], **approval_detail}, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.approved")
-    execute_run(conn, home, run_id)
+    execute_run(conn, home, run_id, session_id=session_id)
     return get_run(conn, run_id)
 
 
@@ -1870,12 +1959,43 @@ def _freeze_denial(conn: sqlite3.Connection, step: Dict[str, Any]) -> Optional[s
         return "controls unreadable: {}".format(exc)
 
 
+def _scope_refusal(
+    binding: Dict[str, Any], session_id: Optional[str]
+) -> Optional[tuple]:
+    """Why this approval may not run here, or ``None`` when it may.
+
+    ``once`` is spent by a completed run; ``session`` is presented with the
+    session it was bound to.  A row written before #359 has no scope and reads
+    as ``once`` with nothing consumed, which is what it did before the split.
+    """
+    scope = str(binding.get("scope") or approvals.DEFAULT_SCOPE)
+    if scope == approvals.ONCE and approvals.is_consumed(binding):
+        return (
+            "consumed",
+            "approval {} was already consumed by a completed run".format(
+                binding["id"]
+            ),
+        )
+    if scope == approvals.SESSION:
+        bound = str(binding.get("session_id") or "")
+        presented = str(session_id or "")
+        if not presented or presented != bound:
+            return (
+                "session_mismatch",
+                "approval {} is bound to session {!r}; this execution presents {!r}".format(
+                    binding["id"], bound, presented
+                ),
+            )
+    return None
+
+
 def execute_run(
     conn: sqlite3.Connection,
     home: Path,
     run_id: str,
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     clock: Optional[Clock] = None,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     # #284: step timing reads this clock instead of the wall clock directly, so
     # an injected clock makes the recorded step timestamps reproducible.
@@ -1891,13 +2011,19 @@ def execute_run(
     if fencing_token is None:
         raise ValueError("run {} is locked by another executor".format(run_id))
     binding = approvals.latest(conn, run_id)
+    # The one named exception to the fail-closed rule below: ``None`` means the
+    # run carries no approval decision at all — either the gate auto-approved it
+    # in ``propose_plan`` (no approval was requested) or it was proposed by a
+    # pre-v29 build under the old boolean model. Both were approved without a
+    # binding, so there is no decision to check. Pinned by
+    # test_a_run_with_no_approval_record_still_executes_as_pre_v29.
     if binding is not None and binding["status"] in (
         approvals.APPROVED,
         approvals.STALE,
     ):
         current = approvals.current_diff_hash(conn, run_id)
         intact = approvals.diff_hash(binding["diff_json"]) == binding["diff_hash"]
-        expired = approvals.is_expired(binding)
+        expired = approvals.is_expired(binding, clock.now())
         if (
             binding["status"] == approvals.STALE
             or not intact
@@ -1937,6 +2063,60 @@ def execute_run(
                     run_id, binding["diff_hash"], current, reason
                 )
             )
+    # #359: the scope says how often the decision may be used. A consumed
+    # ``once`` approval and a session-bound one presented from a different
+    # session are refused before any step runs; the lease is released so the
+    # run can still be executed the right way instead of looking locked.
+    if binding is not None and binding["status"] == approvals.APPROVED:
+        refusal = _scope_refusal(binding, session_id)
+        if refusal is not None:
+            reason, message = refusal
+            conn.execute(
+                "UPDATE runs SET lease_owner = NULL, lease_until = NULL, updated_at = ?"
+                " WHERE id = ? AND fencing_token = ?",
+                (utc_now(), run_id, fencing_token),
+            )
+            conn.commit()
+            append_step(
+                conn,
+                run_id,
+                "approval.scope_refused",
+                {
+                    "approval_id": binding["id"],
+                    "scope": str(binding.get("scope") or approvals.DEFAULT_SCOPE),
+                    "reason": reason,
+                },
+                fencing_token=fencing_token,
+            )
+            raise ApprovalScopeError(
+                "run {} refused: {}; approve it again for the use you intend".format(
+                    run_id, message
+                )
+            )
+    if binding is not None and binding["status"] != approvals.APPROVED:
+        # #443: any binding that is not an approved decision authorises
+        # nothing. Stale and just-expired rows were refused above with their
+        # own ledger step; this is the last guard that also catches a row left
+        # expired by an earlier `dt resume` and `pending`/`rejected` replays.
+        status = str(binding["status"])
+        conn.execute(
+            "UPDATE runs SET state = 'pending_approval', lease_owner = NULL,"
+            " lease_until = NULL, updated_at = ?"
+            " WHERE id = ? AND fencing_token = ?",
+            (utc_now(), run_id, fencing_token),
+        )
+        conn.commit()
+        append_step(
+            conn,
+            run_id,
+            "approval.refused",
+            {"approval_id": binding["id"], "status": status},
+            fencing_token=fencing_token,
+        )
+        raise ApprovalStaleError(
+            "run {} has approval {} in status {!r}; only an approved decision "
+            "may execute; approve it again".format(run_id, binding["id"], status)
+        )
     steps = planner.toposort(run["plan"]["steps"])
     single = len(steps) == 1
     if not single:
@@ -2176,6 +2356,14 @@ def execute_run(
                 fencing_token=fencing_token,
             )
         _update_state(conn, run_id, "completed", fencing_token=fencing_token)
+        if binding is not None and str(
+            binding.get("scope") or approvals.DEFAULT_SCOPE
+        ) == approvals.ONCE:
+            # A once approval authorises exactly one completed run. Spending it
+            # here (not at claim time) keeps a crash-and-resume legal: a paused
+            # run has not completed, so its approval is still live.
+            approvals.consume(conn, binding["id"])
+            conn.commit()
         _release_lease(conn, run_id, fencing_token)
         if single:
             append_step(
@@ -3438,7 +3626,12 @@ def _uncertain_non_idempotent_steps(
     return uncertain
 
 
-def resume_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, Any]:
+def resume_run(
+    conn: sqlite3.Connection,
+    home: Path,
+    run_id: str,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] not in ("failed", "paused", "running", "approved"):
         raise ValueError("run {} is {}, cannot resume".format(run_id, run["state"]))
@@ -3454,7 +3647,7 @@ def resume_run(conn: sqlite3.Connection, home: Path, run_id: str) -> Dict[str, A
     append_step(conn, run_id, "resumed", {"from_state": run["state"]})
     _update_state(conn, run_id, "approved")
     obs.incr(conn, "runs.resumed")
-    execute_run(conn, home, run_id)
+    execute_run(conn, home, run_id, session_id=session_id)
     return get_run(conn, run_id)
 
 

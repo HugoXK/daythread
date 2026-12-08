@@ -10,6 +10,7 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 
 | code | status | category | retryable | what to do |
 | --- | --- | --- | --- | --- |
+| [`approval_scope`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#approval_scope) | 409 | conflict | no | Re-read the approval: it was already consumed, or it is bound to a different session than the one presenting it. |
 | [`approval_stale`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#approval_stale) | 409 | conflict | no | Re-read the run and approve the new diff: the plan changed after the approval was recorded. |
 | [`backup_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#backup_error) | 400 | internal | no | Check the backup path and free space, then run `dt backup create` again. |
 | [`bench_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#bench_error) | 500 | internal | no | Fix the failing bench scenario; `dt bench --json` names the case. |
@@ -43,6 +44,10 @@ as RFC 9457 `application/problem+json` (`type`, `title`, `status`, `detail`,
 | [`provider_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#provider_error) | 502 | network | yes | Reconnect the provider (`dt provider connect <name>`) and retry; rate limits clear on their own. |
 | [`rate_limited`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#rate_limited) | 429 | network | yes | Wait for the Retry-After window, then retry the request. |
 | [`recording_error`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#recording_error) | 500 | internal | no | Inspect the run step named in the detail; the response could not be redacted or stored, so replay reports a missing recording instead of using it. |
+| [`sync_conflict_gone`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#sync_conflict_gone) | 409 | conflict | no | The entity was erased or the conflict was already resolved; re-read `dt sync conflicts --all` and pick a row that is still open. |
+| [`sync_conflict_locked`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#sync_conflict_locked) | 403 | policy | no | Re-read the conflict with the sensitive opt-in (`--include-sensitive`) only if you mean to see and overwrite that value. |
+| [`sync_conflict_stale`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#sync_conflict_stale) | 409 | conflict | no | Re-read the sync conflict and retry with the entity's current version; a stale resolve wrote nothing. |
+| [`sync_conflict_tombstoned`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#sync_conflict_tombstoned) | 409 | conflict | no | The local row is deleted, so `keep_remote` would resurrect it; close the row with `--mode keep_local` so the peer converges on the deletion. |
 | [`token_permission`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#token_permission) | 500 | internal | no | Fix the token file mode or path named in the detail, then restart the API. |
 | [`unauthorized`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#unauthorized) | 401 | auth | no | Send the bearer token printed by `dt serve` and retry. |
 | [`uncertain_outcome`](https://github.com/HugoXK/daythread/blob/main/docs/ERRORS.md#uncertain_outcome) | 409 | conflict | no | Inspect the step result before resuming; a non-idempotent call may have run. |
