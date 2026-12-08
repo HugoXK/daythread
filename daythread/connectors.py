@@ -1413,6 +1413,12 @@ class _GitHubListing(list):
 
 
 GITHUB_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+GITHUB_NEXT_REL_RE = re.compile(r'rel="next"')
+
+
+def _github_advertises_next(link: str) -> bool:
+    """True when the header names a ``rel="next"`` page, followable or not."""
+    return bool(GITHUB_NEXT_REL_RE.search(link or ""))
 
 
 def _github_next_url(link: str) -> Optional[str]:
@@ -1503,10 +1509,11 @@ def _sync_github_notifications(
         if candidate and pages < GITHUB_MAX_PAGES:
             next_url = candidate
             continue
-        # A full page: a next link that we may not follow (foreign host or the
-        # page cap) means more threads remain; so does a provider that sent no
-        # Link header at all, because then the end cannot be proven.
-        complete = bool(headers) and not link
+        # A full page that advertises a next page we may not follow (foreign
+        # host or page cap) means more threads remain. A full page whose Link
+        # header names only prev/first is the provider's last page. Missing
+        # header information proves nothing, so the pass stays incomplete.
+        complete = bool(headers) and not _github_advertises_next(link)
         break
     items: List[Dict[str, Any]] = []
     for thread in threads:

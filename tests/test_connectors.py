@@ -1060,6 +1060,37 @@ END:VCALENDAR
         self.assertEqual(items.pages, connectors.GITHUB_MAX_PAGES)
         self.assertEqual(len(opener.requests), connectors.GITHUB_MAX_PAGES)
 
+    def test_github_last_full_page_with_prev_only_is_complete(self):
+        first = [github_thread(str(index)) for index in range(50)]
+        second = [github_thread(str(100 + index)) for index in range(50)]
+        opener = PagedGitHubEndpoint(
+            [
+                (
+                    first,
+                    {
+                        "link": '<https://api.github.com/notifications?page=2>; rel="next", '
+                        '<https://api.github.com/notifications?page=2>; rel="last"'
+                    },
+                ),
+                (
+                    second,
+                    {
+                        "link": '<https://api.github.com/notifications?page=1>; rel="prev", '
+                        '<https://api.github.com/notifications?page=1>; rel="first"'
+                    },
+                ),
+            ]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 100)
+        self.assertTrue(items.complete)
+        self.assertFalse(items.capped)
+        self.assertEqual(items.pages, 2)
+
     def test_github_full_page_without_a_next_link_is_complete(self):
         opener = PagedGitHubEndpoint(
             [([github_thread(str(index)) for index in range(50)], {"x-ratelimit-remaining": "0"})]

@@ -1238,11 +1238,12 @@ was seen. A malformed record is skipped rather than failing the pass.
 
 `github.notifications` reads the unread queue, following GitHub's `Link:
 <...>; rel="next"` header up to `GITHUB_MAX_PAGES` (3) pages. A short page, or a
-full page whose provider headers carry no next link, completes the pass and
-lets the caller delete rows GitHub no longer lists. A full page at the cap, or a
-next link on any host other than `api.github.com`, leaves the pass incomplete so
-the extra threads are read on the next sync instead of being deleted now. Each
-page spends its own governor slot.
+full page whose headers carry no `rel="next"` (the last page names only
+`prev`/`first`), completes the pass and lets the caller delete rows GitHub no
+longer lists. A full page at the cap, or an advertised next link on any host
+other than `api.github.com`, leaves the pass incomplete so the extra threads are
+read on the next sync instead of being deleted now. Each page spends its own
+governor slot.
 
 ### OAuth token status
 
