@@ -347,7 +347,10 @@ class TokenStore:
     def _load_quiet(self, connector_id: str) -> Optional[Dict[str, Any]]:
         try:
             return self.load(connector_id)
-        except (KeyError, ValueError, OSError):
+        except (KeyError, ValueError, OSError, DaythreadError):
+            # A row encrypted under a rotated master key fails as a
+            # ``DaythreadError`` from the crypto layer and malformed JSON as a
+            # ``ValueError``; both mean "no usable token here", not a crash.
             return None
 
     def load(self, connector_id: str) -> Optional[Dict[str, Any]]:

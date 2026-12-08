@@ -517,6 +517,17 @@ class OAuthRevocationTest(unittest.TestCase):
         self.assertIsNone(
             oauth.TokenStore(self.conn, self.home).load("github.notifications")
         )
+        # The unusable row is gone too: a later revoke is a plain no-op, and a
+        # reconnect starts from version 1 instead of tripping over the corpse.
+        rows = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM secrets WHERE name = ?",
+            ("oauth.github.notifications",),
+        ).fetchone()["n"]
+        self.assertEqual(rows, 0)
+        row = self.conn.execute(
+            "SELECT status FROM connectors WHERE id = 'github.notifications'"
+        ).fetchone()
+        self.assertEqual(row["status"], "disconnected")
 
     def test_unknown_connector_rejected(self):
         with self.assertRaises(connectors.ValidationError):

@@ -3320,9 +3320,10 @@ def revoke(
         token = None
         try:
             store = TokenStore(conn, home)
-            token = store.load(connector_id)
-        except Exception:  # noqa: BLE001 - a broken token row must not block a revoke
-            token = None
+        except Exception:  # noqa: BLE001 - an unreadable vault must not block a revoke
+            store = None
+        if store is not None:
+            token = store._load_quiet(connector_id)
         if token:
             try:
                 config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
