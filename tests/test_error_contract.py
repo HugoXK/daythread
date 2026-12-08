@@ -287,6 +287,48 @@ class ExitCodeTest(unittest.TestCase):
         self.assertEqual(errors.PolicyDeniedError("no").exit_code, 5)
         self.assertEqual(errors.ProviderError("down").exit_code, 7)
 
+    def test_a_budget_exhaustion_command_exits_six(self):
+        # AC1 of #123: drive the code through the CLI, not only the catalogue.
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            code, _, _ = run_cli(["--home", tmp.name, "init"])
+            self.assertEqual(code, 0)
+            conn = connect(Path(tmp.name) / "daythread.db")
+            try:
+                set_setting(conn, "model.daily_token_budget", "1")
+            finally:
+                conn.close()
+            code, _, _ = run_cli(["--home", tmp.name, "ask", "hello"])
+            self.assertEqual(code, 0)
+            # A different prompt so the second call is not a cache hit: the
+            # cache path returns before the budget gate.
+            code, _, err = run_cli(["--home", tmp.name, "ask", "again"])
+        finally:
+            tmp.cleanup()
+        self.assertEqual(code, errors.EXIT_CODES["budget"])
+        self.assertIn("budget_exceeded", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_provider_failure_command_exits_seven(self):
+        # The provider is configured with a key ref that cannot be set, so the
+        # failure is deterministic and touches no network.
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            code, _, _ = run_cli(["--home", tmp.name, "init"])
+            self.assertEqual(code, 0)
+            conn = connect(Path(tmp.name) / "daythread.db")
+            try:
+                set_setting(conn, "model.provider", "openai.compatible")
+                set_setting(conn, "model.api_key_ref", "DAYTHREAD_TEST_UNSET_KEY")
+            finally:
+                conn.close()
+            code, _, err = run_cli(["--home", tmp.name, "ask", "hello"])
+        finally:
+            tmp.cleanup()
+        self.assertEqual(code, errors.EXIT_CODES["network"])
+        self.assertIn("provider_error", err)
+        self.assertNotIn("Traceback", err)
+
     def test_a_not_found_command_exits_three(self):
         tmp = tempfile.TemporaryDirectory()
         try:
