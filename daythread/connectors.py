@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import codecs
 import errno
 import hashlib
@@ -26,6 +27,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import connector_governor, controls, net, obs, syncops
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
@@ -1507,6 +1509,8 @@ def _action_github_list_notifications(conn, home, token, args, opener=None):
     return {"items": items, "count": len(items)}
 
 
+# Shared by every zero-OAuth local adapter (RSS/Atom, iCalendar): one bound on
+# what a user-approved file may cost the sync.
 LOCAL_FEED_MAX_BYTES = 8 * 1024 * 1024
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
 _DTD_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.IGNORECASE)
@@ -1695,7 +1699,7 @@ def _refuse_dtd_with_expat(data: bytes, path: Path) -> None:
 
 
 def _read_local_feed(path: Path) -> bytes:
-    """Read a regular file under a byte cap without following a symlink.
+    """Read a local connector file under a byte cap without following a symlink.
 
     ``Path.read_bytes`` reads the whole file before the caller can check its
     size, so a special file is opened non-blocking and refused unless regular.
@@ -1706,18 +1710,18 @@ def _read_local_feed(path: Path) -> bytes:
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ProviderError(
-                "local feed {} is a symlink; point at the real file".format(path)
+                "local connector file {} is a symlink; point at the real file".format(path)
             )
         raise ProviderError(
-            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+            "local connector file {} cannot be read: {}".format(path, exc.strerror or exc)
         )
     try:
         info = os.fstat(handle)
         if not stat.S_ISREG(info.st_mode):
-            raise ProviderError("local feed {} is not a regular file".format(path))
+            raise ProviderError("local connector file {} is not a regular file".format(path))
         if info.st_size > LOCAL_FEED_MAX_BYTES:
             raise ProviderError(
-                "local feed {} is larger than the {} byte limit".format(
+                "local connector file {} is larger than the {} byte limit".format(
                     path, LOCAL_FEED_MAX_BYTES
                 )
             )
@@ -1730,7 +1734,7 @@ def _read_local_feed(path: Path) -> bytes:
             total += len(chunk)
             if total > LOCAL_FEED_MAX_BYTES:
                 raise ProviderError(
-                    "local feed {} is larger than the {} byte limit".format(
+                    "local connector file {} is larger than the {} byte limit".format(
                         path, LOCAL_FEED_MAX_BYTES
                     )
                 )
@@ -1738,7 +1742,7 @@ def _read_local_feed(path: Path) -> bytes:
         return b"".join(chunks)
     except OSError as exc:
         raise ProviderError(
-            "local feed {} cannot be read: {}".format(path, exc.strerror or exc)
+            "local connector file {} cannot be read: {}".format(path, exc.strerror or exc)
         )
     finally:
         try:
@@ -1799,6 +1803,249 @@ def _sync_local_rss(
     return items
 
 
+ICS_HORIZON_DAYS = 90
+ICS_MAX_OCCURRENCES = 200
+# A daily series from years ago must reach today without exhausting the loop,
+# but the scan keeps a hard ceiling so a hostile file cannot spin.
+ICS_MAX_SCANNED = 2000
+_ICS_WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+_ICS_ESCAPE_RE = re.compile(r"\\([\\,;nN])")
+
+
+def _ics_unfold(text: str) -> List[str]:
+    """Join RFC 5545 folded lines: a leading space or tab continues the prior."""
+    return re.sub(r"\r?\n[ \t]", "", text.replace("\r\n", "\n").replace("\r", "\n")).split("\n")
+
+
+def _ics_unescape(value: Any) -> str:
+    def replace(match: "re.Match[str]") -> str:
+        char = match.group(1)
+        return "\n" if char in ("n", "N") else char
+
+    return _ICS_ESCAPE_RE.sub(replace, str(value or ""))
+
+
+def _ics_split(line: str) -> Optional[Tuple[str, Dict[str, str], str]]:
+    """Split ``NAME;PARAM=VALUE:VALUE`` at the first unquoted colon."""
+    quoted, colon = False, -1
+    for index, char in enumerate(line):
+        if char == '"':
+            quoted = not quoted
+        elif char == ":" and not quoted:
+            colon = index
+            break
+    if colon < 0:
+        return None
+    head, params = line[:colon], {}
+    for key, raw in re.findall(r'(?:^|;)([^=;]+)=("[^"]*"|[^;]*)', head):
+        params[key.strip().upper()] = raw.strip().strip('"')
+    return head.split(";")[0].strip().upper(), params, line[colon + 1:]
+
+
+def _ics_zone(tzid: str):
+    """Resolve a TZID, tolerating vendor prefixes, else fall back to UTC."""
+    segments = [item for item in tzid.strip().strip('"').strip("/").split("/") if item]
+    for index in range(len(segments)):
+        try:
+            return ZoneInfo("/".join(segments[index:]))
+        except (ZoneInfoNotFoundError, ValueError):
+            continue
+    return timezone.utc
+
+
+def _ics_datetime(value: str, params: Dict[str, str], default_tz) -> Tuple[datetime, bool]:
+    """Return ``(aware datetime, is_all_day)`` for a DATE or DATE-TIME value."""
+    text = value.strip()
+    if not text:
+        raise ValueError("empty iCalendar date")
+    if params.get("VALUE", "").upper() == "DATE" or (len(text) == 8 and text.isdigit()):
+        return datetime.strptime(text, "%Y%m%d").replace(tzinfo=default_tz), True
+    if text.endswith("Z"):
+        return datetime.strptime(text[:-1], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc), False
+    zone = _ics_zone(params["TZID"]) if params.get("TZID") else default_tz
+    return datetime.strptime(text, "%Y%m%dT%H%M%S").replace(tzinfo=zone), False
+
+
+def _ics_rule(value: str) -> Dict[str, str]:
+    return {
+        key.strip().upper(): raw.strip()
+        for key, raw in (part.split("=", 1) for part in str(value or "").split(";") if "=" in part)
+    }
+
+
+def _ics_add_months(moment: datetime, months: int) -> datetime:
+    index = moment.month - 1 + months
+    year, month = moment.year + index // 12, index % 12 + 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day)
+
+
+def _ics_expand(start: datetime, rule: Dict[str, str], now: datetime) -> List[datetime]:
+    """Expand 90 days ahead, at most 200 instances (COUNT counts from the start).
+
+    Without COUNT the scan jumps to yesterday so a daily series begun years ago
+    still yields today instead of exhausting the scanned-step cap in the past.
+    """
+    freq = (rule.get("FREQ") or "").upper()
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
+        return [start]
+    counted = str(rule.get("COUNT") or "").isdigit()
+    limit = min(int(rule["COUNT"]), ICS_MAX_OCCURRENCES) if counted else ICS_MAX_OCCURRENCES
+    interval = int(rule["INTERVAL"]) if str(rule.get("INTERVAL") or "").isdigit() else 1
+    interval = max(1, interval)
+    horizon = now + timedelta(days=ICS_HORIZON_DAYS)
+    until = None
+    if rule.get("UNTIL"):
+        try:
+            until, _ = _ics_datetime(rule["UNTIL"], {}, timezone.utc)
+        except ValueError:
+            pass
+    weekdays = sorted({
+        _ICS_WEEKDAYS[token.strip().upper()[-2:]]
+        for token in (rule.get("BYDAY") or "").split(",")
+        if token.strip().upper()[-2:] in _ICS_WEEKDAYS
+    })
+    starts: List[datetime] = []
+    scanned, floor = 0, now - timedelta(days=1)
+    if freq == "WEEKLY" and weekdays:
+        week = start - timedelta(days=start.weekday())
+        if not counted and week < floor:
+            week += timedelta(weeks=int((floor - week).total_seconds() // (604800 * interval)) * interval)
+        while scanned < ICS_MAX_SCANNED and len(starts) < limit and week <= horizon:
+            for day in weekdays:
+                moment, scanned = week + timedelta(days=day), scanned + 1
+                if moment < start or moment > horizon:
+                    continue
+                if until is not None and moment > until:
+                    return starts
+                starts.append(moment)
+                if len(starts) >= limit:
+                    break
+            week += timedelta(weeks=interval)
+        return starts
+    moment = start
+    if not counted and freq in ("DAILY", "WEEKLY") and moment < floor:
+        days = interval if freq == "DAILY" else 7 * interval
+        moment += timedelta(days=days * int((floor - moment).total_seconds() // (days * 86400)))
+    while scanned < ICS_MAX_SCANNED and len(starts) < limit and moment <= horizon:
+        if until is not None and moment > until:
+            break
+        starts.append(moment)
+        scanned += 1
+        if freq == "DAILY":
+            moment += timedelta(days=interval)
+        elif freq == "WEEKLY":
+            moment += timedelta(weeks=interval)
+        elif freq == "MONTHLY":
+            moment = _ics_add_months(moment, interval)
+        else:
+            moment = _ics_add_months(moment, 12 * interval)
+    return starts
+
+
+def _ics_events(text: str) -> List[Dict[str, Tuple[Dict[str, str], str]]]:
+    """First-value properties per VEVENT; nested components are skipped."""
+    events: List[Dict[str, Tuple[Dict[str, str], str]]] = []
+    current: Optional[Dict[str, Tuple[Dict[str, str], str]]] = None
+    skip = 0
+    for line in _ics_unfold(text):
+        parsed = _ics_split(line)
+        if parsed is None:
+            continue
+        name, params, value = parsed
+        upper = value.strip().upper()
+        if name == "BEGIN":
+            if upper == "VEVENT" and current is None:
+                current, skip = {}, 0
+            elif current is not None:
+                skip += 1
+        elif name == "END":
+            if upper == "VEVENT" and current is not None:
+                events.append(current)
+                current = None
+            elif current is not None and skip > 0:
+                skip -= 1
+        elif current is not None and skip == 0:
+            current.setdefault(name, (params, value))
+    return events
+
+
+def _ics_text(event: Dict[str, Tuple[Dict[str, str], str]], name: str) -> str:
+    prop = event.get(name)
+    return _ics_unescape(prop[1]).strip() if prop else ""
+
+
+def _action_local_ics_list_events(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.ics", kind="calendar")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_ics(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a local iCalendar file without opening a socket.
+
+    ``connect`` seeds the path into ``connector_state``; the reader refuses a
+    symlink, a special file, and a file over the shared byte cap. A malformed
+    event is skipped instead of failing the whole calendar.
+    """
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.ics has no configured path; set connector.local.ics.path "
+            "and run dt connector connect local.ics"
+        )
+    path = Path(raw_path)
+    text = _decode_local_feed(_read_local_feed(path))
+    if "BEGIN:VCALENDAR" not in text.upper():
+        raise ProviderError("local calendar {} is not an iCalendar file".format(path))
+    items: List[Dict[str, Any]] = []
+    for event in _ics_events(text):
+        start_prop = event.get("DTSTART")
+        if start_prop is None:
+            continue
+        try:
+            start, all_day = _ics_datetime(start_prop[1], start_prop[0], timezone.utc)
+        except ValueError:
+            continue
+        end_prop, end = event.get("DTEND"), None
+        if end_prop is not None:
+            try:
+                end, _ = _ics_datetime(end_prop[1], end_prop[0], start.tzinfo or timezone.utc)
+            except ValueError:
+                pass
+        if end is None:
+            end = start + (timedelta(days=1) if all_day else timedelta(hours=1))
+        duration = end - start
+        if duration.total_seconds() < 0:
+            duration = timedelta(hours=1)
+        title = _ics_text(event, "SUMMARY") or "(untitled event)"
+        rule = _ics_rule(_ics_text(event, "RRULE")) if event.get("RRULE") else {}
+        starts = _ics_expand(start, rule, now) if rule else [start]
+        base = _ics_text(event, "UID") or "{}:{}".format(title, start.isoformat())
+        for occurrence in starts:
+            payload: Dict[str, Any] = {
+                "title": title[:200],
+                "start": occurrence.isoformat(),
+                "end": (occurrence + duration).isoformat(),
+            }
+            if all_day:
+                payload["all_day"] = True
+            for key, cap in (("location", 200), ("description", 2000)):
+                value = _ics_text(event, key.upper())
+                if value:
+                    payload[key] = value[:cap]
+            items.append({
+                "kind": "calendar",
+                "external_id": "event:{}@{}".format(base, occurrence.isoformat()),
+                "payload": payload,
+            })
+    return items
+
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -1834,6 +2081,17 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         sync=_sync_local_rss,
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
         action_handlers={"list_entries": _action_local_rss_list_entries},
+    ),
+    "local.ics": ConnectorSpec(
+        id="local.ics",
+        name="Local iCalendar",
+        version="1.0.0",
+        auth="local",
+        scopes=["calendar.read"],
+        actions=[{"name": "list_events", "risk": "read"}],
+        sync=_sync_local_ics,
+        description="Read a local .ics file, including bounded recurrences; no network.",
+        action_handlers={"list_events": _action_local_ics_list_events},
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",
