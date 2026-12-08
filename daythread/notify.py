@@ -99,6 +99,24 @@ def _preview(row: Dict[str, Any], preview: bool) -> Tuple[str, str]:
     return title, body
 
 
+def _failure_reason(returncode: int, detail: str, preview: bool) -> str:
+    """A persisted failure reason that cannot carry the preview text.
+
+    A failing ``--adapter command`` script commonly prints the argv it could
+    not handle, and on ``--preview`` that argv contains the brief, whether the
+    script echoes it exactly or quotes/serialises it. So on ``--preview`` the
+    adapter output is not persisted at all: only the exit code is. The
+    non-preview argv holds the generic body, so its redacted output stays for
+    diagnosis.
+    """
+    if preview:
+        return "adapter exited {}".format(returncode)
+    text = redact(detail)
+    if not text:
+        return "adapter exited {}".format(returncode)
+    return "adapter exited {}: {}".format(returncode, text)
+
+
 def _report(
     row: Dict[str, Any], adapter: str, status: str, reason: str,
     preview: bool = False,
@@ -167,9 +185,9 @@ def deliver(
             timeout=max(0.1, float(timeout)), check=False,
         )
         ok = proc.returncode == 0
-        error = None if ok else redact(
-            (proc.stderr or proc.stdout or "").strip()
-            or "adapter exited {}".format(proc.returncode)
+        error = None if ok else _failure_reason(
+            proc.returncode, (proc.stderr or proc.stdout or "").strip(),
+            preview,
         )
     except subprocess.TimeoutExpired:
         # The exception string carries the argv, which is the preview body on
