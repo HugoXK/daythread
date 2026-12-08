@@ -1323,6 +1323,21 @@ boundary: token-shaped runs and `access_token=`, `refresh_token=`,
 `client_secret=`, `code=` become `<redacted:kind>` before the text reaches an
 exception or the audit chain.
 
+### OAuth revocation and transient failures
+
+`dt connector revoke <id>` is idempotent: it calls the provider's revocation
+endpoint when one exists (Google `POST /revoke`, GitHub `DELETE
+/applications/{client_id}/token`), always deletes the local token, and marks the
+connector disconnected. A failed provider call still deletes the token and
+warns; no endpoint is `local-only`. A second revoke makes no request, prints
+`already disconnected` on stderr, and exits `0`.
+
+`invalid_grant` / `unauthorized_client` on refresh deletes the token, marks the
+connector disconnected with the provider code, audits the provider as actor, and
+raises the re-authorize error. `5xx`/`429`/timeout/connection reset instead
+retry three times with bounded exponential backoff and jitter, leave the token
+and connector alone, and end with `after N attempt(s)`.
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by
