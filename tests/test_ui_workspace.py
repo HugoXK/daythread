@@ -352,6 +352,13 @@ class ConnectionsPageTest(WorkspaceTest):
         self.assertIn('data-connector="local.files"', body)
         self.assertIn("dt config set connector.local.files.path", body)
         self.assertIn("Connect local folder", body)
+
+    def test_local_maildir_card_says_folder_and_uses_its_own_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.maildir"', body)
+        self.assertIn("dt config set connector.local.maildir.path", body)
+        self.assertIn("Connect local folder", body)
+
     def test_local_weather_card_uses_its_own_path(self):
         _, _, body = self.get("/ui/connections")
         self.assertIn('data-connector="local.weather"', body)
@@ -362,6 +369,7 @@ class ConnectionsPageTest(WorkspaceTest):
         self.assertIn('data-connector="local.git"', body)
         self.assertIn("dt config set connector.local.git.path", body)
         self.assertIn("Connect local folder", body)
+
     def test_local_connector_connects_from_the_page(self):
         feed = self.home / "feed.xml"
         feed.write_text(

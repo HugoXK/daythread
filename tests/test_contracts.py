@@ -16,6 +16,7 @@ class ContractTest(unittest.TestCase):
             "db",
             "net",
             "doctor",
+            "completion",
             "fact",
             "plan",
             "connector",

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `docs/man/dt.1` is generated from the argparse parser by
+  `scripts/gen_man.py` (#123 S2); CI regenerates the page and fails on a diff,
+  so the man page cannot drift from the CLI.
 - `dt config show` masks secret-valued settings (#431): a value whose final key
   segment is a credential (`token`, `secret`, `password`, `authorization`,
   `api_key`, `cookie`, or a `*_secret_ref`/`*_api_key_ref`) prints
@@ -18,6 +21,16 @@
   Tokens carry `token_version`/`issued_at`/`refreshed_at`, and
   `dt connector token status [id] [--json]` reports liveness, `token_version`
   and sorted scopes without printing the token.
+- The GitHub notifications connector follows `Link: rel="next"` pages up to
+  three per sync instead of reading only the first page (#458). A short page, a
+  full page with no `rel="next"` (GitHub's last page names only `prev`/`first`),
+  or a provider-confirmed end completes the pass; a page cap or a next link on a
+  foreign host leaves it incomplete, so unread rows are kept rather than
+  deleted. Each page spends one governor slot.
+- A failed notification delivery no longer copies the preview brief into
+  `last_error` when the adapter echoes its argv (#456). On `--preview` the
+  persisted reason is only `adapter exited N`: adapter output is not stored, so
+  no brief text reaches it whether the adapter echoes, quotes or serialises argv.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when
