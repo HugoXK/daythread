@@ -1170,8 +1170,15 @@ dt connector call local.git list_commits
 ```
 
 `connect` requires a real directory with a `.git` directory or gitfile; a
-symlinked root or symlinked `.git` is refused. Each item carries the full sha,
-short sha, author, subject, and the author date in UTC.
+symlinked root or symlinked `.git` is refused, and the shape is re-checked at
+sync time. A gitfile is accepted as-is: its `gitdir:` target defines the
+boundary, which is normal for a worktree or a submodule. Each item carries the
+full sha, short sha, author, subject, and the author date in UTC.
+
+This adapter is an append-only history mirror, not a reconciling one: a
+rewritten history (amend, rebase, force-push) leaves the rows for commits that
+no longer exist, because the window (`-n 100`) cannot prove the whole history
+was seen. A malformed record is skipped rather than failing the pass.
 
 ### Connector sync state (Feishu/Lark tasks)
 

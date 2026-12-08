@@ -185,10 +185,15 @@ class ConnectorTest(unittest.TestCase):
         root = Path(self.tmp.name) / name
         root.mkdir()
 
+        base_env = dict(
+            os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"
+        )
+
         def run(*args, env=None):
             return subprocess.run(
                 [git, "-C", str(root), *args],
-                check=True, capture_output=True, text=True, env=env,
+                check=True, capture_output=True, text=True,
+                env=env if env is not None else base_env,
             )
 
         run("init", "-q")
@@ -197,7 +202,7 @@ class ConnectorTest(unittest.TestCase):
         for index, (subject, stamp) in enumerate(commits):
             (root / "file{}.txt".format(index)).write_text(str(index), encoding="utf-8")
             run("add", ".")
-            env = dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+            env = dict(base_env, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
             run("commit", "-q", "-m", subject, env=env)
         return root
 
@@ -484,6 +489,56 @@ class ConnectorTest(unittest.TestCase):
             with self.assertRaises(ProviderError) as caught:
                 connectors._sync_local_git(now, state={"path": str(root)})
         self.assertIn("not installed", str(caught.exception))
+
+    def test_local_git_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = self._git_repo(
+            "inside", [("Inside commit", "2099-12-07T09:00:00+00:00")]
+        )
+        set_setting(self.conn, "connector.local.git.path", str(root))
+        connectors.connect(self.conn, "local.git")
+        connectors.sync(self.conn, "local.git")
+
+        outside = self._git_repo(
+            "outside", [("SECRET-OUTSIDE", "2099-12-07T10:00:00+00:00")]
+        )
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.git")
+        listed = connectors.call_action(
+            self.conn, None, "local.git", "list_commits", {}
+        )
+        titles = {item["payload"]["title"] for item in listed["result"]["items"]}
+        self.assertEqual(titles, {"Inside commit"})
+
+    def test_local_git_pins_the_output_encoding(self):
+        root = self._git_repo(
+            "repo", [("café latin", "2099-12-07T09:00:00+00:00")]
+        )
+        git = shutil.which("git")
+        subprocess.run(
+            [git, "-C", str(root), "config", "i18n.logOutputEncoding", "ISO-8859-1"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+        )
+        now = datetime(2099, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_git(now, state={"path": str(root)})
+        # The argv pins UTF-8, so the repository's ISO-8859-1 output setting
+        # cannot turn the subject into a decode error or a replacement char.
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["payload"]["title"], "café latin")
+
+    def test_local_git_keeps_a_carriage_return_in_a_subject(self):
+        root = self._git_repo(
+            "repo", [("line one\rsecond", "2099-12-07T09:00:00+00:00")]
+        )
+        now = datetime(2099, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_git(now, state={"path": str(root)})
+        self.assertEqual(len(items), 1)
+        self.assertIn("second", items[0]["payload"]["title"])
 
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")

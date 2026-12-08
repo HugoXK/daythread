@@ -1885,8 +1885,9 @@ def _sync_local_git(
             "and run dt connector connect local.git"
         )
     root = Path(raw_path)
-    if not root.is_dir():
-        raise ProviderError("git repository {} is not a directory".format(root))
+    # ``is_dir()`` follows a symlink; re-run the connect-time shape check so a
+    # root (or .git) swapped for a link after connect is refused.
+    _require_local_git_repo(root, "local.git")
     git = shutil.which("git")
     if not git:
         raise ProviderError("git is not installed; local.git cannot read the repository")
@@ -1901,6 +1902,12 @@ def _sync_local_git(
         "core.fsmonitor=false",
         "-c",
         "log.showSignature=false",
+        # Pin the output encoding so a repository-local i18n.logOutputEncoding
+        # cannot make git emit bytes we do not expect.
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
+        "-c",
+        "i18n.commitEncoding=UTF-8",
         "log",
         "--no-show-signature",
         "--no-decorate",
@@ -1913,7 +1920,7 @@ def _sync_local_git(
         proc = subprocess.run(
             command,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
             stdin=subprocess.DEVNULL,
@@ -1925,13 +1932,17 @@ def _sync_local_git(
         )
     except OSError as exc:
         raise ProviderError("git cannot read {}: {}".format(root, exc))
+    stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
+    stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        detail = (stderr or stdout).strip()[:300]
         raise ProviderError(
             "git log in {} failed ({}): {}".format(root, proc.returncode, detail)
         )
     items: List[Dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
+    # Split on LF only: ``splitlines`` also splits a carriage return inside a
+    # subject, which would drop the rest of the record.
+    for line in stdout.split("\n"):
         fields = line.split("\x00")
         if len(fields) != 4:
             continue
