@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `docs/man/dt.1` is generated from the argparse parser by
+  `scripts/gen_man.py` (#123 S2); CI regenerates the page and fails on a diff,
+  so the man page cannot drift from the CLI.
 - `dt config show` masks secret-valued settings (#431): a value whose final key
   segment is a credential (`token`, `secret`, `password`, `authorization`,
   `api_key`, `cookie`, or a `*_secret_ref`/`*_api_key_ref`) prints
