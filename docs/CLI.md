@@ -1627,6 +1627,29 @@ The CI `docker-sandbox` job asserts the runtime uid is exactly `10001` and
 writes a probe to `/data` in both the default and `--read-only` forms. No Docker socket is
 mounted; publish a server on loopback (`-p 127.0.0.1:8765:8765`) unless a
 reverse proxy adds TLS and authentication.
+## Shell completion
+
+`dt completion <shell>` prints a completion script generated from the argparse
+tree, so a new command or flag is completed without a second list to maintain.
+The script only prints candidate words; it never runs a command, and generating
+it does not create the home directory or open the database.
+
+```bash
+# bash
+source <(dt completion bash)
+# zsh (after compinit)
+source <(dt completion zsh)
+# fish
+dt completion fish | source
+```
+
+Install it permanently by writing the output to your shell's completion
+directory, for example
+`dt completion bash > ~/.local/share/bash-completion/completions/dt`.
+Options that take a value (`--home`, `--db`, `--text`, ...) are skipped, so their
+argument is never mistaken for a subcommand; positional `choices` (such as the
+shell name) are offered. A free-form positional stops the walk at the node it
+reached, so `dt fact edit <id> --<TAB>` still offers that command's flags.
 
 ## Environment
 
