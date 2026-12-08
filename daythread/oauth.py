@@ -7,7 +7,9 @@ import contextlib
 import hashlib
 import html as html_module
 import json
+import logging
 import os
+import re
 import secrets
 import threading
 import urllib.error
@@ -25,7 +27,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
-from . import net
+from . import net, obs
 from .crypto import SecretVault
 from .db import get_setting
 from .errors import DaythreadError, ProviderError, ValidationError
@@ -52,6 +54,88 @@ PROVIDERS = {
         "token_url": "https://open.larksuite.com/open-apis/authen/v2/oauth/token",
     },
 }
+
+
+_SECRET_KEY = (
+    r"access_token|refresh_token|client_secret|code_verifier|id_token|token|code"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])([\"']?)(" + _SECRET_KEY + r")\1(\s*[=:]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^&\s,;}]+)"
+)
+_TOKEN_RUN_RE = re.compile(r"(?<![A-Za-z0-9._-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9._-])")
+
+LOG = logging.getLogger(__name__)
+
+
+def redact_secret_like(text: str) -> str:
+    """Replace token-shaped material in a message with `<redacted:kind>`.
+
+    Applied at the formatting boundary — every raised provider message and the
+    response-body excerpt echoed into it — so a provider that repeats the token
+    it rejected cannot put it into an exception, a log line, or an audit row.
+    Idempotent: markers contain no long base64url run or `key=` form.
+    """
+    def keep_kind(match: "re.Match[str]") -> str:
+        value = match.group(4)
+        quote = value[0] if value[:1] in ("'", '"') and value[-1:] == value[:1] else ""
+        return "{q}{key}{q}{sep}{vq}<redacted:{kind}>{vq}".format(
+            q=match.group(1),
+            key=match.group(2),
+            sep=match.group(3),
+            kind=match.group(2).lower(),
+            vq=quote,
+        )
+
+    redacted = _SECRET_KV_RE.sub(keep_kind, str(text))
+    return _TOKEN_RUN_RE.sub("<redacted:token>", redacted)
+
+
+def _scope_count(token: Dict[str, Any]) -> int:
+    value = token.get("scope") or token.get("scopes") or []
+    if isinstance(value, str):
+        return len([part for part in re.split(r"[, ]+", value) if part])
+    if isinstance(value, (list, tuple)):
+        return len([part for part in value if str(part).strip()])
+    return 0
+
+
+def record_audit(
+    conn,
+    action: str,
+    connector_id: str,
+    token: Optional[Dict[str, Any]] = None,
+    *,
+    request_id: Optional[str] = None,
+    outcome: str = "ok",
+    commit: bool = True,
+) -> None:
+    """Audit one OAuth action without writing token material.
+
+    ``version`` is the token version; it is not called ``token_version`` because
+    the audit redactor blanks any key containing "token". A failed write is
+    logged and swallowed so a user-initiated grant is not lost.
+    """
+    detail = {"action": action, "outcome": outcome,
+              "version": int((token or {}).get("token_version", 0) or 0),
+              "scope_count": _scope_count(token or {}),
+              "request_id": request_id or secrets.token_hex(8)}
+    try:
+        obs.audit(
+            conn,
+            "oauth.{}".format(action),
+            actor="user",
+            target=connector_id,
+            detail=detail,
+            commit=commit,
+        )
+    except Exception as exc:  # noqa: BLE001 - the operation must survive
+        LOG.warning(
+            "oauth audit write failed for %s %s: %s",
+            action,
+            connector_id,
+            redact_secret_like(str(exc)),
+        )
 
 
 @dataclass
@@ -206,8 +290,29 @@ class TokenStore:
         self.conn = conn
         self.vault = SecretVault(conn, Path(home))
 
-    def save(self, connector_id: str, token: Dict[str, Any]) -> None:
-        self.vault.set("oauth.{}".format(connector_id), json.dumps(token, sort_keys=True))
+    def save(
+        self, connector_id: str, token: Dict[str, Any], *, kind: str = "grant"
+    ) -> Dict[str, Any]:
+        """Store a token, stamping its version and issue/refresh time."""
+        previous = self._load_quiet(connector_id) or {}
+        stored = dict(token)
+        stored["token_version"] = int(previous.get("token_version", 0) or 0) + 1
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        if kind == "refresh":
+            stored["issued_at"] = previous.get("issued_at") or now
+            stored["refreshed_at"] = now
+        else:
+            stored.setdefault("issued_at", now)
+        self.vault.set(
+            "oauth.{}".format(connector_id), json.dumps(stored, sort_keys=True)
+        )
+        return stored
+
+    def _load_quiet(self, connector_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            return self.load(connector_id)
+        except (KeyError, ValueError, OSError):
+            return None
 
     def load(self, connector_id: str) -> Optional[Dict[str, Any]]:
         try:
@@ -379,13 +484,15 @@ def authorize(
     finally:
         server.stop()
     if result.get("error"):
-        raise DaythreadError("OAuth error: {}".format(result["error"]))
+        raise DaythreadError(
+            "OAuth error: {}".format(redact_secret_like(str(result["error"])))
+        )
     if not result.get("code"):
         raise DaythreadError("OAuth callback did not include a code")
     if result.get("state") != state:
         raise DaythreadError("OAuth state mismatch")
     token = exchange_code(config, str(result["code"]), verifier, server.redirect_uri, opener)
-    TokenStore(conn, home).save(connector_id, token)
+    token = TokenStore(conn, home).save(connector_id, token)
     conn.execute(
         """
         INSERT OR REPLACE INTO connectors(id, version, status, scopes, connected_at, last_sync, token_ref, error)
@@ -399,6 +506,7 @@ def authorize(
         ),
     )
     conn.commit()
+    record_audit(conn, "grant", connector_id, token)
     return token
 
 
@@ -426,9 +534,13 @@ def _token_request(
         payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:500]
-        raise ProviderError("OAuth token HTTP {}: {}".format(exc.code, detail))
+        raise ProviderError(
+            "OAuth token HTTP {}: {}".format(exc.code, redact_secret_like(detail))
+        )
     except Exception as exc:  # noqa: BLE001
-        raise ProviderError("OAuth token request failed: {}".format(exc))
+        raise ProviderError(
+            "OAuth token request failed: {}".format(redact_secret_like(str(exc)))
+        )
     if "access_token" not in payload:
         raise ProviderError("OAuth token response missing access_token")
     if "expires_in" in payload:
@@ -451,3 +563,60 @@ def _resolve_ref(conn, home: Path, ref: str) -> Optional[str]:
     if ref.startswith("secret:"):
         return SecretVault(conn, home).get(ref[len("secret:"):])
     return ref
+
+
+def token_status(conn, home: Path, connector_id: Optional[str] = None) -> Any:
+    """Token liveness and scopes; never returns or prints the token.
+
+    ``connector_id=None`` returns one entry per OAuth connector; a single id
+    returns one dict and raises ``ValidationError`` for an unknown or non-OAuth
+    connector.
+    """
+    from .connectors import REGISTRY, get_connector
+
+    if connector_id is not None:
+        try:
+            spec = get_connector(connector_id)
+        except KeyError:
+            raise ValidationError("unknown connector: {}".format(connector_id))
+        if spec.auth != "oauth2":
+            raise ValidationError("connector {} does not use OAuth".format(connector_id))
+        return _one_status(conn, home, spec)
+
+    result = []
+    for cid in sorted(REGISTRY):
+        spec = REGISTRY[cid]
+        if spec.auth == "oauth2":
+            result.append(_one_status(conn, home, spec))
+    return result
+
+
+def _one_status(conn, home: Path, spec) -> Dict[str, Any]:
+    from .connectors import _granted_scopes
+
+    store = TokenStore(conn, home)
+    token = store._load_quiet(spec.id)
+    row = conn.execute(
+        "SELECT status, scopes, error FROM connectors WHERE id = ?", (spec.id,)
+    ).fetchone()
+    client_id = get_setting(conn, "oauth.{}.client_id".format(spec.oauth_provider), "") or ""
+    granted = token.get("scope") or token.get("scopes") if token else None
+    scopes = sorted(_granted_scopes(granted)) if granted else sorted(spec.scopes)
+    status = row["status"] if row is not None else "available"
+    version = int((token or {}).get("token_version", 0) or 0)
+    return {"id": spec.id, "configured": bool(client_id),
+            "has_token": token is not None,
+            "expired": bool(token is not None and is_expired(token)),
+            "version": version,
+            # The card names this number ``token_version``. The stored token
+            # calls it that, so the status document says it too; ``version``
+            # stays beside it for callers that already read that name, and the
+            # two always carry the same int.
+            "token_version": version,
+            "last_refresh_at": (
+                token.get("refreshed_at") or token.get("issued_at") if token else None
+            ),
+            "scopes": scopes, "status": status,
+            "disconnected_reason": (
+                row["error"] if row is not None and status != "connected" else None
+            )}
