@@ -371,12 +371,18 @@ def strip_noise(body: str) -> str:
 
 
 # `#400`: an object's state is not a verdict's shape. The first line, the seat
-# line and the trailing attribution are the only authorship signal the API
-# carries when two seats share one login, so the gate reads them.
+# line and the attribution are the only authorship signal the API carries when
+# two seats share one login, so the gate reads them.
 SHAPE_REVIEWER_LINE_RE = re.compile(
     r"^[ \t]*Reviewer[ \t]*:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE
 )
-SHAPE_WRITTEN_BY_RE = re.compile(r"^[ \t]*Written-by[ \t]*:[ \t]*(\S.*?)[ \t]*$")
+# The attribution is a line, not a position: a body that appends findings after
+# `Written-by:` is still authored, and 13 of the 16 live review objects at open
+# heads put a section after it. `verdict-lint.sh` already accepts the line
+# anywhere, so the gate matches it rather than demanding the last line.
+SHAPE_WRITTEN_BY_RE = re.compile(
+    r"^[ \t]*Written-by[ \t]*:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE
+)
 SHAPE_FIRST_LINE = (
     "FAIL first line must be 'Verdict: <PASS|REQUEST_CHANGES> at <sha>'"
 )
@@ -407,8 +413,8 @@ def review_object_shape(body: str, head: str) -> tuple[bool, str]:
         )
     if not SHAPE_REVIEWER_LINE_RE.search(stripped):
         return False, "FAIL missing 'Reviewer:' line naming a seat"
-    if not SHAPE_WRITTEN_BY_RE.match(lines[-1]):
-        return False, "FAIL last line must be 'Written-by: <identity>'"
+    if not SHAPE_WRITTEN_BY_RE.search(stripped):
+        return False, "FAIL missing 'Written-by: <identity>' line"
     return True, "ok"
 
 

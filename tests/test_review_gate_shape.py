@@ -59,7 +59,10 @@ def evaluate(reviews, files=None):
 class ReviewObjectShapeTest(unittest.TestCase):
     """#400: the gate must read the body, not trust the object's existence."""
 
-    def test_the_object_from_396_fails_because_the_last_line_is_prose(self):
+    def test_the_object_from_396_passes_because_the_attribution_is_anywhere(self):
+        # The same body that failed while the gate demanded a *trailing*
+        # attribution: a section appended after `Written-by:` does not make the
+        # object unauthored, and 13 of the 16 live objects look like this.
         body = (
             "Verdict: PASS at {}\n"
             "Written-by: HugoXK-bot\n"
@@ -70,8 +73,19 @@ class ReviewObjectShapeTest(unittest.TestCase):
             "Note: this finding was appended after the attribution line."
         ).format(HEAD[:7])
         ok, detail = evaluate([review(body)])
+        self.assertTrue(ok, detail)
+        self.assertIn("approving review", detail)
+
+    def test_a_body_with_no_attribution_at_all_fails(self):
+        body = (
+            "Verdict: PASS at {}\n"
+            "Reviewer: Daythread Reviewer 1\n"
+            "\n"
+            "Diff review: nothing says who wrote this."
+        ).format(HEAD[:7])
+        ok, detail = evaluate([review(body)])
         self.assertFalse(ok, detail)
-        self.assertIn("FAIL last line must be 'Written-by:", detail)
+        self.assertIn("FAIL missing 'Written-by:", detail)
 
     def test_the_same_body_with_the_attribution_last_passes(self):
         body = (
@@ -112,8 +126,31 @@ class ReviewObjectShapeTest(unittest.TestCase):
         ok, detail = evaluate([review(body)])
         self.assertTrue(ok, detail)
 
+    def test_a_shaped_changes_requested_object_blocks_and_names_its_branch(self):
+        body = (
+            "Verdict: REQUEST_CHANGES at {}\n"
+            "Reviewer: Daythread Reviewer 1\n"
+            "\n"
+            "Diff review: two findings, both blocking.\n"
+            "\n"
+            "Written-by: HugoXK-bot"
+        ).format(HEAD[:7])
+        ok, detail = evaluate([review(body, state="CHANGES_REQUESTED")])
+        self.assertFalse(ok, detail)
+        self.assertIn("REQUEST_CHANGES", detail)
+        self.assertIn("changes-requested review", detail)
+
+    def test_an_unshaped_changes_requested_object_blocks_as_no_authored_verdict(self):
+        body = (
+            "Verdict: REQUEST_CHANGES at {}\n"
+            "Reviewer: Daythread Reviewer 1"
+        ).format(HEAD[:7])
+        ok, detail = evaluate([review(body, state="CHANGES_REQUESTED")])
+        self.assertFalse(ok, detail)
+        self.assertIn("no object is an authored verdict", detail)
+        self.assertIn("Written-by:", detail)
+
     def test_a_docs_only_pull_request_still_needs_no_object(self):
-        ok, detail = evaluate([], files=[{"filename": "docs/review.md"}])
         with patch.object(review_gate, "api", FakeApi(reviews=[], files=[{"filename": "docs/review.md"}])):
             ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", True)
         self.assertTrue(ok, detail)

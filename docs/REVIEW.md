@@ -3,20 +3,43 @@
 `main` is protected. A pull request merges only when:
 
 - `ci-ok` is green (lint, tests, coverage, bench smoke);
-- `review-gate` is green, meaning **`HugoXK-bot` posted a PASS at the current
-  head SHA**.
+- `review-gate` is green, meaning **`HugoXK-bot` posted an authored PASS bound
+  to the current head SHA**. An `APPROVED` state alone is not a verdict: the
+  body has to carry the three lines below, because two review seats share the
+  one login and the body is the only authorship signal the API carries.
 
 The reviewer identity is separate from the author. `HugoXK-bot` may not PASS a
 tip authored by `HugoXK-bot`. A new commit moves the head and voids an older PASS.
 
 ## Where a PASS can be posted
 
-1. A PR review by `HugoXK-bot` with `APPROVED`.
-2. A `COMMENTED` review whose body contains `Verdict: PASS`.
+1. A PR review by `HugoXK-bot` with `APPROVED` whose body passes the shape
+   check below.
+2. A `COMMENTED` review whose body contains `Verdict: PASS` and passes it.
 3. A PR issue comment containing the head SHA and `Verdict: PASS`.
 4. A commit comment on the head SHA containing `Verdict: PASS`.
 5. T0 docs-only auto-pass when every changed file is documentation and the
    reviewer posted no verdict. An explicit `REQUEST_CHANGES` still blocks.
+
+### What an authored verdict looks like
+
+A review object (`APPROVED`, `CHANGES_REQUESTED`, or a `COMMENTED` body carrying
+a verdict) has to pass three rules; a comment-style PASS needs rule 1 only,
+because GitHub supplies its author.
+
+1. The first non-empty line binds the head through the same adjacent-token rule
+   every other parse uses: `Verdict: <PASS|REQUEST_CHANGES> at <sha>`, with at
+   least a seven-hex prefix and no wrapper between `at` and the sha.
+2. A `Reviewer:` line naming the seat. It may sit anywhere in the body.
+3. A `Written-by: <identity>` line. It may sit anywhere in the body: appending
+   findings after the attribution does not make the object unauthored, and
+   `verdict-lint.sh` accepts the line in the same place, so the two agree.
+
+Fenced code blocks and `>`-quoted lines are stripped before any of this, so a
+quoted example never counts as a verdict or an attribution. An object that fails
+a rule is dropped from the verdict list and named in the gate summary; if no
+other object survives, the context goes red with
+`no object is an authored verdict: <rule>` rather than passing on state alone.
 
 `REQUEST_CHANGES` always blocks, even if an earlier PASS exists. The newest
 verdict wins. A new commit re-arms the requirement: the verdict binds to the
