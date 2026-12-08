@@ -99,6 +99,24 @@ def _preview(row: Dict[str, Any], preview: bool) -> Tuple[str, str]:
     return title, body
 
 
+def _failure_reason(returncode: int, detail: str, title: str, body: str) -> str:
+    """A persisted failure reason that never carries the preview text.
+
+    A failing ``--adapter command`` script commonly prints the argv it could
+    not handle, and on ``--preview`` that argv contains the brief. The exact
+    title and body are replaced before the secret-shaped redaction runs, so
+    neither ``last_error`` nor its JSON/DSAR export holds a second copy.
+    """
+    text = detail
+    for label, value in (("body", body), ("title", title)):
+        if value:
+            text = text.replace(value, "[redacted:notification-{}]".format(label))
+    text = redact(text)
+    if not text:
+        return "adapter exited {}".format(returncode)
+    return "adapter exited {}: {}".format(returncode, text)
+
+
 def _report(
     row: Dict[str, Any], adapter: str, status: str, reason: str,
     preview: bool = False,
@@ -167,9 +185,9 @@ def deliver(
             timeout=max(0.1, float(timeout)), check=False,
         )
         ok = proc.returncode == 0
-        error = None if ok else redact(
-            (proc.stderr or proc.stdout or "").strip()
-            or "adapter exited {}".format(proc.returncode)
+        error = None if ok else _failure_reason(
+            proc.returncode, (proc.stderr or proc.stdout or "").strip(),
+            title, body,
         )
     except subprocess.TimeoutExpired:
         # The exception string carries the argv, which is the preview body on

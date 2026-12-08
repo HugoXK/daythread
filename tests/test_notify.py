@@ -45,6 +45,16 @@ class NotifyTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
+    def echo_script(self, code=7):
+        """An adapter that prints the argv it could not handle."""
+        path = self.home / "echo.sh"
+        path.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nexit {}\n".format(code),
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return str(path)
+
     def script(self, code=0, name="notify.sh"):
         path = self.home / name
         path.write_text(
@@ -188,6 +198,22 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("0", proc.stdout.splitlines()[0])
         self.assertIn("提醒正文", proc.stdout)
+
+    def test_a_failing_echo_does_not_store_the_preview_body(self):
+        # A failing --adapter command often prints the argv it could not
+        # handle; on --preview that argv is the brief (#456).
+        result = notify.deliver(
+            self.conn, "n1", adapter="command", command=self.echo_script(),
+            preview=True,
+        )
+        self.assertFalse(result["delivered"])
+        row = self.row()
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("exited 7", row["last_error"])
+        self.assertIn("[redacted:notification-body]", row["last_error"])
+        for leaked in (SECRET, "maya@example.com", "Morning brief"):
+            self.assertNotIn(leaked, row["last_error"])
+            self.assertNotIn(leaked, result["error"])
 
     def test_a_timeout_does_not_store_the_preview_body(self):
         slow = self.home / "slow.sh"

@@ -27,6 +27,10 @@
   or a provider-confirmed end completes the pass; a page cap or a next link on a
   foreign host leaves it incomplete, so unread rows are kept rather than
   deleted. Each page spends one governor slot.
+- A failed notification delivery no longer copies the preview brief into
+  `last_error` when the adapter echoes its argv (#456). The persisted reason is
+  `adapter exited N: ...` with the exact title and body replaced by
+  `[redacted:notification-title|body]` before the secret-shaped redaction runs.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when

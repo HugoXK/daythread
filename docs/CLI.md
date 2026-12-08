@@ -1381,8 +1381,10 @@ adapter accepted. A row is claimed (`sending`, with a `claimed_at` lease) before
 the adapter runs, so two shells cannot deliver it twice; a dead process's claim
 is taken over after ten minutes. A third failure moves the row to
 `dead_letter`, which is terminal: create a new notification after fixing the
-adapter. A timeout stores the timeout, not the argv, so `--preview` text never
-reaches `last_error`. `send` exits 1 on a failed delivery, `flush` if any row
+adapter. A timeout stores the timeout, and a failed attempt stores
+`adapter exited N: ...` with the exact title and body replaced by
+`[redacted:notification-title|body]`, so `--preview` text never reaches
+`last_error`. `send` exits 1 on a failed delivery, `flush` if any row
 failed. `GET /v1/today` exposes the same sections and citations while keeping
 the legacy top-level fields.
 
