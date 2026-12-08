@@ -25,6 +25,7 @@ from . import (
     breakers,
     brief,
     budgets,
+    completion,
     compliance,
     connector_governor,
     connector_schema,
@@ -322,6 +323,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="machine-readable report with no paths or secrets",
     )
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
+    completion_p = sub.add_parser(
+        "completion", help="print a shell completion script (bash, zsh, fish)"
+    )
+    completion_p.add_argument("shell", choices=sorted(completion.RENDERERS))
 
     config = sub.add_parser("config", help="show or set local settings")
     config_sub = config.add_subparsers(dest="config_cmd", required=True)
@@ -1330,6 +1335,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         # migrate) the database and bind the network context first, none of
         # which a schema check may touch.
         return _connector_validate(args)
+    if args.cmd == "completion":
+        # #123: a completion only prints words derived from the parser. Like
+        # `connector validate`, it must not create a home or open the database.
+        sys.stdout.write(completion.render(args.shell, parser))
+        return 0
 
     conn = None
     try:

@@ -153,7 +153,7 @@ dt init
 ## Command map
 
 ```text
-dt init | migrate | doctor | demo
+dt init | migrate | doctor | demo | completion bash|zsh|fish
 
 dt fact add|list|show|edit|rm|search|extract|history
 dt fact pin|unpin|archive|restore|importance|explain-score|decay|archive-stale
