@@ -1880,19 +1880,49 @@ def _ics_add_months(moment: datetime, months: int) -> datetime:
     return moment.replace(year=year, month=month, day=day)
 
 
-def _ics_expand(start: datetime, rule: Dict[str, str], now: datetime) -> List[datetime]:
+#: Recurrence parts this reader understands. Anything else on a rule whose
+#: FREQ it does understand is refused for that event, because expanding on the
+#: plain DTSTART cadence would store dates the file never asked for.
+_ICS_SUPPORTED_RULE_PARTS = {"FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY"}
+_ICS_MAX_INTERVAL = 366
+
+
+def _ics_expand(
+    start: datetime, rule: Dict[str, str], now: datetime
+) -> Optional[List[datetime]]:
     """Expand 90 days ahead, at most 200 instances (COUNT counts from the start).
 
     Without COUNT the scan jumps to yesterday so a daily series begun years ago
     still yields today instead of exhausting the scanned-step cap in the past.
+    ``None`` means the rule is valid iCalendar this reader cannot expand
+    faithfully (a ``BYMONTHDAY``, an ordinal ``BYDAY``, a ``DAILY`` weekday
+    filter, an interval past the ceiling); the caller skips that event rather
+    than storing a series on the wrong cadence.
     """
     freq = (rule.get("FREQ") or "").upper()
     if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
         return [start]
+    if set(rule) - _ICS_SUPPORTED_RULE_PARTS:
+        return None
+    weekdays: List[int] = []
+    if rule.get("BYDAY"):
+        # Plain weekday tokens are understood for WEEKLY only; an ordinal token
+        # (``-1FR``, ``2MO``) or a BYDAY filter on another frequency is not.
+        if freq != "WEEKLY":
+            return None
+        for token in str(rule["BYDAY"]).split(","):
+            token = token.strip().upper()
+            if not token or any(ch.isdigit() for ch in token):
+                return None
+            day = _ICS_WEEKDAYS.get(token[-2:])
+            if day is None:
+                return None
+            weekdays.append(day)
+        weekdays = sorted(set(weekdays))
     counted = str(rule.get("COUNT") or "").isdigit()
     limit = min(int(rule["COUNT"]), ICS_MAX_OCCURRENCES) if counted else ICS_MAX_OCCURRENCES
     interval = int(rule["INTERVAL"]) if str(rule.get("INTERVAL") or "").isdigit() else 1
-    interval = max(1, interval)
+    interval = min(max(1, interval), _ICS_MAX_INTERVAL)
     horizon = now + timedelta(days=ICS_HORIZON_DAYS)
     until = None
     if rule.get("UNTIL"):
@@ -1900,46 +1930,50 @@ def _ics_expand(start: datetime, rule: Dict[str, str], now: datetime) -> List[da
             until, _ = _ics_datetime(rule["UNTIL"], {}, timezone.utc)
         except ValueError:
             pass
-    weekdays = sorted({
-        _ICS_WEEKDAYS[token.strip().upper()[-2:]]
-        for token in (rule.get("BYDAY") or "").split(",")
-        if token.strip().upper()[-2:] in _ICS_WEEKDAYS
-    })
     starts: List[datetime] = []
     scanned, floor = 0, now - timedelta(days=1)
-    if freq == "WEEKLY" and weekdays:
-        week = start - timedelta(days=start.weekday())
-        if not counted and week < floor:
-            week += timedelta(weeks=int((floor - week).total_seconds() // (604800 * interval)) * interval)
-        while scanned < ICS_MAX_SCANNED and len(starts) < limit and week <= horizon:
-            for day in weekdays:
-                moment, scanned = week + timedelta(days=day), scanned + 1
-                if moment < start or moment > horizon:
-                    continue
-                if until is not None and moment > until:
-                    return starts
-                starts.append(moment)
-                if len(starts) >= limit:
-                    break
-            week += timedelta(weeks=interval)
-        return starts
-    moment = start
-    if not counted and freq in ("DAILY", "WEEKLY") and moment < floor:
-        days = interval if freq == "DAILY" else 7 * interval
-        moment += timedelta(days=days * int((floor - moment).total_seconds() // (days * 86400)))
-    while scanned < ICS_MAX_SCANNED and len(starts) < limit and moment <= horizon:
-        if until is not None and moment > until:
-            break
-        starts.append(moment)
-        scanned += 1
-        if freq == "DAILY":
-            moment += timedelta(days=interval)
-        elif freq == "WEEKLY":
-            moment += timedelta(weeks=interval)
-        elif freq == "MONTHLY":
-            moment = _ics_add_months(moment, interval)
-        else:
-            moment = _ics_add_months(moment, 12 * interval)
+    try:
+        if freq == "WEEKLY" and weekdays:
+            week = start - timedelta(days=start.weekday())
+            if not counted and week < floor:
+                week += timedelta(
+                    weeks=int((floor - week).total_seconds() // (604800 * interval)) * interval
+                )
+            while scanned < ICS_MAX_SCANNED and len(starts) < limit and week <= horizon:
+                for day in weekdays:
+                    moment, scanned = week + timedelta(days=day), scanned + 1
+                    if moment < start or moment > horizon:
+                        continue
+                    if until is not None and moment > until:
+                        return starts
+                    starts.append(moment)
+                    if len(starts) >= limit:
+                        break
+                week += timedelta(weeks=interval)
+            return starts
+        moment = start
+        if not counted and freq in ("DAILY", "WEEKLY") and moment < floor:
+            days = interval if freq == "DAILY" else 7 * interval
+            moment += timedelta(
+                days=days * int((floor - moment).total_seconds() // (days * 86400))
+            )
+        while scanned < ICS_MAX_SCANNED and len(starts) < limit and moment <= horizon:
+            if until is not None and moment > until:
+                break
+            starts.append(moment)
+            scanned += 1
+            if freq == "DAILY":
+                moment += timedelta(days=interval)
+            elif freq == "WEEKLY":
+                moment += timedelta(weeks=interval)
+            elif freq == "MONTHLY":
+                moment = _ics_add_months(moment, interval)
+            else:
+                moment = _ics_add_months(moment, 12 * interval)
+    except (OverflowError, ValueError):
+        # A syntactically fine number can still leave the datetime range; that is
+        # bad file content, not a Daythread bug, so refuse the event typed.
+        return None
     return starts
 
 
@@ -2021,10 +2055,12 @@ def _sync_local_ics(
             end = start + (timedelta(days=1) if all_day else timedelta(hours=1))
         duration = end - start
         if duration.total_seconds() < 0:
-            duration = timedelta(hours=1)
+            duration = timedelta(days=1) if all_day else timedelta(hours=1)
         title = _ics_text(event, "SUMMARY") or "(untitled event)"
         rule = _ics_rule(_ics_text(event, "RRULE")) if event.get("RRULE") else {}
         starts = _ics_expand(start, rule, now) if rule else [start]
+        if starts is None:
+            continue
         base = _ics_text(event, "UID") or "{}:{}".format(title, start.isoformat())
         for occurrence in starts:
             payload: Dict[str, Any] = {

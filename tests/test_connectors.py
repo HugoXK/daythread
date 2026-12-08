@@ -465,6 +465,77 @@ class ConnectorTest(unittest.TestCase):
         )
         self.assertTrue(any("weekly-" in item["external_id"] for item in items))
 
+    def test_local_ics_skips_recurrences_it_cannot_expand(self):
+        document = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:monthly-byday
+SUMMARY:Last Friday
+DTSTART:20261207T090000Z
+RRULE:FREQ=MONTHLY;BYDAY=-1FR;COUNT=3
+END:VEVENT
+BEGIN:VEVENT
+UID:monthly-bymonthday
+SUMMARY:Fifteenth
+DTSTART:20261207T090000Z
+RRULE:FREQ=MONTHLY;BYMONTHDAY=15;COUNT=3
+END:VEVENT
+BEGIN:VEVENT
+UID:daily-byday
+SUMMARY:Mondays
+DTSTART:20261207T090000Z
+RRULE:FREQ=DAILY;BYDAY=MO;COUNT=3
+END:VEVENT
+BEGIN:VEVENT
+UID:weekly-supported
+SUMMARY:Weekly
+DTSTART:20261207T090000Z
+RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=2
+END:VEVENT
+END:VCALENDAR
+"""
+        path = self._write_feed("rules.ics", document)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        keys = [item["external_id"] for item in items]
+        self.assertFalse(any("monthly-byday" in key for key in keys))
+        self.assertFalse(any("monthly-bymonthday" in key for key in keys))
+        self.assertFalse(any("daily-byday" in key for key in keys))
+        self.assertEqual(
+            [item["payload"]["start"] for item in items
+             if "weekly-supported" in item["external_id"]],
+            ["2026-12-07T09:00:00+00:00", "2026-12-14T09:00:00+00:00"],
+        )
+
+    def test_local_ics_clamps_a_hostile_interval(self):
+        document = ICS_FIXTURE.replace(
+            "FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3",
+            "FREQ=DAILY;INTERVAL=999999999999",
+        )
+        path = self._write_feed("hostile.ics", document)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        starts = [item["payload"]["start"] for item in items
+                  if "weekly-review" in item["external_id"]]
+        self.assertLessEqual(len(starts), 1)
+
+    def test_local_ics_all_day_inverted_end_stays_one_day(self):
+        document = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:inverted
+SUMMARY:Inverted
+DTSTART;VALUE=DATE:20261208
+DTEND;VALUE=DATE:20261201
+END:VEVENT
+END:VCALENDAR
+"""
+        path = self._write_feed("inverted.ics", document)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["payload"]["end"], "2026-12-09T00:00:00+00:00")
+
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
         self.assertEqual(spec.auth, "oauth2")
