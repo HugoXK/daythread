@@ -296,6 +296,12 @@ dt config set connector.local.rss.path "/absolute/path/feed.xml"
 dt connector connect local.rss
 dt connector sync local.rss
 
+# Local Maildir (no OAuth, no network, no sending).
+dt config set connector.local.maildir.path "/absolute/path/Maildir"
+dt connector connect local.maildir
+dt connector sync local.maildir
+dt connector call local.maildir list_messages
+
 # Local weather cache (no OAuth, no network, no location lookup).
 dt config set connector.local.weather.path "/absolute/path/forecast.json"
 dt connector connect local.weather

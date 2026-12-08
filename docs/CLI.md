@@ -1184,6 +1184,26 @@ mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
 same schema. See `docs/CONNECTOR-SDK.md`.
 
+### Local connectors (no OAuth)
+
+`local.rss` reads one RSS 2.0 or Atom file and `local.maildir` reads a Maildir
+folder (`cur/`, `new/`). Both are read-only, open no socket, and store items
+only after `connect`.
+
+```bash
+dt config set connector.local.rss.path "/absolute/path/feed.xml"
+dt connector connect local.rss && dt connector sync local.rss
+dt config set connector.local.maildir.path "/absolute/path/Maildir"
+dt connector connect local.maildir && dt connector sync local.maildir
+dt connector call local.maildir list_messages
+```
+
+The path must be absolute. A symlink, a special file, a Maildir without
+`cur/` or `new/`, or an oversized feed/message is refused typed. `local.maildir`
+stores headers, the first inline `text/plain` body, and attachment
+name/type/size — never the attachment bytes — and skips one unreadable or
+oversize message instead of failing the whole folder.
+
 ### Local weather cache (no OAuth)
 
 `local.weather` reads one JSON forecast file and never calls a network or looks

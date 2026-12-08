@@ -213,6 +213,14 @@ class ConnectorTest(unittest.TestCase):
         path.write_bytes(data)
         return path
 
+    def _write_maildir(self, name, messages):
+        root = Path(self.tmp.name) / name
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for box, filename, text in messages:
+            (root / box / filename).write_text(text, encoding="utf-8")
+        return root
+
     def test_local_rss_manifest_is_read_only(self):
         spec = connectors.get_connector("local.rss")
         self.assertEqual(spec.auth, "local")
@@ -407,6 +415,258 @@ class ConnectorTest(unittest.TestCase):
         connectors.sync(self.conn, "local.rss")
         result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
         self.assertEqual(result["result"]["count"], 1)
+
+    def test_local_maildir_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.maildir")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual(spec.local_path, "directory")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_messages"})
+
+    def test_local_maildir_maps_headers_body_and_attachment_metadata(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE),
+                ("new", "1700000001.M2P2.host", MAILDIR_PLAIN_MESSAGE),
+            ],
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        events = {item["external_id"]: item["payload"] for item in items}
+        plan = events["plan-1@example.com"]
+        self.assertEqual(plan["sender"], "Ada <ada@example.com>")
+        self.assertEqual(plan["subject"], "Quarterly plan")
+        self.assertEqual(plan["body"], "Let us review the plan.")
+        self.assertEqual(plan["ts"], "2026-12-07T09:30:00+00:00")
+        self.assertEqual(
+            plan["attachments"],
+            [{"filename": "plan.pdf", "content_type": "application/pdf", "bytes": 5}],
+        )
+        plain = events["note-2@example.com"]
+        self.assertEqual(plain["subject"], "A note")
+        self.assertNotIn("attachments", plain)
+
+    def test_local_maildir_connect_seeds_the_path_and_sync_is_idempotent(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.maildir")["path"], str(root)
+        )
+        first = connectors.sync(self.conn, "local.maildir")
+        second = connectors.sync(self.conn, "local.maildir")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_maildir_connect_refuses_a_non_maildir_path(self):
+        regular = self._write_feed("not-a-maildir", "hello")
+        set_setting(self.conn, "connector.local.maildir.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("not a directory", str(caught.exception))
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        set_setting(self.conn, "connector.local.maildir.path", str(empty))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("not a Maildir", str(caught.exception))
+
+    def test_local_maildir_refuses_a_symlinked_root_and_skips_a_linked_message(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.maildir.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("symlink", str(caught.exception))
+
+        inside = root / "cur" / "linked-message"
+        inside.symlink_to(root / "cur" / "1700000000.M1P1.host:2,S")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        self.assertEqual(len(items), 1)
+
+    def test_local_maildir_skips_one_bad_message_and_falls_back_to_the_filename(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE),
+                ("cur", "1700000002.M3P3.host", MAILDIR_NO_ID_MESSAGE),
+            ],
+        )
+        (root / "cur" / "huge").write_bytes(
+            b"From: x\n\n" + b"x" * (connectors.MAILDIR_MAX_MESSAGE_BYTES + 1)
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        self.assertEqual(len(items), 2)
+        self.assertFalse(any(item["external_id"] == "huge" for item in items))
+        self.assertIn(
+            "cur/1700000002.M3P3.host", [item["external_id"] for item in items]
+        )
+
+    def test_local_maildir_survives_a_bogus_charset_and_a_huge_date(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_BAD_CHARSET_MESSAGE),
+                ("cur", "1700000001.M2P2.host:2,S", MAILDIR_HUGE_DATE_MESSAGE),
+                ("cur", "1700000002.M3P3.host:2,S", MAILDIR_MESSAGE),
+            ],
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        result = connectors.sync(self.conn, "local.maildir")
+        # One odd charset and one unrepresentable Date must not abort the folder.
+        self.assertEqual(result["inserted"], 3)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        bodies = {item["external_id"]: item["payload"] for item in listed["result"]["items"]}
+        self.assertIn("still readable", bodies["bad-charset@example.com"]["body"])
+
+    def test_local_maildir_reads_new_before_cur_so_unread_mail_is_not_starved(self):
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for index in range(connectors.MAILDIR_MAX_SCANNED + 5):
+            (root / "cur" / "{:010d}.M{}P1.host:2,S".format(index, index)).write_text(
+                MAILDIR_PLAIN_MESSAGE, encoding="utf-8"
+            )
+        (root / "new" / "9999999999.MZP1.host").write_text(
+            MAILDIR_MESSAGE, encoding="utf-8"
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        ids = {item["external_id"] for item in items}
+        self.assertIn("plan-1@example.com", ids)
+        # The scanned-file bound is the only ceiling on one pass; ``sync``
+        # applies ``max_items`` after dropping the rows it already stores.
+        self.assertEqual(len(items), connectors.MAILDIR_MAX_SCANNED)
+
+    def test_unread_mail_older_than_the_newest_window_is_still_stored(self):
+        # 120 newer read messages in ``cur`` plus one older unread one in
+        # ``new``: slicing the window by timestamp alone drops the unread
+        # message, and no later pass would ever bring it back.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for index in range(120):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<read-{:03d}@example.com>".format(index))
+            (root / "cur" / "1700000000.R{:03d}.host:2,S".format(index)).write_text(
+                text, encoding="utf-8"
+            )
+        unread = MAILDIR_PLAIN_MESSAGE.replace(
+            "Mon, 07 Dec 2026 10:00:00 +0000", "Mon, 07 Dec 2026 08:00:00 +0000"
+        ).replace("<note-2@example.com>", "<unread-old@example.com>")
+        (root / "new" / "1600000000.U001.host").write_text(unread, encoding="utf-8")
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        connectors.sync(self.conn, "local.maildir")
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertIn("unread-old@example.com", ids)
+
+    def test_a_maildir_larger_than_the_window_drains_across_syncs(self):
+        # A fixed newest-first window re-reads the same page forever: the tail of
+        # the folder is never stored. Stored rows must leave the window so the
+        # next pass reaches them.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        total = 130
+        for index in range(total):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<bulk-{:03d}@example.com>".format(index))
+            (root / "new" / "{:010d}.B{:03d}.host".format(index, index)).write_text(
+                text, encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        first = connectors.sync(self.conn, "local.maildir")
+        second = connectors.sync(self.conn, "local.maildir")
+        self.assertEqual(first["inserted"], 100)
+        self.assertEqual(second["inserted"], total - 100)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], total)
+
+    def test_a_maildir_past_the_staging_window_still_drains_to_the_last_message(self):
+        # A single pass used to stage only the newest 200 messages, and the
+        # drop of already-stored rows ran after that cap instead of before it:
+        # with 250 messages at ``max_items=100`` the third slice never existed,
+        # so the oldest 50 sat outside every window for good. 250 is the old
+        # staging cap + 50 — one more slice than the folder should need.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        total = 250
+        for index in range(total):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<deep-{:03d}@example.com>".format(index))
+            (root / "new" / "{:010d}.D{:03d}.host".format(index, index)).write_text(
+                text, encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        inserted = [
+            connectors.sync(self.conn, "local.maildir")["inserted"] for _ in range(4)
+        ]
+        # 100 + 100 + 50 + 0: the third pass is the one the staging cap used to
+        # swallow, and the fourth shows the folder is drained, not retried.
+        self.assertEqual(inserted, [100, 100, 50, 0])
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], total)
+
+    def test_local_maildir_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        outside = Path(self.tmp.name) / "outside"
+        (outside / "cur").mkdir(parents=True)
+        (outside / "new").mkdir()
+        (outside / "cur" / "leak").write_text(MAILDIR_PLAIN_MESSAGE, encoding="utf-8")
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.maildir")
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], 0)
 
     def test_local_weather_manifest_is_read_only(self):
         spec = connectors.get_connector("local.weather")
@@ -1763,3 +2023,57 @@ class GovernorWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MAILDIR_MESSAGE = """From: Ada <ada@example.com>
+To: me@example.com
+Subject: Quarterly plan
+Date: Mon, 07 Dec 2026 09:30:00 +0000
+Message-ID: <plan-1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b1"
+
+--b1
+Content-Type: text/plain; charset=utf-8
+
+Let us review the plan.
+--b1
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="plan.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0=
+--b1--
+"""
+
+MAILDIR_PLAIN_MESSAGE = """From: Bo <bo@example.com>
+Subject: A note
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <note-2@example.com>
+
+Just one line.
+"""
+
+MAILDIR_BAD_CHARSET_MESSAGE = """From: Odd <odd@example.com>
+Subject: Bogus charset
+Date: Mon, 07 Dec 2026 09:00:00 +0000
+Message-ID: <bad-charset@example.com>
+Content-Type: text/plain; charset=x-no-such-charset
+
+still readable
+"""
+
+MAILDIR_HUGE_DATE_MESSAGE = """From: Time <time@example.com>
+Subject: Huge date
+Date: Mon, 07 Dec 999999999999 09:30:00 +0000
+Message-ID: <huge-date@example.com>
+
+body
+"""
+
+MAILDIR_NO_ID_MESSAGE = """From: Cy <cy@example.com>
+Subject: No id
+Date: Mon, 07 Dec 2026 11:00:00 +0000
+
+Fallback identifier.
+"""

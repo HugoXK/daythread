@@ -42,6 +42,13 @@
         "none"
       ]
     },
+    "local_path": {
+      "type": "string",
+      "enum": [
+        "file",
+        "directory"
+      ]
+    },
     "oauth_provider": {
       "type": "string",
       "pattern": "^$|^[a-z0-9]+(\\.[a-z0-9-]+)*$",

@@ -347,6 +347,12 @@ class ConnectionsPageTest(WorkspaceTest):
         self.assertIn("Connect local file", body)
         self.assertNotIn("oauth.local.client_id", body)
 
+    def test_local_maildir_card_says_folder_and_uses_its_own_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.maildir"', body)
+        self.assertIn("dt config set connector.local.maildir.path", body)
+        self.assertIn("Connect local folder", body)
+
     def test_local_weather_card_uses_its_own_path(self):
         _, _, body = self.get("/ui/connections")
         self.assertIn('data-connector="local.weather"', body)
