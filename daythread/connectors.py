@@ -3316,16 +3316,22 @@ def revoke(
     if spec.auth == "oauth2" and home is not None:
         from .oauth import TokenStore, get_oauth_config, record_audit, revoke_token
 
-        store = TokenStore(conn, home)
-        token = store.load(connector_id)
+        store = None
+        token = None
+        try:
+            store = TokenStore(conn, home)
+            token = store.load(connector_id)
+        except Exception:  # noqa: BLE001 - a broken token row must not block a revoke
+            token = None
         if token:
             try:
                 config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
                 provider_revocation = revoke_token(spec.oauth_provider, token, config, opener)
             except Exception:  # noqa: BLE001 - the user asked for the token gone
                 provider_revocation = "failed"
-            store.delete(connector_id)
             record_audit(conn, "revoke", connector_id, token)
+        if store is not None:
+            store.delete(connector_id)
     if not already:
         conn.execute(
             "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "

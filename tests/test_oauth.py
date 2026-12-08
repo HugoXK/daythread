@@ -501,6 +501,23 @@ class OAuthRevocationTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("already disconnected", err.getvalue())
 
+    def test_revoke_survives_a_corrupt_token_row(self):
+        set_setting(self.conn, "oauth.github.client_id", "gh-client")
+        self._connect("github.notifications", "1.0.0", "notifications")
+        self.conn.execute(
+            "UPDATE secrets SET ciphertext = 'corrupted' WHERE name = ?",
+            ("oauth.github.notifications",),
+        )
+        self.conn.commit()
+        endpoint = CountingRevokeEndpoint()
+        result = connectors.revoke(
+            self.conn, self.home, "github.notifications", opener=endpoint
+        )
+        self.assertEqual(result["status"], "disconnected")
+        self.assertIsNone(
+            oauth.TokenStore(self.conn, self.home).load("github.notifications")
+        )
+
     def test_unknown_connector_rejected(self):
         with self.assertRaises(connectors.ValidationError):
             connectors.revoke(self.conn, self.home, "nope")
