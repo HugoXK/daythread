@@ -141,8 +141,9 @@ class ConnectorSpec:
     # before and drops the local row when the provider no longer lists it.
     # The default keeps feed-like connectors append-only.
     reconcile: bool = False
-    # A local connector points at one file by default; a Maildir points at a
-    # directory. ``connect`` validates the shape before seeding the path.
+    # A local connector points at one file by default; a Maildir or a notes
+    # directory points at a directory. ``connect`` validates the shape
+    # before seeding the path.
     local_path: str = "file"
 
 
@@ -2172,6 +2173,187 @@ def _sync_local_maildir(
     # instead of re-reading its first page forever. A plain date sort here would
     # push older unread mail out of that slice for good.
     return _MaildirListing(unread + read, (item["external_id"] for item in unread))
+#: Local notes indexing bounds. One pass reads at most 500 documents out of a
+#: 5000-entry scan, eight directories deep; a text file is capped at 512 KiB and
+#: a PDF contributes metadata only. A symlink or special file is skipped.
+FILES_MAX_DOCUMENTS = 500
+FILES_MAX_SCANNED = 5000
+FILES_MAX_DEPTH = 8
+FILES_MAX_BYTES = 512 * 1024
+FILES_TEXT_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".org", ".adoc")
+FILES_PDF_SUFFIXES = (".pdf",)
+
+
+class _FilesListing(list):
+    """Files result that says whether the walk or the item cap truncated it.
+
+    ``sync`` slices every listing to ``connector.max_items`` before storing it,
+    so a mirror cannot infer completeness from the returned length. Only a pass
+    that saw the whole directory may delete a row; the flag travels with the
+    listing the way the GitHub and Feishu listings do.
+    """
+
+    def __init__(
+        self, items: List[Dict[str, Any]], complete: bool, capped: bool
+    ) -> None:
+        super(_FilesListing, self).__init__(items)
+        self.complete = complete
+        self.capped = capped
+
+
+def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
+    """Regular note files under ``root``, relative path order, and two flags.
+
+    ``os.walk`` does not follow a symlinked directory; a symlinked file is
+    skipped explicitly because the reader opens with ``O_NOFOLLOW``. Hidden
+    directories and files are ignored so a repository's ``.git`` is not indexed.
+    The second return value is true when the scan budget stopped the walk, and
+    the third when a directory could not be listed at all: without ``onerror``
+    ``os.walk`` reports an unreadable directory as an empty one, and the caller
+    must not treat that as a complete listing.
+    """
+    found: List[Path] = []
+    scanned = 0
+    unreadable = False
+
+    def _onerror(_exc: OSError) -> None:
+        # Keep walking the siblings that are readable; the flag keeps the pass
+        # from deleting the rows it merely failed to see.
+        nonlocal unreadable
+        unreadable = True
+
+    for current, dirs, names in os.walk(
+        str(root), followlinks=False, onerror=_onerror
+    ):
+        here = Path(current)
+        depth = len(here.relative_to(root).parts)
+        dirs[:] = sorted(
+            name
+            for name in dirs
+            if not name.startswith(".")
+            and not os.path.islink(os.path.join(current, name))
+        )
+        if depth >= FILES_MAX_DEPTH:
+            dirs[:] = []
+        for name in sorted(names):
+            if scanned >= FILES_MAX_SCANNED:
+                break
+            scanned += 1
+            if name.startswith("."):
+                continue
+            path = here / name
+            suffix = path.suffix.lower()
+            if suffix not in FILES_TEXT_SUFFIXES and suffix not in FILES_PDF_SUFFIXES:
+                continue
+            try:
+                info = os.lstat(str(path))
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            found.append(path)
+        if scanned >= FILES_MAX_SCANNED:
+            break
+    return found, scanned >= FILES_MAX_SCANNED, unreadable
+
+
+def _files_title(path: Path, text: str) -> str:
+    """The first Markdown heading, else the first non-empty line, else the stem."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                return heading[:200]
+        return stripped[:200]
+    return path.stem[:200] or "(untitled note)"
+
+
+def _files_time(path: Path) -> str:
+    try:
+        mtime = os.lstat(str(path)).st_mtime
+    except OSError:
+        mtime = 0.0
+    try:
+        return (
+            datetime.fromtimestamp(mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    except (OverflowError, OSError, ValueError):
+        return datetime(1970, 1, 1, tzinfo=timezone.utc).isoformat()
+
+
+def _action_local_files_list_documents(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.files", kind="note")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_files(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Index Markdown/text notes in a directory; PDFs are metadata only."""
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.files has no configured path; set connector.local.files.path "
+            "and run dt connector connect local.files"
+        )
+    root = Path(raw_path)
+    # ``is_dir()`` follows a symlink, so re-run the connect-time shape check at
+    # sync time; a root swapped for a link after connect must not index notes
+    # from outside the configured directory.
+    _require_local_directory(root, "local.files", "notes")
+    walked, scan_capped, unreadable = _files_walk(root)
+    items: List[Dict[str, Any]] = []
+    for path in walked:
+        relative = path.relative_to(root).as_posix()
+        suffix = path.suffix.lower()
+        try:
+            size = os.lstat(str(path)).st_size
+        except OSError:
+            continue
+        payload: Dict[str, Any] = {
+            "title": path.stem[:200] or "(untitled note)",
+            "path": relative[:400],
+            "ts": _files_time(path),
+            "bytes": int(size),
+        }
+        if suffix in FILES_PDF_SUFFIXES:
+            payload["media"] = "application/pdf"
+            payload["snippet"] = "PDF, {} bytes; content is not extracted".format(size)
+            payload["body"] = ""
+        else:
+            try:
+                data = _read_local_feed(path, noun="local file", limit=FILES_MAX_BYTES)
+            except ProviderError:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            payload["media"] = "text/plain"
+            payload["title"] = _files_title(path, text)
+            payload["snippet"] = re.sub(r"\s+", " ", text).strip()[:280]
+            payload["body"] = text[:4000]
+        items.append(
+            {
+                "kind": "note",
+                "external_id": "file:{}".format(relative),
+                "payload": payload,
+            }
+        )
+        if len(items) >= FILES_MAX_DOCUMENTS:
+            break
+    item_capped = len(items) >= FILES_MAX_DOCUMENTS
+    capped = scan_capped or item_capped
+    return _FilesListing(
+        items, complete=not capped and not unreadable, capped=capped
+    )
+
+
 #: Weather cache bounds: a small JSON document, at most 14 forecast days.
 WEATHER_MAX_ENTRIES = 14
 WEATHER_MAX_BYTES = 256 * 1024
@@ -2771,6 +2953,22 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
         action_handlers={"list_entries": _action_local_rss_list_entries},
     ),
+    "local.files": ConnectorSpec(
+        id="local.files",
+        name="Local notes",
+        version="1.0.0",
+        auth="local",
+        scopes=["files.read"],
+        actions=[{"name": "list_documents", "risk": "read"}],
+        sync=_sync_local_files,
+        description="Index Markdown and text files in a local directory; no network.",
+        local_path="directory",
+        reconcile=True,
+        action_handlers={
+            "list_documents": _action_local_files_list_documents,
+        },
+    ),
+
     "local.maildir": ConnectorSpec(
         id="local.maildir",
         name="Local Maildir",
@@ -3155,8 +3353,12 @@ def connect(
         # check, so a connector with its own validator is matched first.
         if connector_id == "local.git":
             _require_local_git_repo(path, connector_id)
-        elif spec.local_path == "directory":
+        elif connector_id == "local.maildir":
             _require_local_maildir(path, connector_id)
+        elif connector_id == "local.files":
+            _require_local_directory(path, connector_id, "notes")
+        elif spec.local_path == "directory":
+            _require_local_directory(path, connector_id, "directory")
         else:
             _require_local_feed_file(path, connector_id)
         # The sync callable cannot read settings, so seed the path into state.
@@ -3844,8 +4046,9 @@ def sync(
     removed = 0
     # Only a pass that saw the whole provider queue may delete: a full page or
     # a truncated window leaves the rows GitHub did not list this time intact.
-    if reconcile and complete and len(listing) <= len(items):
-        current = {item["external_id"] for item in items}
+    explicit_complete = hasattr(listing, "complete")
+    if reconcile and complete and (explicit_complete or len(listing) <= len(items)):
+        current = {item["external_id"] for item in listing}
         for external_id in sorted(stored - current):
             existing = conn.execute(
                 "SELECT kind FROM connector_items "

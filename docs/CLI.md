@@ -1212,6 +1212,31 @@ stores headers, the first inline `text/plain` body, and attachment
 name/type/size — never the attachment bytes — and skips one unreadable or
 oversize message instead of failing the whole folder.
 
+### Local notes (no OAuth)
+
+`local.files` indexes Markdown and text files (`.md`, `.markdown`, `.txt`,
+`.rst`, `.org`, `.adoc`) under one absolute directory, eight levels deep. A PDF
+contributes its name, relative path, byte size, and mtime only; the content is
+not extracted. Symlinks, hidden paths, and special files are skipped, one pass
+stores at most 500 documents, and a text file over 512 KiB is skipped.
+
+```bash
+dt config set connector.local.files.path "/absolute/path/notes"
+dt connector connect local.files
+dt connector sync local.files
+dt connector call local.files list_documents
+```
+
+The connector is a state mirror: a note that changed is refreshed, and a note
+that was removed from the directory drops its stored item. Only a pass that
+walked the whole directory (under the 5000-entry/500-document bounds) deletes:
+a truncated pass leaves the existing rows alone. `connector.max_items`
+(default 100) still limits how many notes one sync stores, so raise it when the
+directory is larger than the window. An empty or temporarily unmounted
+directory is a valid, empty mirror and drops the stored notes; the files on disk
+remain the source of truth. A directory the process cannot list is not empty:
+that pass keeps the stored notes and retries on the next sync.
+
 ### Local weather cache (no OAuth)
 
 `local.weather` reads one JSON forecast file and never calls a network or looks

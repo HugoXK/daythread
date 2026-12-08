@@ -668,6 +668,154 @@ class ConnectorTest(unittest.TestCase):
         )
         self.assertEqual(listed["result"]["count"], 0)
 
+    def test_local_files_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.files")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual(spec.local_path, "directory")
+        self.assertTrue(spec.reconcile)
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_documents"})
+
+    def test_local_files_maps_notes_and_pdf_metadata(self):
+        root = Path(self.tmp.name) / "notes"
+        (root / "sub").mkdir(parents=True)
+        (root / "readme.md").write_text("# Roadmap\n\nShip it.\n", encoding="utf-8")
+        (root / "sub" / "plain.txt").write_text("just text\n", encoding="utf-8")
+        (root / "paper.pdf").write_bytes(b"%PDF-1.4 fake")
+        (root / "ignore.png").write_bytes(b"not a note")
+        (root / ".hidden.md").write_text("# no", encoding="utf-8")
+        (root / "link.md").symlink_to(root / "readme.md")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_files(now, state={"path": str(root)})
+        by_id = {item["external_id"]: item["payload"] for item in items}
+        self.assertEqual(
+            set(by_id), {"file:readme.md", "file:sub/plain.txt", "file:paper.pdf"}
+        )
+        self.assertEqual(by_id["file:readme.md"]["title"], "Roadmap")
+        self.assertIn("Ship it.", by_id["file:readme.md"]["body"])
+        self.assertEqual(by_id["file:sub/plain.txt"]["snippet"], "just text")
+        self.assertEqual(by_id["file:paper.pdf"]["media"], "application/pdf")
+        self.assertEqual(by_id["file:paper.pdf"]["body"], "")
+        self.assertIn("not extracted", by_id["file:paper.pdf"]["snippet"])
+
+    def test_local_files_connect_syncs_and_mirrors_a_changed_directory(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "a.md").write_text("# A\n\nfirst", encoding="utf-8")
+        (root / "b.txt").write_text("second", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        first = connectors.sync(self.conn, "local.files")
+        self.assertEqual(first["inserted"], 2)
+
+        (root / "a.md").write_text("# A\n\nchanged", encoding="utf-8")
+        second = connectors.sync(self.conn, "local.files")
+        self.assertEqual(second["updated"], 2)
+        row = self.conn.execute(
+            "SELECT payload FROM connector_items WHERE connector = ? AND external_id = ?",
+            ("local.files", "file:a.md"),
+        ).fetchone()
+        self.assertIn("changed", row["payload"])
+
+        (root / "b.txt").unlink()
+        third = connectors.sync(self.conn, "local.files")
+        self.assertEqual(third["removed"], 1)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_files_connect_refuses_a_file_and_a_symlink(self):
+        regular = self._write_feed("not-a-directory", "hello")
+        set_setting(self.conn, "connector.local.files.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.files")
+        self.assertIn("not a directory", str(caught.exception))
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.files.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.files")
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_local_files_mirror_still_deletes_above_the_default_window(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(150):
+            (root / "n{:03d}.md".format(index)).write_text(
+                "# note {}\n\nbody {}".format(index, index), encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        connectors.sync(self.conn, "local.files")
+
+        (root / "n000.md").unlink()
+        result = connectors.sync(self.conn, "local.files")
+        # The default connector window is 100 of 150 notes; deletion must not be
+        # suppressed by the window cut, and the removed note must not linger.
+        self.assertEqual(result["removed"], 1)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertNotIn("file:n000.md", ids)
+        self.assertNotIn("file:n149.md", ids)
+        self.assertEqual(len(ids), 100)
+
+    def test_an_unreadable_directory_does_not_empty_the_mirror(self):
+        # os.walk without onerror cannot tell "empty" from "could not list", so
+        # the reconcile pass deleted the rows it merely failed to see.
+        if os.geteuid() == 0:
+            self.skipTest("root can list a 000 directory")
+        root = Path(self.tmp.name) / "notes"
+        (root / "sub").mkdir(parents=True)
+        (root / "top.md").write_text("# Top\n\nbody", encoding="utf-8")
+        (root / "sub" / "inside.md").write_text("# In\n\nbody", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        self.assertEqual(connectors.sync(self.conn, "local.files")["inserted"], 2)
+
+        os.chmod(root / "sub", 0)
+        try:
+            result = connectors.sync(self.conn, "local.files")
+        finally:
+            os.chmod(root / "sub", 0o755)
+        self.assertEqual(result["removed"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 2)
+
+        restored = connectors.sync(self.conn, "local.files")
+        self.assertEqual(restored["removed"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 2)
+
+    def test_local_files_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "inside.md").write_text("# inside\n", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        connectors.sync(self.conn, "local.files")
+
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "secret.md").write_text("# secret\n", encoding="utf-8")
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.files")
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertEqual(ids, {"file:inside.md"})
     def test_local_weather_manifest_is_read_only(self):
         spec = connectors.get_connector("local.weather")
         self.assertEqual(spec.auth, "local")
