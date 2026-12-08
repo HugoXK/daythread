@@ -1873,11 +1873,19 @@ def _ics_rule(value: str) -> Dict[str, str]:
     }
 
 
-def _ics_add_months(moment: datetime, months: int) -> datetime:
+def _ics_anchor_months(moment: datetime, months: int) -> Optional[datetime]:
+    """Move ``moment`` by whole months, returning ``None`` for a missing day.
+
+    RFC 5545 §3.8.5.3 says an invalid recurrence instance is ignored, not moved.
+    Stepping from the original anchor and refusing ``31 February`` keeps a
+    monthly rule on the 31st from silently sliding to the 28th, and lets a
+    yearly leap-day rule skip the non-leap years.
+    """
     index = moment.month - 1 + months
     year, month = moment.year + index // 12, index % 12 + 1
-    day = min(moment.day, calendar.monthrange(year, month)[1])
-    return moment.replace(year=year, month=month, day=day)
+    if moment.day > calendar.monthrange(year, month)[1]:
+        return None
+    return moment.replace(year=year, month=month)
 
 
 #: Recurrence parts this reader understands. Anything else on a rule whose
@@ -1894,6 +1902,8 @@ def _ics_expand(
 
     Without COUNT the scan jumps to yesterday so a daily series begun years ago
     still yields today instead of exhausting the scanned-step cap in the past.
+    Monthly and yearly rules step from the original anchor and ignore an invalid
+    instance (31 February, 29 February in a common year) rather than moving it.
     ``None`` means the rule is valid iCalendar this reader cannot expand
     faithfully (a ``BYMONTHDAY``, an ordinal ``BYDAY``, a ``DAILY`` weekday
     filter, an interval past the ceiling); the caller skips that event rather
@@ -1920,8 +1930,13 @@ def _ics_expand(
             weekdays.append(day)
         weekdays = sorted(set(weekdays))
     counted = str(rule.get("COUNT") or "").isdigit()
+    if rule.get("COUNT") and not counted:
+        return None
     limit = min(int(rule["COUNT"]), ICS_MAX_OCCURRENCES) if counted else ICS_MAX_OCCURRENCES
-    interval = int(rule["INTERVAL"]) if str(rule.get("INTERVAL") or "").isdigit() else 1
+    raw_interval = str(rule.get("INTERVAL") or "")
+    if raw_interval and not raw_interval.isdigit():
+        return None
+    interval = int(raw_interval) if raw_interval else 1
     interval = min(max(1, interval), _ICS_MAX_INTERVAL)
     horizon = now + timedelta(days=ICS_HORIZON_DAYS)
     until = None
@@ -1929,7 +1944,7 @@ def _ics_expand(
         try:
             until, _ = _ics_datetime(rule["UNTIL"], {}, timezone.utc)
         except ValueError:
-            pass
+            return None
     starts: List[datetime] = []
     scanned, floor = 0, now - timedelta(days=1)
     try:
@@ -1951,6 +1966,33 @@ def _ics_expand(
                         break
                 week += timedelta(weeks=interval)
             return starts
+        if freq in ("MONTHLY", "YEARLY"):
+            # Step from the original anchor, never from a clamped cursor: a
+            # monthly rule on the 31st skips the short months instead of moving
+            # every later instance to the 28th.
+            step = interval if freq == "MONTHLY" else 12 * interval
+            index = 0
+            if not counted and start < floor:
+                months_between = (
+                    (floor.year - start.year) * 12 + floor.month - start.month
+                )
+                index = max(0, months_between // step)
+            while scanned < ICS_MAX_SCANNED and len(starts) < limit:
+                moment = _ics_anchor_months(start, index * step)
+                index += 1
+                scanned += 1
+                if moment is None:
+                    # An invalid instance (31 February, 29 February in a common
+                    # year) is ignored and does not consume COUNT.
+                    continue
+                if moment > horizon:
+                    break
+                if moment < start:
+                    continue
+                if until is not None and moment > until:
+                    break
+                starts.append(moment)
+            return starts
         moment = start
         if not counted and freq in ("DAILY", "WEEKLY") and moment < floor:
             days = interval if freq == "DAILY" else 7 * interval
@@ -1966,10 +2008,6 @@ def _ics_expand(
                 moment += timedelta(days=interval)
             elif freq == "WEEKLY":
                 moment += timedelta(weeks=interval)
-            elif freq == "MONTHLY":
-                moment = _ics_add_months(moment, interval)
-            else:
-                moment = _ics_add_months(moment, 12 * interval)
     except (OverflowError, ValueError):
         # A syntactically fine number can still leave the datetime range; that is
         # bad file content, not a Daythread bug, so refuse the event typed.

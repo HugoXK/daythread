@@ -536,6 +536,46 @@ END:VCALENDAR
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["payload"]["end"], "2026-12-09T00:00:00+00:00")
 
+    def test_local_ics_monthly_anchor_skips_short_months(self):
+        start = datetime(2026, 10, 31, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 10, 1, 0, 0, tzinfo=timezone.utc)
+        with mock.patch.object(connectors, "ICS_HORIZON_DAYS", 400):
+            starts = connectors._ics_expand(
+                start, {"FREQ": "MONTHLY", "COUNT": "6"}, now
+            )
+        # November, February, April and June have no 31st: the rule skips them
+        # instead of moving every later instance to the 30th or 28th.
+        self.assertEqual(
+            [moment.date().isoformat() for moment in starts],
+            ["2026-10-31", "2026-12-31", "2027-01-31", "2027-03-31",
+             "2027-05-31", "2027-07-31"],
+        )
+
+    def test_local_ics_yearly_anchor_keeps_february_29(self):
+        anchor = datetime(2024, 2, 29, 9, 0, tzinfo=timezone.utc)
+        # Non-leap years have no 29 February, so they are skipped rather than
+        # clamped to the 28th, and the leap year keeps its real day.
+        self.assertIsNone(connectors._ics_anchor_months(anchor, 12))
+        self.assertIsNone(connectors._ics_anchor_months(anchor, 24))
+        self.assertIsNone(connectors._ics_anchor_months(anchor, 36))
+        self.assertEqual(
+            connectors._ics_anchor_months(anchor, 48),
+            datetime(2028, 2, 29, 9, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            connectors._ics_anchor_months(anchor, 0), anchor
+        )
+
+    def test_local_ics_refuses_a_malformed_until_interval_or_count(self):
+        start = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        for rule in (
+            {"FREQ": "DAILY", "UNTIL": "nonsense"},
+            {"FREQ": "DAILY", "INTERVAL": "1e9"},
+            {"FREQ": "DAILY", "COUNT": "abc"},
+        ):
+            self.assertIsNone(connectors._ics_expand(start, rule, now))
+
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
         self.assertEqual(spec.auth, "oauth2")
