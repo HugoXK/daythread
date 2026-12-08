@@ -211,7 +211,7 @@ row whose local row is gone reports `local: "missing"` instead of a dict.
 Two actions, and only two:
 
 - `keep_local` re-records the current local row as a new op on top of the
-  conflicted version, so the peer converges on the local value on its next pull.
+  conflicted version, so the peer converges on the local state on its next pull.
   When the local row is a soft-deleted `facts` row (present, with `deleted_at`
   set), the recorded op is a **delete** with `base_version = local_version`,
   not an update: a peer that never held the row applies the tombstone, while
@@ -224,7 +224,9 @@ Two actions, and only two:
   column the peer never edited takes the peer's copy of it. On a deleted local
   row it is refused with `409 sync_conflict_tombstoned`: the row exists, so
   the conflict is not `gone`, but merging live bytes back would resurrect it.
-  Restore the row first if the peer's value should win.
+  A soft-deleted fact cannot be resurrected — `memory.restore_fact` refuses a
+  deleted fact and nothing clears `deleted_at` — so `keep_local` is the only way
+  to close the row. If the peer's value must win, create the fact fresh.
 
 `--expected-local-version` must equal the entity's current version; a write made
 after the listing was fetched is refused with `409 sync_conflict_stale` and
