@@ -146,7 +146,9 @@ PROVIDER_SCOPES = {
         "email",
         "profile",
         "https://www.googleapis.com/auth/calendar",
+        "https://www.googleapis.com/auth/calendar.readonly",
         "https://www.googleapis.com/auth/gmail.modify",
+        "https://www.googleapis.com/auth/gmail.readonly",
         "https://www.googleapis.com/auth/gmail.send",
     },
     "microsoft": {
@@ -180,13 +182,13 @@ IDENTITY_SCOPES = {
 # an entry here; a missing action or connector fails closed instead of guessing.
 CONNECTOR_ACTION_SCOPES = {
     "google.calendar": {
-        "list_events": ("https://www.googleapis.com/auth/calendar",),
+        "list_events": ("https://www.googleapis.com/auth/calendar.readonly",),
         "create_event": ("https://www.googleapis.com/auth/calendar",),
         "move_event": ("https://www.googleapis.com/auth/calendar",),
         "delete_event": ("https://www.googleapis.com/auth/calendar",),
     },
     "google.gmail": {
-        "list_messages": ("https://www.googleapis.com/auth/gmail.modify",),
+        "list_messages": ("https://www.googleapis.com/auth/gmail.readonly",),
         "create_draft": ("https://www.googleapis.com/auth/gmail.modify",),
         "send": ("https://www.googleapis.com/auth/gmail.send",),
     },
@@ -319,6 +321,14 @@ def requested_scopes(spec, enabled: Optional[List[str]] = None) -> List[str]:
 SCOPE_IMPLIES = {
     "Calendars.ReadWrite": ("Calendars.Read",),
     "Mail.ReadWrite": ("Mail.Read",),
+    # Google's write scopes include their read counterpart, so an existing
+    # grant is not sent back through consent for a listing action.
+    "https://www.googleapis.com/auth/calendar": (
+        "https://www.googleapis.com/auth/calendar.readonly",
+    ),
+    "https://www.googleapis.com/auth/gmail.modify": (
+        "https://www.googleapis.com/auth/gmail.readonly",
+    ),
 }
 
 

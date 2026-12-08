@@ -589,7 +589,20 @@ class OAuthScopeTest(unittest.TestCase):
         self.assertEqual(
             only_read, sorted(set(oauth.IDENTITY_SCOPES["google"]) | set(table["list_events"]))
         )
-        self.assertNotIn("create_event", " ".join(only_read))
+        # A read-only install asks for the readonly scope, never the write one.
+        self.assertIn(
+            "https://www.googleapis.com/auth/calendar.readonly", only_read
+        )
+        self.assertNotIn("https://www.googleapis.com/auth/calendar", only_read)
+
+        gmail = connectors.get_connector("google.gmail")
+        set_setting(self.conn, "connector.google.gmail.actions", "list_messages")
+        gmail_read = oauth.requested_scopes(
+            gmail, oauth.enabled_actions(self.conn, gmail)
+        )
+        self.assertIn("https://www.googleapis.com/auth/gmail.readonly", gmail_read)
+        self.assertNotIn("https://www.googleapis.com/auth/gmail.modify", gmail_read)
+        self.assertNotIn("https://www.googleapis.com/auth/gmail.send", gmail_read)
 
     def test_no_actions_requests_identity_only(self):
         set_setting(self.conn, "connector.google.calendar.actions", "")
