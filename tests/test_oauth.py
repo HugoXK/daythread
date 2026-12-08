@@ -534,5 +534,123 @@ class OAuthRevocationTest(unittest.TestCase):
             connectors.revoke(self.conn, self.home, "nope")
 
 
+class RecordingOpener:
+    """An opener that records the request it was asked to make."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, request):
+        self.calls.append(request)
+        raise AssertionError("unexpected HTTP request: {}".format(request.full_url))
+
+
+class OAuthScopeTest(unittest.TestCase):
+    """#436: the requested set is the enabled actions' union and nothing more."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_scopes_equal_enabled_actions(self):
+        set_setting(
+            self.conn,
+            "connector.google.calendar.actions",
+            "list_events,create_event",
+        )
+        spec = connectors.get_connector("google.calendar")
+        scopes = oauth.requested_scopes(
+            spec, oauth.enabled_actions(self.conn, spec)
+        )
+        table = oauth.CONNECTOR_ACTION_SCOPES["google.calendar"]
+        expected = set(oauth.IDENTITY_SCOPES["google"])
+        expected.update(table["list_events"])
+        expected.update(table["create_event"])
+        self.assertEqual(scopes, sorted(expected))
+
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        config = oauth.get_oauth_config(self.conn, "google", scopes, self.home)
+        url = oauth.build_authorization_url(
+            config, "http://127.0.0.1:1/callback", "state", "challenge"
+        )
+        params = parse_qs(urlparse(url).query)
+        self.assertEqual(params["scope"], [" ".join(sorted(expected))])
+        # A write action is absent unless it was enabled.
+        set_setting(self.conn, "connector.google.calendar.actions", "list_events")
+        only_read = oauth.requested_scopes(
+            spec, oauth.enabled_actions(self.conn, spec)
+        )
+        self.assertEqual(
+            only_read, sorted(set(oauth.IDENTITY_SCOPES["google"]) | set(table["list_events"]))
+        )
+        self.assertNotIn("create_event", " ".join(only_read))
+
+    def test_no_actions_requests_identity_only(self):
+        set_setting(self.conn, "connector.google.calendar.actions", "")
+        spec = connectors.get_connector("google.calendar")
+        scopes = oauth.requested_scopes(
+            spec, oauth.enabled_actions(self.conn, spec)
+        )
+        self.assertEqual(scopes, sorted(oauth.IDENTITY_SCOPES["google"]))
+
+        # Feishu has no identity scope, so an empty enablement requests nothing.
+        set_setting(self.conn, "connector.feishu.tasks.actions", "")
+        feishu = connectors.get_connector("feishu.tasks")
+        self.assertEqual(
+            oauth.requested_scopes(
+                feishu, oauth.enabled_actions(self.conn, feishu)
+            ),
+            [],
+        )
+
+    def test_unknown_scope_rejected(self):
+        with self.assertRaises(oauth.ValidationError) as caught:
+            oauth.validate_scopes("google", ["admin:everything"])
+        self.assertIn("admin:everything", str(caught.exception))
+        self.assertIn("google", str(caught.exception))
+
+        opener = RecordingOpener()
+        with self.assertRaises(oauth.ValidationError):
+            oauth.authorize(
+                self.conn,
+                self.home,
+                "google.calendar",
+                open_browser=False,
+                timeout=5,
+                scopes=["admin:everything"],
+                opener=opener,
+            )
+        self.assertEqual(opener.calls, [])
+
+    def test_missing_scope_forces_reauth(self):
+        spec = connectors.get_connector("google.gmail")
+        set_setting(
+            self.conn, "connector.google.gmail.actions", "list_messages,send"
+        )
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        oauth.TokenStore(self.conn, self.home).save(
+            "google.gmail",
+            {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "expires_at": past,
+                "scope": "https://www.googleapis.com/auth/gmail.modify",
+            },
+        )
+        opener = RecordingOpener()
+        with self.assertRaises(oauth.ReauthorizeRequired) as caught:
+            connectors._get_token(self.conn, spec, self.home, opener=opener)
+        self.assertIn("gmail.send", str(caught.exception))
+        self.assertIn("re-authorize", str(caught.exception))
+        self.assertEqual(caught.exception.missing_scopes, ["https://www.googleapis.com/auth/gmail.send"])
+        # The expired token is not refreshed into a wider grant.
+        self.assertEqual(opener.calls, [])
+
 if __name__ == "__main__":
     unittest.main()

@@ -138,6 +138,208 @@ def record_audit(
             connector_id,
             redact_secret_like(str(exc)),
         )
+# Per-provider allowlist: the only scope strings that may reach a URL. A
+# connector action names its scopes here, never at the call site.
+PROVIDER_SCOPES = {
+    "google": {
+        "openid",
+        "email",
+        "profile",
+        "https://www.googleapis.com/auth/calendar",
+        "https://www.googleapis.com/auth/gmail.modify",
+        "https://www.googleapis.com/auth/gmail.send",
+    },
+    "microsoft": {
+        "openid",
+        "profile",
+        "email",
+        "offline_access",
+        "User.Read",
+        "Calendars.Read",
+        "Calendars.ReadWrite",
+        "Mail.Read",
+        "Mail.ReadWrite",
+        "Mail.Send",
+    },
+    "github": {"notifications"},
+    "feishu": {"calendar:calendar", "task:task:read", "task:task:write"},
+    "lark": {"calendar:calendar", "task:task:read", "task:task:write"},
+}
+
+# The minimum a provider needs to identify the account. A connector with no
+# action enabled requests exactly this.
+IDENTITY_SCOPES = {
+    "google": ("openid", "email", "profile"),
+    "microsoft": ("openid", "profile", "email", "offline_access"),
+    "github": (),
+    "feishu": (),
+    "lark": (),
+}
+
+# One table from an action to the scopes it needs. An OAuth connector must have
+# an entry here; a missing action or connector fails closed instead of guessing.
+CONNECTOR_ACTION_SCOPES = {
+    "google.calendar": {
+        "list_events": ("https://www.googleapis.com/auth/calendar",),
+        "create_event": ("https://www.googleapis.com/auth/calendar",),
+        "move_event": ("https://www.googleapis.com/auth/calendar",),
+        "delete_event": ("https://www.googleapis.com/auth/calendar",),
+    },
+    "google.gmail": {
+        "list_messages": ("https://www.googleapis.com/auth/gmail.modify",),
+        "create_draft": ("https://www.googleapis.com/auth/gmail.modify",),
+        "send": ("https://www.googleapis.com/auth/gmail.send",),
+    },
+    "github.notifications": {
+        "list_notifications": ("notifications",),
+    },
+    "microsoft.calendar": {
+        "list_events": ("offline_access", "User.Read", "Calendars.Read"),
+        "create_event": ("offline_access", "User.Read", "Calendars.ReadWrite"),
+        "move_event": ("offline_access", "User.Read", "Calendars.ReadWrite"),
+    },
+    "microsoft.mail": {
+        "list_messages": ("offline_access", "User.Read", "Mail.Read"),
+        "create_draft": ("offline_access", "User.Read", "Mail.ReadWrite"),
+        "send": ("offline_access", "User.Read", "Mail.Send"),
+    },
+    "feishu.calendar": {
+        "list_events": ("calendar:calendar",),
+        "create_event": ("calendar:calendar",),
+    },
+    "feishu.tasks": {
+        "list_tasks": ("task:task:read",),
+        "create_task": ("task:task:read", "task:task:write"),
+    },
+    "lark.calendar": {
+        "list_events": ("calendar:calendar",),
+        "create_event": ("calendar:calendar",),
+    },
+    "lark.tasks": {
+        "list_tasks": ("task:task:read",),
+        "create_task": ("task:task:read", "task:task:write"),
+    },
+}
+
+ACTIONS_SETTING = "connector.{}.actions"
+
+
+class ReauthorizeRequired(ValidationError):
+    """The grant lacks scopes an enabled action needs; refresh must not widen it."""
+
+    def __init__(self, connector_id: str, missing: List[str]) -> None:
+        self.connector_id = connector_id
+        self.missing_scopes = list(missing)
+        super(ReauthorizeRequired, self).__init__(
+            "connector {} is missing scope(s) {}; re-authorize: "
+            "dt connector auth {}".format(
+                connector_id, ", ".join(missing), connector_id
+            )
+        )
+
+
+def validate_scopes(provider: str, scopes: List[str]) -> None:
+    """Refuse a scope the provider may not grant, naming scope and provider."""
+    allowed = PROVIDER_SCOPES.get(provider)
+    if allowed is None:
+        raise ValidationError(
+            "OAuth provider {} has no scope table".format(provider)
+        )
+    for scope in scopes:
+        if scope not in allowed:
+            raise ValidationError(
+                "OAuth scope {} is not allowed for provider {}".format(
+                    scope, provider
+                )
+            )
+
+
+def enabled_actions(conn, spec) -> List[str]:
+    """Action names the connector may use; all declared actions by default."""
+    declared = [
+        str(item["name"]) for item in spec.actions if isinstance(item, dict)
+    ]
+    value = get_setting(conn, ACTIONS_SETTING.format(spec.id))
+    if value is None:
+        return declared
+    chosen = [part.strip() for part in str(value).split(",") if part.strip()]
+    unknown = [name for name in chosen if name not in declared]
+    if unknown:
+        raise ValidationError(
+            "connector {} has no action(s) {}".format(
+                spec.id, ", ".join(unknown)
+            )
+        )
+    return chosen
+
+
+def action_scopes(connector_id: str, actions: Optional[List[str]] = None) -> List[str]:
+    """Scopes needed by ``actions`` for one connector, from the single table."""
+    table = CONNECTOR_ACTION_SCOPES.get(connector_id)
+    if table is None:
+        raise ValidationError(
+            "connector {} has no action scope table".format(connector_id)
+        )
+    names = list(actions or [])
+    unknown = [name for name in names if name not in table]
+    if unknown:
+        raise ValidationError(
+            "connector {} has no scope for action(s) {}".format(
+                connector_id, ", ".join(unknown)
+            )
+        )
+    scopes: List[str] = []
+    for name in names:
+        for scope in table[name]:
+            if scope not in scopes:
+                scopes.append(scope)
+    return scopes
+
+
+def requested_scopes(spec, enabled: Optional[List[str]] = None) -> List[str]:
+    """Exactly the identity plus enabled-action scopes, validated and sorted."""
+    provider = spec.oauth_provider
+    if provider not in PROVIDER_SCOPES:
+        raise ValidationError(
+            "OAuth provider {} has no scope table".format(provider or "<none>")
+        )
+    if enabled is None:
+        enabled = [
+            str(item["name"]) for item in spec.actions if isinstance(item, dict)
+        ]
+    scopes = set(IDENTITY_SCOPES.get(provider, ()))
+    scopes.update(action_scopes(spec.id, enabled))
+    validate_scopes(provider, scopes)
+    return sorted(scopes)
+
+
+# A provider that grants a read/write scope already carries its read half.
+# Recorded here so a minimal request can be checked against an older, wider
+# grant without forcing a needless re-authorization.
+SCOPE_IMPLIES = {
+    "Calendars.ReadWrite": ("Calendars.Read",),
+    "Mail.ReadWrite": ("Mail.Read",),
+}
+
+
+def missing_scopes(required: List[str], granted: Any) -> List[str]:
+    """Required scopes not present in a provider's granted scope value.
+
+    GitHub joins scopes with commas and Google/Microsoft with spaces, so both
+    separators parse here; the short name of a Google URL scope also matches.
+    """
+    if isinstance(granted, str):
+        granted_list = [part for part in re.split(r"[,\s]+", granted) if part]
+    elif isinstance(granted, (list, tuple)):
+        granted_list = [str(part) for part in granted if str(part).strip()]
+    else:
+        granted_list = []
+    expanded = list(granted_list)
+    for scope in granted_list:
+        for implied in SCOPE_IMPLIES.get(scope, ()):
+            if implied not in expanded:
+                expanded.append(implied)
+    return [scope for scope in required if not _scope_ok([scope], expanded)]
 
 GRANT_REVOKED_ERRORS = frozenset({"invalid_grant", "unauthorized_client"})
 TOKEN_ATTEMPTS = 3
@@ -398,6 +600,7 @@ def get_oauth_config(
 ) -> OAuthConfig:
     if provider not in PROVIDERS:
         raise ValidationError("unknown OAuth provider: {}".format(provider))
+    validate_scopes(provider, list(scopes))
     base = PROVIDERS[provider]
     client_id = get_setting(conn, "oauth.{}.client_id".format(provider), "") or ""
     if not client_id:
@@ -492,6 +695,7 @@ def authorize(
     on_url: Optional[Callable[[str], None]] = None,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
     return_url: Optional[str] = None,
+    scopes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     from .connectors import get_connector
     from .crypto import ensure_crypto
@@ -501,7 +705,11 @@ def authorize(
     spec = get_connector(connector_id)
     if spec.auth != "oauth2" or not spec.oauth_provider:
         raise ValidationError("connector {} does not use OAuth".format(connector_id))
-    config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
+    chosen = list(scopes) if scopes is not None else requested_scopes(
+        spec, enabled_actions(conn, spec)
+    )
+    validate_scopes(spec.oauth_provider, chosen)
+    config = get_oauth_config(conn, spec.oauth_provider, chosen, home)
     verifier, challenge = pkce_pair()
     state = secrets.token_urlsafe(16)
     server = CallbackServer(
@@ -540,7 +748,7 @@ def authorize(
         (
             connector_id,
             spec.version,
-            json.dumps(spec.scopes),
+            json.dumps(chosen),
             datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         ),
     )

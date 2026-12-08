@@ -874,6 +874,11 @@ def build_parser() -> argparse.ArgumentParser:
     connector_auth.add_argument("id")
     connector_auth.add_argument("--no-browser", action="store_true")
     connector_auth.add_argument("--timeout", type=float, default=300.0)
+    connector_auth.add_argument(
+        "--scopes",
+        action="store_true",
+        help="print the exact scope set that would be requested, then exit",
+    )
     connector_connect = connector_sub.add_parser("connect", help="connect a connector")
     connector_connect.add_argument("id")
     connector_connect.add_argument("--token-ref", default=None)
@@ -3230,7 +3235,24 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         result = connectors.connect(conn, args.id, token_ref=args.token_ref)
         _print_json(result) if args.as_json else print("connected {}".format(result["id"]))
     elif args.connector_cmd == "auth":
+        spec = connectors.get_connector(args.id)
+        if spec.auth != "oauth2" or not spec.oauth_provider:
+            raise ValidationError(
+                "connector {} does not use OAuth".format(args.id)
+            )
+        requested = oauth.requested_scopes(spec, oauth.enabled_actions(conn, spec))
+        if args.scopes:
+            for scope in requested:
+                print(scope)
+            print("{} scope(s)".format(len(requested)))
+            return
+
         def on_url(url: str) -> None:
+            print(
+                "Requesting {} scope(s) for {}:\n{}".format(
+                    len(requested), args.id, ", ".join(requested)
+                )
+            )
             print("Open this URL to authorize {}:\n{}".format(args.id, url))
 
         oauth.authorize(
@@ -3240,8 +3262,9 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
             open_browser=not args.no_browser,
             timeout=args.timeout,
             on_url=on_url,
+            scopes=requested,
         )
-        print("authorized {}".format(args.id))
+        print("authorized {} ({} scope(s))".format(args.id, len(requested)))
     elif args.connector_cmd == "token":
         _connector_token(args, conn, home)
     elif args.connector_cmd == "revoke":

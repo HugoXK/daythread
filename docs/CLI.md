@@ -1391,6 +1391,27 @@ raises the re-authorize error. `5xx`/`429`/timeout/connection reset instead
 retry three times with bounded exponential backoff and jitter, leave the token
 and connector alone, and end with `after N attempt(s)`.
 
+### OAuth scope minimization
+
+`dt connector auth <id>` requests only the scopes the connector's enabled
+actions need. Enablement is the `connector.<id>.actions` setting, a comma
+separated list of action names; leaving it unset enables every declared action,
+and an empty value enables none, so a read-only installation never asks for
+write consent.
+
+- `dt connector auth <id> --scopes` prints one scope per line and a
+  `<n> scope(s)` count, then exits without opening a browser or making a
+  request.
+- The authorization prompt names the count and the full set before the URL.
+- Every scope is checked against a per-provider allowlist; an unknown string is
+  refused with the scope and provider named, before any URL is built.
+- When an enabled action needs a scope the stored grant lacks, the connector
+  call fails with a re-authorize error naming the missing scopes. An expiring
+  token is never refreshed into a wider grant.
+- GitHub joins scopes with commas and Google/Microsoft with spaces; both parse.
+  A Microsoft `*.ReadWrite` grant satisfies its `*.Read` requirement, so an
+  existing wider grant is not sent back through consent.
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by

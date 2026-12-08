@@ -3436,15 +3436,23 @@ def _get_token(
         raise ValidationError("home is required for OAuth connectors")
     from .oauth import (
         GrantRevoked,
+        ReauthorizeRequired,
         TokenStore,
+        action_scopes,
         connector_lock,
+        enabled_actions,
         ensure_token,
         get_oauth_config,
         is_expired,
+        missing_scopes,
         record_audit,
     )
 
     target = connector_id or spec.id
+    # Only the enabled actions' scopes are required. Identity scopes are
+    # requested at authorization time but an older grant without them still
+    # works, so they are not part of the re-authorization check.
+    required = action_scopes(target, enabled_actions(conn, spec))
     store = TokenStore(conn, home)
     with connector_lock(home, target):
         token = store.load(target)
@@ -3454,15 +3462,13 @@ def _get_token(
             )
         granted = token.get("scope") or token.get("scopes")
         if granted:
-            granted = _granted_scopes(granted)
-            if not oauth_scopes_ok(spec.scopes, granted):
-                raise ValidationError(
-                    "connector {} is missing scopes; re-authorize: dt connector auth {}".format(
-                        target, target
-                    )
-                )
+            missing = missing_scopes(required, _granted_scopes(granted))
+            if missing:
+                # A refresh must not widen the grant: name the missing scopes
+                # and send the user back through consent instead.
+                raise ReauthorizeRequired(target, missing)
         if is_expired(token):
-            config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
+            config = get_oauth_config(conn, spec.oauth_provider, required, home)
             try:
                 token = ensure_token(config, token, opener)
             except GrantRevoked as exc:
