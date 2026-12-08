@@ -277,11 +277,17 @@ dt config set connector.local.rss.path "/absolute/path/feed.xml"
 dt connector connect local.rss
 dt connector sync local.rss
 
+# Local iCalendar (no OAuth, no network; bounded 90-day recurrence window).
+dt config set connector.local.ics.path "/absolute/path/calendar.ics"
+dt connector connect local.ics
+dt connector sync local.ics
+
 # Local Git history (no OAuth, read-only, no push).
 dt config set connector.local.git.path "/absolute/path/repo"
 dt connector connect local.git
 dt connector sync local.git
 dt connector call local.git list_commits
+
 
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"

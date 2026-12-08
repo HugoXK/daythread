@@ -107,6 +107,7 @@ class ConnectorTest(unittest.TestCase):
                 "google.calendar",
                 "google.gmail",
                 "github.notifications",
+                "local.ics",
                 "local.rss",
                 "microsoft.calendar",
                 "microsoft.mail",
@@ -177,34 +178,6 @@ class ConnectorTest(unittest.TestCase):
     def test_unknown(self):
         with self.assertRaises(KeyError):
             connectors.connect(self.conn, "nope")
-
-    def _git_repo(self, name, commits):
-        git = shutil.which("git")
-        if not git:
-            self.skipTest("git is not installed")
-        root = Path(self.tmp.name) / name
-        root.mkdir()
-
-        base_env = dict(
-            os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"
-        )
-
-        def run(*args, env=None):
-            return subprocess.run(
-                [git, "-C", str(root), *args],
-                check=True, capture_output=True, text=True,
-                env=env if env is not None else base_env,
-            )
-
-        run("init", "-q")
-        run("config", "user.name", "Test")
-        run("config", "user.email", "test@example.com")
-        for index, (subject, stamp) in enumerate(commits):
-            (root / "file{}.txt".format(index)).write_text(str(index), encoding="utf-8")
-            run("add", ".")
-            env = dict(base_env, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
-            run("commit", "-q", "-m", subject, env=env)
-        return root
 
     def _write_feed(self, name, text):
         path = Path(self.tmp.name) / name
@@ -411,6 +384,35 @@ class ConnectorTest(unittest.TestCase):
         result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
         self.assertEqual(result["result"]["count"], 1)
 
+    def _git_repo(self, name, commits):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is not installed")
+        root = Path(self.tmp.name) / name
+        root.mkdir()
+
+        base_env = dict(
+            os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"
+        )
+
+        def run(*args, env=None):
+            return subprocess.run(
+                [git, "-C", str(root), *args],
+                check=True, capture_output=True, text=True,
+                env=env if env is not None else base_env,
+            )
+
+        run("init", "-q")
+        run("config", "user.name", "Test")
+        run("config", "user.email", "test@example.com")
+        for index, (subject, stamp) in enumerate(commits):
+            (root / "file{}.txt".format(index)).write_text(str(index), encoding="utf-8")
+            run("add", ".")
+            env = dict(base_env, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+            run("commit", "-q", "-m", subject, env=env)
+        return root
+
+
     def test_local_git_manifest_is_read_only(self):
         spec = connectors.get_connector("local.git")
         self.assertEqual(spec.auth, "local")
@@ -539,6 +541,201 @@ class ConnectorTest(unittest.TestCase):
         items = connectors._sync_local_git(now, state={"path": str(root)})
         self.assertEqual(len(items), 1)
         self.assertIn("second", items[0]["payload"]["title"])
+
+
+    def test_local_ics_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.ics")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_events"})
+
+    def test_local_ics_maps_events_recurrences_and_timezones(self):
+        path = self._write_feed("calendar.ics", ICS_FIXTURE)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        events = {item["external_id"]: item["payload"] for item in items}
+
+        paris = events["event:paris-standup@2026-12-07T10:00:00+01:00"]
+        self.assertEqual(paris["title"], "Standup, Paris")
+        self.assertEqual(paris["location"], "Room 4")
+        self.assertEqual(paris["description"], "Line one\nLine two")
+        self.assertEqual(paris["end"], "2026-12-07T11:00:00+01:00")
+        all_day = events["event:holiday@2026-12-08T00:00:00+00:00"]
+        self.assertTrue(all_day["all_day"])
+        self.assertEqual(all_day["end"], "2026-12-09T00:00:00+00:00")
+
+        weekly = [item["start"] for key, item in events.items()
+                  if key.startswith("event:weekly-")]
+        self.assertEqual(weekly, [
+            "2026-12-07T09:00:00+00:00",
+            "2026-12-09T09:00:00+00:00",
+            "2026-12-14T09:00:00+00:00",
+        ])
+
+    def test_local_ics_jumps_an_old_daily_series_to_the_window(self):
+        path = self._write_feed("daily.ics", DAILY_ICS_FIXTURE)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        starts = [item["payload"]["start"] for item in items]
+        self.assertTrue(0 < len(starts) <= connectors.ICS_MAX_OCCURRENCES)
+        self.assertIn("2026-12-07T09:00:00+00:00", starts)
+
+    def test_local_ics_connect_seeds_the_path_and_sync_is_idempotent(self):
+        path = self._write_feed("calendar.ics", ICS_FIXTURE)
+        set_setting(self.conn, "connector.local.ics.path", str(path))
+        connectors.connect(self.conn, "local.ics")
+        self.assertEqual(connectors.get_state(self.conn, "local.ics")["path"], str(path))
+        first = connectors.sync(self.conn, "local.ics")
+        second = connectors.sync(self.conn, "local.ics")
+        self.assertGreater(first["inserted"], 0)
+        self.assertEqual(second["inserted"], 0)
+        row = self.conn.execute(
+            "SELECT * FROM calendar_events WHERE external_id = ?",
+            ("event:paris-standup@2026-12-07T10:00:00+01:00",),
+        ).fetchone()
+        self.assertEqual(row["title"], "Standup, Paris")
+        self.assertEqual(row["connector"], "local.ics")
+        listed = connectors.call_action(self.conn, None, "local.ics", "list_events", {})
+        self.assertGreater(listed["result"]["count"], 0)
+
+    def test_local_ics_reports_missing_and_malformed_files(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with self.assertRaises(ProviderError) as caught:
+            connectors._sync_local_ics(
+                now, state={"path": str(Path(self.tmp.name) / "missing.ics")}
+            )
+        self.assertIn("cannot be read", str(caught.exception))
+        broken = self._write_feed("broken.ics", "<html></html>")
+        with self.assertRaises(ProviderError) as caught:
+            connectors._sync_local_ics(now, state={"path": str(broken)})
+        self.assertIn("not an iCalendar file", str(caught.exception))
+        with self.assertRaises(ValidationError) as caught:
+            connectors._sync_local_ics(now, state={})
+        self.assertIn("connector.local.ics.path", str(caught.exception))
+
+    def test_local_ics_skips_a_malformed_event(self):
+        document = ICS_FIXTURE.replace(
+            "DTSTART;TZID=Europe/Paris:20261207T100000",
+            "DTSTART;TZID=Europe/Paris:not-a-date",
+        )
+        path = self._write_feed("partial.ics", document)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        self.assertFalse(
+            any("paris-standup" in item["external_id"] for item in items)
+        )
+        self.assertTrue(any("weekly-" in item["external_id"] for item in items))
+
+    def test_local_ics_skips_recurrences_it_cannot_expand(self):
+        document = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:monthly-byday
+SUMMARY:Last Friday
+DTSTART:20261207T090000Z
+RRULE:FREQ=MONTHLY;BYDAY=-1FR;COUNT=3
+END:VEVENT
+BEGIN:VEVENT
+UID:monthly-bymonthday
+SUMMARY:Fifteenth
+DTSTART:20261207T090000Z
+RRULE:FREQ=MONTHLY;BYMONTHDAY=15;COUNT=3
+END:VEVENT
+BEGIN:VEVENT
+UID:daily-byday
+SUMMARY:Mondays
+DTSTART:20261207T090000Z
+RRULE:FREQ=DAILY;BYDAY=MO;COUNT=3
+END:VEVENT
+BEGIN:VEVENT
+UID:weekly-supported
+SUMMARY:Weekly
+DTSTART:20261207T090000Z
+RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=2
+END:VEVENT
+END:VCALENDAR
+"""
+        path = self._write_feed("rules.ics", document)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        keys = [item["external_id"] for item in items]
+        self.assertFalse(any("monthly-byday" in key for key in keys))
+        self.assertFalse(any("monthly-bymonthday" in key for key in keys))
+        self.assertFalse(any("daily-byday" in key for key in keys))
+        self.assertEqual(
+            [item["payload"]["start"] for item in items
+             if "weekly-supported" in item["external_id"]],
+            ["2026-12-07T09:00:00+00:00", "2026-12-14T09:00:00+00:00"],
+        )
+
+    def test_local_ics_clamps_a_hostile_interval(self):
+        document = ICS_FIXTURE.replace(
+            "FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3",
+            "FREQ=DAILY;INTERVAL=999999999999",
+        )
+        path = self._write_feed("hostile.ics", document)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        starts = [item["payload"]["start"] for item in items
+                  if "weekly-review" in item["external_id"]]
+        self.assertLessEqual(len(starts), 1)
+
+    def test_local_ics_all_day_inverted_end_stays_one_day(self):
+        document = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:inverted
+SUMMARY:Inverted
+DTSTART;VALUE=DATE:20261208
+DTEND;VALUE=DATE:20261201
+END:VEVENT
+END:VCALENDAR
+"""
+        path = self._write_feed("inverted.ics", document)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_ics(now, state={"path": str(path)})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["payload"]["end"], "2026-12-09T00:00:00+00:00")
+
+    def test_local_ics_monthly_anchor_skips_short_months(self):
+        start = datetime(2026, 10, 31, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 10, 1, 0, 0, tzinfo=timezone.utc)
+        with mock.patch.object(connectors, "ICS_HORIZON_DAYS", 400):
+            starts = connectors._ics_expand(
+                start, {"FREQ": "MONTHLY", "COUNT": "6"}, now
+            )
+        # November, February, April and June have no 31st: the rule skips them
+        # instead of moving every later instance to the 30th or 28th.
+        self.assertEqual(
+            [moment.date().isoformat() for moment in starts],
+            ["2026-10-31", "2026-12-31", "2027-01-31", "2027-03-31",
+             "2027-05-31", "2027-07-31"],
+        )
+
+    def test_local_ics_yearly_anchor_keeps_february_29(self):
+        anchor = datetime(2024, 2, 29, 9, 0, tzinfo=timezone.utc)
+        # Non-leap years have no 29 February, so they are skipped rather than
+        # clamped to the 28th, and the leap year keeps its real day.
+        self.assertIsNone(connectors._ics_anchor_months(anchor, 12))
+        self.assertIsNone(connectors._ics_anchor_months(anchor, 24))
+        self.assertIsNone(connectors._ics_anchor_months(anchor, 36))
+        self.assertEqual(
+            connectors._ics_anchor_months(anchor, 48),
+            datetime(2028, 2, 29, 9, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            connectors._ics_anchor_months(anchor, 0), anchor
+        )
+
+    def test_local_ics_refuses_a_malformed_until_interval_or_count(self):
+        start = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        for rule in (
+            {"FREQ": "DAILY", "UNTIL": "nonsense"},
+            {"FREQ": "DAILY", "INTERVAL": "1e9"},
+            {"FREQ": "DAILY", "COUNT": "abc"},
+        ):
+            self.assertIsNone(connectors._ics_expand(start, rule, now))
 
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
@@ -709,6 +906,49 @@ ATOM_FIXTURE = """<?xml version="1.0" encoding="UTF-8"?>
     <updated>2026-12-07T10:00:00Z</updated>
   </entry>
 </feed>
+"""
+
+
+ICS_FIXTURE = r"""BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Daythread//Local//EN
+BEGIN:VEVENT
+UID:paris-standup
+SUMMARY:Standup\, Paris
+DTSTART;TZID=Europe/Paris:20261207T100000
+DTEND;TZID=Europe/Paris:20261207T110000
+LOCATION:Room 4
+DESCRIPTION:Line one\nLine two
+END:VEVENT
+BEGIN:VEVENT
+UID:holiday
+SUMMARY:Company holiday
+DTSTART;VALUE=DATE:20261208
+DTEND;VALUE=DATE:20261209
+END:VEVENT
+BEGIN:VEVENT
+UID:weekly-review
+SUMMARY:Weekly review
+DTSTART:20261207T090000Z
+DTEND:20261207T093000Z
+RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3
+END:VEVENT
+BEGIN:VEVENT
+UID:no-start
+SUMMARY:Missing start is skipped
+END:VEVENT
+END:VCALENDAR
+"""
+DAILY_ICS_FIXTURE = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:daily-standup
+SUMMARY:Daily standup
+DTSTART:20200101T090000Z
+DTEND:20200101T091500Z
+RRULE:FREQ=DAILY
+END:VEVENT
+END:VCALENDAR
 """
 
 

@@ -30,6 +30,7 @@ from . import (
     planner,
     proactivity,
     runtime,
+    syncops,
 )
 from . import connectors as connectors_module
 from . import tasks as tasks_module
@@ -279,6 +280,20 @@ _CONNECTOR_MARKS = {
         '002.9-5l-3.2-5.8V8" fill="none" stroke="#c7cbd4" stroke-width="1.8" '
         'stroke-linecap="round" stroke-linejoin="round"/></svg>'
     ),
+    "github": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#24292f"/>'
+        '<g transform="translate(3.2 3.2) scale(1.6)" fill="#f0f3f6">'
+        '<path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17'
+        '.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94'
+        '-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87'
+        ' 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59'
+        '.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27'
+        's1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82'
+        ' 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01'
+        ' 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/>'
+        '</g></svg>'
+    ),
     "local": (
         '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
         '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
@@ -298,6 +313,7 @@ _CONNECTOR_PROVIDER = {
     "feishu.tasks": "feishu",
     "lark.calendar": "lark",
     "lark.tasks": "lark",
+    "github.notifications": "github",
     "mock.gcal": "mock",
     "mock.gmail": "mock",
 }
@@ -309,6 +325,7 @@ _PROVIDER_LABEL = {
     "feishu": "Feishu",
     "lark": "Lark",
     "mock": "Demo",
+    "github": "GitHub",
     "local": "Local",
 }
 
@@ -1840,6 +1857,108 @@ document.querySelectorAll("[data-copy]").forEach(function (button) {
 """
 
 
+def _sync_value(value: Any) -> str:
+    """One stored value on one line, bounded so a card stays readable."""
+    text = "-" if value is None else str(value)
+    text = text.replace("\n", " ")
+    return text if len(text) <= 160 else text[:157] + "..."
+
+def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
+    """The sync plane's rows on `/ui/conflicts` (`#82`).
+
+    A separate section, not the same list as the fact clusters: an op that was
+    skipped is a different record from rival values already in `facts`, and
+    resolving one does not close the other. A row above `normal` sensitivity
+    stays locked and offers no button, because the resolve path would refuse it.
+    """
+    try:
+        rows = syncops.list_conflicts(conn, include_sensitive=include_sensitive)
+    except Exception:
+        # A page must still render if the sync tables are unreadable; the API
+        # route is where that condition is reported by name.
+        return '<h2>Sync conflicts</h2><p class="muted">Sync state is unreadable.</p>'
+    cards = []
+    for row in rows:
+        header = (
+            "<p class=\"muted\">{table} \u00b7 {entity} \u00b7 local v{local} vs "
+            "remote v{remote} \u00b7 {reason} \u00b7 {sensitivity}</p>"
+        ).format(
+            table=esc(str(row["entity_table"])),
+            entity=esc(str(row["entity_id"])[:16]),
+            local=esc(str(row["local_version"])),
+            remote=esc(str(row["remote_version"])),
+            reason=esc(str(row["reason"])),
+            sensitivity=esc(str(row["sensitivity"])),
+        )
+        if not isinstance(row.get("local"), dict):
+            cards.append(
+                '<li class="card" data-sync-conflict="{id}">{header}'
+                '<p class="muted">Sensitive ({sensitivity}); values stay locked. '
+                '<a href="/ui/conflicts?include_sensitive=1">Review with an explicit '
+                "opt-in</a> before resolving.</p></li>".format(
+                    id=esc(str(row["id"])),
+                    header=header,
+                    sensitivity=esc(str(row["sensitivity"])),
+                )
+            )
+            continue
+        changed = row["remote"].get("changed") or {}
+        cells = []
+        for field in sorted(changed):
+            if field == "id":
+                continue
+            cells.append(
+                "<tr><td><code>{field}</code></td><td>{local}</td>"
+                "<td>{remote}</td></tr>".format(
+                    field=esc(field),
+                    local=esc(_sync_value(row["local"].get(field))),
+                    remote=esc(_sync_value(changed[field])),
+                )
+            )
+        sensitive_hidden = (
+            '<input type="hidden" name="include_sensitive" value="1">'
+            if include_sensitive and row["sensitivity"] != "normal"
+            else ""
+        )
+        forms = "".join(
+            '<form class="inline" method="post" action="/ui/sync-conflicts/{id}">'
+            '<input type="hidden" name="csrf" value="{csrf}">'
+            '<input type="hidden" name="mode" value="{mode}">'
+            '<input type="hidden" name="expected_local_version" value="{version}">'
+            "{sensitive}"
+            "<button type=\"submit\">{label}</button></form>".format(
+                id=esc(str(row["id"])),
+                csrf=esc(csrf),
+                mode=mode,
+                version=esc(str(row["local_version"])),
+                sensitive=sensitive_hidden,
+                label="Keep local" if mode == "keep_local" else "Keep remote",
+            )
+            for mode in syncops.RESOLVE_MODES
+        )
+        cards.append(
+            '<li class="card" data-sync-conflict="{id}">{header}'
+            '<table class="variants"><thead><tr><th>field</th><th>local</th>'
+            "<th>remote</th></tr></thead><tbody>{cells}</tbody></table>"
+            "<p class=\"muted\">Advisory only: nothing changes until you choose; "
+            "the choice closes the row and propagates as a new op.</p>"
+            "<div>{forms}</div></li>".format(
+                id=esc(str(row["id"])),
+                header=header,
+                cells="".join(cells) or '<tr><td colspan="3">no fields</td></tr>',
+                forms=forms,
+            )
+        )
+    return (
+        "<h2>Sync conflicts</h2>"
+        '<p class="muted">Ops a peer sent that this device recorded instead of '
+        "applying. Resolving one here does not close a fact conflict above, and "
+        "the fact list does not close these.</p>"
+        '<ul class="plain">{}</ul>'.format(
+            "".join(cards) or '<li class="muted">No sync conflicts.</li>'
+        )
+    )
+
 def conflicts_page(
     conn,
     csrf: str,
@@ -2016,6 +2135,7 @@ def conflicts_page(
         '<ul class="plain">',
         "".join(cards) or '<li class="muted">No open conflicts.</li>',
         "</ul>",
+        _sync_conflict_section(conn, csrf, include_sensitive),
     ]
     return _shell(
         "Conflicts", page_nonce, "\n".join(body), {"count": len(clusters)}, ""
@@ -2693,7 +2813,7 @@ def _connector_card(
             hint=(
                 "Point at one local Git repository working tree."
                 if folder
-                else "Point at one RSS 2.0 or Atom file."
+                else "Point at one local RSS 2.0, Atom, or iCalendar file."
             ),
         )
     elif _oauth_ready(conn, oauth_provider):
