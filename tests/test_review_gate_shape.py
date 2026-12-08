@@ -140,15 +140,80 @@ class ReviewObjectShapeTest(unittest.TestCase):
         self.assertIn("REQUEST_CHANGES", detail)
         self.assertIn("changes-requested review", detail)
 
-    def test_an_unshaped_changes_requested_object_blocks_as_no_authored_verdict(self):
+    def test_an_unshaped_changes_requested_object_still_blocks_and_names_the_rule(self):
+        # #400: shape never downgrades a block into silence. The object blocks
+        # by state, and the summary still carries the rule its body failed.
         body = (
             "Verdict: REQUEST_CHANGES at {}\n"
             "Reviewer: Daythread Reviewer 1"
         ).format(HEAD[:7])
         ok, detail = evaluate([review(body, state="CHANGES_REQUESTED")])
         self.assertFalse(ok, detail)
-        self.assertIn("no object is an authored verdict", detail)
+        self.assertIn("REQUEST_CHANGES", detail)
         self.assertIn("Written-by:", detail)
+
+    PASS_BODY = (
+        "Verdict: PASS at {}\n"
+        "Reviewer: Daythread Reviewer 1\n"
+        "\n"
+        "Diff review: nothing blocking.\n"
+        "\n"
+        "Written-by: HugoXK-bot"
+    )
+
+    def test_a_shaped_pass_alone_passes(self):
+        ok, detail = evaluate([review(self.PASS_BODY.format(HEAD[:7]))])
+        self.assertTrue(ok, detail)
+        self.assertIn("PASS", detail)
+
+    def test_an_unshaped_block_alone_blocks_and_names_the_block(self):
+        body = "Verdict: REQUEST_CHANGES at {}\nReviewer: Daythread Reviewer 1".format(
+            HEAD[:7]
+        )
+        ok, detail = evaluate([review(body, state="CHANGES_REQUESTED")])
+        self.assertFalse(ok, detail)
+        self.assertIn("REQUEST_CHANGES", detail)
+        self.assertIn("Written-by:", detail)
+
+    def test_a_shaped_pass_cannot_outrank_an_unshaped_block(self):
+        # The block is the later object at the same head. Its body fails rule 3,
+        # which must not turn it into a non-event: state blocks, shape does not.
+        body = "Verdict: REQUEST_CHANGES at {}\nReviewer: Daythread Reviewer 1".format(
+            HEAD[:7]
+        )
+        ok, detail = evaluate(
+            [
+                review(self.PASS_BODY.format(HEAD[:7])),
+                review(body, state="CHANGES_REQUESTED"),
+            ]
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("REQUEST_CHANGES", detail)
+
+    def test_a_shaped_pass_cannot_outrank_a_dismissed_block(self):
+        body = "Verdict: REQUEST_CHANGES at {}\nReviewer: Daythread Reviewer 1\n\nWritten-by: HugoXK-bot".format(
+            HEAD[:7]
+        )
+        ok, detail = evaluate(
+            [
+                review(self.PASS_BODY.format(HEAD[:7])),
+                review(body, state="DISMISSED"),
+            ]
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("REQUEST_CHANGES", detail)
+        self.assertIn("dismissed review", detail)
+
+    def test_a_shaped_pass_still_passes_next_to_an_unshaped_pass(self):
+        # Shape may still refuse to read an unattributed PASS as authored; that
+        # only downgrades the PASS side, it never creates a block.
+        unshaped_pass = "Verdict: PASS at {}\nReviewer: Daythread Reviewer 1".format(
+            HEAD[:7]
+        )
+        ok, detail = evaluate(
+            [review(unshaped_pass), review(self.PASS_BODY.format(HEAD[:7]))]
+        )
+        self.assertTrue(ok, detail)
 
     def test_a_docs_only_pull_request_still_needs_no_object(self):
         with patch.object(review_gate, "api", FakeApi(reviews=[], files=[{"filename": "docs/review.md"}])):

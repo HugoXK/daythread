@@ -832,16 +832,30 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
         state = str(review.get("state", "")).upper()
         stamp = str(review.get("submitted_at") or "")
         body = str(review.get("body") or "")
-        if state == "APPROVED":
+        if state == "DISMISSED":
+            # #400: a dismissal blocks on state alone. There is no verdict body
+            # to read, so the shape rules have nothing to accept or reject.
+            verdicts.append((stamp, "REQUEST_CHANGES", "dismissed review"))
+        elif state == "APPROVED":
             shaped, reason = review_object_shape(body, head)
             if not shaped:
                 shape_failures.append(reason)
                 continue
             verdicts.append((stamp, "PASS", "approving review"))
         elif state == "CHANGES_REQUESTED":
+            # #400: state blocks before shape. Shape may only refuse to read an
+            # unattributed object as a PASS; it must never turn a block into a
+            # non-event that a shaped PASS can outrank. A body that fails a rule
+            # still blocks, and the summary carries the failing rule.
             shaped, reason = review_object_shape(body, head)
             if not shaped:
-                shape_failures.append(reason)
+                verdicts.append(
+                    (
+                        stamp,
+                        "REQUEST_CHANGES",
+                        f"changes-requested review, unshaped: {reason}",
+                    )
+                )
                 continue
             verdicts.append((stamp, "REQUEST_CHANGES", "changes-requested review"))
         elif state == "COMMENTED":

@@ -37,9 +37,16 @@ because GitHub supplies its author.
 
 Fenced code blocks and `>`-quoted lines are stripped before any of this, so a
 quoted example never counts as a verdict or an attribution. An object that fails
-a rule is dropped from the verdict list and named in the gate summary; if no
-other object survives, the context goes red with
+a rule cannot become a PASS: it is named in the gate summary, and if no other
+object survives, the context goes red with
 `no object is an authored verdict: <rule>` rather than passing on state alone.
+
+Blocking is decided by the review's **state**, never by its body. A
+`CHANGES_REQUESTED` object that fails a body rule still blocks — the summary
+names both the block and the rule it failed — and a `DISMISSED` review blocks
+with no body rule at all, because a dismissed object has no verdict text to
+read. Shape can only refuse to read a `PASS` as authored; it can never turn a
+block into a non-event that a shaped PASS outranks.
 
 `REQUEST_CHANGES` always blocks, even if an earlier PASS exists. The newest
 verdict wins. A new commit re-arms the requirement: the verdict binds to the
