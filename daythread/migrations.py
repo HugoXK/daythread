@@ -2240,6 +2240,19 @@ def _migrate_v37(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v38(conn: sqlite3.Connection) -> None:
+    # #359: a decision now has a scope (once/session/standing) and a deadline.
+    # ``scope`` existed since v30 but was never written; ``session_id`` binds a
+    # session-scoped decision to the session that presented it, and
+    # ``consumed_at`` records the one completion a ``once`` approval authorises.
+    # Rows written before this migration keep NULL scope (read as ``once``) and
+    # NULL deadline (never expires), so an old pending decision is not silently
+    # invalidated by the upgrade.
+    _add_column(conn, "approvals", "session_id", "TEXT")
+    _add_column(conn, "approvals", "consumed_at", "TEXT")
+    _add_column(conn, "approvals", "note", "TEXT")
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2310,6 +2323,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
         37,
         "connector quotas and usage windows",
         _migrate_v37,
+        destructive=True,
+    ),
+    # v38 adds three nullable columns to ``approvals`` and backfills nothing.
+    # The schema-version bump still makes the store unreadable to a v37 binary
+    # (MigrationDriftError), so a revert is only safe on a restored copy.
+    Migration(
+        38,
+        "approval scope, session binding, and consumption",
+        _migrate_v38,
         destructive=True,
     ),
 )
