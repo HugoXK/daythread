@@ -7,6 +7,7 @@ import codecs
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -1807,7 +1808,10 @@ WEATHER_MAX_BYTES = 256 * 1024
 def _weather_number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    number = float(value)
+    # ``json.loads`` accepts NaN/Infinity; storing them would write a payload
+    # that a strict JSON reader cannot parse, so a non-finite day is skipped.
+    return number if math.isfinite(number) else None
 
 
 def _action_local_weather_list_forecast(conn, home, token, args, opener=None):
@@ -1840,6 +1844,12 @@ def _sync_local_weather(
         )
     path = Path(raw_path)
     data = _read_local_feed(path)
+    if len(data) > WEATHER_MAX_BYTES:
+        raise ProviderError(
+            "weather cache {} is larger than the {} byte limit".format(
+                path, WEATHER_MAX_BYTES
+            )
+        )
     try:
         document = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -1888,14 +1898,17 @@ def _sync_local_weather(
         items.append(
             {
                 "kind": "weather",
-                "external_id": "forecast:{}:{}".format(location, date),
+                "external_id": "forecast:{}:{}".format(location[:120], date),
                 "payload": payload,
             }
         )
-        if len(items) >= WEATHER_MAX_ENTRIES:
-            break
+    # A forecast is a mirror: sort by date, keep today and later, then apply the
+    # 14-day bound. The provider's file order must not decide which days a user
+    # sees, and a past day is not a forecast.
     items.sort(key=lambda item: item["payload"]["date"])
-    return items
+    today = now.date().isoformat()
+    upcoming = [item for item in items if item["payload"]["date"] >= today]
+    return upcoming[:WEATHER_MAX_ENTRIES]
 
 
 REGISTRY: Dict[str, ConnectorSpec] = {
@@ -1943,6 +1956,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         actions=[{"name": "list_forecast", "risk": "read"}],
         sync=_sync_local_weather,
         description="Read a cached forecast JSON file; no network, no location lookup.",
+        reconcile=True,
         action_handlers={
             "list_forecast": _action_local_weather_list_forecast,
         },
@@ -2776,8 +2790,7 @@ def sync(
         stored = {
             row["external_id"]
             for row in conn.execute(
-                "SELECT external_id FROM connector_items "
-                "WHERE connector = ? AND kind = 'message'",
+                "SELECT external_id FROM connector_items WHERE connector = ?",
                 (connector_id,),
             ).fetchall()
         }
@@ -2916,19 +2929,25 @@ def sync(
     # Only a pass that saw the whole provider queue may delete: a full page or
     # a truncated window leaves the rows GitHub did not list this time intact.
     if reconcile and complete and len(listing) <= len(items):
-        current = {
-            item["external_id"] for item in items if item["kind"] == "message"
-        }
+        current = {item["external_id"] for item in items}
         for external_id in sorted(stored - current):
+            existing = conn.execute(
+                "SELECT kind FROM connector_items "
+                "WHERE connector = ? AND external_id = ?",
+                (connector_id, external_id),
+            ).fetchone()
+            if existing is None:
+                continue
             conn.execute(
                 "DELETE FROM connector_items "
-                "WHERE connector = ? AND kind = 'message' AND external_id = ?",
+                "WHERE connector = ? AND external_id = ?",
                 (connector_id, external_id),
             )
-            conn.execute(
-                "DELETE FROM messages WHERE id = ?",
-                (_det_id("{}:{}".format(connector_id, external_id)),),
-            )
+            if existing["kind"] == "message":
+                conn.execute(
+                    "DELETE FROM messages WHERE id = ?",
+                    (_det_id("{}:{}".format(connector_id, external_id)),),
+                )
             removed += 1
 
     # A task listing that failed its own page walk reports no clean boundary and

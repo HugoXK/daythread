@@ -1166,10 +1166,13 @@ up a location. The file carries the location and a bounded list of days:
                "condition": "Cloudy", "precip_mm": 0.0}]}
 ```
 
-`date` must be `YYYY-MM-DD`, `high_c`/`low_c` must be numbers, and `condition`
-and `precip_mm` are optional. At most 14 days are stored. A malformed day is
-skipped; a non-object root, a missing location, or a non-list forecast is a
-typed refusal.
+`date` must be `YYYY-MM-DD`, `high_c`/`low_c` must be finite numbers, and
+`condition` and `precip_mm` are optional. The file is capped at 256 KiB. Days
+before today are dropped, the rest are sorted by date, and at most 14 are
+stored. The connector is a mirror: a changed day is refreshed and a day that
+left the file drops its stored row. A malformed day (including `NaN` or
+`Infinity`) is skipped; a non-object root, a missing location, or a non-list
+forecast is a typed refusal.
 
 ```bash
 dt config set connector.local.weather.path "/absolute/path/forecast.json"
