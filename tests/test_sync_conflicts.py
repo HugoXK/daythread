@@ -851,6 +851,7 @@ class SyncConflictUiTest(unittest.TestCase):
         self.assertIn("kept by A", body)
         self.assertIn("kept by B", body)
         self.assertIn("Keep local", body)
+        self.assertIn("Keep remote", body)
         status, headers, _ = self.post_form(
             "/ui/sync-conflicts/{}".format(self.conflict["id"]),
             {
@@ -872,6 +873,78 @@ class SyncConflictUiTest(unittest.TestCase):
             "SELECT COUNT(*) FROM audit WHERE action = 'sync.conflict.resolved'"
         ).fetchone()[0]
         self.assertEqual(rows, 1)
+
+    def deleted_row_conflict(self):
+        """A second fact with a delete-vs-edit conflict recorded by the pull.
+
+        The local side is a soft-deleted ``facts`` row; the conflict row is
+        written while the row is already deleted, so its ``local_version`` is
+        the live version and the rendered Keep local button is actionable.
+        """
+        conn_b = connect(self.home_b / "db.sqlite")
+        self.addCleanup(conn_b.close)
+        fact = memory.add_fact(
+            self.conn_a, "person", "maya-deleted", "role", "co-founder"
+        )
+        sync.push(
+            self.conn_a, self.home_a, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        sync.pull(
+            conn_b, self.home_b, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        memory.edit_fact(conn_b, fact["id"], value="kept by the peer")
+        sync.push(
+            conn_b, self.home_b, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        memory.delete_fact(self.conn_a, fact["id"])
+        sync.pull(
+            self.conn_a, self.home_a, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        conflict = self.conn_a.execute(
+            "SELECT * FROM sync_conflicts WHERE resolved_at IS NULL "
+            "AND entity_id = ?",
+            (fact["id"],),
+        ).fetchone()
+        self.assertIsNotNone(conflict)
+        return fact["id"], conflict
+
+    def test_a_deleted_local_row_offers_only_keep_local(self):
+        # A soft-deleted row is present, so the dict branch used to render both
+        # forms; keep_remote is refused with sync_conflict_tombstoned.
+        fact_id, conflict = self.deleted_row_conflict()
+        token, body = self.csrf()
+        marker = 'data-sync-conflict="{}"'.format(conflict["id"])
+        card = body[body.index(marker):]
+        card = card[: card.index("</li>")]
+        self.assertIn("The local row is deleted.", card)
+        self.assertIn("Keep local", card)
+        self.assertNotIn('name="mode" value="keep_remote"', card)
+        version = re.search(
+            r'name="expected_local_version" value="([0-9]+)"', card
+        ).group(1)
+        status, headers, _ = self.post_form(
+            "/ui/sync-conflicts/{}".format(conflict["id"]),
+            {
+                "csrf": token,
+                "mode": "keep_local",
+                "expected_local_version": version,
+            },
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("location"), "/ui/conflicts")
+        row = self.conn_a.execute(
+            "SELECT deleted_at FROM facts WHERE id = ?", (fact_id,)
+        ).fetchone()
+        self.assertIsNotNone(row["deleted_at"], "the deletion must be kept")
+        resolved = self.conn_a.execute(
+            "SELECT resolved_at FROM sync_conflicts WHERE id = ?",
+            (conflict["id"],),
+        ).fetchone()
+        self.assertIsNotNone(resolved["resolved_at"])
 
     def test_the_page_rejects_a_bad_csrf_and_a_stale_version(self):
         token, _ = self.csrf()
