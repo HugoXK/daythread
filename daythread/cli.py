@@ -113,6 +113,30 @@ POLICY_DOCUMENT_FIELDS = policy.POLICY_DOCUMENT_FIELDS
 REGEX_ONLY_CHARACTERS = policy.REGEX_ONLY_CHARACTERS
 
 
+def _deprecate(
+    parser: argparse.ArgumentParser,
+    command: str,
+    replacement: str,
+    removal: str,
+) -> None:
+    """Mark a subparser deprecated; main() warns once on stderr after parsing."""
+    parser.set_defaults(
+        deprecated_warning=(command, replacement, removal)
+    )
+
+
+def _warn_deprecations(args: argparse.Namespace) -> None:
+    warning = getattr(args, "deprecated_warning", None)
+    if not warning:
+        return
+    command, replacement, removal = warning
+    print(
+        "warning: '{}' is deprecated and will be removed in {}; "
+        "use '{}' instead".format(command, removal, replacement),
+        file=sys.stderr,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dt",
@@ -134,7 +158,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="initialize the local database")
-    sub.add_parser("migrate", help="apply pending schema migrations")
+    legacy_migrate = sub.add_parser(
+        "migrate", help="apply pending schema migrations (deprecated)"
+    )
+    _deprecate(legacy_migrate, "dt migrate", "dt db migrate", "0.30")
     db_p = sub.add_parser("db", help="inspect and apply schema migrations")
     db_sub = db_p.add_subparsers(dest="db_cmd", required=True)
     db_migrate = db_sub.add_parser("migrate", help="apply pending migrations")
@@ -1330,6 +1357,7 @@ def _refuse_symlinked_home(raw_home: str) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _warn_deprecations(args)
     if args.cmd == "connector" and args.connector_cmd == "validate":
         # #321: validating a manifest reads one file and nothing else. Going
         # through the normal boundary would create the home directory, open (and
