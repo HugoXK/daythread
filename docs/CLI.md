@@ -1203,6 +1203,31 @@ stores headers, the first inline `text/plain` body, and attachment
 name/type/size — never the attachment bytes — and skips one unreadable or
 oversize message instead of failing the whole folder.
 
+### Local Git history (no OAuth)
+
+`local.git` reads the last 100 commits of one local working tree with a fixed
+`git log` argv. It runs in a sanitized environment (`GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=/dev/null`, no pager, no prompts, no optional locks), with a
+ten-second timeout; it never pushes, fetches, or runs a hook.
+
+```bash
+dt config set connector.local.git.path "/absolute/path/repo"
+dt connector connect local.git
+dt connector sync local.git
+dt connector call local.git list_commits
+```
+
+`connect` requires a real directory with a `.git` directory or gitfile; a
+symlinked root or symlinked `.git` is refused, and the shape is re-checked at
+sync time. A gitfile is accepted as-is: its `gitdir:` target defines the
+boundary, which is normal for a worktree or a submodule. Each item carries the
+full sha, short sha, author, subject, and the author date in UTC.
+
+This adapter is an append-only history mirror, not a reconciling one: a
+rewritten history (amend, rebase, force-push) leaves the rows for commits that
+no longer exist, because the window (`-n 100`) cannot prove the whole history
+was seen. A malformed record is skipped rather than failing the pass.
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by
@@ -1256,7 +1281,9 @@ dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until
 dt commitment drop <id> | complete|done <id> --evidence ID [--source user|connector]
 dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
-dt notifications | scheduler list
+dt notifications [--limit N] | scheduler list
+dt notifications send <id> [--adapter auto|macos|linux|command] [--command PATH] [--preview] [--json]
+dt notifications flush [--limit N] [--adapter ...] [--command PATH] [--preview] [--json]
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
 dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D] [--renew-mode manual|auto]
 dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>
@@ -1272,7 +1299,21 @@ framing sentence, but an ungrounded or timed-out response is rejected and the
 brief is marked degraded (`fallback_reason`) instead of hiding the fallback.
 `--deliver` writes `outbox/notifications.jsonl` once per `(kind, local_date)`;
 a failed write leaves the brief `undelivered` and its notification `queued` for
-retry. `GET /v1/today` exposes the same sections and citations while keeping
+retry.
+
+`dt notifications send <id>` and `dt notifications flush` are the native
+transport: `osascript` (macOS), `notify-send` (Linux), or `--adapter command
+--command PATH`, which receives `title` and `body` as two argv elements and
+never a shell. The default body is generic ("Your morning brief is ready.");
+the stored brief reaches the OS only with `--preview`, so a lock screen does
+not leak it. `attempts` and redacted `last_error` are persisted, and `ack_at` is when the
+adapter accepted. A row is claimed (`sending`, with a `claimed_at` lease) before
+the adapter runs, so two shells cannot deliver it twice; a dead process's claim
+is taken over after ten minutes. A third failure moves the row to
+`dead_letter`, which is terminal: create a new notification after fixing the
+adapter. A timeout stores the timeout, not the argv, so `--preview` text never
+reaches `last_error`. `send` exits 1 on a failed delivery, `flush` if any row
+failed. `GET /v1/today` exposes the same sections and citations while keeping
 the legacy top-level fields.
 
 `dt proactive report` builds the weekly transparency digest from the

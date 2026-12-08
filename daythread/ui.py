@@ -2800,6 +2800,7 @@ def _connector_card(
         is_folder = str(item.get("local_path") or "file") == "directory"
         hint = {
             "local.maildir": "Point at one Maildir folder with cur/ and new/.",
+            "local.git": "Point at one local Git repository working tree.",
             "local.ics": "Point at one iCalendar (.ics) file.",
         }.get(connector_id, "Point at one RSS 2.0 or Atom file.")
         action = (
