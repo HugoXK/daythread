@@ -106,6 +106,11 @@
   `--json` stays machine-readable. `docs/CLI.md` states the two-minor-release
   minimum window.
 
+- Notifications are delivered through native adapters with one fixed argv
+  (`osascript`, `notify-send`, or an explicit `--command`, never a shell)
+  (#104): a row is claimed before the adapter runs, so two shells cannot
+  deliver it twice, three failures move it to a terminal `dead_letter`, the
+  body stays generic unless `--preview` opts in, and `last_error` is redacted.
 - `docs/man/dt.1` is generated from the argparse parser by
   `scripts/gen_man.py` (#123 S2); CI regenerates the page and fails on a diff,
   so the man page cannot drift from the CLI.
