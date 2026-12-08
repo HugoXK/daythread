@@ -1206,7 +1206,56 @@ a truncated pass leaves the existing rows alone. `connector.max_items`
 directory is larger than the window. An empty or temporarily unmounted
 directory is a valid, empty mirror and drops the stored notes; the files on disk
 remain the source of truth.
+### Local weather cache (no OAuth)
 
+`local.weather` reads one JSON forecast file and never calls a network or looks
+up a location. The file carries the location and a bounded list of days:
+
+```json
+{"location": "Hangzhou",
+ "forecast": [{"date": "2026-12-08", "high_c": 12.0, "low_c": 4.0,
+               "condition": "Cloudy", "precip_mm": 0.0}]}
+```
+
+`date` must be `YYYY-MM-DD`, `high_c`/`low_c` must be finite numbers, and
+`condition` and `precip_mm` are optional. The file is capped at 256 KiB. Days
+before today are dropped, the rest are sorted by date, and at most 14 are
+stored. The connector is a mirror: a changed day is refreshed and a day that
+left the file drops its stored row. A malformed day (including `NaN` or
+`Infinity`) is skipped; a non-object root, a missing location, or a non-list
+forecast is a typed refusal.
+
+```bash
+dt config set connector.local.weather.path "/absolute/path/forecast.json"
+dt connector connect local.weather
+dt connector sync local.weather
+dt connector call local.weather list_forecast
+```
+
+### Local Git history (no OAuth)
+
+`local.git` reads the last 100 commits of one local working tree with a fixed
+`git log` argv. It runs in a sanitized environment (`GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=/dev/null`, no pager, no prompts, no optional locks), with a
+ten-second timeout; it never pushes, fetches, or runs a hook.
+
+```bash
+dt config set connector.local.git.path "/absolute/path/repo"
+dt connector connect local.git
+dt connector sync local.git
+dt connector call local.git list_commits
+```
+
+`connect` requires a real directory with a `.git` directory or gitfile; a
+symlinked root or symlinked `.git` is refused, and the shape is re-checked at
+sync time. A gitfile is accepted as-is: its `gitdir:` target defines the
+boundary, which is normal for a worktree or a submodule. Each item carries the
+full sha, short sha, author, subject, and the author date in UTC.
+
+This adapter is an append-only history mirror, not a reconciling one: a
+rewritten history (amend, rebase, force-push) leaves the rows for commits that
+no longer exist, because the window (`-n 100`) cannot prove the whole history
+was seen. A malformed record is skipped rather than failing the pass.
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by
@@ -1260,7 +1309,9 @@ dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until
 dt commitment drop <id> | complete|done <id> --evidence ID [--source user|connector]
 dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
-dt notifications | scheduler list
+dt notifications [--limit N] | scheduler list
+dt notifications send <id> [--adapter auto|macos|linux|command] [--command PATH] [--preview] [--json]
+dt notifications flush [--limit N] [--adapter ...] [--command PATH] [--preview] [--json]
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
 dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D] [--renew-mode manual|auto]
 dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>
@@ -1276,7 +1327,21 @@ framing sentence, but an ungrounded or timed-out response is rejected and the
 brief is marked degraded (`fallback_reason`) instead of hiding the fallback.
 `--deliver` writes `outbox/notifications.jsonl` once per `(kind, local_date)`;
 a failed write leaves the brief `undelivered` and its notification `queued` for
-retry. `GET /v1/today` exposes the same sections and citations while keeping
+retry.
+
+`dt notifications send <id>` and `dt notifications flush` are the native
+transport: `osascript` (macOS), `notify-send` (Linux), or `--adapter command
+--command PATH`, which receives `title` and `body` as two argv elements and
+never a shell. The default body is generic ("Your morning brief is ready.");
+the stored brief reaches the OS only with `--preview`, so a lock screen does
+not leak it. `attempts` and redacted `last_error` are persisted, and `ack_at` is when the
+adapter accepted. A row is claimed (`sending`, with a `claimed_at` lease) before
+the adapter runs, so two shells cannot deliver it twice; a dead process's claim
+is taken over after ten minutes. A third failure moves the row to
+`dead_letter`, which is terminal: create a new notification after fixing the
+adapter. A timeout stores the timeout, not the argv, so `--preview` text never
+reaches `last_error`. `send` exits 1 on a failed delivery, `flush` if any row
+failed. `GET /v1/today` exposes the same sections and citations while keeping
 the legacy top-level fields.
 
 `dt proactive report` builds the weekly transparency digest from the
@@ -1367,14 +1432,18 @@ peer payload under the same rule. A `reason = "erased"` row never renders bytes
 
 `dt sync conflicts resolve <id> --mode keep_local|keep_remote
 --expected-local-version N` picks a side. `keep_local` re-records the local row
-as a new op so the peer converges on it; `keep_remote` applies the fields the
-peer op carries over the local row and records the result. `--expected-local-version`
+as a new op so the peer converges on it; when that row is a soft-deleted `facts`
+row, the op is a **delete** with `base_version = local_version`, so a peer
+without the row applies the tombstone. `keep_remote` applies the fields the peer
+op carries over the local row and records the result; on a deleted row it is
+refused with `409 sync_conflict_tombstoned` and writes nothing. `--expected-local-version`
 is the `local_version` the listing showed: if the entity moved since, the command
 exits non-zero (`409 sync_conflict_stale`) and writes nothing. A
 `pii`/`health`/`secret` row needs `--include-sensitive` (`403
 sync_conflict_locked`); a row whose entity was erased is refused with `409
-sync_conflict_gone` even when `--all` lists it; a `--note` over 500 characters is
-a validation error. The choice is written once: `resolved_at` on the row, one
+sync_conflict_gone` even when `--all` lists it; `keep_remote` on a soft-deleted
+row is refused with `409 sync_conflict_tombstoned`; a `--note` over 500
+characters is a validation error. The choice is written once: `resolved_at` on the row, one
 `sync.conflict.resolved` audit row naming the id, and a `resolution` object
 (`mode`, `by`, `at`, `note`, `losing_payload_hash` — the peer payload hash for
 `keep_local`, the superseded local op's payload hash for `keep_remote`) that
@@ -1412,8 +1481,19 @@ dt audit --verify
 dt audit export --format jsonl [--out PATH] [filters]
 dt audit sink [--flush] [--check]
 dt metrics | export [--format md|json] [--include-sensitive]
-dt config show | set <key> <value>
+dt config show [--reveal] | set <key> <value>
 ```
+
+`config show` masks a value whose final key segment is a credential (`token`,
+`secret`, `password`, `authorization`, `api_key`, `cookie`, or a `*_secret_ref`
+/ `*_api_key_ref` reference) and prints `[REDACTED]` in both the table and
+`--json`. The key stays visible so an operator can see that it is set.
+`--reveal` prints the values in clear for a support workflow. `config set`
+masks its confirmation the same way, so the value does not land in a pasted
+transcript.
+
+The match is on the final segment, not a substring: `budget.max_tokens` and
+`api.ui_embed_token` are a limit and a switch, not secrets, and stay readable.
 
 ## Audit chain
 

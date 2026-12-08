@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `dt config show` masks secret-valued settings (#431): a value whose final key
+  segment is a credential (`token`, `secret`, `password`, `authorization`,
+  `api_key`, `cookie`, or a `*_secret_ref`/`*_api_key_ref`) prints
+  `[REDACTED]` in both the table and `--json`, and `config set` masks its
+  confirmation the same way. `--reveal` prints the values on request. Limits
+  and switches named like `budget.max_tokens` or `api.ui_embed_token` stay
+  readable because the match is on the final segment, not a substring.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when

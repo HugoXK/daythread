@@ -211,19 +211,30 @@ row whose local row is gone reports `local: "missing"` instead of a dict.
 Two actions, and only two:
 
 - `keep_local` re-records the current local row as a new op on top of the
-  conflicted version, so the peer converges on the local value on its next pull.
+  conflicted version, so the peer converges on the local state on its next pull.
+  When the local row is a soft-deleted `facts` row (present, with `deleted_at`
+  set), the recorded op is a **delete** with `base_version = local_version`,
+  not an update: a peer that never held the row applies the tombstone, while
+  an update would be a row a fresh peer could not recreate — it refuses the
+  pull or records a `rival_live` conflict neither mode can resolve.
 - `keep_remote` applies the fields the peer's op carries over the local row
   (the same present-columns rule the applier uses — a column the op does not
   carry is left alone), then records the merged row as a new op. It is a choice
   of side, not a field merge: when the peer's op carries a whole-row rewrite, a
-  column the peer never edited takes the peer's copy of it.
+  column the peer never edited takes the peer's copy of it. On a deleted local
+  row it is refused with `409 sync_conflict_tombstoned`: the row exists, so
+  the conflict is not `gone`, but merging live bytes back would resurrect it.
+  A soft-deleted fact cannot be resurrected — `memory.restore_fact` refuses a
+  deleted fact and nothing clears `deleted_at` — so `keep_local` is the only way
+  to close the row. If the peer's value must win, create the fact fresh.
 
 `--expected-local-version` must equal the entity's current version; a write made
 after the listing was fetched is refused with `409 sync_conflict_stale` and
 nothing is written, so a stale viewer cannot silently discard a newer row. A
 sensitive row without the unlock flag is `403 sync_conflict_locked`; a row whose
 entity was erased since is `409 sync_conflict_gone` even when it is listed; a
-note over 500 characters, a missing or negative version, or an unknown mode is
+`keep_remote` on a soft-deleted row is `409 sync_conflict_tombstoned`; a note
+over 500 characters, a missing or negative version, or an unknown mode is
 `400 validation_error`.
 
 The decision is written once and to existing places only (no new core table):

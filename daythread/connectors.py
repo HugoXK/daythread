@@ -8,10 +8,13 @@ import codecs
 import errno
 import hashlib
 import json
+import math
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -1590,6 +1593,43 @@ def _require_local_directory(path: Path, connector_id: str) -> None:
         )
 
 
+def _require_local_git_repo(path: Path, connector_id: str) -> None:
+    """Refuse at connect time a path that is not a repository working tree."""
+    try:
+        info = os.lstat(str(path))
+    except OSError as exc:
+        raise ValidationError(
+            "{} is not a readable directory ({}): dt config set "
+            "connector.{}.path /absolute/repo".format(
+                path, exc.strerror or exc, connector_id
+            )
+        )
+    if stat.S_ISLNK(info.st_mode):
+        raise ValidationError(
+            "{} is a symlink; point at the real directory: dt config set "
+            "connector.{}.path /absolute/repo".format(path, connector_id)
+        )
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValidationError(
+            "{} is not a directory: dt config set connector.{}.path "
+            "/absolute/repo".format(path, connector_id)
+        )
+    marker = path / ".git"
+    try:
+        marker_info = os.lstat(str(marker))
+    except OSError:
+        raise ValidationError(
+            "{} has no .git entry: dt config set connector.{}.path "
+            "/absolute/repo".format(path, connector_id)
+        )
+    if stat.S_ISLNK(marker_info.st_mode):
+        raise ValidationError(
+            "{}/.git is a symlink; point at a repository with a real .git".format(path)
+        )
+    if not (stat.S_ISDIR(marker_info.st_mode) or stat.S_ISREG(marker_info.st_mode)):
+        raise ValidationError(
+            "{}/.git is not a directory or gitfile".format(path)
+        )
 def _feed_text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
@@ -1997,6 +2037,115 @@ def _sync_local_files(
     return _FilesListing(items, complete=not capped, capped=capped)
 
 
+#: Weather cache bounds: a small JSON document, at most 14 forecast days.
+WEATHER_MAX_ENTRIES = 14
+WEATHER_MAX_BYTES = 256 * 1024
+
+
+def _weather_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    # ``json.loads`` accepts NaN/Infinity; storing them would write a payload
+    # that a strict JSON reader cannot parse, so a non-finite day is skipped.
+    return number if math.isfinite(number) else None
+
+
+def _action_local_weather_list_forecast(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.weather", kind="weather")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_weather(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a cached forecast JSON file; no network and no location lookup.
+
+    The file shape is::
+
+        {"location": "Hangzhou",
+         "forecast": [{"date": "2026-12-08", "high_c": 12.0, "low_c": 4.0,
+                       "condition": "Cloudy", "precip_mm": 0.0}]}
+
+    A malformed entry is skipped; a non-object root, a missing location, or a
+    non-list forecast refuses the file with a typed provider error.
+    """
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.weather has no configured path; set connector.local.weather.path "
+            "and run dt connector connect local.weather"
+        )
+    path = Path(raw_path)
+    data = _read_local_feed(path)
+    if len(data) > WEATHER_MAX_BYTES:
+        raise ProviderError(
+            "weather cache {} is larger than the {} byte limit".format(
+                path, WEATHER_MAX_BYTES
+            )
+        )
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ProviderError("weather cache {} is not valid JSON: {}".format(path, exc))
+    if not isinstance(document, dict):
+        raise ProviderError("weather cache {} must be a JSON object".format(path))
+    location = str(document.get("location") or "").strip()
+    if not location:
+        raise ProviderError(
+            "weather cache {} has no location string".format(path)
+        )
+    forecast = document.get("forecast")
+    if not isinstance(forecast, list):
+        raise ProviderError(
+            "weather cache {} has no forecast list".format(path)
+        )
+    items: List[Dict[str, Any]] = []
+    for entry in forecast:
+        if not isinstance(entry, dict):
+            continue
+        date = str(entry.get("date") or "").strip()
+        try:
+            moment = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        high = _weather_number(entry.get("high_c"))
+        low = _weather_number(entry.get("low_c"))
+        if high is None or low is None:
+            continue
+        condition = re.sub(
+            r"\s+", " ", str(entry.get("condition") or "")
+        ).strip()[:80]
+        payload: Dict[str, Any] = {
+            "title": "{} · {}".format(location[:80], condition or date),
+            "location": location[:120],
+            "date": date,
+            "high_c": high,
+            "low_c": low,
+            "ts": moment.isoformat(),
+        }
+        if condition:
+            payload["condition"] = condition
+        precip = _weather_number(entry.get("precip_mm"))
+        if precip is not None:
+            payload["precip_mm"] = precip
+        items.append(
+            {
+                "kind": "weather",
+                "external_id": "forecast:{}:{}".format(location[:120], date),
+                "payload": payload,
+            }
+        )
+    # A forecast is a mirror: sort by date, keep today and later, then apply the
+    # 14-day bound. The provider's file order must not decide which days a user
+    # sees, and a past day is not a forecast.
+    items.sort(key=lambda item: item["payload"]["date"])
+    today = now.date().isoformat()
+    upcoming = [item for item in items if item["payload"]["date"] >= today]
+    return upcoming[:WEATHER_MAX_ENTRIES]
 ICS_HORIZON_DAYS = 90
 ICS_MAX_OCCURRENCES = 200
 # A daily series from years ago must reach today without exhausting the loop,
@@ -2314,6 +2463,141 @@ def _sync_local_ics(
     return items
 
 
+#: Git read bounds. A pass asks for at most 100 commits and gives the process
+#: ten seconds; the output is parsed as four NUL-separated fields per commit.
+GIT_MAX_COMMITS = 100
+GIT_TIMEOUT_SECONDS = 10.0
+GIT_LOG_FORMAT = "%H%x00%an%x00%aI%x00%s"
+
+
+def _git_environment() -> Dict[str, str]:
+    """A minimal environment so a repository's own config cannot redirect git.
+
+    No system or global config, no pager, no prompts, no optional locks and no
+    fsmonitor: ``git log`` runs as a fixed argv in this environment and can only
+    read the repository it is pointed at.
+    """
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_PAGER": "cat",
+    }
+
+
+def _action_local_git_list_commits(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.git", kind="commit")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_git(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read recent commits from a local repository; never push or run a hook."""
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.git has no configured path; set connector.local.git.path "
+            "and run dt connector connect local.git"
+        )
+    root = Path(raw_path)
+    # ``is_dir()`` follows a symlink; re-run the connect-time shape check so a
+    # root (or .git) swapped for a link after connect is refused.
+    _require_local_git_repo(root, "local.git")
+    git = shutil.which("git")
+    if not git:
+        raise ProviderError("git is not installed; local.git cannot read the repository")
+    command = [
+        git,
+        "-C",
+        str(root),
+        "--no-pager",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "log.showSignature=false",
+        # Pin the output encoding so a repository-local i18n.logOutputEncoding
+        # cannot make git emit bytes we do not expect.
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
+        "-c",
+        "i18n.commitEncoding=UTF-8",
+        "log",
+        "--no-show-signature",
+        "--no-decorate",
+        "--format={}".format(GIT_LOG_FORMAT),
+        "-n",
+        str(GIT_MAX_COMMITS),
+        "--",
+    ]
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=_git_environment(),
+        )
+    except subprocess.TimeoutExpired:
+        raise ProviderError(
+            "git log in {} timed out after {}s".format(root, GIT_TIMEOUT_SECONDS)
+        )
+    except OSError as exc:
+        raise ProviderError("git cannot read {}: {}".format(root, exc))
+    stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
+    stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        detail = (stderr or stdout).strip()[:300]
+        raise ProviderError(
+            "git log in {} failed ({}): {}".format(root, proc.returncode, detail)
+        )
+    items: List[Dict[str, Any]] = []
+    # Split on LF only: ``splitlines`` also splits a carriage return inside a
+    # subject, which would drop the rest of the record.
+    for line in stdout.split("\n"):
+        fields = line.split("\x00")
+        if len(fields) != 4:
+            continue
+        sha, author, stamp, subject = fields
+        sha = sha.strip()
+        if not sha:
+            continue
+        try:
+            moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            moment = now
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        items.append(
+            {
+                "kind": "commit",
+                "external_id": sha,
+                "payload": {
+                    "title": re.sub(r"\s+", " ", subject).strip()[:200] or "(no subject)",
+                    "author": re.sub(r"\s+", " ", author).strip()[:120],
+                    "sha": sha,
+                    "short": sha[:7],
+                    "ts": moment.astimezone(timezone.utc).replace(
+                        microsecond=0
+                    ).isoformat(),
+                },
+            }
+        )
+        if len(items) >= GIT_MAX_COMMITS:
+            break
+    return items
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -2366,6 +2650,20 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         },
     ),
 
+    "local.weather": ConnectorSpec(
+        id="local.weather",
+        name="Local weather cache",
+        version="1.0.0",
+        auth="local",
+        scopes=["weather.read"],
+        actions=[{"name": "list_forecast", "risk": "read"}],
+        sync=_sync_local_weather,
+        description="Read a cached forecast JSON file; no network, no location lookup.",
+        reconcile=True,
+        action_handlers={
+            "list_forecast": _action_local_weather_list_forecast,
+        },
+    ),
     "local.ics": ConnectorSpec(
         id="local.ics",
         name="Local iCalendar",
@@ -2376,6 +2674,17 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         sync=_sync_local_ics,
         description="Read a local .ics file, including bounded recurrences; no network.",
         action_handlers={"list_events": _action_local_ics_list_events},
+    ),
+    "local.git": ConnectorSpec(
+        id="local.git",
+        name="Local Git history",
+        version="1.0.0",
+        auth="local",
+        scopes=["repo.read"],
+        actions=[{"name": "list_commits", "risk": "read"}],
+        sync=_sync_local_git,
+        description="Read recent commits from a local Git repository; no push, no hooks.",
+        action_handlers={"list_commits": _action_local_git_list_commits},
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",
@@ -2704,7 +3013,9 @@ def connect(
         )
     if spec.auth == "local":
         path = _local_connector_path(conn, connector_id)
-        if spec.local_path == "directory":
+        if connector_id == "local.git":
+            _require_local_git_repo(path, connector_id)
+        elif spec.local_path == "directory":
             _require_local_directory(path, connector_id)
         else:
             _require_local_feed_file(path, connector_id)
