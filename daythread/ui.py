@@ -1870,6 +1870,8 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
     skipped is a different record from rival values already in `facts`, and
     resolving one does not close the other. A row above `normal` sensitivity
     stays locked and offers no button, because the resolve path would refuse it.
+    A soft-deleted local row offers only ``keep_local``: ``keep_remote`` is
+    refused with ``sync_conflict_tombstoned`` because it would resurrect it.
     """
     try:
         rows = syncops.list_conflicts(conn, include_sensitive=include_sensitive)
@@ -1943,6 +1945,8 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
             if include_sensitive and row["sensitivity"] != "normal"
             else ""
         )
+        deleted = bool(row["local"].get("deleted_at"))
+        modes = ("keep_local",) if deleted else syncops.RESOLVE_MODES
         forms = "".join(
             '<form class="inline" method="post" action="/ui/sync-conflicts/{id}">'
             '<input type="hidden" name="csrf" value="{csrf}">'
@@ -1957,18 +1961,25 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
                 sensitive=sensitive_hidden,
                 label="Keep local" if mode == "keep_local" else "Keep remote",
             )
-            for mode in syncops.RESOLVE_MODES
+            for mode in modes
+        )
+        advisory = (
+            "The local row is deleted. Keep remote would resurrect it and is "
+            "not offered; choose Keep local to record the deletion."
+            if deleted
+            else "Advisory only: nothing changes until you choose; the choice "
+            "closes the row and propagates as a new op."
         )
         cards.append(
             '<li class="card" data-sync-conflict="{id}">{header}'
             '<table class="variants"><thead><tr><th>field</th><th>local</th>'
             "<th>remote</th></tr></thead><tbody>{cells}</tbody></table>"
-            "<p class=\"muted\">Advisory only: nothing changes until you choose; "
-            "the choice closes the row and propagates as a new op.</p>"
+            '<p class="muted">{advisory}</p>'
             "<div>{forms}</div></li>".format(
                 id=esc(str(row["id"])),
                 header=header,
                 cells="".join(cells) or '<tr><td colspan="3">no fields</td></tr>',
+                advisory=advisory,
                 forms=forms,
             )
         )
