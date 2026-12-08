@@ -283,6 +283,11 @@ dt connector connect local.weather
 dt connector sync local.weather
 dt connector call local.weather list_forecast
 
+# Local iCalendar (no OAuth, no network; bounded 90-day recurrence window).
+dt config set connector.local.ics.path "/absolute/path/calendar.ics"
+dt connector connect local.ics
+dt connector sync local.ics
+
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"
 dt config set oauth.feishu.client_secret_ref "env:FEISHU_APP_SECRET"

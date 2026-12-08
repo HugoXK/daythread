@@ -500,9 +500,12 @@ dt runs [--stale] | show <id> | ledger <id> --verify
 dt run show <id>              # lease owner, expiry and fencing token
 dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
+dt receipt <id> --approval-receipt [--out PATH]  # HMAC-signed decision, JSON
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
-dt approve <id> | reject <id> | undo <id> | compensate <id> [--allow-external] [--allow-recipe]
-dt resume <id> | cancel <id>
+dt approve <id> [--scope once|session|standing] [--expires-in 30m|12h|7d]
+              [--session ID] [--note TEXT] [--standing JSON]
+dt reject <id> | undo <id> | compensate <id> [--allow-external] [--allow-recipe]
+dt resume <id> [--session ID] | cancel <id>
 dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
 ```
 
@@ -520,6 +523,19 @@ on its own terms. A pre-v30 `approval` ledger step is backfilled as a
 `legacy=1` row with the plan text the run carried at migration time; the ledger
 itself is never rewritten. See
 [ERRORS.md](ERRORS.md#approval_stale).
+
+A decision is not permanent and not unlimited (#359). `--scope` says how often
+it may be used: `once` (the default) authorises one completed run and is marked
+`consumed_at` when that run completes — a replay with the same record is refused
+`409 approval_scope`; `session` is bound to `--session ID` and refused from any
+other session (or from none); `standing` also writes a `consents` row in the
+same transaction as the decision, so either both exist or neither does. The
+deadline starts at the decision, not at the request: 24h by default, 72h for
+read-only steps, 1h for destructive ones, and `--expires-in` overrides it with
+`30m`/`12h`/`7d`-style durations. An expired decision is marked `expired` and
+the run returns to `pending_approval` — it never executes. A row written before
+v38 has no scope and no deadline, so it reads as `once` and never expires,
+exactly as it behaved then.
 
 Every read surface prints a redacted preview: `dt show`/`dt run show`, the
 approvals page, `GET /v1/runs[/{id}]` and the MCP `daythread.approvals` /
@@ -613,7 +629,19 @@ broken step (`first broken step: <seq>`) when the break is a link. A tampered
 `payload_digest` with a recomputed digest is indistinguishable from a genuine
 one at this layer: the exported file carries no payload and no signature.
 
-Authenticity requires reconciliation against the live ledger:
+A decision has its own keyed receipt. `dt receipt <id> --approval-receipt`
+emits a JSON document (`kind: approval-receipt`, the canonical approval, the
+ledger checkpoint it was exported at, and an `hmac-sha256` `mac` over both,
+keyed by a key derived from the device master key). `dt receipt --input FILE
+--verify` detects that document by its `kind` and recomputes the MAC from the
+file alone: no network, no database. Any edited byte — a changed approver, a
+re-signed diff hash, a different checkpoint — exits non-zero with
+`verified: false`, and a receipt exported from another device key is refused
+by `key_id`. Unlike the run receipt's unkeyed `digest`, this MAC cannot be
+recomputed without the key; it proves the decision was not edited after this
+device signed it, not that the device is trustworthy.
+
+Authenticity of the *run* receipt requires reconciliation against the live ledger:
 `dt ledger <run-id> --verify` recomputes the append-only chain from `run_steps`
 and reports `OK` or `TAMPERED`. With a run id, `dt receipt <id> --verify` runs
 that same reconciliation in addition to the self-check, so a payload or hash
@@ -1299,7 +1327,10 @@ dt sync push --relay URL --device ID [--since auto|VECTOR] [--full]
 dt sync pull --relay URL --device ID [--full]
 dt sync push --if-match ETAG [--on-conflict fail|pull]
 dt sync status [--json]
-dt sync conflicts [--all] [--json]
+dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]
+dt sync conflicts resolve <id> --mode keep_local|keep_remote
+                    --expected-local-version N [--note TEXT]
+                    [--include-sensitive] [--json]
 dt relay serve [--port 8788] [--certfile cert --keyfile key] [--devices FILE]
 dt relay devices add|list|remove [--file PATH]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
@@ -1325,6 +1356,35 @@ of known devices, applied ops and unresolved conflicts. `sync conflicts` lists
 the ops that arrived with a `base_version` that does not match local state; they
 are recorded and skipped, never overwritten by arrival order. `sync status --json`
 is stable for scripts and `doctor`/metrics probes.
+
+One `sync conflicts` row shows both sides: `local` carries the live row's stored
+columns, `remote.changed` the fields the peer's op carries, and
+`remote.device_id`/`remote.version` who wrote it. Values are reported as stored,
+so a `facts` row shows its JSON-encoded `object` (`"kept by A"`, quotes
+included); `dt fact show` and `memory.get_fact` print the decoded value. A row
+whose `sensitivity` is `pii`, `health` or `secret` renders `local`/`remote` as
+`locked` until `--include-sensitive`; `--show-payload` adds the raw recorded
+peer payload under the same rule. A `reason = "erased"` row never renders bytes
+— only `withheld (entity erased)` — and is listed only by `--all`.
+
+`dt sync conflicts resolve <id> --mode keep_local|keep_remote
+--expected-local-version N` picks a side. `keep_local` re-records the local row
+as a new op so the peer converges on it; `keep_remote` applies the fields the
+peer op carries over the local row and records the result. `--expected-local-version`
+is the `local_version` the listing showed: if the entity moved since, the command
+exits non-zero (`409 sync_conflict_stale`) and writes nothing. A
+`pii`/`health`/`secret` row needs `--include-sensitive` (`403
+sync_conflict_locked`); a row whose entity was erased is refused with `409
+sync_conflict_gone` even when `--all` lists it; a `--note` over 500 characters is
+a validation error. The choice is written once: `resolved_at` on the row, one
+`sync.conflict.resolved` audit row naming the id, and a `resolution` object
+(`mode`, `by`, `at`, `note`, `losing_payload_hash` — the peer payload hash for
+`keep_local`, the superseded local op's payload hash for `keep_remote`) that
+`sync conflicts --all` and the API keep readable. That payload hash identifies
+the losing bytes without copying them. This plane resolves an op collision; it
+does not merge two rival rows field by field, and it is a separate record from
+the fact clusters `dt fact conflicts` lists. Full contract in
+[SYNC.md](SYNC.md#resolving-a-recorded-divergence).
 
 Full contract — table split, tombstones, checks, conflict rules, the deferred
 compaction, and the undo recipe — is in [SYNC.md](SYNC.md).
