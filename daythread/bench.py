@@ -668,7 +668,12 @@ def run_bench(suite: str, seed: int = 0, repeat: int = 1, warmup: int = 0,
         errors = 0
         for _ in range(repeat):
             record = run_scenario(data, seed=seed, python=python, hash_seed=hash_seed)
-            durations.append(float(record.get("ms") or 0.0))
+            # The suite baseline window is the scenario clock, not process
+            # start: keep the child's ``scenario_ms`` when present so the
+            # profile's whole-child ``ms`` does not move the p50/p95 gates.
+            durations.append(float(
+                record.get("scenario_ms") or record.get("ms") or 0.0
+            ))
             errors += 0 if record.get("pass") else 1
             effective_timeout = record.get("timeout_ms")
             timeout_clamped = bool(record.get("timeout_clamped"))

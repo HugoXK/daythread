@@ -54,6 +54,20 @@ class QueryPlanTest(unittest.TestCase):
         self.assertNotIn('"paused"', text)
 
 
+class BenchWindowTest(unittest.TestCase):
+    def test_suite_samples_the_child_clock_not_process_start(self):
+        scenario = {"name": "s", "suite": "memory"}
+        record = {
+            "name": "s", "pass": True, "ms": 900.0, "scenario_ms": 120.0,
+            "timeout_ms": 30000, "timeout_clamped": False,
+        }
+        with mock.patch.object(perf.bench, "load_scenarios", return_value=[scenario]), \
+                mock.patch.object(perf.bench, "run_scenario", return_value=record):
+            summary = perf.bench.run_bench("memory", repeat=1)
+        self.assertEqual(summary["scenarios"][0]["durations_ms"], [120.0])
+        self.assertEqual(summary["suite_metrics"]["p50_ms"], 120.0)
+
+
 class ProfileTest(unittest.TestCase):
     def test_profile_reports_time_memory_and_plans(self):
         result = perf.run_profile("memory-smoke")

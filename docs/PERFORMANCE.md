@@ -10,7 +10,7 @@ that child process actually consumed:
 | `scenario_ms` | the child's own scenario clock, after imports and before exit; kept separate from `wall_ms` |
 | `cpu_ms` | child user + system CPU from `getrusage(RUSAGE_SELF)` |
 | `rss_mb` | child peak RSS from `ru_maxrss`, normalised to MiB |
-| `alloc_peak_mb` | `tracemalloc` peak while the scenario executes |
+| `alloc_peak_mb` | `tracemalloc` peak for the whole child, including seeding |
 | `query_plans` | `EXPLAIN QUERY PLAN` for every hot statement |
 | `checks` | `scenario`, `query_plan`, and `rss` verdicts |
 
@@ -18,6 +18,8 @@ that child process actually consumed:
 the parent's clock around the child process, so it includes the interpreter
 start and imports that `cpu_ms` also covers; `scenario_ms` starts later and is
 only useful for comparing scenario work. `wall_ms` is never the scenario span.
+The bench suite still samples `scenario_ms`, so the checked-in baselines keep
+the window they were recorded on and only the profile reports `wall_ms`.
 
 A scenario path or a scenario name from `bench/scenarios/` is accepted, for
 example:
