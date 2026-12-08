@@ -209,11 +209,25 @@ class NotifyTest(unittest.TestCase):
         self.assertFalse(result["delivered"])
         row = self.row()
         self.assertEqual(row["status"], "failed")
-        self.assertIn("exited 7", row["last_error"])
-        self.assertIn("[redacted:notification-body]", row["last_error"])
+        self.assertEqual(row["last_error"], "adapter exited 7")
         for leaked in (SECRET, "maya@example.com", "Morning brief"):
             self.assertNotIn(leaked, row["last_error"])
             self.assertNotIn(leaked, result["error"])
+
+    def test_a_quoted_echo_does_not_store_the_preview_body(self):
+        path = self.home / "quote.sh"
+        path.write_text(
+            "#!/bin/sh\nprintf '%q\\n' \"$@\" >&2\nexit 7\n", encoding="utf-8"
+        )
+        path.chmod(0o755)
+        result = notify.deliver(
+            self.conn, "n1", adapter="command", command=str(path), preview=True,
+        )
+        row = self.row()
+        self.assertFalse(result["delivered"])
+        self.assertEqual(row["last_error"], "adapter exited 7")
+        for leaked in (SECRET, "maya@example.com", "Morning brief"):
+            self.assertNotIn(leaked, row["last_error"])
 
     def test_a_timeout_does_not_store_the_preview_body(self):
         slow = self.home / "slow.sh"
