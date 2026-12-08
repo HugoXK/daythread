@@ -2796,6 +2796,7 @@ def _connector_card(
         action = _connector_form(connector_id, csrf, "connect", "Connect demo")
     elif auth == "local":
         folder = connector_id == "local.git"
+        weather = connector_id == "local.weather"
         action = (
             '<div class="cli">'
             '<code id="setup-{id}">dt config set connector.{id}.path '
@@ -2813,6 +2814,8 @@ def _connector_card(
             hint=(
                 "Point at one local Git repository working tree."
                 if folder
+                else "Point at one cached forecast JSON file."
+                if weather
                 else "Point at one local RSS 2.0, Atom, or iCalendar file."
             ),
         )

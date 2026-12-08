@@ -8,6 +8,7 @@ import codecs
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1844,6 +1845,117 @@ def _sync_local_rss(
     return items
 
 
+#: Weather cache bounds: a small JSON document, at most 14 forecast days.
+WEATHER_MAX_ENTRIES = 14
+WEATHER_MAX_BYTES = 256 * 1024
+
+
+def _weather_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    # ``json.loads`` accepts NaN/Infinity; storing them would write a payload
+    # that a strict JSON reader cannot parse, so a non-finite day is skipped.
+    return number if math.isfinite(number) else None
+
+
+def _action_local_weather_list_forecast(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.weather", kind="weather")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_weather(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a cached forecast JSON file; no network and no location lookup.
+
+    The file shape is::
+
+        {"location": "Hangzhou",
+         "forecast": [{"date": "2026-12-08", "high_c": 12.0, "low_c": 4.0,
+                       "condition": "Cloudy", "precip_mm": 0.0}]}
+
+    A malformed entry is skipped; a non-object root, a missing location, or a
+    non-list forecast refuses the file with a typed provider error.
+    """
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.weather has no configured path; set connector.local.weather.path "
+            "and run dt connector connect local.weather"
+        )
+    path = Path(raw_path)
+    data = _read_local_feed(path)
+    if len(data) > WEATHER_MAX_BYTES:
+        raise ProviderError(
+            "weather cache {} is larger than the {} byte limit".format(
+                path, WEATHER_MAX_BYTES
+            )
+        )
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ProviderError("weather cache {} is not valid JSON: {}".format(path, exc))
+    if not isinstance(document, dict):
+        raise ProviderError("weather cache {} must be a JSON object".format(path))
+    location = str(document.get("location") or "").strip()
+    if not location:
+        raise ProviderError(
+            "weather cache {} has no location string".format(path)
+        )
+    forecast = document.get("forecast")
+    if not isinstance(forecast, list):
+        raise ProviderError(
+            "weather cache {} has no forecast list".format(path)
+        )
+    items: List[Dict[str, Any]] = []
+    for entry in forecast:
+        if not isinstance(entry, dict):
+            continue
+        date = str(entry.get("date") or "").strip()
+        try:
+            moment = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        high = _weather_number(entry.get("high_c"))
+        low = _weather_number(entry.get("low_c"))
+        if high is None or low is None:
+            continue
+        condition = re.sub(
+            r"\s+", " ", str(entry.get("condition") or "")
+        ).strip()[:80]
+        payload: Dict[str, Any] = {
+            "title": "{} · {}".format(location[:80], condition or date),
+            "location": location[:120],
+            "date": date,
+            "high_c": high,
+            "low_c": low,
+            "ts": moment.isoformat(),
+        }
+        if condition:
+            payload["condition"] = condition
+        precip = _weather_number(entry.get("precip_mm"))
+        if precip is not None:
+            payload["precip_mm"] = precip
+        items.append(
+            {
+                "kind": "weather",
+                "external_id": "forecast:{}:{}".format(location[:120], date),
+                "payload": payload,
+            }
+        )
+    # A forecast is a mirror: sort by date, keep today and later, then apply the
+    # 14-day bound. The provider's file order must not decide which days a user
+    # sees, and a past day is not a forecast.
+    items.sort(key=lambda item: item["payload"]["date"])
+    today = now.date().isoformat()
+    upcoming = [item for item in items if item["payload"]["date"] >= today]
+    return upcoming[:WEATHER_MAX_ENTRIES]
+
+
 ICS_HORIZON_DAYS = 90
 ICS_MAX_OCCURRENCES = 200
 # A daily series from years ago must reach today without exhausting the loop,
@@ -2331,6 +2443,20 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         sync=_sync_local_rss,
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
         action_handlers={"list_entries": _action_local_rss_list_entries},
+    ),
+    "local.weather": ConnectorSpec(
+        id="local.weather",
+        name="Local weather cache",
+        version="1.0.0",
+        auth="local",
+        scopes=["weather.read"],
+        actions=[{"name": "list_forecast", "risk": "read"}],
+        sync=_sync_local_weather,
+        description="Read a cached forecast JSON file; no network, no location lookup.",
+        reconcile=True,
+        action_handlers={
+            "list_forecast": _action_local_weather_list_forecast,
+        },
     ),
     "local.ics": ConnectorSpec(
         id="local.ics",
@@ -3186,8 +3312,7 @@ def sync(
         stored = {
             row["external_id"]
             for row in conn.execute(
-                "SELECT external_id FROM connector_items "
-                "WHERE connector = ? AND kind = 'message'",
+                "SELECT external_id FROM connector_items WHERE connector = ?",
                 (connector_id,),
             ).fetchall()
         }
@@ -3326,19 +3451,25 @@ def sync(
     # Only a pass that saw the whole provider queue may delete: a full page or
     # a truncated window leaves the rows GitHub did not list this time intact.
     if reconcile and complete and len(listing) <= len(items):
-        current = {
-            item["external_id"] for item in items if item["kind"] == "message"
-        }
+        current = {item["external_id"] for item in items}
         for external_id in sorted(stored - current):
+            existing = conn.execute(
+                "SELECT kind FROM connector_items "
+                "WHERE connector = ? AND external_id = ?",
+                (connector_id, external_id),
+            ).fetchone()
+            if existing is None:
+                continue
             conn.execute(
                 "DELETE FROM connector_items "
-                "WHERE connector = ? AND kind = 'message' AND external_id = ?",
+                "WHERE connector = ? AND external_id = ?",
                 (connector_id, external_id),
             )
-            conn.execute(
-                "DELETE FROM messages WHERE id = ?",
-                (_det_id("{}:{}".format(connector_id, external_id)),),
-            )
+            if existing["kind"] == "message":
+                conn.execute(
+                    "DELETE FROM messages WHERE id = ?",
+                    (_det_id("{}:{}".format(connector_id, external_id)),),
+                )
             removed += 1
 
     # A task listing that failed its own page walk reports no clean boundary and

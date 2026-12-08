@@ -1183,6 +1183,32 @@ mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
 same schema. See `docs/CONNECTOR-SDK.md`.
 
+### Local weather cache (no OAuth)
+
+`local.weather` reads one JSON forecast file and never calls a network or looks
+up a location. The file carries the location and a bounded list of days:
+
+```json
+{"location": "Hangzhou",
+ "forecast": [{"date": "2026-12-08", "high_c": 12.0, "low_c": 4.0,
+               "condition": "Cloudy", "precip_mm": 0.0}]}
+```
+
+`date` must be `YYYY-MM-DD`, `high_c`/`low_c` must be finite numbers, and
+`condition` and `precip_mm` are optional. The file is capped at 256 KiB. Days
+before today are dropped, the rest are sorted by date, and at most 14 are
+stored. The connector is a mirror: a changed day is refreshed and a day that
+left the file drops its stored row. A malformed day (including `NaN` or
+`Infinity`) is skipped; a non-object root, a missing location, or a non-list
+forecast is a typed refusal.
+
+```bash
+dt config set connector.local.weather.path "/absolute/path/forecast.json"
+dt connector connect local.weather
+dt connector sync local.weather
+dt connector call local.weather list_forecast
+```
+
 ### Local Git history (no OAuth)
 
 `local.git` reads the last 100 commits of one local working tree with a fixed
