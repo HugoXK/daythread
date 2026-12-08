@@ -1429,8 +1429,19 @@ dt audit --verify
 dt audit export --format jsonl [--out PATH] [filters]
 dt audit sink [--flush] [--check]
 dt metrics | export [--format md|json] [--include-sensitive]
-dt config show | set <key> <value>
+dt config show [--reveal] | set <key> <value>
 ```
+
+`config show` masks a value whose final key segment is a credential (`token`,
+`secret`, `password`, `authorization`, `api_key`, `cookie`, or a `*_secret_ref`
+/ `*_api_key_ref` reference) and prints `[REDACTED]` in both the table and
+`--json`. The key stays visible so an operator can see that it is set.
+`--reveal` prints the values in clear for a support workflow. `config set`
+masks its confirmation the same way, so the value does not land in a pasted
+transcript.
+
+The match is on the final segment, not a substring: `budget.max_tokens` and
+`api.ui_embed_token` are a limit and a switch, not secrets, and stay readable.
 
 ## Audit chain
 
