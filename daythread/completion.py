@@ -5,6 +5,11 @@ These renderers walk that parser, so a new subcommand or flag appears in bash,
 zsh and fish without a second list to maintain. Nothing here executes a
 command: the scripts only print candidate words, and option values that name a
 path or a text are skipped rather than offered.
+
+A command line is matched onto the tree word by word. A word advances the path
+only when the joined path is itself a node; the first positional argument stops
+the walk, so ``dt fact edit <id> --<TAB>`` still offers that leaf's flags
+instead of falling off the tree.
 """
 
 from __future__ import annotations
@@ -26,7 +31,9 @@ def _value_options(parser: argparse.ArgumentParser, found: Set[str]) -> None:
         if isinstance(action, argparse._SubParsersAction):
             for sub in action.choices.values():
                 _value_options(sub, found)
-        elif action.option_strings and action.nargs != 0:
+        elif action.option_strings and action.nargs in (None, 1):
+            # ``nargs=?`` is deliberately excluded: an optional value may be
+            # absent, and skipping the next word would swallow a subcommand.
             found.update(action.option_strings)
 
 
@@ -70,11 +77,23 @@ def _pattern(options: Set[str]) -> str:
     return "|".join(sorted(_quote(option) for option in options))
 
 
+def _pattern_list(root: _Node) -> str:
+    return "|".join(
+        _quote(" ".join(path)) for path, _ in _leaves(root)
+    )
+
+
 def render_bash(root: _Node, value_options: Set[str]) -> str:
     lines = [
         "# bash completion for dt; generated from the argparse parser.",
+        "_dt_is_node() {",
+        '    case "$1" in',
+        "        {}) return 0 ;;".format(_pattern_list(root)),
+        "    esac",
+        "    return 1",
+        "}",
         "_dt_complete() {",
-        '    local cur path="" word i skip=0',
+        '    local cur path="" word i skip=0 candidate',
         '    cur="${COMP_WORDS[COMP_CWORD]}"',
         "    for ((i = 1; i < COMP_CWORD; i++)); do",
         '        word="${COMP_WORDS[i]}"',
@@ -85,7 +104,9 @@ def render_bash(root: _Node, value_options: Set[str]) -> str:
         '        case "$word" in',
         "            -*) continue ;;",
         "        esac",
-        '        if [[ -z "$path" ]]; then path="$word"; else path="$path $word"; fi',
+        '        if [[ -z "$path" ]]; then candidate="$word"; else candidate="$path $word"; fi',
+        '        _dt_is_node "$candidate" || break',
+        '        path="$candidate"',
         "    done",
         '    case "$path" in',
     ]
@@ -112,9 +133,15 @@ def render_zsh(root: _Node, value_options: Set[str]) -> str:
     lines = [
         "#compdef dt",
         "# zsh completion for dt; generated from the argparse parser.",
+        "_dt_is_node() {",
+        "    case $1 in",
+        "        {}) return 0 ;;".format(_pattern_list(root)),
+        "    esac",
+        "    return 1",
+        "}",
         "_dt_complete() {",
         "    local -a parts",
-        "    local word path skip=0",
+        '    local word path="" skip=0 candidate',
         "    parts=()",
         "    for word in ${words[2,CURRENT-1]}; do",
         "        if [[ $skip -eq 1 ]]; then skip=0; continue; fi",
@@ -122,9 +149,10 @@ def render_zsh(root: _Node, value_options: Set[str]) -> str:
         "            {}) skip=1; continue ;;".format(_pattern(value_options)),
         "        esac",
         "        [[ $word == -* ]] && continue",
-        '        parts+=("$word")',
+        '        if [[ -z "$path" ]]; then candidate="$word"; else candidate="$path $word"; fi',
+        '        _dt_is_node "$candidate" || break',
+        '        path="$candidate"',
         "    done",
-        "    path=\"${(j: :)parts}\"",
         "    case $path in",
     ]
     for path, node in _leaves(root):
@@ -143,12 +171,21 @@ def render_zsh(root: _Node, value_options: Set[str]) -> str:
 
 def render_fish(root: _Node, value_options: Set[str]) -> str:
     patterns = " ".join(_quote(option) for option in sorted(value_options))
+    node_patterns = " ".join(_quote(" ".join(path)) for path, _ in _leaves(root))
     lines = [
         "# fish completion for dt; generated from the argparse parser.",
+        "function __dt_is_node",
+        '    switch "$argv[1]"',
+        "        case {}".format(node_patterns),
+        "            return 0",
+        "    end",
+        "    return 1",
+        "end",
         "function __dt_path",
         "    set -l parts (commandline -opc)",
         "    set -e parts[1]",
         "    set -l skip 0",
+        "    set -l path ''",
         "    for part in $parts",
         "        if test $skip -eq 1",
         "            set skip 0",
@@ -160,8 +197,15 @@ def render_fish(root: _Node, value_options: Set[str]) -> str:
         "                continue",
         "        end",
         "        string match -q -- '-*' $part; and continue",
-        "        echo $part",
+        "        if test -z \"$path\"",
+        "            set candidate $part",
+        "        else",
+        "            set candidate \"$path $part\"",
+        "        end",
+        "        __dt_is_node \"$candidate\"; or break",
+        "        set path $candidate",
         "    end",
+        "    echo $path",
         "end",
         "function __dt_candidates",
         "    set -l path (__dt_path | string join ' ')",

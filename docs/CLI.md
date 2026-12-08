@@ -1648,7 +1648,8 @@ directory, for example
 `dt completion bash > ~/.local/share/bash-completion/completions/dt`.
 Options that take a value (`--home`, `--db`, `--text`, ...) are skipped, so their
 argument is never mistaken for a subcommand; positional `choices` (such as the
-shell name) are offered.
+shell name) are offered. A free-form positional stops the walk at the node it
+reached, so `dt fact edit <id> --<TAB>` still offers that command's flags.
 
 ## Environment
 

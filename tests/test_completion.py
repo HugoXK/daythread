@@ -49,6 +49,18 @@ class CompletionTest(unittest.TestCase):
             completion.render("tcsh", self.parser)
         self.assertIn("bash, zsh, or fish", str(caught.exception))
 
+    def test_each_shell_walks_to_a_node_before_completing(self):
+        self.assertIn(
+            '_dt_is_node "$candidate" || break', completion.render("bash", self.parser)
+        )
+        self.assertIn(
+            '_dt_is_node "$candidate" || break', completion.render("zsh", self.parser)
+        )
+        self.assertIn(
+            '__dt_is_node "$candidate"; or break',
+            completion.render("fish", self.parser),
+        )
+
     def test_nested_commands_carry_their_flags(self):
         script = completion.render("bash", self.parser)
         self.assertIn('"task create") opts="--due --help --title -h"', script)
@@ -122,6 +134,78 @@ class BashCompletionTest(unittest.TestCase):
     def test_a_leading_flag_is_not_a_command(self):
         self.assertIn(
             "list", self._candidates(["dt", "--json", "task", ""], 3)
+        )
+
+    def test_a_positional_keeps_the_leaf_flags(self):
+        # The first argument is not a subcommand: the walk must stop at
+        # "fact edit" and offer its flags, not fall through to an empty set.
+        self.assertEqual(
+            set(self._candidates(["dt", "fact", "edit", "abc123", ""], 4)),
+            {"--confidence", "--help", "--sensitivity", "--tags", "--value", "-h"},
+        )
+
+    def test_a_value_option_after_a_positional_still_skips_its_argument(self):
+        self.assertEqual(
+            set(self._candidates(["dt", "fact", "edit", "abc123", "--value", "x", ""], 6)),
+            {"--confidence", "--help", "--sensitivity", "--tags", "--value", "-h"},
+        )
+
+
+@unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
+class ZshCompletionTest(unittest.TestCase):
+    """Drive the zsh function with a compadd stub outside a completion widget."""
+
+    def _candidates(self, words, current):
+        script = completion.render("zsh", build_parser())
+        path = Path(tempfile.mkdtemp()) / "dt.zsh"
+        path.write_text(script, encoding="utf-8")
+        quoted = " ".join('"{}"'.format(word) for word in words)
+        program = (
+            "compadd() {{ print -l -- \"$@\"; }}; "
+            "words=({}); CURRENT={}; source {}".format(
+                quoted, current, path
+            )
+        )
+        proc = subprocess.run(["zsh", "-c", program], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return {line for line in proc.stdout.splitlines() if line and line != "--"}
+
+    def test_a_positional_keeps_the_leaf_flags(self):
+        self.assertEqual(
+            self._candidates(["dt", "fact", "edit", "abc123", ""], 5),
+            {"--confidence", "--help", "--sensitivity", "--tags", "--value", "-h"},
+        )
+
+    def test_four_levels_still_match(self):
+        self.assertIn(
+            "list", self._candidates(["dt", "--home", "/x", "task", ""], 5)
+        )
+
+
+@unittest.skipUnless(shutil.which("fish"), "fish is not installed")
+class FishCompletionTest(unittest.TestCase):
+    """Drive the fish path walk with a commandline stub."""
+
+    def test_a_positional_keeps_the_leaf_flags(self):
+        script = completion.render("fish", build_parser())
+        path = Path(tempfile.mkdtemp()) / "dt.fish"
+        path.write_text(script, encoding="utf-8")
+        program = textwrap.dedent(
+            """
+            function commandline
+                if test "$argv[1]" = "-opc"
+                    printf '%s\\n' dt fact edit abc123
+                end
+            end
+            source {script}
+            __dt_candidates
+            """
+        ).format(script=path)
+        proc = subprocess.run(["fish", "-c", program], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            set(proc.stdout.split()),
+            {"--confidence", "--help", "--sensitivity", "--tags", "--value", "-h"},
         )
 
 
