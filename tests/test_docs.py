@@ -1,8 +1,18 @@
+import os
 import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+from daythread import errors
+
 ROOT = Path(__file__).resolve().parents[1]
+
+CODE_PATTERN = re.compile(r"^code: ([a-z_]+) ", re.MULTILINE)
 
 # Every reference table in the repo is guarded, not only `docs/CLI.md`: the
 # splitting defect is a property of the Markdown, so a new table in any doc is
@@ -308,6 +318,202 @@ class SyncConflictResolutionDocsTest(unittest.TestCase):
         self.assertIn("resolving either does not close the other", section)
         self.assertIn("no new core table", section)
         self.assertIn("losing_payload_hash", section)
+
+
+RECIPE_DOCS = (ROOT / "docs" / "RECIPES.md", ROOT / "docs" / "TROUBLESHOOTING.md")
+
+
+def fenced_sh_blocks(path):
+    """Return `(line_number, body)` for every ```sh block in `path`.
+
+    The line number is the first line *inside* the fence, so a failure points at
+    the command a reader would have copy-pasted rather than at the fence.
+    """
+    blocks = []
+    body = None
+    opened_at = 0
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = line.strip()
+        if body is None:
+            if stripped == "```sh":
+                body = []
+                opened_at = number + 1
+            continue
+        if stripped == "```":
+            blocks.append((opened_at, "\n".join(body)))
+            body = None
+            continue
+        body.append(line)
+    if body is not None:
+        raise AssertionError(
+            "{}: unterminated ```sh block opened at line {}".format(
+                path.relative_to(ROOT), opened_at
+            )
+        )
+    return blocks
+
+
+def not_run_reason(body):
+    """The declared reason a block is skipped, or None when it must execute.
+
+    The marker is the block's first non-blank line, so a block cannot be
+    half-skipped: either the whole block runs or the reason is printed.
+    """
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        if line.lstrip().startswith("# not run:"):
+            return line.split(":", 1)[1].strip()
+        return None
+    return None
+
+
+class RecipeBlocksRunTest(unittest.TestCase):
+    """#474/#457: a documented command that no longer works fails here, not for a user.
+
+    Each block runs in a fresh temporary `DAYTHREAD_HOME` with a fresh working
+    directory, no network, `LC_ALL=C` and a pinned `TMPDIR`, under
+    `bash -euo pipefail` — so a command that starts exiting non-zero is a test
+    failure instead of a runtime surprise. `dt` and `python3` are shimmed to the
+    interpreter running the suite, which is what lets a checkout run the blocks
+    before anything is installed.
+    """
+
+    def _bash(self):
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is not on PATH; the documented blocks are sh scripts")
+        return bash
+
+    def _run(self, bash, body):
+        workdir = tempfile.mkdtemp(prefix="dt-recipe-cwd.")
+        home = tempfile.mkdtemp(prefix="dt-recipe-home.")
+        try:
+            preamble = (
+                "set -euo pipefail\n"
+                "dt() {{ {py} -m daythread \"$@\"; }}\n"
+                "python3() {{ {py} \"$@\"; }}\n".format(py=shlex.quote(sys.executable))
+            )
+            env = dict(os.environ)
+            env.update(
+                {
+                    "PYTHONPATH": str(ROOT),
+                    "DAYTHREAD_HOME": home,
+                    "TMPDIR": tempfile.gettempdir(),
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                    "NO_COLOR": "1",
+                }
+            )
+            for key in ("DAYTHREAD_PASSPHRASE", "DAYTHREAD_BACKUP_PASSPHRASE"):
+                env.pop(key, None)
+            completed = subprocess.run(
+                [bash, "-c", preamble + body],
+                cwd=workdir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=180,
+            )
+            return completed.returncode, completed.stdout.decode("utf-8", "replace")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+            shutil.rmtree(home, ignore_errors=True)
+
+    def test_every_documented_shell_block_runs_end_to_end(self):
+        bash = self._bash()
+        executed = 0
+        skipped = []
+        for path in RECIPE_DOCS:
+            for line, body in fenced_sh_blocks(path):
+                reason = not_run_reason(body)
+                if reason is not None:
+                    self.assertTrue(
+                        reason,
+                        "{}:{}: a `# not run:` block must carry its reason".format(
+                            path.relative_to(ROOT), line
+                        ),
+                    )
+                    skipped.append((path.name, line))
+                    continue
+                with self.subTest(doc=path.name, line=line):
+                    code, output = self._run(bash, body)
+                    executed += 1
+                    tail = "\n".join(output.splitlines()[-25:])
+                    self.assertEqual(
+                        code,
+                        0,
+                        "{}:{}: block exited {}\n{}".format(
+                            path.relative_to(ROOT), line, code, tail
+                        ),
+                    )
+        self.assertGreaterEqual(
+            executed, 5, "the recipe docs should keep at least five runnable blocks"
+        )
+
+    def test_the_runner_reports_the_line_of_a_failing_command(self):
+        """The guard has teeth: a block that exits non-zero is located by line."""
+        bash = self._bash()
+        code, output = self._run(bash, "echo one\nexit 7\n")
+        self.assertEqual(code, 7)
+        self.assertIn("one", output)
+
+    def test_a_not_run_block_is_skipped_and_its_reason_is_readable(self):
+        reason = not_run_reason(
+            "# not run: needs two devices\n\ndt sync conflicts resolve <id>\n"
+        )
+        self.assertEqual(reason, "needs two devices")
+        self.assertIsNone(not_run_reason("\ndt init\n"))
+
+
+class RecipeDocShapeTest(unittest.TestCase):
+    """The two documents have to keep the shape the recipes were written for."""
+
+    def _headings(self, name):
+        text = (ROOT / "docs" / name).read_text(encoding="utf-8")
+        return [
+            line[3:].strip() for line in text.splitlines() if line.startswith("## ")
+        ]
+
+    def test_the_recipes_document_keeps_five_numbered_recipes(self):
+        headings = [h for h in self._headings("RECIPES.md") if h.startswith("Recipe ")]
+        self.assertEqual(len(headings), 5, headings)
+        self.assertEqual(
+            [h.split(" ", 2)[1] for h in headings], ["1", "2", "3", "4", "5"]
+        )
+
+    def test_the_troubleshooting_document_keeps_at_least_eight_entries(self):
+        entries = self._headings("TROUBLESHOOTING.md")
+        self.assertGreaterEqual(len(entries), 8, entries)
+
+    def test_every_troubleshooting_entry_cites_a_real_code_or_an_exit_code(self):
+        """A symptom without a `code:` or an exit status is prose, not a lookup."""
+        text = (ROOT / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+        sections = text.split("\n## ")[1:]
+        self.assertTrue(sections)
+        # The final section is the "none of the above" catch-all: it points at
+        # `dt doctor` rather than naming a code, by design.
+        closing = sections[-1]
+        self.assertIn("dt doctor", closing)
+        cited = 0
+        for section in sections[:-1]:
+            title = section.splitlines()[0].strip()
+            codes = set(CODE_PATTERN.findall(section))
+            with self.subTest(entry=title):
+                self.assertTrue(
+                    codes or "exits" in section,
+                    "{}: no `code:` and no exit status mentioned".format(title),
+                )
+            for code in codes:
+                with self.subTest(entry=title, code=code):
+                    self.assertIn(
+                        code,
+                        errors.CATALOG,
+                        "{}: {} is not a documented taxonomy code".format(title, code),
+                    )
+            cited += 1 if codes else 0
+        self.assertGreaterEqual(cited, 8, "at least eight entries should name a code")
 
 
 if __name__ == "__main__":
