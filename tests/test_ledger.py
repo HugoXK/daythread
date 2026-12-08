@@ -849,7 +849,7 @@ class CliUnmigratedLedgerTest(unittest.TestCase):
             ("ledger", self.run_id, "--anchor"),
         ):
             code, out, err = run_cli(["--home", str(self.home), *argv])
-            self.assertEqual(code, 1, (argv, out, err))
+            self.assertEqual(code, 2, (argv, out, err))
             self.assertIn("no ledger_checkpoints table", err)
             self.assertNotIn("internal_error", err)
         code, out, err = run_cli(
@@ -904,7 +904,7 @@ class CliLedgerTest(unittest.TestCase):
         )
         self.conn.commit()
         code, out, _ = self._cli("--json", "ledger", self.run_id, "--verify")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         payload = json.loads(out)
         self.assertEqual(payload["first_bad"]["seq"], 2)
 
@@ -949,7 +949,7 @@ class CliLedgerTest(unittest.TestCase):
         code, out, _ = self._cli(
             "ledger", other["id"], "--verify", "--proof", str(proof_path)
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("not {}".format(other["id"]), out)
 
     def test_corrupt_proof_file_is_a_structured_error(self):
@@ -958,12 +958,12 @@ class CliLedgerTest(unittest.TestCase):
         code, _, err = self._cli(
             "ledger", self.run_id, "--verify", "--proof", str(proof_path)
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("is not valid JSON", err)
 
     def test_anchor_requires_a_key_then_proves_anchored(self):
         code, _, err = self._cli("ledger", self.run_id, "--anchor")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("device key", err)
         with patch.dict(os.environ, {LEDGER_KEY_ENV: "cli-device"}):
             code, out, _ = self._cli("ledger", self.run_id, "--anchor")

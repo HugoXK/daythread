@@ -764,7 +764,11 @@ class BreakerRuntimeTest(unittest.TestCase):
                     for row in side.execute("PRAGMA database_list").fetchall()
                     if row["name"] == "main"
                 ]
-                self.assertEqual(paths, [str(db_path)])
+                # Compare resolved paths: on macOS /var is a symlink to
+                # /private/var, and SQLite reports the resolved file.
+                self.assertEqual(
+                    [Path(item).resolve() for item in paths], [db_path.resolve()]
+                )
             finally:
                 side.close()
         finally:
@@ -785,7 +789,10 @@ class BreakerRuntimeTest(unittest.TestCase):
                 for row in side.execute("PRAGMA database_list").fetchall()
                 if row["name"] == "main"
             ]
-            self.assertEqual(paths, [str(self.home / "daythread.db")])
+            self.assertEqual(
+                [Path(item).resolve() for item in paths],
+                [(self.home / "daythread.db").resolve()],
+            )
         finally:
             side.close()
 
@@ -940,7 +947,7 @@ class BreakerCliTest(unittest.TestCase):
         self.assertIn('"state": "closed"', out)
 
         code, _, err = self._run(["breaker", "reset", "tool.missing"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("no breaker recorded", err)
 
 

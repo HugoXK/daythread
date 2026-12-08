@@ -708,13 +708,13 @@ class BudgetTest(unittest.TestCase):
         code, out, err = run_cli([
             "--home", str(self.home), "budget", "set", "--run", "max_nope=1",
         ])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("max_nope", err)
         self.assertNotIn("Traceback", err)
 
     def test_cli_show_needs_a_scope(self):
         code, out, err = run_cli(["--home", str(self.home), "budget", "show"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("--run", err)
 
 

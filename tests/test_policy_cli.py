@@ -113,7 +113,7 @@ class PolicyCliTest(unittest.TestCase):
         bad = self._write("unknown-dimension.json", {"version": 1, "rules": [
             {"id": "bad.colour", "decision": "deny", "match": {"colour": "red"}}]})
         code, out, err = run_cli(["--home", str(self.home), "policy", "import", str(bad)])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("unknown match dimension", err)
         self.assertEqual(policy_store.active_version(self.conn), 1)
         self.assertEqual([v["version"] for v in policy_store.versions(self.conn)], [1])
@@ -124,7 +124,7 @@ class PolicyCliTest(unittest.TestCase):
             "format": "daythread.policy-export.v1", "version": 1,
             "digest": "0" * 64, "rule_count": 2, "document": DOC})
         code, out, err = run_cli(["--home", str(self.home), "policy", "import", str(tampered)])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("digest", err)
         self.assertEqual(policy_store.active_version(self.conn), 1)
         self.assertEqual([v["version"] for v in policy_store.versions(self.conn)], [1])
@@ -163,7 +163,7 @@ class PolicyCliTest(unittest.TestCase):
         path = self.home / "policy.json"
         code, out, err = run_cli(["--home", str(self.home), "policy", "export",
                                   "--out", str(path)])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("no active policy document", err)
         self.assertFalse(path.exists())
 

@@ -79,6 +79,7 @@ from .db import (
     set_setting,
 )
 from .errors import (
+    EXIT_CODES,
     BenchError,
     DaythreadError,
     MigrationDriftError,
@@ -1350,7 +1351,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _refuse_symlinked_home(args.home)
             except ValueError as exc:
                 print("error: {}".format(exc), file=sys.stderr)
-                return 1
+                return EXIT_CODES["usage"]
         home = Path(args.home).expanduser().resolve()
         home.mkdir(parents=True, exist_ok=True)
         db_path = (
@@ -1414,12 +1415,12 @@ def _fail(exc: DaythreadError, args: argparse.Namespace) -> int:
         # output); the problem document goes to stderr, with the human line last.
         print(json.dumps(document, ensure_ascii=False, sort_keys=True), file=sys.stderr)
         print("error: {}".format(message), file=sys.stderr)
-        return 1
+        return exc.exit_code
     print("error: {}".format(message), file=sys.stderr)
     print("code: {} ({}, retryable={})".format(exc.code, exc.category, str(exc.retryable).lower()), file=sys.stderr)
     print("next: {}".format(exc.remediation), file=sys.stderr)
     print("trace: {}".format(exc.trace_id), file=sys.stderr)
-    return 1
+    return exc.exit_code
 
 
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:

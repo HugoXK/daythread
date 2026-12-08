@@ -9,7 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import crypto, relay
+from daythread import crypto, errors, relay
 from daythread.cli import main
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mcp_echo_server.py"
@@ -37,7 +37,7 @@ class CliV3Test(unittest.TestCase):
             "daythread.cli.brief.morning_brief", side_effect=RuntimeError("boom")
         ):
             code, out, err = run_cli(["--home", self.home, "brief"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 8)
         self.assertIn("internal_error", err)
         self.assertIn("trace:", err)
         self.assertNotIn("Traceback", err)
@@ -46,7 +46,7 @@ class CliV3Test(unittest.TestCase):
             "daythread.cli.brief.morning_brief", side_effect=RuntimeError("boom")
         ):
             code, out, err = run_cli(["--home", self.home, "--debug", "brief"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 8)
         self.assertIn("Traceback", err)
 
     def test_cli_reports_token_permission_error_cleanly(self):
@@ -57,7 +57,7 @@ class CliV3Test(unittest.TestCase):
             side_effect=TokenPermissionError("refusing to start: token is unsafe"),
         ):
             code, out, err = run_cli(["--home", self.home, "serve", "--port", "0"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 8)
         self.assertIn("error: refusing to start", err)
         self.assertNotIn("Traceback", err)
 
@@ -80,7 +80,7 @@ class CliV3Test(unittest.TestCase):
                     "content=A",
                 ]
             )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
         self.assertIn("error: run lease lost for demo", err)
         self.assertNotIn("Traceback", err)
 
@@ -92,7 +92,7 @@ class CliV3Test(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", self.home, "--db", str(blocked), "db", "status"]
         )
-        self.assertEqual(code, 1, err)
+        self.assertEqual(code, 8, err)
         self.assertTrue(err.startswith("error: cannot open "), err)
         self.assertNotIn("Traceback", err)
 
@@ -129,7 +129,7 @@ class CliV3Test(unittest.TestCase):
             code, out, err = run_cli(["--home", self.home, "resume", run["id"]])
         finally:
             TOOLS.pop("test.cli_uncertain", None)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
         self.assertIn("uncertain external outcome", err)
         self.assertNotIn("Traceback", err)
 
@@ -219,20 +219,23 @@ class CliV3Test(unittest.TestCase):
     def test_serve_fail_closed_chmod_error_has_no_traceback(self):
         home = Path(self.home) / "home with space"
         real_chmod = os.chmod
+        target = home.resolve()
 
         def fake_chmod(path, mode):
-            if Path(path) == home:
+            # Compare resolved paths: on macOS the temp dir is a symlink, so the
+            # server's resolved home would otherwise not match the raw one.
+            if Path(path).resolve() == target:
                 raise PermissionError("operation not permitted")
             return real_chmod(path, mode)
 
         with mock.patch("daythread.server.os.chmod", side_effect=fake_chmod):
             code, out, err = run_cli(["--home", str(home), "serve", "--print-token"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("error:", err)
         self.assertNotIn("Traceback", err)
-        command = "chmod 700 {}".format(shlex.quote(str(home)))
+        command = "chmod 700 {}".format(shlex.quote(str(target)))
         self.assertIn(command, err)
-        self.assertEqual(shlex.split(command), ["chmod", "700", str(home)])
+        self.assertEqual(shlex.split(command), ["chmod", "700", str(target)])
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_secret_and_sync(self):
@@ -384,7 +387,7 @@ class CliV3Test(unittest.TestCase):
         code, _, err = run_cli(
             ["--home", self.home, "connector", "call", "google.calendar", "create_event"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("not connected", err)
 
     def test_relay_device_and_maintenance_cli(self):
@@ -462,7 +465,7 @@ class PolicyLintTest(unittest.TestCase):
         document = json.loads(json.dumps(self.VALID))
         document["rules"][1]["match"]["nope"] = "x"
         code, out, err = self._lint(document)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("document.rules[1].match.nope", err)
         self.assertIn("unknown match dimension", err)
 
@@ -470,7 +473,7 @@ class PolicyLintTest(unittest.TestCase):
         document = json.loads(json.dumps(self.VALID))
         document["rules"][0]["match"]["url_host"] = r"^api\.example\.com$"
         code, out, err = self._lint(document)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("document.rules[0].match.url_host", err)
         self.assertIn("regex-looking", err)
 
@@ -478,7 +481,7 @@ class PolicyLintTest(unittest.TestCase):
         document = json.loads(json.dumps(self.VALID))
         document["rules"][1]["id"] = "allow-mail"
         code, out, err = self._lint(document)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("document.rules[1].id", err)
         self.assertIn("duplicate rule id", err)
 

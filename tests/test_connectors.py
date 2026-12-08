@@ -2017,7 +2017,7 @@ class GovernorTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", home, "connector", "governor", "mock.gmail", "nope", "--json"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("error", err + out)
 
 

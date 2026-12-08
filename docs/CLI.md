@@ -1313,8 +1313,9 @@ connected.
 apart from the grant it replaced; `last_refresh_at` is the refresh (or grant)
 time. `--json` carries the same number under both `token_version` and `version`,
 so a reader of either name sees one value. An unknown id, or a connector that is
-not OAuth, is `validation_error` and exits `1`, like every other CLI failure —
-`code:` on stderr carries the machine name.
+not OAuth, is `validation_error` and exits `2`, the usage family every bad
+argument uses ([Exit codes](#exit-codes)); `code:` on stderr carries the machine
+name.
 
 Every grant, refresh and revoke appends an `oauth.grant` / `oauth.refresh` /
 `oauth.revoke` audit row naming the connector, outcome, token version, granted
@@ -1707,8 +1708,37 @@ reached, so `dt fact edit <id> --<TAB>` still offers that command's flags.
 | `DAYTHREAD_AUDIT_SINK_TOKEN` | bearer token for the optional OTLP audit sink |
 | `DAYTHREAD_LOG_LEVEL` | structured log level |
 
-Exit code `0` on success, `1` on a handled error, non-zero from the OS for
-fatal failures.
+Exit status is `0` on success, `1`–`8` by failure family ([Exit
+codes](#exit-codes)); it is stable, so a script can branch on it instead of
+parsing English.
+
+## Exit codes
+
+A failure names its family in the process exit status. `0` and `1` keep their
+historical meaning; `2`–`8` come from the same `daythread/errors.py` catalogue
+that owns the HTTP status, so one table governs both surfaces.
+
+| code | meaning | example |
+|---|---|---|
+| `0` | success | |
+| `1` | a handled failure with no more specific family | a batch that partially succeeded |
+| `2` | usage: bad input or arguments | `dt db migrate --bogus` |
+| `3` | not found | `dt connector validate missing.json` |
+| `4` | conflict or a failed precondition | a stale approval or an `If-Match` mismatch |
+| `5` | policy or authentication denied | `policy_denied`, `unauthorized` |
+| `6` | budget exceeded | a run over its cost ceiling |
+| `7` | external or provider error | a provider, MCP server, or an open circuit breaker |
+| `8` | internal error | an unexpected failure; attach the `trace` id |
+
+The `--json` failure document carries the same information in
+`code`/`category`, but the exit code is the contract: it is stable, and a new
+message never changes it. A command that reports per-item results exits `0` only
+when every item succeeded; any refused item uses the family of its failure.
+
+Two commands publish a *verdict* rather than an error and keep their own
+documented codes: `dt dlp scan --fail-on` (3 findings, 2 usage) and
+`dt outbound check` (0 allow, 3 ask, 4 deny). Neither raises `not_found`, so the
+numbers do not collide inside a command family.
 
 ## Errors
 
