@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Shell completions and `docs/man/dt.1` are now generated from the argparse
+  parser (#123 S2): `dt completion bash|zsh|fish` prints a script without
+  touching the home or database, and CI regenerates the man page and fails on a
+  diff. No hand-written command list remains.
 - `dt config show` masks secret-valued settings (#431): a value whose final key
   segment is a credential (`token`, `secret`, `password`, `authorization`,
   `api_key`, `cookie`, or a `*_secret_ref`/`*_api_key_ref`) prints

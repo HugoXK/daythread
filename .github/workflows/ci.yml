@@ -53,6 +53,15 @@ jobs:
         run: python -m compileall -q daythread tests
       - name: Workflow supply chain
         run: python scripts/check_workflows.py
+      - name: Generated CLI docs are current
+        if: matrix.python-version == '3.12'
+        run: |
+          python scripts/gen_man.py --out docs/man
+          git diff --exit-code -- docs/man
+          for shell in bash zsh fish; do
+            python -m daythread completion "$shell" > "/tmp/dt-${shell}.completion"
+            test -s "/tmp/dt-${shell}.completion"
+          done
       - name: Coverage
         run: |
           rm -f .coverage .coverage.*
