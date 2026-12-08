@@ -2253,6 +2253,24 @@ def _migrate_v38(conn: sqlite3.Connection) -> None:
     _add_column(conn, "approvals", "note", "TEXT")
 
 
+def _migrate_v39(conn: sqlite3.Connection) -> None:
+    # #104: durable retry state. ``attempts``/``last_error`` drive dead-letter
+    # across restarts; ``ack_at`` is when the OS adapter accepted the delivery.
+    # Existing rows keep their status and start at zero attempts.
+    _add_column(conn, "notifications", "attempts", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "notifications", "last_error", "TEXT")
+    _add_column(conn, "notifications", "ack_at", "TEXT")
+    _add_column(conn, "notifications", "claimed_at", "TEXT")
+    conn.execute("UPDATE notifications SET attempts = COALESCE(attempts, 0)")
+    _exec_script(
+        conn,
+        """
+        CREATE INDEX IF NOT EXISTS idx_notifications_retry
+            ON notifications(status, ts);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2334,6 +2352,9 @@ MIGRATIONS: Tuple[Migration, ...] = (
         _migrate_v38,
         destructive=True,
     ),
+    # v39 adds columns, but the version bump still blocks a v38 binary (#104).
+    # It takes 39 because v38 is the approval scope/session migration (#359).
+    Migration(39, "notification delivery attempts and ack", _migrate_v39, destructive=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

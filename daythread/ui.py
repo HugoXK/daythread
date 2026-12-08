@@ -2795,6 +2795,7 @@ def _connector_card(
     elif auth == "mock":
         action = _connector_form(connector_id, csrf, "connect", "Connect demo")
     elif auth == "local":
+        folder = connector_id == "local.git"
         weather = connector_id == "local.weather"
         action = (
             '<div class="cli">'
@@ -2802,16 +2803,20 @@ def _connector_card(
             "&lt;absolute-path&gt;</code>"
             '<button class="mini" type="button" data-copy="setup-{id}">Copy</button>'
             "</div>"
-            + _connector_form(connector_id, csrf, "connect", "Connect local file")
-            + '<p class="authorize-hint">{hint} Daythread '
-            "reads it in place, opens no socket, and stores items only after "
-            "you connect.</p>"
+            + _connector_form(
+                connector_id, csrf, "connect",
+                "Connect local folder" if folder else "Connect local file",
+            )
+            + '<p class="authorize-hint">{hint} Daythread reads it in place, '
+            "opens no socket, and stores items only after you connect.</p>"
         ).format(
             id=esc(connector_id),
             hint=(
-                "Point at one cached forecast JSON file."
+                "Point at one local Git repository working tree."
+                if folder
+                else "Point at one cached forecast JSON file."
                 if weather
-                else "Point at one local file."
+                else "Point at one local RSS 2.0, Atom, or iCalendar file."
             ),
         )
     elif _oauth_ready(conn, oauth_provider):
