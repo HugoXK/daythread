@@ -480,6 +480,37 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("file:n149.md", ids)
         self.assertEqual(len(ids), 100)
 
+    def test_an_unreadable_directory_does_not_empty_the_mirror(self):
+        # os.walk without onerror cannot tell "empty" from "could not list", so
+        # the reconcile pass deleted the rows it merely failed to see.
+        if os.geteuid() == 0:
+            self.skipTest("root can list a 000 directory")
+        root = Path(self.tmp.name) / "notes"
+        (root / "sub").mkdir(parents=True)
+        (root / "top.md").write_text("# Top\n\nbody", encoding="utf-8")
+        (root / "sub" / "inside.md").write_text("# In\n\nbody", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        self.assertEqual(connectors.sync(self.conn, "local.files")["inserted"], 2)
+
+        os.chmod(root / "sub", 0)
+        try:
+            result = connectors.sync(self.conn, "local.files")
+        finally:
+            os.chmod(root / "sub", 0o755)
+        self.assertEqual(result["removed"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 2)
+
+        restored = connectors.sync(self.conn, "local.files")
+        self.assertEqual(restored["removed"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 2)
+
     def test_local_files_refuses_a_root_swapped_for_a_symlink_after_connect(self):
         root = Path(self.tmp.name) / "notes"
         root.mkdir()

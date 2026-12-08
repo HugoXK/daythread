@@ -1898,18 +1898,30 @@ class _FilesListing(list):
         self.capped = capped
 
 
-def _files_walk(root: Path) -> Tuple[List[Path], bool]:
-    """Regular note files under ``root``, relative path order, and a cap flag.
+def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
+    """Regular note files under ``root``, relative path order, and two flags.
 
     ``os.walk`` does not follow a symlinked directory; a symlinked file is
     skipped explicitly because the reader opens with ``O_NOFOLLOW``. Hidden
     directories and files are ignored so a repository's ``.git`` is not indexed.
-    The second return value is true when the scan budget stopped the walk, so
-    the caller knows the listing is not the whole directory.
+    The second return value is true when the scan budget stopped the walk, and
+    the third when a directory could not be listed at all: without ``onerror``
+    ``os.walk`` reports an unreadable directory as an empty one, and the caller
+    must not treat that as a complete listing.
     """
     found: List[Path] = []
     scanned = 0
-    for current, dirs, names in os.walk(str(root), followlinks=False):
+    unreadable = False
+
+    def _onerror(_exc: OSError) -> None:
+        # Keep walking the siblings that are readable; the flag keeps the pass
+        # from deleting the rows it merely failed to see.
+        nonlocal unreadable
+        unreadable = True
+
+    for current, dirs, names in os.walk(
+        str(root), followlinks=False, onerror=_onerror
+    ):
         here = Path(current)
         depth = len(here.relative_to(root).parts)
         dirs[:] = sorted(
@@ -1939,7 +1951,7 @@ def _files_walk(root: Path) -> Tuple[List[Path], bool]:
             found.append(path)
         if scanned >= FILES_MAX_SCANNED:
             break
-    return found, scanned >= FILES_MAX_SCANNED
+    return found, scanned >= FILES_MAX_SCANNED, unreadable
 
 
 def _files_title(path: Path, text: str) -> str:
@@ -1994,7 +2006,7 @@ def _sync_local_files(
     # sync time; a root swapped for a link after connect must not index notes
     # from outside the configured directory.
     _require_local_directory(root, "local.files")
-    walked, scan_capped = _files_walk(root)
+    walked, scan_capped, unreadable = _files_walk(root)
     items: List[Dict[str, Any]] = []
     for path in walked:
         relative = path.relative_to(root).as_posix()
@@ -2034,7 +2046,9 @@ def _sync_local_files(
             break
     item_capped = len(items) >= FILES_MAX_DOCUMENTS
     capped = scan_capped or item_capped
-    return _FilesListing(items, complete=not capped, capped=capped)
+    return _FilesListing(
+        items, complete=not capped and not unreadable, capped=capped
+    )
 
 
 #: Weather cache bounds: a small JSON document, at most 14 forecast days.
