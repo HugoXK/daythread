@@ -29,7 +29,7 @@ from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import connector_governor, controls, net, obs, syncops
@@ -404,6 +404,7 @@ def _http_json(
     method: str = "GET",
     body: Optional[Dict[str, Any]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
+    want_headers: bool = False,
 ) -> Any:
     """Parse a provider JSON body, object or array.
 
@@ -438,12 +439,20 @@ def _http_json(
                 raw = HTTP_OPENER(request)
             else:
                 raw = net.fetch(request, timeout=30)
+            response_headers: Dict[str, str] = {}
+            if hasattr(raw, "headers"):
+                try:
+                    response_headers = {
+                        str(key).lower(): str(value)
+                        for key, value in raw.headers.items()
+                    }
+                except (AttributeError, TypeError):
+                    response_headers = {}
             if hasattr(raw, "read"):
                 raw = raw.read()
             text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-            if not text.strip():
-                return {}
-            return json.loads(text)
+            payload: Any = {} if not text.strip() else json.loads(text)
+            return (payload, response_headers) if want_headers else payload
         except urllib.error.HTTPError as exc:
             last_error = exc
             if exc.code == 429:
@@ -1377,6 +1386,7 @@ def _action_microsoft_mail_send(conn, home, token, args, opener=None):
 
 GITHUB_API = "https://api.github.com"
 GITHUB_PAGE_SIZE = 50
+GITHUB_MAX_PAGES = 3
 GITHUB_HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -1386,19 +1396,37 @@ GITHUB_HEADERS = {
 class _GitHubListing(list):
     """Sync result that also says whether the unread pass saw every thread.
 
-    GitHub pages with a ``Link`` header. This adapter deliberately reads one
-    page; a short page (fewer than ``GITHUB_PAGE_SIZE`` threads) is the whole
-    unread queue, and a full page means there may be more. Only a complete
-    pass may delete local rows, so the distinction has to travel with the
-    listing rather than be inferred from its length by the caller.
+    A short page (fewer than ``GITHUB_PAGE_SIZE`` threads) is the whole unread
+    queue, and a full page means there may be more. Only a complete pass may
+    delete local rows, so the distinction travels with the listing rather than
+    being inferred from its length by the caller.
     """
 
     def __init__(
-        self, items: List[Dict[str, Any]], complete: bool, capped: bool
+        self, items: List[Dict[str, Any]], complete: bool, capped: bool,
+        pages: int = 1,
     ) -> None:
         super(_GitHubListing, self).__init__(items)
         self.complete = complete
         self.capped = capped
+        self.pages = pages
+
+
+GITHUB_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+
+
+def _github_next_url(link: str) -> Optional[str]:
+    """The next page URL when it is an ``api.github.com`` https URL.
+
+    GitHub's ``Link`` header is provider-controlled text; a next page on any
+    other host is refused rather than dereferenced, the same rule the adapter
+    already applies to a notification's ``subject.url``.
+    """
+    for match in GITHUB_NEXT_LINK_RE.finditer(link or ""):
+        parsed = urlparse(match.group(1))
+        if parsed.scheme == "https" and parsed.netloc == "api.github.com":
+            return match.group(1)
+    return None
 
 
 def _json_list(payload: Any) -> List[Any]:
@@ -1435,7 +1463,7 @@ def _sync_github_notifications(
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
     state: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Read the current unread GitHub notification queue in one bounded pass.
+    """Read the unread GitHub notification queue, following bounded Link pages.
 
     This is the read half of the GitHub connector: it asks only for unread
     notification threads and never calls a write endpoint or follows a
@@ -1443,21 +1471,43 @@ def _sync_github_notifications(
     mapping ``_http_json`` may return, hence ``_json_list``.
 
     The queue is a state mirror, so the listing is marked ``complete`` only
-    when the page was short: the caller upserts every thread and, on a
-    complete pass, deletes the rows GitHub no longer lists. A full page leaves
-    ``complete`` false, which keeps a busy inbox's rows even though the extra
-    threads are not read yet. Link-header paging is a documented follow-up.
+    when the pass saw a short page or a provider-confirmed end: the caller
+    upserts every thread and, on a complete pass, deletes the rows GitHub no
+    longer lists. A full page with a next link is followed up to
+    ``GITHUB_MAX_PAGES``; hitting the cap leaves ``complete`` false so a busy
+    inbox's rows survive. A next link on a foreign host is refused and also
+    leaves the pass incomplete, because more threads exist that were not read.
     """
-    threads = _json_list(
-        _http_json(
-            GITHUB_API + "/notifications?all=false&per_page={}".format(
-                GITHUB_PAGE_SIZE
-            ),
+    threads: List[Any] = []
+    pages = 0
+    next_url: Optional[str] = GITHUB_API + "/notifications?all=false&per_page={}".format(
+        GITHUB_PAGE_SIZE
+    )
+    complete = False
+    while next_url is not None:
+        payload, headers = _http_json(
+            next_url,
             token,
             opener,
             extra_headers=GITHUB_HEADERS,
+            want_headers=True,
         )
-    )
+        page = _json_list(payload)
+        threads.extend(page)
+        pages += 1
+        link = headers.get("link", "")
+        candidate = _github_next_url(link)
+        if len(page) < GITHUB_PAGE_SIZE:
+            complete = True
+            break
+        if candidate and pages < GITHUB_MAX_PAGES:
+            next_url = candidate
+            continue
+        # A full page: a next link that we may not follow (foreign host or the
+        # page cap) means more threads remain; so does a provider that sent no
+        # Link header at all, because then the end cannot be proven.
+        complete = bool(headers) and not link
+        break
     items: List[Dict[str, Any]] = []
     for thread in threads:
         if not isinstance(thread, dict) or thread.get("id") is None:
@@ -1497,8 +1547,9 @@ def _sync_github_notifications(
                 },
             }
         )
-    complete = len(threads) < GITHUB_PAGE_SIZE
-    return _GitHubListing(items, complete=complete, capped=not complete)
+    return _GitHubListing(
+        items, complete=complete, capped=not complete, pages=pages
+    )
 
 
 def _action_github_list_notifications(conn, home, token, args, opener=None):

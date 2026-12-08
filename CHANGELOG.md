@@ -18,6 +18,11 @@
   Tokens carry `token_version`/`issued_at`/`refreshed_at`, and
   `dt connector token status [id] [--json]` reports liveness, `token_version`
   and sorted scopes without printing the token.
+- The GitHub notifications connector follows `Link: rel="next"` pages up to
+  three per sync instead of reading only the first page (#458). A short page or
+  a provider-confirmed end completes the pass; a page cap or a next link on a
+  foreign host leaves it incomplete, so unread rows are kept rather than
+  deleted. Each page spends one governor slot.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when

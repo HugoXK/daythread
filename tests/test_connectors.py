@@ -68,6 +68,30 @@ class ScriptedGitHubEndpoint:
         return json.dumps(payload).encode("utf-8")
 
 
+class FakeHttpResponse:
+    """A response object, so a test can supply ``Link`` headers."""
+
+    def __init__(self, payload, headers=None):
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers = headers or {}
+
+    def read(self):
+        return self._body
+
+
+class PagedGitHubEndpoint:
+    """Answer each request with one scripted page and its headers."""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request.full_url)
+        payload, headers = self.pages.pop(0)
+        return FakeHttpResponse(payload, headers)
+
+
 def github_thread(thread_id, title="Add the GitHub connector", unread=True,
                   updated="2026-12-07T09:30:00Z"):
     return {
@@ -979,6 +1003,74 @@ END:VCALENDAR
         }
         self.assertIn("notification:77", external_ids)
         self.assertEqual(len(external_ids), 51)
+
+    def test_github_follows_link_pages(self):
+        first = [github_thread(str(index)) for index in range(50)]
+        second = [github_thread("200")]
+        opener = PagedGitHubEndpoint(
+            [
+                (first, {"link": '<https://api.github.com/notifications?page=2>; rel="next"'}),
+                (second, {}),
+            ]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 51)
+        self.assertTrue(items.complete)
+        self.assertEqual(items.pages, 2)
+        self.assertEqual(len(opener.requests), 2)
+        self.assertIn("page=2", opener.requests[1])
+
+    def test_github_does_not_follow_a_foreign_next_link(self):
+        first = [github_thread(str(index)) for index in range(50)]
+        opener = PagedGitHubEndpoint(
+            [(first, {"link": '<https://evil.example/notifications?page=2>; rel="next"'})]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 50)
+        self.assertFalse(items.complete)
+        self.assertEqual(len(opener.requests), 1)
+
+    def test_github_page_cap_leaves_the_pass_incomplete(self):
+        pages = [
+            (
+                [github_thread(str(index)) for index in range(50)],
+                {"link": '<https://api.github.com/notifications?page={}>; rel="next"'.format(
+                    number + 2
+                )},
+            )
+            for number in range(connectors.GITHUB_MAX_PAGES)
+        ]
+        opener = PagedGitHubEndpoint(pages)
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 150)
+        self.assertFalse(items.complete)
+        self.assertTrue(items.capped)
+        self.assertEqual(items.pages, connectors.GITHUB_MAX_PAGES)
+        self.assertEqual(len(opener.requests), connectors.GITHUB_MAX_PAGES)
+
+    def test_github_full_page_without_a_next_link_is_complete(self):
+        opener = PagedGitHubEndpoint(
+            [([github_thread(str(index)) for index in range(50)], {"x-ratelimit-remaining": "0"})]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 50)
+        self.assertTrue(items.complete)
 
     def test_github_sync_skips_read_threads(self):
         items = connectors._sync_github_notifications(
