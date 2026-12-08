@@ -439,6 +439,20 @@ class CountingRevokeEndpoint:
         return b""
 
 
+class FlakyTokenEndpoint:
+    """A provider that is down for every attempt (5xx)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, request):
+        self.calls += 1
+        raise urllib.error.HTTPError(
+            request.full_url, 503, "unavailable", {},
+            io.BytesIO(b"upstream down"),
+        )
+
+
 class OAuthRevocationTest(unittest.TestCase):
     """#437: a retired grant disconnects; an outage does not; revoke is idempotent."""
 

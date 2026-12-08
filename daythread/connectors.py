@@ -3461,13 +3461,39 @@ def _mark_token_reuse(
         (message, connector_id),
     )
     conn.commit()
-    obs.audit(
-        conn,
-        "connector.token_reused",
-        actor="agent",
-        target=connector_id,
-        detail={"presented_version": presented, "stored_version": stored},
+    try:
+        obs.audit(
+            conn,
+            "connector.token_reused",
+            actor="agent",
+            target=connector_id,
+            detail={"presented_version": presented, "stored_version": stored},
+        )
+    except Exception:  # noqa: BLE001 - the disconnect already happened
+        logger.warning("could not audit token reuse for %s", connector_id)
+
+
+def _mark_grant_revoked(
+    conn: sqlite3.Connection, connector_id: str, reason: str
+) -> None:
+    """Disconnect after the provider retired the grant, keeping the code."""
+    message = "provider revoked the grant ({})".format(reason)
+    conn.execute(
+        "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+        "error = ? WHERE id = ?",
+        (message, connector_id),
     )
+    conn.commit()
+    try:
+        obs.audit(
+            conn,
+            "connector.disconnected",
+            actor="provider",
+            target=connector_id,
+            detail={"reason": reason},
+        )
+    except Exception:  # noqa: BLE001 - the revoke already happened
+        logger.warning("could not audit grant revocation for %s", connector_id)
 
 def _get_token(
     conn: sqlite3.Connection,
@@ -3530,24 +3556,22 @@ def _get_token(
                 )
             config = get_oauth_config(conn, spec.oauth_provider, required, home)
             # The exchange runs inside the lock; the old mapping stays in the
-            # vault until the response has parsed.
+            # vault until the response has parsed. A retired grant is not
+            # retried: drop the token, explain why, and name the fix.
             try:
                 token = ensure_token(config, token, opener)
             except GrantRevoked as exc:
                 store.delete(target)
                 _mark_grant_revoked(conn, target, exc.reason)
-                raise GrantRevoked(exc.reason, target) from exc
-            # ``save`` stamps the rotated version and the refresh time; mirror
-            # both onto the connector row so a later replay is measured against
-            # the version this device actually handed out.
-            token = store.save(target, token, kind="refresh")
-            version = int(token.get("token_version") or stored + 1)
-            refreshed_at = token.get("refreshed_at") or datetime.now(
-                timezone.utc
-            ).replace(microsecond=0).isoformat()
-            token["token_version"] = version
+                raise GrantRevoked(exc.reason, target)
+            refreshed_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
             token["last_refresh_at"] = refreshed_at
-            _set_connector_token_version(conn, target, version, refreshed_at)
+            # save() owns the version; the row reads it back, so a grant and a
+            # refresh cannot leave the two ledgers at different numbers.
+            token = store.save(target, token, kind="refresh")
+            _set_connector_token_version(
+                conn, target, token_version(token), refreshed_at
+            )
             record_audit(conn, "refresh", target, token)
         return token
 
