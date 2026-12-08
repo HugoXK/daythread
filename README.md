@@ -170,7 +170,7 @@ dt relay devices add|list|remove [--file PATH]
 dt bench [--facts N] [--runs N]
 
 dt ui [--port 8765] [--no-browser]
-dt config show|set
+dt config show [--reveal]|set
 dt metrics | audit | export [--format md|json] [--include-sensitive]
 dt maintenance stats|prune [--older-than N] [--keep-runs N] [--vacuum]
 dt privacy export|forget|purge
