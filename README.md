@@ -124,6 +124,25 @@ python3 -m pip install -e ".[crypto]"
 dt doctor
 ```
 
+For an isolated install that does not touch a project environment, use pipx or
+uv and pin a release tag:
+
+```bash
+pipx install "git+https://github.com/HugoXK/daythread.git@v0.25.0"
+uv tool install "git+https://github.com/HugoXK/daythread.git@v0.25.0"
+```
+
+Upgrade by reinstalling with the new tag, and roll back by pinning the
+previous one; both commands replace the installed version in place:
+
+```bash
+pipx install --force "git+https://github.com/HugoXK/daythread.git@<tag>"
+uv tool install --force "git+https://github.com/HugoXK/daythread.git@<tag>"
+```
+
+A Homebrew formula is not published yet; `#123` tracks it alongside a tap. Until
+then, `pipx`/`uv` above and the container below are the supported paths.
+
 Use a custom home:
 
 ```bash
@@ -362,6 +381,23 @@ dt serve --certfile cert.pem --keyfile key.pem
 Register this loopback redirect URI in the Google Cloud console for the client:
 `http://127.0.0.1` (dynamic port). Tokens are AES-GCM encrypted at rest; sync
 happens only after an explicit authorization.
+
+### Container
+
+`make docker` builds `daythread:latest`. The image runs as uid `10001`, not
+root, and `/data` is the only writable path, so a read-only root with a data
+volume works:
+
+```bash
+docker volume create daythread-data
+docker run --rm --read-only --tmpfs /tmp \
+  -v daythread-data:/data daythread:latest doctor
+```
+
+No Docker socket is mounted. For a server, publish loopback only
+(`-p 127.0.0.1:8765:8765`) and use the token printed by
+`dt serve --print-token`; a public listener needs TLS and authentication in
+front of it.
 
 ## Architecture
 
