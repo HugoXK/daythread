@@ -1167,6 +1167,7 @@ version re-activate that version instead of duplicating it.
 ```bash
 dt connector list | auth <id> | revoke <id> | connect <id> | disconnect <id>
 dt connector sync <id> [--reset] | state <id> | reset <id>
+dt connector token status [<id>] [--json]
 dt connector call <id> <action> --arg k=v
 dt connector items <id>
 dt connector validate <path> [--json]
@@ -1207,6 +1208,31 @@ This adapter is an append-only history mirror, not a reconciling one: a
 rewritten history (amend, rebase, force-push) leaves the rows for commits that
 no longer exist, because the window (`-n 100`) cannot prove the whole history
 was seen. A malformed record is skipped rather than failing the pass.
+
+### OAuth token status
+
+`dt connector token status [<id>] [--json]` answers four questions without ever
+printing the token: is the provider configured, does the connector hold a token,
+is it expired, and when did it last refresh. One entry is printed per OAuth
+connector when `<id>` is omitted; a single id prints one entry and exits
+non-zero when that connector has no token. Scopes are the sorted set the token
+was granted (falling back to the connector's required scopes);
+`disconnected_reason` carries the stored sync error when the row is not
+connected.
+
+`token_version` increments on every grant and refresh, so a refresh can be told
+apart from the grant it replaced; `last_refresh_at` is the refresh (or grant)
+time. `--json` carries the same number under both `token_version` and `version`,
+so a reader of either name sees one value. An unknown id, or a connector that is
+not OAuth, is `validation_error` and exits `1`, like every other CLI failure —
+`code:` on stderr carries the machine name.
+
+Every grant, refresh and revoke appends an `oauth.grant` / `oauth.refresh` /
+`oauth.revoke` audit row naming the connector, outcome, token version, granted
+scope count and a request id. Provider errors are redacted at the formatting
+boundary: token-shaped runs and `access_token=`, `refresh_token=`,
+`client_secret=`, `code=` become `<redacted:kind>` before the text reaches an
+exception or the audit chain.
 
 ### Connector sync state (Feishu/Lark tasks)
 

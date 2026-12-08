@@ -1,15 +1,28 @@
 import base64
 import hashlib
+import io
 import json
+import logging
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from daythread import connectors, crypto, oauth
+from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
+from daythread.errors import ProviderError, ValidationError
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli_main(argv)
+    return code, out.getvalue(), err.getvalue()
 
 
 class FakeTokenEndpoint:
@@ -170,6 +183,156 @@ class OAuthTest(unittest.TestCase):
             "SELECT status FROM connectors WHERE id = 'google.calendar'"
         ).fetchone()
         self.assertEqual(row["status"], "connected")
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class OAuthAuditTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        # The CLI resolves --home to daythread.db; share that file so the
+        # status command reads the token these tests grant.
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        set_setting(self.conn, "oauth.google.auth_url", "https://example.invalid/auth")
+        set_setting(self.conn, "oauth.google.token_url", "https://example.invalid/token")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def grant(self):
+        def on_url(url):
+            params = parse_qs(urlparse(url).query)
+            callback = "{}?code=abc&state={}".format(
+                params["redirect_uri"][0], params["state"][0]
+            )
+            urllib.request.urlopen(callback, timeout=5).read()
+
+        return oauth.authorize(
+            self.conn, self.home, "google.calendar", open_browser=False,
+            timeout=5, on_url=on_url, opener=FakeTokenEndpoint(),
+        )
+
+    def test_grant_refresh_revoke_audited(self):
+        token = self.grant()
+        oauth.TokenStore(self.conn, self.home).save(
+            "google.calendar",
+            dict(token, expires_at=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()),
+        )
+        connectors._get_token(
+            self.conn, connectors.get_connector("google.calendar"), self.home,
+            opener=FakeTokenEndpoint(),
+        )
+        connectors.revoke(self.conn, self.home, "google.calendar")
+        rows = [
+            dict(row)
+            for row in self.conn.execute(
+                "SELECT action, target, detail FROM audit "
+                "WHERE action LIKE 'oauth.%' ORDER BY seq"
+            )
+        ]
+        self.assertEqual(
+            [row["action"] for row in rows],
+            ["oauth.grant", "oauth.refresh", "oauth.revoke"],
+        )
+        for row in rows:
+            detail = json.loads(row["detail"])
+            self.assertEqual(row["target"], "google.calendar")
+            self.assertEqual(set(detail), {
+                "action", "outcome", "version", "scope_count", "request_id"
+            })
+            self.assertEqual(detail["outcome"], "ok")
+            self.assertGreaterEqual(detail["version"], 1)
+            self.assertTrue(detail["request_id"])
+            self.assertNotIn("access-123", row["detail"])
+            self.assertNotIn("refresh-123", row["detail"])
+
+    def test_token_never_in_logs(self):
+        token = "gho_" + "A" * 48
+        secret = "client-" + "s" * 40
+
+        def failing(request):
+            body = json.dumps({
+                "error": "bad_verification_code",
+                "access_token": token,
+                "refresh_token": token,
+                "client_secret": secret,
+            }).encode("utf-8")
+            raise urllib.error.HTTPError(
+                request.full_url, 400, "Bad Request", {}, io.BytesIO(body)
+            )
+
+        records = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record.getMessage())
+        root = logging.getLogger()
+        root.addHandler(handler)
+        try:
+            self.grant()
+            config = oauth.OAuthConfig(
+                provider="google", auth_url="https://a.invalid/auth",
+                token_url="https://a.invalid/token", client_id="client",
+                client_secret=secret, scopes=["scope"],
+            )
+            with self.assertRaises(ProviderError) as caught:
+                oauth.exchange_code(
+                    config, "the-code", "the-verifier", "http://127.0.0.1/cb", failing
+                )
+        finally:
+            root.removeHandler(handler)
+        self.assertNotIn(token, str(caught.exception))
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertIn("<redacted:", str(caught.exception))
+        for line in records:
+            self.assertNotIn(token, line)
+            self.assertNotIn(secret, line)
+
+    def test_redaction_idempotent(self):
+        raw = "access_token={a}&refresh_token={b} code=the-code client_secret={c}".format(
+            a="a" * 50, b="b" * 50, c="s" * 44
+        )
+        once = oauth.redact_secret_like(raw)
+        self.assertEqual(once, oauth.redact_secret_like(once))
+        self.assertIn("<redacted:access_token>", once)
+        self.assertIn("<redacted:client_secret>", once)
+        self.assertNotIn("a" * 50, once)
+
+    def test_status_hides_token(self):
+        self.grant()
+        status = oauth.token_status(self.conn, self.home, "google.calendar")
+        self.assertTrue(status["configured"] and status["has_token"])
+        self.assertFalse(status["expired"])
+        self.assertEqual(status["version"], 1)
+        # The card names this number ``token_version``; both names carry it.
+        self.assertEqual(status["token_version"], 1)
+        self.assertTrue(status["last_refresh_at"])
+        self.assertNotIn("access-123", json.dumps(status))
+
+        code, out, _ = run_cli([
+            "--home", str(self.home), "connector", "token", "status",
+            "google.calendar", "--json",
+        ])
+        self.assertEqual(code, 0)
+        self.assertNotIn("access-123", out)
+        self.assertEqual(json.loads(out)["version"], 1)
+        self.assertEqual(json.loads(out)["token_version"], 1)
+
+        connectors.revoke(self.conn, self.home, "google.calendar")
+        code, _, _ = run_cli([
+            "--home", str(self.home), "connector", "token", "status", "google.calendar",
+        ])
+        self.assertNotEqual(code, 0)
+        with self.assertRaises(ValidationError):
+            oauth.token_status(self.conn, self.home, "nope.nope")
+        # An unknown connector is a plain CLI failure: exit 1, not 2. The docs
+        # say ``validation_error`` and exit 1, so this pins the wording.
+        code, _, err = run_cli([
+            "--home", str(self.home), "connector", "token", "status", "nope.nope",
+        ])
+        self.assertEqual(code, 1)
+        self.assertIn("validation_error", err)
 
 
 if __name__ == "__main__":

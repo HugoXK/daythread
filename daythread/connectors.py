@@ -2748,6 +2748,7 @@ def _get_token(
         ensure_token,
         get_oauth_config,
         is_expired,
+        record_audit,
     )
 
     target = connector_id or spec.id
@@ -2770,7 +2771,8 @@ def _get_token(
         if is_expired(token):
             config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
             token = ensure_token(config, token, opener)
-            store.save(target, token)
+            token = store.save(target, token, kind="refresh")
+            record_audit(conn, "refresh", target, token)
         return token
 
 
@@ -2802,9 +2804,12 @@ def _granted_scopes(value: Any) -> List[str]:
 def revoke(conn: sqlite3.Connection, home: Optional[Any], connector_id: str) -> Dict[str, Any]:
     spec = get_connector(connector_id)
     if spec.auth == "oauth2" and home is not None:
-        from .oauth import TokenStore
+        from .oauth import TokenStore, record_audit
 
-        TokenStore(conn, home).delete(connector_id)
+        store = TokenStore(conn, home)
+        token = store._load_quiet(connector_id)
+        store.delete(connector_id)
+        record_audit(conn, "revoke", connector_id, token)
     conn.execute(
         "UPDATE connectors SET status = 'disconnected', token_ref = NULL WHERE id = ?",
         (connector_id,),
