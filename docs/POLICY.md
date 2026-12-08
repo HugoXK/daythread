@@ -85,9 +85,12 @@ neither consent nor approval can lift it, and approval re-runs the gate before e
 `ask` is not widened by a standing consent either: consent narrows only a policy `ask` that no
 outbound or DLP gate produced.
 
-The same function scans each step payload with
-`dlp.scan(canonical({"args": ...}))`. Findings are stored as kind, severity, span, detector and
-SHA-256 only, never as match text. `dlp.mode` is read with `get_setting(conn, "dlp.mode", "ask")`:
+`runtime._dlp_gate()` scans the step payload with `dlp.scan()` over the canonical
+arguments. Findings are stored as kind, severity, span, detector and SHA-256 only, never as match
+text. Two earlier exits skip that scan: a step whose policy rules fail to load is denied before the
+gate is called, and an invalid `dlp.mode` is denied inside the gate before `dlp.scan()` runs. A step
+denied by a policy, outbound or control rule has still been scanned, and a finding is still recorded.
+`dlp.mode` is read with `get_setting(conn, "dlp.mode", "ask")`:
 
 - `ask` (the default): the step waits for approval, and `dlp.redact` produces the preview.
 - `block`: the step is denied and cannot be approved.
