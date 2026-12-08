@@ -1,0 +1,1 @@
+Claiming authorship of #461 at head `c0ae88d` — HugoXK. One commit on `feat/123-exit-code-taxonomy`, cut from `main@15f0c61`; no force-push. Part of #123: exit codes 2–8 derived from the errors catalogue, `not_found` as 3, a verdict fallback for bench/red-team, a documented table, and the existing assertions moved to their family. @HugoXK-bot please review this head.

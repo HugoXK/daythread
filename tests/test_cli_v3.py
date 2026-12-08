@@ -9,7 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import crypto, relay
+from daythread import crypto, errors, relay
 from daythread.cli import main
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mcp_echo_server.py"
@@ -219,20 +219,23 @@ class CliV3Test(unittest.TestCase):
     def test_serve_fail_closed_chmod_error_has_no_traceback(self):
         home = Path(self.home) / "home with space"
         real_chmod = os.chmod
+        target = home.resolve()
 
         def fake_chmod(path, mode):
-            if Path(path) == home:
+            # Compare resolved paths: on macOS the temp dir is a symlink, so the
+            # server's resolved home would otherwise not match the raw one.
+            if Path(path).resolve() == target:
                 raise PermissionError("operation not permitted")
             return real_chmod(path, mode)
 
         with mock.patch("daythread.server.os.chmod", side_effect=fake_chmod):
             code, out, err = run_cli(["--home", str(home), "serve", "--print-token"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("error:", err)
         self.assertNotIn("Traceback", err)
-        command = "chmod 700 {}".format(shlex.quote(str(home)))
+        command = "chmod 700 {}".format(shlex.quote(str(target)))
         self.assertIn(command, err)
-        self.assertEqual(shlex.split(command), ["chmod", "700", str(home)])
+        self.assertEqual(shlex.split(command), ["chmod", "700", str(target)])
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_secret_and_sync(self):

@@ -231,12 +231,12 @@ class CliBoundaryTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc")
     def test_proc_home_is_reported_without_a_traceback(self):
         code, _, err = run_cli(["--home", "/proc/nope/x", "init"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("error:", err)
         self.assertRegex(err, r"trace: [0-9a-f]{32}")
         self.assertNotIn("Traceback", err)
         code, _, err = run_cli(["--home", "/proc/nope/x", "--debug", "init"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("Traceback", err)
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses modes")
