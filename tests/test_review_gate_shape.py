@@ -204,6 +204,51 @@ class ReviewObjectShapeTest(unittest.TestCase):
         self.assertIn("REQUEST_CHANGES", detail)
         self.assertIn("dismissed review", detail)
 
+    def test_a_commented_block_blocks_before_shape(self):
+        """#400 follow-up: the COMMENTED branch must read the verdict first.
+
+        The four state branches now agree: a shaped block, an unshaped block, a
+        dismissal, and a COMMENTED object whose bound verdict is
+        REQUEST_CHANGES all block. Shape may still refuse to read an
+        unattributed PASS as authored, but it can no longer drop a block, so a
+        shaped PASS cannot outrank any of these.
+        """
+        block = (
+            "Verdict: REQUEST_CHANGES at {}\nReviewer: Daythread Reviewer 1"
+        ).format(HEAD[:7])
+        shaped_pass = self.PASS_BODY.format(HEAD[:7])
+        # A COMMENTED object only binds when its token is a full head sha; the
+        # body still fails shape (no Written-by line), which is the case that
+        # used to vanish and let the shaped PASS win.
+        commented_block = (
+            "Verdict: REQUEST_CHANGES at {}\nReviewer: Daythread Reviewer 1"
+        ).format(HEAD)
+        cases = {
+            "shaped block (state)": (
+                review(
+                    block
+                    + "\n\nDiff review: nothing to add.\n\nWritten-by: HugoXK-bot",
+                    state="CHANGES_REQUESTED",
+                ),
+                "changes-requested review",
+            ),
+            "unshaped block (state)": (
+                review(block, state="CHANGES_REQUESTED"),
+                "Written-by:",
+            ),
+            "dismissed object": (review(block, state="DISMISSED"), "dismissed review"),
+            "commented block (verdict, unshaped)": (
+                review(commented_block, state="COMMENTED"),
+                "Written-by:",
+            ),
+        }
+        for name, (blocking, expected) in cases.items():
+            with self.subTest(case=name):
+                ok, detail = evaluate([review(shaped_pass), blocking])
+                self.assertFalse(ok, detail)
+                self.assertIn("REQUEST_CHANGES", detail)
+                self.assertIn(expected, detail)
+
     def test_a_shaped_pass_still_passes_next_to_an_unshaped_pass(self):
         # Shape may still refuse to read an unattributed PASS as authored; that
         # only downgrades the PASS side, it never creates a block.

@@ -860,12 +860,25 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             verdicts.append((stamp, "REQUEST_CHANGES", "changes-requested review"))
         elif state == "COMMENTED":
             verdict = bound_verdict(body, head, require_sha=False)
-            if verdict:
+            if verdict is None:
+                continue
+            if verdict == "REQUEST_CHANGES":
+                # #400: the comment's bound verdict decides before its body
+                # shape, exactly like CHANGES_REQUESTED above. Shape may only
+                # refuse to read an unattributed PASS as authored; it must
+                # never drop a block, because a block that disappears is
+                # outranked by any shaped PASS at the same head.
                 shaped, reason = review_object_shape(body, head)
+                detail = "review comment"
                 if not shaped:
-                    shape_failures.append(reason)
-                    continue
-                verdicts.append((stamp, verdict, "review comment"))
+                    detail = f"review comment, unshaped: {reason}"
+                verdicts.append((stamp, "REQUEST_CHANGES", detail))
+                continue
+            shaped, reason = review_object_shape(body, head)
+            if not shaped:
+                shape_failures.append(reason)
+                continue
+            verdicts.append((stamp, verdict, "review comment"))
 
     comments = api(f"/issues/{number}/comments?per_page=100")
     for comment in comments:
