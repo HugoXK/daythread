@@ -154,6 +154,14 @@
   is not followed, the body cap is 1 MiB, and a stopped runtime is reported
   with `ollama serve` advice rather than started. Six inert-until-selected
   `model.local.*` settings are added; no migration runs.
+- OAuth refresh now rotates a persisted token version (#435). A successful
+  refresh writes the new token with `token_version` + 1 and `last_refresh_at`
+  only after the response parses, so an interrupted exchange leaves the old
+  token usable. Presenting a version older than the connector row means a
+  rotated-out refresh token was replayed: the grant is deleted, the connector
+  disconnects with the version gap, `connector.token_reused` is audited, and
+  `TokenReused` is raised without a retry. Migration 39 adds the two columns
+  with existing connectors at version 1.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when

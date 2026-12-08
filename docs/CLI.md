@@ -1465,6 +1465,21 @@ write consent.
 - GitHub joins scopes with commas and Google/Microsoft with spaces; both parse.
   A Microsoft `*.ReadWrite` grant satisfies its `*.Read` requirement, so an
   existing wider grant is not sent back through consent.
+### OAuth refresh rotation
+
+Each connector row carries `token_version` (starts at `1`) and
+`last_refresh_at`. A successful refresh exchanges the refresh token inside the
+connector lock and writes the new mapping only after the response parses, so a
+failed or malformed exchange leaves the old token usable. The new mapping is
+version + 1.
+
+A stored token whose version is older than the row's was rotated out: the
+refresh token is being replayed. The token is deleted, the connector is marked
+disconnected with the version gap in `error`, a `connector.token_reused` audit
+row records both versions, and `TokenReused` is raised without contacting the
+provider again. `token_version` must be a positive integer; `0`, a negative
+number, a bool and a string are `ValidationError`s, and so is a token that needs
+a refresh but has no `refresh_token`.
 
 ### Connector sync state (Feishu/Lark tasks)
 

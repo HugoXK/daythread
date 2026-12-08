@@ -2549,6 +2549,13 @@ def _migrate_v41(conn: sqlite3.Connection) -> None:
         """,
     )
 
+def _migrate_v42(conn: sqlite3.Connection) -> None:
+    # #435: rotation needs the last version handed out and when it was
+    # refreshed. Existing connectors start at version 1 and a missing token
+    # field reads as the stored version, so no vault entry is rewritten.
+    _add_column(conn, "connectors", "token_version", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(conn, "connectors", "last_refresh_at", "TEXT")
+
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
@@ -2648,6 +2655,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
         41,
         "local event log for the API event stream",
         _migrate_v41,
+        destructive=True,
+    ),
+    # v42 adds two columns to ``connectors`` and backfills nothing (#435).  The
+    # version bump still makes the store unreadable to a v41 binary, so a
+    # revert is only safe on a restored copy.
+    Migration(
+        42,
+        "OAuth token version and last refresh",
+        _migrate_v42,
         destructive=True,
     ),
 )

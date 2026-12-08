@@ -32,6 +32,23 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
 
+    def test_v40_connector_token_columns(self):
+        columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(connectors)")
+        }
+        self.assertIn("token_version", columns)
+        self.assertIn("last_refresh_at", columns)
+        self.conn.execute(
+            "INSERT INTO connectors(id, version, status, scopes) "
+            "VALUES('mock.gcal', '1.0.0', 'connected', '[]')"
+        )
+        row = self.conn.execute(
+            "SELECT token_version, last_refresh_at FROM connectors "
+            "WHERE id = 'mock.gcal'"
+        ).fetchone()
+        self.assertEqual(row["token_version"], 1)
+        self.assertIsNone(row["last_refresh_at"])
+
     def test_reopen_keeps_version(self):
         path = self.home / "db.sqlite"
         self.conn.close()

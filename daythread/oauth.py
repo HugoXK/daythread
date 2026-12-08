@@ -533,6 +533,37 @@ def _scope_ok(required: List[str], granted: List[str]) -> bool:
     return True
 
 
+class TokenReused(ValidationError):
+    """A rotated-out refresh token was presented; the grant is revoked."""
+
+    def __init__(self, connector_id: str, presented: int, stored: int) -> None:
+        self.connector_id = connector_id
+        self.presented_version = presented
+        self.stored_version = stored
+        super(TokenReused, self).__init__(
+            "connector {} presented refresh token version {} after version {} "
+            "was issued; the grant was revoked, re-authorize: "
+            "dt connector auth {}".format(
+                connector_id, presented, stored, connector_id
+            )
+        )
+
+
+def token_version(token: Dict[str, Any], default: int = 1) -> int:
+    """The stored ``token_version``, validated as a positive integer.
+
+    A token written before rotation existed has no field and reads as
+    ``default``. ``0``, a negative number, a bool and a string are refused so a
+    corrupted vault entry cannot look like a very old version and be reused.
+    """
+    value = token.get("token_version", default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationError(
+            "token_version must be a positive integer (got {!r})".format(value)
+        )
+    return value
+
+
 class TokenStore:
     def __init__(self, conn, home: Path) -> None:
         self.conn = conn
@@ -669,7 +700,9 @@ def refresh_token(
 ) -> Dict[str, Any]:
     refresh = token.get("refresh_token")
     if not refresh:
-        raise DaythreadError("token has no refresh_token")
+        raise ValidationError(
+            "token has no refresh_token; re-authorize: dt connector auth"
+        )
     data = {
         "grant_type": "refresh_token",
         "refresh_token": refresh,

@@ -721,5 +721,204 @@ class OAuthScopeTest(unittest.TestCase):
         # The expired token is not refreshed into a wider grant.
         self.assertEqual(opener.calls, [])
 
+class InterruptedTokenEndpoint:
+    """Return a body the exchange cannot parse, so no token is written."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, request):
+        self.calls += 1
+        return b"{not json"
+
+
+class OAuthRotationTest(unittest.TestCase):
+    """#435: refresh rotates the version; a replay is revoked, not retried."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        self.spec = connectors.get_connector("google.calendar")
+        self.store = oauth.TokenStore(self.conn, self.home)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _connect(self, version=1, token_version=None, expired=True):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO connectors"
+            "(id, version, status, scopes, connected_at, token_version) "
+            "VALUES('google.calendar', '1.0.0', 'connected', '[]', "
+            "'2026-01-01', ?)",
+            (version,),
+        )
+        self.conn.commit()
+        token = {
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "scope": "https://www.googleapis.com/auth/calendar",
+        }
+        if expired:
+            token["expires_at"] = (
+                datetime.now(timezone.utc) - timedelta(hours=1)
+            ).isoformat()
+        if token_version is not None:
+            token["token_version"] = token_version
+        self.store.save("google.calendar", token)
+
+    def _row(self):
+        return self.conn.execute(
+            "SELECT token_version, last_refresh_at, status, error "
+            "FROM connectors WHERE id = 'google.calendar'"
+        ).fetchone()
+
+    def test_refresh_bumps_version(self):
+        self._connect(version=1, expired=True)
+        token = connectors._get_token(
+            self.conn, self.spec, self.home, opener=FakeTokenEndpoint()
+        )
+        self.assertEqual(token["token_version"], 2)
+        self.assertTrue(token["last_refresh_at"])
+        stored = self.store.load("google.calendar")
+        self.assertEqual(stored["token_version"], 2)
+        self.assertEqual(stored["refresh_token"], "refresh-123")
+        row = self._row()
+        self.assertEqual(row["token_version"], 2)
+        self.assertEqual(row["last_refresh_at"], token["last_refresh_at"])
+        self.assertEqual(row["status"], "connected")
+
+    def test_rotated_out_token_is_rejected(self):
+        self._connect(version=2, token_version=1, expired=True)
+        opener = mock.Mock(side_effect=AssertionError("must not retry a replay"))
+        with self.assertRaises(oauth.TokenReused) as caught:
+            connectors._get_token(self.conn, self.spec, self.home, opener=opener)
+        self.assertEqual(caught.exception.presented_version, 1)
+        self.assertEqual(caught.exception.stored_version, 2)
+        opener.assert_not_called()
+        self.assertIsNone(self.store.load("google.calendar"))
+        row = self._row()
+        self.assertEqual(row["status"], "disconnected")
+        self.assertIn("version 1", row["error"])
+        audit = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'connector.token_reused'"
+        ).fetchone()
+        self.assertIsNotNone(audit)
+        detail = json.loads(audit["detail"])
+        self.assertEqual(detail["presented_version"], 1)
+        self.assertEqual(detail["stored_version"], 2)
+
+    def test_interrupted_rotation_keeps_old_token(self):
+        self._connect(version=1, expired=True)
+        endpoint = InterruptedTokenEndpoint()
+        with self.assertRaises(oauth.ProviderError):
+            connectors._get_token(
+                self.conn, self.spec, self.home, opener=endpoint
+            )
+        self.assertEqual(endpoint.calls, 1)
+        old = self.store.load("google.calendar")
+        self.assertEqual(old["refresh_token"], "refresh")
+        self.assertEqual(_stored_version(old), 1)
+        self.assertEqual(self._row()["token_version"], 1)
+        # The old token still works: a later good refresh rotates to version 2.
+        token = connectors._get_token(
+            self.conn, self.spec, self.home, opener=FakeTokenEndpoint()
+        )
+        self.assertEqual(token["token_version"], 2)
+
+    def test_negative_token_version_rejected(self):
+        with self.assertRaises(ValidationError):
+            oauth.token_version({"token_version": -1})
+        self._connect(version=1, expired=True)
+        # save() owns the version now, so corrupt the vault directly to model
+        # a hand-edited or rolled-back entry.
+        corrupt = self.store.load("google.calendar")
+        corrupt["token_version"] = -1
+        self.store.vault.set("oauth.google.calendar", json.dumps(corrupt))
+        with self.assertRaises(ValidationError):
+            connectors._get_token(
+                self.conn, self.spec, self.home, opener=FakeTokenEndpoint()
+            )
+        self.assertIsNotNone(self.store.load("google.calendar"))
+
+
+    def test_grant_then_refresh_keeps_vault_and_row_equal(self):
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        granted = self.store.save(
+            "google.calendar",
+            {"access_token": "a", "refresh_token": "r", "expires_at": past},
+        )
+        self.assertEqual(granted["token_version"], 1)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO connectors(id, version, status, scopes,"
+            " connected_at, token_version) VALUES('google.calendar', '1.0.0',"
+            " 'connected', '[]', '2026-01-01', ?)",
+            (granted["token_version"],),
+        )
+        self.conn.commit()
+        token = connectors._get_token(
+            self.conn, self.spec, self.home, opener=FakeTokenEndpoint()
+        )
+        self.assertEqual(token["token_version"], 2)
+        self.assertEqual(self.store.load("google.calendar")["token_version"], 2)
+        self.assertEqual(self._row()["token_version"], 2)
+
+    def test_invalid_grant_disconnects(self):
+        self._connect(version=1, expired=True)
+
+        def revoked(request):
+            raise urllib.error.HTTPError(
+                request.full_url, 400, "bad request", {},
+                io.BytesIO(b'{"error": "invalid_grant"}'),
+            )
+
+        with self.assertRaises(oauth.GrantRevoked) as caught:
+            connectors._get_token(
+                self.conn, self.spec, self.home, opener=revoked
+            )
+        self.assertEqual(caught.exception.reason, "invalid_grant")
+        self.assertEqual(caught.exception.connector_id, "google.calendar")
+        self.assertIsNone(self.store.load("google.calendar"))
+        row = self._row()
+        self.assertEqual(row["status"], "disconnected")
+        self.assertIn("invalid_grant", row["error"])
+        audit = self.conn.execute(
+            "SELECT actor FROM audit WHERE action = 'connector.disconnected'"
+        ).fetchone()
+        self.assertEqual(audit["actor"], "provider")
+
+    def test_transient_error_retries_and_keeps_token(self):
+        self._connect(version=1, expired=True)
+        endpoint = FlakyTokenEndpoint()
+        with mock.patch("daythread.oauth._retry_delay", return_value=0):
+            with self.assertRaises(oauth.ProviderError) as caught:
+                connectors._get_token(
+                    self.conn, self.spec, self.home, opener=endpoint
+                )
+        self.assertEqual(endpoint.calls, 3)
+        self.assertIn("after 3 attempt(s)", str(caught.exception))
+        self.assertEqual(self.store.load("google.calendar")["token_version"], 1)
+        row = self._row()
+        self.assertEqual(row["status"], "connected")
+        self.assertEqual(row["token_version"], 1)
+
+    def test_lock_timeout_is_named(self):
+        with oauth.connector_lock(self.home, "google.calendar", timeout=5):
+            with self.assertRaises(oauth.ConnectorLockTimeout) as caught:
+                with oauth.connector_lock(
+                    self.home, "google.calendar", timeout=0.2
+                ):
+                    pass  # pragma: no cover - must not be reached
+        self.assertEqual(caught.exception.connector_id, "google.calendar")
+        self.assertIn("no second exchange", str(caught.exception))
+
+
+def _stored_version(token):
+    return token.get("token_version", 1)
+
+
 if __name__ == "__main__":
     unittest.main()
