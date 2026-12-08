@@ -398,6 +398,24 @@ class RegistryManifestTest(unittest.TestCase):
         # mapping would change gate decisions, so the schema accepts both.
         self.assertIn("external", connector_schema.load_schema()["properties"]["actions"]["items"]["properties"]["risk"]["enum"])
 
+    def test_a_local_connector_declares_the_shape_of_its_root(self):
+        # ``manifest()`` emits ``local_path`` for every connector, so the
+        # fail-closed schema has to declare it or no manifest validates (#450,
+        # #451). The value is closed: an unknown root shape is refused.
+        declared = connector_schema.load_schema()["properties"]["local_path"]
+        self.assertEqual(declared["type"], "string")
+        self.assertEqual(declared["enum"], ["file", "directory"])
+        local = [cid for cid in sorted(connectors.REGISTRY) if connectors.get_connector(cid).auth == "local"]
+        self.assertTrue(local)
+        for connector_id in local:
+            manifest = connectors.manifest(connector_id)
+            self.assertIn(manifest["local_path"], ("file", "directory"))
+            connector_schema.validate(manifest)
+        base = connectors.manifest(local[0])
+        with self.assertRaises(connector_schema.ManifestInvalid) as caught:
+            connector_schema.validate(dict(base, local_path="socket"))
+        self.assertIn("local_path", str(caught.exception))
+
 
 class SchemaDocumentTest(unittest.TestCase):
     def test_an_unimplemented_keyword_is_refused_at_load(self):
