@@ -891,6 +891,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
+    connector_token = connector_sub.add_parser(
+        "token", help="inspect OAuth token state without printing the token"
+    )
+    connector_token_sub = connector_token.add_subparsers(dest="token_cmd", required=True)
+    connector_token_status = connector_token_sub.add_parser(
+        "status", help="configured, token version, expiry, scopes, last refresh"
+    )
+    connector_token_status.add_argument("id", nargs="?", default=None)
+    connector_token_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
     connector_governor_parser = connector_sub.add_parser(
         "governor", help="explain the rate governor's decision for one connector action"
     )
@@ -3129,6 +3141,28 @@ def _connector_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _connector_token(args: argparse.Namespace, conn, home: Path) -> None:
+    result = oauth.token_status(conn, home, args.id)
+    if args.id is not None and not result["has_token"]:
+        raise ValidationError(
+            "connector {} has no token; authorize it: dt connector auth {}".format(
+                args.id, args.id
+            )
+        )
+    if args.as_json:
+        _print_json(result)
+        return
+    for item in result if isinstance(result, list) else [result]:
+        print("{}  configured={}  has_token={}  expired={}  token_version={}".format(
+            item["id"], item["configured"], item["has_token"],
+            item["expired"], item["token_version"],
+        ))
+        print("  last_refresh_at: {}".format(item["last_refresh_at"] or "never"))
+        print("  scopes:          {}".format(", ".join(item["scopes"]) or "none"))
+        if item["disconnected_reason"]:
+            print("  disconnected:    {}".format(item["disconnected_reason"]))
+
+
 def _connector(args: argparse.Namespace, conn, home: Path) -> None:
     if args.connector_cmd == "list":
         items = connectors.list_connectors(conn)
@@ -3157,6 +3191,8 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
             on_url=on_url,
         )
         print("authorized {}".format(args.id))
+    elif args.connector_cmd == "token":
+        _connector_token(args, conn, home)
     elif args.connector_cmd == "revoke":
         result = connectors.revoke(conn, home, args.id)
         _print_json(result) if args.as_json else print("revoked {}".format(result["id"]))

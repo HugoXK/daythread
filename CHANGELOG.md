@@ -9,6 +9,15 @@
   confirmation the same way. `--reveal` prints the values on request. Limits
   and switches named like `budget.max_tokens` or `api.ui_embed_token` stay
   readable because the match is on the final segment, not a substring.
+- OAuth grants, refreshes and revokes are audited without token material, and
+  provider errors are redacted at the formatting boundary (#438):
+  `redact_secret_like()` replaces token-shaped runs and
+  `access_token=`/`refresh_token=`/`client_secret=`/`code=` with
+  `<redacted:kind>`. Each action writes one `oauth.*` row with connector,
+  outcome, token version, scope count and request id; a failed write is logged.
+  Tokens carry `token_version`/`issued_at`/`refreshed_at`, and
+  `dt connector token status [id] [--json]` reports liveness, `token_version`
+  and sorted scopes without printing the token.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when
