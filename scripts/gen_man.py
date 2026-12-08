@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from daythread import cli_meta  # noqa: E402
+from daythread import manpage  # noqa: E402
 from daythread.cli import build_parser  # noqa: E402
 
 
@@ -23,7 +23,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default=None, help="directory for dt.1")
     args = parser.parse_args(argv)
-    text = cli_meta.render_man(build_parser())
+    text = manpage.render_man(build_parser())
     if args.out is None:
         sys.stdout.write(text)
         return 0

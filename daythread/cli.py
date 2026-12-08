@@ -25,7 +25,6 @@ from . import (
     breakers,
     brief,
     budgets,
-    cli_meta,
     compliance,
     connector_governor,
     connector_schema,
@@ -134,10 +133,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="initialize the local database")
     sub.add_parser("migrate", help="apply pending schema migrations")
-    completion_p = sub.add_parser(
-        "completion", help="print a bash, zsh or fish completion script"
-    )
-    completion_p.add_argument("shell", choices=cli_meta.SHELLS)
     db_p = sub.add_parser("db", help="inspect and apply schema migrations")
     db_sub = db_p.add_subparsers(dest="db_cmd", required=True)
     db_migrate = db_sub.add_parser("migrate", help="apply pending migrations")
@@ -1323,11 +1318,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         # migrate) the database and bind the network context first, none of
         # which a schema check may touch.
         return _connector_validate(args)
-    if args.cmd == "completion":
-        # Generated from the parser and printed, never executed: no home, no
-        # database, no socket.
-        sys.stdout.write(cli_meta.render_completion(build_parser(), args.shell))
-        return 0
 
     conn = None
     try:
