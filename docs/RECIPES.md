@@ -1,9 +1,9 @@
 # Recipes
 
 Five things people actually do with Daythread, each with the exact commands and
-the output they produce. Every `sh` block below is executed by
-`tests/test_docs.py` in a throwaway home with no network, so a command that
-stops working fails CI at the block's line number rather than in your terminal.
+the output they produce. Every runnable `sh` block below is executed by
+`tests/test_docs.py` in a throwaway home with no network, and one block is
+skipped by design; a command that stops working fails CI, not your terminal.
 
 How the blocks are run:
 
@@ -16,8 +16,8 @@ How the blocks are run:
   `bash -euo pipefail`, which means a block only passes when every command
   exits `0`;
 - a block whose first line is `# not run: <reason>` is skipped, and printing the
-  reason is the whole obligation. Three of the five are skipped for reasons
-  that are properties of the machine, not of the command.
+  reason is the whole obligation. Five of the six blocks run; the `#129`
+  double-home recipe is skipped by design, not because the command is broken.
 
 For the flag-by-flag reference see [`docs/CLI.md`](CLI.md); for exit codes see
 the last section of that file; for failures see

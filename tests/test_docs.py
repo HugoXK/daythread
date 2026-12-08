@@ -435,7 +435,7 @@ class RecipeBlocksRunTest(unittest.TestCase):
                             path.relative_to(ROOT), line
                         ),
                     )
-                    skipped.append((path.name, line))
+                    skipped.append((path.name, line, reason))
                     continue
                 with self.subTest(doc=path.name, line=line):
                     code, output = self._run(bash, body)
@@ -448,8 +448,21 @@ class RecipeBlocksRunTest(unittest.TestCase):
                             path.relative_to(ROOT), line, code, tail
                         ),
                     )
-        self.assertGreaterEqual(
-            executed, 5, "the recipe docs should keep at least five runnable blocks"
+        # Exact counts, not `>= 5`: the prose in `docs/RECIPES.md`, `README.md`
+        # and `CHANGELOG.md` says five of the six blocks run and one is skipped
+        # by design, so a block added, removed or newly skipped must break this.
+        self.assertEqual(
+            executed, 5, "the recipe docs should keep exactly five runnable blocks"
+        )
+        self.assertEqual(
+            [name for name, _line, _reason in skipped],
+            ["RECIPES.md"],
+            "exactly one block is skipped; got {}".format(skipped),
+        )
+        self.assertIn(
+            "a conflict row exists only after two homes",
+            skipped[0][2],
+            "the skipped block is the double-home conflict recipe",
         )
 
     def test_the_runner_reports_the_line_of_a_failing_command(self):

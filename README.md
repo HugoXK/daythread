@@ -631,8 +631,8 @@ Assets: `assets/icon.svg`, `assets/logo.svg`, `assets/logo-mark.svg`,
 ## Documentation
 
 - [`docs/CLI.md`](docs/CLI.md) — command reference
-- [`docs/RECIPES.md`](docs/RECIPES.md) — five worked examples; every shell block
-  runs in CI against a throwaway home
+- [`docs/RECIPES.md`](docs/RECIPES.md) — five worked examples; every runnable
+  shell block runs in CI against a throwaway home
 - [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — failures by `code:`,
   what each one means, and the command that clears it
 - [`docs/API.md`](docs/API.md) — HTTP API, webhooks, errors, pagination

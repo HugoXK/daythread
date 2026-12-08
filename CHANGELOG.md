@@ -111,8 +111,8 @@
   (#104): a row is claimed before the adapter runs, so two shells cannot
   deliver it twice, three failures move it to a terminal `dead_letter`, the
   body stays generic unless `--preview` opts in, and `last_error` is redacted.
-- `docs/RECIPES.md` carries five worked examples and every `sh` block in it
-  runs in CI against a throwaway home (#457), and `docs/TROUBLESHOOTING.md`
+- `docs/RECIPES.md` carries five worked examples and every runnable `sh` block
+  in it runs in CI against a throwaway home (#457), and `docs/TROUBLESHOOTING.md`
   indexes failures by the `code:` line the CLI prints; a test asserts each
   cited code exists in `daythread.errors.CATALOG`, so the index cannot
   drift from the taxonomy.
