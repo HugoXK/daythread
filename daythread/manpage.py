@@ -1,8 +1,8 @@
 """Render the ``dt(1)`` man page from the argparse parser (#123 S2).
 
 Every command, option and help string is read from ``build_parser()``, so the
-page cannot list anything the CLI does not define. Shell completions live in
-``daythread/completion.py`` and are not duplicated here.
+page cannot list anything the CLI does not define. Shell completions are a
+separate surface and are not generated here.
 """
 
 from __future__ import annotations

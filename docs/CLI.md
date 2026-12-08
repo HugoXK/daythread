@@ -8,7 +8,6 @@
 | Command | Purpose |
 |---|---|
 | `dt init` / `migrate` | initialize and migrate the local database |
-| `dt completion bash\|zsh\|fish` | print a completion script generated from the parser |
 | `dt doctor [--json]` | inspect local state, integrity, keychain, scheduler, and disk |
 | `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
