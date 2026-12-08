@@ -64,6 +64,10 @@ _TAXONOMY = {
     "invalid_json": (400, "usage", False, "Send a JSON object as the request body (`GET /v1/openapi.json` lists shapes).", "Invalid JSON"),
     "payload_must_be_object": (400, "usage", False, "Wrap the request body in a JSON object; arrays and scalars are rejected.", "Payload must be an object"),
     "version_conflict": (409, "conflict", False, "Re-read the peer's state and retry the sync from the current version.", "Version conflict"),
+    "sync_conflict_stale": (409, "conflict", False, "Re-read the sync conflict and retry with the entity's current version; a stale resolve wrote nothing.", "Sync conflict stale"),
+    "sync_conflict_gone": (409, "conflict", False, "The entity was erased or the conflict was already resolved; re-read `dt sync conflicts --all` and pick a row that is still open.", "Sync conflict gone"),
+    "sync_conflict_tombstoned": (409, "conflict", False, "The local row is deleted, so `keep_remote` would resurrect it; close the row with `--mode keep_local` so the peer converges on the deletion.", "Sync conflict tombstoned"),
+    "sync_conflict_locked": (403, "policy", False, "Re-read the conflict with the sensitive opt-in (`--include-sensitive`) only if you mean to see and overwrite that value.", "Sync conflict locked"),
     "precondition_required": (428, "usage", False, "Read the fact and send its ETag in `If-Match`; the API does not accept an unconditional fact write.", "Precondition required"),
     "precondition_failed": (412, "conflict", False, "The fact changed since that ETag; `GET /v1/facts/<id>` again and retry with the fresh tag.", "Precondition failed"),
     "invalid_host": (400, "usage", False, "Request the API through the loopback host printed by `dt serve`.", "Invalid host"),
@@ -339,6 +343,47 @@ class ApprovalScopeError(DaythreadError):
     """The approval's scope forbids this use: consumed, or a different session."""
 
     code = "approval_scope"
+
+
+class SyncConflictStale(DaythreadError):
+    """The entity moved after the caller read the conflict; nothing was written.
+
+    A distinct code, not ``validation_error``: the caller's request was valid
+    when it was built and only the entity's version changed under it, which is
+    the same race category as ``approval_stale``.
+    """
+
+    code = "sync_conflict_stale"
+
+
+class SyncConflictGone(DaythreadError):
+    """The conflict cannot be resolved: erased, already resolved, or row gone.
+
+    ``409`` and never a rendered payload: an erased entity has no bytes left to
+    show, and a resolution is recorded once.
+    """
+
+    code = "sync_conflict_gone"
+
+
+class SyncConflictLocked(DaythreadError):
+    """A sensitive sync conflict needs the explicit ``include_sensitive`` opt-in."""
+
+    code = "sync_conflict_locked"
+
+
+class SyncConflictTombstoned(DaythreadError):
+    """The local side of this conflict is a soft-deleted row.
+
+    ``keep_local`` closes such a row (the peer converges on the tombstone), so
+    this refusal is only for ``keep_remote``: merging the peer's live bytes back
+    in would resurrect a row the user deleted, which is the one resurrection the
+    contract only sanctions through backup import. It is ``409`` and its own
+    code, never ``sync_conflict_gone``: the row is present and the conflict is
+    still open, so ``gone`` would point the caller at a row that does not exist.
+    """
+
+    code = "sync_conflict_tombstoned"
 
 
 class MigrationError(DaythreadError):

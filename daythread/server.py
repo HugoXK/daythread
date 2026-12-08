@@ -42,6 +42,7 @@ from . import (
     receipt,
     runtime,
     scheduler,
+    syncops,
     tasks,
     ui,
     webhook,
@@ -505,6 +506,9 @@ def _make_handler(
                 if path.startswith("/ui/conflicts/") and method == "POST":
                     self._handle_ui_conflict(path, conn, request_id)
                     return
+                if path.startswith("/ui/sync-conflicts/") and method == "POST":
+                    self._handle_ui_sync_conflict(path, conn, request_id)
+                    return
                 if path == "/ui/facts" and method == "GET":
                     if not _ui_enabled(conn):
                         self._problem(error_for_code("not_found"), request_id)
@@ -831,6 +835,62 @@ def _make_handler(
                     decay_exempt=bool(body.get("decay_exempt", False)),
                 )
                 return 201, fact
+            if method == "GET" and path == "/v1/sync/conflicts":
+                include_sensitive = query.get("include_sensitive", ["0"])[0] in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                include_resolved = query.get("include_resolved", ["0"])[0] in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                return 200, syncops.list_conflicts(
+                    conn,
+                    include_resolved=include_resolved,
+                    include_sensitive=include_sensitive,
+                )
+            if method == "GET" and path.startswith("/v1/sync/conflicts/"):
+                parts = path.split("/")
+                if len(parts) != 5:
+                    raise KeyError(path)
+                include_sensitive = query.get("include_sensitive", ["0"])[0] in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                return 200, syncops.get_conflict(
+                    conn, parts[4], include_sensitive=include_sensitive
+                )
+            if method == "POST" and path.startswith("/v1/sync/conflicts/"):
+                parts = path.split("/")
+                if len(parts) != 6 or parts[5] != "resolve":
+                    raise KeyError(path)
+                mode = str(body.get("mode") or "")
+                if not mode:
+                    raise ValueError("mode is required")
+                include_sensitive = body.get("include_sensitive", False)
+                if not isinstance(include_sensitive, bool):
+                    raise ValueError("include_sensitive must be a boolean")
+                note = body.get("note", "")
+                if not isinstance(note, str):
+                    raise ValueError("note must be a string")
+                expected = body.get("expected_local_version")
+                if expected is not None and (
+                    isinstance(expected, bool) or not isinstance(expected, int)
+                ):
+                    raise ValueError(
+                        "expected_local_version must be an integer"
+                    )
+                return 200, syncops.resolve_conflict(
+                    conn,
+                    parts[4],
+                    mode,
+                    expected_local_version=expected,
+                    note=note,
+                    include_sensitive=include_sensitive,
+                )
             if method == "GET" and path == "/v1/conflicts":
                 include_sensitive = query.get("include_sensitive", ["0"])[0] in (
                     "1",
@@ -1511,6 +1571,55 @@ def _make_handler(
                 return
             except ValueError as exc:
                 self._problem_page(error_for_code("conflict", str(exc)), request_id)
+                return
+            self.send_response(303)
+            self.send_header("Location", "/ui/conflicts")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
+            if request_id:
+                self.send_header("X-Request-Id", request_id)
+            self.end_headers()
+
+
+        def _handle_ui_sync_conflict(self, path: str, conn, request_id: str) -> None:
+            """Resolve one recorded sync divergence from `/ui/conflicts` (#82)."""
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            conflict_id = path[len("/ui/sync-conflicts/"):]
+            form = self._read_form()
+            if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
+                self._problem_page(error_for_code("csrf_failed"), request_id)
+                return
+            mode = (form.get("mode") or [""])[-1]
+            include_sensitive = (form.get("include_sensitive") or [""])[-1] in (
+                "1",
+                "true",
+                "yes",
+            )
+            raw_version = (form.get("expected_local_version") or [""])[-1]
+            try:
+                expected = int(raw_version)
+            except ValueError:
+                self._problem_page(
+                    error_for_code(
+                        "validation_error",
+                        "expected_local_version must be an integer",
+                    ),
+                    request_id,
+                )
+                return
+            try:
+                syncops.resolve_conflict(
+                    conn,
+                    conflict_id,
+                    mode,
+                    expected_local_version=expected,
+                    include_sensitive=include_sensitive,
+                )
+            except DaythreadError as exc:
+                self._problem_page(exc, request_id)
                 return
             self.send_response(303)
             self.send_header("Location", "/ui/conflicts")
@@ -2367,6 +2476,25 @@ def _openapi() -> Dict[str, Any]:
             "/v1/conflicts/{id}": {"get": {"summary": "Get a conflict cluster"}},
             "/v1/conflicts/{id}/resolve": {
                 "post": {"summary": "Resolve a conflict cluster"}
+            },
+            "/v1/sync/conflicts": {
+                "get": {"summary": "List recorded sync conflicts"}
+            },
+            "/v1/sync/conflicts/{id}": {
+                "get": {"summary": "Get a recorded sync conflict"}
+            },
+            "/v1/sync/conflicts/{id}/resolve": {
+                "post": {
+                    "summary": "Resolve a sync conflict",
+                    "description": (
+                        "Picks a side for one recorded divergence: keep_local "
+                        "re-records the local row so the decision propagates, "
+                        "keep_remote merges the peer's present payload fields "
+                        "over the local row. Requires expected_local_version; "
+                        "409 stale/gone, 403 locked for a sensitive row without "
+                        "include_sensitive."
+                    ),
+                }
             },
             "/v1/runs": {
                 "get": {

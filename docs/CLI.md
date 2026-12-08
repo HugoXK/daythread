@@ -1301,7 +1301,10 @@ dt sync push --relay URL --device ID [--since auto|VECTOR] [--full]
 dt sync pull --relay URL --device ID [--full]
 dt sync push --if-match ETAG [--on-conflict fail|pull]
 dt sync status [--json]
-dt sync conflicts [--all] [--json]
+dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]
+dt sync conflicts resolve <id> --mode keep_local|keep_remote
+                    --expected-local-version N [--note TEXT]
+                    [--include-sensitive] [--json]
 dt relay serve [--port 8788] [--certfile cert --keyfile key] [--devices FILE]
 dt relay devices add|list|remove [--file PATH]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
@@ -1327,6 +1330,35 @@ of known devices, applied ops and unresolved conflicts. `sync conflicts` lists
 the ops that arrived with a `base_version` that does not match local state; they
 are recorded and skipped, never overwritten by arrival order. `sync status --json`
 is stable for scripts and `doctor`/metrics probes.
+
+One `sync conflicts` row shows both sides: `local` carries the live row's stored
+columns, `remote.changed` the fields the peer's op carries, and
+`remote.device_id`/`remote.version` who wrote it. Values are reported as stored,
+so a `facts` row shows its JSON-encoded `object` (`"kept by A"`, quotes
+included); `dt fact show` and `memory.get_fact` print the decoded value. A row
+whose `sensitivity` is `pii`, `health` or `secret` renders `local`/`remote` as
+`locked` until `--include-sensitive`; `--show-payload` adds the raw recorded
+peer payload under the same rule. A `reason = "erased"` row never renders bytes
+— only `withheld (entity erased)` — and is listed only by `--all`.
+
+`dt sync conflicts resolve <id> --mode keep_local|keep_remote
+--expected-local-version N` picks a side. `keep_local` re-records the local row
+as a new op so the peer converges on it; `keep_remote` applies the fields the
+peer op carries over the local row and records the result. `--expected-local-version`
+is the `local_version` the listing showed: if the entity moved since, the command
+exits non-zero (`409 sync_conflict_stale`) and writes nothing. A
+`pii`/`health`/`secret` row needs `--include-sensitive` (`403
+sync_conflict_locked`); a row whose entity was erased is refused with `409
+sync_conflict_gone` even when `--all` lists it; a `--note` over 500 characters is
+a validation error. The choice is written once: `resolved_at` on the row, one
+`sync.conflict.resolved` audit row naming the id, and a `resolution` object
+(`mode`, `by`, `at`, `note`, `losing_payload_hash` — the peer payload hash for
+`keep_local`, the superseded local op's payload hash for `keep_remote`) that
+`sync conflicts --all` and the API keep readable. That payload hash identifies
+the losing bytes without copying them. This plane resolves an op collision; it
+does not merge two rival rows field by field, and it is a separate record from
+the fact clusters `dt fact conflicts` lists. Full contract in
+[SYNC.md](SYNC.md#resolving-a-recorded-divergence).
 
 Full contract — table split, tombstones, checks, conflict rules, the deferred
 compaction, and the undo recipe — is in [SYNC.md](SYNC.md).

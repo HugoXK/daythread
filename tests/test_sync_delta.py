@@ -308,25 +308,33 @@ class DeltaSyncTest(unittest.TestCase):
         )
         self.assertEqual(database_hits(self.conn_a, needle), [])
 
-    def test_conflicts_cli_never_prints_payload_bytes(self):
+    def test_conflicts_cli_withholds_only_erased_and_locked_bytes(self):
         rival_value = "rival@example.com"
         erased_value = "erased@example.com"
+        secret_value = "sk-live-cccccccccccccccc"
         live = memory.add_fact(self.conn_a, "person", "maya", "email", rival_value)
         gone = memory.add_fact(self.conn_a, "person", "maya2", "email", erased_value)
+        locked = memory.add_fact(
+            self.conn_a, "person", "maya3", "token", secret_value,
+            sensitivity="secret",
+        )
         self.conn_a.commit()
         self.push(self.conn_a, self.home_a)
         self.pull(self.conn_b, self.home_b)
         # Both devices write version 2 of the live fact: a real rival whose
-        # bytes S02 needs. The other fact is erased here, so the peer's write
-        # to it arrives as a typed skip.
+        # bytes the resolution surface needs both sides of (`#82`). The second
+        # fact is erased here, so the peer's write to it arrives as a typed
+        # skip; the third is `secret`, so it lists locked.
         memory.edit_fact(self.conn_a, live["id"], value="from A")
+        memory.edit_fact(self.conn_a, locked["id"], value="from A too")
         privacy.forget_subject(self.conn_a, "maya2", hard=True)
         self.conn_a.commit()
         memory.edit_fact(self.conn_b, live["id"], value=rival_value)
+        memory.edit_fact(self.conn_b, locked["id"], value="sk-live-dddddddddddddddd")
         memory.edit_fact(self.conn_b, gone["id"], value=erased_value)
         self.push(self.conn_b, self.home_b)
         counts = self.pull(self.conn_a, self.home_a)
-        self.assertEqual(counts["conflicts"], 1)
+        self.assertEqual(counts["conflicts"], 2)
         self.assertEqual(counts["erased"], 1)
         base = [
             "--home", str(self.home_a),
@@ -336,12 +344,20 @@ class DeltaSyncTest(unittest.TestCase):
         for extra in ([], ["--json"]):
             code, out, _ = run_cli(base + extra)
             self.assertEqual(code, 0)
-            self.assertNotIn(rival_value, out, "default output carries no bytes")
-            self.assertNotIn(erased_value, out)
+            self.assertIn(
+                rival_value, out, "a normal row shows both sides by default"
+            )
+            self.assertNotIn(erased_value, out, "an erased row never prints bytes")
+            self.assertNotIn(secret_value, out, "a secret row lists as locked")
+        code, out, _ = run_cli(base + ["--json"])
+        rows = {row["entity_id"]: row for row in json.loads(out)}
+        self.assertEqual(rows[locked["id"]]["local"], "locked")
+        self.assertEqual(rows[locked["id"]]["remote"], "locked")
         code, out, _ = run_cli(base + ["--json", "--show-payload"])
         self.assertEqual(code, 0)
-        self.assertIn(rival_value, out, "--show-payload is the explicit opt-in")
+        self.assertIn(rival_value, out, "--show-payload keeps the live rival")
         self.assertNotIn(erased_value, out)
+        self.assertNotIn(secret_value, out, "--show-payload obeys the lock")
         # The erased row is created dismissed, so it is resolved and only shows
         # under --all; even there the bytes are withheld, not printed.
         code, out, _ = run_cli(base + ["--all", "--json", "--show-payload"])
