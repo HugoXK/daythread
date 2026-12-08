@@ -1261,7 +1261,9 @@ dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until
 dt commitment drop <id> | complete|done <id> --evidence ID [--source user|connector]
 dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
-dt notifications | scheduler list
+dt notifications [--limit N] | scheduler list
+dt notifications send <id> [--adapter auto|macos|linux|command] [--command PATH] [--preview] [--json]
+dt notifications flush [--limit N] [--adapter ...] [--command PATH] [--preview] [--json]
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
 dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D] [--renew-mode manual|auto]
 dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>
@@ -1277,7 +1279,21 @@ framing sentence, but an ungrounded or timed-out response is rejected and the
 brief is marked degraded (`fallback_reason`) instead of hiding the fallback.
 `--deliver` writes `outbox/notifications.jsonl` once per `(kind, local_date)`;
 a failed write leaves the brief `undelivered` and its notification `queued` for
-retry. `GET /v1/today` exposes the same sections and citations while keeping
+retry.
+
+`dt notifications send <id>` and `dt notifications flush` are the native
+transport: `osascript` (macOS), `notify-send` (Linux), or `--adapter command
+--command PATH`, which receives `title` and `body` as two argv elements and
+never a shell. The default body is generic ("Your morning brief is ready.");
+the stored brief reaches the OS only with `--preview`, so a lock screen does
+not leak it. `attempts` and redacted `last_error` are persisted, and `ack_at` is when the
+adapter accepted. A row is claimed (`sending`, with a `claimed_at` lease) before
+the adapter runs, so two shells cannot deliver it twice; a dead process's claim
+is taken over after ten minutes. A third failure moves the row to
+`dead_letter`, which is terminal: create a new notification after fixing the
+adapter. A timeout stores the timeout, not the argv, so `--preview` text never
+reaches `last_error`. `send` exits 1 on a failed delivery, `flush` if any row
+failed. `GET /v1/today` exposes the same sections and citations while keeping
 the legacy top-level fields.
 
 `dt proactive report` builds the weekly transparency digest from the
