@@ -1259,9 +1259,10 @@ def resolve_conflict(
     """Resolve one recorded divergence by picking a side, transactionally.
 
     ``keep_local`` re-records the current local row at a new version, so the
-    decision propagates instead of leaving the peer on its own value. That
-    includes a *deleted* ``facts`` row: the re-recorded op is the tombstone, so
-    picking local means the peer converges on the deletion as well.
+    decision propagates instead of leaving the peer on its own value. For a
+    *deleted* ``facts`` row it records a delete op rather than an update, so the
+    peer converges on the deletion too: an update cannot recreate a row a fresh
+    peer never had, and would leave that peer with a conflict it cannot close.
     ``keep_remote`` merges the peer payload's *present* fields over the local
     row (the applier's rule, not a whole-row replacement) and records the
     result as a new local op, so both devices converge on the peer's bytes.
@@ -1372,7 +1373,17 @@ def resolve_conflict(
                         conflict_id, exc
                     )
                 )
-        op = _record_current(conn, table, entity_id, local_version)
+        if not live_row and mode == "keep_local":
+            # The row is a tombstone locally, so the decision to propagate is
+            # the deletion itself. An ``update`` op would be a row a fresh peer
+            # cannot recreate: it refuses the pull ("a push was missed") or
+            # records a rival_live it can never resolve, because both modes on a
+            # row that was never there answer ``gone`` -- B1 again, one device
+            # further out. A delete op is what the local delete sends too: a
+            # peer applies a tombstone against a missing row.
+            op = record_tombstone(conn, table, entity_id, base_version=local_version)
+        else:
+            op = _record_current(conn, table, entity_id, local_version)
         stamp = utc_now()
         closed = conn.execute(
             "UPDATE sync_conflicts SET resolved_at = ? "

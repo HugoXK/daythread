@@ -700,6 +700,54 @@ class SyncConflictResolveTest(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(row["deleted_at"])
 
+    # -- resolution seen by a device that never held the row --------------
+    def fresh_device(self):
+        """A third device that has never seen the fact under test."""
+        home = self.root / "c"
+        home.mkdir()
+        conn = connect(home / "db.sqlite")
+        init_db(conn)
+        for name, value in (("net.allow_private", "1"), ("net.allow_http", "1")):
+            set_setting(conn, name, value)
+        self.addCleanup(conn.close)
+        return conn, home
+
+    def assert_no_row(self, conn, fact_id):
+        self.assertIsNone(
+            conn.execute("SELECT 1 FROM facts WHERE id = ?", (fact_id,)).fetchone(),
+            "the fresh device must not invent a row from the resolution",
+        )
+
+    def test_a_fresh_peer_applies_the_resolution_as_a_delete(self):
+        fact_id, conflict_id = self.deleted_rival()
+        syncops.resolve_conflict(
+            self.conn_a, conflict_id, "keep_local", expected_local_version=2,
+        )
+        self.push(self.conn_a, self.home_a)
+        conn_c, home_c = self.fresh_device()
+        # One push carries the tombstone and the resolution. C has no history
+        # for this entity, so a resolution recorded as an ``update`` is a row it
+        # cannot recreate: it either refuses the pull ("a push was missed") or
+        # records a rival_live it can never resolve (both modes answer ``gone``).
+        # The resolution must travel as a delete op, like the delete itself.
+        self.pull(conn_c, home_c)
+        self.assertEqual(syncops.status(conn_c)["conflicts"], 0)
+        self.assert_no_row(conn_c, fact_id)
+
+    def test_a_fresh_peer_survives_tombstone_then_resolution_split_pushes(self):
+        fact_id, conflict_id = self.deleted_rival()
+        self.push(self.conn_a, self.home_a)
+        conn_c, home_c = self.fresh_device()
+        self.pull(conn_c, home_c)  # C sees the tombstone before the resolution
+        syncops.resolve_conflict(
+            self.conn_a, conflict_id, "keep_local", expected_local_version=2,
+        )
+        self.push(self.conn_a, self.home_a)
+        counts = self.pull(conn_c, home_c)  # must not raise BackupError
+        self.assertEqual(counts["conflicts"], 0, counts)
+        self.assertEqual(syncops.status(conn_c)["conflicts"], 0)
+        self.assert_no_row(conn_c, fact_id)
+
 
 @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
 class SyncConflictUiTest(unittest.TestCase):
