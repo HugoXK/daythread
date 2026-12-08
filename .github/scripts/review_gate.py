@@ -18,6 +18,13 @@ its first non-empty line.
 Fenced code blocks and `>`-quoted lines are stripped before any path parses a
 verdict.
 
+Every review object the gate reads must also be an authored verdict, not merely
+a non-dismissed review (`#400`): its first non-empty line must bind the head SHA
+through the same adjacent-token rule the comment paths use, it must carry a
+`Reviewer:` line naming a seat, and its last non-empty line must be
+`Written-by: <identity>`. An object whose state is APPROVED but whose body
+breaks one of those rules is not a verdict, and the gate says which rule.
+
 A **T0 docs-only** pull request may be waived by policy when
 `t0DocsAutoPass` is true and the reviewer has posted no verdict at all. An
 explicit REQUEST_CHANGES still blocks; an explicit PASS still counts. Code, CI,
@@ -361,6 +368,48 @@ def strip_noise(body: str) -> str:
                 fence = None
             continue
     return "\n".join(kept)
+
+
+# `#400`: an object's state is not a verdict's shape. The first line, the seat
+# line and the trailing attribution are the only authorship signal the API
+# carries when two seats share one login, so the gate reads them.
+SHAPE_REVIEWER_LINE_RE = re.compile(
+    r"^[ \t]*Reviewer[ \t]*:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE
+)
+SHAPE_WRITTEN_BY_RE = re.compile(r"^[ \t]*Written-by[ \t]*:[ \t]*(\S.*?)[ \t]*$")
+SHAPE_FIRST_LINE = (
+    "FAIL first line must be 'Verdict: <PASS|REQUEST_CHANGES> at <sha>'"
+)
+
+
+def review_object_shape(body: str, head: str) -> tuple[bool, str]:
+    """Is this body an authored verdict bound to ``head``? (#400)
+
+    Returns ``(True, "ok")`` or ``(False, reason)`` where the reason starts with
+    ``FAIL`` and names the one rule the body broke. Binding reuses the same
+    token rule as every other verdict parse, so a form that binds elsewhere
+    binds here too. Fenced blocks and `>`-quoted lines are stripped first.
+    """
+    stripped = strip_noise(body)
+    lines = [line for line in stripped.splitlines() if line.strip()]
+    if not lines:
+        return False, "FAIL object has no body"
+    first = lines[0].strip()
+    match = VERDICT_RE.match(first)
+    if not match:
+        return False, SHAPE_FIRST_LINE
+    bound = _sha_after(first[match.end():])
+    if bound is None:
+        return False, SHAPE_FIRST_LINE
+    if not head.lower().startswith(bound.lower()):
+        return False, "FAIL first line sha {} is not a prefix of head {}".format(
+            bound.lower(), head[:7]
+        )
+    if not SHAPE_REVIEWER_LINE_RE.search(stripped):
+        return False, "FAIL missing 'Reviewer:' line naming a seat"
+    if not SHAPE_WRITTEN_BY_RE.match(lines[-1]):
+        return False, "FAIL last line must be 'Written-by: <identity>'"
+    return True, "ok"
 
 
 def parse_verdict(body: str) -> str | None:
@@ -766,6 +815,7 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
         )
 
     verdicts: list[tuple[str, str, str]] = []
+    shape_failures: list[str] = []
 
     reviews = api(f"/pulls/{number}/reviews?per_page=100")
     for review in reviews:
@@ -775,15 +825,26 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             continue
         state = str(review.get("state", "")).upper()
         stamp = str(review.get("submitted_at") or "")
+        body = str(review.get("body") or "")
         if state == "APPROVED":
+            shaped, reason = review_object_shape(body, head)
+            if not shaped:
+                shape_failures.append(reason)
+                continue
             verdicts.append((stamp, "PASS", "approving review"))
         elif state == "CHANGES_REQUESTED":
+            shaped, reason = review_object_shape(body, head)
+            if not shaped:
+                shape_failures.append(reason)
+                continue
             verdicts.append((stamp, "REQUEST_CHANGES", "changes-requested review"))
         elif state == "COMMENTED":
-            verdict = bound_verdict(
-                str(review.get("body") or ""), head, require_sha=False
-            )
+            verdict = bound_verdict(body, head, require_sha=False)
             if verdict:
+                shaped, reason = review_object_shape(body, head)
+                if not shaped:
+                    shape_failures.append(reason)
+                    continue
                 verdicts.append((stamp, verdict, "review comment"))
 
     comments = api(f"/issues/{number}/comments?per_page=100")
@@ -810,6 +871,12 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             )
 
     if not verdicts:
+        if shape_failures:
+            return (
+                False,
+                f"{reviewer} reviewed {head[:7]} but no object is an authored "
+                f"verdict: {shape_failures[0]}",
+            )
         return None, f"no verdict from {reviewer} at {head[:7]}"
 
     verdicts.sort(key=lambda item: item[0])

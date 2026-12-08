@@ -138,9 +138,10 @@ class ReviewGateTest(unittest.TestCase):
             "Verdict: PASS sha {}",
             "Verdict: PASS at sha {}",
         ):
-            ok, detail = self._evaluate_review(template.format(old))
+            suffix = "\nReviewer: Daythread Reviewer 1\nWritten-by: HugoXK-bot"
+            ok, detail = self._evaluate_review(template.format(old) + suffix)
             self.assertFalse(ok, detail)
-            ok, detail = self._evaluate_review(template.format(HEAD))
+            ok, detail = self._evaluate_review(template.format(HEAD) + suffix)
             self.assertTrue(ok, detail)
 
     def test_commit_comment_markdown_wrapped_old_sha_is_red(self):
@@ -296,10 +297,12 @@ class ReviewGateTest(unittest.TestCase):
                 "submitted_at": "2026-01-01T00:00:00Z",
             }
 
+        # `#400`: a review object must bind the head on its first line; a sha
+        # that only appears in the prose below it is no longer a binding.
         fake = FakeApi(reviews=[review("Verdict: PASS\nhead is " + HEAD)])
         with patch.object(review_gate, "api", fake):
             ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
-        self.assertTrue(ok, detail)
+        self.assertFalse(ok, detail)
 
         fake = FakeApi(reviews=[review("head is {}\nVerdict: PASS".format(HEAD))])
         with patch.object(review_gate, "api", fake):

@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
+
+import review_gate
+
+HEAD = "a" * 40
+OTHER = "b" * 40
+
+
+class FakeApi:
+    def __init__(self, reviews=None, issue_comments=None, commit_comments=None, files=None):
+        self.reviews = reviews or []
+        self.issue_comments = issue_comments or []
+        self.commit_comments = commit_comments or []
+        self.files = files or []
+
+    def __call__(self, path, method="GET", data=None):
+        if "/files" in path:
+            return self.files
+        if "/pulls/" in path and "/reviews" in path:
+            return self.reviews
+        if "/issues/" in path and "/comments" in path:
+            return self.issue_comments
+        if "/commits/" in path and "/comments" in path:
+            return self.commit_comments
+        raise AssertionError("unexpected API path: {}".format(path))
+
+
+def pull(author="HugoXK"):
+    return {
+        "number": 7,
+        "user": {"login": author},
+        "head": {"sha": HEAD},
+        "changed_files": 1,
+    }
+
+
+def review(body, state="APPROVED", commit_id=HEAD):
+    return {
+        "user": {"login": "HugoXK-bot"},
+        "commit_id": commit_id,
+        "state": state,
+        "body": body,
+        "submitted_at": "2026-01-01T00:00:00Z",
+    }
+
+
+def evaluate(reviews, files=None):
+    with patch.object(review_gate, "api", FakeApi(reviews=reviews, files=files or [])):
+        return review_gate.evaluate(pull(), "HugoXK-bot", False)
+
+
+class ReviewObjectShapeTest(unittest.TestCase):
+    """#400: the gate must read the body, not trust the object's existence."""
+
+    def test_the_object_from_396_fails_because_the_last_line_is_prose(self):
+        body = (
+            "Verdict: PASS at {}\n"
+            "Written-by: HugoXK-bot\n"
+            "Reviewer: Daythread Reviewer 1\n"
+            "\n"
+            "Diff review: looked at the two changed files.\n"
+            "\n"
+            "Note: this finding was appended after the attribution line."
+        ).format(HEAD[:7])
+        ok, detail = evaluate([review(body)])
+        self.assertFalse(ok, detail)
+        self.assertIn("FAIL last line must be 'Written-by:", detail)
+
+    def test_the_same_body_with_the_attribution_last_passes(self):
+        body = (
+            "Verdict: PASS at {}\n"
+            "Reviewer: Daythread Reviewer 1\n"
+            "\n"
+            "Diff review: looked at the two changed files.\n"
+            "Ran: make ci\n"
+            "\n"
+            "Written-by: HugoXK-bot"
+        ).format(HEAD[:7])
+        ok, detail = evaluate([review(body)])
+        self.assertTrue(ok, detail)
+
+    def test_a_foreign_sha_prefix_fails_and_names_both_shas(self):
+        body = (
+            "Verdict: PASS at {}\n"
+            "Reviewer: Daythread Reviewer 1\n"
+            "Written-by: HugoXK-bot"
+        ).format(OTHER[:7])
+        ok, detail = evaluate([review(body)])
+        self.assertFalse(ok, detail)
+        self.assertIn(OTHER[:7], detail)
+        self.assertIn(HEAD[:7], detail)
+
+    def test_a_missing_reviewer_line_fails(self):
+        body = "Verdict: PASS at {}\n\nWritten-by: HugoXK-bot".format(HEAD[:7])
+        ok, detail = evaluate([review(body)])
+        self.assertFalse(ok, detail)
+        self.assertIn("Reviewer:", detail)
+
+    def test_a_full_head_sha_still_passes(self):
+        body = (
+            "Verdict: PASS at {}\n"
+            "Reviewer: Daythread Reviewer 1\n"
+            "Written-by: HugoXK-bot"
+        ).format(HEAD)
+        ok, detail = evaluate([review(body)])
+        self.assertTrue(ok, detail)
+
+    def test_a_docs_only_pull_request_still_needs_no_object(self):
+        ok, detail = evaluate([], files=[{"filename": "docs/review.md"}])
+        with patch.object(review_gate, "api", FakeApi(reviews=[], files=[{"filename": "docs/review.md"}])):
+            ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", True)
+        self.assertTrue(ok, detail)
+
+
+if __name__ == "__main__":
+    unittest.main()
