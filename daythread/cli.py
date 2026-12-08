@@ -42,6 +42,7 @@ from . import (
     migrations,
     models,
     net,
+    notify,
     oauth,
     obs,
     outbound,
@@ -972,8 +973,26 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument("--interval", type=int, default=60)
     daemon.add_argument("--max-ticks", type=int, default=None)
 
-    notifications = sub.add_parser("notifications", help="list scheduler notifications")
+    notifications = sub.add_parser("notifications", help="list or deliver scheduler notifications")
     notifications.add_argument("--limit", type=int, default=50)
+    notifications_sub = notifications.add_subparsers(dest="notifications_cmd")
+    for name, help_text in (
+        ("send", "deliver one notification through a native adapter"),
+        ("flush", "deliver every queued or failed notification"),
+    ):
+        command = notifications_sub.add_parser(name, help=help_text)
+        if name == "send":
+            command.add_argument("id")
+        command.add_argument(
+            "--adapter", choices=("auto", "macos", "linux", "command"),
+            default="auto",
+        )
+        command.add_argument("--command", default=None,
+                             help="executable for --adapter command")
+        command.add_argument("--preview", action="store_true",
+                             help="send the stored brief body instead of a generic line")
+        command.add_argument("--json", action="store_true", dest="as_json",
+                             default=argparse.SUPPRESS)
 
     privacy_p = sub.add_parser("privacy", help="DSAR-style subject export and forget")
     privacy_sub = privacy_p.add_subparsers(dest="privacy_cmd", required=True)
@@ -1522,16 +1541,40 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
             pass
         print("daemon stopped")
     elif cmd == "notifications":
-        items = scheduler.list_notifications(conn, limit=args.limit)
-        if args.as_json:
-            _print_json(items)
+        action = getattr(args, "notifications_cmd", None)
+        if action == "send":
+            result = notify.deliver(
+                conn, args.id, adapter=args.adapter, command=args.command,
+                preview=args.preview,
+            )
+            if args.as_json:
+                _print_json(result)
+            else:
+                print("{}  {}  attempts={}".format(
+                    result["id"], result["status"], result["attempts"]))
+            args.exit_code = 0 if result["delivered"] or result["status"] == "skipped" else 1
+        elif action == "flush":
+            result = notify.flush(
+                conn, adapter=args.adapter, command=args.command,
+                preview=args.preview, limit=args.limit,
+            )
+            if args.as_json:
+                _print_json(result)
+            else:
+                print("attempted={} delivered={} failed={}".format(
+                    result["attempted"], result["delivered"], result["failed"]))
+            args.exit_code = 0 if result["failed"] == 0 else 1
         else:
-            for item in items:
-                print(
-                    "{}  {:<10} {:<10} {}".format(
-                        item["ts"], item["status"], item["kind"], item["title"]
+            items = scheduler.list_notifications(conn, limit=args.limit)
+            if args.as_json:
+                _print_json(items)
+            else:
+                for item in items:
+                    print(
+                        "{}  {:<10} {:<10} {}".format(
+                            item["ts"], item["status"], item["kind"], item["title"]
+                        )
                     )
-                )
     elif cmd == "webhook":
         _webhook(args, conn, home)
     elif cmd == "privacy":

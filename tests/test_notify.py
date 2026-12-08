@@ -1,0 +1,139 @@
+"""Native notification transport: redaction, retry, dead-letter, CLI (#104)."""
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from daythread import notify
+from daythread.cli import main
+from daythread.db import connect, init_db, utc_now
+from daythread.errors import NotFoundError, ValidationError
+
+SECRET = "Investor deck is late; contact maya@example.com"
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class NotifyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        self.args = self.home / "args.txt"
+        self.conn.execute(
+            "INSERT INTO notifications(id, ts, kind, title, body, status)"
+            " VALUES(?, ?, ?, ?, ?, 'queued')",
+            ("n1", utc_now(), "morning", "Morning brief", SECRET),
+        )
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def script(self, code=0, name="notify.sh"):
+        path = self.home / name
+        path.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit {}\n".format(
+                self.args, code
+            ),
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return str(path)
+
+    def row(self, notification_id="n1"):
+        return dict(self.conn.execute(
+            "SELECT * FROM notifications WHERE id = ?", (notification_id,)
+        ).fetchone())
+
+    def test_schema_carries_delivery_state(self):
+        columns = {
+            row["name"]: row
+            for row in self.conn.execute("PRAGMA table_info(notifications)")
+        }
+        self.assertIn("attempts", columns)
+        self.assertIn("last_error", columns)
+        self.assertIn("ack_at", columns)
+        self.assertEqual(self.row()["attempts"], 0)
+        self.assertIsNone(self.row()["last_error"])
+
+    def test_generic_body_hides_the_brief_by_default(self):
+        result = notify.deliver(
+            self.conn, "n1", adapter="command", command=self.script()
+        )
+        self.assertTrue(result["delivered"])
+        sent = self.args.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sent[0], "Morning brief")
+        self.assertNotIn("maya@example.com", sent[1])
+        self.assertIn("morning brief", sent[1])
+        row = self.row()
+        self.assertEqual(row["status"], "delivered")
+        self.assertEqual(row["attempts"], 1)
+        self.assertIsNotNone(row["ack_at"])
+        self.assertIsNone(row["last_error"])
+
+    def test_preview_is_opt_in(self):
+        notify.deliver(
+            self.conn, "n1", adapter="command", command=self.script(),
+            preview=True,
+        )
+        self.assertIn("maya@example.com", self.args.read_text(encoding="utf-8"))
+
+    def test_failures_retry_then_dead_letter(self):
+        bad = self.script(code=3)
+        for expected in ("failed", "failed", "dead_letter"):
+            result = notify.deliver(
+                self.conn, "n1", adapter="command", command=bad
+            )
+            self.assertFalse(result["delivered"])
+            self.assertEqual(result["status"], expected)
+        row = self.row()
+        self.assertEqual(row["attempts"], 3)
+        self.assertEqual(row["status"], "dead_letter")
+        self.assertTrue(row["last_error"])
+        exhausted = notify.flush(
+            self.conn, adapter="command", command=self.script()
+        )
+        self.assertEqual(exhausted["attempted"], 0)
+
+    def test_refusals_are_typed_and_do_not_touch_the_row(self):
+        with self.assertRaises(NotFoundError):
+            notify.deliver(self.conn, "missing", adapter="command", command="x")
+        with self.assertRaises(ValidationError):
+            notify.deliver(self.conn, "n1", adapter="command")
+        with self.assertRaises(ValidationError):
+            notify.deliver(self.conn, "n1", adapter="nope")
+        self.assertEqual(self.row()["status"], "queued")
+        self.assertEqual(self.row()["attempts"], 0)
+
+    def test_cli_send_and_failure_exit_codes(self):
+        code, out, err = run_cli([
+            "--home", str(self.home), "notifications", "send", "n1",
+            "--adapter", "command", "--command", self.script(), "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["delivered"])
+        self.assertEqual(self.row()["status"], "delivered")
+
+        self.conn.execute("UPDATE notifications SET status = 'queued' WHERE id = 'n1'")
+        self.conn.commit()
+        code, out, err = run_cli([
+            "--home", str(self.home), "notifications", "send", "n1",
+            "--adapter", "command", "--command", self.script(code=4), "--json",
+        ])
+        self.assertEqual(code, 1, err)
+        self.assertFalse(json.loads(out)["delivered"])
+
+
+if __name__ == "__main__":
+    unittest.main()
