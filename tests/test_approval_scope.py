@@ -20,7 +20,11 @@ from daythread import approvals, receipt, runtime
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db
 from daythread.determinism import Clock
-from daythread.errors import ApprovalScopeError, ValidationError
+from daythread.errors import (
+    ApprovalScopeError,
+    ApprovalStaleError,
+    ValidationError,
+)
 from daythread.server import ApiServer
 
 
@@ -501,3 +505,137 @@ class ApproveApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertEqual(body["code"], "validation_error")
+
+
+class ReapprovalAfterExpiryTest(unittest.TestCase):
+    """Re-approval after expiry (#359/#443); red before the C1/C2 fix."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _pending_run(self):
+        return runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": "hi"},
+            intent="send",
+        )
+
+    def _expire(self, run_id):
+        """Drive a session-scoped approval past its deadline.
+
+        This is the state an approver lands in after ``dt resume`` refuses:
+        the row is ``expired`` and the run is back in ``pending_approval``.
+        The deadline sits relative to the real clock because ``approve()``
+        hands ``execute_run()`` the wall clock, not the injected one.
+        """
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        decided = (now - timedelta(hours=2)).isoformat()
+        expires = (now - timedelta(hours=1)).isoformat()
+        binding = approvals.latest(self.conn, run_id)
+        approvals.mark_approved(
+            self.conn,
+            binding["id"],
+            "alice",
+            decided,
+            scope=approvals.SESSION,
+            session_id="session-a",
+            expires_at=expires,
+        )
+        self.conn.execute(
+            "UPDATE runs SET state = 'approved' WHERE id = ?", (run_id,)
+        )
+        self.conn.commit()
+        clock = _FixedClock(now.isoformat())
+        with self.assertRaises(Exception) as caught:
+            runtime.execute_run(self.conn, self.home, run_id, clock=clock)
+        self.assertIn("expired", str(caught.exception))
+        self.assertEqual(
+            approvals.latest(self.conn, run_id)["status"], approvals.EXPIRED
+        )
+        self.assertEqual(
+            runtime.get_run(self.conn, run_id)["state"], "pending_approval"
+        )
+        return clock
+
+    def test_reapproval_after_expiry_binds_a_new_session_decision(self):
+        run = self._pending_run()
+        clock = self._expire(run["id"])
+        reapproved = runtime.approve(
+            self.conn,
+            self.home,
+            run["id"],
+            approver="alice",
+            scope=approvals.SESSION,
+            session_id="session-b",
+            clock=clock,
+        )
+        fresh = approvals.latest(self.conn, run["id"])
+        self.assertEqual(reapproved["state"], "completed")
+        self.assertEqual(fresh["status"], approvals.APPROVED)
+        self.assertEqual(fresh["scope"], approvals.SESSION)
+        self.assertEqual(fresh["session_id"], "session-b")
+        self.assertEqual(fresh["approver"], "alice")
+
+    def test_reapproval_with_scope_once_clears_the_old_session_binding(self):
+        run = self._pending_run()
+        clock = self._expire(run["id"])
+        runtime.approve(
+            self.conn,
+            self.home,
+            run["id"],
+            approver="alice",
+            scope=approvals.ONCE,
+            clock=clock,
+        )
+        fresh = approvals.latest(self.conn, run["id"])
+        self.assertEqual(fresh["status"], approvals.APPROVED)
+        self.assertEqual(fresh["scope"], approvals.ONCE)
+        self.assertIsNone(fresh["session_id"])
+        sent = (self.home / "outbox" / "sent.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(len(sent.splitlines()), 1)
+
+    def test_execution_fails_closed_for_a_binding_that_is_not_approved(self):
+        for status in (approvals.PENDING, approvals.REJECTED, approvals.EXPIRED):
+            with self.subTest(status=status):
+                run = self._pending_run()
+                binding = approvals.latest(self.conn, run["id"])
+                self.conn.execute(
+                    "UPDATE approvals SET status = ? WHERE id = ?",
+                    (status, binding["id"]),
+                )
+                # A run can reach `approved` with a spent decision only when an
+                # earlier attempt stored the decision and the run together.
+                self.conn.execute(
+                    "UPDATE runs SET state = 'approved' WHERE id = ?", (run["id"],)
+                )
+                self.conn.commit()
+                with self.assertRaises(ApprovalStaleError) as caught:
+                    runtime.execute_run(self.conn, self.home, run["id"])
+                self.assertIn(status, str(caught.exception))
+                self.assertEqual(
+                    runtime.get_run(self.conn, run["id"])["state"],
+                    "pending_approval",
+                )
+                self.assertFalse((self.home / "outbox" / "sent.jsonl").exists())
+
+    def test_a_run_with_no_approval_record_still_executes_as_pre_v29(self):
+        # The one named exception to the fail-closed rule: a run proposed before
+        # v29 has no approvals row at all and was approved under the old model.
+        run = self._pending_run()
+        self.conn.execute("DELETE FROM approvals WHERE run_id = ?", (run["id"],))
+        self.conn.execute(
+            "UPDATE runs SET state = 'approved' WHERE id = ?", (run["id"],)
+        )
+        self.conn.commit()
+        finished = runtime.execute_run(self.conn, self.home, run["id"])
+        self.assertEqual(finished["state"], "completed")
+        self.assertTrue((self.home / "outbox" / "sent.jsonl").exists())

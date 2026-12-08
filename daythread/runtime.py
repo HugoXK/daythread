@@ -1809,10 +1809,12 @@ def approve(
                     binding["id"], run_id
                 )
             )
-    elif binding["status"] == approvals.STALE:
-        # The earlier refusal already told the approver this diff was replaced.
-        # Approving again is a decision on what `dt show` prints now, so bind a
-        # fresh record to that plan instead of reusing the stale hash.
+    elif binding["status"] in (approvals.STALE, approvals.EXPIRED):
+        # The earlier refusal already told the approver this decision was
+        # replaced (stale) or had run out (expired). Approving again is a
+        # decision on what `dt show` prints now, so bind a fresh PENDING record
+        # to that plan instead of reusing a hash/scope the approver never saw
+        # (#443: an expired row would otherwise be silently left untouched).
         plan_text = approvals.plan_text(conn, run_id)
         if plan_text is None:
             raise ValueError("run {} has no plan to bind".format(run_id))
@@ -1875,7 +1877,7 @@ def approve(
         # The decision is persisted in the same transaction as the state flip:
         # a crash between them would leave `approved` with a pending binding
         # and let execute_run() run a plan nobody bound (#354).
-        approvals.mark_approved(
+        updated = approvals.mark_approved(
             conn,
             binding["id"],
             approver,
@@ -1885,6 +1887,15 @@ def approve(
             expires_at=expires_at,
             note=note,
         )
+        if updated != 1:
+            # The row stopped being pending between the read above and this
+            # write (another decision, or a concurrent expiry). Roll the state
+            # flip back instead of leaving `approved` with an unrecorded
+            # decision (#443).
+            raise ApprovalStaleError(
+                "approval {} for run {} was no longer pending; the decision "
+                "was not recorded".format(binding["id"], run_id)
+            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -2000,6 +2011,12 @@ def execute_run(
     if fencing_token is None:
         raise ValueError("run {} is locked by another executor".format(run_id))
     binding = approvals.latest(conn, run_id)
+    # The one named exception to the fail-closed rule below: ``None`` means the
+    # run carries no approval decision at all — either the gate auto-approved it
+    # in ``propose_plan`` (no approval was requested) or it was proposed by a
+    # pre-v29 build under the old boolean model. Both were approved without a
+    # binding, so there is no decision to check. Pinned by
+    # test_a_run_with_no_approval_record_still_executes_as_pre_v29.
     if binding is not None and binding["status"] in (
         approvals.APPROVED,
         approvals.STALE,
@@ -2076,6 +2093,30 @@ def execute_run(
                     run_id, message
                 )
             )
+    if binding is not None and binding["status"] != approvals.APPROVED:
+        # #443: any binding that is not an approved decision authorises
+        # nothing. Stale and just-expired rows were refused above with their
+        # own ledger step; this is the last guard that also catches a row left
+        # expired by an earlier `dt resume` and `pending`/`rejected` replays.
+        status = str(binding["status"])
+        conn.execute(
+            "UPDATE runs SET state = 'pending_approval', lease_owner = NULL,"
+            " lease_until = NULL, updated_at = ?"
+            " WHERE id = ? AND fencing_token = ?",
+            (utc_now(), run_id, fencing_token),
+        )
+        conn.commit()
+        append_step(
+            conn,
+            run_id,
+            "approval.refused",
+            {"approval_id": binding["id"], "status": status},
+            fencing_token=fencing_token,
+        )
+        raise ApprovalStaleError(
+            "run {} has approval {} in status {!r}; only an approved decision "
+            "may execute; approve it again".format(run_id, binding["id"], status)
+        )
     steps = planner.toposort(run["plan"]["steps"])
     single = len(steps) == 1
     if not single:

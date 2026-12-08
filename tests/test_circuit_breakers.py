@@ -12,10 +12,25 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import breakers, runtime
+from daythread import approvals, breakers, runtime
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.tools import TOOLS, ToolResult, ToolSpec
+
+
+def _force_approved(conn, run_id):
+    """Put a run in ``approved`` with a recorded decision, without ``approve()``.
+
+    These tests bypass the CLI to control the probe and the lease; the
+    fail-closed check in ``execute_run`` (#443) still requires a decided
+    binding, so a forced run records one too.
+    """
+    binding = approvals.latest(conn, run_id)
+    approvals.mark_approved(
+        conn, binding["id"], "test", expires_at="2099-01-01T00:00:00+00:00"
+    )
+    conn.execute("UPDATE runs SET state = 'approved' WHERE id = ?", (run_id,))
+    conn.commit()
 
 
 class _HttpError(Exception):
@@ -659,8 +674,7 @@ class BreakerRuntimeTest(unittest.TestCase):
             force_approval=True,
         )
         self.assertEqual(run["state"], "pending_approval")
-        self.conn.execute("UPDATE runs SET state = 'approved' WHERE id = ?", (run["id"],))
-        self.conn.commit()
+        _force_approved(self.conn, run["id"])
         runtime.execute_run(self.conn, self.home, run["id"], connect_factory=factory)
         self.assertEqual(opened, [1])
         self.assertEqual(
@@ -697,8 +711,7 @@ class BreakerRuntimeTest(unittest.TestCase):
             [{"id": "s1", "tool": key, "args": {}}],
             force_approval=True,
         )
-        self.conn.execute("UPDATE runs SET state = 'approved' WHERE id = ?", (run["id"],))
-        self.conn.commit()
+        _force_approved(self.conn, run["id"])
         return run
 
     def _assert_lease_held_through_the_call(self, home, db_path, key):

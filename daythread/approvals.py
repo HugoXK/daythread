@@ -252,30 +252,57 @@ def mark_approved(
     session_id: Optional[str] = None,
     expires_at: Optional[str] = None,
     note: Optional[str] = None,
-) -> None:
+) -> int:
     """Bind the decision to the approver, the time, and how it may be used.
 
     ``scope``/``session_id``/``expires_at`` are optional so a caller from before
     #359 keeps working: a row written that way reads as ``once`` with no
     deadline, exactly like its pre-v38 behaviour.  Caller commits.
+
+    Returns the number of rows updated.  ``0`` means the row was no longer
+    pending (expired, stale, or already decided): the caller must treat the
+    decision as unrecorded instead of flipping the run to ``approved`` (#443).
+
+    When ``scope`` is given it is the new decision, so it replaces the old
+    scope and drops a ``session_id`` the new scope does not grant.
     """
-    conn.execute(
-        "UPDATE approvals SET status = ?, approver = ?, decided_at = ?,"
-        " scope = COALESCE(?, scope), session_id = COALESCE(?, session_id),"
-        " expires_at = COALESCE(?, expires_at), note = COALESCE(?, note)"
-        " WHERE id = ? AND status = ?",
-        (
-            APPROVED,
-            approver,
-            decided_at or utc_now(),
-            scope,
-            session_id,
-            expires_at,
-            note,
-            approval_id,
-            PENDING,
-        ),
-    )
+    if scope is None:
+        cursor = conn.execute(
+            "UPDATE approvals SET status = ?, approver = ?, decided_at = ?,"
+            " scope = COALESCE(?, scope), session_id = COALESCE(?, session_id),"
+            " expires_at = COALESCE(?, expires_at), note = COALESCE(?, note)"
+            " WHERE id = ? AND status = ?",
+            (
+                APPROVED,
+                approver,
+                decided_at or utc_now(),
+                scope,
+                session_id,
+                expires_at,
+                note,
+                approval_id,
+                PENDING,
+            ),
+        )
+    else:
+        cursor = conn.execute(
+            "UPDATE approvals SET status = ?, approver = ?, decided_at = ?,"
+            " scope = ?, session_id = ?, expires_at = COALESCE(?, expires_at),"
+            " note = COALESCE(?, note)"
+            " WHERE id = ? AND status = ?",
+            (
+                APPROVED,
+                approver,
+                decided_at or utc_now(),
+                scope,
+                session_id,
+                expires_at,
+                note,
+                approval_id,
+                PENDING,
+            ),
+        )
+    return cursor.rowcount
 
 
 def mark_pending(conn: sqlite3.Connection, approval_id: str) -> None:
