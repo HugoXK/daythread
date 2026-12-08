@@ -895,6 +895,26 @@ class SyncConflictUiTest(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertEqual(syncops.status(self.conn_a)["conflicts"], 1)
 
+    def test_a_missing_local_row_is_not_reported_as_sensitive(self):
+        # ``_local_row`` returns None when the row is absent, so the view stores
+        # the ``missing`` sentinel. That is not a sensitivity lock and the
+        # resolver refuses the row with sync_conflict_gone, so the card must
+        # say so and offer neither the opt-in link nor an action button.
+        self.conn_a.execute("DELETE FROM facts WHERE id = ?", (self.fact_id,))
+        self.conn_a.commit()
+        view = syncops.get_conflict(self.conn_a, self.conflict["id"])
+        self.assertEqual(view["local"], "missing")
+        status, body = self.page()
+        self.assertEqual(status, 200)
+        marker = 'data-sync-conflict="{}"'.format(self.conflict["id"])
+        card = body[body.index(marker):]
+        card = card[: card.index("</li>")]
+        self.assertIn("No local row exists for this conflict", card)
+        self.assertNotIn("Sensitive", card)
+        self.assertNotIn("include_sensitive", card)
+        self.assertNotIn("Keep local</button>", card)
+        self.assertNotIn("Keep remote</button>", card)
+
     def test_a_locked_sensitive_row_offers_no_button_until_the_opt_in(self):
         memory.edit_fact(
             self.conn_a, self.fact_id, value="kept by A", sensitivity="secret"

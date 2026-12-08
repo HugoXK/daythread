@@ -1891,14 +1891,37 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
             sensitivity=esc(str(row["sensitivity"])),
         )
         if not isinstance(row.get("local"), dict):
+            # Three different conditions share the non-dict shape; the
+            # sensitivity text is true for exactly one. A missing row has no
+            # side to keep and the resolver refuses it (`sync_conflict_gone`),
+            # so the page says so instead of offering an opt-in that cannot
+            # change it. An erased row is decided already: the erasure wins.
+            state = str(row.get("local") or "")
+            if state == "locked":
+                message = (
+                    "Sensitive ({sensitivity}); values stay locked. "
+                    '<a href="/ui/conflicts?include_sensitive=1">Review with an '
+                    "explicit opt-in</a> before resolving."
+                ).format(sensitivity=esc(str(row["sensitivity"])))
+            elif state == "missing":
+                message = (
+                    "No local row exists for this conflict, so it cannot be "
+                    "resolved here: there is no side to keep and the resolver "
+                    "refuses a row it cannot apply. This is not a sensitivity "
+                    "lock, so the opt-in would not change it; a later pull that "
+                    "restores the entity brings the row back."
+                )
+            else:
+                message = (
+                    "The entity behind this conflict was erased, so neither "
+                    "side is shown and it cannot be resolved; the erasure wins."
+                )
             cards.append(
                 '<li class="card" data-sync-conflict="{id}">{header}'
-                '<p class="muted">Sensitive ({sensitivity}); values stay locked. '
-                '<a href="/ui/conflicts?include_sensitive=1">Review with an explicit '
-                "opt-in</a> before resolving.</p></li>".format(
+                '<p class="muted">{message}</p></li>'.format(
                     id=esc(str(row["id"])),
                     header=header,
-                    sensitivity=esc(str(row["sensitivity"])),
+                    message=message,
                 )
             )
             continue
