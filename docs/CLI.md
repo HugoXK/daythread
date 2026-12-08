@@ -9,6 +9,7 @@
 |---|---|
 | `dt init` / `db migrate` | initialize and migrate the local database |
 | `dt doctor [--json]` | inspect local state, integrity, keychain, scheduler, and disk |
+| `dt i18n check [--json]` | fail on missing, unused or mismatched message-catalog keys |
 | `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
 | `dt outbound check --to\|--url\|--repo\|--connector` | offline outbound-target classification |
@@ -113,6 +114,23 @@ is refused rather than followed, the body is capped at 1 MiB, and
 `model.egress=local_only` refuses a remote runtime regardless of those two
 settings. A stopped runtime is never started automatically; the only advice is
 `ollama serve`.
+
+## Message catalogs
+
+Catalog values live in `daythread/locales/en.json` and `zh-CN.json`; a value is
+a named format string or a `{"one": ..., "other": ...}` plural mapping. Locale
+resolution is `DAYTHREAD_LANG` > the `ui.language` setting > the OS locale >
+`en`, with `zh_CN.UTF-8`/`zh-Hans-CN` normalised to `zh-CN`. A missing key or
+field falls back to `en` and then to the key with a logged warning, never a
+crash.
+
+`dt i18n check` (or `dt --json i18n check`) fails, non-zero, on a missing key, a
+placeholder mismatch, or a key no module under `daythread/` references. It reads
+files only and never opens the home, the database or a socket. To add a locale,
+copy `en.json`, translate every value, add the tag to `SUPPORTED`/`_ALIASES` in
+`daythread/i18n.py`, and re-run the check. `format_date`, `format_time` and
+`format_weekday_date` use explicit patterns, never the process `LC_TIME`; the
+Today header is the first translated surface.
 
 ## Doctor report
 

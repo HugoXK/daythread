@@ -37,6 +37,7 @@ from . import (
     entities,
     evidence,
     export,
+    i18n,
     maintenance,
     mcp,
     memory,
@@ -162,6 +163,11 @@ def build_parser() -> argparse.ArgumentParser:
         "migrate", help="apply pending schema migrations (deprecated)"
     )
     _deprecate(legacy_migrate, "dt migrate", "dt db migrate", "0.30")
+    i18n_p = sub.add_parser("i18n", help="inspect the message catalogs")
+    i18n_sub = i18n_p.add_subparsers(dest="i18n_cmd", required=True)
+    i18n_sub.add_parser(
+        "check", help="fail on missing, unused or mismatched catalog keys"
+    )
     db_p = sub.add_parser("db", help="inspect and apply schema migrations")
     db_sub = db_p.add_subparsers(dest="db_cmd", required=True)
     db_migrate = db_sub.add_parser("migrate", help="apply pending migrations")
@@ -1403,6 +1409,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         # `connector validate`, it must not create a home or open the database.
         sys.stdout.write(completion.render(args.shell, parser))
         return 0
+    if args.cmd == "i18n":
+        # Catalog validation reads files only: no home, database or socket.
+        return _i18n(args)
 
     conn = None
     try:
@@ -3189,6 +3198,44 @@ def _candidate(args: argparse.Namespace, conn) -> None:
     else:
         for item in items:
             print("{:.2f}  {:<12} {:<10} {}".format(item["score"], item["kind"], item["status"], item["title"]))
+
+
+def _i18n(args: argparse.Namespace) -> int:
+    """`dt i18n check`: parity, placeholders and unused keys across catalogs."""
+    report = i18n.check_catalogs()
+    if getattr(args, "as_json", False):
+        _print_json(report)
+    elif report["ok"]:
+        print(
+            i18n.translate(
+                "i18n.check.ok",
+                keys=report["keys"],
+                locales=len(report["locales"]),
+            )
+        )
+    else:
+        print(i18n.translate("i18n.check.failed"), file=sys.stderr)
+        for locale, keys in sorted(report["missing"].items()):
+            print(
+                i18n.translate(
+                    "i18n.check.missing", locale=locale, keys=", ".join(keys)
+                ),
+                file=sys.stderr,
+            )
+        for locale, mismatches in sorted(report["placeholders"].items()):
+            for key in sorted(mismatches):
+                print(
+                    i18n.translate(
+                        "i18n.check.placeholder", locale=locale, key=key
+                    ),
+                    file=sys.stderr,
+                )
+        if report["unused"]:
+            print(
+                i18n.translate("i18n.check.unused", keys=", ".join(report["unused"])),
+                file=sys.stderr,
+            )
+    return 0 if report["ok"] else 1
 
 
 def _connector_validate(args: argparse.Namespace) -> int:

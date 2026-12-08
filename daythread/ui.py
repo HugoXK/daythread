@@ -25,6 +25,7 @@ from . import (
     consent,
     controls,
     evidence,
+    i18n,
     inbox,
     ledger,
     memory,
@@ -373,18 +374,17 @@ def _clock_label(moment: Optional[datetime] = None) -> str:
     return (moment or datetime.now().astimezone()).strftime("%H:%M")
 
 
-def _day_label(moment: Optional[datetime] = None) -> str:
-    today = (moment or datetime.now().astimezone()).strftime("%A, %B %d")
-    return today.replace(" 0", " ", 1)
+def _day_label(moment: Optional[datetime] = None, locale: str = "en") -> str:
+    return i18n.format_weekday_date((moment or datetime.now().astimezone()).date(), locale)
 
 
-def _greeting(moment: Optional[datetime] = None) -> str:
+def _greeting(moment: Optional[datetime] = None, locale: str = "en") -> str:
     hour = (moment or datetime.now().astimezone()).hour
     if hour < 12:
-        return "Morning"
+        return i18n.translate("today.greeting.morning", locale)
     if hour < 18:
-        return "Afternoon"
-    return "Evening"
+        return i18n.translate("today.greeting.afternoon", locale)
+    return i18n.translate("today.greeting.evening", locale)
 
 
 def _minutes_until(moment: datetime) -> str:
@@ -1813,6 +1813,7 @@ def today_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     view = today_view(conn)
+    locale = i18n.resolve_locale(setting=get_setting(conn, "ui.language"))
     report = view["report"]["counts"]
     agenda = view["agenda"]
     tasks = view["tasks"]
@@ -2046,19 +2047,26 @@ def today_page(
 
     parts = [
         '<header class="page-head today-head"><div>'
-        '<p class="eyebrow">{day} · {clock} local</p>'
-        "<h1>Good {greeting}.</h1>"
+        '<p class="eyebrow">{eyebrow}</p>'
+        "<h1>{greeting}</h1>"
         '<p class="muted">{summary}</p>'
         '<p class="health-line">health: <span class="health">{health}</span></p>'
         "</div><div class=\"head-meta\">"
-        '<a class="head-link" href="/ui/inbox">Inbox <span aria-hidden="true">→</span></a>'
-        '<a class="head-link" href="/ui/runs">Activity <span aria-hidden="true">→</span></a>'
+        '<span class="badge ok">{brief}</span>'
+        '<a class="head-link" href="/ui/inbox">{inbox} <span aria-hidden="true">→</span></a>'
+        '<a class="head-link" href="/ui/runs">{activity} <span aria-hidden="true">→</span></a>'
         "</div></header>".format(
-            day=esc(_day_label()),
-            clock=esc(_clock_label()),
-            greeting=esc(_greeting().lower()),
+            eyebrow=esc(i18n.translate(
+                "today.eyebrow", locale,
+                day=_day_label(locale=locale),
+                clock=_clock_label(),
+            )),
+            greeting=esc(_greeting(locale=locale)),
             summary=esc(summary),
             health=esc(view["health"]),
+            brief=esc(i18n.translate("today.brief_badge", locale)),
+            inbox=esc(i18n.translate("common.inbox", locale)),
+            activity=esc(i18n.translate("common.activity", locale)),
         ),
         _controls_banner(conn),
         _embed_banner(embed_token),
@@ -2067,14 +2075,17 @@ def today_page(
         '<section class="panel" data-brief aria-labelledby="schedule">'
         '<div class="panel-head"><h2 id="schedule">'
         + _icon("calendar")
-        + "Today</h2>"
+        + esc(i18n.translate("common.today", locale))
+        + "</h2>"
         '<span class="muted">{}</span></div>'
         '<ul class="agenda">{}</ul>'
         "{}"
         "</section>".format(
             _count(len(agenda), "event"),
             "".join(agenda_rows)
-            or '<li class="muted">Nothing scheduled.</li>',
+            or '<li class="muted">{}</li>'.format(
+                esc(i18n.translate("today.nothing_scheduled", locale))
+            ),
             (
                 '<div class="task-block"><div class="panel-head">'
                 '<h2 id="tasks">'
