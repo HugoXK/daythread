@@ -381,6 +381,70 @@ class ConnectorTest(unittest.TestCase):
         result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
         self.assertEqual(result["result"]["count"], 1)
 
+    def test_local_weather_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.weather")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_forecast"})
+
+    def test_local_weather_maps_a_cache_and_skips_a_bad_day(self):
+        document = {
+            "location": "Hangzhou",
+            "forecast": [
+                {"date": "2026-12-09", "high_c": 10, "low_c": 3, "condition": "Rain"},
+                {"date": "not-a-date", "high_c": 1, "low_c": 0},
+                {"date": "2026-12-08", "high_c": 12.5, "low_c": 4, "precip_mm": 0.2},
+                {"date": "2026-12-10", "low_c": 1},
+            ],
+        }
+        path = self._write_feed("forecast.json", json.dumps(document))
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_weather(now, state={"path": str(path)})
+        self.assertEqual(
+            [item["payload"]["date"] for item in items],
+            ["2026-12-08", "2026-12-09"],
+        )
+        first = items[0]["payload"]
+        self.assertEqual(first["location"], "Hangzhou")
+        self.assertEqual(first["high_c"], 12.5)
+        self.assertEqual(first["precip_mm"], 0.2)
+        self.assertEqual(first["ts"], "2026-12-08T00:00:00+00:00")
+        self.assertNotIn("condition", first)
+
+    def test_local_weather_refuses_a_bad_document(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        for name, text in (
+            ("broken.json", "{not json"),
+            ("list.json", "[]"),
+            ("no-location.json", '{"forecast": []}'),
+            ("no-forecast.json", '{"location": "X"}'),
+        ):
+            path = self._write_feed(name, text)
+            with self.assertRaises(ProviderError):
+                connectors._sync_local_weather(now, state={"path": str(path)})
+
+    def test_local_weather_connect_seeds_the_path_and_sync_is_idempotent(self):
+        document = {
+            "location": "Hangzhou",
+            "forecast": [
+                {"date": "2026-12-08", "high_c": 12, "low_c": 4}
+            ],
+        }
+        path = self._write_feed("forecast.json", json.dumps(document))
+        set_setting(self.conn, "connector.local.weather.path", str(path))
+        connectors.connect(self.conn, "local.weather")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.weather")["path"], str(path)
+        )
+        first = connectors.sync(self.conn, "local.weather")
+        second = connectors.sync(self.conn, "local.weather")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.weather", "list_forecast", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")
         self.assertEqual(spec.auth, "oauth2")

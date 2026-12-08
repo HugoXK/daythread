@@ -1155,6 +1155,29 @@ mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
 same schema. See `docs/CONNECTOR-SDK.md`.
 
+### Local weather cache (no OAuth)
+
+`local.weather` reads one JSON forecast file and never calls a network or looks
+up a location. The file carries the location and a bounded list of days:
+
+```json
+{"location": "Hangzhou",
+ "forecast": [{"date": "2026-12-08", "high_c": 12.0, "low_c": 4.0,
+               "condition": "Cloudy", "precip_mm": 0.0}]}
+```
+
+`date` must be `YYYY-MM-DD`, `high_c`/`low_c` must be numbers, and `condition`
+and `precip_mm` are optional. At most 14 days are stored. A malformed day is
+skipped; a non-object root, a missing location, or a non-list forecast is a
+typed refusal.
+
+```bash
+dt config set connector.local.weather.path "/absolute/path/forecast.json"
+dt connector connect local.weather
+dt connector sync local.weather
+dt connector call local.weather list_forecast
+```
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by

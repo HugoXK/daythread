@@ -277,6 +277,12 @@ dt config set connector.local.rss.path "/absolute/path/feed.xml"
 dt connector connect local.rss
 dt connector sync local.rss
 
+# Local weather cache (no OAuth, no network, no location lookup).
+dt config set connector.local.weather.path "/absolute/path/forecast.json"
+dt connector connect local.weather
+dt connector sync local.weather
+dt connector call local.weather list_forecast
+
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"
 dt config set oauth.feishu.client_secret_ref "env:FEISHU_APP_SECRET"

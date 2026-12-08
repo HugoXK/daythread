@@ -1799,6 +1799,105 @@ def _sync_local_rss(
     return items
 
 
+#: Weather cache bounds: a small JSON document, at most 14 forecast days.
+WEATHER_MAX_ENTRIES = 14
+WEATHER_MAX_BYTES = 256 * 1024
+
+
+def _weather_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _action_local_weather_list_forecast(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.weather", kind="weather")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_weather(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a cached forecast JSON file; no network and no location lookup.
+
+    The file shape is::
+
+        {"location": "Hangzhou",
+         "forecast": [{"date": "2026-12-08", "high_c": 12.0, "low_c": 4.0,
+                       "condition": "Cloudy", "precip_mm": 0.0}]}
+
+    A malformed entry is skipped; a non-object root, a missing location, or a
+    non-list forecast refuses the file with a typed provider error.
+    """
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.weather has no configured path; set connector.local.weather.path "
+            "and run dt connector connect local.weather"
+        )
+    path = Path(raw_path)
+    data = _read_local_feed(path)
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ProviderError("weather cache {} is not valid JSON: {}".format(path, exc))
+    if not isinstance(document, dict):
+        raise ProviderError("weather cache {} must be a JSON object".format(path))
+    location = str(document.get("location") or "").strip()
+    if not location:
+        raise ProviderError(
+            "weather cache {} has no location string".format(path)
+        )
+    forecast = document.get("forecast")
+    if not isinstance(forecast, list):
+        raise ProviderError(
+            "weather cache {} has no forecast list".format(path)
+        )
+    items: List[Dict[str, Any]] = []
+    for entry in forecast:
+        if not isinstance(entry, dict):
+            continue
+        date = str(entry.get("date") or "").strip()
+        try:
+            moment = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        high = _weather_number(entry.get("high_c"))
+        low = _weather_number(entry.get("low_c"))
+        if high is None or low is None:
+            continue
+        condition = re.sub(
+            r"\s+", " ", str(entry.get("condition") or "")
+        ).strip()[:80]
+        payload: Dict[str, Any] = {
+            "title": "{} · {}".format(location[:80], condition or date),
+            "location": location[:120],
+            "date": date,
+            "high_c": high,
+            "low_c": low,
+            "ts": moment.isoformat(),
+        }
+        if condition:
+            payload["condition"] = condition
+        precip = _weather_number(entry.get("precip_mm"))
+        if precip is not None:
+            payload["precip_mm"] = precip
+        items.append(
+            {
+                "kind": "weather",
+                "external_id": "forecast:{}:{}".format(location, date),
+                "payload": payload,
+            }
+        )
+        if len(items) >= WEATHER_MAX_ENTRIES:
+            break
+    items.sort(key=lambda item: item["payload"]["date"])
+    return items
+
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -1834,6 +1933,19 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         sync=_sync_local_rss,
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
         action_handlers={"list_entries": _action_local_rss_list_entries},
+    ),
+    "local.weather": ConnectorSpec(
+        id="local.weather",
+        name="Local weather cache",
+        version="1.0.0",
+        auth="local",
+        scopes=["weather.read"],
+        actions=[{"name": "list_forecast", "risk": "read"}],
+        sync=_sync_local_weather,
+        description="Read a cached forecast JSON file; no network, no location lookup.",
+        action_handlers={
+            "list_forecast": _action_local_weather_list_forecast,
+        },
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",

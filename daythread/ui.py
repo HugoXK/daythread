@@ -2675,6 +2675,7 @@ def _connector_card(
     elif auth == "mock":
         action = _connector_form(connector_id, csrf, "connect", "Connect demo")
     elif auth == "local":
+        weather = connector_id == "local.weather"
         action = (
             '<div class="cli">'
             '<code id="setup-{id}">dt config set connector.{id}.path '
@@ -2682,10 +2683,16 @@ def _connector_card(
             '<button class="mini" type="button" data-copy="setup-{id}">Copy</button>'
             "</div>"
             + _connector_form(connector_id, csrf, "connect", "Connect local file")
-            + '<p class="authorize-hint">Point at one RSS 2.0 or Atom file. '
-            "Daythread reads it in place, opens no socket, and stores entries "
-            "only after you connect.</p>"
-        ).format(id=esc(connector_id))
+            + '<p class="authorize-hint">{hint} Daythread reads it in place, '
+            "opens no socket, and stores items only after you connect.</p>"
+        ).format(
+            id=esc(connector_id),
+            hint=(
+                "Point at one cached forecast JSON file."
+                if weather
+                else "Point at one RSS 2.0 or Atom file."
+            ),
+        )
     elif _oauth_ready(conn, oauth_provider):
         action = (
             _connector_form(connector_id, csrf, "authorize", "Authorize in browser")
