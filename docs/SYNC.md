@@ -48,6 +48,13 @@ version 5 writes version 6 next instead of colliding with an edit it already
 has. `sync_versions` remembers the newest version per entity from both local
 writes and imports; that is what `base_version` is compared against.
 
+A recorded conflict is a version this device **saw** but did not apply. The next
+local write for that entity — an edit, or a `keep_local`/`keep_remote`
+resolution — bases on the higher rival version and mints above it, instead of
+reusing a number the peer already published. Without that, the peer reads the
+write as a stale branch and records a second conflict, so the user's decision
+never lands.
+
 Aliases travel inside the entity's payload as a set, and the applier replaces
 the entity's alias rows with that set. `entity_aliases.alias` is globally
 unique, so a spelling that already names a different entity on this device is
