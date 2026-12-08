@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- A decision now expires and has a scope (#359): `dt approve --scope
+  once|session|standing` records how often the approval may be used. `once`
+  (the default) authorises one completed run and is marked `consumed_at` when
+  it completes, so a replay is refused `409 approval_scope`; `session` is bound
+  to `--session ID` and refused from any other session; `standing` writes the
+  consent row in the same transaction as the decision. The deadline starts at
+  the decision — 24h by default, 72h for read-only steps, 1h for destructive
+  ones, `--expires-in` overriding it — and an expired decision is marked
+  `expired` and returns the run to `pending_approval` instead of executing.
+  `dt receipt <id> --approval-receipt` writes an HMAC-SHA256 approval receipt
+  (device-key derived) over the canonical approval plus the ledger checkpoint,
+  and `dt receipt --input FILE --verify` checks it offline; any edited byte and
+  any other device key fail the check. Migration 38 adds the nullable
+  `session_id`, `consumed_at`, and `note` columns to `approvals` and starts
+  filling the `scope` column that v30 created; rows written before it read as
+  `once` with no deadline, exactly as they behaved then.
 - The seatbelt and Docker backends now treat a read grant as readable but not
   writable (#341). `sandbox-exec` decides coverage of `(allow file-write*)` from
   `fs_write` alone, so `fs_read=("$HOME",)` no longer empties the harness grant

@@ -2241,6 +2241,19 @@ def _migrate_v37(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v38(conn: sqlite3.Connection) -> None:
+    # #359: a decision now has a scope (once/session/standing) and a deadline.
+    # ``scope`` existed since v30 but was never written; ``session_id`` binds a
+    # session-scoped decision to the session that presented it, and
+    # ``consumed_at`` records the one completion a ``once`` approval authorises.
+    # Rows written before this migration keep NULL scope (read as ``once``) and
+    # NULL deadline (never expires), so an old pending decision is not silently
+    # invalidated by the upgrade.
+    _add_column(conn, "approvals", "session_id", "TEXT")
+    _add_column(conn, "approvals", "consumed_at", "TEXT")
+    _add_column(conn, "approvals", "note", "TEXT")
+
+
+def _migrate_v39(conn: sqlite3.Connection) -> None:
     # #104: durable retry state. ``attempts``/``last_error`` drive dead-letter
     # across restarts; ``ack_at`` is when the OS adapter accepted the delivery.
     # Existing rows keep their status and start at zero attempts.
@@ -2330,8 +2343,18 @@ MIGRATIONS: Tuple[Migration, ...] = (
         _migrate_v37,
         destructive=True,
     ),
-    # v38 adds columns, but the version bump still blocks a v37 binary (#104).
-    Migration(38, "notification delivery attempts and ack", _migrate_v38, destructive=True),
+    # v38 adds three nullable columns to ``approvals`` and backfills nothing.
+    # The schema-version bump still makes the store unreadable to a v37 binary
+    # (MigrationDriftError), so a revert is only safe on a restored copy.
+    Migration(
+        38,
+        "approval scope, session binding, and consumption",
+        _migrate_v38,
+        destructive=True,
+    ),
+    # v39 adds columns, but the version bump still blocks a v38 binary (#104).
+    # It takes 39 because v38 is the approval scope/session migration (#359).
+    Migration(39, "notification delivery attempts and ack", _migrate_v39, destructive=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

@@ -1040,9 +1040,36 @@ def _make_handler(
                 parts = path.split("/")
                 run_id, action = parts[3], parts[4]
                 if action == "approve":
-                    standing = body.get("standing") if isinstance(body, dict) else None
+                    fields = body if isinstance(body, dict) else {}
+                    standing = fields.get("standing")
+                    # A distinct name: ``scope`` already means a budget scope
+                    # earlier in this handler, and re-binding it to a str|None
+                    # is a mypy error, not a second decision.
+                    approval_scope = fields.get("scope")
+                    expires_in = fields.get("expires_in")
+                    session_id = fields.get("session")
+                    note = fields.get("note")
+                    for name, value in (
+                        ("scope", approval_scope),
+                        ("expires_in", expires_in),
+                        ("session", session_id),
+                        ("note", note),
+                    ):
+                        if value is not None and not isinstance(value, str):
+                            raise ValidationError(
+                                "{} must be a string".format(name)
+                            )
                     return 200, runtime.display_run(
-                        runtime.approve(conn, home, run_id, standing=standing)
+                        runtime.approve(
+                            conn,
+                            home,
+                            run_id,
+                            standing=standing,
+                            scope=approval_scope,
+                            expires_in=expires_in,
+                            session_id=session_id,
+                            note=note,
+                        )
                     )
                 if action == "reject":
                     return 200, runtime.display_run(runtime.reject(conn, run_id))
@@ -2367,7 +2394,24 @@ def _openapi() -> Dict[str, Any]:
                     ),
                 }
             },
-            "/v1/runs/{id}/approve": {"post": {"summary": "Approve a run"}},
+            "/v1/runs/{id}/approve": {
+                "post": {
+                    "summary": "Approve a run",
+                    "description": (
+                        "Approves the pending run and records the decision against "
+                        "the diff the approver saw. The body may carry "
+                        "`{\"scope\": \"once\"|\"session\"|\"standing\", "
+                        "\"expires_in\": \"30m\"|\"12h\"|\"7d\", "
+                        "\"session\": \"<id>\", \"note\": \"...\", "
+                        "\"standing\": {...}}`. `once` (the default) authorises "
+                        "one completed run; `session` is bound to the `session` id "
+                        "and refused from any other; `standing` also writes a "
+                        "consent grant in the same transaction. The decision "
+                        "expires 24h after it is made (72h for read-only, 1h for "
+                        "destructive) unless `expires_in` says otherwise."
+                    ),
+                }
+            },
             "/v1/runs/{id}/reject": {"post": {"summary": "Reject a run"}},
             "/v1/runs/{id}/undo": {"post": {"summary": "Undo a run"}},
             "/v1/runs/{id}/compensate": {
