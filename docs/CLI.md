@@ -1343,14 +1343,18 @@ peer payload under the same rule. A `reason = "erased"` row never renders bytes
 
 `dt sync conflicts resolve <id> --mode keep_local|keep_remote
 --expected-local-version N` picks a side. `keep_local` re-records the local row
-as a new op so the peer converges on it; `keep_remote` applies the fields the
-peer op carries over the local row and records the result. `--expected-local-version`
+as a new op so the peer converges on it; when that row is a soft-deleted `facts`
+row, the op is a **delete** with `base_version = local_version`, so a peer
+without the row applies the tombstone. `keep_remote` applies the fields the peer
+op carries over the local row and records the result; on a deleted row it is
+refused with `409 sync_conflict_tombstoned` and writes nothing. `--expected-local-version`
 is the `local_version` the listing showed: if the entity moved since, the command
 exits non-zero (`409 sync_conflict_stale`) and writes nothing. A
 `pii`/`health`/`secret` row needs `--include-sensitive` (`403
 sync_conflict_locked`); a row whose entity was erased is refused with `409
-sync_conflict_gone` even when `--all` lists it; a `--note` over 500 characters is
-a validation error. The choice is written once: `resolved_at` on the row, one
+sync_conflict_gone` even when `--all` lists it; `keep_remote` on a soft-deleted
+row is refused with `409 sync_conflict_tombstoned`; a `--note` over 500
+characters is a validation error. The choice is written once: `resolved_at` on the row, one
 `sync.conflict.resolved` audit row naming the id, and a `resolution` object
 (`mode`, `by`, `at`, `note`, `losing_payload_hash` — the peer payload hash for
 `keep_local`, the superseded local op's payload hash for `keep_remote`) that
