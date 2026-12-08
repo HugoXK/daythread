@@ -912,7 +912,7 @@ class CliNetTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         with mock.patch("daythread.net.socket.getaddrinfo", return_value=self.resolver):
             code, out, err = self.run_cli("net", "check", "http://example.com/")
-        self.assertEqual(code, 1, out + err)
+        self.assertEqual(code, 5, out + err)
         self.assertIn("plaintext_http", out + err)
 
     def test_check_json_and_denial_exit(self):
@@ -921,7 +921,7 @@ class CliNetTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["addresses"], ["93.184.216.34"])
         code, out, err = self.run_cli("net", "check", "http://10.0.0.1/")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 5)
         self.assertIn("plaintext_http", err + out)
 
     def test_allowlist_lifecycle(self):
@@ -973,7 +973,7 @@ class CliNetTest(unittest.TestCase):
 
     def test_allowlist_rejects_urls(self):
         code, out, err = self.run_cli("net", "allowlist", "add", "https://example.com/x")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("allowlist entries", out + err)
 
     def test_allowlist_rejects_a_comma_in_one_entry(self):
@@ -984,7 +984,7 @@ class CliNetTest(unittest.TestCase):
         # hostname (RFC 1123), so it is refused on write with the same rc and
         # message a space already produces.
         code, out, err = self.run_cli("net", "allowlist", "add", "a,b.example")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertEqual(
             err.strip().splitlines()[0],
             "error: allowlist entries are hostnames or *.suffix patterns, "
@@ -999,7 +999,7 @@ class CliNetTest(unittest.TestCase):
         # The comma form is not an entry, so `rm` used to exit 0 having
         # removed nothing. It now fails the same way `add` does.
         code, _, err = self.run_cli("net", "allowlist", "rm", "a,b.example")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("allowlist entries are hostnames or *.suffix patterns", err)
 
     def test_allowlist_json_is_advertised_on_parent_add_and_rm(self):

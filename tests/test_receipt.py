@@ -386,7 +386,7 @@ class ReceiptCliTest(unittest.TestCase):
 
     def test_cli_unknown_run_exits_nonzero_without_traceback(self):
         code, out, err = run_cli(["--home", str(self.home), "receipt", "missing"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertIn("error: run not found: missing", err)
         self.assertNotIn("'run not found", err)
         self.assertNotIn("Traceback", err)
@@ -394,7 +394,7 @@ class ReceiptCliTest(unittest.TestCase):
 
     def test_cli_unfinished_run_exits_nonzero_without_receipt(self):
         code, out, err = run_cli(["--home", str(self.home), "receipt", self.pending["id"]])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("finished", err)
         self.assertNotIn("Traceback", err)
         self.assertEqual(out, "")
@@ -558,7 +558,7 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", str(self.home), "receipt", "--input", str(md_path), "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         message = out + err
         self.assertIn("dt --json receipt", message)
         self.assertIn("--out", message)
@@ -579,7 +579,7 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", str(self.home), "receipt", "--input", str(self.receipt_path), "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("verified: false", out)
         self.assertIn("first broken step: {}".format(data["steps"][2]["seq"]), out + err)
         self.assertNotIn("Traceback", err)
@@ -591,7 +591,7 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", str(self.home), "receipt", "--input", str(self.receipt_path), "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("verified: false", out)
         self.assertNotIn("Traceback", err)
 
@@ -602,7 +602,7 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", str(self.home), "receipt", "--input", str(self.receipt_path), "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("version", (out + err).lower())
         self.assertNotIn("Traceback", err)
 
@@ -611,7 +611,7 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", str(self.home), "receipt", self.run["id"], "--verify", "--out", str(out_path)]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("cannot be combined", err)
         self.assertNotIn("Traceback", err)
         self.assertFalse(out_path.exists())
@@ -620,7 +620,7 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", str(self.home), "receipt", "--input", str(self.home / "nope.json"), "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("error:", err)
         self.assertNotIn("Traceback", err)
 
@@ -642,7 +642,7 @@ class ReceiptVerifyCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", str(self.home), "receipt", self.run["id"], "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("verified: false", out)
         self.assertIn("first broken step: {}".format(step["seq"]), out + err)
         self.assertNotIn("Traceback", err)

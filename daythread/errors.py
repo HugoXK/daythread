@@ -106,6 +106,10 @@ class CatalogEntry(NamedTuple):
     def docs_url(self) -> str:
         return _doc_url(self.code)
 
+    @property
+    def exit_code(self) -> int:
+        return exit_code_for(self.code, self.category)
+
 
 def _doc_url(code: str) -> str:
     return "{}#{}".format(DOCS_BASE, code)
@@ -114,6 +118,40 @@ def _doc_url(code: str) -> str:
 def new_trace_id() -> str:
     """A random, unguessable trace id (32 hex characters)."""
     return secrets.token_hex(16)
+
+
+#: Process exit codes for the CLI. 0 and 1 keep their historical meaning
+#: (success, generic handled failure); 2-8 name a family so a script can branch
+#: without parsing English. The category owns the mapping, with one exception:
+#: ``not_found`` is a ``usage`` entry but a distinct exit, because a script that
+#: retries a typo is not the same as one that retries a denied action.
+EXIT_OK = 0
+EXIT_FAILED = 1
+NOT_FOUND_EXIT = 3
+EXIT_CODES = {
+    "usage": 2,
+    "conflict": 4,
+    "auth": 5,
+    "policy": 5,
+    "budget": 6,
+    "network": 7,
+    "internal": 8,
+}
+
+
+#: Codes that report a verdict rather than an error. A bench regression or a
+#: red-team corpus failure is the command's answer, so it keeps the generic
+#: ``1``; a caller branches on the JSON report, not on ``internal``.
+VERDICT_CODES = {"bench_error"}
+
+
+def exit_code_for(code: str, category: str) -> int:
+    """The process exit code for one taxonomy entry."""
+    if code in VERDICT_CODES:
+        return EXIT_FAILED
+    if code == "not_found":
+        return NOT_FOUND_EXIT
+    return EXIT_CODES.get(category, EXIT_FAILED)
 
 
 CATALOG = {
@@ -179,6 +217,10 @@ class DaythreadError(Exception):
     @property
     def docs_url(self) -> str:
         return _doc_url(self.code)
+
+    @property
+    def exit_code(self) -> int:
+        return exit_code_for(self.code, self.category)
 
     def problem(self, *, status: Optional[int] = None) -> Dict[str, Any]:
         """The RFC 9457 document for this error; the CLI --json form is the same."""

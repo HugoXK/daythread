@@ -300,7 +300,7 @@ class ConsentTest(unittest.TestCase):
         code, out, err = run_cli([
             "--home", str(self.home), "consent", "revoke", "nope",
         ])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertNotIn("Traceback", err)
 
     def test_cli_grant_refusals_are_clean(self):
@@ -308,7 +308,7 @@ class ConsentTest(unittest.TestCase):
             "--home", str(self.home), "consent", "grant",
             "--action", "message.send", "--resource", "*",
         ])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("wildcard", err)
         self.assertNotIn("Traceback", err)
 

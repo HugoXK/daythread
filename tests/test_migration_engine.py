@@ -415,7 +415,7 @@ class MigrationCliTest(unittest.TestCase):
         conn.commit()
         conn.close()
         code, _, err = run_cli(["--home", str(self.home), "db", "verify", "--json"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
         self.assertIn("changed after it was applied", err)
 
     def test_accept_drift_repairs_checksums(self):
@@ -548,7 +548,7 @@ class SchemaDriftShapeTest(unittest.TestCase):
     def test_verify_reports_v1_drift_after_schema_is_edited(self):
         with self._drifted_schema():
             code, _, err = run_cli(["--home", str(self.home), "db", "verify"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
         self.assertIn("migration v1", err)
         self.assertNotIn(self.INJECTED, self._tables())
 
@@ -558,7 +558,7 @@ class SchemaDriftShapeTest(unittest.TestCase):
             code, _, err = run_cli(
                 ["--home", str(self.home), "db", "migrate", "--accept-drift"]
             )
-        self.assertEqual(code, 1, err)
+        self.assertEqual(code, 4, err)
         self.assertIn(self.INJECTED, err)
         self.assertIn("refusing to accept drift", err)
         # The alarm was not cleared and the table was not conjured.
@@ -566,7 +566,7 @@ class SchemaDriftShapeTest(unittest.TestCase):
         self.assertEqual(self._v1_checksum(), before)
         with self._drifted_schema():
             code, _, _ = run_cli(["--home", str(self.home), "db", "verify"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
 
     def _assert_refuses(self, declaration, table):
         before = self._v1_checksum()
@@ -574,14 +574,14 @@ class SchemaDriftShapeTest(unittest.TestCase):
             code, _, err = run_cli(
                 ["--home", str(self.home), "db", "migrate", "--accept-drift"]
             )
-        self.assertEqual(code, 1, err)
+        self.assertEqual(code, 4, err)
         self.assertIn(table, err)
         self.assertIn("refusing to accept drift", err)
         self.assertNotIn(table, self._tables())
         self.assertEqual(self._v1_checksum(), before)
         with self._drifted_schema(declaration):
             code, _, _ = run_cli(["--home", str(self.home), "db", "verify"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
 
     def test_accept_drift_refuses_declaration_behind_a_line_comment(self):
         # A "--" comment stays in the same split_statements() chunk as the

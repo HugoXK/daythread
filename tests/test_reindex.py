@@ -326,7 +326,7 @@ class ReindexCliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", self.home, "memory", "reindex", "--model", "model-b"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("unfinished", err)
         self.assertEqual(out, "")
 

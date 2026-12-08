@@ -252,7 +252,7 @@ class CliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", self.home, "ledger", "deadbeef", "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertEqual(out, "")
         self.assertIn("error: run not found: deadbeef", err)
         self.assertNotIn("ledger OK", out)
@@ -261,7 +261,7 @@ class CliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", self.home, "--json", "ledger", "deadbeef", "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertEqual(out, "")
         self.assertIn("run not found: deadbeef", err)
         self.assertNotIn("ledger OK", out)
@@ -286,7 +286,7 @@ class CliTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", self.home, "ledger", run_id[:8], "--verify"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertNotIn("ledger OK", out)
         self.assertIn("run not found", err)
 
@@ -391,7 +391,7 @@ class CliTest(unittest.TestCase):
 
     def test_unknown_tool_is_an_error(self):
         code, _, err = run_cli(["--home", self.home, "act", "nope.tool"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertIn("unknown tool", err)
 
 

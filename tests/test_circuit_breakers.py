@@ -940,7 +940,7 @@ class BreakerCliTest(unittest.TestCase):
         self.assertIn('"state": "closed"', out)
 
         code, _, err = self._run(["breaker", "reset", "tool.missing"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("no breaker recorded", err)
 
 
