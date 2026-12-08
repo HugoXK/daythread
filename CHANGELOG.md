@@ -10,6 +10,11 @@
   both surfaces and a script can branch without parsing English. A bench or
   red-team verdict keeps `1`, and `dt dlp scan`/`dt outbound check` keep their
   own documented verdict codes. See the `Exit codes` table in `docs/CLI.md`.
+- Deprecated commands now warn on stderr with their removal version and a
+  replacement (#123 S4): `dt migrate` points at `dt db migrate` and says it will
+  be removed in 0.30. The warning fires once per invocation, never on stdout, so
+  `--json` stays machine-readable. `docs/CLI.md` states the two-minor-release
+  minimum window.
 
 - `docs/man/dt.1` is generated from the argparse parser by
   `scripts/gen_man.py` (#123 S2); CI regenerates the page and fails on a diff,

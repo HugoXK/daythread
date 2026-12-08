@@ -7,7 +7,7 @@
 
 | Command | Purpose |
 |---|---|
-| `dt init` / `migrate` | initialize and migrate the local database |
+| `dt init` / `db migrate` | initialize and migrate the local database |
 | `dt doctor [--json]` | inspect local state, integrity, keychain, scheduler, and disk |
 | `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
@@ -21,6 +21,22 @@
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 | `dt profile run <scenario> [--json]` | wall/CPU/RSS/allocations + query-plan gate (see [`docs/PERFORMANCE.md`](PERFORMANCE.md)) |
 | `dt redteam [--fast] [--out report.json]` | offline red-team corpus (see below) |
+
+## Deprecation policy
+
+A deprecated command keeps working but prints one warning on stderr per
+invocation:
+
+```
+warning: 'dt migrate' is deprecated and will be removed in 0.30; use 'dt db migrate' instead
+```
+
+The warning names both the removal version and the replacement, goes to stderr
+so `--json` stdout stays machine-readable, and is emitted once even when a
+command is reached through an alias. The minimum window before removal is **two
+minor releases** (and never less than 30 days); a removal is announced in the
+CHANGELOG with the same version. A removed command exits `2` (`usage`) and
+suggests its replacement.
 
 ## Man page
 
