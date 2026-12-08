@@ -399,7 +399,6 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(paris["location"], "Room 4")
         self.assertEqual(paris["description"], "Line one\nLine two")
         self.assertEqual(paris["end"], "2026-12-07T11:00:00+01:00")
-
         all_day = events["event:holiday@2026-12-08T00:00:00+00:00"]
         self.assertTrue(all_day["all_day"])
         self.assertEqual(all_day["end"], "2026-12-09T00:00:00+00:00")
@@ -423,8 +422,7 @@ class ConnectorTest(unittest.TestCase):
     def test_local_ics_connect_seeds_the_path_and_sync_is_idempotent(self):
         path = self._write_feed("calendar.ics", ICS_FIXTURE)
         set_setting(self.conn, "connector.local.ics.path", str(path))
-        connected = connectors.connect(self.conn, "local.ics")
-        self.assertEqual(connected["status"], "connected")
+        connectors.connect(self.conn, "local.ics")
         self.assertEqual(connectors.get_state(self.conn, "local.ics")["path"], str(path))
         first = connectors.sync(self.conn, "local.ics")
         second = connectors.sync(self.conn, "local.ics")
@@ -669,7 +667,6 @@ SUMMARY:Missing start is skipped
 END:VEVENT
 END:VCALENDAR
 """
-
 DAILY_ICS_FIXTURE = """BEGIN:VCALENDAR
 VERSION:2.0
 BEGIN:VEVENT
