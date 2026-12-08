@@ -70,6 +70,16 @@ def resolve_adapter(
     )
 
 
+def _encode_argv(argv: List[str]) -> List[bytes]:
+    """Encode argv once, as UTF-8, before the OS sees it.
+
+    ``subprocess`` would otherwise use the parent's filesystem encoding, which
+    is ASCII under ``LC_ALL=C``; a non-ASCII title/body then raises
+    ``UnicodeEncodeError`` after the row was claimed. UTF-8 bytes never raise.
+    """
+    return [item.encode("utf-8") for item in argv]
+
+
 def _row(conn, notification_id: str) -> Dict[str, Any]:
     row = conn.execute(
         "SELECT * FROM notifications WHERE id = ?", (notification_id,)
@@ -153,7 +163,7 @@ def deliver(
     title, body = _preview(row, preview)
     try:
         proc = subprocess.run(
-            build(title, body), capture_output=True, text=True,
+            _encode_argv(build(title, body)), capture_output=True, text=True,
             timeout=max(0.1, float(timeout)), check=False,
         )
         ok = proc.returncode == 0
@@ -167,6 +177,10 @@ def deliver(
         ok, error = False, "adapter timed out after {}s".format(timeout)
     except OSError as exc:
         ok, error = False, redact(str(exc))
+    except UnicodeError:
+        # Defensive: a future adapter could add a non-UTF-8 argument. The row
+        # must become a failed attempt, not an uncaught crash after the claim.
+        ok, error = False, "notification text could not be encoded"
 
     status = "delivered" if ok else (
         "dead_letter" if attempts >= MAX_ATTEMPTS else "failed"

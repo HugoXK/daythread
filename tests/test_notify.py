@@ -2,11 +2,15 @@
 
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import notify
 from daythread.cli import main
@@ -138,6 +142,51 @@ class NotifyTest(unittest.TestCase):
         )
         self.assertTrue(result["delivered"])
         self.assertEqual(result["attempts"], 2)
+
+    def test_deliver_passes_utf8_bytes_for_non_ascii_text(self):
+        self.conn.execute(
+            "UPDATE notifications SET title = ?, body = ? WHERE id = 'n1'",
+            ("提醒", "提醒正文"),
+        )
+        self.conn.commit()
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.object(notify.subprocess, "run", fake_run):
+            result = notify.deliver(
+                self.conn, "n1", adapter="command",
+                command="/bin/true", preview=True,
+            )
+        self.assertTrue(result["delivered"])
+        argv = captured["argv"]
+        self.assertTrue(all(isinstance(part, bytes) for part in argv))
+        self.assertEqual(argv[1].decode("utf-8"), "提醒")
+        self.assertEqual(argv[2].decode("utf-8"), "提醒正文")
+
+    def test_non_ascii_argv_runs_under_a_c_locale_parent(self):
+        root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys;"
+            "from daythread.notify import _encode_argv;"
+            "import subprocess;"
+            "p=subprocess.run(_encode_argv(['/bin/echo','提醒','提醒正文']),"
+            "capture_output=True);"
+            "sys.stdout.buffer.write(str(p.returncode).encode('ascii')+b'\\n');"
+            "sys.stdout.buffer.write(p.stdout)"
+        )
+        env = dict(
+            os.environ, PYTHONUTF8="0", LC_ALL="C", PYTHONPATH=str(root)
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], env=env,
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("0", proc.stdout.splitlines()[0])
+        self.assertIn("提醒正文", proc.stdout)
 
     def test_a_timeout_does_not_store_the_preview_body(self):
         slow = self.home / "slow.sh"
