@@ -22,8 +22,17 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from uuid import uuid4
 
-from .db import canonical, get_setting, row_to_dict, utc_now
-from .errors import BackupError
+from . import obs
+from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
+from .errors import (
+    BackupError,
+    NotFoundError,
+    SyncConflictGone,
+    SyncConflictLocked,
+    SyncConflictStale,
+    SyncConflictTombstoned,
+    ValidationError,
+)
 
 # Tables whose row-level mutations travel between devices. Execution logs
 # (runs, run_steps, events, audit, model_usage) and device settings stay local
@@ -998,6 +1007,420 @@ def conflicts(
         sql += " WHERE resolved_at IS NULL AND reason != 'erased'"
     sql += " ORDER BY created_at, id"
     return [row_to_dict(row) for row in conn.execute(sql)]
+
+
+#: Sensitivity levels a synced row can carry, lowest first. A conflict above
+#: ``normal`` is a review surface that must not render its value: the peer's
+#: bytes are stored so the choice can be made, not so a list command prints them.
+SENSITIVITIES: Tuple[str, ...] = ("normal", "pii", "health", "secret")
+
+RESOLVE_MODES: Tuple[str, ...] = ("keep_local", "keep_remote")
+
+RESOLUTION_ACTION = "sync.conflict.resolved"
+
+MAX_RESOLUTION_NOTE = 500
+
+
+def _conflict(conn: sqlite3.Connection, conflict_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM sync_conflicts WHERE id = ?", (str(conflict_id),)
+    ).fetchone()
+
+
+def _conflict_payload(row: sqlite3.Row) -> Optional[Dict[str, Any]]:
+    text = row["payload_json"]
+    if text is None:
+        return None
+    try:
+        value = json.loads(str(text))
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def conflict_sensitivity(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """The sensitivity to gate this conflict by.
+
+    The live row is the authority (it is what a resolve would overwrite); a
+    delta payload is a fragment and may not carry the column at all. When the
+    row is gone, the recorded payload's own ``sensitivity`` is the best
+    evidence left, and ``normal`` is only the default for a row that never had
+    the column (entities, tasks, commitments).
+    """
+    table = str(row["entity_table"])
+    if table in SYNCABLE_TABLES and "sensitivity" in _columns(conn, table):
+        live = conn.execute(
+            "SELECT sensitivity FROM {} WHERE id = ?".format(table),
+            (row["entity_id"],),
+        ).fetchone()
+        if live is not None and live["sensitivity"] in SENSITIVITIES:
+            return str(live["sensitivity"])
+    payload = _conflict_payload(row) or {}
+    body = payload.get("row") if isinstance(payload.get("row"), dict) else payload
+    declared = (body or {}).get("sensitivity")
+    return str(declared) if declared in SENSITIVITIES else "normal"
+
+
+def _local_row(
+    conn: sqlite3.Connection, row: sqlite3.Row
+) -> Optional[Dict[str, Any]]:
+    table = str(row["entity_table"])
+    if table not in SYNCABLE_TABLES:
+        return None
+    stored = conn.execute(
+        "SELECT * FROM {} WHERE id = ?".format(table), (row["entity_id"],)
+    ).fetchone()
+    return row_to_dict(stored) if stored is not None else None
+
+
+def _resolution_record(
+    conn: sqlite3.Connection, conflict_id: str
+) -> Optional[Dict[str, Any]]:
+    """The decision recorded for this conflict, read back from its audit row.
+
+    Deliberately not a new column: the card keeps the record on
+    ``resolved_at`` + the audit row, so the audit log stays the one place a
+    reviewer verifies *who chose what*. The audit row is the source of truth;
+    ``resolution`` in the view is a projection of it.
+    """
+    row = conn.execute(
+        "SELECT detail, actor, ts FROM audit "
+        "WHERE action = ? AND target = ? ORDER BY rowid DESC LIMIT 1",
+        (RESOLUTION_ACTION, str(conflict_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    detail = json_load(row["detail"])
+    if not isinstance(detail, dict):
+        detail = {}
+    return {
+        "mode": detail.get("mode") or "unknown",
+        "by": detail.get("by") or row["actor"] or "user",
+        "at": detail.get("at") or row["ts"],
+        "note": detail.get("note") or "",
+        "losing_payload_hash": detail.get("losing_payload_hash"),
+    }
+
+
+def conflict_view(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    show_payload: bool = False,
+    include_sensitive: bool = False,
+) -> Dict[str, Any]:
+    """One conflict as the CLI ``--json`` and the API list both render it.
+
+    Both sides are visible so the user can choose, but only when that is safe:
+    a row above ``normal`` sensitivity reports ``"locked"`` for ``local`` and
+    ``remote`` until the caller passes ``include_sensitive``, and an erased row
+    never renders bytes at all (the erasure is the point of that row). The
+    ``payload`` key stays for the raw stored text, gated by the same rule, so
+    ``--show-payload`` cannot become a way around the gate.
+    """
+    table = str(row["entity_table"])
+    reason = row["reason"] or "rival_live"
+    resolved_at = row["resolved_at"]
+    resolution = _resolution_record(conn, row["id"])
+    if resolution is None and resolved_at:
+        # The erased row is created resolved and has no decision to record; the
+        # state is real, so the view says so instead of reporting null.
+        resolution = {
+            "mode": "dismissed",
+            "by": "system",
+            "at": resolved_at,
+            "note": (
+                "the entity was erased before this peer write arrived"
+                if reason == "erased"
+                else ""
+            ),
+            "losing_payload_hash": None,
+        }
+    sensitivity = conflict_sensitivity(conn, row)
+    view: Dict[str, Any] = {
+        "id": row["id"],
+        "entity_table": table,
+        "entity_id": row["entity_id"],
+        "op_id": row["op_id"],
+        "device_id": row["device_id"],
+        "base_version": int(row["base_version"]),
+        "local_version": int(row["local_version"]),
+        "remote_version": int(row["remote_version"]),
+        "reason": reason,
+        "sensitivity": sensitivity,
+        "created_at": row["created_at"],
+        "resolved_at": resolved_at,
+        "resolution": resolution,
+    }
+    if reason == "erased":
+        view["local"] = "withheld (entity erased)"
+        view["remote"] = "withheld (entity erased)"
+        view["payload"] = "withheld (entity erased)"
+        return view
+    if sensitivity != "normal" and not include_sensitive:
+        view["local"] = "locked"
+        view["remote"] = "locked"
+        view["payload"] = "locked"
+        return view
+    view["local"] = _local_row(conn, row) or "missing"
+    payload = _conflict_payload(row) or {}
+    changed = payload
+    if isinstance(payload.get("row"), dict):
+        # An entities op carries ``{"row": {...}, "aliases": [...]}``; report the
+        # row's fields as the changed fields and keep the aliases beside them.
+        changed = dict(payload["row"])
+        if payload.get("aliases"):
+            changed["aliases"] = payload["aliases"]
+    view["remote"] = {
+        "device_id": row["device_id"] or "",
+        "version": int(row["remote_version"]),
+        "changed": changed,
+    }
+    if show_payload:
+        view["payload"] = row["payload_json"]
+    return view
+
+
+def list_conflicts(
+    conn: sqlite3.Connection,
+    *,
+    include_resolved: bool = False,
+    include_sensitive: bool = False,
+    show_payload: bool = False,
+) -> List[Dict[str, Any]]:
+    rows = conflicts(conn, unresolved_only=not include_resolved)
+    return [
+        conflict_view(
+            conn,
+            row,
+            show_payload=show_payload,
+            include_sensitive=include_sensitive,
+        )
+        for row in rows
+    ]
+
+
+def get_conflict(
+    conn: sqlite3.Connection,
+    conflict_id: str,
+    *,
+    include_sensitive: bool = False,
+    show_payload: bool = False,
+) -> Dict[str, Any]:
+    row = _conflict(conn, conflict_id)
+    if row is None:
+        raise NotFoundError("sync conflict not found: {}".format(conflict_id))
+    return conflict_view(
+        conn,
+        row,
+        show_payload=show_payload,
+        include_sensitive=include_sensitive,
+    )
+
+
+def _record_current(
+    conn: sqlite3.Connection, table: str, entity_id: str, base_version: int
+) -> Dict[str, Any]:
+    """Re-record the current stored row as a new op on top of ``base_version``.
+
+    The whole row travels, not a delta: both resolutions are "this row's value
+    wins now", so the op must be able to recreate the row on a peer that never
+    saw it. Entities carry their aliases with them (``entity_payload``).
+    """
+    if table == "entities":
+        return record(
+            conn,
+            "entities",
+            entity_id,
+            "update",
+            entity_payload(conn, entity_id),
+            base_version=base_version,
+        )
+    op = record_row(conn, table, entity_id, "update", base_version=base_version)
+    if op is None:
+        raise SyncConflictGone(
+            "sync conflict entity {} {} has no live row to record".format(
+                table, entity_id
+            )
+        )
+    return op
+
+
+def resolve_conflict(
+    conn: sqlite3.Connection,
+    conflict_id: str,
+    mode: str,
+    *,
+    expected_local_version: Optional[int],
+    note: str = "",
+    include_sensitive: bool = False,
+    actor: str = "user",
+) -> Dict[str, Any]:
+    """Resolve one recorded divergence by picking a side, transactionally.
+
+    ``keep_local`` re-records the current local row at a new version, so the
+    decision propagates instead of leaving the peer on its own value. For a
+    *deleted* ``facts`` row it records a delete op rather than an update, so the
+    peer converges on the deletion too: an update cannot recreate a row a fresh
+    peer never had, and would leave that peer with a conflict it cannot close.
+    ``keep_remote`` merges the peer payload's *present* fields over the local
+    row (the applier's rule, not a whole-row replacement) and records the
+    result as a new local op, so both devices converge on the peer's bytes.
+
+    Refusals are typed and write nothing: ``409 stale`` when the entity moved
+    since the caller fetched it, ``409 gone`` when the row is truly absent, was
+    erased or was already resolved, ``409 tombstoned`` when ``keep_remote`` is
+    asked to overwrite a deleted local row, ``403 locked`` for a sensitive row
+    without the explicit opt-in, and ``400 validation`` for a bad mode, version
+    or note.
+
+    The losing side stays readable: ``sync_ops`` keeps the losing value,
+    ``sync_conflicts.resolved_at`` closes the row, and exactly one
+    ``sync.conflict.resolved`` audit row records mode, actor, note and the
+    losing payload hash.
+    """
+    if mode not in RESOLVE_MODES:
+        raise ValidationError(
+            "mode must be one of {}".format(", ".join(RESOLVE_MODES))
+        )
+    if (
+        expected_local_version is None
+        or isinstance(expected_local_version, bool)
+        or not isinstance(expected_local_version, int)
+        or expected_local_version < 0
+    ):
+        raise ValidationError(
+            "expected_local_version is required and must be a non-negative integer"
+        )
+    text_note = str(note or "")
+    if len(text_note) > MAX_RESOLUTION_NOTE:
+        raise ValidationError(
+            "note must be at most {} characters".format(MAX_RESOLUTION_NOTE)
+        )
+    with transaction(conn):
+        row = _conflict(conn, conflict_id)
+        if row is None:
+            raise NotFoundError("sync conflict not found: {}".format(conflict_id))
+        if row["reason"] == "erased" or row["resolved_at"]:
+            raise SyncConflictGone(
+                "sync conflict {} is gone: {}; it cannot be resolved".format(
+                    conflict_id,
+                    "the entity was erased"
+                    if row["reason"] == "erased"
+                    else "it was already resolved",
+                )
+            )
+        sensitivity = conflict_sensitivity(conn, row)
+        if sensitivity != "normal" and not include_sensitive:
+            raise SyncConflictLocked(
+                "sync conflict {} is locked: its payload is {} and needs the "
+                "explicit include_sensitive opt-in".format(conflict_id, sensitivity)
+            )
+        table = str(row["entity_table"])
+        entity_id = str(row["entity_id"])
+        if table not in SYNCABLE_TABLES:
+            raise SyncConflictGone(
+                "sync conflict {} names a table that is not syncable: {}".format(
+                    conflict_id, table
+                )
+            )
+        local_version = latest_version(conn, table, entity_id)
+        if int(expected_local_version) != local_version:
+            raise SyncConflictStale(
+                "sync conflict {} is stale: the entity is at version {}, not {}; "
+                "refresh the conflict and retry".format(
+                    conflict_id, local_version, int(expected_local_version)
+                )
+            )
+        if not _row_present(conn, table, entity_id):
+            raise SyncConflictGone(
+                "sync conflict {} is gone: the entity {} {} has no row at all "
+                "(erased or never applied)".format(conflict_id, table, entity_id)
+            )
+        # A soft-deleted ``facts`` row is *present* but not *live*. That is the
+        # delete-vs-edit class: the delete is the local decision, so keep_local
+        # may record the tombstone and close the row (the peer then converges on
+        # the deletion). keep_remote would merge live bytes back into a row the
+        # user deleted, so it is refused by its own code -- never ``gone``,
+        # which would send the caller looking for a row that is still there.
+        live_row = _row_exists(conn, table, entity_id)
+        if not live_row and mode == "keep_remote":
+            raise SyncConflictTombstoned(
+                "sync conflict {} is refused: the local {} {} is deleted, so "
+                "keep_remote would resurrect it; resolve with keep_local to "
+                "record the deletion, or restore the row first".format(
+                    conflict_id, table, entity_id
+                )
+            )
+        payload = _conflict_payload(row)
+        if payload is None:
+            raise SyncConflictGone(
+                "sync conflict {} is gone: its peer payload is unreadable".format(
+                    conflict_id
+                )
+            )
+        if mode == "keep_local":
+            losing_hash = row["payload_hash"]
+        else:
+            # The peer's bytes are merged in place, then logged as one local op;
+            # the superseded local value is the one reflected before the merge.
+            losing_hash = reflected_hash(conn, table, entity_id)
+            try:
+                _apply_row(conn, table, payload)
+            except (sqlite3.Error, ValueError) as exc:
+                raise ValidationError(
+                    "sync conflict {} payload could not be applied: {}".format(
+                        conflict_id, exc
+                    )
+                )
+        if not live_row and mode == "keep_local":
+            # The row is a tombstone locally, so the decision to propagate is
+            # the deletion itself. An ``update`` op would be a row a fresh peer
+            # cannot recreate: it refuses the pull ("a push was missed") or
+            # records a rival_live it can never resolve, because both modes on a
+            # row that was never there answer ``gone`` -- B1 again, one device
+            # further out. A delete op is what the local delete sends too: a
+            # peer applies a tombstone against a missing row.
+            op = record_tombstone(conn, table, entity_id, base_version=local_version)
+        else:
+            op = _record_current(conn, table, entity_id, local_version)
+        stamp = utc_now()
+        closed = conn.execute(
+            "UPDATE sync_conflicts SET resolved_at = ? "
+            "WHERE id = ? AND resolved_at IS NULL",
+            (stamp, row["id"]),
+        )
+        if closed.rowcount != 1:
+            # A concurrent resolver closed it after our read: roll the decision
+            # back instead of recording a second resolution for one row.
+            raise SyncConflictGone(
+                "sync conflict {} is gone: another resolver closed it".format(
+                    conflict_id
+                )
+            )
+        obs.audit(
+            conn,
+            RESOLUTION_ACTION,
+            actor=actor,
+            target=row["id"],
+            detail={
+                "conflict_id": row["id"],
+                "entity_table": table,
+                "entity_id": entity_id,
+                "mode": mode,
+                "at": stamp,
+                "by": actor,
+                "note": text_note,
+                "local_version": local_version,
+                "new_version": int(op["version"]),
+                "losing_payload_hash": losing_hash,
+            },
+            commit=False,
+        )
+    return get_conflict(
+        conn, conflict_id, include_sensitive=include_sensitive
+    )
+
 
 
 PUSH_SLOT_KEY = "sync_push_slot"

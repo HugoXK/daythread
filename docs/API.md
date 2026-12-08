@@ -46,11 +46,15 @@ written.
 | GET | `/v1/conflicts` | clusters, diffs, advisory suggestions (`include_sensitive`, `include_resolved`, `subject`, `predicate`) |
 | GET | `/v1/conflicts/{id}` | one cluster (`include_sensitive`) |
 | POST | `/v1/conflicts/{id}/resolve` | confirmed `mode` (`keep` + `fact_id`, `merge` + `value`, or `time_range`), optional `reason`; `time_range` takes no boundaries from the caller (see below) |
+| GET | `/v1/sync/conflicts` | recorded sync divergence rows with both sides (`include_resolved`, `include_sensitive`); a `pii`/`health`/`secret` row lists `local`/`remote` as `locked` |
+| GET | `/v1/sync/conflicts/{id}` | one recorded divergence row (`include_sensitive`) |
+| POST | `/v1/sync/conflicts/{id}/resolve` | `{"mode":"keep_local"\|"keep_remote","expected_local_version":N,"note":"<=500 chars","include_sensitive":false}`; `409 sync_conflict_stale` / `409 sync_conflict_gone` / `403 sync_conflict_locked` (see [SYNC.md](SYNC.md#resolving-a-recorded-divergence)) |
 | GET/POST | `/v1/runs` | list/propose (`taint`, `force_approval`, `Idempotency-Key`); `stale=1` lists runs with an expired lease |
 | GET | `/v1/runs/{id}` | run + steps, including `lease_owner`, `lease_until`, `fencing_token`, `recovered`; a compensated run also carries `compensation` (`complete` and the `skipped` steps the rollback could not undo, `#381`) |
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |
 | GET | `/v1/runs/{id}/receipt` | JSON receipt (CLI `--json` source) + `verified` boolean |
-| POST | `/v1/runs/{id}/approve\|reject\|undo\|resume\|cancel` | run actions |
+| POST | `/v1/runs/{id}/approve` | approve a pending run; optional body `{"scope": "once"\|"session"\|"standing", "expires_in": "30m", "session": "<id>", "note": "...", "standing": {...}}` — `once` (default) authorises one completed run, `session` is refused from any other session, `standing` also writes a consent grant in the same transaction; the decision expires 24h after it is made (72h read-only, 1h destructive) unless `expires_in` says otherwise |
+| POST | `/v1/runs/{id}/reject\|undo\|resume\|cancel` | run actions |
 | POST | `/v1/runs/{id}/compensate` | compensate a failed run's succeeded steps in reverse order; `{"allow_external": true}` approves an external compensation, `{"allow_recipe": true}` approves a local recipe the gate refused (recorded as `compensation.approved`) |
 | POST | `/v1/runs/{id}/recover` | take over a run whose lease expired; returns `{recovered, run}` |
 | GET | `/v1/candidates?status=new` | proactive candidates |

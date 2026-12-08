@@ -283,5 +283,32 @@ class ConnectorSyncDocsTest(unittest.TestCase):
         self.assertIn("clears the whole stored sync state", self._connector_section())
 
 
+class SyncConflictResolutionDocsTest(unittest.TestCase):
+    """#82: the resolution surface is documented where it is used."""
+
+    def _cli_sync_section(self):
+        text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+        return text.split("## Sync, relay, backup", 1)[1].split("\n## ", 1)[0]
+
+    def test_the_cli_reference_names_the_resolve_command(self):
+        section = self._cli_sync_section()
+        for token in (
+            "sync conflicts resolve",
+            "--expected-local-version",
+            "--include-sensitive",
+            "sync_conflict_stale",
+            "withheld (entity erased)",
+        ):
+            self.assertIn(token, section)
+
+    def test_the_sync_contract_separates_the_two_conflict_planes(self):
+        text = (ROOT / "docs" / "SYNC.md").read_text(encoding="utf-8")
+        section = text.split("## Resolving a recorded divergence", 1)[1]
+        section = " ".join(section.split("\n## ", 1)[0].split())
+        self.assertIn("resolving either does not close the other", section)
+        self.assertIn("no new core table", section)
+        self.assertIn("losing_payload_hash", section)
+
+
 if __name__ == "__main__":
     unittest.main()

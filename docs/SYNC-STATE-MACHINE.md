@@ -170,13 +170,16 @@ never reached, because the facts row is gone (`:101`) and the purge selects from
   storing one would defeat the erase as effectively as storing the bytes. The
   versions and the random op id are the only per-event facts kept.
 - **C4.** Default `dt sync conflicts` output — **both** the human text and
-  `--json` — carries no `payload_json` bytes for **any** row, live rival or
-  erased; bytes are available only with an explicit `--show-payload`, and never
-  for `reason = 'erased'`, which renders as `payload: withheld (entity erased)`.
-  `dt sync resolve` accepts a no-bytes row (there is nothing to merge; the only
-  resolution is `dismissed`). The acceptance test runs the CLI against a database
-  holding the erased value and asserts the value appears in no stdout of either
-  mode.
+  `--json` — renders the live local row and the fields the peer's op carries for
+  a `sensitivity = 'normal'` row (the surface `#82` added: a resolution needs both
+  sides). A `pii`, `health` or `secret` row renders `local`/`remote` as `locked`
+  in every mode and prints no value until `--include-sensitive`: the sensitivity
+  gate, not the mere absence of bytes, is what protects content now.
+  `--show-payload` adds the raw recorded peer payload under the same gate. No
+  mode ever prints bytes for `reason = 'erased'`, which renders as
+  `withheld (entity erased)`. The acceptance test runs the CLI against a database
+  holding an erased value and a secret value and asserts neither appears in any
+  stdout without the matching unlock.
 - **C5.** The marker is the proof of erasure; the row itself is the audit that
   an erasure collided with a peer write. The row must never become a way to
   reconstruct the value: no `resolution_json` copy, no merged value, no
@@ -482,7 +485,7 @@ tip already satisfies it:
 | `test_second_replay_counts_the_skip_once` | replay 1 `erased 1`; replay 2 without `forget_peer` `skipped 1`; erased rows 1, no second row | red (conflicts appear instead) |
 | `test_typed_conflict_for_a_live_rival_still_carries_no_reason_change` | `reason == 'rival_live'`, payload present | red (no columns yet) |
 | `test_v25_creates_every_declared_object_and_writes` | fresh DB → `init_db`; `sync_reflected`, `sync_erased`, `sync_conflicts.reason` present with the declared columns; one `record_row` lands; reopen → `migrations.verify` clean | red (`sync_erased` and `reason` absent) |
-| `test_conflicts_cli_never_prints_payload_bytes` | text and `--json` stdout for the whole database contain no erased value; `--show-payload` prints bytes for a live rival and never for `reason = 'erased'` | red (`--json` prints `payload_json`) |
+| `test_conflicts_cli_never_prints_payload_bytes` (renamed by `#82` to `test_conflicts_cli_withholds_only_erased_and_locked_bytes`, see C4) | text and `--json` stdout for the whole database contain no erased value; `--show-payload` prints bytes for a live rival and never for `reason = 'erased'` | red (`--json` prints `payload_json`) |
 | `test_second_pull_full_is_idempotent_after_erase` | both pulls `erased == ops`, conflicts 0, scan `[]` | red |
 | `test_delete_of_a_row_with_no_logged_op_reaches_the_peer` (D1) | one `delete` op, peer `deleted_at` set, `conflicts 0`; red on the `tools.py:865` mutant | green |
 | `test_hard_erase_of_a_row_with_no_logged_op_reaches_the_peer` (D2) | one delete op, peer tombstone; green on the mutant too (the privacy path logs independently) | green |
@@ -560,18 +563,22 @@ implementation cannot pass while leaving one out:
 | --- | --- | --- |
 | 1. no payload for an entity with no live row, or the scrubbed version's reflected evidence is kept so a replay is a stale skip | C2, C3a, §1.3 | `test_pre_erase_bundle_replay_after_forget_peer_is_an_erased_skip` |
 | 2. unresolved conflicts deduplicated per `(entity_table, entity_id)`, closing one-row-per-write growth | C2, §3.3, §4: **exactly one `reason = 'erased'` row per `(entity_table, entity_id)`, created `dismissed`**, so it is never an unresolved conflict; later arrivals increment `counts["erased"]` and write no row; `status()` and the default `conflicts()` listing exclude it | `test_two_later_peer_writes_after_erase_report_two_skips` |
-| 3. `dt sync conflicts` carries no payload | C4: no bytes for **any** row by default, `--show-payload` opt-in, never for `erased` | `test_conflicts_cli_never_prints_payload_bytes` |
+| 3. `dt sync conflicts` carries no payload | C4: no bytes for a `pii`/`health`/`secret` row or for `reason = 'erased'` in any mode; `--include-sensitive` is the only unlock and `--show-payload` sits under the same gate (`#82` renders both sides for a `normal` row, by design) | `test_conflicts_cli_withholds_only_erased_and_locked_bytes` |
 | 4. four-step regression | 4a and 4b below, both in this PR | `test_hard_erase_leaves_the_value_nowhere_in_the_database` |
 
 Condition 2 cannot be met by op-id dedup: `_conflict_exists`
 (`daythread/syncops.py:622-627`) keys on `op_id`, and every later peer edit is a
 fresh op, so rows grow without bound. The key has to be the entity.
 
-Condition 3 is measured at the tip: `dt sync conflicts --json` prints the whole
-row (`daythread/cli.py:3154-3157` over `SELECT *`, `daythread/syncops.py:917-924`),
-so `payload_json` is emitted verbatim; two rows carried 2,019 bytes in Security's
-probe. The JSON surface, not the human line, is the leak, so the test scans the
-CLI's stdout against the whole database, not the database itself.
+Condition 3 was measured at the S02 tip: `dt sync conflicts --json` printed the
+whole row (`daythread/cli.py:3154-3157` over `SELECT *`, `daythread/syncops.py:917-924`),
+so `payload_json` was emitted verbatim; two rows carried 2,019 bytes in
+Security's probe. The JSON surface, not the human line, is the leak, so the test
+scans the CLI's stdout against the whole database, not the database itself.
+`#82` deliberately restores the live row's value for a `normal` row (both sides
+must be visible to pick one), so what stays pinned is narrower and is C4's
+current wording: nothing for a `pii`/`health`/`secret` row without
+`--include-sensitive`, and nothing for an erased row in any mode.
 
 Condition 4 splits because the two halves are not the same defect, and **both are
 in scope for the single fix**:
