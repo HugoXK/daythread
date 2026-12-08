@@ -1477,8 +1477,8 @@ docker run --rm --read-only --tmpfs /tmp \
   -v daythread-data:/data daythread:latest doctor
 ```
 
-The CI `docker-sandbox` job asserts `id -u` is non-zero and writes a probe to
-`/data` in both the default and `--read-only` forms. No Docker socket is
+The CI `docker-sandbox` job asserts the runtime uid is exactly `10001` and
+writes a probe to `/data` in both the default and `--read-only` forms. No Docker socket is
 mounted; publish a server on loopback (`-p 127.0.0.1:8765:8765`) unless a
 reverse proxy adds TLS and authentication.
 

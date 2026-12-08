@@ -89,7 +89,8 @@ jobs:
         run: docker run --rm --entrypoint "" daythread:latest python3 --version
       - name: Container is unprivileged and writes only to /data
         run: |
-          test "$(docker run --rm --entrypoint "" daythread:latest id -u)" != "0"
+          uid="$(docker run --rm --entrypoint "" daythread:latest id -u)"
+          test "$uid" = "10001"
           docker run --rm --entrypoint "" daythread:latest \
             sh -c 'test "$(id -u)" != 0 && touch /data/probe && ls /data/probe'
           # A read-only root with a /data volume: the volume is populated from

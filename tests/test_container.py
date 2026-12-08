@@ -21,7 +21,8 @@ class DockerfileTest(unittest.TestCase):
 
     def test_ci_asserts_the_uid_and_a_write(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn('id -u)" != "0"', ci)
+        self.assertIn('uid="$(docker run', ci)
+        self.assertIn('test "$uid" = "10001"', ci)
         self.assertIn("touch /data/probe", ci)
         self.assertIn("--read-only", ci)
 
