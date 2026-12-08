@@ -277,6 +277,12 @@ dt config set connector.local.rss.path "/absolute/path/feed.xml"
 dt connector connect local.rss
 dt connector sync local.rss
 
+# Local Git history (no OAuth, read-only, no push).
+dt config set connector.local.git.path "/absolute/path/repo"
+dt connector connect local.git
+dt connector sync local.git
+dt connector call local.git list_commits
+
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"
 dt config set oauth.feishu.client_secret_ref "env:FEISHU_APP_SECRET"

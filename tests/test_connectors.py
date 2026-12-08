@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -175,6 +177,29 @@ class ConnectorTest(unittest.TestCase):
     def test_unknown(self):
         with self.assertRaises(KeyError):
             connectors.connect(self.conn, "nope")
+
+    def _git_repo(self, name, commits):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is not installed")
+        root = Path(self.tmp.name) / name
+        root.mkdir()
+
+        def run(*args, env=None):
+            return subprocess.run(
+                [git, "-C", str(root), *args],
+                check=True, capture_output=True, text=True, env=env,
+            )
+
+        run("init", "-q")
+        run("config", "user.name", "Test")
+        run("config", "user.email", "test@example.com")
+        for index, (subject, stamp) in enumerate(commits):
+            (root / "file{}.txt".format(index)).write_text(str(index), encoding="utf-8")
+            run("add", ".")
+            env = dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+            run("commit", "-q", "-m", subject, env=env)
+        return root
 
     def _write_feed(self, name, text):
         path = Path(self.tmp.name) / name
@@ -380,6 +405,85 @@ class ConnectorTest(unittest.TestCase):
         connectors.sync(self.conn, "local.rss")
         result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
         self.assertEqual(result["result"]["count"], 1)
+
+    def test_local_git_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.git")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_commits"})
+
+    def test_local_git_maps_commits_newest_first(self):
+        root = self._git_repo(
+            "repo",
+            [
+                ("First commit", "2026-12-06T09:00:00+00:00"),
+                ("Second commit", "2026-12-07T09:00:00+00:00"),
+            ],
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_git(now, state={"path": str(root)})
+        self.assertEqual([item["payload"]["title"] for item in items],
+                         ["Second commit", "First commit"])
+        first = items[0]["payload"]
+        self.assertEqual(len(first["sha"]), 40)
+        self.assertEqual(first["short"], first["sha"][:7])
+        self.assertEqual(first["author"], "Test")
+        self.assertEqual(first["ts"], "2026-12-07T09:00:00+00:00")
+        self.assertEqual(items[0]["external_id"], first["sha"])
+
+    def test_local_git_connect_seeds_the_path_and_lists_commits(self):
+        root = self._git_repo(
+            "repo", [("Only commit", "2026-12-07T09:00:00+00:00")]
+        )
+        set_setting(self.conn, "connector.local.git.path", str(root))
+        connectors.connect(self.conn, "local.git")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.git")["path"], str(root)
+        )
+        first = connectors.sync(self.conn, "local.git")
+        second = connectors.sync(self.conn, "local.git")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.git", "list_commits", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_git_connect_refuses_a_non_repo_and_a_symlink(self):
+        regular = self._write_feed("not-a-repo", "hello")
+        set_setting(self.conn, "connector.local.git.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.git")
+        self.assertIn("not a directory", str(caught.exception))
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        set_setting(self.conn, "connector.local.git.path", str(empty))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.git")
+        self.assertIn("no .git", str(caught.exception))
+        root = self._git_repo("repo", [("c", "2026-12-07T09:00:00+00:00")])
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.git.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.git")
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_local_git_refuses_a_broken_gitfile_as_a_typed_error(self):
+        root = Path(self.tmp.name) / "broken"
+        root.mkdir()
+        (root / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with self.assertRaises(ProviderError):
+            connectors._sync_local_git(now, state={"path": str(root)})
+
+    def test_local_git_reports_a_missing_binary(self):
+        root = self._git_repo("repo", [("c", "2026-12-07T09:00:00+00:00")])
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with mock.patch.object(connectors.shutil, "which", return_value=None):
+            with self.assertRaises(ProviderError) as caught:
+                connectors._sync_local_git(now, state={"path": str(root)})
+        self.assertIn("not installed", str(caught.exception))
 
     def test_github_manifest_is_read_only(self):
         spec = connectors.get_connector("github.notifications")

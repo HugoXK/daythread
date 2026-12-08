@@ -2675,17 +2675,27 @@ def _connector_card(
     elif auth == "mock":
         action = _connector_form(connector_id, csrf, "connect", "Connect demo")
     elif auth == "local":
+        folder = connector_id == "local.git"
         action = (
             '<div class="cli">'
             '<code id="setup-{id}">dt config set connector.{id}.path '
             "&lt;absolute-path&gt;</code>"
             '<button class="mini" type="button" data-copy="setup-{id}">Copy</button>'
             "</div>"
-            + _connector_form(connector_id, csrf, "connect", "Connect local file")
-            + '<p class="authorize-hint">Point at one RSS 2.0 or Atom file. '
-            "Daythread reads it in place, opens no socket, and stores entries "
-            "only after you connect.</p>"
-        ).format(id=esc(connector_id))
+            + _connector_form(
+                connector_id, csrf, "connect",
+                "Connect local folder" if folder else "Connect local file",
+            )
+            + '<p class="authorize-hint">{hint} Daythread reads it in place, '
+            "opens no socket, and stores items only after you connect.</p>"
+        ).format(
+            id=esc(connector_id),
+            hint=(
+                "Point at one local Git repository working tree."
+                if folder
+                else "Point at one RSS 2.0 or Atom file."
+            ),
+        )
     elif _oauth_ready(conn, oauth_provider):
         action = (
             _connector_form(connector_id, csrf, "authorize", "Authorize in browser")

@@ -1155,6 +1155,24 @@ mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
 same schema. See `docs/CONNECTOR-SDK.md`.
 
+### Local Git history (no OAuth)
+
+`local.git` reads the last 100 commits of one local working tree with a fixed
+`git log` argv. It runs in a sanitized environment (`GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=/dev/null`, no pager, no prompts, no optional locks), with a
+ten-second timeout; it never pushes, fetches, or runs a hook.
+
+```bash
+dt config set connector.local.git.path "/absolute/path/repo"
+dt connector connect local.git
+dt connector sync local.git
+dt connector call local.git list_commits
+```
+
+`connect` requires a real directory with a `.git` directory or gitfile; a
+symlinked root or symlinked `.git` is refused. Each item carries the full sha,
+short sha, author, subject, and the author date in UTC.
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by
