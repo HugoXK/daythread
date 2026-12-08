@@ -9,8 +9,8 @@ RUN pip install --no-cache-dir -e ".[crypto]"
 ENV DAYTHREAD_HOME=/data
 RUN groupadd --gid 10001 daythread \
     && useradd --uid 10001 --gid 10001 --home-dir /data --no-create-home daythread \
-    && mkdir -p /data \
-    && chown 10001:10001 /data \
+    && mkdir -p /data /data/relay \
+    && chown 10001:10001 /data /data/relay \
     && chmod 700 /data
 
 USER 10001:10001
