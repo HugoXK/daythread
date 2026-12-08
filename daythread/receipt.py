@@ -34,11 +34,13 @@ any receipt left the repository, so no released consumer sees a change.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
 import shlex
 import sqlite3
 from typing import Any, Dict, List, Optional
 
+from . import approvals
 from .db import canonical, json_load
 from .ledger import get_steps
 from .obs import redact
@@ -412,3 +414,96 @@ def verify_against_ledger(conn: sqlite3.Connection, run_id: str) -> Dict[str, An
         if match and first_broken_seq is None:
             first_broken_seq = int(match.group(1))
     return {"ok": ok, "errors": list(errors), "first_broken_seq": first_broken_seq}
+
+
+#: Bumped when the *meaning* of an approval-receipt field changes.  The run
+#: receipt's own ``VERSION`` is untouched: an approval receipt is a separate
+#: document, not a new field in the run receipt.
+APPROVAL_RECEIPT_VERSION = 1
+_APPROVAL_MAC_CONTEXT = b"daythread/approval-receipt/v1:"
+
+
+def approval_receipt_key(master_key: bytes) -> bytes:
+    """The HMAC key an approval receipt is signed with.
+
+    Derived from the device's master key (the same key that protects the local
+    secret store), so a receipt verifies only on a device that holds that key
+    and a copied receipt cannot be re-signed without it.
+    """
+    return hashlib.sha256(_APPROVAL_MAC_CONTEXT + bytes(master_key)).digest()
+
+
+def _key_id(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:16]
+
+
+def approval_receipt_mac(payload: Dict[str, Any], key: bytes) -> str:
+    """The hex HMAC-SHA256 over the canonical approval payload."""
+    return hmac.new(
+        key, canonical(payload).encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def _approval_body(payload: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "approval": payload.get("approval"),
+        "ledger_checkpoint": payload.get("ledger_checkpoint"),
+    }
+
+
+def build_approval_receipt(
+    conn: sqlite3.Connection, run_id: str, key: bytes
+) -> Dict[str, Any]:
+    """A self-contained proof of one run's decision that verifies offline.
+
+    ``approval`` is the canonical record (#359 fields), ``ledger_checkpoint``
+    pins the chain head the decision was exported at, and ``mac`` signs both
+    with the device key.  No network, no database: `dt receipt --verify
+    --input` recomputes the MAC from the file alone.
+    """
+    binding = approvals.latest(conn, run_id)
+    if binding is None:
+        raise KeyError("run {} has no approval record".format(run_id))
+    steps = get_steps(conn, run_id)
+    body = {
+        "approval": approvals.receipt_payload(binding),
+        "ledger_checkpoint": steps[-1]["hash"] if steps else None,
+    }
+    return {
+        "kind": "approval-receipt",
+        "version": APPROVAL_RECEIPT_VERSION,
+        "approval": body["approval"],
+        "ledger_checkpoint": body["ledger_checkpoint"],
+        "mac": {
+            "alg": "hmac-sha256",
+            "key_id": _key_id(key),
+            "value": approval_receipt_mac(body, key),
+        },
+    }
+
+
+def verify_approval_receipt(data: Dict[str, Any], key: bytes) -> Dict[str, Any]:
+    """Recompute an approval receipt's MAC; any edited byte shows up here."""
+    errors: List[str] = []
+    if data.get("kind") != "approval-receipt":
+        errors.append("not an approval receipt: kind is not 'approval-receipt'")
+    if data.get("version") != APPROVAL_RECEIPT_VERSION:
+        errors.append(
+            "unsupported approval-receipt version {!r}".format(data.get("version"))
+        )
+    mac = data.get("mac")
+    if not isinstance(mac, dict):
+        errors.append("receipt has no mac block")
+    else:
+        if mac.get("alg") != "hmac-sha256":
+            errors.append("unsupported mac algorithm {!r}".format(mac.get("alg")))
+        if mac.get("key_id") != _key_id(key):
+            errors.append(
+                "receipt was signed by a different device key (key_id {!r})".format(
+                    mac.get("key_id")
+                )
+            )
+        expected = approval_receipt_mac(_approval_body(data), key)
+        if not hmac.compare_digest(str(mac.get("value") or ""), expected):
+            errors.append("mac mismatch: the approval receipt was edited")
+    return {"ok": not errors, "errors": errors}

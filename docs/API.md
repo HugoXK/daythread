@@ -53,7 +53,8 @@ written.
 | GET | `/v1/runs/{id}` | run + steps, including `lease_owner`, `lease_until`, `fencing_token`, `recovered`; a compensated run also carries `compensation` (`complete` and the `skipped` steps the rollback could not undo, `#381`) |
 | GET | `/v1/runs/{id}/ledger` | hash-chained steps |
 | GET | `/v1/runs/{id}/receipt` | JSON receipt (CLI `--json` source) + `verified` boolean |
-| POST | `/v1/runs/{id}/approve\|reject\|undo\|resume\|cancel` | run actions |
+| POST | `/v1/runs/{id}/approve` | approve a pending run; optional body `{"scope": "once"\|"session"\|"standing", "expires_in": "30m", "session": "<id>", "note": "...", "standing": {...}}` — `once` (default) authorises one completed run, `session` is refused from any other session, `standing` also writes a consent grant in the same transaction; the decision expires 24h after it is made (72h read-only, 1h destructive) unless `expires_in` says otherwise |
+| POST | `/v1/runs/{id}/reject\|undo\|resume\|cancel` | run actions |
 | POST | `/v1/runs/{id}/compensate` | compensate a failed run's succeeded steps in reverse order; `{"allow_external": true}` approves an external compensation, `{"allow_recipe": true}` approves a local recipe the gate refused (recorded as `compensation.approved`) |
 | POST | `/v1/runs/{id}/recover` | take over a run whose lease expired; returns `{recovered, run}` |
 | GET | `/v1/candidates?status=new` | proactive candidates |

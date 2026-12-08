@@ -3,10 +3,29 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from daythread import runtime
+from daythread import approvals, runtime
 from daythread.db import connect, init_db, set_setting
 from daythread.ledger import verify_run
 from daythread.tools import TOOLS, ToolResult, ToolSpec
+
+
+def _force_approved(conn, run_id):
+    """Put a run in ``approved`` with a recorded decision, without ``approve()``.
+
+    These tests bypass the CLI to control the lease and the clock; the
+    fail-closed check in ``execute_run`` (#443) still requires a decided
+    binding, so a forced run records one too.
+    """
+    binding = approvals.latest(conn, run_id)
+    approvals.mark_approved(
+        conn, binding["id"], "test", expires_at="2099-01-01T00:00:00+00:00"
+    )
+    conn.execute(
+        "UPDATE runs SET state = 'approved', lease_owner = NULL,"
+        " lease_until = NULL WHERE id = ?",
+        (run_id,),
+    )
+    conn.commit()
 
 
 class RuntimeV2Test(unittest.TestCase):
@@ -308,12 +327,7 @@ class RuntimeV2Test(unittest.TestCase):
             force_approval=True,
         )
         self.assertEqual(run["state"], "pending_approval")
-        self.conn.execute(
-            "UPDATE runs SET state = 'approved', lease_owner = NULL, "
-            "lease_until = NULL WHERE id = ?",
-            (run["id"],),
-        )
-        self.conn.commit()
+        _force_approved(self.conn, run["id"])
 
         def lose_lease(conn, run_id, owner, token=None):
             conn.execute(
@@ -374,12 +388,7 @@ class LeaseLostChargeTest(unittest.TestCase):
         run = runtime.propose_plan(
             self.conn, self.home, list(steps), force_approval=True
         )
-        self.conn.execute(
-            "UPDATE runs SET state = 'approved', lease_owner = NULL, "
-            "lease_until = NULL WHERE id = ?",
-            (run["id"],),
-        )
-        self.conn.commit()
+        _force_approved(self.conn, run["id"])
         return runtime.get_run(self.conn, run["id"])
 
     def _lose_lease(self, conn, run_id, owner, token=None):
@@ -542,12 +551,7 @@ class SerialLaunchCapTest(unittest.TestCase):
             [{"id": "s1", "tool": "test.boom", "args": {}, "max_attempts": 1}],
             force_approval=True,
         )
-        self.conn.execute(
-            "UPDATE runs SET state = 'approved', lease_owner = NULL, "
-            "lease_until = NULL WHERE id = ?",
-            (run["id"],),
-        )
-        self.conn.commit()
+        _force_approved(self.conn, run["id"])
         return run["id"]
 
     def test_a_serial_resume_over_a_failed_step_stops_at_max_steps(self):

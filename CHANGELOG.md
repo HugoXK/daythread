@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- A decision now expires and has a scope (#359): `dt approve --scope
+  once|session|standing` records how often the approval may be used. `once`
+  (the default) authorises one completed run and is marked `consumed_at` when
+  it completes, so a replay is refused `409 approval_scope`; `session` is bound
+  to `--session ID` and refused from any other session; `standing` writes the
+  consent row in the same transaction as the decision. The deadline starts at
+  the decision — 24h by default, 72h for read-only steps, 1h for destructive
+  ones, `--expires-in` overriding it — and an expired decision is marked
+  `expired` and returns the run to `pending_approval` instead of executing.
+  `dt receipt <id> --approval-receipt` writes an HMAC-SHA256 approval receipt
+  (device-key derived) over the canonical approval plus the ledger checkpoint,
+  and `dt receipt --input FILE --verify` checks it offline; any edited byte and
+  any other device key fail the check. Migration 38 adds the nullable
+  `session_id`, `consumed_at`, and `note` columns to `approvals` and starts
+  filling the `scope` column that v30 created; rows written before it read as
+  `once` with no deadline, exactly as they behaved then.
 - A recorded sync divergence is now resolvable (#82): `dt sync conflicts` shows
   both sides (a `pii`/`health`/`secret` row lists `locked` until
   `--include-sensitive`, and an `erased` row never renders bytes), and
@@ -9,8 +25,10 @@
   --expected-local-version N [--note TEXT]` records the choice as one
   `sync.conflict.resolved` audit row, closes the row, and re-records the winner
   as a new op so both devices converge. `409 sync_conflict_stale` refuses a
-  decision made against a version that moved, `403 sync_conflict_locked` and
-  `409 sync_conflict_gone` cover the sensitive and erased rows, and the losing
+  decision made against a version that moved, `403 sync_conflict_locked`,
+  `409 sync_conflict_gone` and `409 sync_conflict_tombstoned` cover the
+  sensitive, erased and soft-deleted rows (a soft-deleted local row closes on
+  `keep_local`, which records the tombstone as a delete op), and the losing
   bytes stay identifiable by `losing_payload_hash`. New routes
   `GET /v1/sync/conflicts[?include_resolved=1&include_sensitive=1]`,
   `GET /v1/sync/conflicts/{id}` and `POST /v1/sync/conflicts/{id}/resolve`;

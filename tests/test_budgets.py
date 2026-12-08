@@ -10,10 +10,29 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import budgets, models, runtime
+from daythread import approvals, budgets, models, runtime
 from daythread.db import connect, get_setting, init_db, set_setting, utc_now
 from daythread.errors import BudgetExceededError
 from daythread.tools import TOOLS, ToolResult, ToolSpec
+
+
+def _force_approved(conn, run_id):
+    """Put a run in ``approved`` with a recorded decision, without ``approve()``.
+
+    This test bypasses the CLI to lose the lease mid-run; the fail-closed check
+    in ``execute_run`` (#443) still requires a decided binding, so the forced
+    run records one too.
+    """
+    binding = approvals.latest(conn, run_id)
+    approvals.mark_approved(
+        conn, binding["id"], "test", expires_at="2099-01-01T00:00:00+00:00"
+    )
+    conn.execute(
+        "UPDATE runs SET state = 'approved', lease_owner = NULL,"
+        " lease_until = NULL WHERE id = ?",
+        (run_id,),
+    )
+    conn.commit()
 
 
 def run_cli(argv):
@@ -742,12 +761,7 @@ class LeaseChurnBudgetTest(unittest.TestCase):
             ],
             force_approval=True,
         )
-        self.conn.execute(
-            "UPDATE runs SET state = 'approved', lease_owner = NULL, "
-            "lease_until = NULL WHERE id = ?",
-            (run["id"],),
-        )
-        self.conn.commit()
+        _force_approved(self.conn, run["id"])
 
         def lose(conn, run_id, owner, token=None):
             conn.execute(

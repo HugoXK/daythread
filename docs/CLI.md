@@ -500,9 +500,12 @@ dt runs [--stale] | show <id> | ledger <id> --verify
 dt run show <id>              # lease owner, expiry and fencing token
 dt run recover [<id>] [--dry-run]
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
+dt receipt <id> --approval-receipt [--out PATH]  # HMAC-signed decision, JSON
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
-dt approve <id> | reject <id> | undo <id> | compensate <id> [--allow-external] [--allow-recipe]
-dt resume <id> | cancel <id>
+dt approve <id> [--scope once|session|standing] [--expires-in 30m|12h|7d]
+              [--session ID] [--note TEXT] [--standing JSON]
+dt reject <id> | undo <id> | compensate <id> [--allow-external] [--allow-recipe]
+dt resume <id> [--session ID] | cancel <id>
 dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
 ```
 
@@ -520,6 +523,19 @@ on its own terms. A pre-v30 `approval` ledger step is backfilled as a
 `legacy=1` row with the plan text the run carried at migration time; the ledger
 itself is never rewritten. See
 [ERRORS.md](ERRORS.md#approval_stale).
+
+A decision is not permanent and not unlimited (#359). `--scope` says how often
+it may be used: `once` (the default) authorises one completed run and is marked
+`consumed_at` when that run completes — a replay with the same record is refused
+`409 approval_scope`; `session` is bound to `--session ID` and refused from any
+other session (or from none); `standing` also writes a `consents` row in the
+same transaction as the decision, so either both exist or neither does. The
+deadline starts at the decision, not at the request: 24h by default, 72h for
+read-only steps, 1h for destructive ones, and `--expires-in` overrides it with
+`30m`/`12h`/`7d`-style durations. An expired decision is marked `expired` and
+the run returns to `pending_approval` — it never executes. A row written before
+v38 has no scope and no deadline, so it reads as `once` and never expires,
+exactly as it behaved then.
 
 Every read surface prints a redacted preview: `dt show`/`dt run show`, the
 approvals page, `GET /v1/runs[/{id}]` and the MCP `daythread.approvals` /
@@ -613,7 +629,19 @@ broken step (`first broken step: <seq>`) when the break is a link. A tampered
 `payload_digest` with a recomputed digest is indistinguishable from a genuine
 one at this layer: the exported file carries no payload and no signature.
 
-Authenticity requires reconciliation against the live ledger:
+A decision has its own keyed receipt. `dt receipt <id> --approval-receipt`
+emits a JSON document (`kind: approval-receipt`, the canonical approval, the
+ledger checkpoint it was exported at, and an `hmac-sha256` `mac` over both,
+keyed by a key derived from the device master key). `dt receipt --input FILE
+--verify` detects that document by its `kind` and recomputes the MAC from the
+file alone: no network, no database. Any edited byte — a changed approver, a
+re-signed diff hash, a different checkpoint — exits non-zero with
+`verified: false`, and a receipt exported from another device key is refused
+by `key_id`. Unlike the run receipt's unkeyed `digest`, this MAC cannot be
+recomputed without the key; it proves the decision was not edited after this
+device signed it, not that the device is trustworthy.
+
+Authenticity of the *run* receipt requires reconciliation against the live ledger:
 `dt ledger <run-id> --verify` recomputes the append-only chain from `run_steps`
 and reports `OK` or `TAMPERED`. With a run id, `dt receipt <id> --verify` runs
 that same reconciliation in addition to the self-check, so a payload or hash
