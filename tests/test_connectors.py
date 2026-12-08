@@ -644,6 +644,140 @@ class ConnectorTest(unittest.TestCase):
         )
         self.assertEqual(listed["result"]["count"], 0)
 
+    def test_local_weather_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.weather")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_forecast"})
+
+    def test_local_weather_maps_a_cache_and_skips_a_bad_day(self):
+        document = {
+            "location": "Hangzhou",
+            "forecast": [
+                {"date": "2026-12-09", "high_c": 10, "low_c": 3, "condition": "Rain"},
+                {"date": "not-a-date", "high_c": 1, "low_c": 0},
+                {"date": "2026-12-08", "high_c": 12.5, "low_c": 4, "precip_mm": 0.2},
+                {"date": "2026-12-10", "low_c": 1},
+            ],
+        }
+        path = self._write_feed("forecast.json", json.dumps(document))
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_weather(now, state={"path": str(path)})
+        self.assertEqual(
+            [item["payload"]["date"] for item in items],
+            ["2026-12-08", "2026-12-09"],
+        )
+        first = items[0]["payload"]
+        self.assertEqual(first["location"], "Hangzhou")
+        self.assertEqual(first["high_c"], 12.5)
+        self.assertEqual(first["precip_mm"], 0.2)
+        self.assertEqual(first["ts"], "2026-12-08T00:00:00+00:00")
+        self.assertNotIn("condition", first)
+
+    def test_local_weather_refuses_a_bad_document(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        for name, text in (
+            ("broken.json", "{not json"),
+            ("list.json", "[]"),
+            ("no-location.json", '{"forecast": []}'),
+            ("no-forecast.json", '{"location": "X"}'),
+        ):
+            path = self._write_feed(name, text)
+            with self.assertRaises(ProviderError):
+                connectors._sync_local_weather(now, state={"path": str(path)})
+
+    def test_local_weather_connect_seeds_the_path_and_sync_is_idempotent(self):
+        document = {
+            "location": "Hangzhou",
+            "forecast": [
+                {"date": "2099-12-08", "high_c": 12, "low_c": 4}
+            ],
+        }
+        path = self._write_feed("forecast.json", json.dumps(document))
+        set_setting(self.conn, "connector.local.weather.path", str(path))
+        connectors.connect(self.conn, "local.weather")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.weather")["path"], str(path)
+        )
+        first = connectors.sync(self.conn, "local.weather")
+        second = connectors.sync(self.conn, "local.weather")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.weather", "list_forecast", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_weather_refreshes_a_changed_day_and_drops_a_removed_one(self):
+        path = Path(self.tmp.name) / "forecast.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "location": "Hangzhou",
+                    "forecast": [
+                        {"date": "2099-12-08", "high_c": 12, "low_c": 4},
+                        {"date": "2099-12-09", "high_c": 18, "low_c": 6},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        set_setting(self.conn, "connector.local.weather.path", str(path))
+        connectors.connect(self.conn, "local.weather")
+        connectors.sync(self.conn, "local.weather")
+
+        path.write_text(
+            json.dumps(
+                {
+                    "location": "Hangzhou",
+                    "forecast": [
+                        {"date": "2099-12-08", "high_c": 30, "low_c": 4},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        second = connectors.sync(self.conn, "local.weather")
+        self.assertEqual(second["updated"], 1)
+        self.assertEqual(second["removed"], 1)
+        listed = connectors.call_action(
+            self.conn, None, "local.weather", "list_forecast", {}
+        )
+        items = listed["result"]["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["payload"]["high_c"], 30)
+
+    def test_local_weather_skips_a_non_finite_number(self):
+        path = Path(self.tmp.name) / "nonfinite.json"
+        path.write_text(
+            '{"location": "X", "forecast": ['
+            '{"date": "2099-12-08", "high_c": NaN, "low_c": 1},'
+            '{"date": "2099-12-09", "high_c": 5, "low_c": Infinity},'
+            '{"date": "2099-12-10", "high_c": 6, "low_c": 2}]}',
+            encoding="utf-8",
+        )
+        now = datetime(2099, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_weather(now, state={"path": str(path)})
+        self.assertEqual(
+            [item["payload"]["date"] for item in items], ["2099-12-10"]
+        )
+        self.assertNotIn("NaN", json.dumps(items))
+
+    def test_local_weather_sorts_before_the_fourteen_day_cap(self):
+        document = {
+            "location": "X",
+            "forecast": [
+                {"date": "2099-12-{:02d}".format(day), "high_c": 10, "low_c": 1}
+                for day in range(20, 0, -1)
+            ],
+        }
+        path = self._write_feed("many.json", json.dumps(document))
+        now = datetime(2099, 11, 30, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_weather(now, state={"path": str(path)})
+        dates = [item["payload"]["date"] for item in items]
+        self.assertEqual(len(dates), 14)
+        self.assertEqual(dates[0], "2099-12-01")
+        self.assertEqual(dates[-1], "2099-12-14")
     def _git_repo(self, name, commits):
         git = shutil.which("git")
         if not git:

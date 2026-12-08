@@ -325,7 +325,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     config = sub.add_parser("config", help="show or set local settings")
     config_sub = config.add_subparsers(dest="config_cmd", required=True)
-    config_sub.add_parser("show", help="show settings")
+    config_show = config_sub.add_parser(
+        "show", help="show settings, masking secret values"
+    )
+    config_show.add_argument(
+        "--reveal", action="store_true", help="print secret values in clear"
+    )
     config_set = config_sub.add_parser("set", help="set a setting")
     config_set.add_argument("key")
     config_set.add_argument("value")
@@ -3424,10 +3429,34 @@ def _export(args: argparse.Namespace, conn) -> None:
         print(text)
 
 
+#: Final key segments that hold a credential. Substring matching is deliberately
+#: not used: it would hide `budget.max_tokens` and `api.ui_embed_token`, which
+#: are a limit and a switch, not secrets.
+_SECRET_SETTING_SEGMENTS = frozenset(
+    {"token", "secret", "password", "authorization", "api_key", "cookie"}
+)
+
+
+def _is_secret_setting(key: str) -> bool:
+    """Whether a settings key is masked in command output."""
+    final = key.lower().rsplit(".", 1)[-1]
+    return (
+        final in _SECRET_SETTING_SEGMENTS
+        or final.endswith("_secret_ref")
+        or final.endswith("_api_key_ref")
+        or final.endswith("_password")
+    )
+
+
 def _config(args: argparse.Namespace, conn) -> None:
     if args.config_cmd == "show":
         rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
         settings = {row["key"]: row["value"] for row in rows}
+        if not args.reveal:
+            settings = {
+                key: "[REDACTED]" if _is_secret_setting(key) else value
+                for key, value in settings.items()
+            }
         if args.as_json:
             _print_json(settings)
         else:
@@ -3437,7 +3466,8 @@ def _config(args: argparse.Namespace, conn) -> None:
                 print("{:<32} {}".format(key, value))
     elif args.config_cmd == "set":
         set_setting(conn, args.key, args.value)
-        print("{} = {}".format(args.key, args.value))
+        shown = "[REDACTED]" if _is_secret_setting(args.key) else args.value
+        print("{} = {}".format(args.key, shown))
 
 
 def _breaker(args: argparse.Namespace, conn) -> None:

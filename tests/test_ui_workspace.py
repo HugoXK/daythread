@@ -353,6 +353,11 @@ class ConnectionsPageTest(WorkspaceTest):
         self.assertIn("dt config set connector.local.maildir.path", body)
         self.assertIn("Connect local folder", body)
 
+    def test_local_weather_card_uses_its_own_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.weather"', body)
+        self.assertIn("dt config set connector.local.weather.path", body)
+        self.assertIn("cached forecast JSON file", body)
     def test_local_git_card_says_folder_and_uses_its_own_path(self):
         _, _, body = self.get("/ui/connections")
         self.assertIn('data-connector="local.git"', body)

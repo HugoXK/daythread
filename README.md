@@ -170,7 +170,7 @@ dt relay devices add|list|remove [--file PATH]
 dt bench [--facts N] [--runs N]
 
 dt ui [--port 8765] [--no-browser]
-dt config show|set
+dt config show [--reveal]|set
 dt metrics | audit | export [--format md|json] [--include-sensitive]
 dt maintenance stats|prune [--older-than N] [--keep-runs N] [--vacuum]
 dt privacy export|forget|purge
@@ -282,6 +282,12 @@ dt config set connector.local.maildir.path "/absolute/path/Maildir"
 dt connector connect local.maildir
 dt connector sync local.maildir
 dt connector call local.maildir list_messages
+
+# Local weather cache (no OAuth, no network, no location lookup).
+dt config set connector.local.weather.path "/absolute/path/forecast.json"
+dt connector connect local.weather
+dt connector sync local.weather
+dt connector call local.weather list_forecast
 
 # Local iCalendar (no OAuth, no network; bounded 90-day recurrence window).
 dt config set connector.local.ics.path "/absolute/path/calendar.ics"
