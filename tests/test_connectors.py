@@ -525,7 +525,9 @@ class ConnectorTest(unittest.TestCase):
         items = connectors._sync_local_maildir(now, state={"path": str(root)})
         ids = {item["external_id"] for item in items}
         self.assertIn("plan-1@example.com", ids)
-        self.assertEqual(len(items), connectors.MAILDIR_MAX_MESSAGES)
+        # The scanned-file bound is the only ceiling on one pass; ``sync``
+        # applies ``max_items`` after dropping the rows it already stores.
+        self.assertEqual(len(items), connectors.MAILDIR_MAX_SCANNED)
 
     def test_unread_mail_older_than_the_newest_window_is_still_stored(self):
         # 120 newer read messages in ``cur`` plus one older unread one in
@@ -583,6 +585,40 @@ class ConnectorTest(unittest.TestCase):
         second = connectors.sync(self.conn, "local.maildir")
         self.assertEqual(first["inserted"], 100)
         self.assertEqual(second["inserted"], total - 100)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], total)
+
+    def test_a_maildir_past_the_staging_window_still_drains_to_the_last_message(self):
+        # A single pass used to stage only the newest 200 messages, and the
+        # drop of already-stored rows ran after that cap instead of before it:
+        # with 250 messages at ``max_items=100`` the third slice never existed,
+        # so the oldest 50 sat outside every window for good. 250 is the old
+        # staging cap + 50 — one more slice than the folder should need.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        total = 250
+        for index in range(total):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<deep-{:03d}@example.com>".format(index))
+            (root / "new" / "{:010d}.D{:03d}.host".format(index, index)).write_text(
+                text, encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        inserted = [
+            connectors.sync(self.conn, "local.maildir")["inserted"] for _ in range(4)
+        ]
+        # 100 + 100 + 50 + 0: the third pass is the one the staging cap used to
+        # swallow, and the fourth shows the folder is drained, not retried.
+        self.assertEqual(inserted, [100, 100, 50, 0])
         listed = connectors.call_action(
             self.conn, None, "local.maildir", "list_messages", {}
         )

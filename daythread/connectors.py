@@ -1890,10 +1890,11 @@ class _MaildirListing(list):
         self.unread_ids = frozenset(unread_ids)
 
 
-#: Maildir sync bounds. One pass reads at most 200 newest messages out of a
-#: scanned window, and one message never exceeds 2 MiB; a larger or unreadable
-#: file is skipped rather than failing the whole folder.
-MAILDIR_MAX_MESSAGES = 200
+#: Maildir sync bounds. One pass scans at most 2000 messages, and one message
+#: never exceeds 2 MiB; a larger or unreadable file is skipped rather than
+#: failing the whole folder. There is deliberately no smaller staging cap: the
+#: drop of already-stored rows runs on this full list in ``sync``, so capping it
+#: here would hide every message past the cap from every later pass.
 MAILDIR_MAX_SCANNED = 2000
 MAILDIR_MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 MAILDIR_BODY_CHARS = 2000
@@ -2106,11 +2107,12 @@ def _sync_local_maildir(
         key=lambda item: (item["payload"]["ts"], item["external_id"]),
         reverse=True,
     )
-    selected = (unread + read)[:MAILDIR_MAX_MESSAGES]
     # Unread first, newest first inside each group, and no timestamp re-sort:
-    # ``sync`` slices this list to ``connector.max_items``, and a plain date sort
-    # here would push older unread mail out of that slice for good.
-    return _MaildirListing(selected, (item["external_id"] for item in unread))
+    # ``sync`` drops the rows this connector already stores and only then slices
+    # to ``connector.max_items``, so a folder wider than one slice advances
+    # instead of re-reading its first page forever. A plain date sort here would
+    # push older unread mail out of that slice for good.
+    return _MaildirListing(unread + read, (item["external_id"] for item in unread))
 
 
 ICS_HORIZON_DAYS = 90
@@ -3413,12 +3415,14 @@ def _drop_stored_maildir_rows(
 ) -> "_MaildirListing":
     """Drop the maildir rows this connector already stores.
 
-    A Maildir pass is a fixed, newest-first window: read the same 200 messages
-    every time. Without this filter a folder holding more messages than
-    ``connector.max_items`` re-reads its first page forever, so everything below
-    that page — including unread mail — is never stored. Filtering the stored
-    rows hands the next pass the unseen ones, and the window advances until the
-    folder is drained.
+    A Maildir pass is a fixed, newest-first window, so without this filter a
+    folder holding more messages than ``connector.max_items`` re-reads its first
+    page forever and everything below that page — including unread mail — is
+    never stored. Filtering the stored rows hands the next pass the unseen ones,
+    and the window advances until the folder is drained. The filter therefore
+    has to see the whole window: capping the listing before this point (at 200
+    messages, say) leaves everything past the cap unreachable, because every
+    later pass re-reads that same capped window.
     """
     ids = [item["external_id"] for item in listing]
     if not ids:
