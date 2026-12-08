@@ -18,6 +18,7 @@
 | `dt ask <text> [--stream] [--sensitivity P]` | model gateway (local echo by default) |
 | `dt model list\|usage` | model config and usage |
 | `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
+| `dt model local list\|status [--json]` | local Ollama models and runtime health (see below) |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 | `dt profile run <scenario> [--json]` | wall/CPU/RSS/allocations + query-plan gate (see [`docs/PERFORMANCE.md`](PERFORMANCE.md)) |
@@ -81,6 +82,37 @@ it cannot name a command the parser does not define. CI regenerates it and fails
 on `git diff --exit-code`, and `tests/test_man_page.py` compares the committed
 page with a fresh render. The page lists every command and global option;
 `dt <command> --help` remains the per-command detail page.
+## Local model runtime (Ollama)
+
+`dt model local list` asks the configured Ollama runtime for its models
+(`GET {base_url}/api/tags`) and prints the names sorted ascending. An empty
+answer is not success: it prints `error: no local models at …; start the
+runtime with 'ollama serve' and pull a model` to stderr and exits 1.
+`dt model local status` reports `base_url`, `reachable`, `version`, `model`,
+and `degraded`; it exits 0 when the runtime answers and 1 when it does not,
+with the same `ollama serve` line instead of a traceback. Both commands accept
+`--json` (the global flag also works: `dt --json model local status`).
+
+The runtime is configured by six settings, writable with `dt config set`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `model.local.base_url` | `http://127.0.0.1:11434` | runtime origin; scheme `http`/`https`, no credentials, no path |
+| `model.local.kind` | `ollama` | adapter kind; only `ollama` is accepted and any other value is refused by name |
+| `model.local.model` | empty | model to request; empty resolves the first `/api/tags` name on every call |
+| `model.local.timeout_seconds` | `10` | per-request timeout; must be greater than 0 |
+| `model.local.keep_alive` | `5m` | Ollama `keep_alive` sent in the chat body (`5m`, `1h`, `-1`) |
+| `model.local.allow_remote` | `0` | permit a non-loopback base URL (also requires a `net.allow_hosts` entry) |
+
+Select it with `dt config set model.provider local.ollama` (and
+`dt config set model.model ""` so the local model is resolved from discovery).
+Every request to the runtime, including discovery and health, goes through one
+transport, `net.fetch_loopback`: a non-loopback host needs both
+`model.local.allow_remote=1` and a matching `net.allow_hosts` entry, HTTP 3xx
+is refused rather than followed, the body is capped at 1 MiB, and
+`model.egress=local_only` refuses a remote runtime regardless of those two
+settings. A stopped runtime is never started automatically; the only advice is
+`ollama serve`.
 
 ## Doctor report
 
