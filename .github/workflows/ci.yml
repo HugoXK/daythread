@@ -87,6 +87,17 @@ jobs:
         run: python -m unittest -v tests.test_sandbox
       - name: Sandbox image smoke
         run: docker run --rm --entrypoint "" daythread:latest python3 --version
+      - name: Container is unprivileged and writes only to /data
+        run: |
+          test "$(docker run --rm --entrypoint "" daythread:latest id -u)" != "0"
+          docker run --rm --entrypoint "" daythread:latest \
+            sh -c 'test "$(id -u)" != 0 && touch /data/probe && ls /data/probe'
+          # A read-only root with a /data volume: the volume is populated from
+          # the image, so uid 10001 owns it and the write succeeds.
+          docker run --rm --read-only --tmpfs /tmp -v daythread-probe:/data \
+            --entrypoint "" daythread:latest \
+            sh -c 'test "$(id -u)" != 0 && touch /data/probe && ls /data/probe'
+          docker volume rm daythread-probe
 
   bwrap-sandbox:
     runs-on: ubuntu-22.04

@@ -1465,6 +1465,23 @@ last removed row as the chain floor, and audits `audit.retention.pruned`.
 Filtered or `.partial` exports never advance the watermark, and an enabled
 sink blocks deletion above its cursor.
 
+## Container
+
+`Dockerfile` builds an image that runs as uid `10001`, never root, with
+`DAYTHREAD_HOME=/data` as the only writable path. A read-only root plus a
+`/data` volume is supported:
+
+```bash
+docker volume create daythread-data
+docker run --rm --read-only --tmpfs /tmp \
+  -v daythread-data:/data daythread:latest doctor
+```
+
+The CI `docker-sandbox` job asserts `id -u` is non-zero and writes a probe to
+`/data` in both the default and `--read-only` forms. No Docker socket is
+mounted; publish a server on loopback (`-p 127.0.0.1:8765:8765`) unless a
+reverse proxy adds TLS and authentication.
+
 ## Environment
 
 | Variable | Purpose |
