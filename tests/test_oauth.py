@@ -326,12 +326,12 @@ class OAuthAuditTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         with self.assertRaises(ValidationError):
             oauth.token_status(self.conn, self.home, "nope.nope")
-        # An unknown connector is a plain CLI failure: exit 1, not 2. The docs
-        # say ``validation_error`` and exit 1, so this pins the wording.
+        # An unknown connector is a usage refusal: exit 2 (`validation_error`),
+        # the same family every bad argument gets. The docs pin that wording.
         code, _, err = run_cli([
             "--home", str(self.home), "connector", "token", "status", "nope.nope",
         ])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("validation_error", err)
 
 

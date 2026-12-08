@@ -1288,8 +1288,9 @@ connected.
 apart from the grant it replaced; `last_refresh_at` is the refresh (or grant)
 time. `--json` carries the same number under both `token_version` and `version`,
 so a reader of either name sees one value. An unknown id, or a connector that is
-not OAuth, is `validation_error` and exits `1`, like every other CLI failure —
-`code:` on stderr carries the machine name.
+not OAuth, is `validation_error` and exits `2`, the usage family every bad
+argument uses ([Exit codes](#exit-codes)); `code:` on stderr carries the machine
+name.
 
 Every grant, refresh and revoke appends an `oauth.grant` / `oauth.refresh` /
 `oauth.revoke` audit row naming the connector, outcome, token version, granted
