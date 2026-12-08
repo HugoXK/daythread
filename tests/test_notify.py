@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from daythread import notify
@@ -105,6 +106,59 @@ class NotifyTest(unittest.TestCase):
             self.conn, adapter="command", command=self.script()
         )
         self.assertEqual(exhausted["attempted"], 0)
+
+    def test_a_live_claim_is_not_delivered_twice(self):
+        self.conn.execute(
+            "UPDATE notifications SET status = 'sending', attempts = 1,"
+            " claimed_at = ? WHERE id = 'n1'",
+            (utc_now(),),
+        )
+        self.conn.commit()
+        result = notify.deliver(
+            self.conn, "n1", adapter="command", command=self.script()
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["attempts"], 1)
+        self.assertFalse(self.args.exists())
+        self.assertEqual(self.row()["status"], "sending")
+
+    def test_an_expired_claim_is_taken_over(self):
+        old = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=notify.LEASE_SECONDS + 5)
+        ).replace(microsecond=0).isoformat()
+        self.conn.execute(
+            "UPDATE notifications SET status = 'sending', attempts = 1,"
+            " claimed_at = ? WHERE id = 'n1'",
+            (old,),
+        )
+        self.conn.commit()
+        result = notify.deliver(
+            self.conn, "n1", adapter="command", command=self.script()
+        )
+        self.assertTrue(result["delivered"])
+        self.assertEqual(result["attempts"], 2)
+
+    def test_a_timeout_does_not_store_the_preview_body(self):
+        slow = self.home / "slow.sh"
+        slow.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")
+        slow.chmod(0o755)
+        result = notify.deliver(
+            self.conn, "n1", adapter="command", command=str(slow),
+            preview=True, timeout=0.2,
+        )
+        self.assertFalse(result["delivered"])
+        self.assertIn("timed out", self.row()["last_error"])
+        self.assertNotIn("maya@example.com", self.row()["last_error"])
+
+    def test_a_skipped_result_echoes_the_preview_request(self):
+        notify.deliver(self.conn, "n1", adapter="command", command=self.script())
+        result = notify.deliver(
+            self.conn, "n1", adapter="command", command=self.script(),
+            preview=True,
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertTrue(result["preview"])
 
     def test_refusals_are_typed_and_do_not_touch_the_row(self):
         with self.assertRaises(NotFoundError):

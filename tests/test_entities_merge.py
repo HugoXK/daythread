@@ -378,7 +378,7 @@ class DryRunTest(MergeTestBase):
 
 class MigrationTest(MergeTestBase):
     def test_v29_is_registered_and_applies_to_a_v28_database(self):
-        self.assertEqual(migrations.LATEST_VERSION, 37)
+        self.assertEqual(migrations.LATEST_VERSION, 38)
         self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_moves)")}
         self.assertEqual(columns, {"merge_id", "kind", "row_id", "from_entity", "to_entity"})
@@ -407,7 +407,7 @@ class MigrationTest(MergeTestBase):
         self.conn.execute("DROP TABLE connector_usage")
         self.conn.execute(
             "DELETE FROM schema_migrations WHERE version "
-            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37)"
+            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38)"
         )
         self.conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
         self.conn.commit()

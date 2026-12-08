@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import obs
@@ -17,6 +18,11 @@ from .errors import NotFoundError, ValidationError, redact
 MAX_ATTEMPTS = 3
 DEFAULT_TIMEOUT = 5.0
 RETRY_STATUSES = ("queued", "failed")
+# A row is claimed before the adapter runs. The claim is a lease, not a lock:
+# a process that dies mid-send leaves ``sending`` behind and a later flush may
+# take it over once this much time has passed.
+SENDING = "sending"
+LEASE_SECONDS = 600
 REDACTED_BODY = {
     "morning": "Your morning brief is ready.",
     "evening": "Your evening brief is ready.",
@@ -83,12 +89,20 @@ def _preview(row: Dict[str, Any], preview: bool) -> Tuple[str, str]:
     return title, body
 
 
-def _report(row: Dict[str, Any], adapter: str, status: str, reason: str) -> Dict[str, Any]:
+def _report(
+    row: Dict[str, Any], adapter: str, status: str, reason: str,
+    preview: bool = False,
+) -> Dict[str, Any]:
     return {
         "id": row["id"], "adapter": adapter, "status": status,
         "attempts": int(row.get("attempts") or 0),
-        "delivered": status == "delivered", "preview": False, "error": reason,
+        "delivered": status == "delivered", "preview": preview, "error": reason,
     }
+
+
+def _stale_before() -> str:
+    moment = datetime.now(timezone.utc) - timedelta(seconds=LEASE_SECONDS)
+    return moment.replace(microsecond=0).isoformat()
 
 
 def deliver(
@@ -107,12 +121,36 @@ def deliver(
     """
     row = _row(conn, notification_id)
     if row.get("status") == "delivered":
-        return _report(row, adapter, "skipped", "already delivered")
+        return _report(row, adapter, "skipped", "already delivered", preview)
     if row.get("status") == "dead_letter":
-        return _report(row, adapter, "skipped", "dead letter; resend after fixing")
+        return _report(
+            row, adapter, "skipped",
+            "dead letter; create a new notification after fixing the adapter",
+            preview,
+        )
     name, build = resolve_adapter(adapter, command)
-    title, body = _preview(row, preview)
     attempts = int(row.get("attempts") or 0) + 1
+    claimed_at = utc_now()
+    # The conditional UPDATE is the single winner: a second fresh sender sees
+    # attempts move, and a live ``sending`` row is only taken over after the
+    # lease expires. Without it two shells both delivered and one count was lost.
+    claimed = conn.execute(
+        "UPDATE notifications SET status = ?, attempts = ?, claimed_at = ?,"
+        " last_error = NULL WHERE id = ? AND attempts = ? AND ("
+        "status IN (?, ?) OR (status = ? AND"
+        " (claimed_at IS NULL OR claimed_at < ?)))",
+        (
+            SENDING, attempts, claimed_at, notification_id, attempts - 1,
+            RETRY_STATUSES[0], RETRY_STATUSES[1], SENDING, _stale_before(),
+        ),
+    ).rowcount
+    conn.commit()
+    if claimed != 1:
+        return _report(
+            _row(conn, notification_id), adapter, "skipped",
+            "delivery already in progress", preview,
+        )
+    title, body = _preview(row, preview)
     try:
         proc = subprocess.run(
             build(title, body), capture_output=True, text=True,
@@ -123,7 +161,11 @@ def deliver(
             (proc.stderr or proc.stdout or "").strip()
             or "adapter exited {}".format(proc.returncode)
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        # The exception string carries the argv, which is the preview body on
+        # ``--preview``; name the timeout instead of storing the brief text.
+        ok, error = False, "adapter timed out after {}s".format(timeout)
+    except OSError as exc:
         ok, error = False, redact(str(exc))
 
     status = "delivered" if ok else (
@@ -132,8 +174,12 @@ def deliver(
     ack_at = utc_now() if ok else None
     conn.execute(
         "UPDATE notifications SET status = ?, attempts = ?, last_error = ?,"
-        " ack_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?",
-        (status, attempts, None if ok else error, ack_at, ack_at, notification_id),
+        " ack_at = ?, delivered_at = COALESCE(delivered_at, ?)"
+        " WHERE id = ? AND status = ? AND attempts = ?",
+        (
+            status, attempts, None if ok else error, ack_at, ack_at,
+            notification_id, SENDING, attempts,
+        ),
     )
     conn.commit()
     obs.audit(
@@ -159,8 +205,10 @@ def flush(
 ) -> Dict[str, Any]:
     """Deliver retryable rows oldest-first and return per-row results."""
     rows = conn.execute(
-        "SELECT id FROM notifications WHERE status IN (?, ?) ORDER BY ts LIMIT ?",
-        RETRY_STATUSES + (max(1, int(limit)),),
+        "SELECT id FROM notifications WHERE status IN (?, ?) OR"
+        " (status = ? AND (claimed_at IS NULL OR claimed_at < ?))"
+        " ORDER BY ts LIMIT ?",
+        RETRY_STATUSES + (SENDING, _stale_before(), max(1, int(limit))),
     ).fetchall()
     results = [
         deliver(conn, row["id"], adapter=adapter, command=command, preview=preview)

@@ -2247,6 +2247,7 @@ def _migrate_v38(conn: sqlite3.Connection) -> None:
     _add_column(conn, "notifications", "attempts", "INTEGER NOT NULL DEFAULT 0")
     _add_column(conn, "notifications", "last_error", "TEXT")
     _add_column(conn, "notifications", "ack_at", "TEXT")
+    _add_column(conn, "notifications", "claimed_at", "TEXT")
     conn.execute("UPDATE notifications SET attempts = COALESCE(attempts, 0)")
     _exec_script(
         conn,

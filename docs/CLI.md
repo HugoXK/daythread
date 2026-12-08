@@ -1233,9 +1233,13 @@ transport: `osascript` (macOS), `notify-send` (Linux), or `--adapter command
 --command PATH`, which receives `title` and `body` as two argv elements and
 never a shell. The default body is generic ("Your morning brief is ready.");
 the stored brief reaches the OS only with `--preview`, so a lock screen does
-not leak it. `attempts` and redacted `last_error` are persisted, `ack_at` is
-when the adapter accepted, and a third failure moves the row to `dead_letter`
-that `flush` skips. `send` exits 1 on a failed delivery, `flush` if any row
+not leak it. `attempts` and redacted `last_error` are persisted, and `ack_at` is when the
+adapter accepted. A row is claimed (`sending`, with a `claimed_at` lease) before
+the adapter runs, so two shells cannot deliver it twice; a dead process's claim
+is taken over after ten minutes. A third failure moves the row to
+`dead_letter`, which is terminal: create a new notification after fixing the
+adapter. A timeout stores the timeout, not the argv, so `--preview` text never
+reaches `last_error`. `send` exits 1 on a failed delivery, `flush` if any row
 failed. `GET /v1/today` exposes the same sections and citations while keeping
 the legacy top-level fields.
 
