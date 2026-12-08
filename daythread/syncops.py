@@ -30,6 +30,7 @@ from .errors import (
     SyncConflictGone,
     SyncConflictLocked,
     SyncConflictStale,
+    SyncConflictTombstoned,
     ValidationError,
 )
 
@@ -1258,15 +1259,19 @@ def resolve_conflict(
     """Resolve one recorded divergence by picking a side, transactionally.
 
     ``keep_local`` re-records the current local row at a new version, so the
-    decision propagates instead of leaving the peer on its own value.
+    decision propagates instead of leaving the peer on its own value. That
+    includes a *deleted* ``facts`` row: the re-recorded op is the tombstone, so
+    picking local means the peer converges on the deletion as well.
     ``keep_remote`` merges the peer payload's *present* fields over the local
     row (the applier's rule, not a whole-row replacement) and records the
     result as a new local op, so both devices converge on the peer's bytes.
 
     Refusals are typed and write nothing: ``409 stale`` when the entity moved
-    since the caller fetched it, ``409 gone`` when it was erased or the row was
-    already resolved, ``403 locked`` for a sensitive row without the explicit
-    opt-in, and ``400 validation`` for a bad mode, version or note.
+    since the caller fetched it, ``409 gone`` when the row is truly absent, was
+    erased or was already resolved, ``409 tombstoned`` when ``keep_remote`` is
+    asked to overwrite a deleted local row, ``403 locked`` for a sensitive row
+    without the explicit opt-in, and ``400 validation`` for a bad mode, version
+    or note.
 
     The losing side stays readable: ``sync_ops`` keeps the losing value,
     ``sync_conflicts.resolved_at`` closes the row, and exactly one
@@ -1326,9 +1331,23 @@ def resolve_conflict(
                     conflict_id, local_version, int(expected_local_version)
                 )
             )
-        if not _row_exists(conn, table, entity_id):
+        if not _row_present(conn, table, entity_id):
             raise SyncConflictGone(
-                "sync conflict {} is gone: the entity {} {} has no live row".format(
+                "sync conflict {} is gone: the entity {} {} has no row at all "
+                "(erased or never applied)".format(conflict_id, table, entity_id)
+            )
+        # A soft-deleted ``facts`` row is *present* but not *live*. That is the
+        # delete-vs-edit class: the delete is the local decision, so keep_local
+        # may record the tombstone and close the row (the peer then converges on
+        # the deletion). keep_remote would merge live bytes back into a row the
+        # user deleted, so it is refused by its own code -- never ``gone``,
+        # which would send the caller looking for a row that is still there.
+        live_row = _row_exists(conn, table, entity_id)
+        if not live_row and mode == "keep_remote":
+            raise SyncConflictTombstoned(
+                "sync conflict {} is refused: the local {} {} is deleted, so "
+                "keep_remote would resurrect it; resolve with keep_local to "
+                "record the deletion, or restore the row first".format(
                     conflict_id, table, entity_id
                 )
             )

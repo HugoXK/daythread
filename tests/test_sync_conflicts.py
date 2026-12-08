@@ -21,6 +21,7 @@ from pathlib import Path
 from daythread import crypto, memory, privacy, relay, sync, syncops
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
+from daythread.errors import SyncConflictTombstoned
 from daythread.server import ApiServer
 
 PASSPHRASE = "correct horse battery staple"
@@ -605,6 +606,99 @@ class SyncConflictResolveTest(unittest.TestCase):
         self.assertEqual(status, 400, body)
         self.assertEqual(syncops.status(self.conn_a)["conflicts"], 1)
         self.assertIsNotNone(fact_id)
+
+    # -- delete-vs-edit ---------------------------------------------------
+    def deleted_rival(self):
+        """A deletes the fact, B edited it first: one rival_live row on A.
+
+        The local side is a *soft-deleted* ``facts`` row, which is the class
+        that used to be offered by both actions and refused by both.
+        """
+        fact = memory.add_fact(
+            self.conn_a, "person", "maya", "role", "co-founder",
+        )
+        self.push(self.conn_a, self.home_a)
+        self.pull(self.conn_b, self.home_b)
+        memory.edit_fact(self.conn_b, fact["id"], value="kept by B")
+        self.push(self.conn_b, self.home_b)
+        memory.delete_fact(self.conn_a, fact["id"])
+        counts = self.pull(self.conn_a, self.home_a)
+        self.assertEqual(counts["conflicts"], 1, counts)
+        row = self.conn_a.execute(
+            "SELECT deleted_at FROM facts WHERE id = ?", (fact["id"],)
+        ).fetchone()
+        self.assertIsNotNone(row["deleted_at"], "the local side is a soft delete")
+        return fact["id"], self.open_conflict(self.conn_a)["id"]
+
+    def test_keep_local_closes_a_deleted_row_and_the_peer_converges(self):
+        fact_id, conflict_id = self.deleted_rival()
+        audit = "SELECT COUNT(*) FROM audit WHERE action = 'sync.conflict.resolved'"
+        before = self.conn_a.execute(audit).fetchone()[0]
+        resolved = syncops.resolve_conflict(
+            self.conn_a, conflict_id, "keep_local", expected_local_version=2,
+        )
+        self.assertEqual(resolved["resolution"]["mode"], "keep_local")
+        self.assertIsNotNone(resolved["resolution"]["at"])
+        closed = self.conn_a.execute(
+            "SELECT resolved_at FROM sync_conflicts WHERE id = ?", (conflict_id,)
+        ).fetchone()
+        self.assertIsNotNone(closed["resolved_at"], "the row must close")
+        self.assertEqual(syncops.status(self.conn_a)["conflicts"], 0)
+        self.assertEqual(self.conn_a.execute(audit).fetchone()[0] - before, 1)
+        fact = self.conn_a.execute(
+            "SELECT deleted_at FROM facts WHERE id = ?", (fact_id,)
+        ).fetchone()
+        self.assertIsNotNone(fact["deleted_at"], "the tombstone is preserved")
+        self.assertEqual(
+            self.conn_a.execute(
+                "SELECT COUNT(*) FROM facts WHERE id = ?", (fact_id,)
+            ).fetchone()[0],
+            1,
+            "the deleted row is updated, never duplicated",
+        )
+        # The resolution travels as one op carrying the tombstone, so the peer
+        # converges on the delete after its next pull.
+        self.push(self.conn_a, self.home_a)
+        self.pull(self.conn_b, self.home_b)
+        peer = self.conn_b.execute(
+            "SELECT deleted_at FROM facts WHERE id = ?", (fact_id,)
+        ).fetchone()
+        self.assertIsNotNone(peer["deleted_at"], "B converges on the delete")
+        # B recorded the same class when A's delete arrived at the version B had
+        # already spent; it closes there by the same rule, so both ends reach 0.
+        if syncops.status(self.conn_b)["conflicts"]:
+            peer_conflict = self.conn_b.execute(
+                "SELECT id FROM sync_conflicts WHERE resolved_at IS NULL"
+            ).fetchone()["id"]
+            syncops.resolve_conflict(
+                self.conn_b, peer_conflict, "keep_local",
+                expected_local_version=syncops.latest_version(
+                    self.conn_b, "facts", fact_id),
+            )
+        self.assertEqual(syncops.status(self.conn_b)["conflicts"], 0)
+
+    def test_keep_remote_refuses_a_deleted_row_without_writing(self):
+        fact_id, conflict_id = self.deleted_rival()
+        ops = "SELECT COUNT(*) FROM sync_ops"
+        before = self.conn_a.execute(ops).fetchone()[0]
+        with self.assertRaises(SyncConflictTombstoned) as caught:
+            syncops.resolve_conflict(
+                self.conn_a, conflict_id, "keep_remote", expected_local_version=2,
+            )
+        self.assertEqual(caught.exception.code, "sync_conflict_tombstoned")
+        self.assertNotIn("gone", str(caught.exception))
+        self.assertIsNone(
+            self.conn_a.execute(
+                "SELECT resolved_at FROM sync_conflicts WHERE id = ?", (conflict_id,)
+            ).fetchone()["resolved_at"],
+            "a refusal writes nothing",
+        )
+        self.assertEqual(syncops.status(self.conn_a)["conflicts"], 1)
+        self.assertEqual(self.conn_a.execute(ops).fetchone()[0], before)
+        row = self.conn_a.execute(
+            "SELECT deleted_at FROM facts WHERE id = ?", (fact_id,)
+        ).fetchone()
+        self.assertIsNotNone(row["deleted_at"])
 
 
 @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
