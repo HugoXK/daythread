@@ -1309,14 +1309,16 @@ html.js .theme-switch{display:flex}
 .theme-opt[aria-pressed=true]{background:var(--nav-active);border-color:var(--border);color:var(--text);box-shadow:inset 0 0 0 1px var(--nav-line)}
 .theme-opt svg{width:13px;height:13px}
 @media (max-width:900px){
-  header.top{width:auto;background:var(--rail-bg)}
-  header.top nav{order:2}
+  body header.top{width:auto;min-width:0;background:var(--rail-bg)}
+  body header.top nav{order:2;min-width:0}
   html.js .theme-switch{display:flex;order:1;margin:0 0 0 auto;padding:0}
 }
 
 /* Mid-width: stack the two columns before they get too narrow to read. */
 @media (max-width:1120px){
   .cols{grid-template-columns:minmax(0,1fr)}
+  .today-head{flex-direction:column;align-items:flex-start;gap:14px}
+  .today-head .head-meta{padding-top:0;flex-wrap:wrap}
   .hero,.hero.hero-v3{grid-template-columns:minmax(0,1fr);gap:22px}
   .hero .hero-side,.hero.hero-v3 .hero-side{padding-top:0}
 }
