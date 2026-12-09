@@ -8,6 +8,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from daythread import scheduler
 from daythread.db import connect, init_db
 from daythread.server import ApiServer
 
@@ -58,6 +59,16 @@ class CursorPaginationApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 201, fact)
         return fact
+
+    def add_run(self, intent):
+        status, run, _ = self.request(
+            "POST", "/v1/runs",
+            {"intent": intent,
+             "steps": [{"id": "s1", "tool": "note.write",
+                        "args": {"path": "note.md", "content": intent}}]},
+        )
+        self.assertEqual(status, 201, run)
+        return run
 
     def walk(self, path, limit):
         separator = "&" if "?" in path else "?"
@@ -138,6 +149,11 @@ class CursorPaginationApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertEqual(body["code"], "invalid_cursor")
+        status, body, _ = self.request(
+            "GET", "/v1/runs?limit=1&cursor={}".format(cursor)
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "invalid_cursor")
 
     def test_tampered_and_truncated_cursors_are_refused_without_echo(self):
         for index in range(3):
@@ -195,6 +211,30 @@ class CursorPaginationApiTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(body["code"], "validation_error")
 
+    def test_search_walk_matches_the_unpaged_ranking(self):
+        for index in range(6):
+            self.add_fact(predicate="note", value="tea {}".format(index),
+                          subject="p{}".format(index))
+        status, unpaged, _ = self.request("GET", "/v1/facts?q=tea&limit=50")
+        self.assertEqual(status, 200)
+        walked = [item["id"] for item in self.walk("/v1/facts?q=tea", 2)]
+        self.assertEqual(len(walked), len(set(walked)))
+        self.assertEqual(set(walked), {item["id"] for item in unpaged})
+
+    def test_run_and_notification_walks_are_keyset(self):
+        for index in range(4):
+            self.add_run("run {}".format(index))
+            scheduler._notify(
+                self.conn, self.home, "info", "title {}".format(index),
+                "body", False, datetime.now(timezone.utc),
+            )
+        self.conn.commit()
+        for path in ("/v1/runs", "/v1/notifications"):
+            status, unpaged, _ = self.request("GET", path)
+            self.assertEqual(status, 200)
+            self.assertEqual([item["id"] for item in self.walk(path, 2)],
+                             [item["id"] for item in unpaged])
+
     def test_a_cursor_does_not_contain_the_row_id_and_openapi_lists_it(self):
         facts = [self.add_fact(value="v{}".format(index)) for index in range(2)]
         cursor = self.request("GET", "/v1/facts?limit=1")[2]["X-Next-Cursor"]
@@ -202,7 +242,8 @@ class CursorPaginationApiTest(unittest.TestCase):
             self.assertNotIn(fact["id"], cursor)
         status, document, _ = self.request("GET", "/v1/openapi.json")
         self.assertEqual(status, 200)
-        operation = document["paths"]["/v1/facts"]["get"]
-        self.assertIn("cursor", {item["name"] for item in operation["parameters"]})
-        self.assertIn("400", operation["responses"])
+        for path in ("/v1/facts", "/v1/runs", "/v1/notifications"):
+            operation = document["paths"][path]["get"]
+            self.assertIn("cursor", {item["name"] for item in operation["parameters"]})
+            self.assertIn("400", operation["responses"])
 

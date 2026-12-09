@@ -810,27 +810,61 @@ def _make_handler(
                     "include_sensitive": include_sensitive,
                     "include_archived": include_archived,
                 }
-                if q:
-                    if cursor:
-                        raise ValueError(
-                            "search has no cursor yet; resync without one "
-                            "and page with offset"
-                        )
-                    explain = query.get("explain", ["0"])[0] in ("1", "true", "yes")
-                    payload = memory.hybrid_search(
-                        conn,
-                        q,
-                        limit=limit,
-                        include_sensitive=include_sensitive,
-                        include_archived=include_archived,
-                        explain=explain,
-                    )
-                    return 200, payload if explain else payload["results"]
                 cursor_payload = (
                     paging.decode(home, "facts", fact_filters, cursor)
                     if cursor
                     else None
                 )
+                if q:
+                    explain = query.get("explain", ["0"])[0] in ("1", "true", "yes")
+                    if explain:
+                        if cursor:
+                            raise ValueError(
+                                "cursor pagination is not available with explain; "
+                                "drop explain or resync without a cursor"
+                            )
+                        return 200, memory.hybrid_search(
+                            conn,
+                            q,
+                            limit=limit,
+                            include_sensitive=include_sensitive,
+                            include_archived=include_archived,
+                            explain=True,
+                        )
+                    moment = _cursor_moment(cursor_payload) or datetime.now(
+                        timezone.utc
+                    )
+                    data = memory.hybrid_search(
+                        conn,
+                        q,
+                        limit=limit + 1,
+                        include_sensitive=include_sensitive,
+                        include_archived=include_archived,
+                        now=moment,
+                        after=(cursor_payload or {}).get("k"),
+                    )
+                    included = [
+                        entry
+                        for entry in data["candidates"]
+                        if entry["included"] and not entry.get("cursor_before")
+                    ]
+                    page = data["results"][:limit]
+                    next_cursor = None
+                    if len(data["results"]) > limit and page:
+                        entry = included[len(page) - 1]
+                        next_cursor = paging.encode(
+                            home,
+                            "facts",
+                            fact_filters,
+                            [
+                                entry["score"],
+                                entry["confidence"],
+                                entry["updated_at"],
+                                entry["fact_id"],
+                            ],
+                            as_of=moment.isoformat(),
+                        )
+                    return _paged_result(page, next_cursor, cursor is not None)
                 before = (cursor_payload or {}).get("k")
                 rows = memory.list_facts(
                     conn,
@@ -1108,14 +1142,60 @@ def _make_handler(
                 return 200, consent.revoke(conn, path.split("/")[3])
             if method == "GET" and path == "/v1/runs":
                 limit, offset = _paging(query)
-                if query.get("stale", ["0"])[0] in ("1", "true", "yes"):
+                cursor = query.get("cursor", [None])[0] or None
+                if cursor and "offset" in query:
+                    raise ValueError(
+                        "cursor and offset are mutually exclusive; "
+                        "drop offset and resync from the first page"
+                    )
+                stale = query.get("stale", ["0"])[0] in ("1", "true", "yes")
+                run_filters = {"stale": stale}
+                cursor_payload = (
+                    paging.decode(home, "runs", run_filters, cursor)
+                    if cursor
+                    else None
+                )
+                before = (cursor_payload or {}).get("k")
+                if stale:
+                    if cursor or "limit" in query:
+                        rows = runtime.stale_runs(
+                            conn,
+                            limit=limit + 1,
+                            after=tuple(before) if before else None,
+                        )
+                        next_cursor = None
+                        if len(rows) > limit and limit:
+                            next_cursor = paging.encode(
+                                home,
+                                "runs",
+                                run_filters,
+                                [rows[limit - 1]["updated_at"], rows[limit - 1]["id"]],
+                            )
+                        return _paged_result(
+                            [runtime.display_run(item) for item in rows[:limit]],
+                            next_cursor,
+                            cursor is not None,
+                        )
                     return 200, [
                         runtime.display_run(item) for item in runtime.stale_runs(conn)
                     ]
-                return 200, [
-                    runtime.display_run(item)
-                    for item in runtime.list_runs(conn, limit=limit, offset=offset)
-                ]
+                rows = runtime.list_runs(
+                    conn,
+                    limit=limit + 1,
+                    offset=offset,
+                    before=tuple(before) if before else None,
+                )
+                next_cursor = None
+                if len(rows) > limit and limit:
+                    last = rows[limit - 1]
+                    next_cursor = paging.encode(
+                        home, "runs", run_filters, [last["created_at"], last["id"]]
+                    )
+                return _paged_result(
+                    [runtime.display_run(item) for item in rows[:limit]],
+                    next_cursor,
+                    cursor is not None,
+                )
             if method == "POST" and path == "/v1/runs":
                 run = runtime.propose_plan(
                     conn,
@@ -1350,7 +1430,35 @@ def _make_handler(
                 )
                 return 201, runtime.display_run(run)
             if method == "GET" and path == "/v1/notifications":
-                return 200, scheduler.list_notifications(conn, limit=_paging(query)[0])
+                limit, _offset = _paging(query)
+                cursor = query.get("cursor", [None])[0] or None
+                if cursor and "offset" in query:
+                    raise ValueError(
+                        "cursor and offset are mutually exclusive; "
+                        "drop offset and resync from the first page"
+                    )
+                notification_filters: Dict[str, Any] = {}
+                cursor_payload = (
+                    paging.decode(home, "notifications", notification_filters, cursor)
+                    if cursor
+                    else None
+                )
+                before = (cursor_payload or {}).get("k")
+                rows = scheduler.list_notifications(
+                    conn,
+                    limit=limit + 1,
+                    before=tuple(before) if before else None,
+                )
+                next_cursor = None
+                if len(rows) > limit and limit:
+                    last = rows[limit - 1]
+                    next_cursor = paging.encode(
+                        home,
+                        "notifications",
+                        notification_filters,
+                        [last["ts"], last["id"]],
+                    )
+                return _paged_result(rows[:limit], next_cursor, cursor is not None)
             if method == "POST" and path == "/v1/tick":
                 result = scheduler.tick(
                     conn,
@@ -2635,6 +2743,17 @@ def _paging(query: Dict[str, list]) -> Tuple[int, int]:
     return max(0, min(limit, 200)), max(0, offset)
 
 
+def _cursor_moment(payload: Optional[Dict[str, Any]]) -> Optional[datetime]:
+    raw = (payload or {}).get("n")
+    if not isinstance(raw, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        raise paging.invalid_cursor()
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 def _paged_result(
     page: Any, next_cursor: Optional[str], cursor_requested: bool
 ) -> _Tagged:
@@ -2789,7 +2908,8 @@ def _openapi() -> Dict[str, Any]:
                         "With stale=1, returns only runs in `running` whose lease "
                         "expired: the candidates of the startup recovery sweep."
                     ),
-                    "parameters": [_limit(), _offset()],
+                    "parameters": [_limit(), _offset(), _cursor()],
+                    "responses": {"400": _invalid_cursor_response()},
                 },
                 "post": {"summary": "Propose a plan"},
             },
@@ -2874,7 +2994,13 @@ def _openapi() -> Dict[str, Any]:
             "/v1/connectors/{id}/actions/{action}": {
                 "post": {"summary": "Propose a connector action"}
             },
-            "/v1/notifications": {"get": {"summary": "List notifications"}},
+            "/v1/notifications": {
+                "get": {
+                    "summary": "List notifications",
+                    "parameters": [_limit(), _offset(), _cursor()],
+                    "responses": {"400": _invalid_cursor_response()},
+                }
+            },
             "/v1/tick": {"post": {"summary": "Run a scheduler job"}},
             "/v1/models": {"get": {"summary": "Model gateway config and usage"}},
             "/v1/ask": {"post": {"summary": "Ask the configured model"}},

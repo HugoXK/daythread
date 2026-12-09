@@ -2136,6 +2136,7 @@ def hybrid_search(
     now: Optional[datetime] = None,
     subject_cap: Optional[int] = None,
     explain: bool = False,
+    after: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Rank facts from lexical, structured and recency sources, and explain every row."""
     started = perf_counter()
@@ -2238,8 +2239,21 @@ def hybrid_search(
             }
         )
     entries.sort(key=_candidate_sort_key)
+    if after is not None:
+        after_key = _candidate_sort_key(
+            {
+                "score": after[0],
+                "confidence": after[1],
+                "updated_at": after[2],
+                "fact_id": after[3],
+            }
+        )
+    else:
+        after_key = None
     selected: List[Dict[str, Any]] = []
     per_subject: Dict[str, int] = {}
+    seen = 0
+    scanning = after_key is None
     for position, entry in enumerate(entries, start=1):
         used = per_subject.get(entry["subject_key"], 0)
         if used >= subject_cap:
@@ -2247,12 +2261,25 @@ def hybrid_search(
                 subject_cap
             )
             continue
+        if not scanning:
+            if after_key is not None and _candidate_sort_key(entry) <= after_key:
+                # Replay the previous pages so the per-subject cap is exact,
+                # then start emitting after the cursor's sort key.
+                per_subject[entry["subject_key"]] = used + 1
+                seen += 1
+                entry["included"] = True
+                entry["rank"] = seen
+                entry["cursor_before"] = True
+                entry["reason"] = "before cursor"
+                continue
+            scanning = True
         if len(selected) >= limit:
             entry["reason"] = "below cutoff: rank {} > limit {}".format(position, limit)
             continue
         per_subject[entry["subject_key"]] = used + 1
+        seen += 1
         entry["included"] = True
-        entry["rank"] = len(selected) + 1
+        entry["rank"] = seen
         names = "+".join(source["source"] for source in entry["sources"]) or "none"
         entry["reason"] = "included: matched {}".format(names)
         selected.append(entry)
