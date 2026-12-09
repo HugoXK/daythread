@@ -1050,6 +1050,20 @@ def build_parser() -> argparse.ArgumentParser:
     cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
     cache_clear.add_argument("--partition", default=None, help="only this partition")
     cache_clear.add_argument("--expired-only", action="store_true")
+    model_local = model_sub.add_parser("local", help="local Ollama runtime (discovery and health)")
+    model_local_sub = model_local.add_subparsers(dest="model_local_cmd", required=True)
+    model_local_list = model_local_sub.add_parser(
+        "list", help="list models served by the local runtime"
+    )
+    model_local_list.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    model_local_status = model_local_sub.add_parser(
+        "status", help="check the local runtime, its version and its model"
+    )
+    model_local_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
 
     mcp_p = sub.add_parser("mcp", help="manage MCP stdio servers")
     mcp_sub = mcp_p.add_subparsers(dest="mcp_cmd", required=True)
@@ -3463,6 +3477,8 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
                 ", expired only" if args.expired_only else "",
             )
         )
+    elif args.model_cmd == "local":
+        _model_local(args, conn)
     elif args.model_cmd == "list":
         data = models.list_models(conn)
         if args.as_json:
@@ -3500,6 +3516,42 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
                         item["ok"],
                     )
                 )
+
+
+def _model_local(args: argparse.Namespace, conn) -> None:
+    """`dt model local list|status`: discovery and health of the local runtime."""
+    provider = models.local_provider(conn)
+    if args.model_local_cmd == "list":
+        names = provider.list_local_models()
+        if args.as_json:
+            _print_json({"base_url": provider.base_url, "models": names})
+        else:
+            for name in names:
+                print(name)
+        if not names:
+            print(
+                "error: no local models at {}; start the runtime with `ollama serve` "
+                "and pull a model".format(provider.base_url),
+                file=sys.stderr,
+            )
+            args.exit_code = 1
+        return
+    health = provider.local_health()
+    if args.as_json:
+        _print_json(health)
+    else:
+        print("base_url:   {}".format(health["base_url"]))
+        print("reachable:  {}".format("yes" if health["reachable"] else "no"))
+        print("version:    {}".format(health["version"] or "-"))
+        print("model:      {}".format(health["model"] or "-"))
+        print("degraded:   {}".format("yes" if health["degraded"] else "no"))
+    if not health["reachable"]:
+        print(
+            "error: local runtime at {} is unreachable; start it with "
+            "`ollama serve`".format(health["base_url"]),
+            file=sys.stderr,
+        )
+        args.exit_code = 1
 
 
 def _mcp(args: argparse.Namespace, conn, home: Path) -> None:

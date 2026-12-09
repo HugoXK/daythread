@@ -118,6 +118,18 @@
   the missing scopes instead of widening the grant at refresh. The check parses
   GitHub's comma separated and Google/Microsoft's space separated scope strings,
   and a Microsoft `*.ReadWrite` grant satisfies `*.Read`.
+- The local Ollama runtime is a first-class model provider (#317):
+  `model.provider=local.ollama` reuses the OpenAI-compatible
+  `/chat/completions` shape (including SSE and `usage`) with `keep_alive` from
+  `model.local.keep_alive`; an empty `model.local.model` resolves the first
+  `/api/tags` name on every call, and `dt model local list|status [--json]`
+  shows discovery and health. Every request goes through one transport,
+  `net.fetch_loopback`: a non-loopback base URL is refused unless both
+  `model.local.allow_remote=1` and a matching `net.allow_hosts` entry are set,
+  and `model.egress=local_only` refuses a remote runtime regardless; HTTP 3xx
+  is not followed, the body cap is 1 MiB, and a stopped runtime is reported
+  with `ollama serve` advice rather than started. Six inert-until-selected
+  `model.local.*` settings are added; no migration runs.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when
