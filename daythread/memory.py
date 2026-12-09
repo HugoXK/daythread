@@ -402,6 +402,7 @@ def list_facts(
     include_archived: bool = False,
     limit: Optional[int] = None,
     offset: int = 0,
+    before: Optional[Tuple[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     clauses = []
     params: List[Any] = []
@@ -419,8 +420,13 @@ def list_facts(
         clauses.append("sensitivity NOT IN ('secret', 'health')")
     if not include_archived:
         clauses.append("archived_at IS NULL")
+    if before is not None:
+        # #106: keyset, not offset. ``updated_at`` is second-resolution, so the
+        # id is the tiebreaker and the order is total.
+        clauses.append("(updated_at < ? OR (updated_at = ? AND id < ?))")
+        params.extend([before[0], before[0], before[1]])
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    sql = "SELECT * FROM facts{} ORDER BY updated_at DESC".format(where)
+    sql = "SELECT * FROM facts{} ORDER BY updated_at DESC, id DESC".format(where)
     if limit is not None:
         sql += " LIMIT ? OFFSET ?"
         params = list(params) + [max(int(limit), 0), max(int(offset), 0)]

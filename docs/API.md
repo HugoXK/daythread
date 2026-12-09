@@ -40,7 +40,7 @@ written.
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/events` | authenticated server-sent event stream (see below) |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
-| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`); `q` runs hybrid ranking, `q`+`explain=1` returns the `daythread.fact_search.v1` payload |
+| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `cursor`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`); `q` runs hybrid ranking, `q`+`explain=1` returns the `daythread.fact_search.v1` payload |
 | GET/DELETE | `/v1/facts/{id}` | get (returns `ETag`)/tombstone (`If-Match` required) |
 | GET | `/v1/facts/{id}/score?half_life=N` | deterministic, content-free score breakdown |
 | POST | `/v1/facts/{id}/pin\|unpin\|archive\|restore\|importance` | lifecycle actions (`If-Match` required) |
@@ -203,7 +203,7 @@ A successful write returns the new `ETag`, so a client can chain a pin with an
 importance change without a second GET. The validator covers the whole row,
 including `pinned`, `archived_at` and `deleted_at`: a pin changes the tag even
 though it leaves `updated_at` untouched. Facts are the first resource on this
-contract; cursor pagination and fact `Idempotency-Key` support stay in #106.
+contract; fact `Idempotency-Key` support stays in #106.
 
 ## Errors
 
@@ -213,13 +213,36 @@ contract; cursor pagination and fact `Idempotency-Key` support stay in #106.
 
 `400` validation, `401` auth/signature, `404` not found, `412` stale
 precondition, `428` missing precondition, `429` rate limit, `500` internal (no
-internal detail), `502` provider/relay failure.
+internal detail), `502` provider/relay failure. An invalid, tampered or
+cross-filter cursor is `400 invalid_cursor` with a resync hint.
 
 ## Rate limits and pagination
 
 - `api.rate_limit_per_minute` (default 120), persistent per token.
 - List endpoints accept `limit` (max 200) and `offset`.
 - `X-Request-Id` is echoed; send your own to correlate.
+
+### Cursor pagination
+
+`GET /v1/facts` also accepts `cursor=` and pages by keyset, not offset
+(`/v1/runs` and `/v1/notifications` follow in the next slice):
+
+- The sort key is total: `(updated_at, id)`, so a concurrent insert or delete
+  cannot repeat a row or skip a surviving one.
+- The cursor binds the endpoint, the filter set (`type`, `subject`,
+  `include_sensitive`, `include_archived`) and the home. It is signed with the
+  home master key, the same material approval receipts use, and contains no row
+  id as readable text. A tampered, truncated, cross-filter or foreign-home
+  cursor is refused `400 invalid_cursor`; the body never echoes it.
+- A cursor is a read capability for that one walk, not a row locator. The
+  bearer check and rate limit run on every page, and a home-key rotation makes
+  older cursors fail closed instead of being silently re-signed.
+- An array page keeps its shape. Read `X-Next-Cursor` from its headers to start
+  a walk; while a cursor is supplied the body is
+  `{"items": [...], "next_cursor": "..."}`, with `null` on the last page.
+- `cursor` is mutually exclusive with `offset`, and search (`q`) has no cursor
+  yet. `offset` still works but is unstable when another writer changes rows
+  between pages.
 
 ## Webhooks
 
