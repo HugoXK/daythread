@@ -49,6 +49,8 @@ Rules:
   carries `aria-pressed="true"`. It is hidden when scripting is off.
 - Server rendering stays theme-agnostic: no per-user theme column, no tenant
   data in the script, no change to CSP or CSRF.
+- With scripting off the light palette is served and the switch is hidden;
+  `auto` is a progressive enhancement, not a no-JS guarantee.
 
 ## 3. Type scale
 
@@ -141,3 +143,5 @@ Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focus
 - Media queries: `1120px` stacks the two main columns, `900px` collapses the rail, `700px` collapses list headers, `560px` collapses forms.
 - Any new color must be added as a token first in both palettes, then used. No raw hex in component rules except brand SVG fills.
 - Component CSS must not target `[data-theme]`; theme changes belong in the token block.
+- `:has()` is used only for the one-card connector grid. Browsers without it
+  fall back to the multi-column grid; no layout may depend on it.
