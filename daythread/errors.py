@@ -70,6 +70,7 @@ _TAXONOMY = {
     "sync_conflict_locked": (403, "policy", False, "Re-read the conflict with the sensitive opt-in (`--include-sensitive`) only if you mean to see and overwrite that value.", "Sync conflict locked"),
     "precondition_required": (428, "usage", False, "Read the fact and send its ETag in `If-Match`; the API does not accept an unconditional fact write.", "Precondition required"),
     "precondition_failed": (412, "conflict", False, "The fact changed since that ETag; `GET /v1/facts/<id>` again and retry with the fresh tag.", "Precondition failed"),
+    "invalid_cursor": (400, "usage", False, "Resync from the first page: drop `cursor` and walk `limit` again; a cursor is bound to one endpoint, one filter set and one home.", "Invalid cursor"),
     "invalid_host": (400, "usage", False, "Request the API through the loopback host printed by `dt serve`.", "Invalid host"),
     "connector_manifest_invalid": (400, "usage", False, "Fix the manifest field named in the detail; `dt connector validate <path>` reports the JSON path and the expected shape.", "Invalid connector manifest"),
     "connector_manifest_unreadable": (500, "internal", True, "Retry when the file or mount is reachable again; if it persists, copy the manifest to local disk and rerun `dt connector validate <path>`.", "Connector manifest unreadable"),

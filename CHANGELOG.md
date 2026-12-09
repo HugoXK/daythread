@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `GET /v1/facts` pages by signed keyset cursor as well as offset (#106). The
+  sort key is total (`updated_at` plus `id`), so a concurrent insert or delete
+  cannot repeat or skip a row. A cursor binds the endpoint, filter set and home,
+  reveals no row id as readable text, and is refused `400 invalid_cursor` when
+  tampered, truncated, replayed under other filters or minted under another
+  home. An array page keeps its shape and exposes `X-Next-Cursor`; cursor pages
+  return `{"items": [...], "next_cursor": ...}` with `null` on the last page.
+  `offset` still works but is documented as unstable under concurrent writes.
+  `/v1/runs` and `/v1/notifications` follow in the next slice.
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
   failed precondition, `5` policy or authentication denied, `6` budget
