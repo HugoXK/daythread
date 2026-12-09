@@ -3896,6 +3896,7 @@ def _db(args: argparse.Namespace, conn) -> None:
             plan,
             accept_drift=args.db_accept_drift,
             snapshot=False if args.db_no_snapshot else None,
+            bounded=args.target is not None,
         )
         payload = migrations.status(conn)
         payload["from"] = plan.current
