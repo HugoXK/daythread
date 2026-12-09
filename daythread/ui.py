@@ -959,8 +959,6 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
 .mini-stat{display:flex;flex-direction:column;gap:1px;padding:8px 9px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,.018)}
 .mini-stat strong{font-size:17px;line-height:1;letter-spacing:-.03em}
 .mini-stat span{font-size:8.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:600;line-height:1.25}
-.memory-predicate{color:var(--muted);font-weight:600}
-.memory-predicate::after{content:" · ";color:var(--faint);font-weight:400}
 .empty code{color:var(--muted)}
 .empty a{color:var(--accent);text-decoration:none}
 .empty a:hover{text-decoration:underline}
@@ -973,6 +971,7 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
 }
 @media (max-width:700px){
  .hero.hero-v3 .hero-foot{grid-template-columns:minmax(0,1fr)}
+ .hero-v3 .hero-stat,.hero-v3 .hero-stat:nth-child(odd){padding-left:22px}
  .hero-v3 .hero-stat:nth-child(2){border-top:1px solid var(--border)}
 }
 .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 14px}
@@ -1695,7 +1694,7 @@ def today_page(
             '<li class="memory-row">'
             '<span class="memory-subject">{subject}</span>'
             '<span class="memory-fact"><span class="memory-predicate">'
-            "{predicate}</span>{value}</span></li>".format(
+            "{predicate}</span> &middot; {value}</span></li>".format(
                 subject=esc(fact.get("subject_id") or "memory"),
                 predicate=esc(fact.get("predicate") or "fact"),
                 value=esc(_compact(fact.get("object"), 72)),
