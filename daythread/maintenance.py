@@ -67,7 +67,9 @@ def prune(
     clock: the connector governor's usage rows are judged against
     ``USAGE_RETENTION_DAYS``, so a frozen test clock that has aged past that
     window would otherwise have its "current" quota rows trimmed as if they
-    were old.
+    were old.  It governs every table pruned below except the audit chain,
+    which ``obs.prune_audit`` keeps on wall time and its own export/anchoring
+    rules.
     """
     if older_than_days < 0:
         raise ValueError("older_than_days must be >= 0")
@@ -75,6 +77,13 @@ def prune(
     reference = datetime.now(timezone.utc) if now is None else now
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=timezone.utc)
+    else:
+        # Every retention comparison below is lexicographic against stored UTC
+        # timestamps, so an aware clock in another offset has to be converted,
+        # not merely accepted: `+08:00` formats to a cutoff that sorts out of
+        # order and deletes rows still inside the window.  Same contract as
+        # `connector_governor._utc`.
+        reference = reference.astimezone(timezone.utc)
     cutoff = (reference - timedelta(days=int(older_than_days))).replace(
         microsecond=0
     ).isoformat()
