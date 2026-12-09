@@ -1,48 +1,64 @@
 # Daythread UI system
 
-Status: v2 · 2026-12-07
+Status: v4 · 2026-12-09
 Scope: the server-rendered operator shell (`daythread/ui.py`). This is the source of truth for tokens, page templates, states, and the connector surface.
 
 ## 1. Constraints
 
 - Server-rendered HTML; JavaScript is optional. Every mutation is a normal HTML form with a CSRF field and a 303 redirect.
-- One inline `<style nonce=...>` and one inline `<script nonce=...>` per response. No third-party CSS, fonts, images, or CDNs.
+- Every inline `<style>` / `<script>` carries the per-response CSP nonce. No third-party CSS, fonts, images, or CDNs.
 - No `style="..."` attributes; the a11y suite greps for them.
 - Icons are inline SVG using `currentColor`; connector marks are local geometry, never remote images.
 - Target: 1440px desktop, 390px mobile, keyboard-only, `prefers-reduced-motion`.
+- Light and dark are both first-class. The palette is a token swap, never a second component stylesheet.
 
 ## 2. Tokens
 
-| Token | Value | Use |
-|---|---|---|
-| `--bg` | `#0a0b0d` | page canvas |
-| `--panel` | `#14151a` | cards and page sections |
-| `--panel-2` | `#1a1b21` | raised rows / hover |
-| `--panel-3` | `#0e0f12` | inset fields, inline code |
-| `--border` | `#26282f` | default divider |
-| `--border-strong` | `#363943` | inputs, active cards |
-| `--text` | `#f5f6f8` | primary text |
-| `--muted` | `#a6acb7` | body copy, secondary actions |
-| `--faint` | `#7f8794` | labels, metadata |
-| `--accent` | `#a3adff` | focus, links, primary |
-| `--ok` / `--warn` / `--bad` | `#5fe0a0` / `#f2c063` / `#ff93a6` | status only |
-| `--radius` / `--radius-sm` | `12px` / `8px` | panels / controls |
+Light (`:root`) is the base palette; `html[data-theme=dark]` swaps the same
+token names to warm ink. Component rules never branch on the theme.
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| `--bg` | `#f4ede1` | `#14100b` | page canvas |
+| `--panel` | `#fffaf2` | `#1d1812` | cards and page sections |
+| `--panel-2` | `#f8f1e5` | `#241e16` | raised rows / hover |
+| `--rail-bg` | `#efe7d9` | `#17130e` | navigation rail |
+| `--border` / `--border-strong` | ink @ 14% / 26% | parchment @ 10% / 20% | dividers / inputs |
+| `--text` | `#221a11` | `#f4ead8` | primary text |
+| `--muted` | `#6b5f50` | `#bcae97` | body copy, secondary actions |
+| `--faint` | `#7b6e5a` | `#9c8d77` | labels, metadata |
+| `--accent` | `#ab4326` | `#e59a5a` | focus, links, primary |
+| `--on-accent` | `#fffaf2` | `#14100b` | text on an accent fill |
+| `--ok` / `--warn` / `--bad` | `#3f7a57` / `#9a6518` / `#ad3a3a` | `#7fc29a` / `#e0b063` / `#e88585` | status only |
+| `--radius` / `--radius-sm` | `18px` / `12px` | same | panels / controls |
 
 Rules:
 
 - Color is status, not decoration. A card is neutral; only a badge or a left border carries meaning.
 - `--faint` is for metadata that is not required to act. Never use it for body copy.
 - Accent is reserved for one focus action per view.
+- Every new color enters both token blocks first, then a component rule references it.
+- Surfaces use `--shadow`; do not hard-code a light or dark shadow in a component.
+
+### Theme selection
+
+- `auto` follows `prefers-color-scheme`; `light` and `dark` pin a palette.
+- The choice is stored in `localStorage` under `daythread-theme`; the boot
+  script applies `data-theme` before first paint, so reloads do not flash.
+- The control is a `role="group"` of three native buttons; the active option
+  carries `aria-pressed="true"`. It is hidden when scripting is off.
+- Server rendering stays theme-agnostic: no per-user theme column, no tenant
+  data in the script, no change to CSP or CSRF.
 
 ## 3. Type scale
 
 | Role | Size / weight / tracking |
 |---|---|
-| Page title `h1` | 30px / 600 / -0.035em |
-| Hero time | 38px / 600 / -0.045em |
-| Section title `h2` | 11px / 600 / 0.13em uppercase |
-| Card title `h3` | 14.5–15px / 600 / -0.012em |
-| Body | 13–14px / 400 |
+| Page title `h1` | 42px serif / 600 / -0.025em |
+| Hero time | 58px serif / 600 / -0.035em |
+| Section title `h2` | 9.5px mono / 600 / 0.13em uppercase |
+| Card title `h3` | 17px serif / 600 / -0.01em |
+| Body | 13.5px / 400 |
 | Meta | 11–11.5px / 400; tabular numerals on times |
 | Label | 9.5–10px / 600 / 0.1em uppercase |
 
@@ -122,5 +138,6 @@ Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focus
 - Tokens and layout live in `_CSS` in `daythread/ui.py`.
 - New components follow the existing flat class names (`.panel`, `.card`, `.badge`, `.chip`, `.queue`, `.connector-*`).
 - Prefer one `display:grid` declaration for a new row/card; avoid nesting wrappers.
-- Media queries: `900px` collapses the rail, `700px` collapses list headers, `560px` collapses forms.
-- Any new color must be added as a token first, then used. No raw hex in component rules except brand SVG fills.
+- Media queries: `1120px` stacks the two main columns, `900px` collapses the rail, `700px` collapses list headers, `560px` collapses forms.
+- Any new color must be added as a token first in both palettes, then used. No raw hex in component rules except brand SVG fills.
+- Component CSS must not target `[data-theme]`; theme changes belong in the token block.
