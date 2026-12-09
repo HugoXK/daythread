@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- A plan can wait without holding a process (#60). Two step tools suspend the
+  run instead of running anything: `wait.until` takes an offset-carrying `at`
+  (a naive timestamp is refused at plan time), and `human.input` takes a
+  `prompt`, a JSON `schema` and an optional `expires_in`/`assignee` and stores
+  one row in the new `human_tasks` table. The suspended run keeps no lease and
+  carries `wake_at`, `waiting_on` and `wait_reason`, so a restart does not lose
+  the wait; `dt runs --waiting` lists it, and the scheduler tick wakes a due
+  timer through the existing lease/fencing claim, so two racing ticks wake it
+  exactly once and a late wake records `late_by_seconds`. `dt run wake <id>`
+  (and `POST /v1/runs/{id}/wake`) resumes a run explicitly before `wake_at`.
+  `dt human list|show|answer` and `GET/POST /v1/human_tasks` handle the
+  questions: the answer is validated field by field against its schema (unknown
+  keys refused unless `additionalProperties: true`, and a step with no schema
+  takes a free-form object), only the assignee may
+  answer, the ledger and audit chain keep the answer's keys, SHA-256 and byte
+  count but never its value, and an answer never approves a run - it makes the
+  run due for the normal wake path. A task past `expires_at` becomes
+  `timed_out` and its run closes `timed_out` with `human_task_timed_out`.
+  Migration v42 is destructive (pre-migration snapshot) and adds the wait
+  columns, `human_tasks` and its indexes. Risk T2; undo = restore the
+  pre-migration snapshot (reverting the code alone cannot open a v42 store).
 - Native notification adapters deliver through a fixed argv (#104):
   `osascript` on macOS, `notify-send` on Linux, or an explicit
   `--adapter command --command PATH` that receives `title` and `body` as two

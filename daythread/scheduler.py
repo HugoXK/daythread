@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import brief, maintenance, memory, obs, proactivity, webhook
+from . import brief, human, maintenance, memory, obs, proactivity, timers, webhook
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import ValidationError, coerce_error
 
@@ -24,6 +24,12 @@ def tick(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     moment = now or datetime.now(timezone.utc)
+    # #60: every tick is a chance to catch up.  A process that was down while a
+    # timer came due wakes it here, before the job runs, so a scheduled brief
+    # never delays a run the user is waiting on.
+    expired = human.expire(conn, now=moment)
+    woken = timers.wake_due(conn, home, now=moment)
+    wake_info = {"wakeups": len(woken), "human_tasks_expired": len(expired)}
     selected_job = job or ("morning" if moment.hour < 12 else "evening")
     if selected_job not in JOBS:
         raise ValidationError("unknown job: {} (expected {})".format(selected_job, ", ".join(JOBS)))
@@ -36,6 +42,8 @@ def tick(
         result = row_to_dict(existing)
         result["detail"] = json_load(result["detail"])
         result["already_ran"] = True
+        result["wakeups"] = wake_info["wakeups"]
+        result["human_tasks_expired"] = wake_info["human_tasks_expired"]
         return result
 
     run_id = uuid4().hex
@@ -131,6 +139,7 @@ def tick(
             )
             conn.commit()
 
+        detail.update(wake_info)
         conn.execute(
             """
             UPDATE scheduler_runs SET finished_at = ?, status = ?, detail = ?
@@ -179,6 +188,8 @@ def tick(
     result = row_to_dict(row)
     result["detail"] = json_load(result["detail"])
     result["already_ran"] = False
+    result["wakeups"] = wake_info["wakeups"]
+    result["human_tasks_expired"] = wake_info["human_tasks_expired"]
     return result
 
 

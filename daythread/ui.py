@@ -734,7 +734,7 @@ def today_view(conn) -> Dict[str, Any]:
         "inbox": inbox_items,
         "inbox_counts": {
             kind: sum(1 for item in inbox_items if item["kind"] == kind)
-            for kind in ("approval", "conflict", "commitment", "task")
+            for kind in ("approval", "human_task", "conflict", "commitment", "task")
         },
         "task_counts": task_counts,
         "headline": "{} · {} due · {}".format(
@@ -1850,6 +1850,8 @@ def today_page(
     waiting_parts = []
     if inbox_counts.get("approval"):
         waiting_parts.append(_count(inbox_counts["approval"], "approval"))
+    if inbox_counts.get("human_task"):
+        waiting_parts.append(_count(inbox_counts["human_task"], "human task"))
     if inbox_counts.get("conflict"):
         waiting_parts.append(_count(inbox_counts["conflict"], "conflict"))
     if inbox_counts.get("commitment"):
@@ -4674,6 +4676,7 @@ _RUN_STATE_CHOICES = (
     "undone",
     "undo_failed",
     "cancelled",
+    "timed_out",
 )
 
 
@@ -4682,7 +4685,8 @@ def _state_class(state: str) -> str:
         return "ok"
     if state in ("pending_approval", "running", "queued"):
         return "warn"
-    if state in ("failed", "undo_failed", "denied", "rejected", "cancelled"):
+    if state in ("failed", "undo_failed", "denied", "rejected", "cancelled",
+                  "timed_out"):
         return "bad"
     return ""
 

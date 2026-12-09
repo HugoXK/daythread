@@ -34,6 +34,7 @@ from . import (
     consent,
     controls,
     events,
+    human,
     memory,
     migrations,
     models,
@@ -46,6 +47,7 @@ from . import (
     scheduler,
     syncops,
     tasks,
+    timers,
     ui,
     webhook,
 )
@@ -1223,12 +1225,54 @@ def _make_handler(
                     )
                 if action == "cancel":
                     return 200, runtime.display_run(runtime.cancel_run(conn, run_id))
+                if action == "wake":
+                    # #60: waking is explicit here, so a run whose timer is not
+                    # due yet can still be resumed by the operator who decided
+                    # the wait no longer applies.
+                    result = timers.wake_run(conn, home, run_id, manual=True)
+                    return 200, {
+                        "woke": True,
+                        "late_by_seconds": result["late_by_seconds"],
+                        "run": runtime.display_run(runtime.get_run(conn, run_id)),
+                    }
                 if action == "recover":
                     recovered = runtime.recover_stale_runs(conn, run_id=run_id)
                     return 200, {
                         "recovered": bool(recovered),
                         "run": runtime.display_run(runtime.get_run(conn, run_id)),
                     }
+            if method == "GET" and path == "/v1/human_tasks":
+                status = query.get("status", [""])[0] or None
+                limit, _offset = _paging(query)
+                tasks = [
+                    human.describe(task)
+                    for task in human.list_tasks(conn, status=status, limit=limit)
+                ]
+                return 200, {
+                    "tasks": tasks,
+                    "count": len(tasks),
+                    "pending": human.count_pending(conn),
+                }
+            if method == "GET" and path.startswith("/v1/human_tasks/"):
+                parts = path.split("/")
+                task = human.get(conn, parts[3])
+                if len(parts) > 4 and parts[4] != "answer":
+                    raise error_for_code("not_found", "no such human task path")
+                return 200, human.describe(task)
+            if method == "POST" and path.startswith("/v1/human_tasks/") and path.endswith("/answer"):
+                parts = path.split("/")
+                response = body.get("response") if isinstance(body, dict) else None
+                task = human.answer(conn, parts[3], response, actor="user")
+                woken = timers.wake_due(conn, home)
+                run = runtime.display_run(runtime.get_run(conn, task["run_id"]))
+                return 200, {
+                    "task": human.describe(human.get(conn, task["id"])),
+                    "run": run,
+                    "woken": [
+                        {"id": item["id"], "late_by_seconds": item["late_by_seconds"]}
+                        for item in woken
+                    ],
+                }
             if method == "GET" and path == "/v1/candidates":
                 limit, offset = _paging(query)
                 return 200, proactivity.list_candidates(
@@ -2821,6 +2865,57 @@ def _openapi() -> Dict[str, Any]:
                 }
             },
             "/v1/runs/{id}/reject": {"post": {"summary": "Reject a run"}},
+            "/v1/runs/{id}/wake": {
+                "post": {
+                    "summary": "Wake a run a durable wait suspended",
+                    "description": (
+                        "Answers 409 unless the run is `waiting`. Waking is "
+                        "explicit, so it does not wait for `wake_at`; the wake "
+                        "record keeps `late_by_seconds` when the timer was already "
+                        "due, and the run resumes from the same checkpoint under "
+                        "the normal lease/fencing claim."
+                    ),
+                }
+            },
+            "/v1/human_tasks": {
+                "get": {
+                    "summary": "List human tasks",
+                    "description": (
+                        "A human task is a durable question a run is waiting on. "
+                        "`status` is one of pending, answered, timed_out; "
+                        "`pending` in the payload is the count of pending tasks "
+                        "across the store."
+                    ),
+                    "parameters": [
+                        {
+                            "name": "status",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["pending", "answered", "timed_out"],
+                            },
+                        },
+                        _limit(),
+                    ],
+                }
+            },
+            "/v1/human_tasks/{id}": {"get": {"summary": "Get a human task"}},
+            "/v1/human_tasks/{id}/answer": {
+                "post": {
+                    "summary": "Answer a pending human task",
+                    "description": (
+                        "The body is `{\"response\": {...}}`. The answer validates "
+                        "against the task's JSON schema; unknown keys, missing "
+                        "required keys and wrong types answer 400 with the field "
+                        "path. Only a pending, unexpired task accepts an answer "
+                        "(409 otherwise), and the bearer token acts as the "
+                        "assignee `user`, so a task assigned to a device must be "
+                        "answered on that device. Answering never approves a run: "
+                        "it only makes a waiting run due, and the scheduler or "
+                        "this request wakes it through the same path as a timer."
+                    ),
+                }
+            },
             "/v1/runs/{id}/undo": {"post": {"summary": "Undo a run"}},
             "/v1/runs/{id}/compensate": {
                 "post": {

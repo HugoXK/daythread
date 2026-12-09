@@ -627,9 +627,10 @@ re-import < 2s, and zero duplicate facts.
 dt plan "<intent>" [--execute] [--file plan.json] [--taint untrusted]
                   [--on-failure compensate|stop] [--allow-irreversible]
 dt act <tool> --arg k=v [--taint untrusted]
-dt runs [--stale] | show <id> | ledger <id> --verify
+dt runs [--stale] [--waiting] | show <id> | ledger <id> --verify
 dt run show <id>              # lease owner, expiry and fencing token
 dt run recover [<id>] [--dry-run]
+dt run wake <id>               # resume a waiting run now, before its wake_at
 dt receipt <id> [--json] [--out PATH]   # finished runs only; Markdown by default
 dt receipt <id> --approval-receipt [--out PATH]  # HMAC-signed decision, JSON
 dt receipt <id> --verify | dt receipt --input FILE --verify  # recompute and check
@@ -788,6 +789,59 @@ matches the last step all report `first broken step: <seq>`. `--verify` cannot
 be combined with `--out` or `--json` (it exits 1). `dt ledger <id> --verify`
 keeps its old lines and exit codes; on a migrated database it also prints one
 `checkpoints:` line (see below), which is additive.
+
+## Durable waits and human tasks
+
+```bash
+dt runs --waiting              # runs a timer or a question suspended
+dt run wake <id>               # resume now, before the timer is due
+dt human list [--status pending|answered|timed_out] [--limit N] [--json]
+dt human show <id> [--json]
+dt human answer <id> --response '{"ok": true}'
+dt human answer <id> --response-file answer.json   # `-` reads stdin
+                    [--as ACTOR] [--no-run]
+```
+
+A plan may carry two step tools that pause it instead of running something.
+`wait.until` takes an `at` timestamp that must carry its offset (`…Z` or
+`…+08:00`); a naive timestamp is refused at plan time, because 09:00 without an
+offset is a different instant on every device. `human.input` takes `prompt`,
+a JSON `schema`, and an optional `expires_in` (`30m`-style duration) and
+`assignee`; the run suspends with one row in the `human_tasks` table and
+`waiting_on` naming the task. Neither tool executes anything directly: calling
+one outside the runtime is refused, and a step's wait consumes no launch budget.
+
+The run row carries `wake_at` (UTC), `waiting_on` (JSON: the step, and the
+`human_task` id when there is one) and `wait_reason` (`wait_until` or
+`human_input`). A suspended run keeps no lease, so a crashed executor leaves
+nothing to fence; `dt runs --waiting` lists the suspended runs and
+`dt run wake <id>` clears the wait explicitly, recording `manual: true` and
+`early_by_seconds` in the `run.woken` ledger step. A manual wake resumes against
+the timer's own moment, so the run does not fall straight back to sleep.
+
+A due timer is woken by `dt tick` (or a `dt daemon` tick) through the same
+lease/fencing claim the executor uses, so two ticks that race wake a run exactly
+once. The `run.woken` step records `late_by_seconds` when the tick ran after
+`wake_at`; the process must be running for the wake to happen, and a restart
+does not lose the wait. A wake whose clock is behind the run's last write is
+recorded as `run.clock_anomaly` rather than trusted silently.
+
+An answer is untrusted input. `dt human answer` validates the response against
+the task's schema (type, `enum`, `minLength`/`maxLength`,
+`minimum`/`maximum`, `required`, `items`, depth ≤ 8, ≤ 64 KiB); a key the schema
+does not name is refused unless it sets `additionalProperties: true`; a step
+that declares no schema at all accepts a free-form object. Only the
+task's `assignee` may answer (`--as`, default `user`). The ledger and the audit
+chain keep the answer's keys, its SHA-256 and its byte count — never the value —
+and the answer does not approve the run: it marks the task `answered` and makes
+the run due, then `dt human answer` runs the same wake path (`--no-run` leaves
+that to the next `dt tick`). Answering twice is `409 conflict`. A pending task
+past `expires_at` becomes `timed_out` and its run closes `timed_out` with
+`human_task_timed_out`, instead of waiting forever.
+
+Migration v42 (destructive, with a pre-migration snapshot) adds the wait columns,
+the `human_tasks` table and its indexes; a store below v42 needs
+`dt db migrate` before these commands can read a run.
 
 ## Merkle checkpoints and inclusion proofs
 

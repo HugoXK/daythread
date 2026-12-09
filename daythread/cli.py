@@ -37,6 +37,7 @@ from . import (
     entities,
     evidence,
     export,
+    human,
     i18n,
     maintenance,
     mcp,
@@ -65,6 +66,7 @@ from . import (
     skills,
     sync,
     syncops,
+    timers,
     tools,
     vectors,
     webhook,
@@ -592,6 +594,37 @@ def build_parser() -> argparse.ArgumentParser:
     task_update.add_argument("--status")
     task_update.add_argument("--due")
 
+    human_p = sub.add_parser(
+        "human", help="durable questions a run is waiting on"
+    )
+    human_sub = human_p.add_subparsers(dest="human_cmd", required=True)
+    human_list = human_sub.add_parser("list", help="list human tasks")
+    human_list.add_argument(
+        "--status", choices=human.STATUSES, default=None, help="only this status"
+    )
+    human_list.add_argument("--limit", type=int, default=50)
+    human_show = human_sub.add_parser("show", help="show one human task")
+    human_show.add_argument("task_id")
+    human_answer = human_sub.add_parser(
+        "answer", help="answer a pending task and resume its run"
+    )
+    human_answer.add_argument("task_id")
+    human_answer.add_argument(
+        "--response", default=None, metavar="JSON", help="the answer as a JSON object"
+    )
+    human_answer.add_argument(
+        "--response-file", default=None, metavar="PATH",
+        help="read the JSON answer from a file (`-` for stdin)",
+    )
+    human_answer.add_argument(
+        "--as", dest="actor", default="user", metavar="ACTOR",
+        help="who answers; must be the task's assignee (default: user)",
+    )
+    human_answer.add_argument(
+        "--no-run", action="store_true",
+        help="record the answer but leave the run for the next tick",
+    )
+
     brief_p = sub.add_parser("brief", help="print the morning or evening brief")
     brief_p.add_argument("--evening", action="store_true")
     brief_p.add_argument(
@@ -645,6 +678,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only runs whose lease expired (crashed or unreachable executors)",
     )
+    runs.add_argument(
+        "--waiting",
+        action="store_true",
+        help="only runs a durable wait (timer or human task) suspended",
+    )
 
     run = sub.add_parser("run", help="inspect or recover a run's lease")
     run_sub = run.add_subparsers(dest="run_cmd", required=True)
@@ -657,6 +695,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_recover.add_argument(
         "--dry-run", action="store_true", help="report what would be recovered"
     )
+    run_wake = run_sub.add_parser(
+        "wake", help="wake a run a durable wait suspended, now"
+    )
+    run_wake.add_argument("run_id")
 
     show = sub.add_parser("show", help="show a run and its ledger steps")
     show.add_argument("run_id")
@@ -1539,6 +1581,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _entity(args, conn)
     elif cmd == "task":
         _task(args, conn, home)
+    elif cmd == "human":
+        _human(args, conn, home)
     elif cmd == "brief":
         kind = args.kind or ("evening" if args.evening else "morning")
         record = brief.compose(
@@ -1563,13 +1607,19 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         )
         _print_run(run, args.as_json)
     elif cmd == "runs":
-        runs = runtime.stale_runs(conn) if args.stale else runtime.list_runs(conn, limit=args.limit)
-        runs = [runtime.display_run(item) for item in runs]
+        if args.waiting:
+            runs = [runtime.display_run(item) for item in timers.waiting_runs(conn)]
+        else:
+            runs = runtime.stale_runs(conn) if args.stale else runtime.list_runs(conn, limit=args.limit)
+            runs = [runtime.display_run(item) for item in runs]
         if args.as_json:
             _print_json(runs)
         else:
             if not runs:
-                print("no stale runs" if args.stale else "no runs yet")
+                if args.waiting:
+                    print("no waiting runs")
+                else:
+                    print("no stale runs" if args.stale else "no runs yet")
             for run in runs:
                 line = "{}  {:<18} {:<10} risk={:<11} {}".format(
                     run["id"][:8], run["state"], run["tool"], run["risk"], run["intent"]
@@ -1580,7 +1630,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                     )
                 print(line)
     elif cmd == "run":
-        _run_lease_command(args, conn)
+        _run_lease_command(args, conn, home)
     elif cmd == "show":
         _print_run(runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True)
     elif cmd == "approve":
@@ -2349,6 +2399,75 @@ def _fact(args: argparse.Namespace, conn) -> None:
                         "would import" if args.dry_run else "imported", count
                     )
                 )
+
+
+def _human(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.human_cmd == "list":
+        tasks = [
+            human.describe(task)
+            for task in human.list_tasks(
+                conn, status=args.status, limit=args.limit
+            )
+        ]
+        if args.as_json:
+            _print_json(tasks)
+            return
+        if not tasks:
+            print("no human tasks")
+            return
+        for task in tasks:
+            print(
+                "{}  {:<10} expires={}  {:<8} {}".format(
+                    task["id"][:8],
+                    task["status"],
+                    task.get("expires_at") or "-",
+                    task.get("assignee") or "-",
+                    (task.get("prompt") or "")[:60],
+                )
+            )
+        return
+    if args.human_cmd == "show":
+        task = human.get(conn, args.task_id)
+        if args.as_json:
+            _print_json(task)
+            return
+        print("{}  {}  run={}  step={}".format(
+            task["id"], task["status"], task["run_id"], task["step_id"]
+        ))
+        print("prompt: {}".format(task["prompt"]))
+        print("assignee: {}  expires: {}".format(
+            task.get("assignee") or "-", task.get("expires_at") or "-"
+        ))
+        print("schema: {}".format(json.dumps(task.get("schema") or {}, sort_keys=True)))
+        if task["status"] == human.ANSWERED:
+            print("response: {}".format(
+                json.dumps(task.get("response") or {}, sort_keys=True)
+            ))
+        return
+    raw = args.response
+    if args.response_file:
+        text = sys.stdin.read() if args.response_file == "-" else Path(args.response_file).read_text(encoding="utf-8")
+        raw = text
+    if raw is None:
+        raise ValidationError(
+            "answer needs --response JSON or --response-file PATH"
+        )
+    try:
+        response = json.loads(raw)
+    except ValueError:
+        raise ValidationError("--response must be a JSON object")
+    task = human.answer(conn, args.task_id, response, actor=args.actor)
+    woken = [] if args.no_run else timers.wake_due(conn, home)
+    state = runtime.get_run(conn, task["run_id"])["state"]
+    payload = {"task": task, "run_state": state, "woken": woken}
+    if args.as_json:
+        _print_json(payload)
+        return
+    print("{}  answered  run={}  state={}".format(
+        task["id"][:8], task["run_id"][:8], state
+    ))
+    if args.no_run:
+        print("next: dt tick  (or `dt run wake {}`)".format(task["run_id"]))
 
 
 def _task(args: argparse.Namespace, conn, home: Path) -> None:
@@ -5283,7 +5402,18 @@ def _parse_kv(values: List[str]) -> Dict[str, str]:
     return parsed
 
 
-def _run_lease_command(args: argparse.Namespace, conn) -> None:
+def _run_lease_command(args: argparse.Namespace, conn, home) -> None:
+    if args.run_cmd == "wake":
+        result = timers.wake_run(conn, home, args.run_id, manual=True)
+        if args.as_json:
+            _print_json(result)
+            return
+        print(
+            "{}  {}  late_by_seconds={}".format(
+                result["id"][:8], result["state"], result["late_by_seconds"]
+            )
+        )
+        return
     if args.run_cmd == "show":
         _print_run(
             runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True
