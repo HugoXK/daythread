@@ -176,7 +176,13 @@ gap, or a database that is newer than the binary.
 
 - Each migration runs in its own `BEGIN IMMEDIATE` transaction; a failure rolls
   back that migration only and leaves the previous version intact and resumable.
-- `--target N` is forward-only and bounded by the build's latest version.
+- `--target N` is forward-only and bounded by the build's latest version. On a
+  database that already holds a schema and has pending work, a bounded target
+  also requires a pre-migration snapshot: if the batch holds no destructive
+  migration the engine would take none, so `--target` refuses before writing
+  and names the target. Take a backup, or pass `--no-snapshot` explicitly to
+  accept the risk; a batch that does hold a destructive migration snapshots as
+  usual and proceeds.
 - `--dry-run` prints the plan without creating or migrating the database.
 - A batch containing a destructive migration snapshots the database to
   `$HOME/backups/pre-migrate-v<from>-to-v<to>-<utc>-<pid>.db`, created

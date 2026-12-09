@@ -739,6 +739,7 @@ def apply(
     accept_drift: bool = False,
     snapshot: Optional[bool] = None,
     snapshot_dir: Optional[Path] = None,
+    bounded: bool = False,
 ) -> int:
     entries = registry()
     if plan_.drift:
@@ -763,12 +764,25 @@ def apply(
             )
     if not plan_.pending:
         return ApplyResult(current_version(conn))
-    _ensure_registry_table(conn)
     want_snapshot = snapshot
     if want_snapshot is None:
         want_snapshot = plan_.current > 0 and any(
             item.destructive for item in plan_.pending
         )
+    # #119: a bounded target can stop at a non-head version, and the current
+    # batch may hold no destructive migration, so the engine would take no
+    # snapshot. That is exactly the shape that strands a database with no way
+    # back, so refuse before a single byte is written unless the operator
+    # accepted the risk with `--no-snapshot` or the batch already takes one.
+    if bounded and plan_.current > 0 and not want_snapshot and snapshot is not False:
+        raise MigrationError(
+            "refusing bounded target v{}: this batch takes no pre-migration "
+            "snapshot and a partial database would have no way back; take a "
+            "backup first, or re-run with --no-snapshot to accept the risk".format(
+                plan_.target
+            )
+        )
+    _ensure_registry_table(conn)
     snapshot_path = _snapshot(conn, plan_, snapshot_dir) if want_snapshot else None
     foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
     previous_isolation = conn.isolation_level

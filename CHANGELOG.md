@@ -40,6 +40,13 @@
   clears it (audited as `model.cache_cleared`). Migration v40 adds the column
   and backfills existing rows to `normal`; reverting the code needs a restored
   copy. Risk T1; undo = the cache refills itself, nothing canonical is deleted.
+- `dt db migrate --target N` no longer risks stranding an existing database
+  (#119). A bounded target can stop below the head version, and the old
+  snapshot rule only fired for destructive batches, so a non-destructive
+  bounded run wrote with no backup. It now refuses before writing and names the
+  target when no snapshot would be taken; take a backup or pass
+  `--no-snapshot` explicitly. A batch that does contain a destructive migration
+  snapshots as before and proceeds.
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
   failed precondition, `5` policy or authentication denied, `6` budget

@@ -406,6 +406,42 @@ class MigrationCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("verdict:     ok", out)
 
+    def test_bounded_target_refuses_without_a_snapshot_and_writes_nothing(self):
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "1",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, _, err = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "2"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("v2", err)
+        self.assertIn("snapshot", err)
+        code, out, _ = run_cli(["--home", str(self.home), "db", "status", "--json"])
+        self.assertEqual(json.loads(out)["current"], 1)
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "2",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", str(self.home), "db", "status", "--json"])
+        self.assertEqual(json.loads(out)["current"], 2)
+
+    def test_bounded_target_with_a_destructive_step_snapshots_and_proceeds(self):
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "4",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, _, err = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "5"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(list(
+            (self.home / "backups").glob("pre-migrate-v4-to-v5-*.db")
+        ))
+
     def test_verify_fails_on_tampered_checksum(self):
         run_cli(["--home", str(self.home), "db", "migrate"])
         conn = sqlite3.connect(str(self.db_path))
