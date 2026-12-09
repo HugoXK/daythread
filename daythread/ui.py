@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from . import (
+    breakers,
     brief,
     budgets,
     commitments,
@@ -30,7 +31,9 @@ from . import (
     planner,
     proactivity,
     runtime,
+    scheduler,
     syncops,
+    webhook,
 )
 from . import connectors as connectors_module
 from . import tasks as tasks_module
@@ -50,6 +53,7 @@ __all__ = [
     "palette_items",
     "run_detail_page",
     "runs_page",
+    "system_page",
     "tasks_page",
     "today_page",
     "today_view",
@@ -365,6 +369,15 @@ def _brief_time(value: Any) -> str:
     if len(text) == 10:
         return parsed.strftime("%b %d")
     return parsed.strftime("%H:%M")
+
+
+def _health_time(value: Any) -> str:
+    """Health timestamps keep the date; a run or expiry is not always today."""
+    parsed = _parse_moment(str(value or ""))
+    if parsed is None:
+        return str(value or "") or "—"
+    today = parsed.date() == datetime.now(timezone.utc).date()
+    return parsed.strftime("%H:%M" if today else "%b %d %H:%M")
 
 
 def _clock_label(moment: Optional[datetime] = None) -> str:
@@ -818,6 +831,12 @@ h3{font-size:15px;line-height:1.4;letter-spacing:-.012em;font-weight:600;margin:
 .action-card:hover .action-go{color:var(--accent);transform:translateX(2px)}
 .health{font-family:inherit;color:var(--ok);font-weight:600;white-space:nowrap}
 .health::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:1px}
+.health-summary{display:flex;align-items:baseline;flex-wrap:wrap;gap:10px}
+.health-summary .health-label{font-size:17px;font-weight:600;letter-spacing:-.015em}
+.health-reasons{margin:10px 0 0;padding-left:18px;color:var(--muted);font-size:12.5px;line-height:1.6}
+.health-row .panel-head h2{font-size:12.5px;text-transform:none;letter-spacing:0;color:var(--text);margin:0;overflow-wrap:anywhere}
+.health-row p.muted{margin:6px 0 0;font-size:11.5px;line-height:1.55;overflow-wrap:anywhere}
+.health-empty{color:var(--faint);border:1px dashed var(--border);border-radius:10px;padding:14px;font-size:12px;text-align:center}
 .badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;line-height:1.55;letter-spacing:.02em;color:var(--muted);background:var(--panel-3);vertical-align:middle;white-space:nowrap}
 .badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.9}
 .badge.tag{color:var(--muted);background:var(--panel-2);border-color:var(--border)}
@@ -1284,6 +1303,7 @@ _NAV = (
         (
             ("Connections", "/ui/connections"),
             ("Trust", "/ui/trust"),
+            ("System health", "/ui/system"),
         ),
     ),
 )
@@ -1301,6 +1321,7 @@ _NAV_ICONS = {
     "Proactivity": "proactivity",
     "Connections": "connections",
     "Trust": "trust",
+    "System health": "trust",
 }
 
 
@@ -3359,6 +3380,285 @@ def trust_page(
         embed_token=embed_token,
     )
 
+
+
+def system_page(
+    conn,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+) -> str:
+    """Read-only health snapshot: scheduler, webhooks, breakers, connectors."""
+
+    def badge(label: Any, tone: str = "tag") -> str:
+        return '<span class="badge {}">{}</span>'.format(tone, esc(label))
+
+    runs = scheduler.list_scheduler_runs(conn, limit=12)
+    subscriptions = webhook.list_subscriptions(conn, include_inactive=True)
+    try:
+        warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
+    except (TypeError, ValueError):
+        warn_days = 14
+    expiring = webhook.list_subscriptions(conn, expiring_days=warn_days)
+    breaker_rows = [dict(row) for row in breakers.list_rows(conn)]
+    connector_rows = connectors_module.list_connectors(conn)
+    connected = [item for item in connector_rows if item.get("status") == "connected"]
+
+    failed_connectors = [item for item in connector_rows if item.get("error")]
+    open_breakers = [
+        item
+        for item in breaker_rows
+        if item.get("state") in (breakers.OPEN, breakers.HALF_OPEN)
+    ]
+    renewals = [item for item in subscriptions if item.get("renew_required")]
+
+    reasons = []
+    if failed_connectors:
+        reasons.append(
+            "{} connector{} last sync failed".format(
+                len(failed_connectors), "" if len(failed_connectors) == 1 else "s"
+            )
+        )
+    if open_breakers:
+        reasons.append(
+            "{} circuit breaker{} open or probing".format(
+                len(open_breakers), "" if len(open_breakers) == 1 else "s"
+            )
+        )
+    if renewals:
+        count = len(renewals)
+        reasons.append(
+            "{} webhook subscription{} {} renewal".format(
+                count,
+                "" if count == 1 else "s",
+                "needs" if count == 1 else "need",
+            )
+        )
+    elif expiring:
+        reasons.append(
+            "{} webhook subscription{} expire within {} days".format(
+                len(expiring), "" if len(expiring) == 1 else "s", warn_days
+            )
+        )
+    if runs and str(runs[0].get("status")) == "error":
+        reasons.append("the latest scheduler run failed")
+
+    observed = bool(runs or connected or subscriptions or breaker_rows)
+    if not observed:
+        state, state_label, state_tone = "unknown", "No health data yet", "tag"
+    elif reasons:
+        state, state_label, state_tone = "attention", "Needs attention", "bad"
+    else:
+        state, state_label, state_tone = "ok", "All clear", "ok"
+
+    run_items = []
+    for run in runs:
+        status = str(run.get("status") or "unknown")
+        run_items.append(
+            (
+                '<li class="card health-row" data-scheduler-run="{id}">'
+                '<div class="panel-head"><h2>{job} · {scheduled}</h2>'
+                "{status_badge}</div>"
+                '<div class="run-sub"><span class="muted">started {started}</span>'
+                '<span class="muted">finished {finished}</span>{already}</div></li>'
+            ).format(
+                id=esc(run.get("id")),
+                job=esc(run.get("job") or "job"),
+                scheduled=esc(run.get("scheduled_for") or "—"),
+                status_badge=badge(
+                    status,
+                    {"error": "bad", "delivered": "ok", "queued": "warn"}.get(
+                        status, "tag"
+                    ),
+                ),
+                started=esc(_health_time(run.get("started_at"))),
+                finished=esc(_health_time(run.get("finished_at"))),
+                already=badge("already ran") if run.get("already_ran") else "",
+            )
+        )
+
+    subscription_items = []
+    for item in subscriptions:
+        renew_state = str(item.get("renew_state") or "active")
+        tone = (
+            "bad"
+            if item.get("renew_required")
+            else ("warn" if renew_state == "expiring" else "tag")
+        )
+        expiry = _health_time(item.get("expires_at")) if item.get("expires_at") else "never"
+        subscription_items.append(
+            (
+                '<li class="card health-row" data-webhook="{source}">'
+                '<div class="panel-head"><h2>{source}</h2>{renew}</div>'
+                '<div class="run-sub">{provider}{status}'
+                '<span class="muted">expires {expiry}</span></div></li>'
+            ).format(
+                source=esc(item.get("source") or "source"),
+                renew=badge(renew_state, tone),
+                provider=badge(item.get("provider") or "generic"),
+                status=badge(item.get("status") or "unknown"),
+                expiry=esc(expiry),
+            )
+        )
+
+    breaker_items = []
+    for item in breaker_rows:
+        breaker_state = str(item.get("state") or "closed")
+        tone = (
+            "bad"
+            if breaker_state == breakers.OPEN
+            else ("warn" if breaker_state == breakers.HALF_OPEN else "ok")
+        )
+        opened = (
+            _health_time(item.get("opened_at")) if item.get("opened_at") else "not opened"
+        )
+        probe = (
+            _health_time(item.get("next_probe_at"))
+            if item.get("next_probe_at")
+            else "none scheduled"
+        )
+        breaker_items.append(
+            (
+                '<li class="card health-row" data-breaker="{key}">'
+                '<div class="panel-head"><h2><code>{key}</code></h2>{state}</div>'
+                '<div class="run-sub">{failures}'
+                '<span class="muted">opened {opened}</span>'
+                '<span class="muted">next probe {probe}</span></div></li>'
+            ).format(
+                key=esc(item.get("key")),
+                state=badge(breaker_state, tone),
+                failures=badge(
+                    "{} failures".format(int(item.get("failures") or 0))
+                ),
+                opened=esc(opened),
+                probe=esc(probe),
+            )
+        )
+
+    connector_items = []
+    for item in connector_rows:
+        status = str(item.get("status") or "available")
+        error = item.get("error")
+        connector_items.append(
+            (
+                '<li class="card health-row" data-connector-health="{id}">'
+                '<div class="panel-head"><h2>{name}</h2>{status}</div>'
+                '<div class="run-sub"><span class="muted">last sync {last}</span>'
+                "{error_badge}</div>{error_text}</li>"
+            ).format(
+                id=esc(item.get("id")),
+                name=esc(item.get("name") or item.get("id") or "connector"),
+                status=badge(
+                    status,
+                    "bad" if error else ("ok" if status == "connected" else "tag"),
+                ),
+                last=esc(_health_time(item.get("last_sync"))),
+                error_badge=badge("sync failed", "bad") if error else "",
+                error_text='<p class="muted" data-sync-error>{}</p>'.format(
+                    esc(error)
+                )
+                if error
+                else "",
+            )
+        )
+
+    summary = (
+        '<section class="panel" data-system-health="{state}" '
+        'aria-labelledby="system-health-h">'
+        '<div class="panel-head"><h2 id="system-health-h">Health</h2>'
+        '<span class="muted">loopback only</span></div>'
+        '<p class="health-summary">{tone_badge}'
+        '<span class="health-label">{label}</span></p>{reasons}'
+        "<p class=\"muted\">Built from scheduler runs, webhook expiry, circuit "
+        "breakers and connector sync state; nothing is sampled or cached.</p>"
+        "</section>"
+    ).format(
+        state=esc(state),
+        tone_badge=badge(state, state_tone),
+        label=esc(state_label),
+        reasons='<ul class="health-reasons">{}</ul>'.format(
+            "".join("<li>{}</li>".format(esc(reason)) for reason in reasons)
+        )
+        if reasons
+        else "",
+    )
+
+    scheduler_section = (
+        '<section class="panel" data-scheduler-panel '
+        'aria-labelledby="scheduler-h">'
+        '<div class="panel-head"><h2 id="scheduler-h">Scheduler</h2>'
+        '<span class="muted">{count}</span></div><ul class="plain">{rows}</ul>'
+        '<p class="muted">Jobs: {jobs}. A job that has never run stays missing '
+        "rather than being assumed healthy.</p></section>"
+    ).format(
+        count=_count(len(runs), "run"),
+        rows="".join(run_items)
+        or '<li class="health-empty">No scheduler run recorded yet.</li>',
+        jobs=esc(", ".join(scheduler.JOBS)),
+    )
+
+    webhook_section = (
+        '<section class="panel" data-webhook-panel aria-labelledby="webhook-h">'
+        '<div class="panel-head"><h2 id="webhook-h">Webhook expiry</h2>'
+        '<span class="muted">{count} · {expiring} within {days}d</span></div>'
+        '<ul class="plain">{rows}</ul></section>'
+    ).format(
+        count=_count(len(subscriptions), "subscription"),
+        expiring=len(expiring),
+        days=warn_days,
+        rows="".join(subscription_items)
+        or '<li class="health-empty">No webhook subscription recorded.</li>',
+    )
+
+    breaker_section = (
+        '<section class="panel" data-breaker-panel aria-labelledby="breaker-h">'
+        '<div class="panel-head"><h2 id="breaker-h">Circuit breakers</h2>'
+        '<span class="muted">{open} open or probing · {total} tracked</span>'
+        '</div><ul class="plain">{rows}</ul></section>'
+    ).format(
+        open=len(open_breakers),
+        total=len(breaker_rows),
+        rows="".join(breaker_items)
+        or '<li class="health-empty">No breaker has tripped.</li>',
+    )
+
+    connector_section = (
+        '<section class="panel" data-connector-health-panel '
+        'aria-labelledby="connector-health-h">'
+        '<div class="panel-head"><h2 id="connector-health-h">Connector sync</h2>'
+        '<span class="muted">{connected} connected · {failed} failing '
+        '<a class="panel-link" href="/ui/connections">Manage</a></span></div>'
+        '<ul class="plain">{rows}</ul></section>'
+    ).format(
+        connected=len(connected),
+        failed=len(failed_connectors),
+        rows="".join(connector_items),
+    )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Operations</p>'
+        "<h1>System health</h1>"
+        '<p class="muted">One read-only snapshot of the scheduler, webhook '
+        "expiry, circuit breakers and connector sync state.</p></div>"
+        '<a class="head-link" href="/ui/trust">Trust &amp; controls →</a>'
+        "</header>",
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        summary,
+        scheduler_section,
+        webhook_section,
+        breaker_section,
+        connector_section,
+        '<p class="muted">Advisory only; use <code>dt scheduler tick</code>, '
+        "<code>dt webhook renew</code> or <code>dt breaker reset</code>.</p>",
+    ]
+    return _shell(
+        "System health",
+        page_nonce,
+        "\n".join(body),
+        {"health": state, "reasons": len(reasons)},
+        "",
+        embed_token=embed_token,
+    )
 
 
 def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:

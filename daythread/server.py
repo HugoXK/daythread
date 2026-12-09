@@ -640,6 +640,24 @@ def _make_handler(
                 if path == "/ui/trust" and method == "POST":
                     self._handle_ui_trust(conn, request_id)
                     return
+                if path == "/ui/system" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.system_page(
+                            conn,
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
                 if (
                     method == "POST"
                     and path.startswith("/v1/webhooks/")
