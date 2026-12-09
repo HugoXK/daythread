@@ -110,7 +110,11 @@ class UiTokenOptInTest(unittest.TestCase):
         self.assertIn("browser history", body)
         self.assertNotIn("data-embed-token-off", body)
         # The token rides the page's existing inline script, not a new tag.
-        self.assertEqual(body.count("<script"), 2)
+        # Since the theme system landed there is a third tag: the pre-paint
+        # theme bootstrap (`_THEME_JS`), which must never carry the token.
+        self.assertEqual(body.count("<script"), 3)
+        before_data, _, _ = body.partition('<script type="application/json"')
+        self.assertNotIn(TOKEN, before_data)
         status, _, approvals = self.get("/ui/approvals")
         self.assertEqual(status, 200)
         self.assertIn(TOKEN, approvals)
