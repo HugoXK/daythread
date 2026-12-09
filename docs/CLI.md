@@ -1234,7 +1234,8 @@ oversize message instead of failing the whole folder.
 `.rst`, `.org`, `.adoc`) under one absolute directory, eight levels deep. A PDF
 contributes its name, relative path, byte size, and mtime only; the content is
 not extracted. Symlinks, hidden paths, and special files are skipped, one pass
-stores at most 500 documents, and a text file over 512 KiB is skipped.
+stores at most 500 documents, and a text file over 512 KiB is skipped and
+drops out of the mirror (it is not silently kept at its last indexed body).
 
 ```bash
 dt config set connector.local.files.path "/absolute/path/notes"
@@ -1245,7 +1246,7 @@ dt connector call local.files list_documents
 
 The connector is a state mirror: a note that changed is refreshed, and a note
 that was removed from the directory drops its stored item. Only a pass that
-walked the whole directory (under the 5000-entry/500-document bounds) deletes:
+walked the whole directory (under the 5000-file/500-document bounds) deletes:
 a truncated pass leaves the existing rows alone. `connector.max_items`
 (default 100) still limits how many notes one sync stores, so raise it when the
 directory is larger than the window. An empty or temporarily unmounted
