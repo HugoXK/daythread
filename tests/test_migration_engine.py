@@ -369,6 +369,10 @@ class BackfillResumeTest(unittest.TestCase):
         self.conn = db.connect(self.path)
         self.conn.execute("CREATE TABLE IF NOT EXISTS backfill_rows(n INTEGER PRIMARY KEY)")
         self.conn.commit()
+        # Derive the fixture's version from the registry: a literal collides with
+        # whatever migration main added last, and the duplicate makes every
+        # assertion below fail on the setup error instead of on the behaviour.
+        self.version = max(item.version for item in migrations.MIGRATIONS) + 1
 
     def tearDown(self):
         self.conn.close()
@@ -382,8 +386,10 @@ class BackfillResumeTest(unittest.TestCase):
                 conn.execute(
                     "INSERT OR IGNORE INTO backfill_rows(n) VALUES(?)", (index,)
                 )
-            migrations.backfill(conn, 40, "test backfill", total, unit)
-        return migrations.Migration(40, "test backfill", apply, kind="backfill")
+            migrations.backfill(conn, self.version, "test backfill", total, unit)
+        return migrations.Migration(
+            self.version, "test backfill", apply, kind="backfill"
+        )
 
     def _migrate(self, **kwargs):
         registry = migrations.MIGRATIONS + (self._migration(**kwargs),)
@@ -397,20 +403,22 @@ class BackfillResumeTest(unittest.TestCase):
         with self.assertRaises(MigrationError) as caught:
             self._migrate(fail_at=12)
         message = str(caught.exception)
-        self.assertIn("v40", message)
+        self.assertIn("v{}".format(self.version), message)
         self.assertIn("test backfill", message)
         self.assertIn("marker 12", message)
-        self.assertEqual(migrations.current_version(self.conn), 39)
+        self.assertEqual(
+            migrations.current_version(self.conn), migrations.LATEST_VERSION
+        )
         self.assertEqual(self._rows(), 12)
         interrupted = migrations.status(self.conn)["interrupted"]
         self.assertEqual(
             [(item["version"], item["position"], item["total"]) for item in interrupted],
-            [(40, 12, 25)],
+            [(self.version, 12, 25)],
         )
-        self.assertEqual(self._migrate(), 40)
+        self.assertEqual(self._migrate(), self.version)
         self.assertEqual(self._rows(), 25)
         self.assertEqual(migrations.status(self.conn)["interrupted"], [])
-        self.assertEqual(self._migrate(), 40)
+        self.assertEqual(self._migrate(), self.version)
         self.assertEqual(self._rows(), 25)
 
     def test_the_cli_resumes_an_interrupted_backfill_and_reruns_as_a_no_op(self):
@@ -427,20 +435,29 @@ class BackfillResumeTest(unittest.TestCase):
             )
         self.assertEqual(code, 0, err)
         self.assertEqual(self._rows(), 25)
-        self.assertEqual(migrations.current_version(self.conn), 40)
+        self.assertEqual(migrations.current_version(self.conn), self.version)
         self.assertEqual(migrations.status(self.conn)["interrupted"], [])
 
     def test_registry_refuses_an_unknown_kind_and_a_destructive_backfill(self):
         def noop(conn):
             return None
-        with self.assertRaises(MigrationError):
+        # Free versions, not a literal: a version the registry already carries
+        # raises the duplicate-version error first, so the test would pass
+        # without ever reaching the kind and destructiveness rules.
+        unknown = self.version
+        destructive = self.version + 1
+        with self.assertRaises(MigrationError) as caught:
             migrations._registry(migrations.MIGRATIONS + (
-                migrations.Migration(40, "x", noop, kind="nope"),
+                migrations.Migration(unknown, "x", noop, kind="nope"),
             ))
-        with self.assertRaises(MigrationError):
+        self.assertIn("unknown kind", str(caught.exception))
+        with self.assertRaises(MigrationError) as caught:
             migrations._registry(migrations.MIGRATIONS + (
-                migrations.Migration(40, "x", noop, kind="backfill", destructive=True),
+                migrations.Migration(
+                    destructive, "x", noop, kind="backfill", destructive=True
+                ),
             ))
+        self.assertIn("cannot be destructive", str(caught.exception))
 
     def test_status_renders_an_interrupted_marker(self):
         with self.assertRaises(MigrationError):
@@ -449,7 +466,9 @@ class BackfillResumeTest(unittest.TestCase):
             ["--home", str(self.home), "--db", str(self.path), "db", "status"]
         )
         self.assertEqual(code, 0)
-        self.assertIn("interrupted: v40 (test backfill) at marker 3/25", out)
+        self.assertIn(
+            "interrupted: v{} (test backfill) at marker 3/25".format(self.version), out
+        )
 
 
 class MigrationCliTest(unittest.TestCase):
