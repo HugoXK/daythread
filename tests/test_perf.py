@@ -237,6 +237,96 @@ class PerfBaselineTest(unittest.TestCase):
         self.assertTrue(verdict["missing_entry"])
         self.assertEqual(verdict["blocking"], ["missing_entry"])
 
+    _OTHER_HOST = {"python": "3.11.9", "platform": "linux-x86_64",
+                   "cpu_count": 16, "cpu_model": "runner"}
+
+    def test_a_different_repeat_still_blocks_a_p95_regression(self):
+        """A parameter is not a host: --repeat 5 must not demote the p95 band."""
+        verdict = perf.evaluate_profile(
+            _profile({"repeat": 5, "p95_ms": 111.0}), _baseline()
+        )
+        self.assertTrue(verdict["same_host"])
+        self.assertTrue(verdict["run_parameters"])
+        self.assertIn("p95_ms", verdict["blocking"])
+        self.assertEqual(verdict["warnings"], [])
+
+    def test_a_different_seed_or_warmup_does_not_demote_the_band(self):
+        for field, value in (("seed", 1), ("warmup", 1)):
+            with self.subTest(field=field):
+                verdict = perf.evaluate_profile(
+                    _profile({field: value, "p95_ms": 111.0}), _baseline()
+                )
+                self.assertIn("p95_ms", verdict["blocking"])
+                self.assertEqual(verdict["warnings"], [])
+
+    def test_off_host_rss_uses_the_absolute_ceiling(self):
+        baseline = _baseline({"thresholds": {
+            "p95_ms": 0.10, "rss_mb": 0.15, "rss_absolute_mb": 200,
+        }})
+        near = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "rss_mb": 11.6}), baseline
+        )
+        self.assertTrue(near["pass"], near["blocking"])
+        self.assertIn("rss_mb", near["warnings"])
+        self.assertEqual(near["checks"][1]["verdict"], "absolute_ceiling")
+        far = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "rss_mb": 250.0}), baseline
+        )
+        self.assertFalse(far["pass"])
+        self.assertIn("rss_mb", far["blocking"])
+        self.assertEqual(far["checks"][1]["verdict"], "absolute_ceiling")
+        self.assertEqual(far["checks"][1]["ceiling"], 200.0)
+
+    def test_off_host_rss_without_a_ceiling_blocks(self):
+        """The recorder's laptop reading is never a pass condition elsewhere."""
+        verdict = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "rss_mb": 11.6}), _baseline()
+        )
+        self.assertFalse(verdict["pass"])
+        self.assertIn("rss_mb", verdict["blocking"])
+        self.assertEqual(verdict["checks"][1]["verdict"], "unsupported_off_host")
+
+    def test_no_step_samples_is_unsupported_and_blocks(self):
+        runs = [_profile({"durations_ms": [], "wall_ms": 500.0})]
+        with mock.patch.object(perf, "run_profile", side_effect=runs):
+            result = perf.run_profile_repeated("memory-smoke", repeat=1)
+        self.assertIsNone(result["p95_ms"])
+        verdict = perf.evaluate_profile(_profile({"p95_ms": None}), _baseline())
+        self.assertFalse(verdict["pass"])
+        self.assertIn("p95_ms", verdict["blocking"])
+        self.assertEqual(verdict["checks"][0]["verdict"], "unsupported")
+
+    def test_the_shipped_baseline_names_its_host_and_ceiling(self):
+        document = perf.load_perf_baseline()
+        self.assertIsInstance(
+            document["thresholds"].get("rss_absolute_mb"), (int, float)
+        )
+        self.assertIn("recorded_on", document)
+        self.assertEqual(document["environment"]["platform"], "darwin-x86_64")
+
+    def test_a_missing_entry_follows_the_branch_decision(self):
+        warning = {"missing": True, "branch": "feature/x", "release": False,
+                   "exit_code": 0,
+                   "message": "missing baseline on feature branch feature/x: "
+                              "warn and continue"}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("daythread.cli.perf.run_profile_repeated",
+                           return_value=_profile()), \
+                mock.patch("daythread.cli.perf.load_perf_baseline",
+                           return_value=_baseline({"scenarios": {}})), \
+                mock.patch("daythread.cli.bench.baseline_missing_decision",
+                           return_value=warning):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(["--home", home, "--json", "profile", "run",
+                             "memory-smoke"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("warn and continue", err.getvalue())
+        document = json.loads(out.getvalue())
+        self.assertTrue(document["baseline"]["missing_entry_warned"])
+        self.assertEqual(document["baseline"]["blocking"], [])
+        self.assertTrue(document["baseline"]["pass"])
+
     def test_a_malformed_baseline_fails_closed_with_its_name_and_entry(self):
         with tempfile.TemporaryDirectory() as root:
             path = perf._perf_baseline_path(Path(root))

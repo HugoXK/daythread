@@ -51,8 +51,14 @@
   (#126): `dt profile run <scenario> --repeat N` reports the median of each
   metric and a step-level `p95_ms`, and compares it with
   `bench/baselines/perf.json`. A `p95_ms` more than 10% above its baseline, an
-  `rss_mb` more than 15% above it, or a lost hot index exits non-zero. An
-  unmeasurable RSS is `unsupported`, never a pass.
+  `rss_mb` more than 15% above it, or a lost hot index exits non-zero. Bands are
+  compared like for like: `p95_ms` blocks only on the recording host, and a
+  different `--repeat`/`seed`/`warmup` is reported without demoting it; off-host
+  `rss_mb` is judged against the absolute ceiling `thresholds.rss_absolute_mb`,
+  so the recorder's laptop reading is never a pass condition elsewhere. An
+  unmeasurable `p95_ms` or RSS is `unsupported`, never a pass, and a baseline
+  entry missing for a gated scenario follows the release/feature-branch
+  decision instead of warning and then failing on it.
 
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a

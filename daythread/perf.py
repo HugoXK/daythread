@@ -228,9 +228,9 @@ def run_profile_repeated(
         values = [float(v) for v in (run.get(key) for run in runs) if v is not None]
         merged[key] = bench._percentile(values, 50) if values else None
     samples = [v for run in runs for v in (run.get("durations_ms") or [])]
-    if not samples:
-        samples = [float(run["wall_ms"]) for run in runs if run.get("wall_ms")]
-    merged["p95_ms"] = bench._percentile(samples, 95)
+    # No measured step is not a fast step: a wall-clock reading is a different
+    # quantity from a step-level baseline, and 0.0 would read as a pass.
+    merged["p95_ms"] = bench._percentile(samples, 95) if samples else None
     merged["repeat"] = count
     merged["runs"] = [
         {key: run.get(key) for key in PROFILE_METRICS + ("pass",)} for run in runs
@@ -285,6 +285,10 @@ def _validate_perf_baseline(data: Any, source: str) -> None:
         value = data["thresholds"].get(name)
         if not isinstance(value, (int, float)) or value < 0:
             fail("thresholds.{}: expected a non-negative number".format(name))
+    ceiling = data["thresholds"].get("rss_absolute_mb")
+    if ceiling is not None and (
+            not isinstance(ceiling, (int, float)) or ceiling <= 0):
+        fail("thresholds.rss_absolute_mb: expected a positive number")
     for name, entry in data["scenarios"].items():
         if not isinstance(name, str) or not name:
             fail("scenarios: expected a non-empty scenario name")
@@ -313,26 +317,66 @@ def load_perf_baseline(root: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     return data
 
 
+def host_mismatches(
+    profile: Dict[str, Any], baseline: Dict[str, Any]
+) -> List[str]:
+    """Environment fields only: a run parameter is not a different machine."""
+    run_env = profile.get("environment") or {}
+    baseline_env = baseline.get("environment") or {}
+    return [
+        "environment.{} (run {}, baseline {})".format(
+            field, run_env.get(field), baseline_env.get(field))
+        for field in bench.ENVIRONMENT_FIELDS
+        if run_env.get(field) != baseline_env.get(field)
+    ]
+
+
+def run_parameter_mismatches(
+    profile: Dict[str, Any], baseline: Dict[str, Any]
+) -> List[str]:
+    """Recorded run parameters, reported but never a reason to stop blocking."""
+    return [
+        "{} (run {}, baseline {})".format(
+            field, profile.get(field), baseline.get(field))
+        for field in bench.PROVENANCE_FIELDS
+        if profile.get(field) != baseline.get(field)
+    ]
+
+
 def evaluate_profile(
     profile: Dict[str, Any], baseline: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Verdict for one repeated profile against its baseline entry.
 
-    The p95 band is a host property, so it blocks only when the profile and the
-    baseline share a provenance fingerprint; on another host it is named as a
-    warning and RSS plus the query-plan check still decide. An unmeasurable RSS
-    is ``unsupported`` and never a pass.
+    The p95 band is a host property: it blocks when the run's environment matches
+    the baseline's, and is only a warning elsewhere. A different ``repeat``,
+    ``seed`` or ``warmup`` is a parameter, not a host, so it never demotes a real
+    p95 regression to a warning — comparing another sample size does not make the
+    slowdown go away.
+
+    RSS is host-dependent too, for a different reason (interpreter build and
+    allocator). Off-host it is judged against an absolute ceiling
+    (``thresholds.rss_absolute_mb``) instead of the recorder's number, and a
+    baseline without a ceiling is ``unsupported_off_host`` and blocks: the
+    recorder's laptop reading must never be a pass condition on another machine.
+
+    An unmeasurable metric is ``unsupported`` and never a pass.
     """
     entry = (baseline.get("scenarios") or {}).get(profile.get("scenario"))
     mismatches = bench.provenance_mismatches(profile, baseline)
-    same_host = not mismatches
+    host_differences = host_mismatches(profile, baseline)
+    parameters = run_parameter_mismatches(profile, baseline)
+    same_host = not host_differences
+    thresholds = baseline.get("thresholds") or PERF_THRESHOLDS
+    rss_ceiling = thresholds.get("rss_absolute_mb")
     if entry is None:
         return {
             "missing_entry": True, "scenario": profile.get("scenario"),
-            "same_host": same_host, "mismatches": mismatches, "pass": False,
-            "blocking": ["missing_entry"], "warnings": [], "checks": [],
+            "same_host": same_host, "mismatches": mismatches,
+            "host_mismatches": host_differences, "run_parameters": parameters,
+            "pass": False, "blocking": ["missing_entry"], "warnings": [],
+            "checks": [],
         }
-    thresholds = baseline.get("thresholds") or PERF_THRESHOLDS
     checks: List[Dict[str, Any]] = []
     blocking: List[str] = []
     warnings: List[str] = []
@@ -348,16 +392,29 @@ def evaluate_profile(
             continue
         observed = float(observed)
         delta = (observed - base) / base if base else 0.0
-        verdict = "relative_delta" if delta > float(thresholds[metric]) else "pass"
-        checks.append({
+        over_band = delta > float(thresholds[metric])
+        record: Dict[str, Any] = {
             "metric": metric, "baseline": base, "observed": observed,
-            "delta": round(delta, 6), "verdict": verdict,
-        })
-        if verdict == "relative_delta":
-            if metric == "p95_ms" and not same_host:
-                warnings.append(metric)
-            else:
+            "delta": round(delta, 6),
+            "verdict": "relative_delta" if over_band else "pass",
+        }
+        if over_band and metric == "p95_ms" and not same_host:
+            warnings.append(metric)
+        elif over_band and metric == "rss_mb" and not same_host:
+            if rss_ceiling is None:
+                record["verdict"] = "unsupported_off_host"
                 blocking.append(metric)
+            elif observed > float(rss_ceiling):
+                record["verdict"] = "absolute_ceiling"
+                record["ceiling"] = float(rss_ceiling)
+                blocking.append(metric)
+            else:
+                record["verdict"] = "absolute_ceiling"
+                record["ceiling"] = float(rss_ceiling)
+                warnings.append(metric)
+        elif over_band:
+            blocking.append(metric)
+        checks.append(record)
     if not (profile.get("checks") or {}).get("query_plan"):
         checks.append({
             "metric": "query_plan", "baseline": True, "observed": False,
@@ -369,6 +426,9 @@ def evaluate_profile(
         "scenario": profile.get("scenario"),
         "same_host": same_host,
         "mismatches": mismatches,
+        "host_mismatches": host_differences,
+        "run_parameters": parameters,
+        "rss_absolute_mb": rss_ceiling,
         "pass": not blocking,
         "blocking": blocking,
         "warnings": warnings,

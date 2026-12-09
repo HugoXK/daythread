@@ -4481,6 +4481,16 @@ def _profile(args: argparse.Namespace) -> None:
             decision = bench.baseline_missing_decision()
             verdict["decision"] = decision
             missing = decision
+            if not decision["exit_code"]:
+                # A feature branch is not gated, so the decision is "warn and
+                # continue" — then continue: drop the entry from the blocking set
+                # instead of announcing the warning and failing on it anyway.
+                verdict["blocking"] = [
+                    item for item in verdict["blocking"]
+                    if item != "missing_entry"
+                ]
+                verdict["pass"] = not verdict["blocking"]
+                verdict["missing_entry_warned"] = True
     if args.as_json:
         _print_json(result)
     else:

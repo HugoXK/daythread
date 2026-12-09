@@ -72,11 +72,31 @@ interpreter start and imports do not dominate it.
 
 When an entry exists, a profile prints a verdict per metric and exits
 non-zero if `p95_ms` is more than 10% above the baseline, `rss_mb` more than
-15% above it, or a hot statement lost its index. An unmeasurable RSS is
-`unsupported` and blocks. The p95 band is a host property: when the run's
-environment fingerprint differs from the baseline's, it is named as a warning
-and RSS plus the query-plan check still decide. A missing baseline fails closed
-on a release branch and warns on a feature branch.
+15% above it, or a hot statement lost its index. A metric the run could not
+measure (no step samples, or RSS unsupported) is `unsupported` and blocks; it
+is never written as `0.0`, which would read as a pass.
+
+The bands are compared like for like. `p95_ms` is a property of the machine
+that recorded it, so it blocks only when the run's **environment** fingerprint
+(`python`, `platform`, `cpu_count`, `cpu_model`) matches the baseline's; on
+another host the same delta is a warning. A different `--repeat`, `seed` or
+`warmup` is a parameter, not a host: it is reported in `run_parameters` and
+never demotes a p95 regression to a warning.
+
+`rss_mb` is host-dependent too, for a different reason (interpreter build and
+allocator), so it is judged two ways. On the recording host the 15% band
+decides. On another host the band is not comparable, and the run is judged
+against the absolute ceiling `thresholds.rss_absolute_mb` (200 MB): above it
+blocks, below it warns, and a baseline that carries no ceiling is
+`unsupported_off_host` and blocks. The recorder's laptop number is therefore
+never a pass condition on a different machine.
+
+The canonical recording is the CI image; `bench/baselines/perf.json` names the
+host its numbers came from in `recorded_on`, and the checked-in values are the
+recorded laptop until the runner re-records them. A missing baseline file fails
+closed on a release branch and warns on a feature branch; a baseline that has no
+entry for the scenario follows the same decision instead of announcing the
+warning and then failing anyway.
 
 ## Artifacts and retention
 
