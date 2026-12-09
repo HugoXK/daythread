@@ -1174,13 +1174,13 @@ dt policy import -            # read from stdin
 `export` writes the active document as versioned JSON (activation `version`,
 `digest` of its canonical bytes, `rule_count`, `document`) atomically: a
 temporary file is renamed over the target. A settings-only install has no active
-version and is refused (exit `1`, nothing written).
+version and is refused (exit `2`, nothing written).
 
 `import` accepts that export or a bare `{"version": 1, "rules": [...]}` document
 and validates before touching state: an unreadable path, invalid JSON or a
 non-string context value is exit `2` and activates nothing; an unknown match
 dimension, a malformed rule, an unknown export field or a `digest` that does not
-match is exit `1` and the active version is unchanged. Activation is one
+match is exit `2` and the active version is unchanged. Activation is one
 transaction, so a document is fully active or not at all. Importing the active
 document is a successful no-op (`policy document already active: version N (no
 change)`), so the history does not fork; bytes already stored under an older
@@ -1202,7 +1202,7 @@ dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 without executing it (`--json` also works as the global flag before `connector`):
 exit `0` prints the schema version and the canonical digest
 (sha256 of the parsed object, so key order and indentation do not change it),
-exit `1` prints `<path>: <json path>: expected <shape>`. An unknown key at any
+exit `2` prints `<path>: <json path>: expected <shape>`. An unknown key at any
 level, an unimplemented schema directive, a manifest over 256 KiB, a byte-order
 mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
