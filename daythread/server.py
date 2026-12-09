@@ -530,6 +530,30 @@ def _make_handler(
                         page_nonce,
                     )
                     return
+                if path.startswith("/ui/facts/") and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    fact_match = re.match(r"^/ui/facts/([0-9a-f]{32})$", path)
+                    if not fact_match:
+                        self._problem_page(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    try:
+                        fact_html = ui.fact_detail_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            fact_match.group(1),
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                        )
+                    except KeyError:
+                        self._problem_page(error_for_code("not_found"), request_id)
+                        return
+                    self._html(200, fact_html, request_id, page_nonce)
+                    return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
                     return
