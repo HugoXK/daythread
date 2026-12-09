@@ -20,7 +20,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from uuid import uuid4
 
 from . import (
@@ -1657,11 +1657,20 @@ def get_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
     return run
 
 
-def list_runs(conn: sqlite3.Connection, limit: int = 20, offset: int = 0) -> List[Dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT * FROM runs ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        (max(int(limit), 0), max(int(offset), 0)),
-    ).fetchall()
+def list_runs(
+    conn: sqlite3.Connection,
+    limit: int = 20,
+    offset: int = 0,
+    before: Optional[Tuple[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    sql = "SELECT * FROM runs"
+    params: List[Any] = []
+    if before is not None:
+        sql += " WHERE (created_at < ? OR (created_at = ? AND id < ?))"
+        params.extend([before[0], before[0], before[1]])
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    params.extend([max(int(limit), 0), max(int(offset), 0)])
+    rows = conn.execute(sql, params).fetchall()
     runs = []
     for row in rows:
         run = row_to_dict(row)
@@ -1670,16 +1679,25 @@ def list_runs(conn: sqlite3.Connection, limit: int = 20, offset: int = 0) -> Lis
     return runs
 
 
-def stale_runs(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+def stale_runs(
+    conn: sqlite3.Connection,
+    limit: Optional[int] = None,
+    after: Optional[Tuple[str, str]] = None,
+) -> List[Dict[str, Any]]:
     """Runs in ``running`` whose lease has expired (or was never written)."""
-    rows = conn.execute(
-        """
+    sql = """
         SELECT * FROM runs
         WHERE state = 'running' AND (lease_until IS NULL OR lease_until < ?)
-        ORDER BY updated_at ASC
-        """,
-        (utc_now(),),
-    ).fetchall()
+    """
+    params: List[Any] = [utc_now()]
+    if after is not None:
+        sql += " AND (updated_at > ? OR (updated_at = ? AND id > ?))"
+        params.extend([after[0], after[0], after[1]])
+    sql += " ORDER BY updated_at ASC, id ASC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(max(int(limit), 0))
+    rows = conn.execute(sql, params).fetchall()
     runs = []
     for row in rows:
         run = row_to_dict(row)

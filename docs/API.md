@@ -170,25 +170,29 @@ cross-filter cursor is `400 invalid_cursor` with a resync hint.
 
 ### Cursor pagination
 
-`GET /v1/facts` also accepts `cursor=` and pages by keyset, not offset
-(`/v1/runs` and `/v1/notifications` follow in the next slice):
+`GET /v1/facts`, `GET /v1/runs` and `GET /v1/notifications` also accept
+`cursor=` and page by keyset, not offset:
 
-- The sort key is total: `(updated_at, id)`, so a concurrent insert or delete
+- The sort key is total: `(updated_at, id)` for facts, `(created_at, id)` for
+  runs, `(ts, id)` for notifications. A concurrent insert or delete therefore
   cannot repeat a row or skip a surviving one.
-- The cursor binds the endpoint, the filter set (`type`, `subject`,
-  `include_sensitive`, `include_archived`) and the home. It is signed with the
-  home master key, the same material approval receipts use, and contains no row
-  id as readable text. A tampered, truncated, cross-filter or foreign-home
-  cursor is refused `400 invalid_cursor`; the body never echoes it.
+- The cursor binds the endpoint, the filter set (`q`, `type`, `subject`,
+  `include_sensitive`, `include_archived`, `stale`) and the home. It is signed
+  with the home master key — the same material approval receipts use — and
+  contains no row id as readable text. A tampered, truncated, cross-endpoint,
+  cross-filter or foreign-home cursor is refused `400 invalid_cursor`; the body
+  never echoes it.
 - A cursor is a read capability for that one walk, not a row locator. The
-  bearer check and rate limit run on every page, and a home-key rotation makes
-  older cursors fail closed instead of being silently re-signed.
-- An array page keeps its shape. Read `X-Next-Cursor` from its headers to start
-  a walk; while a cursor is supplied the body is
-  `{"items": [...], "next_cursor": "..."}`, with `null` on the last page.
-- `cursor` is mutually exclusive with `offset`, and search (`q`) has no cursor
-  yet. `offset` still works but is unstable when another writer changes rows
-  between pages.
+  bearer check and rate limit still run on every page, and a home-key rotation
+  makes older cursors fail closed instead of being silently re-signed.
+- An array page is unchanged. Read `X-Next-Cursor` from its headers to start a
+  cursor walk; while a cursor is supplied the body is
+  `{"items": [...], "next_cursor": "..."}`, and `next_cursor` is `null` on the
+  last page.
+- `cursor` is mutually exclusive with `offset`, and is not available together
+  with `q`+`explain=1`.
+- `offset` keeps working but is unstable for a client that writes between
+  pages. Use `cursor` when another writer may add or delete rows mid-walk.
 
 ## Webhooks
 
