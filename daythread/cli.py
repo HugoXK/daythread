@@ -2308,11 +2308,15 @@ def _fact(args: argparse.Namespace, conn) -> None:
             if not path.is_file():
                 raise ValidationError("JSON import needs a file: {}".format(target))
             data = json.loads(path.read_text(encoding="utf-8"))
-            count = memory.import_json(conn, data)
+            count = memory.import_json(conn, data, dry_run=args.dry_run)
             if args.as_json:
-                _print_json({"imported": count})
+                _print_json({"imported": count, "dry_run": bool(args.dry_run)})
             else:
-                print("imported {} fact(s)".format(count))
+                print(
+                    "{} {} fact(s)".format(
+                        "would import" if args.dry_run else "imported", count
+                    )
+                )
 
 
 def _task(args: argparse.Namespace, conn, home: Path) -> None:
