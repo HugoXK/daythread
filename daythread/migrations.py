@@ -2587,8 +2587,13 @@ def _migrate_v43(conn: sqlite3.Connection) -> None:
             ON human_tasks(status, expires_at);
         CREATE INDEX IF NOT EXISTS idx_human_tasks_run
             ON human_tasks(run_id);
-        CREATE INDEX IF NOT EXISTS idx_runs_state_wake
-            ON runs(state, wake_at);
+        -- No extra (state, wake_at) index here on purpose: the v12
+        -- idx_runs_state_lease(state, lease_until) prefix already serves the
+        -- waiting-run scans, and a second state-first index makes SQLite pick
+        -- it for runtime.stale_runs' `state='running' ... ORDER BY updated_at`
+        -- plan, which tests/test_lease_fencing.py pins to the lease index.
+        -- Waiting runs are a small set by design (one row per suspended run);
+        -- measured at 1k rows: due scan 0.8ms, list 5ms without the index.
         """,
     )
 
