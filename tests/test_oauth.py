@@ -152,6 +152,62 @@ class OAuthTest(unittest.TestCase):
         self.assertIsNone(store.load("google.gmail"))
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_refresh_without_scope_keeps_the_stored_grant(self):
+        store = oauth.TokenStore(self.conn, self.home)
+        store.save(
+            "google.gmail",
+            {
+                "access_token": "a",
+                "refresh_token": "r",
+                "scope": "https://mail.google.com/ gmail.send",
+            },
+        )
+        # The refresh response need not echo `scope`; dropping it would leave
+        # the stored grant shorter than the provider still honours.
+        refreshed = store.save(
+            "google.gmail",
+            {"access_token": "a2", "refresh_token": "r2", "expires_in": 3600},
+            kind="refresh",
+        )
+        self.assertEqual(
+            refreshed["scope"], "https://mail.google.com/ gmail.send"
+        )
+        self.assertEqual(
+            store.load("google.gmail")["scope"],
+            "https://mail.google.com/ gmail.send",
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_refresh_with_a_narrower_scope_is_not_widened(self):
+        store = oauth.TokenStore(self.conn, self.home)
+        store.save(
+            "google.gmail",
+            {"access_token": "a", "refresh_token": "r", "scope": "gmail.send gmail.modify"},
+        )
+        refreshed = store.save(
+            "google.gmail",
+            {"access_token": "a2", "scope": "gmail.readonly"},
+            kind="refresh",
+        )
+        # A provider that narrows the grant wins: the old record must not be
+        # resurrected over an answer the provider did give.
+        self.assertEqual(refreshed["scope"], "gmail.readonly")
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_new_grant_does_not_inherit_a_previous_scope(self):
+        store = oauth.TokenStore(self.conn, self.home)
+        store.save(
+            "google.gmail",
+            {"access_token": "a", "refresh_token": "r", "scope": "gmail.send"},
+        )
+        granted = store.save(
+            "google.gmail", {"access_token": "b", "refresh_token": "r2"}
+        )
+        # Only a refresh carries a grant forward; a fresh grant is a new
+        # consent and says exactly what it was given.
+        self.assertNotIn("scope", granted)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_full_authorize_flow(self):
         set_setting(self.conn, "oauth.google.client_id", "client")
         set_setting(self.conn, "oauth.google.auth_url", "https://example.invalid/auth")

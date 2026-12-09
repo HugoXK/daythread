@@ -337,6 +337,14 @@ class TokenStore:
         if kind == "refresh":
             stored["issued_at"] = previous.get("issued_at") or now
             stored["refreshed_at"] = now
+            # A refresh response may omit ``scope`` (the repository's own fake
+            # endpoint does). The grant still covers what it covered, so keep
+            # the previous record instead of dropping it: the re-authorize
+            # check compares enabled actions against this value for the life
+            # of the grant. A provider that does echo a scope keeps its answer.
+            for field in ("scope", "scopes"):
+                if field not in stored and previous.get(field):
+                    stored[field] = previous[field]
         else:
             stored.setdefault("issued_at", now)
         self.vault.set(

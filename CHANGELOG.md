@@ -26,6 +26,11 @@
   confirmation the same way. `--reveal` prints the values on request. Limits
   and switches named like `budget.max_tokens` or `api.ui_embed_token` stay
   readable because the match is on the final segment, not a substring.
+- A token refresh that omits `scope` in the provider response keeps the stored
+  grant record instead of dropping it (#485): the token status scopes and any
+  enabled-action check keep answering from what was actually granted, while a
+  refresh that echoes a narrower `scope` still narrows the record. A fresh
+  grant never inherits a previous scope.
 - OAuth grants, refreshes and revokes are audited without token material, and
   provider errors are redacted at the formatting boundary (#438):
   `redact_secret_like()` replaces token-shaped runs and
