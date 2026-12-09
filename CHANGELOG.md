@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Native notification adapters deliver through a fixed argv (#104):
+  `osascript` on macOS, `notify-send` on Linux, or an explicit
+  `--adapter command --command PATH` that receives `title` and `body` as two
+  argv elements and never a shell. A row is claimed (`sending`, with a lease)
+  before the adapter runs, retried on failure, and moved to a terminal
+  `dead_letter` after three attempts. The body is generic by default and
+  carries the brief only with `--preview`, so a lock screen does not leak it;
+  `last_error` is redacted, and an adapter whose output the parent cannot
+  decode reports a decode failure rather than an encoding one.
 - The model response cache is partitioned by sensitivity (#95):
   `normal`/`pii`/`health`/`secret` are separate entries, `secret` and `health`
   are only written when `model.cache_allow_sensitive=1`, an unknown partition

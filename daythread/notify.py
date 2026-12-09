@@ -195,6 +195,11 @@ def deliver(
         ok, error = False, "adapter timed out after {}s".format(timeout)
     except OSError as exc:
         ok, error = False, redact(str(exc))
+    except UnicodeDecodeError:
+        # The parent could not decode what the adapter wrote (a non-UTF-8
+        # locale). That is an output problem and must not be reported as an
+        # encoding failure of the notification text.
+        ok, error = False, "adapter output could not be decoded"
     except UnicodeError:
         # Defensive: a future adapter could add a non-UTF-8 argument. The row
         # must become a failed attempt, not an uncaught crash after the claim.

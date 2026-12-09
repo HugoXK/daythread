@@ -1468,7 +1468,7 @@ dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
 dt notifications [--limit N] | scheduler list
 dt notifications send <id> [--adapter auto|macos|linux|command] [--command PATH] [--preview] [--json]
-dt notifications flush [--limit N] [--adapter ...] [--command PATH] [--preview] [--json]
+dt notifications [--limit N] flush [--adapter ...] [--command PATH] [--preview] [--json]
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
 dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D] [--renew-mode manual|auto]
 dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>
