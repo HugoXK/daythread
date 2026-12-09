@@ -8,6 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from daythread import crypto
 from daythread.cli import main
 
 
@@ -500,6 +501,52 @@ class CliPreviewRedactionTest(unittest.TestCase):
             shown["dlp"]["error"],
             "preview redaction failed; a field was hidden",
         )
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class ModelCacheCliTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+        code, _, err = run_cli(["--home", self.home, "init"])
+        self.assertEqual(code, 0, err)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _ask(self, text, sensitivity):
+        return run_cli(["--home", self.home, "ask", text, "--sensitivity", sensitivity])
+
+    def _stats(self):
+        code, out, err = run_cli(
+            ["--home", self.home, "--json", "model", "cache", "stats"]
+        )
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_stats_and_clear_by_partition(self):
+        self._ask("same words", "pii")
+        self._ask("same words", "pii")
+        stats = self._stats()
+        self.assertTrue(stats["enabled"])
+        self.assertEqual(stats["partitions"], {"pii": 1})
+        code, out, err = run_cli(
+            ["--home", self.home, "--json", "model", "cache", "clear",
+             "--partition", "pii"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["removed"], 1)
+        self.assertEqual(self._stats()["partitions"], {})
+
+    def test_an_unknown_partition_is_refused_on_ask_and_clear(self):
+        code, _, err = self._ask("hello", "public")
+        self.assertNotEqual(code, 0)
+        self.assertIn("public", err)
+        code, _, err = run_cli(
+            ["--home", self.home, "model", "cache", "clear", "--partition", "public"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("public", err)
 
 
 if __name__ == "__main__":

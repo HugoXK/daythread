@@ -15,12 +15,48 @@
 | `dt dlp scan --text\|--file\|-` | offline secret/PII scanning, hashes only |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--kind morning\|evening] [--length short\|standard\|long] [--deliver]` | structured, cited brief |
-| `dt ask <text> [--stream]` | model gateway (local echo by default) |
+| `dt ask <text> [--stream] [--sensitivity P]` | model gateway (local echo by default) |
 | `dt model list\|usage` | model config and usage |
+| `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 | `dt profile run <scenario> [--json]` | wall/CPU/RSS/allocations + query-plan gate (see [`docs/PERFORMANCE.md`](PERFORMANCE.md)) |
 | `dt redteam [--fast] [--out report.json]` | offline red-team corpus (see below) |
+
+## Model response cache
+
+`dt ask` caches a provider answer so an identical prompt is not paid for twice.
+A cache hit is one prompt's answer handed to another request, so the cache is
+partitioned by the sensitivity of the prompt: `normal`, `pii`, `health`, and
+`secret`. The partition is part of the cache key and of every read, so:
+
+- a `normal` entry is never served to a `pii`/`health`/`secret` prompt (and the
+  reverse), even when the prompt text is identical;
+- a row stored under one partition but read under another is a miss, not a hit;
+- `secret` and `health` are **not written at all** unless
+  `model.cache_allow_sensitive=1` (default `0`). The fallback is "no cache",
+  never "cache it in `normal`";
+- an unknown partition name is refused (`2`, usage). It does not default to
+  `normal` — that would put the most sensitive prompt in the partition that is
+  shared first.
+
+TTL is `model.cache_ttl_hours` (default `24`); `0` disables writes, and an
+expired row is a miss. Entries are encrypted at rest with the local master key
+and are unreadable without it, like the rest of the store.
+
+```sh
+dt model cache stats                 # live and expired rows per partition
+dt model cache stats --json
+dt model cache clear                 # drop every entry
+dt model cache clear --partition pii # drop one partition
+dt model cache clear --expired-only  # drop only cold rows
+```
+
+**Risk tier:** T1 (local data deletion; no network, no outbound effect).
+**Undo recipe:** clearing is safe to undo — the cache is a pure optimization,
+so a cleared entry is re-fetched on the next identical prompt; nothing
+canonical is deleted. A full clear is audited as `model.cache_cleared` with the
+removed count, and the partition is recorded when one was named.
 
 ## Deprecation policy
 

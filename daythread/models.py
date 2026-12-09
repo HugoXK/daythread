@@ -1,4 +1,11 @@
-"""Model gateway: providers, routing, caching, budgets, and usage."""
+"""Model gateway: providers, routing, caching, budgets, and usage.
+
+The response cache is partitioned by sensitivity.  A cached answer is an
+answer to one prompt, and serving it to a prompt from a different partition
+would move text across a boundary the store itself keeps (#95), so the
+partition is part of the cache key and of every read.  ``secret`` and
+``health`` are not cached at all unless ``model.cache_allow_sensitive=1``.
+"""
 
 from __future__ import annotations
 
@@ -28,6 +35,10 @@ DEFAULTS = {
     "model.max_input_chars": "32000",
     "model.daily_token_budget": "0",
     "model.cache_ttl_hours": "24",
+    # A cache hit hands one response to another request, so the partitions
+    # whose reuse would be a leak stay out of the cache unless the operator
+    # says otherwise.  ``0`` means "cache only ``normal`` and ``pii``".
+    "model.cache_allow_sensitive": "0",
     "model.base_url": "https://api.openai.com/v1",
     "model.api_key_ref": "OPENAI_API_KEY",
     "model.timeout_seconds": "30",
@@ -230,6 +241,7 @@ class ModelGateway:
             "max_input_chars": int(_setting(self.conn, "model.max_input_chars")),
             "daily_token_budget": int(_setting(self.conn, "model.daily_token_budget")),
             "cache_ttl_hours": int(_setting(self.conn, "model.cache_ttl_hours")),
+            "cache_allow_sensitive": _setting(self.conn, "model.cache_allow_sensitive"),
             "base_url": _setting(self.conn, "model.base_url"),
             "api_key_ref": _setting(self.conn, "model.api_key_ref"),
             "timeout_seconds": float(_setting(self.conn, "model.timeout_seconds")),
@@ -246,17 +258,32 @@ class ModelGateway:
         max_tokens: Optional[int] = None,
         run_id: Optional[str] = None,
         step_id: Optional[str] = None,
+        sensitivity: str = "normal",
     ) -> ModelResponse:
         normalized = _validate_messages(messages)
         config = self.config()
+        partition = cache_partition(sensitivity)
         input_chars = sum(len(item["content"]) for item in normalized)
         if input_chars > config["max_input_chars"]:
             raise ValidationError(
                 "input is too large ({} > {} chars)".format(input_chars, config["max_input_chars"])
             )
-        cache_key = _cache_key(config["provider"], config["model"], normalized, config["temperature"], max_tokens)
-        if use_cache:
-            cached = self._get_cache(cache_key)
+        cacheable = (
+            use_cache
+            and config["cache_ttl_hours"] > 0
+            and (partition not in SENSITIVE_PARTITIONS
+                 or _as_bool(config["cache_allow_sensitive"]))
+        )
+        cache_key = _cache_key(
+            config["provider"],
+            config["model"],
+            normalized,
+            config["temperature"],
+            max_tokens,
+            partition,
+        )
+        if cacheable:
+            cached = self._get_cache(cache_key, partition)
             if cached is not None:
                 self._record_usage(cached, task, ok=True, cached=True)
                 self._record_budget(cached, run_id, step_id)
@@ -293,8 +320,13 @@ class ModelGateway:
                         self._record_budget(
                             response, run_id, step_id, provider=provider_name
                         )
-                        if use_cache:
-                            self._set_cache(cache_key, response, config["cache_ttl_hours"])
+                        if cacheable:
+                            self._set_cache(
+                                cache_key,
+                                response,
+                                config["cache_ttl_hours"],
+                                partition,
+                            )
                         obs.incr(self.conn, "model.calls")
                         obs.incr(self.conn, "model.tokens", response.prompt_tokens + response.completion_tokens)
                         obs.audit(
@@ -427,12 +459,13 @@ class ModelGateway:
             return provider
         raise ProviderError("unknown model provider: {}".format(name))
 
-    def _get_cache(self, key: str) -> Optional[ModelResponse]:
+    def _get_cache(self, key: str, partition: str = "normal") -> Optional[ModelResponse]:
         if self.home is None or not crypto.HAVE_CRYPTO:
             return None
         row = self.conn.execute(
-            "SELECT * FROM model_cache WHERE key = ? AND expires_at > ?",
-            (key, utc_now()),
+            "SELECT * FROM model_cache "
+            "WHERE key = ? AND sensitivity = ? AND expires_at > ?",
+            (key, partition, utc_now()),
         ).fetchone()
         if row is None:
             return None
@@ -458,10 +491,18 @@ class ModelGateway:
             raw=payload.get("raw", {}),
         )
 
-    def _set_cache(self, key: str, response: ModelResponse, ttl_hours: int) -> None:
+    def _set_cache(
+        self,
+        key: str,
+        response: ModelResponse,
+        ttl_hours: int,
+        partition: str = "normal",
+    ) -> None:
         if self.home is None or not crypto.HAVE_CRYPTO:
             return
-        expires = (datetime.now(timezone.utc) + timedelta(hours=max(ttl_hours, 0))).isoformat()
+        if ttl_hours <= 0:
+            return
+        expires = (datetime.now(timezone.utc) + timedelta(hours=ttl_hours)).isoformat()
         key_bytes = crypto.load_or_create_master_key(self.home)
         plaintext = canonical(response.to_dict() | {"raw": response.raw}).encode("utf-8")
         envelope = crypto.encrypt_with_key(key_bytes, plaintext)
@@ -472,8 +513,9 @@ class ModelGateway:
         }
         self.conn.execute(
             """
-            INSERT OR REPLACE INTO model_cache(key, provider, model, response, created_at, expires_at)
-            VALUES(?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO model_cache(
+                key, provider, model, response, created_at, expires_at, sensitivity
+            ) VALUES(?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 key,
@@ -482,9 +524,74 @@ class ModelGateway:
                 canonical(stored),
                 utc_now(),
                 expires,
+                partition,
             ),
         )
         self.conn.commit()
+
+    def cache_stats(self) -> Dict[str, Any]:
+        """Live and expired cache rows per sensitivity partition.
+
+        ``live`` counts rows a read could return right now; ``expired`` counts
+        rows that are still on disk but already cold.  The two are reported
+        apart so an operator clearing the cache can see what a full clear
+        actually frees.
+        """
+        now = utc_now()
+        rows = self.conn.execute(
+            "SELECT sensitivity, expires_at FROM model_cache"
+        ).fetchall()
+        partitions: Dict[str, int] = {}
+        expired = 0
+        for row in rows:
+            if row["expires_at"] <= now:
+                expired += 1
+                continue
+            name = str(row["sensitivity"])
+            partitions[name] = partitions.get(name, 0) + 1
+        return {
+            "live": sum(partitions.values()),
+            "expired": expired,
+            "partitions": dict(sorted(partitions.items())),
+            "enabled": bool(crypto.HAVE_CRYPTO and self.home is not None),
+        }
+
+    def clear_cache(
+        self,
+        partition: Optional[str] = None,
+        expired_only: bool = False,
+    ) -> int:
+        """Delete cache rows and return how many went away.
+
+        ``partition`` narrows the delete to one sensitivity partition and is
+        validated like a write's, so a typo cannot silently clear everything.
+        ``expired_only`` keeps the rows a read would still serve.
+        """
+        clauses = []
+        values: List[Any] = []
+        if partition is not None:
+            clauses.append("sensitivity = ?")
+            values.append(cache_partition(partition))
+        if expired_only:
+            clauses.append("expires_at <= ?")
+            values.append(utc_now())
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        before = self.conn.execute(
+            "SELECT COUNT(*) FROM model_cache" + where, values
+        ).fetchone()[0]
+        self.conn.execute("DELETE FROM model_cache" + where, values)
+        self.conn.commit()
+        obs.audit(
+            self.conn,
+            "model.cache_cleared",
+            actor="user",
+            target=partition or "all",
+            detail={
+                "removed": int(before),
+                "expired_only": bool(expired_only),
+            },
+        )
+        return int(before)
 
     def _record_failure(self, provider: str, model: str, task: str, error: str) -> None:
         self.conn.execute(
@@ -573,6 +680,7 @@ def ask(
     home: Optional[Path] = None,
     run_id: Optional[str] = None,
     step_id: Optional[str] = None,
+    sensitivity: str = "normal",
 ) -> ModelResponse:
     gateway = ModelGateway(conn, home=home)
     return gateway.chat(
@@ -581,6 +689,7 @@ def ask(
         use_cache=use_cache,
         run_id=run_id,
         step_id=step_id,
+        sensitivity=sensitivity,
     )
 
 
@@ -641,12 +750,50 @@ def _sse_chunks(line: str):
         yield str(content)
 
 
+#: The sensitivity partitions, in the order the store uses them.  Imported
+#: lazily from :mod:`daythread.memory` below so a large partition list only
+#: lives in one place; ``secret`` and ``health`` are the two that are copied
+#: nowhere by default.
+SENSITIVE_PARTITIONS = ("health", "secret")
+
+
+def _sensitivities() -> tuple:
+    from . import memory
+
+    return tuple(memory.SENSITIVITIES)
+
+
+def cache_partition(sensitivity: Any) -> str:
+    """Validate a sensitivity name; refuse an unknown one instead of guessing.
+
+    A silent fall back to ``normal`` would put the most sensitive prompt in the
+    partition that is shared first, so an unknown name is an error, not a
+    default.
+    """
+    value = "normal" if sensitivity is None else str(sensitivity)
+    allowed = _sensitivities()
+    if value not in allowed:
+        raise ValidationError(
+            "sensitivity must be one of {}, got {!r}".format(
+                ", ".join(allowed), value
+            )
+        )
+    return value
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _cache_key(
     provider: str,
     model: str,
     messages: List[Dict[str, str]],
     temperature: float,
     max_tokens: Optional[int],
+    sensitivity: str = "normal",
 ) -> str:
     return sha256(
         canonical(
@@ -656,6 +803,7 @@ def _cache_key(
                 "messages": messages,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "sensitivity": sensitivity,
             }
         ).encode("utf-8")
     ).hexdigest()

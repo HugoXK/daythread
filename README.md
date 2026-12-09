@@ -165,8 +165,8 @@ dt act <tool> --arg k=v [--idempotency-key K]
 dt runs | show | approve | reject | undo | resume | cancel | ledger
 dt policy show|set
 
-dt ask "<text>" [--task NAME] [--no-cache] [--stream]
-dt model list|usage
+dt ask "<text>" [--task NAME] [--no-cache] [--stream] [--sensitivity P]
+dt model list|usage|cache stats|clear
 
 dt mcp add|list|remove|tools|call|serve
 dt webhook secret set|rm | webhook sign | webhook events

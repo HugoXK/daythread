@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The model response cache is partitioned by sensitivity (#95):
+  `normal`/`pii`/`health`/`secret` are separate entries, `secret` and `health`
+  are only written when `model.cache_allow_sensitive=1`, an unknown partition
+  is refused instead of defaulting to `normal`, and an expired or
+  mis-partitioned row is a miss. `dt ask --sensitivity P` names the partition,
+  and `dt model cache stats|clear [--partition P] [--expired-only]` inspects and
+  clears it (audited as `model.cache_cleared`). Migration v40 adds the column
+  and backfills existing rows to `normal`; reverting the code needs a restored
+  copy. Risk T1; undo = the cache refills itself, nothing canonical is deleted.
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
   failed precondition, `5` policy or authentication denied, `6` budget
