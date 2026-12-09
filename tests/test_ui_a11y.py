@@ -187,7 +187,10 @@ class A11yTest(unittest.TestCase):
     def test_connector_marks_use_local_geometry(self):
         status, _, body = self.get("/ui/connections")
         self.assertEqual(status, 200)
-        for provider in ("google", "gmail", "microsoft", "feishu", "lark", "github", "mock", "local"):
+        for provider in (
+            "google", "gmail", "microsoft", "feishu", "lark", "github", "mock",
+            "weather", "files", "ics", "maildir", "git", "rss",
+        ):
             self.assertIn(
                 'class="provider-mark provider-{}"'.format(provider), body,
                 "missing {} mark".format(provider),

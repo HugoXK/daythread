@@ -294,6 +294,64 @@ _CONNECTOR_MARKS = {
         ' 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/>'
         '</g></svg>'
     ),
+    "weather": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#2b2416"/>'
+        '<circle cx="16" cy="15" r="4.4" fill="#e9b75e"/>'
+        '<g stroke="#e9b75e" stroke-width="1.6" stroke-linecap="round">'
+        '<path d="M16 6.6v2.2M16 21.2v2.2M7.6 15h2.2M22.2 15h2.2'
+        'M10 9l1.6 1.6M20.4 19.4L22 21M22 9l-1.6 1.6M11.6 19.4L10 21"/>'
+        "</g></svg>"
+    ),
+    "files": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#1d2531"/>'
+        '<path d="M9 11.4h4.8l1.8 1.8H23v8.6a2 2 0 01-2 2H11a2 2 0 01-2-2z" '
+        'fill="none" stroke="#7aa2ff" stroke-width="1.7" stroke-linejoin="round"/>'
+        '<path d="M12.5 17h7M12.5 20h4.6" stroke="#7aa2ff" stroke-width="1.5" '
+        'stroke-linecap="round"/></svg>'
+    ),
+    "ics": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#20243a"/>'
+        '<rect x="8.5" y="10" width="15" height="13.5" rx="2.2" fill="none" '
+        'stroke="#8b95ff" stroke-width="1.7"/>'
+        '<path d="M8.5 14.2h15M11.6 8.2v3.2M20.4 8.2v3.2" stroke="#8b95ff" '
+        'stroke-width="1.7" stroke-linecap="round"/>'
+        '<circle cx="12.2" cy="18.4" r="1.15" fill="#8b95ff"/>'
+        '<circle cx="16" cy="18.4" r="1.15" fill="#8b95ff"/>'
+        '<circle cx="19.8" cy="18.4" r="1.15" fill="#8b95ff"/></svg>'
+    ),
+    "maildir": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#1c2a27"/>'
+        '<rect x="8" y="11" width="16" height="11" rx="1.8" fill="none" '
+        'stroke="#4fd69f" stroke-width="1.7"/>'
+        '<path d="M8.5 12.2L16 17.2l7.5-5" fill="none" stroke="#4fd69f" '
+        'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>'
+        "</svg>"
+    ),
+    "git": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#2d201a"/>'
+        '<circle cx="11.5" cy="10.5" r="2.3" fill="none" stroke="#f0805a" '
+        'stroke-width="1.7"/>'
+        '<circle cx="11.5" cy="21.5" r="2.3" fill="none" stroke="#f0805a" '
+        'stroke-width="1.7"/>'
+        '<circle cx="20.5" cy="13.5" r="2.3" fill="none" stroke="#f0805a" '
+        'stroke-width="1.7"/>'
+        '<path d="M11.5 12.8v6.4M20.5 15.8c0 2.8-2.2 4.1-5.3 4.6" fill="none" '
+        'stroke="#f0805a" stroke-width="1.7" stroke-linecap="round"/>'
+        "</svg>"
+    ),
+    "rss": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#2d2519"/>'
+        '<circle cx="10.5" cy="21.5" r="1.9" fill="#ee9a3f"/>'
+        '<path d="M10.3 15.2a6.5 6.5 0 016.5 6.5M10.3 9.4a12.3 12.3 0 0112.3 12.3" '
+        'fill="none" stroke="#ee9a3f" stroke-width="2" stroke-linecap="round"/>'
+        "</svg>"
+    ),
     "local": (
         '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
         '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
@@ -316,6 +374,12 @@ _CONNECTOR_PROVIDER = {
     "github.notifications": "github",
     "mock.gcal": "mock",
     "mock.gmail": "mock",
+    "local.weather": "weather",
+    "local.files": "files",
+    "local.ics": "ics",
+    "local.maildir": "maildir",
+    "local.git": "git",
+    "local.rss": "rss",
 }
 
 _PROVIDER_LABEL = {
@@ -326,6 +390,12 @@ _PROVIDER_LABEL = {
     "lark": "Lark",
     "mock": "Demo",
     "github": "GitHub",
+    "weather": "Weather",
+    "files": "Files",
+    "ics": "Calendar file",
+    "maildir": "Maildir",
+    "git": "Git",
+    "rss": "RSS / Atom",
     "local": "Local",
 }
 
@@ -1676,10 +1746,9 @@ def today_page(
         {"sent": 0, "max_sent": 3},
     )
     conn_rows = "".join(
-        '<li class="conn-row"><span class="dot {dot}" aria-hidden="true"></span>'
-        '<span class="conn-name">{name}</span>'
+        '<li class="conn-row">{mark}<span class="conn-name">{name}</span>'
         '<span class="conn-meta">{state}</span></li>'.format(
-            dot="ok" if item.get("status") == "connected" else ("bad" if item.get("error") else ""),
+            mark=_connector_mark(item.get("id") or "", compact=True),
             name=esc(item.get("name") or item.get("id") or "connector"),
             state=esc(item.get("status") or "available"),
         )
