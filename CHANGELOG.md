@@ -75,6 +75,13 @@
   ordinary edit after a conflict apply. A peer that advanced past the recorded
   rival version still records a new conflict rather than being overwritten by
   version arithmetic, so the choice of side is never last-write-wins.
+- OAuth authorization now asks only for the scopes its enabled actions need
+  (#436). `dt connector auth <id> --scopes` prints the exact set and exits;
+  every scope is checked against a per-provider allowlist before a URL exists;
+  and an action enabled after the grant fails with a re-authorize error naming
+  the missing scopes instead of widening the grant at refresh. The check parses
+  GitHub's comma separated and Google/Microsoft's space separated scope strings,
+  and a Microsoft `*.ReadWrite` grant satisfies `*.Read`.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when
