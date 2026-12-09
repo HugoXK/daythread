@@ -173,7 +173,13 @@ def run_profile(
         "cpu_ms": record.get("cpu_ms"),
         "rss_mb": record.get("rss_mb"),
         "alloc_peak_mb": record.get("alloc_peak_mb"),
-        "durations_ms": record.get("durations_ms") or [],
+        # ``None`` means the child never collected step samples (profile off or
+        # an older child); ``[]`` means it collected them and the scenario has
+        # no steps. The two are different failures and must not collapse (#126).
+        "durations_ms": record.get("durations_ms"),
+        # Whether the child reported samples at all; ``durations_ms is None``
+        # plus this True means the scenario itself has no steps (#126).
+        "steps_measured": record.get("durations_ms") is not None,
         "rss_supported": record.get("rss_mb") is not None,
         "query_plans": [],
         "checks": {},
@@ -231,6 +237,11 @@ def run_profile_repeated(
     # No measured step is not a fast step: a wall-clock reading is a different
     # quantity from a step-level baseline, and 0.0 would read as a pass.
     merged["p95_ms"] = bench._percentile(samples, 95) if samples else None
+    # True when every run reported its samples at all (so ``None`` above means
+    # "the scenario has no steps", not "nobody measured").
+    merged["steps_measured"] = all(
+        run.get("durations_ms") is not None for run in runs
+    )
     merged["repeat"] = count
     merged["runs"] = [
         {key: run.get(key) for key in PROFILE_METRICS + ("pass",)} for run in runs
@@ -283,8 +294,11 @@ def _validate_perf_baseline(data: Any, source: str) -> None:
         fail("git.sha: expected a 40-character lowercase hex commit")
     for name in PERF_METRICS:
         value = data["thresholds"].get(name)
-        if not isinstance(value, (int, float)) or value < 0:
-            fail("thresholds.{}: expected a non-negative number".format(name))
+        # Zero is not "no tolerance": a recorded band of 0 would turn a real
+        # measurement into a guaranteed failure, and it is always a recording
+        # error (#126).
+        if not isinstance(value, (int, float)) or value <= 0:
+            fail("thresholds.{}: expected a positive number".format(name))
     ceiling = data["thresholds"].get("rss_absolute_mb")
     if ceiling is not None and (
             not isinstance(ceiling, (int, float)) or ceiling <= 0):
@@ -295,8 +309,11 @@ def _validate_perf_baseline(data: Any, source: str) -> None:
         if not isinstance(entry, dict):
             fail("scenarios.{}: expected object".format(name))
         for metric in PERF_METRICS:
-            if not isinstance(entry.get(metric), (int, float)):
+            value = entry.get(metric)
+            if not isinstance(value, (int, float)):
                 fail("scenarios.{}: {}: expected a number".format(name, metric))
+            if value <= 0:
+                fail("scenarios.{}: {}: expected a positive number".format(name, metric))
 
 
 def load_perf_baseline(root: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -384,10 +401,18 @@ def evaluate_profile(
         base = float(entry[metric])
         observed = profile.get(metric)
         if observed is None:
-            checks.append({
+            record_none: Dict[str, Any] = {
                 "metric": metric, "baseline": base, "observed": None,
                 "delta": None, "verdict": "unsupported",
-            })
+            }
+            if metric == "p95_ms":
+                # Two different failures, one verdict, different names: a child
+                # that never collected samples is a wiring bug, a scenario with
+                # no steps is a recording choice (#126).
+                record_none["reason"] = (
+                    "no_steps" if profile.get("steps_measured") else "unmeasured"
+                )
+            checks.append(record_none)
             blocking.append(metric)
             continue
         observed = float(observed)

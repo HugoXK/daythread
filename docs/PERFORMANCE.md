@@ -60,7 +60,12 @@ Only `cpu_ms`, `rss_mb`, `rss_supported`, and `checks.rss` change on Windows.
 (default 3) and reports the median of `wall_ms`, `scenario_ms`, `cpu_ms`,
 `rss_mb` and `alloc_peak_mb`, with every run kept in `runs`. `p95_ms` is the
 nearest-rank p95 over the scenario's measured steps from all runs, so
-interpreter start and imports do not dominate it.
+interpreter start and imports do not dominate it. The samples travel from the
+scenario child to the profile document in **`durations_ms`**, one list per run:
+`null` means the child did not collect them (the profiling child did not run),
+`[]` means it collected them and the scenario has no measured steps. Both block;
+the verdict names which one it was (`unmeasured` or `no_steps`) so a red gate
+can be read without guessing.
 
 `bench/baselines/perf.json` records one entry per gated scenario:
 

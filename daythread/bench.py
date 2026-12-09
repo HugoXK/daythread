@@ -580,7 +580,7 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
             break
         if isinstance(child, dict):
             for key in ("name", "pass", "error", "home",
-                        "cpu_ms", "rss_mb", "alloc_peak_mb"):
+                        "cpu_ms", "rss_mb", "alloc_peak_mb", "durations_ms"):
                 if child.get(key) is not None:
                     record[key] = child[key]
             # The child's ``ms`` is its own scenario clock, which starts after

@@ -327,6 +327,55 @@ class PerfBaselineTest(unittest.TestCase):
         self.assertEqual(document["baseline"]["blocking"], [])
         self.assertTrue(document["baseline"]["pass"])
 
+    def test_a_real_profile_carries_its_step_samples(self):
+        """The copy whitelist dropped ``durations_ms`` once; only a real run sees it."""
+        profile = perf.run_profile_repeated(
+            "bench/scenarios/memory/memory-smoke.json", repeat=1
+        )
+        self.assertTrue(profile["durations_ms"], profile.get("error"))
+        self.assertTrue(profile["steps_measured"])
+        self.assertIsNotNone(profile["p95_ms"])
+        measured = profile["p95_ms"]
+        baseline = _baseline({"scenarios": {"memory-smoke": {
+            "p95_ms": measured, "rss_mb": profile["rss_mb"] or 1.0,
+        }}})
+        verdict = perf.evaluate_profile(profile, baseline)
+        self.assertTrue(verdict["pass"], verdict["blocking"])
+        self.assertEqual(verdict["checks"][0]["observed"], measured)
+
+    def test_an_unmeasured_profile_is_not_the_same_as_no_steps(self):
+        record = {"name": "memory-smoke", "pass": True, "ms": 1.0,
+                  "scenario_ms": 1.0, "cpu_ms": None, "rss_mb": None,
+                  "alloc_peak_mb": None, "home": ""}
+        with mock.patch.object(perf.bench, "run_scenario", return_value=record):
+            unmeasured = perf.run_profile("memory-smoke")
+        self.assertIsNone(unmeasured["durations_ms"])
+        self.assertFalse(unmeasured["steps_measured"])
+        record_steps = dict(record, durations_ms=[])
+        with mock.patch.object(perf.bench, "run_scenario", return_value=record_steps):
+            no_steps = perf.run_profile("memory-smoke")
+        self.assertEqual(no_steps["durations_ms"], [])
+        self.assertTrue(no_steps["steps_measured"])
+        for profile, reason in ((unmeasured, "unmeasured"), (no_steps, "no_steps")):
+            verdict = perf.evaluate_profile(profile, _baseline())
+            check = verdict["checks"][0]
+            self.assertEqual(check["verdict"], "unsupported")
+            self.assertEqual(check["reason"], reason)
+            self.assertIn("p95_ms", verdict["blocking"])
+
+    def test_a_zero_in_the_baseline_is_refused(self):
+        for thresholds, entry in (
+            ({"p95_ms": 0.0, "rss_mb": 0.15}, {"p95_ms": 100.0, "rss_mb": 10.0}),
+            ({"p95_ms": 0.10, "rss_mb": 0.15}, {"p95_ms": 0.0, "rss_mb": 10.0}),
+            ({"p95_ms": 0.10, "rss_mb": 0.0}, {"p95_ms": 100.0, "rss_mb": 10.0}),
+        ):
+            with self.subTest(thresholds=thresholds, entry=entry):
+                document = _baseline({"thresholds": thresholds,
+                                      "scenarios": {"memory-smoke": entry}})
+                with self.assertRaises(perf.bench.BenchBaselineError) as caught:
+                    perf._validate_perf_baseline(document, "perf.json")
+                self.assertIn("positive number", str(caught.exception))
+
     def test_a_malformed_baseline_fails_closed_with_its_name_and_entry(self):
         with tempfile.TemporaryDirectory() as root:
             path = perf._perf_baseline_path(Path(root))

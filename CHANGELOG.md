@@ -58,7 +58,11 @@
   so the recorder's laptop reading is never a pass condition elsewhere. An
   unmeasurable `p95_ms` or RSS is `unsupported`, never a pass, and a baseline
   entry missing for a gated scenario follows the release/feature-branch
-  decision instead of warning and then failing on it.
+  decision instead of warning and then failing on it. The step samples reach
+  the profile document in `durations_ms` (`null` = the child did not collect
+  them, `[]` = the scenario has no steps; both block and say which), and a
+  zero threshold or baseline value is refused as a recording error rather than
+  read as "no change".
 
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
