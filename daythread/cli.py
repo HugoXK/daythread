@@ -1166,6 +1166,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     profile_run.add_argument("scenario")
     profile_run.add_argument(
+        "--repeat", type=int, default=3,
+        help="profile the scenario N times and report the median (default 3)",
+    )
+    profile_run.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
@@ -4462,17 +4466,58 @@ def _bench(args: argparse.Namespace) -> None:
 
 
 def _profile(args: argparse.Namespace) -> None:
-    result = perf.run_profile(args.scenario)
+    result = perf.run_profile_repeated(args.scenario, repeat=args.repeat)
+    verdict = None
+    missing = None
+    baseline = perf.load_perf_baseline()
+    if baseline is None:
+        decision = bench.baseline_missing_decision()
+        result["baseline"] = {"missing": True, "decision": decision}
+        missing = decision
+    else:
+        verdict = perf.evaluate_profile(result, baseline)
+        result["baseline"] = verdict
+        if verdict.get("missing_entry"):
+            decision = bench.baseline_missing_decision()
+            verdict["decision"] = decision
+            missing = decision
+            if not decision["exit_code"]:
+                # A feature branch is not gated, so the decision is "warn and
+                # continue" — then continue: drop the entry from the blocking set
+                # instead of announcing the warning and failing on it anyway.
+                verdict["blocking"] = [
+                    item for item in verdict["blocking"]
+                    if item != "missing_entry"
+                ]
+                verdict["pass"] = not verdict["blocking"]
+                verdict["missing_entry_warned"] = True
     if args.as_json:
         _print_json(result)
     else:
         print("profile {}".format(result["scenario"]))
-        for key in ("wall_ms", "cpu_ms", "rss_mb", "alloc_peak_mb"):
+        for key in ("p95_ms", "wall_ms", "cpu_ms", "rss_mb", "alloc_peak_mb"):
             value = result.get(key)
             print("  {:<14} {}".format(key, "unsupported" if value is None else value))
+        print("  {:<14} {}".format("repeat", result["repeat"]))
         for item in result["query_plans"]:
             print("  {:<20} {}  {}".format(
                 item["name"], "ok" if item["ok"] else "MISS", item["detail"]))
+        if verdict is not None:
+            for item in verdict["checks"]:
+                print("  baseline {:<12} {}  {} -> {}".format(
+                    item["metric"], item["verdict"], item["baseline"],
+                    item["observed"]))
+    if missing is not None:
+        if missing["exit_code"]:
+            raise BenchError(missing["message"])
+        print("warning: {}".format(missing["message"]), file=sys.stderr)
+    if verdict is not None and verdict["blocking"]:
+        raise BenchError(
+            "profile baseline breach: {}".format(", ".join(verdict["blocking"]))
+        )
+    if verdict is not None and verdict["warnings"]:
+        print("baseline warning: relative delta above the band in {}".format(
+            ", ".join(verdict["warnings"])), file=sys.stderr)
     failed = [name for name, ok in result["checks"].items() if ok is False]
     if failed:
         raise BenchError("profile failed: {}".format(", ".join(failed) or result["error"]))
