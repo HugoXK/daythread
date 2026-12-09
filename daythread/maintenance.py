@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from . import audit_sink, connector_governor, connectors, obs
 
@@ -59,13 +59,20 @@ def prune(
     older_than_days: int = 90,
     keep_recent_runs: int = 200,
     vacuum: bool = False,
+    now: Optional[datetime] = None,
 ) -> Dict[str, int]:
     if older_than_days < 0:
         raise ValueError("older_than_days must be >= 0")
     keep_recent_runs = max(int(keep_recent_runs), 0)
-    cutoff = (
-        datetime.now(timezone.utc) - timedelta(days=int(older_than_days))
-    ).replace(microsecond=0).isoformat()
+    # `now` exists for callers that run against a governed clock: the governor
+    # keeps its own two-day retention, so a prune that read wall time while the
+    # governor wrote fixture time would delete the live quota windows too.
+    reference = datetime.now(timezone.utc) if now is None else now
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    cutoff = (reference - timedelta(days=int(older_than_days))).replace(
+        microsecond=0
+    ).isoformat()
     removed: Dict[str, int] = {}
 
     run_filter = "state IN ({}) AND updated_at < ?".format(
@@ -157,7 +164,9 @@ def prune(
     # not follow `older_than_days`, because keeping two days is what lets a
     # request just after midnight still read the previous UTC day bucket.
     removed["connector_usage"] = connector_governor.trim(
-        conn, older_than_days=connector_governor.USAGE_RETENTION_DAYS
+        conn,
+        older_than_days=connector_governor.USAGE_RETENTION_DAYS,
+        now=reference,
     )
 
     old_window = int(time.time()) - 2 * 86400

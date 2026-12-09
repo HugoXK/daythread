@@ -1950,8 +1950,12 @@ class GovernorTest(unittest.TestCase):
             ("example.echo", "echo", "m:2000-01-01T00:00", 2),
         )
         self.conn.commit()
-        removed = maintenance.prune(self.conn)
+        # The governor counts in its own clock, so the prune must read the same
+        # reference time: with wall time the live windows fall outside the
+        # two-day retention and the fixture row is not the only victim.
+        removed = maintenance.prune(self.conn, now=self.clock())
         self.assertEqual(removed.get("connector_usage"), 1)
+        self.assertEqual(self.governor.explain("example.echo", "echo")["minute_count"], 1)
 
     def test_corrupt_reset_is_audited(self):
         minute_key, _ = self.governor.window_keys()
