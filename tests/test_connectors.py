@@ -1621,7 +1621,11 @@ class _Clock:
     """Controllable UTC clock: the governor must never read wall time itself."""
 
     def __init__(self):
-        self.now = datetime(2026, 12, 7, 4, 41, 5, tzinfo=timezone.utc)
+        # Anchor at the real clock, not a literal date. ``maintenance.prune``
+        # builds its own wall-clock governor, so a frozen fixture slowly drifts
+        # out of that governor's two-day usage retention and the prune test
+        # starts deleting the row it just acquired.
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
 
     def __call__(self):
         return self.now
@@ -1950,7 +1954,10 @@ class GovernorTest(unittest.TestCase):
             ("example.echo", "echo", "m:2000-01-01T00:00", 2),
         )
         self.conn.commit()
-        removed = maintenance.prune(self.conn)
+        # Prune on the governor's clock: `trim` judges usage rows against
+        # USAGE_RETENTION_DAYS, so once the frozen clock ages past that window
+        # wall-clock pruning would delete the "current" rows too.
+        removed = maintenance.prune(self.conn, now=self.clock())
         self.assertEqual(removed.get("connector_usage"), 1)
 
     def test_corrupt_reset_is_audited(self):
