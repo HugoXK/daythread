@@ -1820,15 +1820,76 @@ def today_page(
         '<input id="palette-q" type="search" placeholder="Search runs, facts, connectors" '
         'autocomplete="off"><ul id="palette-results"></ul></dialog>',
     ]
+    if embed_token is not None:
+        # #105: the page can only open an authenticated stream when it holds a
+        # token; with embedding off the banner already says why the panel is
+        # absent instead of shipping a client that can only 401.
+        parts.append(
+            '<p class="muted" id="event-stream-status" data-last="none" '
+            'aria-live="polite">Live events: connecting…</p>'
+        )
     return _shell(
         "Today",
         page_nonce,
         "\n".join(parts),
         {"palette": view["palette"]},
-        _TODAY_JS,
+        _TODAY_JS + (_EVENTS_JS if embed_token is not None else ""),
         embed_token=embed_token,
     )
 
+
+_EVENTS_JS = """
+(function () {
+  var status = document.getElementById('event-stream-status');
+  if (!status || !window.DAYTHREAD_TOKEN) { return; }
+  var seen = 0;
+  function set(text) { status.textContent = text; }
+  function connect() {
+    var headers = {
+      Authorization: 'Bearer ' + window.DAYTHREAD_TOKEN,
+      Accept: 'text/event-stream'
+    };
+    if (seen) { headers['Last-Event-ID'] = String(seen); }
+    var path = seen ? '/v1/events?last_event_id=' + seen : '/v1/events';
+    fetch(path, {headers: headers, cache: 'no-store'}).then(function (response) {
+      if (!response.ok || !response.body || !response.body.getReader) {
+        throw new Error('stream ' + response.status);
+      }
+      set('Live events: connected');
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder();
+      var buffer = '';
+      function read() {
+        return reader.read().then(function (chunk) {
+          if (chunk.done) { return; }
+          buffer += decoder.decode(chunk.value, {stream: true});
+          var blocks = buffer.split('\\n\\n');
+          buffer = blocks.pop();
+          blocks.forEach(function (block) {
+            var name = 'message';
+            var id = '';
+            block.split('\\n').forEach(function (line) {
+              if (line.indexOf('event: ') === 0) { name = line.slice(7); }
+              if (line.indexOf('id: ') === 0) { id = line.slice(4); }
+            });
+            if (id) { seen = parseInt(id, 10) || 0; }
+            if (name === 'heartbeat') { return; }
+            status.dataset.last = name;
+            if (name === 'resync') { seen = 0; }
+            set('Live events: ' + name + (id ? ' #' + id : ''));
+          });
+          return read();
+        });
+      }
+      return read();
+    }).catch(function () {
+      set('Live events: reconnecting');
+      window.setTimeout(connect, 3000);
+    });
+  }
+  connect();
+})();
+"""
 
 
 _COPY_TRACE_SCRIPT = """
