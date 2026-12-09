@@ -60,7 +60,7 @@ class RegistryTest(unittest.TestCase):
         # taint sources; v34 adds the local embedding store; v35 adds the webhook
         # dead-letter queue and renewal state; v36 adds the per-second control
         # counters; v37 adds the connector quotas and usage windows.
-        self.assertEqual(migrations.LATEST_VERSION, 40)
+        self.assertEqual(migrations.LATEST_VERSION, 41)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:

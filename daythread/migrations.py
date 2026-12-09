@@ -2290,6 +2290,27 @@ def _migrate_v40(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v41(conn: sqlite3.Connection) -> None:
+    # #105: the API event stream needs ids a reconnect can replay from, so the
+    # log is persisted rather than kept in memory.  The payload is JSON text of
+    # ids and scalars only (``daythread/events.py`` enforces that); retention is
+    # a bounded row count and window, trimmed by the writer.  No existing table
+    # changes, and no row is backfilled: the stream starts at the next event.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS event_log (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            type         TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_log_created
+            ON event_log(created_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2380,6 +2401,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         40,
         "model cache sensitivity partition",
         _migrate_v40,
+        destructive=True,
+    ),
+    # v41 adds a table, but the version bump still blocks a v40 binary.  A
+    # revert is only safe on a restored copy (#105).
+    Migration(
+        41,
+        "local event log for the API event stream",
+        _migrate_v41,
         destructive=True,
     ),
 )

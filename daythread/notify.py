@@ -11,7 +11,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import obs
+from . import events, obs
 from .db import utc_now
 from .errors import NotFoundError, ValidationError, redact
 
@@ -225,6 +225,14 @@ def deliver(
         detail={"adapter": name, "attempts": attempts, "status": status},
     )
     obs.incr(conn, "notification.delivered" if ok else "notification.failed")
+    if not preview:
+        # #105: a preview is a dry run and records nothing else, so it must not
+        # appear in the stream either.
+        events.emit_safely(
+            conn,
+            "notification",
+            {"notification_id": notification_id, "status": status, "adapter": name},
+        )
     return {
         "id": notification_id, "adapter": name, "status": status,
         "attempts": attempts, "delivered": ok, "preview": preview,

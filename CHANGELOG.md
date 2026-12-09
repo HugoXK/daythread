@@ -11,6 +11,26 @@
   carries the brief only with `--preview`, so a lock screen does not leak it;
   `last_error` is redacted, and an adapter whose output the parent cannot
   decode reports a decode failure rather than an encoding one.
+- The API can stream instead of being polled (#105): `GET /v1/events` serves
+  server-sent events authenticated with the same bearer token as every other
+  `/v1` route (never in the URL), typed as `run`, `approval`, `notification`,
+  and `sync`, with `heartbeat` frames that carry no id and never move the
+  client's cursor. Ids are monotonic and persisted in a bounded `event_log`
+  (10,000 rows / 24h by default, `api.sse_keep_rows`/`api.sse_keep_seconds`);
+  `Last-Event-ID` (or `?last_event_id=`) replays from the log, and a cursor the
+  log cannot serve contiguously gets `resync` with
+  `truncated`/`lag`/`future` instead of a silent gap. The log is the only
+  buffer: a client that stops reading is dropped after
+  `api.sse_write_timeout_seconds` and resynced rather than buffered, and
+  `api.sse_max_clients` (default 16) bounds concurrent streams per token with
+  `429` and `Retry-After`. Payloads carry ids and scalars only, so a fact body,
+  a plan, or a token cannot ride the stream. `/metrics` adds
+  `daythread_api_sse_queue_depth` and `daythread_api_sse_connected`, and the
+  first stream of a process plus every hundredth writes an `api.sse.connected`
+  audit row. The Today page ships the `fetch()`-based client when
+  `api.ui_embed_token=1`. Migration v41 adds `event_log`; the stream is
+  observability, so reverting the code leaves a table nothing reads. Risk T2;
+  undo = drop `event_log` (no canonical state is deleted).
 - The model response cache is partitioned by sensitivity (#95):
   `normal`/`pii`/`health`/`secret` are separate entries, `secret` and `health`
   are only written when `model.cache_allow_sensitive=1`, an unknown partition

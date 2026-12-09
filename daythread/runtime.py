@@ -30,6 +30,7 @@ from . import (
     consent,
     controls,
     dlp,
+    events,
     obs,
     outbound,
     planner,
@@ -121,6 +122,15 @@ def _update_state(
         _commit_fenced(
             cursor, conn, run_id, int(fencing_token), "state {}".format(state)
         )
+    # #105: the stream learns every transition from this one choke point, so a
+    # resumed or cancelled run is visible without polling.  The insert joins the
+    # caller's open transaction when there is one; otherwise it commits now.
+    events.emit_safely(
+        conn,
+        "run",
+        {"run_id": run_id, "state": state},
+        commit=not conn.in_transaction,
+    )
 
 
 def _lease_owner() -> str:
@@ -1594,6 +1604,11 @@ def propose_plan(
         trace_id=trace_id,
     )
     obs.incr(conn, "runs.created")
+    # #105: a newly proposed run is an event too; every later transition goes
+    # through ``_update_state``, so the stream sees one ordered story.
+    events.emit_safely(
+        conn, "run", {"run_id": run_id, "state": aggregate["state"]}
+    )
 
     if aggregate["state"] == "approved":
         return execute_run(conn, home, run_id)
@@ -1905,6 +1920,16 @@ def approve(
     append_step(conn, run_id, "approval", approval_detail)
     obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"], **approval_detail}, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.approved")
+    events.emit_safely(
+        conn,
+        "approval",
+        {
+            "run_id": run_id,
+            "approval_id": binding["id"],
+            "decision": "approved",
+            "scope": chosen,
+        },
+    )
     execute_run(conn, home, run_id, session_id=session_id)
     return get_run(conn, run_id)
 
@@ -1921,6 +1946,15 @@ def reject(conn: sqlite3.Connection, run_id: str, approver: str = "user") -> Dic
     _update_state(conn, run_id, "rejected")
     obs.audit(conn, "run.rejected", actor=approver, target=run_id, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.rejected")
+    events.emit_safely(
+        conn,
+        "approval",
+        {
+            "run_id": run_id,
+            "approval_id": binding["id"] if binding is not None else None,
+            "decision": "rejected",
+        },
+    )
     return get_run(conn, run_id)
 
 
