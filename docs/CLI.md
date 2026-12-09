@@ -374,7 +374,7 @@ final: approval re-runs the gate and refuses. See
 | `dt fact resolve <cluster> (--keep ID\|--merge VALUE\|--time-range)` | confirmed resolution |
 | `dt fact extract <text> [--apply]` | deterministic extraction |
 | `dt fact history <id>` | audit and history |
-| `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import |
+| `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import (`--dry-run` covers both formats) |
 | `dt entity list [--type]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
 | `dt entity merge <from> <to> [--reason] [--consent] [--dry-run]` | join two entities; `secret`/`health` facts need `--consent` and a reason |
 | `dt entity split <merge_id> [--dry-run]` | reverse one merge, driven by its move log |
