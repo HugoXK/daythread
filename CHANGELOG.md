@@ -47,6 +47,13 @@
   target when no snapshot would be taken; take a backup or pass
   `--no-snapshot` explicitly. A batch that does contain a destructive migration
   snapshots as before and proceeds.
+- A performance profile is now a regression gate, not only a measurement
+  (#126): `dt profile run <scenario> --repeat N` reports the median of each
+  metric and a step-level `p95_ms`, and compares it with
+  `bench/baselines/perf.json`. A `p95_ms` more than 10% above its baseline, an
+  `rss_mb` more than 15% above it, or a lost hot index exits non-zero. An
+  unmeasurable RSS is `unsupported`, never a pass.
+
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
   failed precondition, `5` policy or authentication denied, `6` budget

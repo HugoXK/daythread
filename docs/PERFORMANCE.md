@@ -56,20 +56,35 @@ Only `cpu_ms`, `rss_mb`, `rss_supported`, and `checks.rss` change on Windows.
 
 ## Baselines and thresholds
 
-This first slice measures and gates query plans; it does not yet compare
-against a stored timing baseline. The intended gate from #126 is a median of
-three runs with p95 regression >10%, RSS growth >15%, or a missing index
-blocks. `bench/baselines/perf.json`, the endpoint latency harness, the CI
-`perf-gate` job, and the nightly run remain open in that issue.
+`dt profile run <scenario> --repeat N --json` runs the profile N times
+(default 3) and reports the median of `wall_ms`, `scenario_ms`, `cpu_ms`,
+`rss_mb` and `alloc_peak_mb`, with every run kept in `runs`. `p95_ms` is the
+nearest-rank p95 over the scenario's measured steps from all runs, so
+interpreter start and imports do not dominate it.
+
+`bench/baselines/perf.json` records one entry per gated scenario:
+
+| scenario | p95_ms | rss_mb |
+| --- | --- | --- |
+| `memory-smoke` | 465.6 | 31.87 |
+| `runtime_writes` | 398.7 | 31.38 |
+| `retrieval_recall` | 393.9 | 31.71 |
+
+When an entry exists, a profile prints a verdict per metric and exits
+non-zero if `p95_ms` is more than 10% above the baseline, `rss_mb` more than
+15% above it, or a hot statement lost its index. An unmeasurable RSS is
+`unsupported` and blocks. The p95 band is a host property: when the run's
+environment fingerprint differs from the baseline's, it is named as a warning
+and RSS plus the query-plan check still decide. A missing baseline fails closed
+on a release branch and warns on a feature branch.
 
 ## Artifacts and retention
 
-Profiles are stdout-only today. They contain plan text and SQL, but not row
+Profiles are printed to stdout. They contain plan text and SQL, but not row
 contents; the throwaway home and its database are deleted once the plans are
 read, and are never referenced in the JSON. A failed profile reports a stable
 error with the temp path replaced by `<temp-home>`, so the JSON can be shared
-without leaking a host path. A future cProfile/flamegraph artifact must be
-uploaded with short retention and must not contain parameter values.
+without leaking a host path.
 
 Profiled children get a larger default timeout than plain bench runs (30 s
 instead of 5 s), because tracing and interpreter start can overshoot the

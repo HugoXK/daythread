@@ -1,0 +1,34 @@
+{
+  "environment": {
+    "cpu_count": 10,
+    "cpu_model": "i386",
+    "platform": "darwin-x86_64",
+    "python": "3.9.13"
+  },
+  "format": "daythread.perf.baseline.v1",
+  "git": {
+    "sha": "4fce2d2a8dd91be6ad82bf445c926d1822360822"
+  },
+  "repeat": 3,
+  "scenarios": {
+    "memory-smoke": {
+      "p95_ms": 465.6,
+      "rss_mb": 31.87
+    },
+    "retrieval_recall": {
+      "p95_ms": 393.9,
+      "rss_mb": 31.71
+    },
+    "runtime_writes": {
+      "p95_ms": 398.7,
+      "rss_mb": 31.38
+    }
+  },
+  "seed": 0,
+  "thresholds": {
+    "p95_ms": 0.1,
+    "rss_mb": 0.15
+  },
+  "version": 1,
+  "warmup": 0
+}
