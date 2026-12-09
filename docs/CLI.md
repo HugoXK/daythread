@@ -675,10 +675,10 @@ ledger, not an attacker who rewrites both the ledger and the exported receipt,
 and it says nothing about another machine's copy. There is no signing, keyed
 digest, or remote attestation; do not present a receipt as tamper-proof.
 
-Missing fields, a bad version, or unreadable JSON exit 1 with `error: …` and no
-traceback. A broken link, a malformed `hash`, or a `chain_head` that no longer
+Missing fields, a bad version, or unreadable JSON exit 2 with
+`code: validation_error` and no traceback. A broken link, a malformed `hash`, or a `chain_head` that no longer
 matches the last step all report `first broken step: <seq>`. `--verify` cannot
-be combined with `--out` or `--json` (it exits 1). `dt ledger <id> --verify`
+be combined with `--out` or `--json` (it exits 2). `dt ledger <id> --verify`
 keeps its old lines and exit codes; on a migrated database it also prints one
 `checkpoints:` line (see below), which is additive.
 
@@ -716,8 +716,8 @@ has it) checks that the named checkpoint exists, covers that `seq`, carries the
 same root, that the step stored at that `seq` still hashes to exactly that leaf
 (the body is recomputed, not just compared to its `hash` column), and that the
 signature is valid. A proof for another run, another `seq`, a corrupt
-sibling, or an unknown checkpoint fails closed; malformed JSON exits 1 with
-`error: …`. The proof binds the leaf to its `seq` only when the verifying side
+sibling, or an unknown checkpoint fails closed; malformed JSON exits 2 with
+`code: validation_error`. The proof binds the leaf to its `seq` only when the verifying side
 has the ledger rows; with the file and anchor alone it proves membership in the
 checkpoint root, not the run's authorship.
 
