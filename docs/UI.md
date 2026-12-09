@@ -30,7 +30,7 @@ token names to warm ink. Component rules never branch on the theme.
 | `--line` | `#8f7d63` | `#746756` | 3:1 structural lines, measured by the a11y suite |
 | `--accent` | `#ab4326` | `#e59a5a` | focus, links, primary |
 | `--on-accent` | `#fffaf2` | `#14100b` | text on an accent fill |
-| `--ok` / `--warn` / `--bad` | `#3f7a57` / `#9a6518` / `#ad3a3a` | `#7fc29a` / `#e0b063` / `#e88585` | status only |
+| `--ok` / `--warn` / `--bad` | `#3f7a57` / `#8a5a12` / `#ad3a3a` | `#7fc29a` / `#e0b063` / `#e88585` | status only |
 | `--radius` / `--radius-sm` | `18px` / `12px` | same | panels / controls |
 
 Rules:

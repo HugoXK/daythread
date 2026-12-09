@@ -36,7 +36,8 @@ PAIRS = [
     ("text", "bg", 4.5), ("text", "panel", 4.5), ("text", "rail-bg", 4.5),
     ("muted", "panel", 4.5), ("muted", "bg", 4.5), ("muted", "rail-bg", 4.5),
     ("accent", "panel", 4.5), ("accent", "bg", 4.5),
-    ("ok", "panel", 4.5), ("bad", "panel", 4.5),
+    ("ok", "panel", 4.5), ("ok", "panel-2", 4.5), ("bad", "panel", 4.5),
+    ("warn", "panel", 4.5), ("warn", "panel-2", 4.5),
     ("faint", "bg", 4.5), ("faint", "panel", 4.5), ("faint", "rail-bg", 4.5),
     ("line", "panel", 3.0), ("line", "bg", 3.0),
 ]
@@ -63,7 +64,7 @@ def palette(css, theme="light"):
     else:
         match = re.search(r"html\[data-theme=dark\]\{([^}]*--bg:[^}]*)\}", css)
     assert match is not None, "the served stylesheet has no {} palette".format(theme)
-    return dict(re.findall(r"--([a-z-]+):(#[0-9a-fA-F]{6})", match.group(1)))
+    return dict(re.findall(r"--([a-z0-9-]+):(#[0-9a-fA-F]{6})", match.group(1)))
 
 
 class A11yTest(unittest.TestCase):
