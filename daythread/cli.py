@@ -4030,13 +4030,23 @@ def _render_migration_plan(payload: Dict[str, Any]) -> None:
     pending = payload.get("pending") or []
     if pending:
         print("pending:     {}".format(", ".join(
-            "v{}{}".format(
-                item["version"], " (destructive)" if item.get("destructive") else ""
+            "v{}{}{}".format(
+                item["version"],
+                " (destructive)" if item.get("destructive") else "",
+                " (backfill)" if item.get("kind") == "backfill" else "",
             )
             for item in pending
         )))
     else:
         print("pending:     none")
+    for item in payload.get("interrupted") or []:
+        print("interrupted: v{} ({}) at marker {}/{} since {}".format(
+            item.get("version", "?"),
+            item.get("name", "?"),
+            item.get("position", "?"),
+            item.get("total", "?"),
+            item.get("updated_at", "?"),
+        ))
     for item in payload.get("drift") or []:
         print("drift:       v{} {}".format(item.get("version", "?"), item["message"]))
 
