@@ -1621,7 +1621,11 @@ class _Clock:
     """Controllable UTC clock: the governor must never read wall time itself."""
 
     def __init__(self):
-        self.now = datetime(2026, 12, 7, 4, 41, 5, tzinfo=timezone.utc)
+        # Anchor at the real clock, not a literal date. ``maintenance.prune``
+        # builds its own wall-clock governor, so a frozen fixture slowly drifts
+        # out of that governor's two-day usage retention and the prune test
+        # starts deleting the row it just acquired.
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
 
     def __call__(self):
         return self.now
