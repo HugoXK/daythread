@@ -26,7 +26,8 @@ token names to warm ink. Component rules never branch on the theme.
 | `--border` / `--border-strong` | ink @ 14% / 26% | parchment @ 10% / 20% | dividers / inputs |
 | `--text` | `#221a11` | `#f4ead8` | primary text |
 | `--muted` | `#6b5f50` | `#bcae97` | body copy, secondary actions |
-| `--faint` | `#7b6e5a` | `#9c8d77` | labels, metadata |
+| `--faint` | `#6f6353` | `#9c8d77` | labels, metadata (4.5:1 on bg and rail) |
+| `--line` | `#8f7d63` | `#746756` | 3:1 structural lines, measured by the a11y suite |
 | `--accent` | `#ab4326` | `#e59a5a` | focus, links, primary |
 | `--on-accent` | `#fffaf2` | `#14100b` | text on an accent fill |
 | `--ok` / `--warn` / `--bad` | `#3f7a57` / `#9a6518` / `#ad3a3a` | `#7fc29a` / `#e0b063` / `#e88585` | status only |
