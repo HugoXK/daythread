@@ -459,3 +459,49 @@ def evaluate_profile(
         "warnings": warnings,
         "checks": checks,
     }
+
+
+def update_perf_baseline(
+    profile: Dict[str, Any],
+    root: Optional[Path] = None,
+    explicit: bool = False,
+    load_reader=None,
+) -> Dict[str, Any]:
+    """Record one scenario's metrics; every other entry is left byte-identical."""
+    repo_root = _repo_root(root)
+    bench.require_update_allowed(explicit, repo_root, load_reader)
+    path = _perf_baseline_path(root)
+    existing = load_perf_baseline(root)
+    if existing is None:
+        existing = {
+            "format": PERF_BASELINE_FORMAT,
+            "version": 1,
+            "seed": int(profile.get("seed") or 0),
+            "repeat": int(profile.get("repeat") or 1),
+            "warmup": int(profile.get("warmup") or 0),
+            "environment": profile["environment"],
+            "git": profile.get("git") or {},
+            "thresholds": dict(PERF_THRESHOLDS),
+            "scenarios": {},
+        }
+    else:
+        mismatches = bench.provenance_mismatches(profile, existing)
+        if mismatches:
+            raise bench.BenchBaselineError(
+                "baseline update refused: provenance mismatch: {}".format(
+                    ", ".join(mismatches)
+                )
+            )
+    name = profile.get("scenario")
+    if not name:
+        raise bench.BenchBaselineError("profile has no scenario name")
+    existing["scenarios"][str(name)] = {
+        "p95_ms": profile["p95_ms"],
+        "rss_mb": profile["rss_mb"],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return existing
+

@@ -76,6 +76,16 @@ can be read without guessing.
 | `runtime_writes` | 398.7 | 31.38 |
 | `retrieval_recall` | 393.9 | 31.71 |
 
+Record or refresh one entry, on an idle machine and a clean tree:
+
+```bash
+dt profile run memory-smoke --repeat 3 --update-baseline
+```
+
+It rewrites only that scenario, and refuses a dirty tree, a busy host or a
+provenance mismatch (`seed`, `repeat`, `warmup`, Python, platform, CPU count and
+model).
+
 When an entry exists, a profile prints a verdict per metric and exits
 non-zero if `p95_ms` is more than 10% above the baseline, `rss_mb` more than
 15% above it, or a hot statement lost its index. A metric the run could not
@@ -104,9 +114,14 @@ closed on a release branch and warns on a feature branch; a baseline that has no
 entry for the scenario follows the same decision instead of announcing the
 warning and then failing anyway.
 
+`.github/workflows/perf-gate.yml` profiles `memory-smoke`, `runtime-writes` and
+`retrieval-recall` on every pull request, keeps every scenario's JSON for 14
+days, and refuses a pull request that edits an already-recorded `perf.json`.
+
 ## Artifacts and retention
 
-Profiles are printed to stdout. They contain plan text and SQL, but not row
+Profiles are printed to stdout and the CI gate uploads them as a `perf-gate`
+artifact with `retention-days: 14`. They contain plan text and SQL, but not row
 contents; the throwaway home and its database are deleted once the plans are
 read, and are never referenced in the JSON. A failed profile reports a stable
 error with the temp path replaced by `<temp-home>`, so the JSON can be shared
