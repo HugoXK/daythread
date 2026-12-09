@@ -35,7 +35,7 @@ _WEEKDAYS_EN = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturda
 _WEEKDAYS_ZH = "一二三四五六日"
 
 _missing_logged: set = set()
-_catalog_cache: Dict[str, Dict[str, Any]] = {}
+_catalog_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
 
 def normalize_locale(tag: Any) -> Optional[str]:
@@ -64,20 +64,30 @@ def resolve_locale(
     return DEFAULT_LOCALE
 
 
-def load_catalog(locale: str) -> Dict[str, Any]:
+def _read_catalog(locale: str) -> Optional[Dict[str, Any]]:
+    """The parsed catalog, or ``None`` when it is absent or malformed.
+
+    ``None`` is cached too: one bad read must not be retried on every message,
+    and the checker must be able to tell "loaded" from "fell back".
+    """
     if locale in _catalog_cache:
         return _catalog_cache[locale]
     try:
         raw = json.loads((CATALOG_DIR / "{}.json".format(locale)).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        LOGGER.warning("catalog %s is unreadable, falling back to %s: %s", locale, DEFAULT_LOCALE, exc)
+        LOGGER.warning("catalog %s is unreadable: %s", locale, exc)
         raw = None
     if not isinstance(raw, dict):
-        if locale == DEFAULT_LOCALE:
-            return {}
-        return load_catalog(DEFAULT_LOCALE)
+        raw = None
     _catalog_cache[locale] = raw
     return raw
+
+
+def load_catalog(locale: str) -> Dict[str, Any]:
+    catalog = _read_catalog(locale)
+    if catalog is None and locale != DEFAULT_LOCALE:
+        return _read_catalog(DEFAULT_LOCALE) or {}
+    return catalog or {}
 
 
 def _log_missing(key: str, locale: str) -> None:
@@ -108,7 +118,12 @@ def translate(key: str, locale: str = DEFAULT_LOCALE, **params: Any) -> str:
         _log_missing(key, DEFAULT_LOCALE)
         return key
     if isinstance(value, dict):
-        value = value.get(plural_form(locale, int(params.get("count") or 0))) or value.get("other")
+        try:
+            count = int(params.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        params = dict(params, count=count)
+        value = value.get(plural_form(locale, count)) or value.get("other")
         if value is None:
             _log_missing(key, locale)
             return key
@@ -132,7 +147,7 @@ def format_time(value: datetime, locale: str = DEFAULT_LOCALE) -> str:
 def format_weekday_date(value: date, locale: str = DEFAULT_LOCALE) -> str:
     if locale == "zh-CN":
         return "{}月{}日 星期{}".format(value.month, value.day, _WEEKDAYS_ZH[value.weekday()])
-    return "{} {}, {}".format(_MONTHS_EN[value.month - 1], value.day, _WEEKDAYS_EN[value.weekday()])
+    return "{}, {} {}".format(_WEEKDAYS_EN[value.weekday()], _MONTHS_EN[value.month - 1], value.day)
 
 
 def _value_fields(value: Any) -> List[str]:
@@ -154,16 +169,23 @@ def _used_keys(root: Path) -> set:
 def check_catalogs(root: Optional[Path] = None) -> Dict[str, Any]:
     """Parity, placeholder and unused-key report; ``ok`` is false on any fault."""
     root = Path(root) if root is not None else Path(__file__).resolve().parent.parent
-    base = load_catalog(DEFAULT_LOCALE)
+    base = _read_catalog(DEFAULT_LOCALE) or {}
     base_keys = set(base)
     used = _used_keys(root)
     missing: Dict[str, List[str]] = {}
     placeholders: Dict[str, Dict[str, List[str]]] = {}
+    extra: Dict[str, List[str]] = {}
+    unreadable = [locale for locale in SUPPORTED if _read_catalog(locale) is None]
     for locale in SUPPORTED:
-        catalog = load_catalog(locale)
+        catalog = _read_catalog(locale)
+        if catalog is None:
+            continue
         absent = sorted(base_keys - set(catalog))
         if absent:
             missing[locale] = absent
+        beyond = sorted(set(catalog) - base_keys)
+        if beyond:
+            extra[locale] = beyond
         mismatch = {}
         for key in sorted(base_keys & set(catalog)):
             expected, actual = set(_value_fields(base[key])), set(_value_fields(catalog[key]))
@@ -173,10 +195,12 @@ def check_catalogs(root: Optional[Path] = None) -> Dict[str, Any]:
             placeholders[locale] = mismatch
     unused = sorted(base_keys - used)
     return {
-        "ok": not missing and not placeholders and not unused,
+        "ok": not missing and not placeholders and not unused and not extra and not unreadable,
         "locales": list(SUPPORTED),
         "keys": len(base_keys),
         "missing": missing,
         "placeholders": placeholders,
+        "extra": extra,
+        "unreadable": unreadable,
         "unused": unused,
     }

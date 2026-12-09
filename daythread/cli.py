@@ -3215,18 +3215,28 @@ def _i18n(args: argparse.Namespace) -> int:
         )
     else:
         print(i18n.translate("i18n.check.failed"), file=sys.stderr)
+        for locale in report["unreadable"]:
+            print(
+                i18n.translate("i18n.check.unreadable", lang=locale),
+                file=sys.stderr,
+            )
         for locale, keys in sorted(report["missing"].items()):
             print(
                 i18n.translate(
-                    "i18n.check.missing", locale=locale, keys=", ".join(keys)
+                    "i18n.check.missing", lang=locale, keys=", ".join(keys)
                 ),
+                file=sys.stderr,
+            )
+        for locale, keys in sorted(report["extra"].items()):
+            print(
+                i18n.translate("i18n.check.extra", lang=locale, keys=", ".join(keys)),
                 file=sys.stderr,
             )
         for locale, mismatches in sorted(report["placeholders"].items()):
             for key in sorted(mismatches):
                 print(
                     i18n.translate(
-                        "i18n.check.placeholder", locale=locale, key=key
+                        "i18n.check.placeholder", lang=locale, key=key
                     ),
                     file=sys.stderr,
                 )

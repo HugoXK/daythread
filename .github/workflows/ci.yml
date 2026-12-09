@@ -51,6 +51,8 @@ jobs:
         run: python -m ruff check daythread tests scripts .github/scripts
       - name: Compile
         run: python -m compileall -q daythread tests
+      - name: Catalog parity
+        run: python -m daythread i18n check
       - name: Workflow supply chain
         run: python scripts/check_workflows.py
       - name: Generated man page is current

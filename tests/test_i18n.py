@@ -2,11 +2,13 @@
 
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import i18n, ui
 from daythread.cli import main
@@ -39,6 +41,21 @@ class TranslateTest(unittest.TestCase):
         self.assertEqual(i18n.translate("no.such.key", "en"), "no.such.key")
         self.assertEqual(i18n.translate("today.eyebrow", "en", day="x"), "today.eyebrow")
 
+    def test_plural_branch_and_a_non_numeric_count(self):
+        self.addCleanup(i18n._catalog_cache.clear)
+        i18n._catalog_cache["en"] = {
+            "plural.test": {"one": "{count} item", "other": "{count} items"}
+        }
+        self.assertEqual(i18n.translate("plural.test", "en", count=1), "1 item")
+        self.assertEqual(i18n.translate("plural.test", "en", count=2), "2 items")
+        self.assertEqual(i18n.translate("plural.test", "en", count="x"), "0 items")
+
+    def test_a_failure_line_fills_the_language_field(self):
+        self.assertEqual(
+            i18n.translate("i18n.check.missing", "en", lang="zh-CN", keys="a"),
+            "zh-CN: missing keys: a",
+        )
+
 
 class FormattingTest(unittest.TestCase):
     moment = datetime(2026, 12, 8, 9, 5, tzinfo=timezone.utc)
@@ -50,6 +67,34 @@ class FormattingTest(unittest.TestCase):
 
 
 class CatalogCheckTest(unittest.TestCase):
+    def _check(self, en, zh):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        root = Path(tmp)
+        locales = root / "daythread" / "locales"
+        locales.mkdir(parents=True)
+        (locales / "en.json").write_text(json.dumps(en), encoding="utf-8")
+        if zh is not None:
+            (locales / "zh-CN.json").write_text(json.dumps(zh), encoding="utf-8")
+        (root / "daythread" / "mod.py").write_text('x = "common.today"', encoding="utf-8")
+        with mock.patch.object(i18n, "CATALOG_DIR", locales):
+            i18n._catalog_cache.clear()
+            self.addCleanup(i18n._catalog_cache.clear)
+            return i18n.check_catalogs(root)
+
+    def test_an_unreadable_catalog_fails_the_check(self):
+        report = self._check({"common.today": "Today"}, None)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unreadable"], ["zh-CN"])
+
+    def test_a_key_only_in_the_translation_is_reported(self):
+        report = self._check(
+            {"common.today": "Today"},
+            {"common.today": "今天", "stray.key": "x"},
+        )
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["extra"], {"zh-CN": ["stray.key"]})
+
     def test_catalogs_are_in_parity_and_the_cli_exits_zero(self):
         report = i18n.check_catalogs()
         self.assertEqual((report["missing"], report["placeholders"], report["unused"]), ({}, {}, []))
