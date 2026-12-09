@@ -335,7 +335,9 @@ def _make_handler(
     ui_embed_token: Optional[bool] = None,
     sse_audit: Optional[Dict[str, int]] = None,
 ):
-    sse_audit = sse_audit if sse_audit is not None else {"count": 0}
+    audit_counts: Dict[str, int] = (
+        sse_audit if sse_audit is not None else {"count": 0}
+    )
     csrf_secret = secrets.token_hex(32)
 
     class Handler(BaseHTTPRequestHandler):
@@ -2090,8 +2092,8 @@ def _make_handler(
                 self._sse_write("retry: 2000\n\n")
                 started = True
                 events.note("connected")
-                sse_audit["count"] += 1
-                if sse_audit["count"] % 100 == 1:
+                audit_counts["count"] += 1
+                if audit_counts["count"] % 100 == 1:
                     try:
                         obs.audit(
                             conn,
@@ -2461,7 +2463,7 @@ def _number_setting(
     conn: sqlite3.Connection, name: str, default: float, minimum: float
 ) -> float:
     raw = get_setting(conn, name, None)
-    if raw in (None, ""):
+    if raw is None or raw == "":
         return default
     try:
         value = float(raw)
