@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from . import audit_sink, connector_governor, connectors, obs
 
@@ -59,13 +58,26 @@ def prune(
     older_than_days: int = 90,
     keep_recent_runs: int = 200,
     vacuum: bool = False,
+    now: Optional[datetime] = None,
 ) -> Dict[str, int]:
+    """Drop rows past retention and return a per-table count of what went.
+
+    ``now`` is the clock the retention cutoffs are measured against.  It exists
+    so a caller that injects a clock somewhere else can prune on that same
+    clock: the connector governor's usage rows are judged against
+    ``USAGE_RETENTION_DAYS``, so a frozen test clock that has aged past that
+    window would otherwise have its "current" quota rows trimmed as if they
+    were old.
+    """
     if older_than_days < 0:
         raise ValueError("older_than_days must be >= 0")
     keep_recent_runs = max(int(keep_recent_runs), 0)
-    cutoff = (
-        datetime.now(timezone.utc) - timedelta(days=int(older_than_days))
-    ).replace(microsecond=0).isoformat()
+    reference = datetime.now(timezone.utc) if now is None else now
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    cutoff = (reference - timedelta(days=int(older_than_days))).replace(
+        microsecond=0
+    ).isoformat()
     removed: Dict[str, int] = {}
 
     run_filter = "state IN ({}) AND updated_at < ?".format(
@@ -157,10 +169,12 @@ def prune(
     # not follow `older_than_days`, because keeping two days is what lets a
     # request just after midnight still read the previous UTC day bucket.
     removed["connector_usage"] = connector_governor.trim(
-        conn, older_than_days=connector_governor.USAGE_RETENTION_DAYS
+        conn,
+        older_than_days=connector_governor.USAGE_RETENTION_DAYS,
+        now=reference,
     )
 
-    old_window = int(time.time()) - 2 * 86400
+    old_window = int(reference.timestamp()) - 2 * 86400
     removed["api_rate"] = conn.execute(
         "DELETE FROM api_rate WHERE window_start < ?", (old_window,)
     ).rowcount
