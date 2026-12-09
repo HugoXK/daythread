@@ -32,7 +32,7 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
 
-    def test_v40_connector_token_columns(self):
+    def test_v42_connector_token_columns(self):
         columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(connectors)")
         }

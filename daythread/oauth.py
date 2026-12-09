@@ -34,9 +34,6 @@ from .crypto import SecretVault
 from .db import get_setting
 from .errors import DaythreadError, ProviderError, ValidationError
 
-TOKEN_ATTEMPTS = 3
-GRANT_REVOKED_ERRORS = frozenset({"invalid_grant", "unauthorized_client"})
-
 PROVIDERS = {
     "google": {
         "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",

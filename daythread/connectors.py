@@ -3414,21 +3414,6 @@ def disconnect(
     return {"id": connector_id, "status": "disconnected"}
 
 
-def _mark_grant_revoked(
-    conn: sqlite3.Connection, connector_id: str, reason: str
-) -> None:
-    """Record a provider-side revocation, keeping the code for the UI."""
-    message = "provider revoked the grant ({})".format(reason)
-    conn.execute(
-        "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
-        "error = ? WHERE id = ?",
-        (message, connector_id),
-    )
-    conn.commit()
-    obs.audit(conn, "connector.disconnected", actor="provider",
-              target=connector_id, detail={"reason": reason})
-
-
 def _connector_token_version(conn: sqlite3.Connection, connector_id: str) -> int:
     row = conn.execute(
         "SELECT token_version FROM connectors WHERE id = ?", (connector_id,)
@@ -3494,6 +3479,7 @@ def _mark_grant_revoked(
         )
     except Exception:  # noqa: BLE001 - the revoke already happened
         logger.warning("could not audit grant revocation for %s", connector_id)
+
 
 def _get_token(
     conn: sqlite3.Connection,
