@@ -2272,10 +2272,12 @@ def _migrate_v39(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v40(conn: sqlite3.Connection) -> None:
-    # #95: the response cache is partitioned by sensitivity.  Rows written
-    # before this version were cached without a partition, so they backfill to
-    # ``normal`` and can only be served to ``normal`` requests; a row that
-    # cannot be attributed to a narrower partition is not widened by guessing.
+    # #95: the response cache is partitioned by sensitivity.  The partition is
+    # hashed into the cache key, so a row written before this version carries a
+    # key this code can never produce for the same prompt: those rows are
+    # unreachable, not ``normal`` rows.  Nothing serves them; they sit until
+    # ``expires_at`` passes and maintenance prunes them, and the
+    # ``NOT NULL DEFAULT 'normal'`` column grants no read on its own.
     _add_column(
         conn, "model_cache", "sensitivity", "TEXT NOT NULL DEFAULT 'normal'"
     )
