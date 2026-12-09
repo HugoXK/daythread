@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Seat-claim allocation for the daythread lanes (#399).
+
+The team tools live outside this repository, so the rule ships as a tested
+artifact: a pure parser and resolver plus fixtures for the acceptance shapes.
+Only the Lead allocates; a reviewer line is a claim. The earliest Lead
+``Seat-claim:`` at a full SHA governs unless a later Lead line supersedes it by
+comment id. An object counts only when its ``Reviewer:`` line names the
+governing seat.
+Run ``python3 seatclaim.py selftest``: it prints ``N/N fixture tests passed``.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+LEAD = "HugoXK"
+REVIEWERS = ("Daythread Reviewer 1", "Daythread Reviewer 2")
+PROVISIONAL_WINDOW = timedelta(minutes=15)
+UTCNOW = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+SHA = re.compile(r"^[0-9a-f]{40}$")
+CLAIM = re.compile(
+    r"^Seat-claim: (?P<sha>[0-9a-f]{40}) "
+    r"seat=(?P<seat>\d+)/(?P<seats>\d+) "
+    r"reviewer=(?P<reviewer>Daythread Reviewer [12]) "
+    r"by=(?P<by>[A-Za-z0-9][A-Za-z0-9-]{0,38}) "
+    r"at=(?P<at>\S+)$"
+)
+SUPERSEDES = re.compile(r"^Supersedes:\s*(?P<id>\d+)\s*$")
+REVIEWER_LINE = re.compile(r"^Reviewer:\s*(?P<who>\S.*?)\s*$")
+
+
+class SeatClaimError(ValueError):
+    """A comment is not a well-formed allocation or claim."""
+
+
+@dataclass(frozen=True)
+class SeatClaim:
+    sha: str
+    seat: int
+    seats: int
+    reviewer: str
+    by: str
+    at: datetime
+    comment_id: str
+    supersedes: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class FormalObject:
+    object_id: str
+    reviewer: Optional[str]
+    at: datetime
+    dismissed: bool = False
+
+
+@dataclass
+class Allocation:
+    lead: str
+    sha: str = ""
+    claims: List[SeatClaim] = field(default_factory=list)
+    governing: Optional[SeatClaim] = None
+    superseded: List[str] = field(default_factory=list)
+    conflicts: List[Dict[str, str]] = field(default_factory=list)
+
+
+def parse_instant(text: str) -> datetime:
+    if not UTCNOW.match(text):
+        raise SeatClaimError("at must be an ISO UTC instant ending in Z")
+    try:
+        value = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise SeatClaimError("at is not a real UTC instant: {}".format(text)) from exc
+    return value.replace(tzinfo=timezone.utc)
+
+
+def parse_claim(comment_id: str, author: str, body: str) -> SeatClaim:
+    """Parse one comment as an allocation/claim, or name why it is not one.
+
+    A ``Seat-claim:`` inside the body but not on the first line is a quotation,
+    never an allocation; so is a short SHA or a wrapped line.
+    """
+    lines = body.splitlines()
+    if not lines or not lines[0].strip():
+        raise SeatClaimError("empty comment")
+    first = lines[0]
+    if not first.startswith("Seat-claim:"):
+        raise SeatClaimError("the first line must start with 'Seat-claim: '")
+    for later in lines[1:]:
+        if later.strip().startswith("Seat-claim:"):
+            raise SeatClaimError("Seat-claim must appear only on the first line")
+    match = CLAIM.match(first)
+    if match is None:
+        tokens = first.split()
+        sha_token = tokens[1] if len(tokens) > 1 else ""
+        if not SHA.match(sha_token):
+            raise SeatClaimError(
+                "sha must be the full 40-hex commit id, got {!r}".format(sha_token)
+            )
+        if "at=" not in first:
+            raise SeatClaimError("'at=' is required")
+        raise SeatClaimError("malformed Seat-claim line: {!r}".format(first))
+    seat, seats = int(match.group("seat")), int(match.group("seats"))
+    if not 1 <= seat <= seats <= 2:
+        raise SeatClaimError(
+            "seat must be n/m with 1 <= n <= m <= 2, got {}/{}".format(seat, seats)
+        )
+    at = parse_instant(match.group("at"))
+    supersedes = None
+    for later in lines[1:]:
+        stripped = later.strip()
+        if stripped.startswith("Supersedes:"):
+            found = SUPERSEDES.match(stripped)
+            if found is None:
+                raise SeatClaimError("malformed 'Supersedes: <comment-id>' line")
+            supersedes = found.group("id")
+    by = match.group("by")
+    if supersedes is not None:
+        if by != LEAD:
+            raise SeatClaimError("only the Lead allocation may carry Supersedes")
+        if supersedes == comment_id:
+            raise SeatClaimError("a claim cannot supersede itself")
+    return SeatClaim(
+        sha=match.group("sha"),
+        seat=seat,
+        seats=seats,
+        reviewer=match.group("reviewer"),
+        by=by,
+        at=at,
+        comment_id=comment_id,
+        supersedes=supersedes,
+    )
+
+
+def object_identity(body: str) -> Optional[str]:
+    for line in body.splitlines():
+        found = REVIEWER_LINE.match(line.strip())
+        if found is not None:
+            return found.group("who")
+    return None
+
+
+def resolve(claims: Sequence[SeatClaim], sha: str, lead: str = LEAD) -> Allocation:
+    """Find the governing allocation at ``sha`` and record surplus dispatch."""
+    allocation = Allocation(lead=lead, sha=sha)
+    allocation.claims = sorted(
+        (item for item in claims if item.sha == sha),
+        key=lambda item: (item.at, int(item.comment_id)),
+    )
+    lead_claims = [item for item in allocation.claims if item.by == lead]
+    if not lead_claims:
+        return allocation
+    allocation.governing = lead_claims[0]
+    for later in lead_claims[1:]:
+        if later.supersedes == allocation.governing.comment_id:
+            allocation.superseded.append(allocation.governing.comment_id)
+            allocation.governing = later
+        else:
+            allocation.conflicts.append(
+                {"earlier": allocation.governing.comment_id, "later": later.comment_id}
+            )
+    return allocation
+
+
+def reviewer_status(
+    claim: SeatClaim,
+    allocation: Allocation,
+    objects: Sequence[FormalObject],
+    now: datetime,
+) -> str:
+    """R3: whether a reviewer's claim binds, and if not, why."""
+    if claim.by == allocation.lead:
+        return "allocation"
+    if allocation.governing is not None:
+        if claim.reviewer == allocation.governing.reviewer:
+            return "valid: named by the governing allocation"
+        return "void: governing allocation names {}".format(
+            allocation.governing.reviewer
+        )
+    earliest = min(allocation.claims, key=lambda item: (item.at, int(item.comment_id)))
+    if claim.comment_id != earliest.comment_id:
+        return "void: later than the earliest seat line at this head"
+    arrival = [item for item in objects if item.reviewer == claim.reviewer]
+    if arrival and arrival[0].at <= claim.at + PROVISIONAL_WINDOW:
+        return "valid: provisional claim landed its first object"
+    if now > claim.at + PROVISIONAL_WINDOW:
+        return "void: provisional claim expired without an object"
+    return "provisional: pending the first object or 15 minutes"
+
+
+def gate(
+    allocation: Allocation, objects: Sequence[FormalObject], warn: bool
+) -> Tuple[str, str, int]:
+    """R6: WARN before the cutoff, FAIL after it."""
+    short = allocation.sha[:12]
+    if allocation.governing is None:
+        verdict = "WARN" if warn else "FAIL"
+        return verdict, "no governing Seat-claim at {}".format(short), 0 if warn else 1
+    identity = allocation.governing.reviewer
+    if not any(item.reviewer == identity for item in objects if not item.dismissed):
+        verdict = "WARN" if warn else "FAIL"
+        return (
+            verdict,
+            "no object bound to the governing claim at {}".format(short),
+            0 if warn else 1,
+        )
+    return "PASS", "governing allocation {} is bound at {}".format(identity, short), 0
+
+
+def surplus(
+    allocation: Allocation, objects: Sequence[FormalObject], required: int
+) -> Dict[str, Any]:
+    """R4/R5: surplus objects and dispatches that never landed."""
+    live = [item for item in objects if not item.dismissed]
+    identities = {item.reviewer for item in live if item.reviewer is not None}
+    base = max(0, len(identities) - max(required, 1))
+    surplus_objects: List[str] = []
+    if allocation.governing is not None:
+        for item in live:
+            if item.reviewer != allocation.governing.reviewer:
+                surplus_objects.append(item.object_id)
+    landed = allocation.governing is not None and any(
+        item.reviewer == allocation.governing.reviewer for item in live
+    )
+    return {
+        "surplus_seat": base + len(surplus_objects),
+        "surplus_objects": surplus_objects,
+        "dispatched_not_landed": int(allocation.governing is not None and not landed),
+        "governing": None
+        if allocation.governing is None
+        else {
+            "comment_id": allocation.governing.comment_id,
+            "reviewer": allocation.governing.reviewer,
+        },
+        "conflicts": list(allocation.conflicts),
+        "superseded": list(allocation.superseded),
+    }
+
+
+HEAD = "a" * 40
+
+
+def _claim(cid, at, reviewer, by=LEAD, extra="", sha=HEAD):
+    body = "Seat-claim: {} seat=1/2 reviewer={} by={} at={}".format(sha, reviewer, by, at)
+    if extra:
+        body += "\n" + extra
+    return parse_claim(cid, by, body)
+
+
+def _object(oid, at, reviewer, dismissed=False):
+    return FormalObject(
+        object_id=oid,
+        reviewer=reviewer,
+        at=parse_instant(at),
+        dismissed=dismissed,
+    )
+
+
+def _rejects(call, needle):
+    try:
+        call()
+    except SeatClaimError as exc:
+        assert needle in str(exc), str(exc)
+    else:
+        raise AssertionError("accepted: {}".format(needle))
+
+
+def _selftest_cases() -> List[Tuple[str, Any]]:
+    def format_rules():
+        parsed = _claim("1", "2026-12-09T00:00:00Z", REVIEWERS[0])
+        assert parsed.sha == HEAD and parsed.seat == 1 and parsed.seats == 2
+        for sha in ("abc123", "a" * 41, "A" * 40):
+            _rejects(lambda sha=sha: _claim("1", "2026-12-09T00:00:00Z", REVIEWERS[0], sha=sha), "40-hex")
+
+    def body_line():
+        _rejects(
+            lambda: parse_claim(
+                "1",
+                LEAD,
+                "hi\nSeat-claim: {} seat=1/2 reviewer={} by={} at=2026-12-09T00:00:00Z".format(
+                    HEAD, REVIEWERS[0], LEAD
+                ),
+            ),
+            "first line",
+        )
+
+    def bad_instant():
+        _rejects(lambda: _claim("1", "2026-02-30T00:00:00Z", REVIEWERS[0]), "real UTC instant")
+
+    def allocation_rules():
+        conflict = resolve(
+            [
+                _claim("10", "2026-12-09T00:00:00Z", REVIEWERS[0]),
+                _claim("11", "2026-12-09T00:01:00Z", REVIEWERS[1]),
+            ],
+            HEAD,
+        )
+        report = surplus(conflict, [], 0)
+        assert report["governing"]["comment_id"] == "10", report
+        assert report["conflicts"] == [{"earlier": "10", "later": "11"}], report
+        chain = resolve(
+            [
+                _claim("10", "2026-12-09T00:00:00Z", REVIEWERS[0]),
+                _claim("11", "2026-12-09T00:01:00Z", REVIEWERS[1], extra="Supersedes: 10"),
+            ],
+            HEAD,
+        )
+        assert chain.governing is not None and chain.governing.comment_id == "11"
+        assert chain.superseded == ["10"] and not chain.conflicts
+
+    def reviewer_line_never_governs():
+        # #396: a reviewer line at T, the Lead naming another seat 18s later.
+        claim = _claim("20", "2026-12-09T00:00:00Z", REVIEWERS[1], by="ReviewerLogin")
+        allocation = resolve(
+            [claim, _claim("21", "2026-12-09T00:00:18Z", REVIEWERS[0])], HEAD
+        )
+        assert allocation.governing is not None
+        assert allocation.governing.reviewer == REVIEWERS[0]
+        status = reviewer_status(claim, allocation, [], datetime(2026, 12, 9, 2, tzinfo=timezone.utc))
+        assert status.startswith("void") and "names {}".format(REVIEWERS[0]) in status, status
+
+    def provisional_rules():
+        claim = _claim("30", "2026-12-09T00:00:00Z", REVIEWERS[0], by="ReviewerLogin")
+        objects = [_object("r1", "2026-12-09T00:05:00Z", REVIEWERS[0])]
+        landed = reviewer_status(claim, resolve([claim], HEAD), objects, datetime(2026, 12, 9, 2, tzinfo=timezone.utc))
+        assert landed.startswith("valid"), landed
+        expired = reviewer_status(claim, resolve([claim], HEAD), [], datetime(2026, 12, 9, 0, 16, tzinfo=timezone.utc))
+        assert expired.startswith("void"), expired
+
+    def mismatched_object_is_surplus():
+        allocation = resolve([_claim("40", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
+        objects = [_object("r2", "2026-12-09T00:10:00Z", "Daythread Review Lead")]
+        report = surplus(allocation, objects, 1)
+        assert report["surplus_seat"] == 1 and report["surplus_objects"] == ["r2"], report
+        dismissed = [_object("r2", "2026-12-09T00:10:00Z", "Daythread Review Lead", dismissed=True)]
+        assert surplus(allocation, dismissed, 1)["surplus_seat"] == 0
+
+    def undeclared_seat_still_reports_one():
+        objects = [
+            _object("r3", "2026-12-09T00:10:00Z", REVIEWERS[0]),
+            _object("r4", "2026-12-09T00:11:00Z", REVIEWERS[1]),
+        ]
+        report = surplus(Allocation(lead=LEAD, sha=HEAD), objects, 0)
+        assert report["surplus_seat"] == 1, report
+
+    def warn_then_fail():
+        allocation = resolve([], HEAD)
+        assert gate(allocation, [], True)[0] == "WARN"
+        verdict, message, code = gate(allocation, [], False)
+        assert verdict == "FAIL" and code != 0 and "no governing" in message
+
+    return [
+        ("format rules parse and refuse a bad sha", format_rules),
+        ("Seat-claim inside the body refused", body_line),
+        ("impossible UTC instant refused", bad_instant),
+        ("conflict governs earlier, an explicit Supersedes chain moves it", allocation_rules),
+        ("a reviewer line never governs over the Lead", reviewer_line_never_governs),
+        ("provisional claim lands in 5m and expires with no object", provisional_rules),
+        ("mismatched object is surplus until dismissed", mismatched_object_is_surplus),
+        ("undeclared seat still reports one surplus", undeclared_seat_still_reports_one),
+        ("no claim is WARN then FAIL", warn_then_fail),
+    ]
+
+
+def selftest() -> int:
+    cases = _selftest_cases()
+    failures = 0
+    for name, case in cases:
+        try:
+            case()
+        except AssertionError as exc:
+            failures += 1
+            print("FAIL {}{}".format(name, ": {}".format(exc) if str(exc) else ""))
+    print("{}/{} fixture tests passed".format(len(cases) - failures, len(cases)))
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["selftest"]:
+        print("usage: seatclaim.py selftest", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(selftest())
