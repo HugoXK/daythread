@@ -53,6 +53,14 @@
   `dt connector revoke` is idempotent, calls the provider's revocation endpoint
   when one exists, always deletes the local token, and a second revoke prints
   `already disconnected` and exits 0.
+- A resolved sync divergence now converges when the rival op's version is
+  ahead (#444): a conflict records a peer version this device saw but did not
+  apply, so the next local write for that entity bases on it and mints above
+  it. `keep_local` on a divergence whose `remote_version` is ahead applies on
+  the peer instead of producing a second conflict; the same arithmetic makes an
+  ordinary edit after a conflict apply. A peer that advanced past the recorded
+  rival version still records a new conflict rather than being overwritten by
+  version arithmetic, so the choice of side is never last-write-wins.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when
