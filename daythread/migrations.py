@@ -2271,6 +2271,23 @@ def _migrate_v39(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v40(conn: sqlite3.Connection) -> None:
+    # #95: the response cache is partitioned by sensitivity.  Rows written
+    # before this version were cached without a partition, so they backfill to
+    # ``normal`` and can only be served to ``normal`` requests; a row that
+    # cannot be attributed to a narrower partition is not widened by guessing.
+    _add_column(
+        conn, "model_cache", "sensitivity", "TEXT NOT NULL DEFAULT 'normal'"
+    )
+    _exec_script(
+        conn,
+        """
+        CREATE INDEX IF NOT EXISTS idx_model_cache_partition
+            ON model_cache(sensitivity, expires_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2355,6 +2372,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
     # v39 adds columns, but the version bump still blocks a v38 binary (#104).
     # It takes 39 because v38 is the approval scope/session migration (#359).
     Migration(39, "notification delivery attempts and ack", _migrate_v39, destructive=True),
+    # v40 adds a column, but the version bump still blocks a v39 binary.  A
+    # revert is only safe on a restored copy (#95).
+    Migration(
+        40,
+        "model cache sensitivity partition",
+        _migrate_v40,
+        destructive=True,
+    ),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

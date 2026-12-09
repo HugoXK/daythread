@@ -1028,12 +1028,23 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--task", default="chat")
     ask.add_argument("--no-cache", action="store_true")
     ask.add_argument("--stream", action="store_true")
+    ask.add_argument(
+        "--sensitivity",
+        default="normal",
+        help="sensitivity partition the prompt belongs to (default: normal)",
+    )
 
     model = sub.add_parser("model", help="model gateway configuration and usage")
     model_sub = model.add_subparsers(dest="model_cmd", required=True)
     model_sub.add_parser("list", help="show model config")
     model_usage = model_sub.add_parser("usage", help="show recent model usage")
     model_usage.add_argument("--limit", type=int, default=20)
+    model_cache = model_sub.add_parser("cache", help="inspect or clear the response cache")
+    cache_sub = model_cache.add_subparsers(dest="cache_cmd", required=True)
+    cache_sub.add_parser("stats", help="live and expired entries per partition")
+    cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
+    cache_clear.add_argument("--partition", default=None, help="only this partition")
+    cache_clear.add_argument("--expired-only", action="store_true")
 
     mcp_p = sub.add_parser("mcp", help="manage MCP stdio servers")
     mcp_sub = mcp_p.add_subparsers(dest="mcp_cmd", required=True)
@@ -1661,13 +1672,14 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 task=args.task,
                 use_cache=not args.no_cache,
                 home=home,
+                sensitivity=args.sensitivity,
             )
             if args.as_json:
                 _print_json(response.to_dict())
             else:
                 print(response.text)
     elif cmd == "model":
-        _model(args, conn)
+        _model(args, conn, home)
     elif cmd == "mcp":
         _mcp(args, conn, home)
     elif cmd == "tick":
@@ -3388,8 +3400,43 @@ def _skill(args: argparse.Namespace, conn, home: Path) -> None:
         print("uninstalled {}".format(args.id))
 
 
-def _model(args: argparse.Namespace, conn) -> None:
-    if args.model_cmd == "list":
+def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
+    if args.model_cmd == "cache":
+        gateway = models.ModelGateway(conn, home=home)
+        if args.cache_cmd == "stats":
+            stats = gateway.cache_stats()
+            if args.as_json:
+                _print_json(stats)
+                return
+            if not stats["enabled"]:
+                print("cache:        disabled (encryption unavailable or no home)")
+            else:
+                print("live:         {}".format(stats["live"]))
+                print("expired:      {}".format(stats["expired"]))
+                for name, count in stats["partitions"].items():
+                    print("  {:<8}   {}".format(name, count))
+            return
+        removed = gateway.clear_cache(
+            partition=args.partition, expired_only=args.expired_only
+        )
+        if args.as_json:
+            _print_json(
+                {
+                    "removed": removed,
+                    "partition": args.partition or "all",
+                    "expired_only": bool(args.expired_only),
+                }
+            )
+            return
+        print(
+            "cleared {} entr{} ({}{})".format(
+                removed,
+                "y" if removed == 1 else "ies",
+                args.partition or "all partitions",
+                ", expired only" if args.expired_only else "",
+            )
+        )
+    elif args.model_cmd == "list":
         data = models.list_models(conn)
         if args.as_json:
             _print_json(data)
