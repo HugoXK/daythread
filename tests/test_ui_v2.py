@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import ledger, runtime, ui
+from daythread import ledger, memory, runtime, ui
 from daythread.db import canonical, connect, init_db, set_setting
 from daythread.server import ApiServer
 
@@ -763,6 +763,86 @@ class RunsLedger(UiV2Test):
         self.conn.commit()
         self.assertEqual(self.get("/ui/runs")[0], 404)
         self.assertEqual(self.get("/ui/runs/{}".format(run["id"]))[0], 404)
+
+
+class FactWhy(UiV2Test):
+    def add_fact(self, **kwargs):
+        fact = memory.add_fact(
+            self.conn, "person", "maya", "timezone", "Asia/Shanghai", **kwargs
+        )
+        self.conn.commit()
+        return fact
+
+    def test_detail_lists_evidence_and_extraction(self):
+        fact = self.add_fact()
+        status, _, body = self.get("/ui/facts/{}".format(fact["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-fact-detail="{}"'.format(fact["id"]), body)
+        self.assertIn("Asia/Shanghai", body)
+        self.assertIn("data-evidence-panel", body)
+        self.assertIn('data-evidence="{}"'.format(fact["primary_evidence_id"]), body)
+        self.assertIn("relation asserted", body)
+        self.assertIn("data-extraction-panel", body)
+        self.assertIn(
+            'data-event="{}"'.format(fact["provenance"][0]), body
+        )
+        self.assertIn('href="/ui/facts"', body)
+
+    def test_memory_rows_link_to_their_why_page(self):
+        fact = self.add_fact()
+        status, _, body = self.get("/ui/facts")
+        self.assertEqual(status, 200)
+        self.assertIn(
+            '<a class="memory-line" href="/ui/facts/{}"'.format(fact["id"]),
+            body,
+        )
+
+    def test_evidence_snippet_is_escaped(self):
+        fact = self.add_fact()
+        payload = "<img src=x onerror=alert(1)>"
+        self.conn.execute(
+            "UPDATE evidence SET snippet = ? WHERE id = ?",
+            (payload, fact["primary_evidence_id"]),
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/facts/{}".format(fact["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(payload, body)
+        self.assertIn(html.escape(payload), body)
+
+    def test_restricted_fact_hides_value_and_snippet(self):
+        secret = "sk-live-SECRET"
+        fact = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "api_key",
+            secret,
+            sensitivity="secret",
+        )
+        self.conn.commit()
+        self.conn.execute(
+            "UPDATE evidence SET snippet = ? WHERE id = ?",
+            (secret, fact["primary_evidence_id"]),
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/facts/{}".format(fact["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret, body)
+        self.assertIn("[restricted: sensitivity=secret]", body)
+        self.assertIn('data-sensitivity="secret"', body)
+
+    def test_unknown_or_malformed_fact_ids_are_404(self):
+        self.assertEqual(self.get("/ui/facts/" + "0" * 32)[0], 404)
+        self.assertEqual(self.get("/ui/facts/not-a-fact")[0], 404)
+        self.assertEqual(self.get("/ui/facts/a/b")[0], 404)
+
+    def test_detail_fails_closed_when_ui_is_disabled(self):
+        fact = self.add_fact()
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get("/ui/facts/{}".format(fact["id"]))[0], 404)
+        self.assertEqual(self.get("/ui/facts")[0], 404)
 
 
 if __name__ == "__main__":

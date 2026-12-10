@@ -24,6 +24,7 @@ from . import (
     commitments,
     consent,
     controls,
+    evidence,
     inbox,
     ledger,
     memory,
@@ -43,6 +44,7 @@ __all__ = [
     "connections_page",
     "csrf_ok",
     "csrf_token",
+    "fact_detail_page",
     "facts_page",
     "fuzzy_match",
     "inbox_page",
@@ -1091,6 +1093,13 @@ button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-c
 .memory-line{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px}
 .memory-predicate{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
 .memory-value{font-size:13.5px;line-height:1.45;font-weight:500;overflow-wrap:anywhere}
+.memory-line{color:inherit;text-decoration:none}
+.memory-line:hover .memory-value{color:var(--accent)}
+.fact-detail .fact-value{font-size:19px;line-height:1.5;letter-spacing:-.015em;margin:0 0 14px;overflow-wrap:anywhere}
+.fact-detail .memory-actions{margin-top:4px}
+.evidence-snippet{margin:6px 0 8px;font-size:12.5px;line-height:1.6;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}
+.evidence-row[data-taint=untrusted]{border-left:2px solid rgba(242,192,99,.55);padding-left:12px}
+.path-row .run-sub code{overflow-wrap:anywhere}
 .memory-meta{margin:4px 0 7px;font-size:10.5px;line-height:1.5;color:var(--faint)}
 .memory-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px}
 .memory-actions form.inline{margin:0}
@@ -2973,8 +2982,9 @@ def _fact_row(fact: Dict[str, Any], csrf: str) -> str:
         meta_text += " · " + ", ".join(flags)
     return (
         '<li class="memory-fact" data-fact="{id}">'
-        '<div class="memory-line"><span class="memory-predicate">{predicate}</span>'
-        '<span class="memory-value">{value}</span></div>'
+        '<a class="memory-line" href="/ui/facts/{id}">'
+        '<span class="memory-predicate">{predicate}</span>'
+        '<span class="memory-value">{value}</span></a>'
         '<p class="memory-meta">{meta}</p>'
         '<div class="memory-actions">{actions}</div></li>'
     ).format(
@@ -3103,6 +3113,254 @@ def facts_page(
         page_nonce,
         "\n".join(body),
         {"count": len(facts), "query": query},
+        "",
+        embed_token=embed_token,
+    )
+
+
+def _safe_http_url(value: Any) -> str:
+    """Only absolute http(s) links become anchors; everything else is text."""
+    text = str(value or "").strip()
+    lower = text.lower()
+    if lower.startswith("http://") or lower.startswith("https://"):
+        return text
+    return ""
+
+
+def fact_detail_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    fact_id: str,
+    embed_token: Optional[str] = None,
+) -> str:
+    """Why one fact is believed: sources, taint, and the path behind it.
+
+    Read-only. ``secret`` and ``health`` facts fail closed here: the web shell
+    has no sensitivity-unlock flow, so their value and every evidence snippet
+    are replaced before rendering. ``dt fact why`` on the local console remains
+    the audited way to inspect a restricted fact.
+    """
+    fact = memory.get_fact(conn, fact_id)
+    explanation = evidence.explain(conn, fact_id)
+    evidence_rows = explanation.get("evidence") or []
+    sensitivity = str(fact.get("sensitivity") or "normal")
+    restricted = sensitivity in ("secret", "health")
+    taints = {str(row.get("taint") or "trusted") for row in evidence_rows}
+    taint = (
+        "untrusted"
+        if "untrusted" in taints
+        else str((fact.get("metadata") or {}).get("taint") or "trusted")
+    )
+    value = (
+        "[restricted: sensitivity={}]".format(sensitivity)
+        if restricted
+        else _compact(fact.get("object"), 400)
+    )
+
+    badges = [
+        '<span class="badge tag">{}</span>'.format(
+            esc(_confidence(fact.get("confidence")))
+        ),
+        '<span class="badge tag">score {:.2f}</span>'.format(
+            float(fact.get("score") or 0.0)
+        ),
+        '<span class="badge {css}">sensitivity {sensitivity}</span>'.format(
+            css="bad"
+            if restricted
+            else ("warn" if sensitivity == "pii" else "tag"),
+            sensitivity=esc(sensitivity),
+        ),
+        '<span class="badge {css}">taint {taint}</span>'.format(
+            css="warn" if taint == "untrusted" else "tag",
+            taint=esc(taint),
+        ),
+        '<span class="badge tag">source {}</span>'.format(
+            esc(fact.get("created_by") or "unknown")
+        ),
+    ]
+    if fact.get("pinned"):
+        badges.append('<span class="badge tag">pinned</span>')
+    if fact.get("decay_exempt"):
+        badges.append('<span class="badge tag">decay exempt</span>')
+    if fact.get("archived_at"):
+        badges.append('<span class="badge warn">archived</span>')
+    if fact.get("superseded_by"):
+        badges.append('<span class="badge warn">superseded</span>')
+    updated = _brief_time(fact.get("updated_at"))
+    if updated and updated != "—":
+        badges.append('<span class="badge tag">updated {}</span>'.format(esc(updated)))
+
+    validity = []
+    if fact.get("valid_from"):
+        validity.append("from {}".format(_brief_time(fact.get("valid_from"))))
+    if fact.get("valid_to"):
+        validity.append("to {}".format(_brief_time(fact.get("valid_to"))))
+    validity_text = " · ".join(part for part in validity if part)
+
+    sources = []
+    for row in evidence_rows:
+        primary = row.get("id") == explanation.get("primary_evidence_id")
+        snippet = str(row.get("snippet") or "")
+        if restricted:
+            snippet = "[redacted: sensitivity={}]".format(sensitivity)
+        snippet_html = (
+            esc(snippet)
+            if snippet
+            else '<span class="faint">no snippet stored</span>'
+        )
+        url = "" if restricted else _safe_http_url(row.get("url"))
+        link = (
+            '<a class="head-link" href="{url}" rel="noreferrer noopener">'
+            "source ↗</a>".format(url=esc(url))
+            if url
+            else ""
+        )
+        digest = str(row.get("content_hash") or "")
+        sources.append(
+            (
+                '<li class="card evidence-row" data-evidence="{id}" '
+                'data-taint="{taint}">'
+                '<div class="panel-head"><h2>{kind} · {source}</h2>'
+                '<span class="muted">{ts}</span></div>'
+                '<p class="evidence-snippet">{snippet}</p>'
+                '<div class="run-sub">'
+                '<span class="badge tag">relation {relation}</span>'
+                '<span class="badge tag">weight {weight:.2f}</span>'
+                '<span class="badge {taint_css}">taint {taint}</span>'
+                "{primary}{digest}{link}</div></li>"
+            ).format(
+                id=esc(row.get("id")),
+                taint=esc(row.get("taint") or "trusted"),
+                taint_css="warn"
+                if str(row.get("taint")) == "untrusted"
+                else "tag",
+                kind=esc(row.get("kind") or "evidence"),
+                source=esc(row.get("source") or "unknown"),
+                ts=esc(_brief_time(row.get("ts"))),
+                snippet=snippet_html,
+                relation=esc(row.get("relation") or "asserted"),
+                weight=float(row.get("weight") or 0.0),
+                primary='<span class="badge ok">primary</span>'
+                if primary
+                else "",
+                digest='<code>sha256:{}</code>'.format(esc(digest[:16]))
+                if digest
+                else "",
+                link=link,
+            )
+        )
+
+    warning = ""
+    if not sources:
+        warning = (
+            '<p class="card warning" role="note">No evidence row is linked to '
+            "this fact. It predates the evidence graph or was imported without "
+            "a source; treat it as unprovenanced until a source is attached.</p>"
+        )
+
+    events = (explanation.get("extraction") or {}).get("events") or []
+    path_rows = []
+    for event in events:
+        if event.get("missing"):
+            path_rows.append(
+                '<li class="card path-row" data-event-missing="{id}">'
+                '<div class="run-sub"><span class="badge bad">missing</span>'
+                "<code>{id}</code>"
+                '<span class="muted">event is no longer in the log</span>'
+                "</div></li>".format(id=esc(event.get("id")))
+            )
+            continue
+        path_rows.append(
+            (
+                '<li class="card path-row" data-event="{id}">'
+                '<div class="run-sub"><code>{id}</code>'
+                '<span class="badge tag">{source}</span>'
+                '<span class="badge tag">{kind}</span>'
+                '<span class="badge {taint_css}">taint {taint}</span>'
+                '<span class="muted">{ts}</span></div></li>'
+            ).format(
+                id=esc(event.get("id")),
+                source=esc(event.get("source") or "unknown"),
+                kind=esc(event.get("type") or "event"),
+                taint_css="warn"
+                if str(event.get("taint")) == "untrusted"
+                else "tag",
+                taint=esc(event.get("taint") or "trusted"),
+                ts=esc(_brief_time(event.get("ts"))),
+            )
+        )
+
+    evidence_section = (
+        '<section class="panel" data-evidence-panel '
+        'aria-labelledby="evidence-h">'
+        '<div class="panel-head"><h2 id="evidence-h">Evidence</h2>'
+        '<span class="muted">{count}</span></div>{warning}'
+        '<ul class="plain">{rows}</ul>'
+        '<p class="muted">Each row is hashed at write time. A restricted fact '
+        "never renders its snippet here, even if an older row still has one.</p>"
+        "</section>"
+    ).format(
+        count=_count(len(sources), "source"),
+        warning=warning,
+        rows="".join(sources),
+    )
+
+    extraction_section = (
+        '<section class="panel" data-extraction-panel '
+        'aria-labelledby="extraction-h">'
+        '<div class="panel-head"><h2 id="extraction-h">Extraction path</h2>'
+        '<span class="muted">{count}</span></div>'
+        "<p class=\"muted\">Provenance events in write order. Payloads are not "
+        "rendered; this section only proves which events the fact came from.</p>"
+        "{rows}</section>"
+    ).format(
+        count=_count(len(path_rows), "event"),
+        rows="".join(path_rows)
+        or '<p class="muted">No provenance events recorded.</p>',
+    )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Knowledge · fact</p>'
+        "<h1>{predicate}</h1>"
+        '<p class="muted">{subject} · why this is believed</p></div>'
+        '<a class="head-link" href="/ui/facts">All memory →</a></header>'.format(
+            predicate=esc(fact.get("predicate") or "fact"),
+            subject=esc(_fact_subject(fact)),
+        ),
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        '<section class="panel fact-detail" data-fact-detail="{id}" '
+        'data-sensitivity="{sensitivity}" data-taint="{taint}">'
+        '<div class="panel-head"><h2>{subject}</h2>'
+        '<span class="muted">{validity}</span></div>'
+        '<p class="fact-value">{value}</p>'
+        '<div class="chips">{badges}</div>'
+        '<div class="memory-actions">{actions}</div></section>'.format(
+            id=esc(fact["id"]),
+            sensitivity=esc(sensitivity),
+            taint=esc(taint),
+            subject=esc(_fact_subject(fact)),
+            validity=esc(validity_text),
+            value=esc(value),
+            badges="".join(badges),
+            actions=_fact_actions(fact, csrf),
+        ),
+        evidence_section,
+        extraction_section,
+        '<p class="muted">Read-only. This page uses the same '
+        "<code>evidence.explain</code> path as <code>dt fact why</code>; "
+        "restricted facts stay on the local console.</p>",
+    ]
+    return _shell(
+        "Memory",
+        page_nonce,
+        "\n".join(body),
+        {
+            "fact": fact["id"],
+            "evidence": len(sources),
+            "events": len(path_rows),
+        },
         "",
         embed_token=embed_token,
     )
