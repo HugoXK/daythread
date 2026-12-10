@@ -125,18 +125,31 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(used["steps"], 4.0)
 
     def test_independent_steps_overlap(self):
+        steps = [
+            {"id": "s1", "tool": "test.sleep", "args": {"seconds": 0.2}},
+            {"id": "s2", "tool": "test.sleep", "args": {"seconds": 0.2}},
+        ]
+        set_setting(self.conn, "runtime.max_parallel", "1")
+        started = time.monotonic()
+        serial = self.run_plan(steps)
+        serial_elapsed = time.monotonic() - started
         set_setting(self.conn, "runtime.max_parallel", "2")
         started = time.monotonic()
-        run = self.run_plan(
-            [
-                {"id": "s1", "tool": "test.sleep", "args": {"seconds": 0.2}},
-                {"id": "s2", "tool": "test.sleep", "args": {"seconds": 0.2}},
-            ]
-        )
+        run = self.run_plan(steps)
         elapsed = time.monotonic() - started
+        self.assertEqual(serial["state"], "completed")
         self.assertEqual(run["state"], "completed")
-        # Serial execution of the same two steps is 0.4 s plus run overhead.
-        self.assertLess(elapsed, 0.35, "independent steps did not overlap")
+        # Both runs pay the same interpreter and database overhead and the
+        # same two 0.2 s steps, so overlap shows up as a ratio rather than as
+        # a wall-clock budget: a fixed one (0.35 s here) measured the host's
+        # load as much as the runtime's parallelism and failed at 0.371 s on a
+        # busy machine.
+        self.assertLess(elapsed, serial_elapsed, "independent steps did not overlap")
+        self.assertLess(
+            elapsed,
+            serial_elapsed * 0.8,
+            "independent steps overlapped by less than 20%",
+        )
 
     def test_ids_that_sort_before_their_parent_still_complete(self):
         set_setting(self.conn, "runtime.max_parallel", "2")
