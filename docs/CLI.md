@@ -246,9 +246,12 @@ registry row is written. A backfill changes rows only: DDL stays in a `ddl`
 migration where the engine keeps it atomic. The unit count is recorded with the
 marker, so changing it requires a new migration, and a failed unit names its
 version, name and marker before the registry row is written, leaving the
-previous schema version intact. The marker is re-read inside each unit's
-`BEGIN IMMEDIATE`, so two migrators that overlap cannot run the same unit
-twice. `dt db status` reports an interrupted backfill as
+previous schema version intact. Before each unit the marker and the registry
+are re-read inside that unit's `BEGIN IMMEDIATE`: a unit another migrator
+committed while this one waited is skipped, and a backfill another migrator
+finished meanwhile runs no unit at all — completion records the version and
+deletes the marker in one transaction, so a missing marker on its own is not
+read as "not started". `dt db status` reports an interrupted backfill as
 `interrupted: v<version> (<name>) at marker <done>/<total>`; the same record is
 the `interrupted` array in `dt db status --json`.
 

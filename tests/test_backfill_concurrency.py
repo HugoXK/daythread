@@ -52,6 +52,88 @@ class ConcurrentBackfillTest(unittest.TestCase):
 
         self.assertEqual(ran, [2, 3])
 
+    def test_a_backfill_another_migrator_completed_while_we_waited_runs_no_unit(self):
+        """Completion deletes the marker, so a missing row is not "not started"."""
+        ran = []
+        other = db.connect(self.path)
+        self.addCleanup(other.close)
+        real_begin = migrations._begin_immediate
+        state = {"advance": True}
+
+        def begin(conn):
+            if state["advance"]:
+                state["advance"] = False
+                # The other migrator finished every unit, recorded the version
+                # and deleted the marker in one transaction, all in the gap
+                # between this connection's marker read and its first lock.
+                other.execute(
+                    "INSERT OR REPLACE INTO migration_backfills"
+                    "(version, name, position, total, updated_at)"
+                    " VALUES(43, 'backfill rows', 4, 4, 'x')"
+                )
+                other.execute(
+                    "INSERT OR REPLACE INTO schema_migrations"
+                    "(version, name, checksum, applied_at, duration_ms, legacy)"
+                    " VALUES(43, 'backfill rows', 'x', 'x', 0, 0)"
+                )
+                other.execute(
+                    "DELETE FROM migration_backfills WHERE version = 43"
+                )
+                other.commit()
+            real_begin(conn)
+
+        def unit(index):
+            ran.append(index)
+
+        with mock.patch.object(migrations, "_begin_immediate", begin):
+            migrations.backfill(self.conn, 43, "backfill rows", 4, unit)
+
+        self.assertEqual(ran, [])
+
+    def test_migrate_does_not_record_a_backfill_a_peer_finished_meanwhile(self):
+        ran = []
+        other = db.connect(self.path)
+        self.addCleanup(other.close)
+        real_begin = migrations._begin_immediate
+        calls = {"n": 0}
+
+        def unit(index):
+            ran.append(index)
+
+        def apply_backfill(conn):
+            migrations.backfill(conn, 43, "backfill rows", 4, unit)
+
+        migration = migrations.Migration(
+            43, "backfill rows", apply_backfill, kind="backfill"
+        )
+        registry = migrations.MIGRATIONS + (migration,)
+
+        def begin(conn):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                # Call 1 is the engine's own `already` check; this is the
+                # first lock inside the backfill, so the peer finishes here.
+                other.execute(
+                    "INSERT OR REPLACE INTO schema_migrations"
+                    "(version, name, checksum, applied_at, duration_ms, legacy)"
+                    " VALUES(43, 'backfill rows', 'x', 'x', 0, 0)"
+                )
+                other.execute(
+                    "DELETE FROM migration_backfills WHERE version = 43"
+                )
+                other.commit()
+            real_begin(conn)
+
+        with mock.patch.object(migrations, "MIGRATIONS", registry):
+            with mock.patch.object(migrations, "_begin_immediate", begin):
+                migrations.migrate(self.conn, snapshot=False)
+
+        self.assertEqual(ran, [])
+        rows = self.conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 43"
+        ).fetchone()[0]
+        self.assertEqual(rows, 1)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
