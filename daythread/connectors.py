@@ -2174,7 +2174,8 @@ def _sync_local_maildir(
     # push older unread mail out of that slice for good.
     return _MaildirListing(unread + read, (item["external_id"] for item in unread))
 #: Local notes indexing bounds. One pass reads at most 500 documents out of a
-#: 5000-file scan, eight directories deep; a text file is capped at 512 KiB and
+#: 5000-entry scan (files and subdirectories both spend budget), eight
+#: directories deep; a text file is capped at 512 KiB and
 #: a PDF contributes metadata only. A symlink or special file is skipped.
 FILES_MAX_DOCUMENTS = 500
 FILES_MAX_SCANNED = 5000
@@ -2215,6 +2216,7 @@ def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
     found: List[Path] = []
     scanned = 0
     unreadable = False
+    capped = False
 
     def _onerror(_exc: OSError) -> None:
         # Keep walking the siblings that are readable; the flag keeps the pass
@@ -2235,8 +2237,18 @@ def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
         )
         if depth >= FILES_MAX_DEPTH:
             dirs[:] = []
-        for name in sorted(names):
+        ordered = sorted(names)
+        # Every entry of this directory spends one unit of the budget, a
+        # subdirectory included: otherwise a tree of empty directories walks
+        # for free and contradicts the documented 5000-entry bound.
+        if scanned + len(ordered) + len(dirs) > FILES_MAX_SCANNED:
+            # The budget runs out inside this listing; drop the subdirectories
+            # so the walk cannot descend past it, and keep the files that fit.
+            dirs[:] = []
+            capped = True
+        for name in ordered:
             if scanned >= FILES_MAX_SCANNED:
+                capped = True
                 break
             scanned += 1
             if name.startswith("."):
@@ -2252,9 +2264,9 @@ def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
                 continue
             found.append(path)
-        if scanned >= FILES_MAX_SCANNED:
+        if capped:
             break
-    return found, scanned >= FILES_MAX_SCANNED, unreadable
+    return found, capped, unreadable
 
 
 def _files_title(path: Path, text: str) -> str:

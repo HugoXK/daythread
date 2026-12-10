@@ -824,6 +824,47 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("file:n0000.md", ids)
         self.assertIn("file:z0000.md", ids)
 
+    def test_local_files_scan_boundary_is_inclusive(self):
+        # Exactly at the scan budget the walk saw everything, so the pass must
+        # not claim it was capped; one entry more is a capped pass.
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+
+        def sync():
+            return connectors._sync_local_files(now, state={"path": str(root)})
+
+        for index in range(connectors.FILES_MAX_SCANNED - 1):
+            (root / "f{:05d}.bin".format(index)).write_bytes(b"x")
+        under = sync()
+        self.assertTrue(under.complete)
+        self.assertFalse(under.capped)
+
+        (root / "f{:05d}.bin".format(connectors.FILES_MAX_SCANNED - 1)).write_bytes(
+            b"x"
+        )
+        exact = sync()
+        self.assertTrue(exact.complete)
+        self.assertFalse(exact.capped)
+
+        (root / "f{:05d}.bin".format(connectors.FILES_MAX_SCANNED)).write_bytes(b"x")
+        over = sync()
+        self.assertFalse(over.complete)
+        self.assertTrue(over.capped)
+
+    def test_local_files_scan_budget_counts_empty_directories(self):
+        # Subdirectories are entries of the tree: before this, thousands of
+        # empty directories walked for free and the pass still said complete.
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(connectors.FILES_MAX_SCANNED):
+            (root / "d{:05d}".format(index)).mkdir()
+        (root / "n.md").write_text("# note\n", encoding="utf-8")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_files(now, state={"path": str(root)})
+        self.assertFalse(items.complete)
+        self.assertTrue(items.capped)
+
     def test_an_unreadable_directory_does_not_empty_the_mirror(self):
         # os.walk without onerror cannot tell "empty" from "could not list", so
         # the reconcile pass deleted the rows it merely failed to see.
