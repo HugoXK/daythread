@@ -59,8 +59,12 @@ class RegistryTest(unittest.TestCase):
         # adds the saga compensation state and index; v33 adds the per-entity
         # taint sources; v34 adds the local embedding store; v35 adds the webhook
         # dead-letter queue and renewal state; v36 adds the per-second control
-        # counters; v37 adds the connector quotas and usage windows.
-        self.assertEqual(migrations.LATEST_VERSION, 39)
+        # counters; v37 adds the connector quotas and usage windows; v38 adds
+        # the approval scope and session binding; v39 adds notification retry
+        # state; v40 adds the model cache sensitivity partition; v41 adds the
+        # local event log; v42 adds the OAuth token version and last refresh
+        # columns; v43 adds the durable wait columns and the human_tasks table.
+        self.assertEqual(migrations.LATEST_VERSION, 43)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:
@@ -359,6 +363,118 @@ class MigrationLockTest(unittest.TestCase):
         )
 
 
+class BackfillResumeTest(unittest.TestCase):
+    """#119: a data backfill commits per unit and resumes from its marker."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.path = self.home / "db.sqlite"
+        self.conn = db.connect(self.path)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS backfill_rows(n INTEGER PRIMARY KEY)")
+        self.conn.commit()
+        # Derive the fixture's version from the registry: a literal collides with
+        # whatever migration main added last, and the duplicate makes every
+        # assertion below fail on the setup error instead of on the behaviour.
+        self.version = max(item.version for item in migrations.MIGRATIONS) + 1
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _migration(self, total=25, fail_at=None):
+        def apply(conn):
+            def unit(index):
+                if fail_at is not None and index == fail_at:
+                    raise RuntimeError("injected failure at {}".format(index))
+                conn.execute(
+                    "INSERT OR IGNORE INTO backfill_rows(n) VALUES(?)", (index,)
+                )
+            migrations.backfill(conn, self.version, "test backfill", total, unit)
+        return migrations.Migration(
+            self.version, "test backfill", apply, kind="backfill"
+        )
+
+    def _migrate(self, **kwargs):
+        registry = migrations.MIGRATIONS + (self._migration(**kwargs),)
+        with mock.patch.object(migrations, "MIGRATIONS", registry):
+            return migrations.migrate(self.conn, snapshot=False)
+
+    def _rows(self):
+        return self.conn.execute("SELECT COUNT(*) FROM backfill_rows").fetchone()[0]
+
+    def test_a_kill_resumes_from_the_marker_and_a_second_run_is_a_no_op(self):
+        with self.assertRaises(MigrationError) as caught:
+            self._migrate(fail_at=12)
+        message = str(caught.exception)
+        self.assertIn("v{}".format(self.version), message)
+        self.assertIn("test backfill", message)
+        self.assertIn("marker 12", message)
+        self.assertEqual(
+            migrations.current_version(self.conn), migrations.LATEST_VERSION
+        )
+        self.assertEqual(self._rows(), 12)
+        interrupted = migrations.status(self.conn)["interrupted"]
+        self.assertEqual(
+            [(item["version"], item["position"], item["total"]) for item in interrupted],
+            [(self.version, 12, 25)],
+        )
+        self.assertEqual(self._migrate(), self.version)
+        self.assertEqual(self._rows(), 25)
+        self.assertEqual(migrations.status(self.conn)["interrupted"], [])
+        self.assertEqual(self._migrate(), self.version)
+        self.assertEqual(self._rows(), 25)
+
+    def test_the_cli_resumes_an_interrupted_backfill_and_reruns_as_a_no_op(self):
+        with self.assertRaises(MigrationError):
+            self._migrate(fail_at=7)
+        registry = migrations.MIGRATIONS + (self._migration(),)
+        with mock.patch.object(migrations, "MIGRATIONS", registry):
+            code, _, err = run_cli(
+                ["--home", str(self.home), "--db", str(self.path), "db", "migrate"]
+            )
+            self.assertEqual(code, 0, err)
+            code, _, err = run_cli(
+                ["--home", str(self.home), "--db", str(self.path), "db", "migrate"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._rows(), 25)
+        self.assertEqual(migrations.current_version(self.conn), self.version)
+        self.assertEqual(migrations.status(self.conn)["interrupted"], [])
+
+    def test_registry_refuses_an_unknown_kind_and_a_destructive_backfill(self):
+        def noop(conn):
+            return None
+        # Free versions, not a literal: a version the registry already carries
+        # raises the duplicate-version error first, so the test would pass
+        # without ever reaching the kind and destructiveness rules.
+        unknown = self.version
+        destructive = self.version + 1
+        with self.assertRaises(MigrationError) as caught:
+            migrations._registry(migrations.MIGRATIONS + (
+                migrations.Migration(unknown, "x", noop, kind="nope"),
+            ))
+        self.assertIn("unknown kind", str(caught.exception))
+        with self.assertRaises(MigrationError) as caught:
+            migrations._registry(migrations.MIGRATIONS + (
+                migrations.Migration(
+                    destructive, "x", noop, kind="backfill", destructive=True
+                ),
+            ))
+        self.assertIn("cannot be destructive", str(caught.exception))
+
+    def test_status_renders_an_interrupted_marker(self):
+        with self.assertRaises(MigrationError):
+            self._migrate(fail_at=3)
+        code, out, _ = run_cli(
+            ["--home", str(self.home), "--db", str(self.path), "db", "status"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "interrupted: v{} (test backfill) at marker 3/25".format(self.version), out
+        )
+
+
 class MigrationCliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -406,6 +522,42 @@ class MigrationCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("verdict:     ok", out)
 
+    def test_bounded_target_refuses_without_a_snapshot_and_writes_nothing(self):
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "1",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, _, err = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "2"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("v2", err)
+        self.assertIn("snapshot", err)
+        code, out, _ = run_cli(["--home", str(self.home), "db", "status", "--json"])
+        self.assertEqual(json.loads(out)["current"], 1)
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "2",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", str(self.home), "db", "status", "--json"])
+        self.assertEqual(json.loads(out)["current"], 2)
+
+    def test_bounded_target_with_a_destructive_step_snapshots_and_proceeds(self):
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "4",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, _, err = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "5"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(list(
+            (self.home / "backups").glob("pre-migrate-v4-to-v5-*.db")
+        ))
+
     def test_verify_fails_on_tampered_checksum(self):
         run_cli(["--home", str(self.home), "db", "migrate"])
         conn = sqlite3.connect(str(self.db_path))
@@ -415,7 +567,7 @@ class MigrationCliTest(unittest.TestCase):
         conn.commit()
         conn.close()
         code, _, err = run_cli(["--home", str(self.home), "db", "verify", "--json"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
         self.assertIn("changed after it was applied", err)
 
     def test_accept_drift_repairs_checksums(self):
@@ -548,7 +700,7 @@ class SchemaDriftShapeTest(unittest.TestCase):
     def test_verify_reports_v1_drift_after_schema_is_edited(self):
         with self._drifted_schema():
             code, _, err = run_cli(["--home", str(self.home), "db", "verify"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
         self.assertIn("migration v1", err)
         self.assertNotIn(self.INJECTED, self._tables())
 
@@ -558,7 +710,7 @@ class SchemaDriftShapeTest(unittest.TestCase):
             code, _, err = run_cli(
                 ["--home", str(self.home), "db", "migrate", "--accept-drift"]
             )
-        self.assertEqual(code, 1, err)
+        self.assertEqual(code, 4, err)
         self.assertIn(self.INJECTED, err)
         self.assertIn("refusing to accept drift", err)
         # The alarm was not cleared and the table was not conjured.
@@ -566,7 +718,7 @@ class SchemaDriftShapeTest(unittest.TestCase):
         self.assertEqual(self._v1_checksum(), before)
         with self._drifted_schema():
             code, _, _ = run_cli(["--home", str(self.home), "db", "verify"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
 
     def _assert_refuses(self, declaration, table):
         before = self._v1_checksum()
@@ -574,14 +726,14 @@ class SchemaDriftShapeTest(unittest.TestCase):
             code, _, err = run_cli(
                 ["--home", str(self.home), "db", "migrate", "--accept-drift"]
             )
-        self.assertEqual(code, 1, err)
+        self.assertEqual(code, 4, err)
         self.assertIn(table, err)
         self.assertIn("refusing to accept drift", err)
         self.assertNotIn(table, self._tables())
         self.assertEqual(self._v1_checksum(), before)
         with self._drifted_schema(declaration):
             code, _, _ = run_cli(["--home", str(self.home), "db", "verify"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
 
     def test_accept_drift_refuses_declaration_behind_a_line_comment(self):
         # A "--" comment stays in the same split_statements() chunk as the

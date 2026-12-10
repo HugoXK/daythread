@@ -121,14 +121,23 @@ class ProfileTest(unittest.TestCase):
 
     def test_cli_run_prints_one_json_document(self):
         out, err = io.StringIO(), io.StringIO()
-        with tempfile.TemporaryDirectory() as home:
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            perf, "load_perf_baseline", return_value=None
+        ), mock.patch.object(
+            perf.bench, "baseline_missing_decision",
+            return_value={"missing": True, "branch": "feature", "release": False,
+                          "exit_code": 0, "message": "feature branch: warn"},
+        ):
             with redirect_stdout(out), redirect_stderr(err):
-                code = main(["--home", home, "profile", "run", "memory-smoke", "--json"])
+                code = main(["--home", home, "profile", "run", "memory-smoke",
+                             "--json", "--repeat", "1"])
         self.assertEqual(code, 0, err.getvalue())
         document = json.loads(out.getvalue())
         self.assertEqual(document["format"], perf.PROFILE_FORMAT)
         self.assertTrue(document["pass"])
         self.assertEqual(document["scenario"], "memory-smoke")
+        self.assertEqual(document["repeat"], 1)
+        self.assertEqual(len(document["runs"]), 1)
 
 
 class PerfSurfaceTest(unittest.TestCase):
@@ -136,6 +145,247 @@ class PerfSurfaceTest(unittest.TestCase):
 
     def test_the_uncalled_dumps_helper_is_gone(self):
         self.assertFalse(hasattr(perf, "dumps"))
+
+
+def _profile(overrides=None):
+    """A complete profile document for verdict tests, no child process."""
+    base = {
+        "scenario": "memory-smoke",
+        "p95_ms": 100.0,
+        "wall_ms": 100.0,
+        "rss_mb": 10.0,
+        "durations_ms": [90.0],
+        "rss_supported": True,
+        "query_plans": [],
+        "checks": {"scenario": True, "query_plan": True, "rss": True},
+        "repeat": 3,
+        "seed": 0,
+        "warmup": 0,
+        "environment": {"python": "3.12.0", "platform": "test-x86_64",
+                        "cpu_count": 4, "cpu_model": "test"},
+        "git": {"sha": "0" * 40},
+    }
+    base.update(overrides or {})
+    return base
+
+
+def _baseline(overrides=None):
+    base = {
+        "format": perf.PERF_BASELINE_FORMAT,
+        "version": 1,
+        "seed": 0,
+        "repeat": 3,
+        "warmup": 0,
+        "environment": {"python": "3.12.0", "platform": "test-x86_64",
+                        "cpu_count": 4, "cpu_model": "test"},
+        "git": {"sha": "0" * 40},
+        "thresholds": {"p95_ms": 0.10, "rss_mb": 0.15},
+        "scenarios": {"memory-smoke": {"p95_ms": 100.0, "rss_mb": 10.0}},
+    }
+    base.update(overrides or {})
+    return base
+
+
+class PerfBaselineTest(unittest.TestCase):
+    """#126: the regression half — repeat, verdict, recorded baseline, meta-tests."""
+
+    def test_repeat_takes_the_median_and_keeps_every_run(self):
+        runs = [
+            _profile({"wall_ms": wall, "rss_mb": rss,
+                      "durations_ms": [wall, wall]})
+            for wall, rss in ((100.0, 10.0), (200.0, 14.0), (300.0, 18.0))
+        ]
+        with mock.patch.object(perf, "run_profile", side_effect=runs):
+            result = perf.run_profile_repeated("memory-smoke", repeat=3)
+        self.assertEqual(result["repeat"], 3)
+        self.assertEqual([run["wall_ms"] for run in result["runs"]],
+                         [100.0, 200.0, 300.0])
+        self.assertEqual(result["wall_ms"], 200.0)
+        self.assertEqual(result["rss_mb"], 14.0)
+        self.assertEqual(result["p95_ms"], 300.0)
+
+    def test_each_threshold_can_go_red(self):
+        cases = (
+            ("p95_ms", {"p95_ms": 111.0}),
+            ("rss_mb", {"rss_mb": 11.6}),
+            ("query_plan", {
+                "checks": {"scenario": True, "query_plan": False, "rss": True}
+            }),
+        )
+        for metric, changes in cases:
+            with self.subTest(metric=metric):
+                verdict = perf.evaluate_profile(_profile(changes), _baseline())
+                self.assertFalse(verdict["pass"])
+                self.assertIn(metric, verdict["blocking"])
+
+    def test_equal_to_the_baseline_passes(self):
+        verdict = perf.evaluate_profile(_profile(), _baseline())
+        self.assertTrue(verdict["pass"], verdict["blocking"])
+        self.assertEqual(verdict["blocking"], [])
+
+    def test_unsupported_rss_is_not_a_pass(self):
+        verdict = perf.evaluate_profile(
+            _profile({"rss_mb": None, "rss_supported": False}), _baseline()
+        )
+        self.assertFalse(verdict["pass"])
+        self.assertIn("rss_mb", verdict["blocking"])
+        self.assertEqual(verdict["checks"][1]["verdict"], "unsupported")
+
+    def test_a_missing_scenario_is_named(self):
+        verdict = perf.evaluate_profile(_profile(), _baseline({"scenarios": {}}))
+        self.assertFalse(verdict["pass"])
+        self.assertTrue(verdict["missing_entry"])
+        self.assertEqual(verdict["blocking"], ["missing_entry"])
+
+    _OTHER_HOST = {"python": "3.11.9", "platform": "linux-x86_64",
+                   "cpu_count": 16, "cpu_model": "runner"}
+
+    def test_a_different_repeat_still_blocks_a_p95_regression(self):
+        """A parameter is not a host: --repeat 5 must not demote the p95 band."""
+        verdict = perf.evaluate_profile(
+            _profile({"repeat": 5, "p95_ms": 111.0}), _baseline()
+        )
+        self.assertTrue(verdict["same_host"])
+        self.assertTrue(verdict["run_parameters"])
+        self.assertIn("p95_ms", verdict["blocking"])
+        self.assertEqual(verdict["warnings"], [])
+
+    def test_a_different_seed_or_warmup_does_not_demote_the_band(self):
+        for field, value in (("seed", 1), ("warmup", 1)):
+            with self.subTest(field=field):
+                verdict = perf.evaluate_profile(
+                    _profile({field: value, "p95_ms": 111.0}), _baseline()
+                )
+                self.assertIn("p95_ms", verdict["blocking"])
+                self.assertEqual(verdict["warnings"], [])
+
+    def test_off_host_rss_uses_the_absolute_ceiling(self):
+        baseline = _baseline({"thresholds": {
+            "p95_ms": 0.10, "rss_mb": 0.15, "rss_absolute_mb": 200,
+        }})
+        near = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "rss_mb": 11.6}), baseline
+        )
+        self.assertTrue(near["pass"], near["blocking"])
+        self.assertIn("rss_mb", near["warnings"])
+        self.assertEqual(near["checks"][1]["verdict"], "absolute_ceiling")
+        far = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "rss_mb": 250.0}), baseline
+        )
+        self.assertFalse(far["pass"])
+        self.assertIn("rss_mb", far["blocking"])
+        self.assertEqual(far["checks"][1]["verdict"], "absolute_ceiling")
+        self.assertEqual(far["checks"][1]["ceiling"], 200.0)
+
+    def test_off_host_rss_without_a_ceiling_blocks(self):
+        """The recorder's laptop reading is never a pass condition elsewhere."""
+        verdict = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "rss_mb": 11.6}), _baseline()
+        )
+        self.assertFalse(verdict["pass"])
+        self.assertIn("rss_mb", verdict["blocking"])
+        self.assertEqual(verdict["checks"][1]["verdict"], "unsupported_off_host")
+
+    def test_no_step_samples_is_unsupported_and_blocks(self):
+        runs = [_profile({"durations_ms": [], "wall_ms": 500.0})]
+        with mock.patch.object(perf, "run_profile", side_effect=runs):
+            result = perf.run_profile_repeated("memory-smoke", repeat=1)
+        self.assertIsNone(result["p95_ms"])
+        verdict = perf.evaluate_profile(_profile({"p95_ms": None}), _baseline())
+        self.assertFalse(verdict["pass"])
+        self.assertIn("p95_ms", verdict["blocking"])
+        self.assertEqual(verdict["checks"][0]["verdict"], "unsupported")
+
+    def test_the_shipped_baseline_names_its_host_and_ceiling(self):
+        document = perf.load_perf_baseline()
+        self.assertIsInstance(
+            document["thresholds"].get("rss_absolute_mb"), (int, float)
+        )
+        self.assertIn("recorded_on", document)
+        self.assertEqual(document["environment"]["platform"], "darwin-x86_64")
+
+    def test_a_missing_entry_follows_the_branch_decision(self):
+        warning = {"missing": True, "branch": "feature/x", "release": False,
+                   "exit_code": 0,
+                   "message": "missing baseline on feature branch feature/x: "
+                              "warn and continue"}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("daythread.cli.perf.run_profile_repeated",
+                           return_value=_profile()), \
+                mock.patch("daythread.cli.perf.load_perf_baseline",
+                           return_value=_baseline({"scenarios": {}})), \
+                mock.patch("daythread.cli.bench.baseline_missing_decision",
+                           return_value=warning):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(["--home", home, "--json", "profile", "run",
+                             "memory-smoke"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("warn and continue", err.getvalue())
+        document = json.loads(out.getvalue())
+        self.assertTrue(document["baseline"]["missing_entry_warned"])
+        self.assertEqual(document["baseline"]["blocking"], [])
+        self.assertTrue(document["baseline"]["pass"])
+
+    def test_a_real_profile_carries_its_step_samples(self):
+        """The copy whitelist dropped ``durations_ms`` once; only a real run sees it."""
+        profile = perf.run_profile_repeated(
+            "bench/scenarios/memory/memory-smoke.json", repeat=1
+        )
+        self.assertTrue(profile["durations_ms"], profile.get("error"))
+        self.assertTrue(profile["steps_measured"])
+        self.assertIsNotNone(profile["p95_ms"])
+        measured = profile["p95_ms"]
+        baseline = _baseline({"scenarios": {"memory-smoke": {
+            "p95_ms": measured, "rss_mb": profile["rss_mb"] or 1.0,
+        }}})
+        verdict = perf.evaluate_profile(profile, baseline)
+        self.assertTrue(verdict["pass"], verdict["blocking"])
+        self.assertEqual(verdict["checks"][0]["observed"], measured)
+
+    def test_an_unmeasured_profile_is_not_the_same_as_no_steps(self):
+        record = {"name": "memory-smoke", "pass": True, "ms": 1.0,
+                  "scenario_ms": 1.0, "cpu_ms": None, "rss_mb": None,
+                  "alloc_peak_mb": None, "home": ""}
+        with mock.patch.object(perf.bench, "run_scenario", return_value=record):
+            unmeasured = perf.run_profile("memory-smoke")
+        self.assertIsNone(unmeasured["durations_ms"])
+        self.assertFalse(unmeasured["steps_measured"])
+        record_steps = dict(record, durations_ms=[])
+        with mock.patch.object(perf.bench, "run_scenario", return_value=record_steps):
+            no_steps = perf.run_profile("memory-smoke")
+        self.assertEqual(no_steps["durations_ms"], [])
+        self.assertTrue(no_steps["steps_measured"])
+        for profile, reason in ((unmeasured, "unmeasured"), (no_steps, "no_steps")):
+            verdict = perf.evaluate_profile(profile, _baseline())
+            check = verdict["checks"][0]
+            self.assertEqual(check["verdict"], "unsupported")
+            self.assertEqual(check["reason"], reason)
+            self.assertIn("p95_ms", verdict["blocking"])
+
+    def test_a_zero_in_the_baseline_is_refused(self):
+        for thresholds, entry in (
+            ({"p95_ms": 0.0, "rss_mb": 0.15}, {"p95_ms": 100.0, "rss_mb": 10.0}),
+            ({"p95_ms": 0.10, "rss_mb": 0.15}, {"p95_ms": 0.0, "rss_mb": 10.0}),
+            ({"p95_ms": 0.10, "rss_mb": 0.0}, {"p95_ms": 100.0, "rss_mb": 10.0}),
+        ):
+            with self.subTest(thresholds=thresholds, entry=entry):
+                document = _baseline({"thresholds": thresholds,
+                                      "scenarios": {"memory-smoke": entry}})
+                with self.assertRaises(perf.bench.BenchBaselineError) as caught:
+                    perf._validate_perf_baseline(document, "perf.json")
+                self.assertIn("positive number", str(caught.exception))
+
+    def test_a_malformed_baseline_fails_closed_with_its_name_and_entry(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = perf._perf_baseline_path(Path(root))
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"format": perf.PERF_BASELINE_FORMAT}),
+                            encoding="utf-8")
+            with self.assertRaises(perf.bench.BenchBaselineError) as caught:
+                perf.load_perf_baseline(Path(root))
+        self.assertIn("perf.json", str(caught.exception))
+        self.assertIn("version", str(caught.exception))
 
 
 if __name__ == "__main__":

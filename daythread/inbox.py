@@ -13,7 +13,7 @@ import sqlite3
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
-from . import commitments, memory, runtime, tasks
+from . import commitments, human, memory, runtime, tasks
 
 
 def _due_day(value: Any) -> Optional[date]:
@@ -53,6 +53,26 @@ def collect(
                 "href": "/ui/approvals",
                 "cta": "Review",
                 "rank": 0,
+                "due": None,
+            }
+        )
+
+    for task in human.pending(conn):
+        expires = str(task.get("expires_at") or "")
+        items.append(
+            {
+                "kind": "human_task",
+                "id": str(task.get("id") or ""),
+                "title": task.get("prompt") or "A run is waiting for your input",
+                "meta": "waiting since {} · expires {}".format(
+                    str(task.get("created_at") or "")[:16].replace("T", " "),
+                    expires[:16].replace("T", " ") if expires else "never",
+                ),
+                "badge": "answer",
+                "tone": "warn",
+                "href": "/ui/inbox",
+                "cta": "Answer in dt",
+                "rank": 1,
                 "due": None,
             }
         )

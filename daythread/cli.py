@@ -25,6 +25,7 @@ from . import (
     breakers,
     brief,
     budgets,
+    completion,
     compliance,
     connector_governor,
     connector_schema,
@@ -36,6 +37,8 @@ from . import (
     entities,
     evidence,
     export,
+    human,
+    i18n,
     maintenance,
     mcp,
     memory,
@@ -63,6 +66,7 @@ from . import (
     skills,
     sync,
     syncops,
+    timers,
     tools,
     vectors,
     webhook,
@@ -78,6 +82,7 @@ from .db import (
     set_setting,
 )
 from .errors import (
+    EXIT_CODES,
     BenchError,
     DaythreadError,
     MigrationDriftError,
@@ -111,6 +116,30 @@ POLICY_DOCUMENT_FIELDS = policy.POLICY_DOCUMENT_FIELDS
 REGEX_ONLY_CHARACTERS = policy.REGEX_ONLY_CHARACTERS
 
 
+def _deprecate(
+    parser: argparse.ArgumentParser,
+    command: str,
+    replacement: str,
+    removal: str,
+) -> None:
+    """Mark a subparser deprecated; main() warns once on stderr after parsing."""
+    parser.set_defaults(
+        deprecated_warning=(command, replacement, removal)
+    )
+
+
+def _warn_deprecations(args: argparse.Namespace) -> None:
+    warning = getattr(args, "deprecated_warning", None)
+    if not warning:
+        return
+    command, replacement, removal = warning
+    print(
+        "warning: '{}' is deprecated and will be removed in {}; "
+        "use '{}' instead".format(command, removal, replacement),
+        file=sys.stderr,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dt",
@@ -132,7 +161,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="initialize the local database")
-    sub.add_parser("migrate", help="apply pending schema migrations")
+    legacy_migrate = sub.add_parser(
+        "migrate", help="apply pending schema migrations (deprecated)"
+    )
+    _deprecate(legacy_migrate, "dt migrate", "dt db migrate", "0.30")
+    i18n_p = sub.add_parser("i18n", help="inspect the message catalogs")
+    i18n_sub = i18n_p.add_subparsers(dest="i18n_cmd", required=True)
+    i18n_sub.add_parser(
+        "check", help="fail on missing, unused or mismatched catalog keys"
+    )
     db_p = sub.add_parser("db", help="inspect and apply schema migrations")
     db_sub = db_p.add_subparsers(dest="db_cmd", required=True)
     db_migrate = db_sub.add_parser("migrate", help="apply pending migrations")
@@ -322,10 +359,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="machine-readable report with no paths or secrets",
     )
     sub.add_parser("demo", help="seed a small demo dataset and print a brief")
+    completion_p = sub.add_parser(
+        "completion", help="print a shell completion script (bash, zsh, fish)"
+    )
+    completion_p.add_argument("shell", choices=sorted(completion.RENDERERS))
 
     config = sub.add_parser("config", help="show or set local settings")
     config_sub = config.add_subparsers(dest="config_cmd", required=True)
-    config_sub.add_parser("show", help="show settings")
+    config_show = config_sub.add_parser(
+        "show", help="show settings, masking secret values"
+    )
+    config_show.add_argument(
+        "--reveal", action="store_true", help="print secret values in clear"
+    )
     config_set = config_sub.add_parser("set", help="set a setting")
     config_set.add_argument("key")
     config_set.add_argument("value")
@@ -548,6 +594,37 @@ def build_parser() -> argparse.ArgumentParser:
     task_update.add_argument("--status")
     task_update.add_argument("--due")
 
+    human_p = sub.add_parser(
+        "human", help="durable questions a run is waiting on"
+    )
+    human_sub = human_p.add_subparsers(dest="human_cmd", required=True)
+    human_list = human_sub.add_parser("list", help="list human tasks")
+    human_list.add_argument(
+        "--status", choices=human.STATUSES, default=None, help="only this status"
+    )
+    human_list.add_argument("--limit", type=int, default=50)
+    human_show = human_sub.add_parser("show", help="show one human task")
+    human_show.add_argument("task_id")
+    human_answer = human_sub.add_parser(
+        "answer", help="answer a pending task and resume its run"
+    )
+    human_answer.add_argument("task_id")
+    human_answer.add_argument(
+        "--response", default=None, metavar="JSON", help="the answer as a JSON object"
+    )
+    human_answer.add_argument(
+        "--response-file", default=None, metavar="PATH",
+        help="read the JSON answer from a file (`-` for stdin)",
+    )
+    human_answer.add_argument(
+        "--as", dest="actor", default="user", metavar="ACTOR",
+        help="who answers; must be the task's assignee (default: user)",
+    )
+    human_answer.add_argument(
+        "--no-run", action="store_true",
+        help="record the answer but leave the run for the next tick",
+    )
+
     brief_p = sub.add_parser("brief", help="print the morning or evening brief")
     brief_p.add_argument("--evening", action="store_true")
     brief_p.add_argument(
@@ -601,6 +678,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only runs whose lease expired (crashed or unreachable executors)",
     )
+    runs.add_argument(
+        "--waiting",
+        action="store_true",
+        help="only runs a durable wait (timer or human task) suspended",
+    )
 
     run = sub.add_parser("run", help="inspect or recover a run's lease")
     run_sub = run.add_subparsers(dest="run_cmd", required=True)
@@ -613,6 +695,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_recover.add_argument(
         "--dry-run", action="store_true", help="report what would be recovered"
     )
+    run_wake = run_sub.add_parser(
+        "wake", help="wake a run a durable wait suspended, now"
+    )
+    run_wake.add_argument("run_id")
 
     show = sub.add_parser("show", help="show a run and its ledger steps")
     show.add_argument("run_id")
@@ -836,6 +922,11 @@ def build_parser() -> argparse.ArgumentParser:
     connector_auth.add_argument("id")
     connector_auth.add_argument("--no-browser", action="store_true")
     connector_auth.add_argument("--timeout", type=float, default=300.0)
+    connector_auth.add_argument(
+        "--scopes",
+        action="store_true",
+        help="print the exact scope set that would be requested, then exit",
+    )
     connector_connect = connector_sub.add_parser("connect", help="connect a connector")
     connector_connect.add_argument("id")
     connector_connect.add_argument("--token-ref", default=None)
@@ -883,6 +974,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     connector_limits.add_argument("id", nargs="?", default=None)
     connector_limits.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_token = connector_sub.add_parser(
+        "token", help="inspect OAuth token state without printing the token"
+    )
+    connector_token_sub = connector_token.add_subparsers(dest="token_cmd", required=True)
+    connector_token_status = connector_token_sub.add_parser(
+        "status", help="configured, token version, expiry, scopes, last refresh"
+    )
+    connector_token_status.add_argument("id", nargs="?", default=None)
+    connector_token_status.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
@@ -978,12 +1081,37 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--task", default="chat")
     ask.add_argument("--no-cache", action="store_true")
     ask.add_argument("--stream", action="store_true")
+    ask.add_argument(
+        "--sensitivity",
+        default="normal",
+        help="sensitivity partition the prompt belongs to (default: normal)",
+    )
 
     model = sub.add_parser("model", help="model gateway configuration and usage")
     model_sub = model.add_subparsers(dest="model_cmd", required=True)
     model_sub.add_parser("list", help="show model config")
     model_usage = model_sub.add_parser("usage", help="show recent model usage")
     model_usage.add_argument("--limit", type=int, default=20)
+    model_cache = model_sub.add_parser("cache", help="inspect or clear the response cache")
+    cache_sub = model_cache.add_subparsers(dest="cache_cmd", required=True)
+    cache_sub.add_parser("stats", help="live and expired entries per partition")
+    cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
+    cache_clear.add_argument("--partition", default=None, help="only this partition")
+    cache_clear.add_argument("--expired-only", action="store_true")
+    model_local = model_sub.add_parser("local", help="local Ollama runtime (discovery and health)")
+    model_local_sub = model_local.add_subparsers(dest="model_local_cmd", required=True)
+    model_local_list = model_local_sub.add_parser(
+        "list", help="list models served by the local runtime"
+    )
+    model_local_list.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    model_local_status = model_local_sub.add_parser(
+        "status", help="check the local runtime, its version and its model"
+    )
+    model_local_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
 
     mcp_p = sub.add_parser("mcp", help="manage MCP stdio servers")
     mcp_sub = mcp_p.add_subparsers(dest="mcp_cmd", required=True)
@@ -1085,6 +1213,10 @@ def build_parser() -> argparse.ArgumentParser:
         "run", help="measure wall time, CPU, RSS, allocations, and query plans"
     )
     profile_run.add_argument("scenario")
+    profile_run.add_argument(
+        "--repeat", type=int, default=3,
+        help="profile the scenario N times and report the median (default 3)",
+    )
     profile_run.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
@@ -1307,12 +1439,21 @@ def _refuse_symlinked_home(raw_home: str) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _warn_deprecations(args)
     if args.cmd == "connector" and args.connector_cmd == "validate":
         # #321: validating a manifest reads one file and nothing else. Going
         # through the normal boundary would create the home directory, open (and
         # migrate) the database and bind the network context first, none of
         # which a schema check may touch.
         return _connector_validate(args)
+    if args.cmd == "completion":
+        # #123: a completion only prints words derived from the parser. Like
+        # `connector validate`, it must not create a home or open the database.
+        sys.stdout.write(completion.render(args.shell, parser))
+        return 0
+    if args.cmd == "i18n":
+        # Catalog validation reads files only: no home, database or socket.
+        return _i18n(args)
 
     conn = None
     try:
@@ -1323,7 +1464,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _refuse_symlinked_home(args.home)
             except ValueError as exc:
                 print("error: {}".format(exc), file=sys.stderr)
-                return 1
+                return EXIT_CODES["usage"]
         home = Path(args.home).expanduser().resolve()
         home.mkdir(parents=True, exist_ok=True)
         db_path = (
@@ -1387,12 +1528,12 @@ def _fail(exc: DaythreadError, args: argparse.Namespace) -> int:
         # output); the problem document goes to stderr, with the human line last.
         print(json.dumps(document, ensure_ascii=False, sort_keys=True), file=sys.stderr)
         print("error: {}".format(message), file=sys.stderr)
-        return 1
+        return exc.exit_code
     print("error: {}".format(message), file=sys.stderr)
     print("code: {} ({}, retryable={})".format(exc.code, exc.category, str(exc.retryable).lower()), file=sys.stderr)
     print("next: {}".format(exc.remediation), file=sys.stderr)
     print("trace: {}".format(exc.trace_id), file=sys.stderr)
-    return 1
+    return exc.exit_code
 
 
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:
@@ -1440,6 +1581,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _entity(args, conn)
     elif cmd == "task":
         _task(args, conn, home)
+    elif cmd == "human":
+        _human(args, conn, home)
     elif cmd == "brief":
         kind = args.kind or ("evening" if args.evening else "morning")
         record = brief.compose(
@@ -1464,13 +1607,19 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         )
         _print_run(run, args.as_json)
     elif cmd == "runs":
-        runs = runtime.stale_runs(conn) if args.stale else runtime.list_runs(conn, limit=args.limit)
-        runs = [runtime.display_run(item) for item in runs]
+        if args.waiting:
+            runs = [runtime.display_run(item) for item in timers.waiting_runs(conn)]
+        else:
+            runs = runtime.stale_runs(conn) if args.stale else runtime.list_runs(conn, limit=args.limit)
+            runs = [runtime.display_run(item) for item in runs]
         if args.as_json:
             _print_json(runs)
         else:
             if not runs:
-                print("no stale runs" if args.stale else "no runs yet")
+                if args.waiting:
+                    print("no waiting runs")
+                else:
+                    print("no stale runs" if args.stale else "no runs yet")
             for run in runs:
                 line = "{}  {:<18} {:<10} risk={:<11} {}".format(
                     run["id"][:8], run["state"], run["tool"], run["risk"], run["intent"]
@@ -1481,7 +1630,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                     )
                 print(line)
     elif cmd == "run":
-        _run_lease_command(args, conn)
+        _run_lease_command(args, conn, home)
     elif cmd == "show":
         _print_run(runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True)
     elif cmd == "approve":
@@ -1605,13 +1754,14 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 task=args.task,
                 use_cache=not args.no_cache,
                 home=home,
+                sensitivity=args.sensitivity,
             )
             if args.as_json:
                 _print_json(response.to_dict())
             else:
                 print(response.text)
     elif cmd == "model":
-        _model(args, conn)
+        _model(args, conn, home)
     elif cmd == "mcp":
         _mcp(args, conn, home)
     elif cmd == "tick":
@@ -2240,11 +2390,84 @@ def _fact(args: argparse.Namespace, conn) -> None:
             if not path.is_file():
                 raise ValidationError("JSON import needs a file: {}".format(target))
             data = json.loads(path.read_text(encoding="utf-8"))
-            count = memory.import_json(conn, data)
+            count = memory.import_json(conn, data, dry_run=args.dry_run)
             if args.as_json:
-                _print_json({"imported": count})
+                _print_json({"imported": count, "dry_run": bool(args.dry_run)})
             else:
-                print("imported {} fact(s)".format(count))
+                print(
+                    "{} {} fact(s)".format(
+                        "would import" if args.dry_run else "imported", count
+                    )
+                )
+
+
+def _human(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.human_cmd == "list":
+        tasks = [
+            human.describe(task)
+            for task in human.list_tasks(
+                conn, status=args.status, limit=args.limit
+            )
+        ]
+        if args.as_json:
+            _print_json(tasks)
+            return
+        if not tasks:
+            print("no human tasks")
+            return
+        for task in tasks:
+            print(
+                "{}  {:<10} expires={}  {:<8} {}".format(
+                    task["id"][:8],
+                    task["status"],
+                    task.get("expires_at") or "-",
+                    task.get("assignee") or "-",
+                    (task.get("prompt") or "")[:60],
+                )
+            )
+        return
+    if args.human_cmd == "show":
+        task = human.get(conn, args.task_id)
+        if args.as_json:
+            _print_json(task)
+            return
+        print("{}  {}  run={}  step={}".format(
+            task["id"], task["status"], task["run_id"], task["step_id"]
+        ))
+        print("prompt: {}".format(task["prompt"]))
+        print("assignee: {}  expires: {}".format(
+            task.get("assignee") or "-", task.get("expires_at") or "-"
+        ))
+        print("schema: {}".format(json.dumps(task.get("schema") or {}, sort_keys=True)))
+        if task["status"] == human.ANSWERED:
+            print("response: {}".format(
+                json.dumps(task.get("response") or {}, sort_keys=True)
+            ))
+        return
+    raw = args.response
+    if args.response_file:
+        text = sys.stdin.read() if args.response_file == "-" else Path(args.response_file).read_text(encoding="utf-8")
+        raw = text
+    if raw is None:
+        raise ValidationError(
+            "answer needs --response JSON or --response-file PATH"
+        )
+    try:
+        response = json.loads(raw)
+    except ValueError:
+        raise ValidationError("--response must be a JSON object")
+    task = human.answer(conn, args.task_id, response, actor=args.actor)
+    woken = [] if args.no_run else timers.wake_due(conn, home)
+    state = runtime.get_run(conn, task["run_id"])["state"]
+    payload = {"task": task, "run_state": state, "woken": woken}
+    if args.as_json:
+        _print_json(payload)
+        return
+    print("{}  answered  run={}  state={}".format(
+        task["id"][:8], task["run_id"][:8], state
+    ))
+    if args.no_run:
+        print("next: dt tick  (or `dt run wake {}`)".format(task["run_id"]))
 
 
 def _task(args: argparse.Namespace, conn, home: Path) -> None:
@@ -3096,6 +3319,54 @@ def _candidate(args: argparse.Namespace, conn) -> None:
             print("{:.2f}  {:<12} {:<10} {}".format(item["score"], item["kind"], item["status"], item["title"]))
 
 
+def _i18n(args: argparse.Namespace) -> int:
+    """`dt i18n check`: parity, placeholders and unused keys across catalogs."""
+    report = i18n.check_catalogs()
+    if getattr(args, "as_json", False):
+        _print_json(report)
+    elif report["ok"]:
+        print(
+            i18n.translate(
+                "i18n.check.ok",
+                keys=report["keys"],
+                locales=len(report["locales"]),
+            )
+        )
+    else:
+        print(i18n.translate("i18n.check.failed"), file=sys.stderr)
+        for locale in report["unreadable"]:
+            print(
+                i18n.translate("i18n.check.unreadable", lang=locale),
+                file=sys.stderr,
+            )
+        for locale, keys in sorted(report["missing"].items()):
+            print(
+                i18n.translate(
+                    "i18n.check.missing", lang=locale, keys=", ".join(keys)
+                ),
+                file=sys.stderr,
+            )
+        for locale, keys in sorted(report["extra"].items()):
+            print(
+                i18n.translate("i18n.check.extra", lang=locale, keys=", ".join(keys)),
+                file=sys.stderr,
+            )
+        for locale, mismatches in sorted(report["placeholders"].items()):
+            for key in sorted(mismatches):
+                print(
+                    i18n.translate(
+                        "i18n.check.placeholder", lang=locale, key=key
+                    ),
+                    file=sys.stderr,
+                )
+        if report["unused"]:
+            print(
+                i18n.translate("i18n.check.unused", keys=", ".join(report["unused"])),
+                file=sys.stderr,
+            )
+    return 0 if report["ok"] else 1
+
+
 def _connector_validate(args: argparse.Namespace) -> int:
     """`dt connector validate <path>`: schema v1, canonical digest, nothing executed."""
     try:
@@ -3124,6 +3395,28 @@ def _connector_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _connector_token(args: argparse.Namespace, conn, home: Path) -> None:
+    result = oauth.token_status(conn, home, args.id)
+    if args.id is not None and not result["has_token"]:
+        raise ValidationError(
+            "connector {} has no token; authorize it: dt connector auth {}".format(
+                args.id, args.id
+            )
+        )
+    if args.as_json:
+        _print_json(result)
+        return
+    for item in result if isinstance(result, list) else [result]:
+        print("{}  configured={}  has_token={}  expired={}  token_version={}".format(
+            item["id"], item["configured"], item["has_token"],
+            item["expired"], item["token_version"],
+        ))
+        print("  last_refresh_at: {}".format(item["last_refresh_at"] or "never"))
+        print("  scopes:          {}".format(", ".join(item["scopes"]) or "none"))
+        if item["disconnected_reason"]:
+            print("  disconnected:    {}".format(item["disconnected_reason"]))
+
+
 def _connector(args: argparse.Namespace, conn, home: Path) -> None:
     if args.connector_cmd == "list":
         items = connectors.list_connectors(conn)
@@ -3140,7 +3433,24 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         result = connectors.connect(conn, args.id, token_ref=args.token_ref)
         _print_json(result) if args.as_json else print("connected {}".format(result["id"]))
     elif args.connector_cmd == "auth":
+        spec = connectors.get_connector(args.id)
+        if spec.auth != "oauth2" or not spec.oauth_provider:
+            raise ValidationError(
+                "connector {} does not use OAuth".format(args.id)
+            )
+        requested = oauth.requested_scopes(spec, oauth.enabled_actions(conn, spec))
+        if args.scopes:
+            for scope in requested:
+                print(scope)
+            print("{} scope(s)".format(len(requested)))
+            return
+
         def on_url(url: str) -> None:
+            print(
+                "Requesting {} scope(s) for {}:\n{}".format(
+                    len(requested), args.id, ", ".join(requested)
+                )
+            )
             print("Open this URL to authorize {}:\n{}".format(args.id, url))
 
         oauth.authorize(
@@ -3150,11 +3460,24 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
             open_browser=not args.no_browser,
             timeout=args.timeout,
             on_url=on_url,
+            scopes=requested,
         )
-        print("authorized {}".format(args.id))
+        print("authorized {} ({} scope(s))".format(args.id, len(requested)))
+    elif args.connector_cmd == "token":
+        _connector_token(args, conn, home)
     elif args.connector_cmd == "revoke":
         result = connectors.revoke(conn, home, args.id)
-        _print_json(result) if args.as_json else print("revoked {}".format(result["id"]))
+        if args.as_json:
+            _print_json(result)
+        elif result["already_disconnected"]:
+            print("already disconnected {}".format(args.id), file=sys.stderr)
+        else:
+            if result["provider_revocation"] == "failed":
+                print(
+                    "warning: provider revocation failed; local token deleted",
+                    file=sys.stderr,
+                )
+            print("revoked {}".format(result["id"]))
     elif args.connector_cmd == "disconnect":
         result = connectors.disconnect(conn, args.id, home=home)
         _print_json(result) if args.as_json else print("disconnected {}".format(result["id"]))
@@ -3298,8 +3621,45 @@ def _skill(args: argparse.Namespace, conn, home: Path) -> None:
         print("uninstalled {}".format(args.id))
 
 
-def _model(args: argparse.Namespace, conn) -> None:
-    if args.model_cmd == "list":
+def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
+    if args.model_cmd == "cache":
+        gateway = models.ModelGateway(conn, home=home)
+        if args.cache_cmd == "stats":
+            stats = gateway.cache_stats()
+            if args.as_json:
+                _print_json(stats)
+                return
+            if not stats["enabled"]:
+                print("cache:        disabled (encryption unavailable or no home)")
+            else:
+                print("live:         {}".format(stats["live"]))
+                print("expired:      {}".format(stats["expired"]))
+                for name, count in stats["partitions"].items():
+                    print("  {:<8}   {}".format(name, count))
+            return
+        removed = gateway.clear_cache(
+            partition=args.partition, expired_only=args.expired_only
+        )
+        if args.as_json:
+            _print_json(
+                {
+                    "removed": removed,
+                    "partition": args.partition or "all",
+                    "expired_only": bool(args.expired_only),
+                }
+            )
+            return
+        print(
+            "cleared {} entr{} ({}{})".format(
+                removed,
+                "y" if removed == 1 else "ies",
+                args.partition or "all partitions",
+                ", expired only" if args.expired_only else "",
+            )
+        )
+    elif args.model_cmd == "local":
+        _model_local(args, conn)
+    elif args.model_cmd == "list":
         data = models.list_models(conn)
         if args.as_json:
             _print_json(data)
@@ -3336,6 +3696,42 @@ def _model(args: argparse.Namespace, conn) -> None:
                         item["ok"],
                     )
                 )
+
+
+def _model_local(args: argparse.Namespace, conn) -> None:
+    """`dt model local list|status`: discovery and health of the local runtime."""
+    provider = models.local_provider(conn)
+    if args.model_local_cmd == "list":
+        names = provider.list_local_models()
+        if args.as_json:
+            _print_json({"base_url": provider.base_url, "models": names})
+        else:
+            for name in names:
+                print(name)
+        if not names:
+            print(
+                "error: no local models at {}; start the runtime with `ollama serve` "
+                "and pull a model".format(provider.base_url),
+                file=sys.stderr,
+            )
+            args.exit_code = 1
+        return
+    health = provider.local_health()
+    if args.as_json:
+        _print_json(health)
+    else:
+        print("base_url:   {}".format(health["base_url"]))
+        print("reachable:  {}".format("yes" if health["reachable"] else "no"))
+        print("version:    {}".format(health["version"] or "-"))
+        print("model:      {}".format(health["model"] or "-"))
+        print("degraded:   {}".format("yes" if health["degraded"] else "no"))
+    if not health["reachable"]:
+        print(
+            "error: local runtime at {} is unreachable; start it with "
+            "`ollama serve`".format(health["base_url"]),
+            file=sys.stderr,
+        )
+        args.exit_code = 1
 
 
 def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
@@ -3424,10 +3820,34 @@ def _export(args: argparse.Namespace, conn) -> None:
         print(text)
 
 
+#: Final key segments that hold a credential. Substring matching is deliberately
+#: not used: it would hide `budget.max_tokens` and `api.ui_embed_token`, which
+#: are a limit and a switch, not secrets.
+_SECRET_SETTING_SEGMENTS = frozenset(
+    {"token", "secret", "password", "authorization", "api_key", "cookie"}
+)
+
+
+def _is_secret_setting(key: str) -> bool:
+    """Whether a settings key is masked in command output."""
+    final = key.lower().rsplit(".", 1)[-1]
+    return (
+        final in _SECRET_SETTING_SEGMENTS
+        or final.endswith("_secret_ref")
+        or final.endswith("_api_key_ref")
+        or final.endswith("_password")
+    )
+
+
 def _config(args: argparse.Namespace, conn) -> None:
     if args.config_cmd == "show":
         rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
         settings = {row["key"]: row["value"] for row in rows}
+        if not args.reveal:
+            settings = {
+                key: "[REDACTED]" if _is_secret_setting(key) else value
+                for key, value in settings.items()
+            }
         if args.as_json:
             _print_json(settings)
         else:
@@ -3437,7 +3857,8 @@ def _config(args: argparse.Namespace, conn) -> None:
                 print("{:<32} {}".format(key, value))
     elif args.config_cmd == "set":
         set_setting(conn, args.key, args.value)
-        print("{} = {}".format(args.key, args.value))
+        shown = "[REDACTED]" if _is_secret_setting(args.key) else args.value
+        print("{} = {}".format(args.key, shown))
 
 
 def _breaker(args: argparse.Namespace, conn) -> None:
@@ -3707,6 +4128,7 @@ def _db(args: argparse.Namespace, conn) -> None:
             plan,
             accept_drift=args.db_accept_drift,
             snapshot=False if args.db_no_snapshot else None,
+            bounded=args.target is not None,
         )
         payload = migrations.status(conn)
         payload["from"] = plan.current
@@ -3784,13 +4206,23 @@ def _render_migration_plan(payload: Dict[str, Any]) -> None:
     pending = payload.get("pending") or []
     if pending:
         print("pending:     {}".format(", ".join(
-            "v{}{}".format(
-                item["version"], " (destructive)" if item.get("destructive") else ""
+            "v{}{}{}".format(
+                item["version"],
+                " (destructive)" if item.get("destructive") else "",
+                " (backfill)" if item.get("kind") == "backfill" else "",
             )
             for item in pending
         )))
     else:
         print("pending:     none")
+    for item in payload.get("interrupted") or []:
+        print("interrupted: v{} ({}) at marker {}/{} since {}".format(
+            item.get("version", "?"),
+            item.get("name", "?"),
+            item.get("position", "?"),
+            item.get("total", "?"),
+            item.get("updated_at", "?"),
+        ))
     for item in payload.get("drift") or []:
         print("drift:       v{} {}".format(item.get("version", "?"), item["message"]))
 
@@ -4220,17 +4652,58 @@ def _bench(args: argparse.Namespace) -> None:
 
 
 def _profile(args: argparse.Namespace) -> None:
-    result = perf.run_profile(args.scenario)
+    result = perf.run_profile_repeated(args.scenario, repeat=args.repeat)
+    verdict = None
+    missing = None
+    baseline = perf.load_perf_baseline()
+    if baseline is None:
+        decision = bench.baseline_missing_decision()
+        result["baseline"] = {"missing": True, "decision": decision}
+        missing = decision
+    else:
+        verdict = perf.evaluate_profile(result, baseline)
+        result["baseline"] = verdict
+        if verdict.get("missing_entry"):
+            decision = bench.baseline_missing_decision()
+            verdict["decision"] = decision
+            missing = decision
+            if not decision["exit_code"]:
+                # A feature branch is not gated, so the decision is "warn and
+                # continue" — then continue: drop the entry from the blocking set
+                # instead of announcing the warning and failing on it anyway.
+                verdict["blocking"] = [
+                    item for item in verdict["blocking"]
+                    if item != "missing_entry"
+                ]
+                verdict["pass"] = not verdict["blocking"]
+                verdict["missing_entry_warned"] = True
     if args.as_json:
         _print_json(result)
     else:
         print("profile {}".format(result["scenario"]))
-        for key in ("wall_ms", "cpu_ms", "rss_mb", "alloc_peak_mb"):
+        for key in ("p95_ms", "wall_ms", "cpu_ms", "rss_mb", "alloc_peak_mb"):
             value = result.get(key)
             print("  {:<14} {}".format(key, "unsupported" if value is None else value))
+        print("  {:<14} {}".format("repeat", result["repeat"]))
         for item in result["query_plans"]:
             print("  {:<20} {}  {}".format(
                 item["name"], "ok" if item["ok"] else "MISS", item["detail"]))
+        if verdict is not None:
+            for item in verdict["checks"]:
+                print("  baseline {:<12} {}  {} -> {}".format(
+                    item["metric"], item["verdict"], item["baseline"],
+                    item["observed"]))
+    if missing is not None:
+        if missing["exit_code"]:
+            raise BenchError(missing["message"])
+        print("warning: {}".format(missing["message"]), file=sys.stderr)
+    if verdict is not None and verdict["blocking"]:
+        raise BenchError(
+            "profile baseline breach: {}".format(", ".join(verdict["blocking"]))
+        )
+    if verdict is not None and verdict["warnings"]:
+        print("baseline warning: relative delta above the band in {}".format(
+            ", ".join(verdict["warnings"])), file=sys.stderr)
     failed = [name for name, ok in result["checks"].items() if ok is False]
     if failed:
         raise BenchError("profile failed: {}".format(", ".join(failed) or result["error"]))
@@ -4929,7 +5402,18 @@ def _parse_kv(values: List[str]) -> Dict[str, str]:
     return parsed
 
 
-def _run_lease_command(args: argparse.Namespace, conn) -> None:
+def _run_lease_command(args: argparse.Namespace, conn, home) -> None:
+    if args.run_cmd == "wake":
+        result = timers.wake_run(conn, home, args.run_id, manual=True)
+        if args.as_json:
+            _print_json(result)
+            return
+        print(
+            "{}  {}  late_by_seconds={}".format(
+                result["id"][:8], result["state"], result["late_by_seconds"]
+            )
+        )
+        return
     if args.run_cmd == "show":
         _print_run(
             runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True

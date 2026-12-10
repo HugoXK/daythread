@@ -51,8 +51,15 @@ jobs:
         run: python -m ruff check daythread tests scripts .github/scripts
       - name: Compile
         run: python -m compileall -q daythread tests
+      - name: Catalog parity
+        run: python -m daythread i18n check
       - name: Workflow supply chain
         run: python scripts/check_workflows.py
+      - name: Generated man page is current
+        if: matrix.python-version == '3.12'
+        run: |
+          python scripts/gen_man.py --out docs/man
+          git diff --exit-code -- docs/man
       - name: Coverage
         run: |
           rm -f .coverage .coverage.*
@@ -87,6 +94,27 @@ jobs:
         run: python -m unittest -v tests.test_sandbox
       - name: Sandbox image smoke
         run: docker run --rm --entrypoint "" daythread:latest python3 --version
+      - name: Container is unprivileged and writes only to /data
+        run: |
+          uid="$(docker run --rm --entrypoint "" daythread:latest id -u)"
+          test "$uid" = "10001"
+          docker run --rm --entrypoint "" daythread:latest \
+            sh -c 'test "$(id -u)" = "10001" && touch /data/probe && ls /data/probe'
+          # A read-only root with a /data volume: the volume is populated from
+          # the image, so uid 10001 owns it and the write succeeds. The app
+          # itself must also start and finish inside that volume.
+          docker run --rm --read-only --tmpfs /tmp -v daythread-probe:/data \
+            --entrypoint "" daythread:latest \
+            sh -c 'test "$(id -u)" = "10001" && touch /data/probe && ls /data/probe'
+          docker run --rm --read-only --tmpfs /tmp -v daythread-probe:/data \
+            daythread:latest doctor
+          # deploy/docker-compose.yml mounts relay-data below /data, so the
+          # image seeds that directory too; a volume that inherits root:root
+          # would break `dt relay serve` on its first write.
+          docker run --rm -v daythread-relay-probe:/data/relay \
+            --entrypoint "" daythread:latest \
+            sh -c 'test "$(id -u)" = "10001" && touch /data/relay/probe'
+          docker volume rm daythread-probe daythread-relay-probe
 
   bwrap-sandbox:
     runs-on: ubuntu-22.04

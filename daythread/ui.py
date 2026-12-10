@@ -19,18 +19,23 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from . import (
+    breakers,
     brief,
     budgets,
     commitments,
     consent,
     controls,
+    evidence,
+    i18n,
     inbox,
     ledger,
     memory,
     planner,
     proactivity,
     runtime,
+    scheduler,
     syncops,
+    webhook,
 )
 from . import connectors as connectors_module
 from . import tasks as tasks_module
@@ -43,6 +48,7 @@ __all__ = [
     "connections_page",
     "csrf_ok",
     "csrf_token",
+    "fact_detail_page",
     "facts_page",
     "fuzzy_match",
     "inbox_page",
@@ -50,6 +56,7 @@ __all__ = [
     "palette_items",
     "run_detail_page",
     "runs_page",
+    "system_page",
     "tasks_page",
     "today_page",
     "today_view",
@@ -367,22 +374,30 @@ def _brief_time(value: Any) -> str:
     return parsed.strftime("%H:%M")
 
 
+def _health_time(value: Any) -> str:
+    """Health timestamps keep the date; a run or expiry is not always today."""
+    parsed = _parse_moment(str(value or ""))
+    if parsed is None:
+        return str(value or "") or "—"
+    today = parsed.date() == datetime.now(timezone.utc).date()
+    return parsed.strftime("%H:%M" if today else "%b %d %H:%M")
+
+
 def _clock_label(moment: Optional[datetime] = None) -> str:
     return (moment or datetime.now().astimezone()).strftime("%H:%M")
 
 
-def _day_label(moment: Optional[datetime] = None) -> str:
-    today = (moment or datetime.now().astimezone()).strftime("%A, %B %d")
-    return today.replace(" 0", " ", 1)
+def _day_label(moment: Optional[datetime] = None, locale: str = "en") -> str:
+    return i18n.format_weekday_date((moment or datetime.now().astimezone()).date(), locale)
 
 
-def _greeting(moment: Optional[datetime] = None) -> str:
+def _greeting(moment: Optional[datetime] = None, locale: str = "en") -> str:
     hour = (moment or datetime.now().astimezone()).hour
     if hour < 12:
-        return "Morning"
+        return i18n.translate("today.greeting.morning", locale)
     if hour < 18:
-        return "Afternoon"
-    return "Evening"
+        return i18n.translate("today.greeting.afternoon", locale)
+    return i18n.translate("today.greeting.evening", locale)
 
 
 def _minutes_until(moment: datetime) -> str:
@@ -719,7 +734,7 @@ def today_view(conn) -> Dict[str, Any]:
         "inbox": inbox_items,
         "inbox_counts": {
             kind: sum(1 for item in inbox_items if item["kind"] == kind)
-            for kind in ("approval", "conflict", "commitment", "task")
+            for kind in ("approval", "human_task", "conflict", "commitment", "task")
         },
         "task_counts": task_counts,
         "headline": "{} · {} due · {}".format(
@@ -752,7 +767,7 @@ def today_view(conn) -> Dict[str, Any]:
 
 
 _CSS = """
-:root{--bg:#0a0b0d;--panel:#14151a;--panel-2:#1a1b21;--panel-3:#0e0f12;--line:#5d6676;--border:#26282f;--border-strong:#363943;--text:#f5f6f8;--muted:#a6acb7;--faint:#7f8794;--accent:#a3adff;--accent-strong:#8892ff;--accent-soft:rgba(163,173,255,.12);--ok:#5fe0a0;--warn:#f2c063;--bad:#ff93a6;--radius:12px;--radius-sm:8px;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 18px 40px -24px rgba(0,0,0,.8)}
+:root{--bg:#f4ede1;--bg-deep:#ece3d4;--panel:#fffaf2;--panel-2:#f8f1e5;--panel-3:#f0e7d8;--line:#8f7d63;--border:rgba(61,43,26,.14);--border-strong:rgba(61,43,26,.26);--text:#221a11;--muted:#6b5f50;--faint:#6f6353;--accent:#ab4326;--accent-strong:#8a2f14;--accent-soft:rgba(171,67,38,.12);--ok:#3f7a57;--warn:#8a5a12;--bad:#ad3a3a;--radius:18px;--radius-sm:12px;--shadow:inset 0 1px 0 rgba(255,255,255,.7),0 22px 50px -38px rgba(74,48,22,.5);--serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;--mono:"SF Mono",ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;--rail-bg:#efe7d9;--rail-sheen:rgba(255,255,255,.36);--scroll-thumb:#c4b6a1;--surface-bright:#fffdf8;--surface-hover:#fffdf8;--hover:rgba(61,43,26,.05);--hover-soft:rgba(61,43,26,.03);--hover-strong:rgba(61,43,26,.38);--nav-active:var(--panel);--nav-line:rgba(61,43,26,.06);--nav-shadow:0 1px 2px rgba(61,43,26,.10);--input-bg:#fffdf8;--check-line:#c2b39b;--agenda-dot:#c9bba6;--track:#e7dccb;--code-text:#4a3826;--code-bg:rgba(61,43,26,.055);--diff-bg:#f6efe2;--diff-text:#3a2b1c;--muted-bg:rgba(255,250,242,.5);--brand-bg:#221a11;--brand-fg:#f4ede1;--brand-shadow:0 8px 18px -12px rgba(34,26,17,.8);--glow-warm:rgba(180,73,42,.09);--glow-cool:rgba(63,122,87,.07);--selection:rgba(180,73,42,.18);--focus-1:#fffdf8;--focus-2:#f8f1e5;--focus-hover:#fbf4e8;--focus-shadow:0 18px 40px -32px rgba(74,48,22,.55);--focus-shadow-hover:0 22px 44px -30px rgba(74,48,22,.6);--row-shadow:0 10px 24px -24px rgba(74,48,22,.5);--dialog-shadow:0 40px 100px -40px rgba(61,43,26,.5);--on-accent:#fffaf2;--accent-glow:rgba(180,73,42,.9);--accent-ring:rgba(180,73,42,.14);--accent-border:rgba(180,73,42,.4);--danger-border:rgba(173,58,58,.34);--ok-soft:rgba(63,122,87,.10);--ok-line:rgba(63,122,87,.28);--ok-ring:rgba(63,122,87,.14);--warn-soft:rgba(138,90,18,.11);--warn-line:rgba(138,90,18,.28);--bad-soft:rgba(173,58,58,.10);--bad-line:rgba(173,58,58,.28)}
 *{box-sizing:border-box}
 html{color-scheme:dark;scrollbar-color:#3a3d47 transparent;scrollbar-width:thin}
 body{margin:0;font:14px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;background:radial-gradient(1100px 520px at 58% -12%,rgba(124,136,255,.07),transparent 62%),var(--bg);color:var(--text);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
@@ -788,7 +803,7 @@ h3{font-size:15px;line-height:1.4;letter-spacing:-.012em;font-weight:600;margin:
 .eyebrow{margin:0 0 9px;font-size:10px;text-transform:uppercase;letter-spacing:.15em;color:var(--faint);font-weight:600}
 .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 26px}
 .stat{position:relative;display:flex;flex-direction:column;gap:7px;padding:15px 16px 14px;background:linear-gradient(180deg,var(--panel-2),var(--panel));border:1px solid var(--border);border-radius:var(--radius);color:var(--text);text-decoration:none;box-shadow:var(--shadow);transition:border-color .15s,transform .15s,background .15s}
-.stat:hover{border-color:var(--border-strong);background:linear-gradient(180deg,#1d1e25,var(--panel));transform:translateY(-1px);color:var(--text)}
+.stat:hover{border-color:var(--border-strong);background:var(--panel-2);transform:translateY(-1px);color:var(--text)}
 .stat-label{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
 .stat-value{font-size:26px;line-height:1;font-weight:600;letter-spacing:-.03em}
 .cols{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:20px;align-items:start}
@@ -802,8 +817,8 @@ h3{font-size:15px;line-height:1.4;letter-spacing:-.012em;font-weight:600;margin:
 .panel li.card:first-child{border-top:0;padding-top:0}
 .headline{font-size:16px;line-height:1.5;font-weight:500;margin:0 0 10px}
 .card{background:var(--panel-3);border:1px solid var(--border);border-radius:10px;padding:13px 15px;margin:0 0 10px}
-.card.warning{border-color:rgba(255,147,166,.35);background:rgba(255,147,166,.06)}
-.card[role=note]{border-left:2px solid rgba(163,173,255,.6);background:rgba(163,173,255,.025);color:var(--muted);font-size:11.5px;line-height:1.6;padding:9px 12px}
+.card.warning{border-color:var(--danger-border);background:var(--bad-soft)}
+.card[role=note]{border-left:2px solid var(--accent);background:var(--accent-soft);color:var(--muted);font-size:11.5px;line-height:1.6;padding:9px 12px}
 .card[role=note] code{color:var(--text)}
 .token-note{margin:0 0 20px;border:1px solid var(--border);border-left:2px solid rgba(163,173,255,.45);border-radius:8px;background:rgba(163,173,255,.018);color:var(--faint);font-size:11px;line-height:1.55}
 .token-note summary{padding:7px 12px;color:var(--faint);font-size:11px;list-style-position:inside}
@@ -818,6 +833,12 @@ h3{font-size:15px;line-height:1.4;letter-spacing:-.012em;font-weight:600;margin:
 .action-card:hover .action-go{color:var(--accent);transform:translateX(2px)}
 .health{font-family:inherit;color:var(--ok);font-weight:600;white-space:nowrap}
 .health::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:1px}
+.health-summary{display:flex;align-items:baseline;flex-wrap:wrap;gap:10px}
+.health-summary .health-label{font-size:17px;font-weight:600;letter-spacing:-.015em}
+.health-reasons{margin:10px 0 0;padding-left:18px;color:var(--muted);font-size:12.5px;line-height:1.6}
+.health-row .panel-head h2{font-size:12.5px;text-transform:none;letter-spacing:0;color:var(--text);margin:0;overflow-wrap:anywhere}
+.health-row p.muted{margin:6px 0 0;font-size:11.5px;line-height:1.55;overflow-wrap:anywhere}
+.health-empty{color:var(--faint);border:1px dashed var(--border);border-radius:10px;padding:14px;font-size:12px;text-align:center}
 .badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;line-height:1.55;letter-spacing:.02em;color:var(--muted);background:var(--panel-3);vertical-align:middle;white-space:nowrap}
 .badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.9}
 .badge.tag{color:var(--muted);background:var(--panel-2);border-color:var(--border)}
@@ -861,7 +882,7 @@ ul.notes li{position:relative;padding-left:16px;font-size:12.5px;line-height:1.6
 ul.notes li:before{content:"";position:absolute;left:2px;top:.62em;width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:.5}
 li.row{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;margin:0;transition:border-color .15s,background .15s}
 li.row:hover{border-color:var(--border-strong);background:var(--panel-2)}
-li.row.sel{border-color:rgba(163,173,255,.55);box-shadow:0 0 0 1px var(--accent-soft),0 18px 40px -30px rgba(0,0,0,.9)}
+li.row.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-soft),var(--row-shadow)}
 li.row>p{margin:0 0 6px}
 li.row>p:last-child{margin-bottom:0}
 li.row>h3{margin-top:2px}
@@ -879,8 +900,8 @@ button{font:inherit;font-size:13px;font-weight:600;border:1px solid var(--border
 button:hover{background:var(--panel-2);border-color:var(--faint)}
 button[value=approve]{background:linear-gradient(180deg,#aeb7ff,#8f99ff);border-color:#8f99ff;color:#0a0b10}
 button[value=approve]:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-color:#a3adff}
-button[value=reject]{background:transparent;border-color:rgba(255,147,166,.32);color:var(--bad)}
-button[value=reject]:hover{background:rgba(255,147,166,.07);border-color:rgba(255,147,166,.6)}
+button[value=reject]{background:transparent;border-color:var(--danger-border);color:var(--bad)}
+button[value=reject]:hover{background:var(--bad-soft);border-color:var(--bad-line)}
 .card-meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:0 0 8px;font-size:12px}
 .card-meta time{color:var(--faint);font-variant-numeric:tabular-nums}
 .step-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px}
@@ -903,7 +924,7 @@ progress.bar::-moz-progress-bar{background:var(--accent);border-radius:999px}
 .card ul.plain li:first-child{border-top:0;padding-top:0}
 .card ul.plain li:last-child{padding-bottom:0}
 .card[data-proactivity-report]>p{margin:0 0 8px}
-.error{max-width:760px;padding:24px;background:var(--panel);border:1px solid rgba(255,147,166,.3);border-radius:var(--radius)}
+.error{max-width:760px;padding:24px;background:var(--panel);border:1px solid var(--danger-border);border-radius:var(--radius)}
 .error h1{font-size:22px;color:var(--bad)}
 .error .detail{font-size:15px;color:var(--text)}
 .error .next{color:var(--muted)}
@@ -934,18 +955,46 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
 .hero-meta{margin:0;color:var(--muted);font-size:12.5px;line-height:1.55}
 .hero-side{position:relative;z-index:1;display:flex;flex-direction:column;gap:11px;min-width:0}
 .hero-side>.eyebrow{margin:0}
-.focus-card{display:flex;flex-direction:column;gap:5px;padding:14px 15px;border:1px solid rgba(163,173,255,.38);border-radius:12px;background:linear-gradient(160deg,rgba(163,173,255,.15),rgba(163,173,255,.04));color:var(--text);text-decoration:none;transition:border-color .15s,background .15s,transform .15s}
-.focus-card:hover{border-color:rgba(163,173,255,.6);background:linear-gradient(160deg,rgba(163,173,255,.2),rgba(163,173,255,.06));color:var(--text);transform:translateY(-1px)}
+.focus-card{display:flex;flex-direction:column;gap:5px;padding:14px 15px;border:1px solid var(--border-strong);border-radius:12px;background:var(--panel-2);color:var(--text);text-decoration:none;transition:border-color .15s,background .15s,transform .15s}
+.focus-card:hover{border-color:var(--accent);background:var(--panel-3);color:var(--text);transform:translateY(-1px)}
 .focus-kicker{font-size:9px;text-transform:uppercase;letter-spacing:.12em;color:var(--accent);font-weight:700}
 .focus-label{font-size:14px;line-height:1.4;font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere}
 .focus-go{display:flex;align-items:center;gap:5px;margin-top:2px;font-size:11.5px;color:var(--muted)}
 .focus-empty{padding:12px 0}
-.brief-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:auto}
-.brief-stat{display:flex;flex-direction:column;gap:2px;padding:9px 10px;border:1px solid var(--border);border-radius:9px;background:rgba(10,11,13,.32);color:var(--text);text-decoration:none;transition:border-color .15s,background .15s}
-.brief-stat:hover{border-color:var(--border-strong);background:rgba(10,11,13,.55);color:var(--text)}
-.brief-stat strong{font-size:18px;line-height:1;letter-spacing:-.03em}
-.brief-stat span{font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:600;line-height:1.3}
 .hero-clear .hero-time{font-size:30px}
+/* v3 Today command center: one hero, four counts, no stranded column. */
+.hero.hero-v3{grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:26px 32px;padding:26px 28px 0}
+.hero-v3 .hero-main{display:flex;flex-direction:column}
+.hero-v3 .hero-time span{padding:3px 8px;border:1px solid rgba(163,173,255,.32);border-radius:999px;background:rgba(163,173,255,.10);font-size:10.5px;letter-spacing:.03em}
+.hero-v3 .hero-meta{margin-top:2px}
+.hero-v3 .hero-side>.eyebrow{margin-bottom:2px}
+.hero-v3 .focus-card{flex:1;min-height:112px;justify-content:center}
+.hero-v3 .hero-foot{position:relative;z-index:1;grid-column:1/-1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:22px -28px 0;border-top:1px solid var(--border)}
+.hero-v3 .hero-stat{display:flex;align-items:baseline;gap:9px;padding:13px 16px 15px;border-left:1px solid var(--border);color:var(--text);text-decoration:none;transition:background .15s}
+.hero-v3 .hero-stat:first-child{border-left:0;padding-left:22px}
+.hero-v3 .hero-stat:last-child{padding-right:22px}
+.hero-v3 .hero-stat:hover{background:rgba(255,255,255,.03);color:var(--text)}
+.hero-v3 .hero-stat strong{font-size:22px;line-height:1;letter-spacing:-.04em}
+.hero-v3 .hero-stat span{font-size:9.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
+.mini-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:0 0 4px}
+.mini-stat{display:flex;flex-direction:column;gap:1px;padding:8px 9px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,.018)}
+.mini-stat strong{font-size:17px;line-height:1;letter-spacing:-.03em}
+.mini-stat span{font-size:8.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:600;line-height:1.25}
+.empty code{color:var(--muted)}
+.empty a{color:var(--accent);text-decoration:none}
+.empty a:hover{text-decoration:underline}
+@media (max-width:900px){
+ .hero.hero-v3{grid-template-columns:minmax(0,1fr);gap:20px;padding:22px 22px 0}
+ .hero-v3 .hero-foot{grid-template-columns:repeat(2,minmax(0,1fr));margin:18px -22px 0}
+ .hero-v3 .hero-stat{border-left:0;border-top:1px solid var(--border);padding:11px 14px}
+ .hero-v3 .hero-stat:nth-child(-n+2){border-top:0}
+ .hero-v3 .hero-stat:nth-child(odd){padding-left:22px}
+}
+@media (max-width:700px){
+ .hero.hero-v3 .hero-foot{grid-template-columns:minmax(0,1fr)}
+ .hero-v3 .hero-stat,.hero-v3 .hero-stat:nth-child(odd){padding-left:22px}
+ .hero-v3 .hero-stat:nth-child(2){border-top:1px solid var(--border)}
+}
 .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 14px}
 .panel-head h2{margin:0}
 .panel-head .muted{font-size:11px;color:var(--faint);white-space:nowrap}
@@ -980,7 +1029,7 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
 .agent-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px;align-items:start;padding:9px 0;border-top:1px solid var(--border)}
 .agent-row:first-child{border-top:0;padding-top:0}
 .agent-main{display:flex;flex-direction:column;gap:1px;min-width:0}
-.agent-title{display:inline-flex;align-items:center;min-height:24px;padding:1px 0;color:var(--text);font-size:12.5px;font-weight:500;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-title{display:block;align-items:center;min-height:24px;padding:1px 0;color:var(--text);font-size:12.5px;font-weight:500;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .agent-title:hover{color:var(--accent)}
 .agent-time{font-size:10.5px;color:var(--faint);white-space:nowrap}
 .memory-row{display:flex;flex-direction:column;gap:1px;padding:9px 0;border-top:1px solid var(--border)}
@@ -997,12 +1046,12 @@ progress.budget::-moz-progress-bar{background:var(--accent);border-radius:999px}
 .conn-row{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--border);font-size:12px}
 .conn-row:first-child{border-top:0;padding-top:0}
 .dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--faint)}
-.dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(95,224,160,.1)}
+.dot.ok{background:var(--ok);box-shadow:0 0 0 3px var(--ok-ring)}
 .dot.bad{background:var(--bad)}
 .conn-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .conn-meta{margin-left:auto;font-size:10.5px;color:var(--faint);white-space:nowrap}
 .conn-note{margin:10px 0 0;font-size:10.5px;color:var(--faint)}
-.setup{margin-bottom:20px;background:linear-gradient(180deg,rgba(163,173,255,.05),transparent 80%),var(--panel)}
+.setup{margin-bottom:20px;background:var(--panel)}
 .setup-list{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
 .setup-list li{display:flex;gap:10px;align-items:flex-start}
 .setup-step{display:grid;place-items:center;flex:none;width:20px;height:20px;border-radius:50%;border:1px solid var(--border-strong);font-size:10px;color:var(--faint)}
@@ -1028,7 +1077,7 @@ button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-c
 .task-check::after{content:"";position:absolute;left:8px;top:5px;width:5px;height:9px;border:1.5px solid transparent;border-top:0;border-left:0;transform:rotate(42deg)}
 .task-check:hover{border-color:var(--accent);background:var(--accent-soft)}
 .task-row.is-done .task-check{background:var(--ok);border-color:var(--ok)}
-.task-row.is-done .task-check::after{border-color:#0a0b10}
+.task-row.is-done .task-check::after{border-color:var(--on-accent)}
 .task-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
 .task-title{font-size:13.5px;line-height:1.45;overflow-wrap:anywhere}
 .task-row.is-done .task-title{text-decoration:line-through;color:var(--faint)}
@@ -1063,6 +1112,13 @@ button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-c
 .memory-line{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px}
 .memory-predicate{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
 .memory-value{font-size:13.5px;line-height:1.45;font-weight:500;overflow-wrap:anywhere}
+.memory-line{color:inherit;text-decoration:none}
+.memory-line:hover .memory-value{color:var(--accent)}
+.fact-detail .fact-value{font-size:19px;line-height:1.5;letter-spacing:-.015em;margin:0 0 14px;overflow-wrap:anywhere}
+.fact-detail .memory-actions{margin-top:4px}
+.evidence-snippet{margin:6px 0 8px;font-size:12.5px;line-height:1.6;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}
+.evidence-row[data-taint=untrusted]{border-left:2px solid rgba(242,192,99,.55);padding-left:12px}
+.path-row .run-sub code{overflow-wrap:anywhere}
 .memory-meta{margin:4px 0 7px;font-size:10.5px;line-height:1.5;color:var(--faint)}
 .memory-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px}
 .memory-actions form.inline{margin:0}
@@ -1086,11 +1142,11 @@ button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-c
 .danger-more{margin-left:auto}
 .danger-more summary{font-size:11.5px;color:var(--faint)}
 .danger-more form.inline{margin:6px 0 0}
-.danger-more button{color:var(--bad);border-color:rgba(255,147,166,.35)}
-.conn-notice{margin:0 0 16px;padding:10px 13px;border:1px solid rgba(95,224,160,.35);border-radius:10px;background:rgba(95,224,160,.08);font-size:12.5px;line-height:1.55;color:var(--text)}
+.danger-more button{color:var(--bad);border-color:var(--danger-border)}
+.conn-notice{margin:0 0 16px;padding:10px 13px;border:1px solid var(--ok-line);border-radius:10px;background:var(--ok-soft);font-size:12.5px;line-height:1.55;color:var(--text)}
 .conn-notice strong{font-weight:600}
 button.mini{min-height:30px;padding:4px 9px;font-size:11.5px;font-weight:600}
-button.mini.is-done{color:var(--ok);border-color:rgba(95,224,160,.4)}
+button.mini.is-done{color:var(--ok);border-color:var(--ok-line)}
 .authorize-hint{margin:6px 0 0;font-size:11.5px;line-height:1.5;color:var(--faint)}
 .connector-grid{list-style:none;margin:0 0 18px;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .connector-card{display:flex;flex-direction:column;gap:8px;min-width:0;padding:17px 18px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
@@ -1138,6 +1194,220 @@ button.mini.is-done{color:var(--ok);border-color:rgba(95,224,160,.4)}
 .inline-field{display:inline-flex;flex-direction:column;gap:3px;font-size:9.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
 .inline-field input{padding:5px 8px;font-size:12px;text-transform:none;letter-spacing:normal;font-weight:400}
 .review-reason{margin:6px 0 0;font-size:12px;line-height:1.5;color:var(--bad);overflow-wrap:anywhere}
+/* ============================================================
+   v4 "atelier": warm paper by day, warm ink by night.
+   Light is the base; [data-theme="dark"] swaps the token set.
+   ============================================================ */
+html{color-scheme:light;scrollbar-color:var(--scroll-thumb) transparent}
+html[data-theme=dark]{color-scheme:dark;scrollbar-color:var(--scroll-thumb) transparent}
+body{font:13.5px/1.6 ui-sans-serif,-apple-system,"SF Pro Text","Segoe UI",Roboto,sans-serif;letter-spacing:.004em;
+  background:radial-gradient(900px 520px at 82% -12%,var(--glow-warm),transparent 62%),radial-gradient(760px 420px at -6% 104%,var(--glow-cool),transparent 64%),var(--bg);color:var(--text);transition:background-color .2s,color .2s}
+::selection{background:var(--selection);color:var(--text)}
+a{color:var(--accent);text-underline-offset:3px}
+a:hover{color:var(--accent-strong)}
+header.top{width:248px;padding:24px 16px 18px;gap:18px;background:linear-gradient(180deg,var(--rail-sheen),transparent 200px),var(--rail-bg);border-right:1px solid var(--border)}
+.brand{gap:11px;padding:0 10px 4px;font-family:var(--serif);font-size:19px;font-weight:600;letter-spacing:-.01em}
+.brand-mark{width:32px;height:32px;border-radius:50%;background:var(--brand-bg);border:0;color:var(--brand-fg);box-shadow:var(--brand-shadow)}
+.brand-mark svg{width:17px;height:17px}
+header.top nav{gap:2px}
+.nav-label{padding:16px 12px 7px;font-family:var(--mono);font-size:8.5px;letter-spacing:.19em;color:var(--faint)}
+header.top nav a{min-height:34px;padding:7px 11px;border-radius:10px;font-size:12.5px;color:var(--muted);gap:10px}
+header.top nav a:hover{background:var(--hover);color:var(--text)}
+header.top nav a[aria-current=page]{background:var(--nav-active);color:var(--text);box-shadow:var(--nav-shadow),inset 0 0 0 1px var(--nav-line)}
+header.top nav a[aria-current=page]::after{content:"";margin-left:auto;width:5px;height:5px;border-radius:50%;background:var(--accent)}
+header.top nav a .nav-icon{color:var(--faint);opacity:1}
+header.top nav a:hover .nav-icon,header.top nav a[aria-current=page] .nav-icon{color:var(--accent)}
+.rail-foot{margin-top:0;padding:14px 10px 2px;font-size:10px;color:var(--faint);border-top:1px solid var(--border)}
+.rail-foot .pulse{width:6px;height:6px;background:var(--ok);box-shadow:0 0 0 3px var(--ok-ring)}
+main{max-width:1140px;padding:52px 56px 96px}
+h1{font-family:var(--serif);font-size:42px;line-height:1.05;letter-spacing:-.025em;font-weight:600;margin:0 0 10px}
+h2{font-family:var(--mono);font-size:9.5px;letter-spacing:.13em;color:var(--faint);font-weight:600;text-transform:uppercase}
+.panel-head h2,.provider-head h2{white-space:nowrap}
+h3{font-family:var(--serif);font-size:17px;letter-spacing:-.01em;font-weight:600}
+.eyebrow{font-family:var(--mono);font-size:9px;letter-spacing:.18em;color:var(--faint)}
+.page-head{margin-bottom:34px;gap:28px;align-items:flex-start}
+.page-head h1{margin-bottom:8px}
+.page-head p{margin:0;max-width:74ch;color:var(--muted)}
+.head-meta{padding-top:14px;gap:16px}
+.head-link{font-family:var(--mono);font-size:10.5px;letter-spacing:.04em;color:var(--muted)}
+.head-link:hover{color:var(--accent)}
+.health-line{margin-top:6px;font-family:var(--mono);font-size:9.5px;letter-spacing:.04em;color:var(--faint)}
+.health-line .health{color:var(--ok)}
+.today-head p.muted{max-width:76ch}
+
+/* Surfaces: paper cards, one hairline, a soft lift. */
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:22px 24px;box-shadow:var(--shadow)}
+.panel h2{margin:0 0 16px}
+.panel-head{margin:0 0 16px}
+.panel-head .muted{font-family:var(--mono);font-size:9px;letter-spacing:.06em;color:var(--faint)}
+.panel-link{font-family:var(--mono);font-size:9.5px;letter-spacing:.04em;color:var(--muted)}
+.cols{gap:22px;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}
+.col{gap:22px}
+
+/* Hero: an editorial opening, not a dashboard tile. */
+.hero,.hero.hero-v3{grid-template-columns:minmax(0,1.55fr) minmax(280px,1fr);gap:24px 44px;padding:0 0 0;margin:0 0 30px;background:transparent;border:0;border-top:1px solid var(--border-strong);border-radius:0;box-shadow:none;overflow:visible}
+.hero::before{display:none}
+.hero::after{display:none}
+.hero .hero-main,.hero.hero-v3 .hero-main{padding-top:28px}
+.hero .hero-side,.hero.hero-v3 .hero-side{padding-top:28px}
+.hero .hero-time,.hero.hero-v3 .hero-time{font-family:var(--serif);font-size:58px;line-height:.92;letter-spacing:-.035em;font-weight:600;margin:0 0 12px;gap:16px}
+.hero .hero-time span,.hero.hero-v3 .hero-time span{font-family:var(--mono);font-size:10px;letter-spacing:.04em;padding:4px 10px;border:1px solid var(--border-strong);border-radius:999px;background:var(--panel-2);color:var(--accent);box-shadow:none}
+.hero .hero-title,.hero.hero-v3 .hero-title{font-family:var(--serif);font-size:27px;line-height:1.2;letter-spacing:-.02em;font-weight:600;margin:0 0 7px}
+.hero .hero-meta,.hero.hero-v3 .hero-meta{font-size:12.5px;color:var(--muted)}
+.hero .hero-side>.eyebrow,.hero.hero-v3 .hero-side>.eyebrow{margin:0 0 12px}
+.hero .focus-card,.hero.hero-v3 .focus-card{min-height:0;padding:18px 20px;border:1px solid var(--border);border-radius:16px;background:linear-gradient(165deg,var(--focus-1),var(--focus-2));box-shadow:var(--focus-shadow);gap:7px}
+.hero .focus-card:hover,.hero.hero-v3 .focus-card:hover{border-color:var(--accent-border);background:linear-gradient(165deg,var(--focus-1),var(--focus-hover));box-shadow:var(--focus-shadow-hover);transform:translateY(-1px)}
+.focus-kicker{font-family:var(--mono);font-size:8.5px;letter-spacing:.14em;color:var(--accent)}
+.focus-label{font-family:var(--serif);font-size:19px;line-height:1.25;font-weight:600}
+.focus-go{font-family:var(--mono);font-size:9.5px;letter-spacing:.03em;color:var(--muted)}
+.hero .hero-foot,.hero.hero-v3 .hero-foot{grid-column:1/-1;margin:30px 0 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:0}
+.hero .hero-stat,.hero.hero-v3 .hero-stat{border-left:1px solid var(--border);padding:16px 20px 18px;gap:12px}
+.hero .hero-stat:first-child,.hero.hero-v3 .hero-stat:first-child{border-left:0;padding-left:0}
+.hero .hero-stat:last-child,.hero.hero-v3 .hero-stat:last-child{padding-right:0}
+.hero .hero-stat:hover,.hero.hero-v3 .hero-stat:hover{background:var(--hover-soft);color:var(--text)}
+.hero .hero-stat strong,.hero.hero-v3 .hero-stat strong{font-family:var(--serif);font-size:30px;line-height:1;letter-spacing:-.03em;font-weight:600}
+.hero .hero-stat span,.hero.hero-v3 .hero-stat span{font-family:var(--mono);font-size:8.5px;letter-spacing:.12em;color:var(--faint)}
+.brief-stats{gap:10px}
+.brief-stat{border:1px solid var(--border);border-radius:12px;background:var(--panel-2);color:var(--text)}
+.brief-stat:hover{border-color:var(--border-strong);background:var(--surface-hover);color:var(--text)}
+.brief-stat strong{font-family:var(--serif);font-size:22px;font-weight:600}
+.brief-stat span{font-family:var(--mono);font-size:8.5px;letter-spacing:.1em;color:var(--faint)}
+.hero-clear .hero-time,.hero.hero-v3.hero-clear .hero-time{font-size:30px}
+@media (max-width:560px){.hero .hero-time,.hero.hero-v3 .hero-time{font-size:30px}}
+
+/* Agenda: a drawn timeline. */
+.agenda-row{grid-template-columns:62px 18px minmax(0,1fr);padding:15px 0}
+.agenda-time{font-family:var(--mono);font-size:10.5px;letter-spacing:.02em;color:var(--faint)}
+.agenda-rail::before{background:var(--border-strong)}
+.agenda-dot{width:7px;height:7px;background:var(--agenda-dot);box-shadow:0 0 0 3px var(--panel)}
+.agenda-row.is-next .agenda-dot{background:var(--accent);box-shadow:0 0 0 4px var(--accent-ring)}
+.agenda-row.is-next .agenda-time{color:var(--accent)}
+.agenda-title{font-size:13.5px;font-weight:600}
+.agenda-row.is-next .agenda-title{font-family:var(--serif);font-size:17px;font-weight:600;letter-spacing:-.01em}
+.agenda-meta{font-family:var(--mono);font-size:9.5px;letter-spacing:.02em;color:var(--faint)}
+
+/* Controls, badges, inputs. */
+button{min-height:34px;padding:7px 14px;border-radius:999px;background:transparent;border:1px solid var(--border-strong);font-size:12px;font-weight:600;font-family:inherit;color:var(--text);box-shadow:none}
+button:hover{background:var(--hover);border-color:var(--hover-strong)}
+button.primary,button[value=approve]{background:var(--accent);border-color:var(--accent);color:var(--on-accent);box-shadow:0 12px 24px -16px var(--accent-glow)}
+button.primary:hover,button[value=approve]:hover{background:var(--accent-strong);border-color:var(--accent-strong)}
+button[value=reject]{background:transparent;border-color:var(--danger-border);color:var(--bad)}
+button.mini{min-height:26px;padding:3px 10px;font-size:10.5px}
+select,input[type=text],input[type=number],input[type=search]{padding:9px 12px;border-radius:10px;border:1px solid var(--border-strong);background:var(--input-bg);color:var(--text);font-size:13px}
+select:focus,input:focus,textarea:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-color:var(--accent)}
+.badge{font-family:var(--mono);font-size:9px;letter-spacing:.03em;padding:3px 8px;border-radius:999px;background:var(--panel-2);border:1px solid var(--border);color:var(--muted)}
+.badge.ok{background:var(--ok-soft);border-color:var(--ok-line);color:var(--ok)}
+.badge.warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn)}
+.badge.bad{background:var(--bad-soft);border-color:var(--bad-line);color:var(--bad)}
+.badge.tag{background:var(--panel-2);color:var(--muted)}
+code{font-family:var(--mono);font-size:11px;color:var(--code-text);background:var(--code-bg);padding:1px 5px;border-radius:5px}
+pre.diff{background:var(--diff-bg);border:1px solid var(--border);border-radius:12px;font-size:11px;line-height:1.7;color:var(--diff-text)}
+kbd{font-family:var(--mono);font-size:10px;border-radius:5px;background:var(--panel-2);border:1px solid var(--border);color:var(--muted)}
+.token-note{margin:0 0 20px;border:0;border-radius:0;background:transparent;font-size:10px;color:var(--faint)}
+.token-note summary{font-family:var(--mono);font-size:9px;letter-spacing:.03em;padding:0 0 6px;color:var(--faint)}
+.token-note p{padding:0 0 6px;font-size:10px;color:var(--faint)}
+
+/* Queues, rows, tasks. */
+.queue{gap:9px}
+.queue-item{padding:14px 16px;border-radius:14px;border:1px solid var(--border);background:linear-gradient(180deg,var(--surface-bright),var(--panel-2));box-shadow:var(--row-shadow)}
+.queue-item:hover{border-color:var(--border-strong);background:var(--surface-hover);transform:translateY(-1px)}
+.queue-title{font-size:13px}
+.queue-meta{font-family:var(--mono);font-size:9.5px;letter-spacing:.02em;color:var(--faint)}
+.queue-cta{font-family:var(--mono);font-size:9.5px}
+.task-row{padding:12px 0}
+.task-title{font-size:13.5px}
+.task-meta{font-family:var(--mono);font-size:9px;letter-spacing:.02em;color:var(--faint)}
+.task-check{width:24px;height:24px;border-color:var(--check-line);background:var(--input-bg)}
+.task-check:hover{border-color:var(--accent);background:var(--accent-soft)}
+.agent-row{padding:11px 0}
+.agent-title{font-size:12.5px}
+.agent-time{font-family:var(--mono);font-size:9px;color:var(--faint)}
+.memory-subject{font-family:var(--serif);font-size:14px;font-weight:600}
+.memory-fact{font-size:11px;color:var(--muted)}
+.memory-predicate{font-family:var(--mono);font-size:8.5px;letter-spacing:.1em;color:var(--faint)}
+.mini-stat{background:var(--panel-2);border:1px solid var(--border);border-radius:12px;padding:10px 11px}
+.mini-stat strong{font-family:var(--serif);font-size:22px;font-weight:600}
+.mini-stat span{font-family:var(--mono);font-size:7.5px;letter-spacing:.1em;color:var(--faint)}
+.budget-note{font-family:var(--mono);font-size:8.5px;letter-spacing:.03em;color:var(--faint)}
+progress.budget,progress.bar{border:0;background:var(--track)}
+progress.budget::-webkit-progress-bar{background:var(--track)}
+progress.budget::-webkit-progress-value{background:var(--accent)}
+
+/* Connectors: brand tile + paper card. */
+.connector-grid{gap:16px}
+.connector-grid:has(> .connector-card:only-child){grid-template-columns:minmax(0,1fr)}
+.connector-card{padding:20px 21px;border-radius:16px;background:var(--panel);border:1px solid var(--border);box-shadow:var(--shadow)}
+.connector-card:hover{border-color:var(--border-strong)}
+.connector-head h3{font-family:var(--serif);font-size:17px;font-weight:600}
+.provider-mark{width:38px;height:38px;border-radius:12px;background:var(--panel-2);border:1px solid var(--border)}
+.provider-mark.is-compact{width:20px;height:20px;border-radius:6px;border:0;background:transparent}
+.connector-facts dt{font-family:var(--mono);font-size:8px;letter-spacing:.08em;color:var(--faint)}
+.connector-facts dd{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+.connector-sub{font-family:var(--mono);font-size:9px;letter-spacing:.02em;color:var(--faint)}
+.conn-error{font-size:10.5px;color:var(--bad)}
+.connector-desc{font-size:12px;color:var(--muted);line-height:1.6}
+
+/* Lists and misc. */
+li.row{padding:18px 20px;border-radius:16px;background:var(--panel);border:1px solid var(--border);box-shadow:var(--shadow)}
+li.row:hover{background:var(--surface-hover);border-color:var(--border-strong)}
+li.muted{border-radius:14px;padding:22px 20px;background:var(--muted-bg);border:1px dashed var(--border-strong);color:var(--faint)}
+.empty{padding:9px 0;font-size:11.5px;color:var(--faint)}
+dialog{border-radius:18px;border:1px solid var(--border-strong);background:var(--panel);box-shadow:var(--dialog-shadow)}
+.chips a.chip{min-height:32px;padding:5px 12px;border-radius:999px;background:var(--panel-2);border:1px solid var(--border);font-size:11px;color:var(--muted)}
+.chips a.chip.is-active{border-color:var(--accent-border);background:var(--accent-soft);color:var(--accent)}
+table.variants th{font-family:var(--mono);font-size:8.5px;letter-spacing:.08em;color:var(--faint)}
+
+/* Theme switch: three explicit states, not a color-only hint. */
+.theme-switch{display:none;gap:2px;margin-top:auto;padding:12px 8px 0}
+html.js .theme-switch{display:flex}
+.theme-opt{display:grid;place-items:center;width:30px;height:26px;min-height:0;padding:0;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--faint);box-shadow:none}
+.theme-opt:hover{background:var(--hover);border-color:var(--border)}
+.theme-opt[aria-pressed=true]{background:var(--nav-active);border-color:var(--border);color:var(--text);box-shadow:inset 0 0 0 1px var(--nav-line)}
+.theme-opt svg{width:13px;height:13px}
+@media (max-width:900px){
+  body header.top{width:auto;min-width:0;background:var(--rail-bg)}
+  body header.top nav{order:2;min-width:0}
+  html.js .theme-switch{display:flex;order:1;margin:0 0 0 auto;padding:0}
+}
+
+/* Mid-width: stack the two columns before they get too narrow to read. */
+@media (max-width:1120px){
+  .cols{grid-template-columns:minmax(0,1fr)}
+  .today-head{flex-direction:column;align-items:flex-start;gap:14px}
+  .today-head .head-meta{padding-top:0;flex-wrap:wrap}
+  .hero,.hero.hero-v3{grid-template-columns:minmax(0,1fr);gap:22px}
+  .hero .hero-side,.hero.hero-v3 .hero-side{padding-top:0}
+}
+
+/* Night: warm ink, parchment text, amber accent. Tokens only. */
+html[data-theme=dark]{
+  --bg:#14100b;--bg-deep:#0e0b07;--panel:#1d1812;--panel-2:#241e16;--panel-3:#191410;
+  --line:#746756;--border:rgba(244,233,214,.10);--border-strong:rgba(244,233,214,.20);
+  --text:#f4ead8;--muted:#bcae97;--faint:#9c8d77;
+  --accent:#e59a5a;--accent-strong:#f2b27a;--accent-soft:rgba(229,154,90,.14);
+  --ok:#7fc29a;--warn:#e0b063;--bad:#e88585;
+  --shadow:inset 0 1px 0 rgba(255,255,255,.035),0 30px 70px -50px #000;
+  --rail-bg:#17130e;--rail-sheen:rgba(255,255,255,.02);--scroll-thumb:#4a3f32;
+  --surface-bright:#221c15;--surface-hover:#241e16;
+  --hover:rgba(244,233,214,.045);--hover-soft:rgba(244,233,214,.025);--hover-strong:rgba(244,233,214,.24);
+  --nav-active:rgba(244,233,214,.07);--nav-line:rgba(244,233,214,.10);--nav-shadow:0 1px 2px rgba(0,0,0,.35);
+  --input-bg:#191410;--check-line:#4a3f32;--agenda-dot:#5a4c3b;--track:#2a231a;
+  --code-text:#e9d6b8;--code-bg:rgba(244,233,214,.07);
+  --diff-bg:#191410;--diff-text:#e6d4b6;
+  --muted-bg:rgba(244,233,214,.025);
+  --brand-bg:#f4ead8;--brand-fg:#14100b;--brand-shadow:0 8px 18px -12px #000;
+  --glow-warm:rgba(229,154,90,.10);--glow-cool:rgba(127,194,154,.05);
+  --selection:rgba(229,154,90,.20);
+  --focus-1:#241e16;--focus-2:#1d1812;--focus-hover:#211b14;
+  --focus-shadow:0 18px 40px -32px #000;--focus-shadow-hover:0 22px 44px -30px #000;
+  --row-shadow:0 10px 24px -24px #000;
+  --dialog-shadow:0 40px 100px -40px #000;
+  --on-accent:#14100b;--accent-glow:rgba(0,0,0,.55);--accent-ring:rgba(229,154,90,.34);--accent-border:rgba(229,154,90,.42);
+  --danger-border:rgba(232,133,133,.34);
+  --ok-soft:rgba(127,194,154,.10);--ok-line:rgba(127,194,154,.28);--ok-ring:rgba(127,194,154,.14);
+  --warn-soft:rgba(224,176,99,.10);--warn-line:rgba(224,176,99,.28);
+  --bad-soft:rgba(232,133,133,.10);--bad-line:rgba(232,133,133,.28);
+}
 @media (max-width:900px){
  body{display:block}
  header.top{position:sticky;top:0;z-index:20;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 14px;border-right:0;border-bottom:1px solid var(--border);overflow:visible;background:rgba(14,15,18,.92);backdrop-filter:blur(12px)}
@@ -1193,6 +1463,79 @@ button.mini.is-done{color:var(--ok);border-color:rgba(95,224,160,.4)}
 }
 @media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
 """
+
+
+_THEME_JS = """
+(function () {
+  var key = "daythread-theme";
+  var root = document.documentElement;
+  var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  function resolve(mode) {
+    return mode === "dark" || (mode === "auto" && media && media.matches) ? "dark" : "light";
+  }
+  function sync(mode) {
+    root.setAttribute("data-theme", resolve(mode));
+    root.setAttribute("data-theme-mode", mode);
+    var options = document.querySelectorAll("[data-theme-option]");
+    for (var i = 0; i < options.length; i += 1) {
+      options[i].setAttribute(
+        "aria-pressed",
+        options[i].getAttribute("data-theme-option") === mode ? "true" : "false"
+      );
+    }
+  }
+  function apply(mode, persist) {
+    sync(mode);
+    if (persist) {
+      try { localStorage.setItem(key, mode); } catch (err) {}
+    }
+  }
+  var saved = "auto";
+  try { saved = localStorage.getItem(key) || "auto"; } catch (err) {}
+  if (saved !== "light" && saved !== "dark") { saved = "auto"; }
+  apply(saved, false);
+  root.classList.add("js");
+  document.addEventListener("DOMContentLoaded", function () {
+    sync(root.getAttribute("data-theme-mode") || "auto");
+    var options = document.querySelectorAll("[data-theme-option]");
+    for (var i = 0; i < options.length; i += 1) {
+      options[i].addEventListener("click", function () {
+        apply(this.getAttribute("data-theme-option"), true);
+      });
+    }
+    if (media) {
+      var onChange = function () {
+        if (root.getAttribute("data-theme-mode") === "auto") { apply("auto", false); }
+      };
+      if (media.addEventListener) { media.addEventListener("change", onChange); }
+      else if (media.addListener) { media.addListener(onChange); }
+    }
+  });
+})();
+"""
+
+
+_THEME_SWITCH = (
+    '<div class="theme-switch" role="group" aria-label="Theme">'
+    '<button type="button" class="theme-opt" data-theme-option="auto" aria-pressed="true"'
+    ' title="Match system" aria-label="Match system theme">'
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
+    '<circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/>'
+    '<path d="M8 2.4a5.6 5.6 0 0 1 0 11.2z" fill="currentColor"/></svg></button>'
+    '<button type="button" class="theme-opt" data-theme-option="light" aria-pressed="false"'
+    ' title="Light" aria-label="Light theme">'
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
+    '<circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.3"/>'
+    '<path d="M8 1v1.6M8 13.4V15M1 8h1.6M13.4 8H15M3.05 3.05l1.13 1.13'
+    'M11.82 11.82l1.13 1.13M12.95 3.05l-1.13 1.13M4.18 11.82l-1.13 1.13"'
+    ' stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>'
+    '<button type="button" class="theme-opt" data-theme-option="dark" aria-pressed="false"'
+    ' title="Dark" aria-label="Dark theme">'
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
+    '<path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"'
+    ' fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></button>'
+    "</div>"
+)
 
 
 def _script_payload(value: Any) -> str:
@@ -1284,6 +1627,7 @@ _NAV = (
         (
             ("Connections", "/ui/connections"),
             ("Trust", "/ui/trust"),
+            ("System health", "/ui/system"),
         ),
     ),
 )
@@ -1301,6 +1645,7 @@ _NAV_ICONS = {
     "Proactivity": "proactivity",
     "Connections": "connections",
     "Trust": "trust",
+    "System health": "trust",
 }
 
 
@@ -1339,10 +1684,12 @@ def _shell(
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '<meta name="description" content="Daythread: local-first, auditable personal agent.">\n'
         "<title>{title} · Daythread</title>\n"
+        '<script nonce="{nonce}">{theme_js}</script>\n'
         '<style nonce="{nonce}">{css}</style>\n</head>\n<body>\n'
         '<a class="skip" href="#main">Skip to content</a>\n'
         '<header class="top"><a class="brand" href="/ui" aria-label="Daythread home">'
         '<span class="brand-mark">{logo}</span><span>Daythread</span></a><nav>{nav}</nav>'
+        '{theme_switch}'
         '<div class="rail-foot"><span class="pulse" aria-hidden="true"></span>'
         "Local · loopback only</div></header>\n"
         '<main id="main">\n{body}\n</main>\n'
@@ -1357,6 +1704,8 @@ def _shell(
         script=auth_script + _COPY_TRACE_SCRIPT + script,
         logo=_LOGO,
         nav=_nav_links(active),
+        theme_js=_THEME_JS,
+        theme_switch=_THEME_SWITCH,
     )
 
 
@@ -1485,6 +1834,7 @@ def today_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
     view = today_view(conn)
+    locale = i18n.resolve_locale(setting=get_setting(conn, "ui.language"))
     report = view["report"]["counts"]
     agenda = view["agenda"]
     tasks = view["tasks"]
@@ -1500,6 +1850,8 @@ def today_page(
     waiting_parts = []
     if inbox_counts.get("approval"):
         waiting_parts.append(_count(inbox_counts["approval"], "approval"))
+    if inbox_counts.get("human_task"):
+        waiting_parts.append(_count(inbox_counts["human_task"], "human task"))
     if inbox_counts.get("conflict"):
         waiting_parts.append(_count(inbox_counts["conflict"], "conflict"))
     if inbox_counts.get("commitment"):
@@ -1556,24 +1908,28 @@ def today_page(
         hero_class = "hero hero-clear"
 
     hero = (
-        '<section class="{cls}" aria-labelledby="next-up">'
+        '<section class="{cls} hero-v3" aria-labelledby="next-up">'
         '<div class="hero-main"><p class="eyebrow" id="next-up">Next up</p>'
         "{when}{title}{meta}</div>"
-        '<div class="hero-side"><p class="eyebrow">Do this next</p>{focus}'
-        '<div class="brief-stats">'
-        '<a class="brief-stat" href="#queue"><strong>{needs}</strong>'
+        '<div class="hero-side"><p class="eyebrow">Do this next</p>{focus}</div>'
+        '<div class="hero-foot">'
+        '<a class="hero-stat" href="#schedule"><strong>{events}</strong>'
+        "<span>{events_label}</span></a>"
+        '<a class="hero-stat" href="#queue"><strong>{needs}</strong>'
         "<span>{needs_label}</span></a>"
-        '<a class="brief-stat" href="#tasks"><strong>{tasks}</strong>'
+        '<a class="hero-stat" href="#tasks"><strong>{tasks}</strong>'
         "<span>{tasks_label}</span></a>"
-        '<a class="brief-stat" href="/ui/runs"><strong>{runs}</strong>'
+        '<a class="hero-stat" href="/ui/runs"><strong>{runs}</strong>'
         "<span>{runs_label}</span></a>"
-        "</div></div></section>"
+        "</div></section>"
     ).format(
         cls=hero_class,
         when=hero_time,
         title=hero_title,
         meta=hero_meta,
         focus=focus_card,
+        events=len(agenda),
+        events_label="event" if len(agenda) == 1 else "events",
         needs=waiting_total,
         needs_label="needs you" if waiting_total == 1 else "need you",
         tasks=task_counts["open"],
@@ -1633,7 +1989,7 @@ def today_page(
             '<li class="agent-row">'
             '<span class="badge {cls}">{state}</span>'
             '<span class="agent-main">'
-            '<a class="agent-title" href="/ui/runs/{id}">{intent}</a>'
+            '<a class="agent-title" href="/ui/runs/{id}" title="{intent}">{intent}</a>'
             '<span class="agent-time">{when}</span></span></li>'.format(
                 cls=esc(_state_class(state)),
                 state=esc(_state_label(state)),
@@ -1661,7 +2017,8 @@ def today_page(
         memory_rows.append(
             '<li class="memory-row">'
             '<span class="memory-subject">{subject}</span>'
-            '<span class="memory-fact">{predicate} · {value}</span></li>'.format(
+            '<span class="memory-fact"><span class="memory-predicate">'
+            "{predicate}</span> &middot; {value}</span></li>".format(
                 subject=esc(fact.get("subject_id") or "memory"),
                 predicate=esc(fact.get("predicate") or "fact"),
                 value=esc(_compact(fact.get("object"), 72)),
@@ -1713,20 +2070,26 @@ def today_page(
 
     parts = [
         '<header class="page-head today-head"><div>'
-        '<p class="eyebrow">{day} · {clock} local</p>'
-        "<h1>Good {greeting}.</h1>"
+        '<p class="eyebrow">{eyebrow}</p>'
+        "<h1>{greeting}</h1>"
         '<p class="muted">{summary}</p>'
         '<p class="health-line">health: <span class="health">{health}</span></p>'
         "</div><div class=\"head-meta\">"
-        '<span class="badge ok">Morning brief</span>'
-        '<a class="head-link" href="/ui/inbox">Inbox <span aria-hidden="true">→</span></a>'
-        '<a class="head-link" href="/ui/runs">Activity <span aria-hidden="true">→</span></a>'
+        '<span class="badge ok">{brief}</span>'
+        '<a class="head-link" href="/ui/inbox">{inbox} <span aria-hidden="true">→</span></a>'
+        '<a class="head-link" href="/ui/runs">{activity} <span aria-hidden="true">→</span></a>'
         "</div></header>".format(
-            day=esc(_day_label()),
-            clock=esc(_clock_label()),
-            greeting=esc(_greeting().lower()),
+            eyebrow=esc(i18n.translate(
+                "today.eyebrow", locale,
+                day=_day_label(locale=locale),
+                clock=_clock_label(),
+            )),
+            greeting=esc(_greeting(locale=locale)),
             summary=esc(summary),
             health=esc(view["health"]),
+            brief=esc(i18n.translate("today.brief_badge", locale)),
+            inbox=esc(i18n.translate("common.inbox", locale)),
+            activity=esc(i18n.translate("common.activity", locale)),
         ),
         _controls_banner(conn),
         _embed_banner(embed_token),
@@ -1735,14 +2098,17 @@ def today_page(
         '<section class="panel" data-brief aria-labelledby="schedule">'
         '<div class="panel-head"><h2 id="schedule">'
         + _icon("calendar")
-        + "Today</h2>"
+        + esc(i18n.translate("common.today", locale))
+        + "</h2>"
         '<span class="muted">{}</span></div>'
         '<ul class="agenda">{}</ul>'
         "{}"
         "</section>".format(
             _count(len(agenda), "event"),
             "".join(agenda_rows)
-            or '<li class="muted">Nothing scheduled.</li>',
+            or '<li class="muted">{}</li>'.format(
+                esc(i18n.translate("today.nothing_scheduled", locale))
+            ),
             (
                 '<div class="task-block"><div class="panel-head">'
                 '<h2 id="tasks">'
@@ -1771,7 +2137,8 @@ def today_page(
         '<a class="panel-link" href="/ui/facts">All facts</a></div>'
         '<ul class="memory-list">{}</ul></section>'.format(
             "".join(memory_rows)
-            or '<li class="muted">No memory yet.</li>'
+            or '<li class="empty">Nothing learned yet. <code>dt fact add</code> '
+            "teaches one fact the agent can cite.</li>"
         ),
         '</div><div class="col col-side">',
         '<section class="panel" aria-labelledby="agent">'
@@ -1779,14 +2146,17 @@ def today_page(
         '<a class="panel-link" href="/ui/runs">All runs</a></div>'
         '<ul class="agent-list">{}</ul></section>'.format(
             "".join(agent_rows)
-            or '<li class="muted">No activity yet.</li>'
+            or '<li class="empty">No runs yet. Activity appears here with the '
+            "intent and outcome.</li>"
         ),
         '<section class="panel" aria-labelledby="proactivity">'
         '<div class="panel-head"><h2 id="proactivity">Proactivity</h2>'
         '<a class="panel-link" href="/ui/proactivity">Report</a></div>'
-        '<p class="metric-line"><strong>{}</strong> interrupts · '
-        "{} deferred · {} false positives</p>"
-        "{}"
+        '<div class="mini-stats">'
+        '<div class="mini-stat"><strong>{}</strong><span>interrupts</span></div>'
+        '<div class="mini-stat"><strong>{}</strong><span>deferred</span></div>'
+        '<div class="mini-stat"><strong>{}</strong><span>false positives</span></div>'
+        "</div>{}"
         '<p class="muted budget-note">{} of {} interrupt budget used today.</p>'
         "</section>".format(
             report["interrupts"],
@@ -1811,7 +2181,9 @@ def today_page(
         "vault.</p></section>".format(
             len(connected),
             len(connector_items),
-            conn_rows or '<li class="muted">No connectors connected.</li>',
+            conn_rows
+            or '<li class="empty">No connected sources yet. '
+            '<a href="/ui/connections">Connect a calendar or inbox</a>.</li>',
         ),
         "</div></div>",
         '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '
@@ -1820,15 +2192,76 @@ def today_page(
         '<input id="palette-q" type="search" placeholder="Search runs, facts, connectors" '
         'autocomplete="off"><ul id="palette-results"></ul></dialog>',
     ]
+    if embed_token is not None:
+        # #105: the page can only open an authenticated stream when it holds a
+        # token; with embedding off the banner already says why the panel is
+        # absent instead of shipping a client that can only 401.
+        parts.append(
+            '<p class="muted" id="event-stream-status" data-last="none" '
+            'aria-live="polite">Live events: connecting…</p>'
+        )
     return _shell(
         "Today",
         page_nonce,
         "\n".join(parts),
         {"palette": view["palette"]},
-        _TODAY_JS,
+        _TODAY_JS + (_EVENTS_JS if embed_token is not None else ""),
         embed_token=embed_token,
     )
 
+
+_EVENTS_JS = """
+(function () {
+  var status = document.getElementById('event-stream-status');
+  if (!status || !window.DAYTHREAD_TOKEN) { return; }
+  var seen = 0;
+  function set(text) { status.textContent = text; }
+  function connect() {
+    var headers = {
+      Authorization: 'Bearer ' + window.DAYTHREAD_TOKEN,
+      Accept: 'text/event-stream'
+    };
+    if (seen) { headers['Last-Event-ID'] = String(seen); }
+    var path = seen ? '/v1/events?last_event_id=' + seen : '/v1/events';
+    fetch(path, {headers: headers, cache: 'no-store'}).then(function (response) {
+      if (!response.ok || !response.body || !response.body.getReader) {
+        throw new Error('stream ' + response.status);
+      }
+      set('Live events: connected');
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder();
+      var buffer = '';
+      function read() {
+        return reader.read().then(function (chunk) {
+          if (chunk.done) { return; }
+          buffer += decoder.decode(chunk.value, {stream: true});
+          var blocks = buffer.split('\\n\\n');
+          buffer = blocks.pop();
+          blocks.forEach(function (block) {
+            var name = 'message';
+            var id = '';
+            block.split('\\n').forEach(function (line) {
+              if (line.indexOf('event: ') === 0) { name = line.slice(7); }
+              if (line.indexOf('id: ') === 0) { id = line.slice(4); }
+            });
+            if (id) { seen = parseInt(id, 10) || 0; }
+            if (name === 'heartbeat') { return; }
+            status.dataset.last = name;
+            if (name === 'resync') { seen = 0; }
+            set('Live events: ' + name + (id ? ' #' + id : ''));
+          });
+          return read();
+        });
+      }
+      return read();
+    }).catch(function () {
+      set('Live events: reconnecting');
+      window.setTimeout(connect, 3000);
+    });
+  }
+  connect();
+})();
+"""
 
 
 _COPY_TRACE_SCRIPT = """
@@ -1870,6 +2303,8 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
     skipped is a different record from rival values already in `facts`, and
     resolving one does not close the other. A row above `normal` sensitivity
     stays locked and offers no button, because the resolve path would refuse it.
+    A soft-deleted local row offers only ``keep_local``: ``keep_remote`` is
+    refused with ``sync_conflict_tombstoned`` because it would resurrect it.
     """
     try:
         rows = syncops.list_conflicts(conn, include_sensitive=include_sensitive)
@@ -1891,14 +2326,37 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
             sensitivity=esc(str(row["sensitivity"])),
         )
         if not isinstance(row.get("local"), dict):
+            # Three different conditions share the non-dict shape; the
+            # sensitivity text is true for exactly one. A missing row has no
+            # side to keep and the resolver refuses it (`sync_conflict_gone`),
+            # so the page says so instead of offering an opt-in that cannot
+            # change it. An erased row is decided already: the erasure wins.
+            state = str(row.get("local") or "")
+            if state == "locked":
+                message = (
+                    "Sensitive ({sensitivity}); values stay locked. "
+                    '<a href="/ui/conflicts?include_sensitive=1">Review with an '
+                    "explicit opt-in</a> before resolving."
+                ).format(sensitivity=esc(str(row["sensitivity"])))
+            elif state == "missing":
+                message = (
+                    "No local row exists for this conflict, so it cannot be "
+                    "resolved here: there is no side to keep and the resolver "
+                    "refuses a row it cannot apply. This is not a sensitivity "
+                    "lock, so the opt-in would not change it; a later pull that "
+                    "restores the entity brings the row back."
+                )
+            else:
+                message = (
+                    "The entity behind this conflict was erased, so neither "
+                    "side is shown and it cannot be resolved; the erasure wins."
+                )
             cards.append(
                 '<li class="card" data-sync-conflict="{id}">{header}'
-                '<p class="muted">Sensitive ({sensitivity}); values stay locked. '
-                '<a href="/ui/conflicts?include_sensitive=1">Review with an explicit '
-                "opt-in</a> before resolving.</p></li>".format(
+                '<p class="muted">{message}</p></li>'.format(
                     id=esc(str(row["id"])),
                     header=header,
-                    sensitivity=esc(str(row["sensitivity"])),
+                    message=message,
                 )
             )
             continue
@@ -1920,6 +2378,8 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
             if include_sensitive and row["sensitivity"] != "normal"
             else ""
         )
+        deleted = bool(row["local"].get("deleted_at"))
+        modes = ("keep_local",) if deleted else syncops.RESOLVE_MODES
         forms = "".join(
             '<form class="inline" method="post" action="/ui/sync-conflicts/{id}">'
             '<input type="hidden" name="csrf" value="{csrf}">'
@@ -1934,18 +2394,25 @@ def _sync_conflict_section(conn, csrf: str, include_sensitive: bool) -> str:
                 sensitive=sensitive_hidden,
                 label="Keep local" if mode == "keep_local" else "Keep remote",
             )
-            for mode in syncops.RESOLVE_MODES
+            for mode in modes
+        )
+        advisory = (
+            "The local row is deleted. Keep remote would resurrect it and is "
+            "not offered; choose Keep local to record the deletion."
+            if deleted
+            else "Advisory only: nothing changes until you choose; the choice "
+            "closes the row and propagates as a new op."
         )
         cards.append(
             '<li class="card" data-sync-conflict="{id}">{header}'
             '<table class="variants"><thead><tr><th>field</th><th>local</th>'
             "<th>remote</th></tr></thead><tbody>{cells}</tbody></table>"
-            "<p class=\"muted\">Advisory only: nothing changes until you choose; "
-            "the choice closes the row and propagates as a new op.</p>"
+            '<p class="muted">{advisory}</p>'
             "<div>{forms}</div></li>".format(
                 id=esc(str(row["id"])),
                 header=header,
                 cells="".join(cells) or '<tr><td colspan="3">no fields</td></tr>',
+                advisory=advisory,
                 forms=forms,
             )
         )
@@ -2549,8 +3016,9 @@ def _fact_row(fact: Dict[str, Any], csrf: str) -> str:
         meta_text += " · " + ", ".join(flags)
     return (
         '<li class="memory-fact" data-fact="{id}">'
-        '<div class="memory-line"><span class="memory-predicate">{predicate}</span>'
-        '<span class="memory-value">{value}</span></div>'
+        '<a class="memory-line" href="/ui/facts/{id}">'
+        '<span class="memory-predicate">{predicate}</span>'
+        '<span class="memory-value">{value}</span></a>'
         '<p class="memory-meta">{meta}</p>'
         '<div class="memory-actions">{actions}</div></li>'
     ).format(
@@ -2684,6 +3152,254 @@ def facts_page(
     )
 
 
+def _safe_http_url(value: Any) -> str:
+    """Only absolute http(s) links become anchors; everything else is text."""
+    text = str(value or "").strip()
+    lower = text.lower()
+    if lower.startswith("http://") or lower.startswith("https://"):
+        return text
+    return ""
+
+
+def fact_detail_page(
+    conn,
+    csrf: str,
+    page_nonce: str,
+    fact_id: str,
+    embed_token: Optional[str] = None,
+) -> str:
+    """Why one fact is believed: sources, taint, and the path behind it.
+
+    Read-only. ``secret`` and ``health`` facts fail closed here: the web shell
+    has no sensitivity-unlock flow, so their value and every evidence snippet
+    are replaced before rendering. ``dt fact why`` on the local console remains
+    the audited way to inspect a restricted fact.
+    """
+    fact = memory.get_fact(conn, fact_id)
+    explanation = evidence.explain(conn, fact_id)
+    evidence_rows = explanation.get("evidence") or []
+    sensitivity = str(fact.get("sensitivity") or "normal")
+    restricted = sensitivity in ("secret", "health")
+    taints = {str(row.get("taint") or "trusted") for row in evidence_rows}
+    taint = (
+        "untrusted"
+        if "untrusted" in taints
+        else str((fact.get("metadata") or {}).get("taint") or "trusted")
+    )
+    value = (
+        "[restricted: sensitivity={}]".format(sensitivity)
+        if restricted
+        else _compact(fact.get("object"), 400)
+    )
+
+    badges = [
+        '<span class="badge tag">{}</span>'.format(
+            esc(_confidence(fact.get("confidence")))
+        ),
+        '<span class="badge tag">score {:.2f}</span>'.format(
+            float(fact.get("score") or 0.0)
+        ),
+        '<span class="badge {css}">sensitivity {sensitivity}</span>'.format(
+            css="bad"
+            if restricted
+            else ("warn" if sensitivity == "pii" else "tag"),
+            sensitivity=esc(sensitivity),
+        ),
+        '<span class="badge {css}">taint {taint}</span>'.format(
+            css="warn" if taint == "untrusted" else "tag",
+            taint=esc(taint),
+        ),
+        '<span class="badge tag">source {}</span>'.format(
+            esc(fact.get("created_by") or "unknown")
+        ),
+    ]
+    if fact.get("pinned"):
+        badges.append('<span class="badge tag">pinned</span>')
+    if fact.get("decay_exempt"):
+        badges.append('<span class="badge tag">decay exempt</span>')
+    if fact.get("archived_at"):
+        badges.append('<span class="badge warn">archived</span>')
+    if fact.get("superseded_by"):
+        badges.append('<span class="badge warn">superseded</span>')
+    updated = _brief_time(fact.get("updated_at"))
+    if updated and updated != "—":
+        badges.append('<span class="badge tag">updated {}</span>'.format(esc(updated)))
+
+    validity = []
+    if fact.get("valid_from"):
+        validity.append("from {}".format(_brief_time(fact.get("valid_from"))))
+    if fact.get("valid_to"):
+        validity.append("to {}".format(_brief_time(fact.get("valid_to"))))
+    validity_text = " · ".join(part for part in validity if part)
+
+    sources = []
+    for row in evidence_rows:
+        primary = row.get("id") == explanation.get("primary_evidence_id")
+        snippet = str(row.get("snippet") or "")
+        if restricted:
+            snippet = "[redacted: sensitivity={}]".format(sensitivity)
+        snippet_html = (
+            esc(snippet)
+            if snippet
+            else '<span class="faint">no snippet stored</span>'
+        )
+        url = "" if restricted else _safe_http_url(row.get("url"))
+        link = (
+            '<a class="head-link" href="{url}" rel="noreferrer noopener">'
+            "source ↗</a>".format(url=esc(url))
+            if url
+            else ""
+        )
+        digest = str(row.get("content_hash") or "")
+        sources.append(
+            (
+                '<li class="card evidence-row" data-evidence="{id}" '
+                'data-taint="{taint}">'
+                '<div class="panel-head"><h2>{kind} · {source}</h2>'
+                '<span class="muted">{ts}</span></div>'
+                '<p class="evidence-snippet">{snippet}</p>'
+                '<div class="run-sub">'
+                '<span class="badge tag">relation {relation}</span>'
+                '<span class="badge tag">weight {weight:.2f}</span>'
+                '<span class="badge {taint_css}">taint {taint}</span>'
+                "{primary}{digest}{link}</div></li>"
+            ).format(
+                id=esc(row.get("id")),
+                taint=esc(row.get("taint") or "trusted"),
+                taint_css="warn"
+                if str(row.get("taint")) == "untrusted"
+                else "tag",
+                kind=esc(row.get("kind") or "evidence"),
+                source=esc(row.get("source") or "unknown"),
+                ts=esc(_brief_time(row.get("ts"))),
+                snippet=snippet_html,
+                relation=esc(row.get("relation") or "asserted"),
+                weight=float(row.get("weight") or 0.0),
+                primary='<span class="badge ok">primary</span>'
+                if primary
+                else "",
+                digest='<code>sha256:{}</code>'.format(esc(digest[:16]))
+                if digest
+                else "",
+                link=link,
+            )
+        )
+
+    warning = ""
+    if not sources:
+        warning = (
+            '<p class="card warning" role="note">No evidence row is linked to '
+            "this fact. It predates the evidence graph or was imported without "
+            "a source; treat it as unprovenanced until a source is attached.</p>"
+        )
+
+    events = (explanation.get("extraction") or {}).get("events") or []
+    path_rows = []
+    for event in events:
+        if event.get("missing"):
+            path_rows.append(
+                '<li class="card path-row" data-event-missing="{id}">'
+                '<div class="run-sub"><span class="badge bad">missing</span>'
+                "<code>{id}</code>"
+                '<span class="muted">event is no longer in the log</span>'
+                "</div></li>".format(id=esc(event.get("id")))
+            )
+            continue
+        path_rows.append(
+            (
+                '<li class="card path-row" data-event="{id}">'
+                '<div class="run-sub"><code>{id}</code>'
+                '<span class="badge tag">{source}</span>'
+                '<span class="badge tag">{kind}</span>'
+                '<span class="badge {taint_css}">taint {taint}</span>'
+                '<span class="muted">{ts}</span></div></li>'
+            ).format(
+                id=esc(event.get("id")),
+                source=esc(event.get("source") or "unknown"),
+                kind=esc(event.get("type") or "event"),
+                taint_css="warn"
+                if str(event.get("taint")) == "untrusted"
+                else "tag",
+                taint=esc(event.get("taint") or "trusted"),
+                ts=esc(_brief_time(event.get("ts"))),
+            )
+        )
+
+    evidence_section = (
+        '<section class="panel" data-evidence-panel '
+        'aria-labelledby="evidence-h">'
+        '<div class="panel-head"><h2 id="evidence-h">Evidence</h2>'
+        '<span class="muted">{count}</span></div>{warning}'
+        '<ul class="plain">{rows}</ul>'
+        '<p class="muted">Each row is hashed at write time. A restricted fact '
+        "never renders its snippet here, even if an older row still has one.</p>"
+        "</section>"
+    ).format(
+        count=_count(len(sources), "source"),
+        warning=warning,
+        rows="".join(sources),
+    )
+
+    extraction_section = (
+        '<section class="panel" data-extraction-panel '
+        'aria-labelledby="extraction-h">'
+        '<div class="panel-head"><h2 id="extraction-h">Extraction path</h2>'
+        '<span class="muted">{count}</span></div>'
+        "<p class=\"muted\">Provenance events in write order. Payloads are not "
+        "rendered; this section only proves which events the fact came from.</p>"
+        "{rows}</section>"
+    ).format(
+        count=_count(len(path_rows), "event"),
+        rows="".join(path_rows)
+        or '<p class="muted">No provenance events recorded.</p>',
+    )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Knowledge · fact</p>'
+        "<h1>{predicate}</h1>"
+        '<p class="muted">{subject} · why this is believed</p></div>'
+        '<a class="head-link" href="/ui/facts">All memory →</a></header>'.format(
+            predicate=esc(fact.get("predicate") or "fact"),
+            subject=esc(_fact_subject(fact)),
+        ),
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        '<section class="panel fact-detail" data-fact-detail="{id}" '
+        'data-sensitivity="{sensitivity}" data-taint="{taint}">'
+        '<div class="panel-head"><h2>{subject}</h2>'
+        '<span class="muted">{validity}</span></div>'
+        '<p class="fact-value">{value}</p>'
+        '<div class="chips">{badges}</div>'
+        '<div class="memory-actions">{actions}</div></section>'.format(
+            id=esc(fact["id"]),
+            sensitivity=esc(sensitivity),
+            taint=esc(taint),
+            subject=esc(_fact_subject(fact)),
+            validity=esc(validity_text),
+            value=esc(value),
+            badges="".join(badges),
+            actions=_fact_actions(fact, csrf),
+        ),
+        evidence_section,
+        extraction_section,
+        '<p class="muted">Read-only. This page uses the same '
+        "<code>evidence.explain</code> path as <code>dt fact why</code>; "
+        "restricted facts stay on the local console.</p>",
+    ]
+    return _shell(
+        "Memory",
+        page_nonce,
+        "\n".join(body),
+        {
+            "fact": fact["id"],
+            "evidence": len(sources),
+            "events": len(path_rows),
+        },
+        "",
+        embed_token=embed_token,
+    )
+
+
 _CONNECTOR_SETUP = {
     "google": "a Google Cloud OAuth client (Calendar + Gmail scopes)",
     "microsoft": "an Entra app registration (Calendar + Mail scopes)",
@@ -2795,17 +3511,29 @@ def _connector_card(
     elif auth == "mock":
         action = _connector_form(connector_id, csrf, "connect", "Connect demo")
     elif auth == "local":
+        # The manifest declares whether this local connector points at a file or
+        # a directory; the hint is per adapter.
+        is_folder = str(item.get("local_path") or "file") == "directory"
+        hint = {
+            "local.files": "Point at one directory of Markdown or text notes.",
+            "local.maildir": "Point at one Maildir folder with cur/ and new/.",
+            "local.git": "Point at one local Git repository working tree.",
+            "local.ics": "Point at one iCalendar (.ics) file.",
+            "local.weather": "Point at one cached forecast JSON file.",
+        }.get(connector_id, "Point at one RSS 2.0 or Atom file.")
         action = (
             '<div class="cli">'
             '<code id="setup-{id}">dt config set connector.{id}.path '
             "&lt;absolute-path&gt;</code>"
             '<button class="mini" type="button" data-copy="setup-{id}">Copy</button>'
             "</div>"
-            + _connector_form(connector_id, csrf, "connect", "Connect local file")
-            + '<p class="authorize-hint">Point at one local file. Daythread '
-            "reads it in place, opens no socket, and stores items only after "
-            "you connect.</p>"
-        ).format(id=esc(connector_id))
+            + _connector_form(
+                connector_id, csrf, "connect",
+                "Connect local folder" if is_folder else "Connect local file",
+            )
+            + '<p class="authorize-hint">{hint} Daythread reads it in place, '
+            "opens no socket, and stores items only after you connect.</p>"
+        ).format(id=esc(connector_id), hint=hint)
     elif _oauth_ready(conn, oauth_provider):
         action = (
             _connector_form(connector_id, csrf, "authorize", "Authorize in browser")
@@ -3315,6 +4043,294 @@ def trust_page(
 
 
 
+def system_page(
+    conn,
+    page_nonce: str,
+    embed_token: Optional[str] = None,
+) -> str:
+    """Read-only health snapshot: scheduler, webhooks, breakers, connectors."""
+
+    def badge(label: Any, tone: str = "tag") -> str:
+        return '<span class="badge {}">{}</span>'.format(tone, esc(label))
+
+    runs = scheduler.list_scheduler_runs(conn, limit=12)
+    subscriptions = webhook.list_subscriptions(conn, include_inactive=True)
+    try:
+        warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
+    except (TypeError, ValueError):
+        warn_days = 14
+    expiring = webhook.list_subscriptions(
+        conn, include_inactive=False, expiring_days=warn_days
+    )
+    breaker_rows = [dict(row) for row in breakers.list_rows(conn)]
+    connector_rows = connectors_module.list_connectors(conn)
+    connected = [item for item in connector_rows if item.get("status") == "connected"]
+
+    failed_connectors = [item for item in connector_rows if item.get("error")]
+    open_breakers = [
+        item
+        for item in breaker_rows
+        if item.get("state") in (breakers.OPEN, breakers.HALF_OPEN)
+    ]
+    renewals = [
+        item
+        for item in subscriptions
+        if item.get("status") == "active" and item.get("renew_required")
+    ]
+
+    reasons = []
+    if failed_connectors:
+        reasons.append(
+            "{} connector{} last sync failed".format(
+                len(failed_connectors), "" if len(failed_connectors) == 1 else "s"
+            )
+        )
+    if open_breakers:
+        reasons.append(
+            "{} circuit breaker{} open or probing".format(
+                len(open_breakers), "" if len(open_breakers) == 1 else "s"
+            )
+        )
+    if renewals:
+        count = len(renewals)
+        reasons.append(
+            "{} webhook subscription{} {} renewal".format(
+                count,
+                "" if count == 1 else "s",
+                "needs" if count == 1 else "need",
+            )
+        )
+    elif expiring:
+        reasons.append(
+            "{} webhook subscription{} expire within {} days".format(
+                len(expiring), "" if len(expiring) == 1 else "s", warn_days
+            )
+        )
+    if runs and str(runs[0].get("status")) == "error":
+        reasons.append("the latest scheduler run failed")
+
+    observed = bool(runs or connected or subscriptions or breaker_rows)
+    if not observed:
+        state, state_label, state_tone = "unknown", "No health data yet", "tag"
+    elif reasons:
+        state, state_label, state_tone = "attention", "Needs attention", "bad"
+    else:
+        state, state_label, state_tone = "ok", "All clear", "ok"
+
+    run_items = []
+    for run in runs:
+        status = str(run.get("status") or "unknown")
+        if status == "error":
+            tone = "bad"
+        elif status == "delivered":
+            tone = "ok"
+        elif status == "queued":
+            tone = "warn"
+        else:
+            tone = "tag"
+        run_items.append(
+            (
+                '<li class="card health-row" data-scheduler-run="{id}">'
+                '<div class="panel-head"><h2>{job} · {scheduled}</h2>'
+                "{status_badge}</div>"
+                '<div class="run-sub"><span class="muted">started {started}</span>'
+                '<span class="muted">finished {finished}</span>{already}</div></li>'
+            ).format(
+                id=esc(run.get("id")),
+                job=esc(run.get("job") or "job"),
+                scheduled=esc(run.get("scheduled_for") or "—"),
+                status_badge=badge(status, tone),
+                started=esc(_health_time(run.get("started_at"))),
+                finished=esc(_health_time(run.get("finished_at"))),
+                already=badge("already ran") if run.get("already_ran") else "",
+            )
+        )
+
+    subscription_items = []
+    for item in subscriptions:
+        renew_state = str(item.get("renew_state") or "active")
+        tone = (
+            "bad"
+            if item.get("renew_required")
+            else ("warn" if renew_state == "expiring" else "tag")
+        )
+        expiry = _health_time(item.get("expires_at")) if item.get("expires_at") else "never"
+        subscription_items.append(
+            (
+                '<li class="card health-row" data-webhook="{source}">'
+                '<div class="panel-head"><h2>{source}</h2>{renew}</div>'
+                '<div class="run-sub">{provider}{status}'
+                '<span class="muted">expires {expiry}</span></div></li>'
+            ).format(
+                source=esc(item.get("source") or "source"),
+                renew=badge(renew_state, tone),
+                provider=badge(item.get("provider") or "generic"),
+                status=badge(item.get("status") or "unknown"),
+                expiry=esc(expiry),
+            )
+        )
+
+    breaker_items = []
+    for item in breaker_rows:
+        breaker_state = str(item.get("state") or "closed")
+        tone = (
+            "bad"
+            if breaker_state == breakers.OPEN
+            else ("warn" if breaker_state == breakers.HALF_OPEN else "ok")
+        )
+        opened = (
+            _health_time(item.get("opened_at")) if item.get("opened_at") else "not opened"
+        )
+        probe = (
+            _health_time(item.get("next_probe_at"))
+            if item.get("next_probe_at")
+            else "none scheduled"
+        )
+        breaker_items.append(
+            (
+                '<li class="card health-row" data-breaker="{key}">'
+                '<div class="panel-head"><h2><code>{key}</code></h2>{state}</div>'
+                '<div class="run-sub">{failures}'
+                '<span class="muted">opened {opened}</span>'
+                '<span class="muted">next probe {probe}</span></div></li>'
+            ).format(
+                key=esc(item.get("key")),
+                state=badge(breaker_state, tone),
+                failures=badge(
+                    "{} failures".format(int(item.get("failures") or 0))
+                ),
+                opened=esc(opened),
+                probe=esc(probe),
+            )
+        )
+
+    connector_items = []
+    for item in connector_rows:
+        status = str(item.get("status") or "available")
+        error = item.get("error")
+        connector_items.append(
+            (
+                '<li class="card health-row" data-connector-health="{id}">'
+                '<div class="panel-head"><h2>{name}</h2>{status}</div>'
+                '<div class="run-sub"><span class="muted">last sync {last}</span>'
+                "{error_badge}</div>{error_text}</li>"
+            ).format(
+                id=esc(item.get("id")),
+                name=esc(item.get("name") or item.get("id") or "connector"),
+                status=badge(
+                    status,
+                    "bad" if error else ("ok" if status == "connected" else "tag"),
+                ),
+                last=esc(_health_time(item.get("last_sync"))),
+                error_badge=badge("sync failed", "bad") if error else "",
+                error_text='<p class="muted" data-sync-error>{}</p>'.format(
+                    esc(error)
+                )
+                if error
+                else "",
+            )
+        )
+
+    summary = (
+        '<section class="panel" data-system-health="{state}" '
+        'aria-labelledby="system-health-h">'
+        '<div class="panel-head"><h2 id="system-health-h">Health</h2>'
+        '<span class="muted">loopback only</span></div>'
+        '<p class="health-summary">{tone_badge}'
+        '<span class="health-label">{label}</span></p>{reasons}'
+        "<p class=\"muted\">Built from scheduler runs, webhook expiry, circuit "
+        "breakers and connector sync state; nothing is sampled or cached.</p>"
+        "</section>"
+    ).format(
+        state=esc(state),
+        tone_badge=badge(state, state_tone),
+        label=esc(state_label),
+        reasons='<ul class="health-reasons">{}</ul>'.format(
+            "".join("<li>{}</li>".format(esc(reason)) for reason in reasons)
+        )
+        if reasons
+        else "",
+    )
+
+    scheduler_section = (
+        '<section class="panel" data-scheduler-panel '
+        'aria-labelledby="scheduler-h">'
+        '<div class="panel-head"><h2 id="scheduler-h">Scheduler</h2>'
+        '<span class="muted">{count}</span></div><ul class="plain">{rows}</ul>'
+        '<p class="muted">Jobs: {jobs}. A job that has never run stays missing '
+        "rather than being assumed healthy.</p></section>"
+    ).format(
+        count=_count(len(runs), "run"),
+        rows="".join(run_items)
+        or '<li class="health-empty">No scheduler run recorded yet.</li>',
+        jobs=esc(", ".join(scheduler.JOBS)),
+    )
+
+    webhook_section = (
+        '<section class="panel" data-webhook-panel aria-labelledby="webhook-h">'
+        '<div class="panel-head"><h2 id="webhook-h">Webhook expiry</h2>'
+        '<span class="muted">{count} · {expiring} within {days}d</span></div>'
+        '<ul class="plain">{rows}</ul></section>'
+    ).format(
+        count=_count(len(subscriptions), "subscription"),
+        expiring=len(expiring),
+        days=warn_days,
+        rows="".join(subscription_items)
+        or '<li class="health-empty">No webhook subscription recorded.</li>',
+    )
+
+    breaker_section = (
+        '<section class="panel" data-breaker-panel aria-labelledby="breaker-h">'
+        '<div class="panel-head"><h2 id="breaker-h">Circuit breakers</h2>'
+        '<span class="muted">{open} open or probing · {total} tracked</span>'
+        '</div><ul class="plain">{rows}</ul></section>'
+    ).format(
+        open=len(open_breakers),
+        total=len(breaker_rows),
+        rows="".join(breaker_items)
+        or '<li class="health-empty">No breaker has tripped.</li>',
+    )
+
+    connector_section = (
+        '<section class="panel" data-connector-health-panel '
+        'aria-labelledby="connector-health-h">'
+        '<div class="panel-head"><h2 id="connector-health-h">Connector sync</h2>'
+        '<span class="muted">{connected} connected · {failed} failing '
+        '<a class="panel-link" href="/ui/connections">Manage</a></span></div>'
+        '<ul class="plain">{rows}</ul></section>'
+    ).format(
+        connected=len(connected),
+        failed=len(failed_connectors),
+        rows="".join(connector_items),
+    )
+
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Operations</p>'
+        "<h1>System health</h1>"
+        '<p class="muted">One read-only snapshot of the scheduler, webhook '
+        "expiry, circuit breakers and connector sync state.</p></div>"
+        '<a class="head-link" href="/ui/trust">Trust &amp; controls →</a>'
+        "</header>",
+        _controls_banner(conn),
+        _embed_banner(embed_token),
+        summary,
+        scheduler_section,
+        webhook_section,
+        breaker_section,
+        connector_section,
+        '<p class="muted">Advisory only; use <code>dt scheduler tick</code>, '
+        "<code>dt webhook renew</code> or <code>dt breaker reset</code>.</p>",
+    ]
+    return _shell(
+        "System health",
+        page_nonce,
+        "\n".join(body),
+        {"health": state, "reasons": len(reasons)},
+        "",
+        embed_token=embed_token,
+    )
+
+
 def error_page(problem: Dict[str, Any], page_nonce: str = "") -> str:
     """Render a failure with code, next step and a copyable trace id (never a traceback)."""
     trace_id = esc(problem.get("trace_id", ""))
@@ -3660,6 +4676,7 @@ _RUN_STATE_CHOICES = (
     "undone",
     "undo_failed",
     "cancelled",
+    "timed_out",
 )
 
 
@@ -3668,7 +4685,8 @@ def _state_class(state: str) -> str:
         return "ok"
     if state in ("pending_approval", "running", "queued"):
         return "warn"
-    if state in ("failed", "undo_failed", "denied", "rejected", "cancelled"):
+    if state in ("failed", "undo_failed", "denied", "rejected", "cancelled",
+                  "timed_out"):
         return "bad"
     return ""
 

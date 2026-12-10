@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -64,6 +66,30 @@ class ScriptedGitHubEndpoint:
         self.requests.append(request)
         payload = self.payloads.pop(0) if self.payloads else []
         return json.dumps(payload).encode("utf-8")
+
+
+class FakeHttpResponse:
+    """A response object, so a test can supply ``Link`` headers."""
+
+    def __init__(self, payload, headers=None):
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers = headers or {}
+
+    def read(self):
+        return self._body
+
+
+class PagedGitHubEndpoint:
+    """Answer each request with one scripted page and its headers."""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request.full_url)
+        payload, headers = self.pages.pop(0)
+        return FakeHttpResponse(payload, headers)
 
 
 def github_thread(thread_id, title="Add the GitHub connector", unread=True,
@@ -186,6 +212,14 @@ class ConnectorTest(unittest.TestCase):
         path = Path(self.tmp.name) / name
         path.write_bytes(data)
         return path
+
+    def _write_maildir(self, name, messages):
+        root = Path(self.tmp.name) / name
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for box, filename, text in messages:
+            (root / box / filename).write_text(text, encoding="utf-8")
+        return root
 
     def test_local_rss_manifest_is_read_only(self):
         spec = connectors.get_connector("local.rss")
@@ -381,6 +415,759 @@ class ConnectorTest(unittest.TestCase):
         connectors.sync(self.conn, "local.rss")
         result = connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
         self.assertEqual(result["result"]["count"], 1)
+
+    def test_local_maildir_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.maildir")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual(spec.local_path, "directory")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_messages"})
+
+    def test_local_maildir_maps_headers_body_and_attachment_metadata(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE),
+                ("new", "1700000001.M2P2.host", MAILDIR_PLAIN_MESSAGE),
+            ],
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        events = {item["external_id"]: item["payload"] for item in items}
+        plan = events["plan-1@example.com"]
+        self.assertEqual(plan["sender"], "Ada <ada@example.com>")
+        self.assertEqual(plan["subject"], "Quarterly plan")
+        self.assertEqual(plan["body"], "Let us review the plan.")
+        self.assertEqual(plan["ts"], "2026-12-07T09:30:00+00:00")
+        self.assertEqual(
+            plan["attachments"],
+            [{"filename": "plan.pdf", "content_type": "application/pdf", "bytes": 5}],
+        )
+        plain = events["note-2@example.com"]
+        self.assertEqual(plain["subject"], "A note")
+        self.assertNotIn("attachments", plain)
+
+    def test_local_maildir_connect_seeds_the_path_and_sync_is_idempotent(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.maildir")["path"], str(root)
+        )
+        first = connectors.sync(self.conn, "local.maildir")
+        second = connectors.sync(self.conn, "local.maildir")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_maildir_connect_refuses_a_non_maildir_path(self):
+        regular = self._write_feed("not-a-maildir", "hello")
+        set_setting(self.conn, "connector.local.maildir.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("not a directory", str(caught.exception))
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        set_setting(self.conn, "connector.local.maildir.path", str(empty))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("not a Maildir", str(caught.exception))
+
+    def test_local_maildir_refuses_a_symlinked_root_and_skips_a_linked_message(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.maildir.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.maildir")
+        self.assertIn("symlink", str(caught.exception))
+
+        inside = root / "cur" / "linked-message"
+        inside.symlink_to(root / "cur" / "1700000000.M1P1.host:2,S")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        self.assertEqual(len(items), 1)
+
+    def test_local_maildir_skips_one_bad_message_and_falls_back_to_the_filename(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE),
+                ("cur", "1700000002.M3P3.host", MAILDIR_NO_ID_MESSAGE),
+            ],
+        )
+        (root / "cur" / "huge").write_bytes(
+            b"From: x\n\n" + b"x" * (connectors.MAILDIR_MAX_MESSAGE_BYTES + 1)
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        self.assertEqual(len(items), 2)
+        self.assertFalse(any(item["external_id"] == "huge" for item in items))
+        self.assertIn(
+            "cur/1700000002.M3P3.host", [item["external_id"] for item in items]
+        )
+
+    def test_local_maildir_survives_a_bogus_charset_and_a_huge_date(self):
+        root = self._write_maildir(
+            "Maildir",
+            [
+                ("cur", "1700000000.M1P1.host:2,S", MAILDIR_BAD_CHARSET_MESSAGE),
+                ("cur", "1700000001.M2P2.host:2,S", MAILDIR_HUGE_DATE_MESSAGE),
+                ("cur", "1700000002.M3P3.host:2,S", MAILDIR_MESSAGE),
+            ],
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        result = connectors.sync(self.conn, "local.maildir")
+        # One odd charset and one unrepresentable Date must not abort the folder.
+        self.assertEqual(result["inserted"], 3)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        bodies = {item["external_id"]: item["payload"] for item in listed["result"]["items"]}
+        self.assertIn("still readable", bodies["bad-charset@example.com"]["body"])
+
+    def test_local_maildir_reads_new_before_cur_so_unread_mail_is_not_starved(self):
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for index in range(connectors.MAILDIR_MAX_SCANNED + 5):
+            (root / "cur" / "{:010d}.M{}P1.host:2,S".format(index, index)).write_text(
+                MAILDIR_PLAIN_MESSAGE, encoding="utf-8"
+            )
+        (root / "new" / "9999999999.MZP1.host").write_text(
+            MAILDIR_MESSAGE, encoding="utf-8"
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_maildir(now, state={"path": str(root)})
+        ids = {item["external_id"] for item in items}
+        self.assertIn("plan-1@example.com", ids)
+        # The scanned-file bound is the only ceiling on one pass; ``sync``
+        # applies ``max_items`` after dropping the rows it already stores.
+        self.assertEqual(len(items), connectors.MAILDIR_MAX_SCANNED)
+
+    def test_unread_mail_older_than_the_newest_window_is_still_stored(self):
+        # 120 newer read messages in ``cur`` plus one older unread one in
+        # ``new``: slicing the window by timestamp alone drops the unread
+        # message, and no later pass would ever bring it back.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        for index in range(120):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<read-{:03d}@example.com>".format(index))
+            (root / "cur" / "1700000000.R{:03d}.host:2,S".format(index)).write_text(
+                text, encoding="utf-8"
+            )
+        unread = MAILDIR_PLAIN_MESSAGE.replace(
+            "Mon, 07 Dec 2026 10:00:00 +0000", "Mon, 07 Dec 2026 08:00:00 +0000"
+        ).replace("<note-2@example.com>", "<unread-old@example.com>")
+        (root / "new" / "1600000000.U001.host").write_text(unread, encoding="utf-8")
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        connectors.sync(self.conn, "local.maildir")
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertIn("unread-old@example.com", ids)
+
+    def test_a_maildir_larger_than_the_window_drains_across_syncs(self):
+        # A fixed newest-first window re-reads the same page forever: the tail of
+        # the folder is never stored. Stored rows must leave the window so the
+        # next pass reaches them.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        total = 130
+        for index in range(total):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<bulk-{:03d}@example.com>".format(index))
+            (root / "new" / "{:010d}.B{:03d}.host".format(index, index)).write_text(
+                text, encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        first = connectors.sync(self.conn, "local.maildir")
+        second = connectors.sync(self.conn, "local.maildir")
+        self.assertEqual(first["inserted"], 100)
+        self.assertEqual(second["inserted"], total - 100)
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], total)
+
+    def test_a_maildir_past_the_staging_window_still_drains_to_the_last_message(self):
+        # A single pass used to stage only the newest 200 messages, and the
+        # drop of already-stored rows ran after that cap instead of before it:
+        # with 250 messages at ``max_items=100`` the third slice never existed,
+        # so the oldest 50 sat outside every window for good. 250 is the old
+        # staging cap + 50 — one more slice than the folder should need.
+        root = Path(self.tmp.name) / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        total = 250
+        for index in range(total):
+            stamp = format_datetime(
+                datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+                + timedelta(minutes=index)
+            )
+            text = MAILDIR_PLAIN_MESSAGE.replace(
+                "Mon, 07 Dec 2026 10:00:00 +0000", stamp
+            ).replace("<note-2@example.com>", "<deep-{:03d}@example.com>".format(index))
+            (root / "new" / "{:010d}.D{:03d}.host".format(index, index)).write_text(
+                text, encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        inserted = [
+            connectors.sync(self.conn, "local.maildir")["inserted"] for _ in range(4)
+        ]
+        # 100 + 100 + 50 + 0: the third pass is the one the staging cap used to
+        # swallow, and the fourth shows the folder is drained, not retried.
+        self.assertEqual(inserted, [100, 100, 50, 0])
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], total)
+
+    def test_local_maildir_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = self._write_maildir(
+            "Maildir", [("cur", "1700000000.M1P1.host:2,S", MAILDIR_MESSAGE)]
+        )
+        set_setting(self.conn, "connector.local.maildir.path", str(root))
+        connectors.connect(self.conn, "local.maildir")
+        outside = Path(self.tmp.name) / "outside"
+        (outside / "cur").mkdir(parents=True)
+        (outside / "new").mkdir()
+        (outside / "cur" / "leak").write_text(MAILDIR_PLAIN_MESSAGE, encoding="utf-8")
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.maildir")
+        listed = connectors.call_action(
+            self.conn, None, "local.maildir", "list_messages", {}
+        )
+        self.assertEqual(listed["result"]["count"], 0)
+
+    def test_local_files_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.files")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual(spec.local_path, "directory")
+        self.assertTrue(spec.reconcile)
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_documents"})
+
+    def test_local_files_maps_notes_and_pdf_metadata(self):
+        root = Path(self.tmp.name) / "notes"
+        (root / "sub").mkdir(parents=True)
+        (root / "readme.md").write_text("# Roadmap\n\nShip it.\n", encoding="utf-8")
+        (root / "sub" / "plain.txt").write_text("just text\n", encoding="utf-8")
+        (root / "paper.pdf").write_bytes(b"%PDF-1.4 fake")
+        (root / "ignore.png").write_bytes(b"not a note")
+        (root / ".hidden.md").write_text("# no", encoding="utf-8")
+        (root / "link.md").symlink_to(root / "readme.md")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_files(now, state={"path": str(root)})
+        by_id = {item["external_id"]: item["payload"] for item in items}
+        self.assertEqual(
+            set(by_id), {"file:readme.md", "file:sub/plain.txt", "file:paper.pdf"}
+        )
+        self.assertEqual(by_id["file:readme.md"]["title"], "Roadmap")
+        self.assertIn("Ship it.", by_id["file:readme.md"]["body"])
+        self.assertEqual(by_id["file:sub/plain.txt"]["snippet"], "just text")
+        self.assertEqual(by_id["file:paper.pdf"]["media"], "application/pdf")
+        self.assertEqual(by_id["file:paper.pdf"]["body"], "")
+        self.assertIn("not extracted", by_id["file:paper.pdf"]["snippet"])
+
+    def test_local_files_connect_syncs_and_mirrors_a_changed_directory(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "a.md").write_text("# A\n\nfirst", encoding="utf-8")
+        (root / "b.txt").write_text("second", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        first = connectors.sync(self.conn, "local.files")
+        self.assertEqual(first["inserted"], 2)
+
+        (root / "a.md").write_text("# A\n\nchanged", encoding="utf-8")
+        second = connectors.sync(self.conn, "local.files")
+        self.assertEqual(second["updated"], 2)
+        row = self.conn.execute(
+            "SELECT payload FROM connector_items WHERE connector = ? AND external_id = ?",
+            ("local.files", "file:a.md"),
+        ).fetchone()
+        self.assertIn("changed", row["payload"])
+
+        (root / "b.txt").unlink()
+        third = connectors.sync(self.conn, "local.files")
+        self.assertEqual(third["removed"], 1)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_files_connect_refuses_a_file_and_a_symlink(self):
+        regular = self._write_feed("not-a-directory", "hello")
+        set_setting(self.conn, "connector.local.files.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.files")
+        self.assertIn("not a directory", str(caught.exception))
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.files.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.files")
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_local_files_mirror_still_deletes_above_the_default_window(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(150):
+            (root / "n{:03d}.md".format(index)).write_text(
+                "# note {}\n\nbody {}".format(index, index), encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        connectors.sync(self.conn, "local.files")
+
+        (root / "n000.md").unlink()
+        result = connectors.sync(self.conn, "local.files")
+        # The default connector window is 100 of 150 notes; deletion must not be
+        # suppressed by the window cut, and the removed note must not linger.
+        self.assertEqual(result["removed"], 1)
+        # The engine slice is the truncation, not the walk: a pass that stored
+        # 100 of 149 notes must say it was capped.
+        self.assertTrue(result["cap_hit"])
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertNotIn("file:n000.md", ids)
+        self.assertNotIn("file:n149.md", ids)
+        self.assertEqual(len(ids), 100)
+
+    def test_local_files_exact_document_cap_is_complete(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(connectors.FILES_MAX_DOCUMENTS):
+            (root / "n{:04d}.md".format(index)).write_text(
+                "# note {}".format(index), encoding="utf-8"
+            )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        exact = connectors._sync_local_files(now, state={"path": str(root)})
+        self.assertEqual(len(exact), connectors.FILES_MAX_DOCUMENTS)
+        self.assertTrue(exact.complete)
+        self.assertFalse(exact.capped)
+
+        (root / "n9999.md").write_text("# one more", encoding="utf-8")
+        over = connectors._sync_local_files(now, state={"path": str(root)})
+        self.assertEqual(len(over), connectors.FILES_MAX_DOCUMENTS)
+        self.assertFalse(over.complete)
+        self.assertTrue(over.capped)
+
+    def test_local_files_hash_only_heading_falls_back_to_the_stem(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "bare.md").write_text("#\n", encoding="utf-8")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_files(now, state={"path": str(root)})
+        self.assertEqual(items[0]["payload"]["title"], "bare")
+
+    def test_local_files_rename_at_exact_cap_removes_stale_rows(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(connectors.FILES_MAX_DOCUMENTS):
+            (root / "n{:04d}.md".format(index)).write_text(
+                "# note {}".format(index), encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        first = connectors.sync(self.conn, "local.files")
+        self.assertEqual(first["inserted"], 100)
+        # The engine window still cut 500 to 100, so the pass is capped; the
+        # point of the next assertion is that the *walk* is complete.
+        self.assertTrue(first["cap_hit"])
+
+        for index in range(connectors.FILES_MAX_DOCUMENTS):
+            (root / "n{:04d}.md".format(index)).rename(
+                root / "z{:04d}.md".format(index)
+            )
+        second = connectors.sync(self.conn, "local.files")
+        # Exactly at the document cap is a complete pass, so the old names are
+        # removed instead of being kept as a capped mirror.
+        self.assertEqual(second["removed"], 100)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertNotIn("file:n0000.md", ids)
+        self.assertIn("file:z0000.md", ids)
+
+    def test_an_unreadable_directory_does_not_empty_the_mirror(self):
+        # os.walk without onerror cannot tell "empty" from "could not list", so
+        # the reconcile pass deleted the rows it merely failed to see.
+        if os.geteuid() == 0:
+            self.skipTest("root can list a 000 directory")
+        root = Path(self.tmp.name) / "notes"
+        (root / "sub").mkdir(parents=True)
+        (root / "top.md").write_text("# Top\n\nbody", encoding="utf-8")
+        (root / "sub" / "inside.md").write_text("# In\n\nbody", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        self.assertEqual(connectors.sync(self.conn, "local.files")["inserted"], 2)
+
+        os.chmod(root / "sub", 0)
+        try:
+            result = connectors.sync(self.conn, "local.files")
+        finally:
+            os.chmod(root / "sub", 0o755)
+        self.assertEqual(result["removed"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 2)
+
+        restored = connectors.sync(self.conn, "local.files")
+        self.assertEqual(restored["removed"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        self.assertEqual(listed["result"]["count"], 2)
+
+    def test_local_files_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "inside.md").write_text("# inside\n", encoding="utf-8")
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        connectors.sync(self.conn, "local.files")
+
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "secret.md").write_text("# secret\n", encoding="utf-8")
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.files")
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertEqual(ids, {"file:inside.md"})
+    def test_local_weather_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.weather")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_forecast"})
+
+    def test_local_weather_maps_a_cache_and_skips_a_bad_day(self):
+        document = {
+            "location": "Hangzhou",
+            "forecast": [
+                {"date": "2026-12-09", "high_c": 10, "low_c": 3, "condition": "Rain"},
+                {"date": "not-a-date", "high_c": 1, "low_c": 0},
+                {"date": "2026-12-08", "high_c": 12.5, "low_c": 4, "precip_mm": 0.2},
+                {"date": "2026-12-10", "low_c": 1},
+            ],
+        }
+        path = self._write_feed("forecast.json", json.dumps(document))
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_weather(now, state={"path": str(path)})
+        self.assertEqual(
+            [item["payload"]["date"] for item in items],
+            ["2026-12-08", "2026-12-09"],
+        )
+        first = items[0]["payload"]
+        self.assertEqual(first["location"], "Hangzhou")
+        self.assertEqual(first["high_c"], 12.5)
+        self.assertEqual(first["precip_mm"], 0.2)
+        self.assertEqual(first["ts"], "2026-12-08T00:00:00+00:00")
+        self.assertNotIn("condition", first)
+
+    def test_local_weather_refuses_a_bad_document(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        for name, text in (
+            ("broken.json", "{not json"),
+            ("list.json", "[]"),
+            ("no-location.json", '{"forecast": []}'),
+            ("no-forecast.json", '{"location": "X"}'),
+        ):
+            path = self._write_feed(name, text)
+            with self.assertRaises(ProviderError):
+                connectors._sync_local_weather(now, state={"path": str(path)})
+
+    def test_local_weather_connect_seeds_the_path_and_sync_is_idempotent(self):
+        document = {
+            "location": "Hangzhou",
+            "forecast": [
+                {"date": "2099-12-08", "high_c": 12, "low_c": 4}
+            ],
+        }
+        path = self._write_feed("forecast.json", json.dumps(document))
+        set_setting(self.conn, "connector.local.weather.path", str(path))
+        connectors.connect(self.conn, "local.weather")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.weather")["path"], str(path)
+        )
+        first = connectors.sync(self.conn, "local.weather")
+        second = connectors.sync(self.conn, "local.weather")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.weather", "list_forecast", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_weather_refreshes_a_changed_day_and_drops_a_removed_one(self):
+        path = Path(self.tmp.name) / "forecast.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "location": "Hangzhou",
+                    "forecast": [
+                        {"date": "2099-12-08", "high_c": 12, "low_c": 4},
+                        {"date": "2099-12-09", "high_c": 18, "low_c": 6},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        set_setting(self.conn, "connector.local.weather.path", str(path))
+        connectors.connect(self.conn, "local.weather")
+        connectors.sync(self.conn, "local.weather")
+
+        path.write_text(
+            json.dumps(
+                {
+                    "location": "Hangzhou",
+                    "forecast": [
+                        {"date": "2099-12-08", "high_c": 30, "low_c": 4},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        second = connectors.sync(self.conn, "local.weather")
+        self.assertEqual(second["updated"], 1)
+        self.assertEqual(second["removed"], 1)
+        listed = connectors.call_action(
+            self.conn, None, "local.weather", "list_forecast", {}
+        )
+        items = listed["result"]["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["payload"]["high_c"], 30)
+
+    def test_local_weather_skips_a_non_finite_number(self):
+        path = Path(self.tmp.name) / "nonfinite.json"
+        path.write_text(
+            '{"location": "X", "forecast": ['
+            '{"date": "2099-12-08", "high_c": NaN, "low_c": 1},'
+            '{"date": "2099-12-09", "high_c": 5, "low_c": Infinity},'
+            '{"date": "2099-12-10", "high_c": 6, "low_c": 2}]}',
+            encoding="utf-8",
+        )
+        now = datetime(2099, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_weather(now, state={"path": str(path)})
+        self.assertEqual(
+            [item["payload"]["date"] for item in items], ["2099-12-10"]
+        )
+        self.assertNotIn("NaN", json.dumps(items))
+
+    def test_local_weather_sorts_before_the_fourteen_day_cap(self):
+        document = {
+            "location": "X",
+            "forecast": [
+                {"date": "2099-12-{:02d}".format(day), "high_c": 10, "low_c": 1}
+                for day in range(20, 0, -1)
+            ],
+        }
+        path = self._write_feed("many.json", json.dumps(document))
+        now = datetime(2099, 11, 30, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_weather(now, state={"path": str(path)})
+        dates = [item["payload"]["date"] for item in items]
+        self.assertEqual(len(dates), 14)
+        self.assertEqual(dates[0], "2099-12-01")
+        self.assertEqual(dates[-1], "2099-12-14")
+    def _git_repo(self, name, commits):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is not installed")
+        root = Path(self.tmp.name) / name
+        root.mkdir()
+
+        base_env = dict(
+            os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"
+        )
+
+        def run(*args, env=None):
+            return subprocess.run(
+                [git, "-C", str(root), *args],
+                check=True, capture_output=True, text=True,
+                env=env if env is not None else base_env,
+            )
+
+        run("init", "-q")
+        run("config", "user.name", "Test")
+        run("config", "user.email", "test@example.com")
+        for index, (subject, stamp) in enumerate(commits):
+            (root / "file{}.txt".format(index)).write_text(str(index), encoding="utf-8")
+            run("add", ".")
+            env = dict(base_env, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+            run("commit", "-q", "-m", subject, env=env)
+        return root
+
+
+    def test_local_git_manifest_is_read_only(self):
+        spec = connectors.get_connector("local.git")
+        self.assertEqual(spec.auth, "local")
+        self.assertEqual([item["risk"] for item in spec.actions], ["read"])
+        self.assertEqual(set(spec.action_handlers), {"list_commits"})
+
+    def test_local_git_maps_commits_newest_first(self):
+        root = self._git_repo(
+            "repo",
+            [
+                ("First commit", "2026-12-06T09:00:00+00:00"),
+                ("Second commit", "2026-12-07T09:00:00+00:00"),
+            ],
+        )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_git(now, state={"path": str(root)})
+        self.assertEqual([item["payload"]["title"] for item in items],
+                         ["Second commit", "First commit"])
+        first = items[0]["payload"]
+        self.assertEqual(len(first["sha"]), 40)
+        self.assertEqual(first["short"], first["sha"][:7])
+        self.assertEqual(first["author"], "Test")
+        self.assertEqual(first["ts"], "2026-12-07T09:00:00+00:00")
+        self.assertEqual(items[0]["external_id"], first["sha"])
+
+    def test_local_git_connect_seeds_the_path_and_lists_commits(self):
+        root = self._git_repo(
+            "repo", [("Only commit", "2026-12-07T09:00:00+00:00")]
+        )
+        set_setting(self.conn, "connector.local.git.path", str(root))
+        connectors.connect(self.conn, "local.git")
+        self.assertEqual(
+            connectors.get_state(self.conn, "local.git")["path"], str(root)
+        )
+        first = connectors.sync(self.conn, "local.git")
+        second = connectors.sync(self.conn, "local.git")
+        self.assertEqual(first["inserted"], 1)
+        self.assertEqual(second["inserted"], 0)
+        listed = connectors.call_action(
+            self.conn, None, "local.git", "list_commits", {}
+        )
+        self.assertEqual(listed["result"]["count"], 1)
+
+    def test_local_git_connect_refuses_a_non_repo_and_a_symlink(self):
+        regular = self._write_feed("not-a-repo", "hello")
+        set_setting(self.conn, "connector.local.git.path", str(regular))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.git")
+        self.assertIn("not a directory", str(caught.exception))
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        set_setting(self.conn, "connector.local.git.path", str(empty))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.git")
+        self.assertIn("no .git", str(caught.exception))
+        root = self._git_repo("repo", [("c", "2026-12-07T09:00:00+00:00")])
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(root, target_is_directory=True)
+        set_setting(self.conn, "connector.local.git.path", str(link))
+        with self.assertRaises(ValidationError) as caught:
+            connectors.connect(self.conn, "local.git")
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_local_git_refuses_a_broken_gitfile_as_a_typed_error(self):
+        root = Path(self.tmp.name) / "broken"
+        root.mkdir()
+        (root / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with self.assertRaises(ProviderError):
+            connectors._sync_local_git(now, state={"path": str(root)})
+
+    def test_local_git_reports_a_missing_binary(self):
+        root = self._git_repo("repo", [("c", "2026-12-07T09:00:00+00:00")])
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        with mock.patch.object(connectors.shutil, "which", return_value=None):
+            with self.assertRaises(ProviderError) as caught:
+                connectors._sync_local_git(now, state={"path": str(root)})
+        self.assertIn("not installed", str(caught.exception))
+
+    def test_local_git_refuses_a_root_swapped_for_a_symlink_after_connect(self):
+        root = self._git_repo(
+            "inside", [("Inside commit", "2099-12-07T09:00:00+00:00")]
+        )
+        set_setting(self.conn, "connector.local.git.path", str(root))
+        connectors.connect(self.conn, "local.git")
+        connectors.sync(self.conn, "local.git")
+
+        outside = self._git_repo(
+            "outside", [("SECRET-OUTSIDE", "2099-12-07T10:00:00+00:00")]
+        )
+        moved = Path(self.tmp.name) / "moved"
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValidationError):
+            connectors.sync(self.conn, "local.git")
+        listed = connectors.call_action(
+            self.conn, None, "local.git", "list_commits", {}
+        )
+        titles = {item["payload"]["title"] for item in listed["result"]["items"]}
+        self.assertEqual(titles, {"Inside commit"})
+
+    def test_local_git_pins_the_output_encoding(self):
+        root = self._git_repo(
+            "repo", [("café latin", "2099-12-07T09:00:00+00:00")]
+        )
+        git = shutil.which("git")
+        subprocess.run(
+            [git, "-C", str(root), "config", "i18n.logOutputEncoding", "ISO-8859-1"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+        )
+        now = datetime(2099, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_git(now, state={"path": str(root)})
+        # The argv pins UTF-8, so the repository's ISO-8859-1 output setting
+        # cannot turn the subject into a decode error or a replacement char.
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["payload"]["title"], "café latin")
+
+    def test_local_git_keeps_a_carriage_return_in_a_subject(self):
+        root = self._git_repo(
+            "repo", [("line one\rsecond", "2099-12-07T09:00:00+00:00")]
+        )
+        now = datetime(2099, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_git(now, state={"path": str(root)})
+        self.assertEqual(len(items), 1)
+        self.assertIn("second", items[0]["payload"]["title"])
+
 
     def test_local_ics_manifest_is_read_only(self):
         spec = connectors.get_connector("local.ics")
@@ -685,6 +1472,105 @@ END:VCALENDAR
         self.assertIn("notification:77", external_ids)
         self.assertEqual(len(external_ids), 51)
 
+    def test_github_follows_link_pages(self):
+        first = [github_thread(str(index)) for index in range(50)]
+        second = [github_thread("200")]
+        opener = PagedGitHubEndpoint(
+            [
+                (first, {"link": '<https://api.github.com/notifications?page=2>; rel="next"'}),
+                (second, {}),
+            ]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 51)
+        self.assertTrue(items.complete)
+        self.assertEqual(items.pages, 2)
+        self.assertEqual(len(opener.requests), 2)
+        self.assertIn("page=2", opener.requests[1])
+
+    def test_github_does_not_follow_a_foreign_next_link(self):
+        first = [github_thread(str(index)) for index in range(50)]
+        opener = PagedGitHubEndpoint(
+            [(first, {"link": '<https://evil.example/notifications?page=2>; rel="next"'})]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 50)
+        self.assertFalse(items.complete)
+        self.assertEqual(len(opener.requests), 1)
+
+    def test_github_page_cap_leaves_the_pass_incomplete(self):
+        pages = [
+            (
+                [github_thread(str(index)) for index in range(50)],
+                {"link": '<https://api.github.com/notifications?page={}>; rel="next"'.format(
+                    number + 2
+                )},
+            )
+            for number in range(connectors.GITHUB_MAX_PAGES)
+        ]
+        opener = PagedGitHubEndpoint(pages)
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 150)
+        self.assertFalse(items.complete)
+        self.assertTrue(items.capped)
+        self.assertEqual(items.pages, connectors.GITHUB_MAX_PAGES)
+        self.assertEqual(len(opener.requests), connectors.GITHUB_MAX_PAGES)
+
+    def test_github_last_full_page_with_prev_only_is_complete(self):
+        first = [github_thread(str(index)) for index in range(50)]
+        second = [github_thread(str(100 + index)) for index in range(50)]
+        opener = PagedGitHubEndpoint(
+            [
+                (
+                    first,
+                    {
+                        "link": '<https://api.github.com/notifications?page=2>; rel="next", '
+                        '<https://api.github.com/notifications?page=2>; rel="last"'
+                    },
+                ),
+                (
+                    second,
+                    {
+                        "link": '<https://api.github.com/notifications?page=1>; rel="prev", '
+                        '<https://api.github.com/notifications?page=1>; rel="first"'
+                    },
+                ),
+            ]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 100)
+        self.assertTrue(items.complete)
+        self.assertFalse(items.capped)
+        self.assertEqual(items.pages, 2)
+
+    def test_github_full_page_without_a_next_link_is_complete(self):
+        opener = PagedGitHubEndpoint(
+            [([github_thread(str(index)) for index in range(50)], {"x-ratelimit-remaining": "0"})]
+        )
+        items = connectors._sync_github_notifications(
+            datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+            {"access_token": "secret"},
+            opener,
+        )
+        self.assertEqual(len(items), 50)
+        self.assertTrue(items.complete)
+
     def test_github_sync_skips_read_threads(self):
         items = connectors._sync_github_notifications(
             datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
@@ -795,7 +1681,11 @@ class _Clock:
     """Controllable UTC clock: the governor must never read wall time itself."""
 
     def __init__(self):
-        self.now = datetime(2026, 12, 7, 4, 41, 5, tzinfo=timezone.utc)
+        # Anchor at the real clock, not a literal date. ``maintenance.prune``
+        # builds its own wall-clock governor, so a frozen fixture slowly drifts
+        # out of that governor's two-day usage retention and the prune test
+        # starts deleting the row it just acquired.
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
 
     def __call__(self):
         return self.now
@@ -1124,7 +2014,10 @@ class GovernorTest(unittest.TestCase):
             ("example.echo", "echo", "m:2000-01-01T00:00", 2),
         )
         self.conn.commit()
-        removed = maintenance.prune(self.conn)
+        # Prune on the governor's clock: `trim` judges usage rows against
+        # USAGE_RETENTION_DAYS, so once the frozen clock ages past that window
+        # wall-clock pruning would delete the "current" rows too.
+        removed = maintenance.prune(self.conn, now=self.clock())
         self.assertEqual(removed.get("connector_usage"), 1)
 
     def test_corrupt_reset_is_audited(self):
@@ -1191,7 +2084,7 @@ class GovernorTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--home", home, "connector", "governor", "mock.gmail", "nope", "--json"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("error", err + out)
 
 
@@ -1345,3 +2238,57 @@ class GovernorWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MAILDIR_MESSAGE = """From: Ada <ada@example.com>
+To: me@example.com
+Subject: Quarterly plan
+Date: Mon, 07 Dec 2026 09:30:00 +0000
+Message-ID: <plan-1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b1"
+
+--b1
+Content-Type: text/plain; charset=utf-8
+
+Let us review the plan.
+--b1
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="plan.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0=
+--b1--
+"""
+
+MAILDIR_PLAIN_MESSAGE = """From: Bo <bo@example.com>
+Subject: A note
+Date: Mon, 07 Dec 2026 10:00:00 +0000
+Message-ID: <note-2@example.com>
+
+Just one line.
+"""
+
+MAILDIR_BAD_CHARSET_MESSAGE = """From: Odd <odd@example.com>
+Subject: Bogus charset
+Date: Mon, 07 Dec 2026 09:00:00 +0000
+Message-ID: <bad-charset@example.com>
+Content-Type: text/plain; charset=x-no-such-charset
+
+still readable
+"""
+
+MAILDIR_HUGE_DATE_MESSAGE = """From: Time <time@example.com>
+Subject: Huge date
+Date: Mon, 07 Dec 999999999999 09:30:00 +0000
+Message-ID: <huge-date@example.com>
+
+body
+"""
+
+MAILDIR_NO_ID_MESSAGE = """From: Cy <cy@example.com>
+Subject: No id
+Date: Mon, 07 Dec 2026 11:00:00 +0000
+
+Fallback identifier.
+"""

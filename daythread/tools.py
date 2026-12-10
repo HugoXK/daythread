@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from . import syncops
 from .db import canonical, utc_now
+from .errors import ValidationError
 from .sandbox_profile import DEFAULT_PROFILE, SandboxProfile
 
 UNDO_TABLES = ("tasks", "calendar_events", "messages")
@@ -138,6 +139,27 @@ def note_write(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         summary="wrote {}".format(rel),
         undo={"kind": "file.write", "path": rel, "previous": previous},
         data={"path": rel, "bytes": len(content.encode("utf-8"))},
+    )
+
+
+def wait_until(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    """Placeholder: a wait step is executed by the durable wait path (#60).
+
+    The runtime pauses the run before a tool handler is consulted, so reaching
+    this function means a caller tried to run the step through the generic tool
+    runner — where pausing would be impossible and the run would look finished.
+    """
+    raise ValidationError(
+        "wait.until is a durable step; it runs only inside a plan, where the "
+        "runtime suspends the run instead of executing a tool"
+    )
+
+
+def human_input(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    """Placeholder: a human task is created by the durable wait path (#60)."""
+    raise ValidationError(
+        "human.input is a durable step; it runs only inside a plan, where the "
+        "runtime records a human task and suspends the run"
     )
 
 
@@ -710,6 +732,26 @@ TOOLS: Dict[str, ToolSpec] = {
     "task.done": ToolSpec("task.done", "write", "Mark a local task as done.", task_done, "tasks.write", provides_undo=True),
     "task.update": ToolSpec("task.update", "write", "Update a local task.", task_update, "tasks.write", provides_undo=True),
     "task.list": ToolSpec("task.list", "read", "List local tasks.", task_list, "tasks.read"),
+    # #60: both are ordering steps, not actions: no egress, no user-data write.
+    # Their handler refuses, because the runtime pauses the run before a tool
+    # handler is consulted; they are registered so plans validate and policy
+    # sees one spec per step.
+    "wait.until": ToolSpec(
+        "wait.until",
+        "read",
+        "Durably wait until a timezone-aware timestamp before the next step.",
+        wait_until,
+        "runtime.wait",
+        network=False,
+    ),
+    "human.input": ToolSpec(
+        "human.input",
+        "read",
+        "Ask an assigned human for a schema-validated answer and wait for it.",
+        human_input,
+        "runtime.wait",
+        network=False,
+    ),
     "calendar.add": ToolSpec("calendar.add", "write", "Add a local calendar event.", calendar_add, "calendar.write", provides_undo=True),
     "calendar.move": ToolSpec("calendar.move", "write", "Move a local calendar event.", calendar_move, "calendar.write", provides_undo=True),
     "calendar.list": ToolSpec("calendar.list", "read", "List local calendar events.", calendar_list, "calendar.read"),

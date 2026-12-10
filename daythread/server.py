@@ -11,6 +11,7 @@ import queue
 import re
 import secrets
 import shlex
+import socket
 import sqlite3
 import ssl
 import threading
@@ -32,6 +33,8 @@ from . import (
     connectors,
     consent,
     controls,
+    events,
+    human,
     memory,
     migrations,
     models,
@@ -44,10 +47,11 @@ from . import (
     scheduler,
     syncops,
     tasks,
+    timers,
     ui,
     webhook,
 )
-from .db import connect, get_setting, init_db, is_initialized
+from .db import connect, get_setting, init_db, is_initialized, utc_now
 from .errors import DaythreadError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
@@ -282,8 +286,15 @@ class ApiServer:
         self.home = Path(home)
         self.db_path = Path(db_path)
         self.token = ensure_token(self.home, rotate=rotate_token)
+        # Sampled ``api.sse.connected`` audit counter: per server, not per
+        # process, so the first stream after a restart is always recorded.
+        self.sse_audit: Dict[str, int] = {"count": 0}
         handler = _make_handler(
-            self.home, self.db_path, self.token, ui_embed_token=ui_embed_token
+            self.home,
+            self.db_path,
+            self.token,
+            ui_embed_token=ui_embed_token,
+            sse_audit=self.sse_audit,
         )
         self.httpd = ThreadingHTTPServer((host, port), handler)
         self.certfile = certfile
@@ -307,6 +318,9 @@ class ApiServer:
         return self
 
     def stop(self) -> None:
+        # Wake every open stream first: a handler blocked on a client socket
+        # would otherwise keep the process from finishing its shutdown.
+        events.close_all()
         self.httpd.shutdown()
         self.httpd.server_close()
         if self.thread:
@@ -321,7 +335,11 @@ def _make_handler(
     db_path: Path,
     token: str,
     ui_embed_token: Optional[bool] = None,
+    sse_audit: Optional[Dict[str, int]] = None,
 ):
+    audit_counts: Dict[str, int] = (
+        sse_audit if sse_audit is not None else {"count": 0}
+    )
     csrf_secret = secrets.token_hex(32)
 
     class Handler(BaseHTTPRequestHandler):
@@ -530,6 +548,30 @@ def _make_handler(
                         page_nonce,
                     )
                     return
+                if path.startswith("/ui/facts/") and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    fact_match = re.match(r"^/ui/facts/([0-9a-f]{32})$", path)
+                    if not fact_match:
+                        self._problem_page(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    try:
+                        fact_html = ui.fact_detail_page(
+                            conn,
+                            ui.csrf_token(csrf_secret, token),
+                            page_nonce,
+                            fact_match.group(1),
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                        )
+                    except KeyError:
+                        self._problem_page(error_for_code("not_found"), request_id)
+                        return
+                    self._html(200, fact_html, request_id, page_nonce)
+                    return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
                     return
@@ -640,6 +682,24 @@ def _make_handler(
                 if path == "/ui/trust" and method == "POST":
                     self._handle_ui_trust(conn, request_id)
                     return
+                if path == "/ui/system" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    self._html(
+                        200,
+                        ui.system_page(
+                            conn,
+                            page_nonce,
+                            embed_token=_page_embed_token(
+                                conn, ui_embed_token, token
+                            ),
+                        ),
+                        request_id,
+                        page_nonce,
+                    )
+                    return
                 if (
                     method == "POST"
                     and path.startswith("/v1/webhooks/")
@@ -667,6 +727,9 @@ def _make_handler(
                     return
                 if method == "GET" and path == "/metrics":
                     self._text(200, _prometheus(conn), request_id)
+                    return
+                if method == "GET" and path == "/v1/events":
+                    self._stream_events(conn, request_id)
                     return
                 body = self._read_body() if method == "POST" else {}
                 result = self._route(method, path, query, body, conn)
@@ -1162,12 +1225,54 @@ def _make_handler(
                     )
                 if action == "cancel":
                     return 200, runtime.display_run(runtime.cancel_run(conn, run_id))
+                if action == "wake":
+                    # #60: waking is explicit here, so a run whose timer is not
+                    # due yet can still be resumed by the operator who decided
+                    # the wait no longer applies.
+                    result = timers.wake_run(conn, home, run_id, manual=True)
+                    return 200, {
+                        "woke": True,
+                        "late_by_seconds": result["late_by_seconds"],
+                        "run": runtime.display_run(runtime.get_run(conn, run_id)),
+                    }
                 if action == "recover":
                     recovered = runtime.recover_stale_runs(conn, run_id=run_id)
                     return 200, {
                         "recovered": bool(recovered),
                         "run": runtime.display_run(runtime.get_run(conn, run_id)),
                     }
+            if method == "GET" and path == "/v1/human_tasks":
+                status = query.get("status", [""])[0] or None
+                limit, _offset = _paging(query)
+                tasks = [
+                    human.describe(task)
+                    for task in human.list_tasks(conn, status=status, limit=limit)
+                ]
+                return 200, {
+                    "tasks": tasks,
+                    "count": len(tasks),
+                    "pending": human.count_pending(conn),
+                }
+            if method == "GET" and path.startswith("/v1/human_tasks/"):
+                parts = path.split("/")
+                task = human.get(conn, parts[3])
+                if len(parts) > 4 and parts[4] != "answer":
+                    raise error_for_code("not_found", "no such human task path")
+                return 200, human.describe(task)
+            if method == "POST" and path.startswith("/v1/human_tasks/") and path.endswith("/answer"):
+                parts = path.split("/")
+                response = body.get("response") if isinstance(body, dict) else None
+                task = human.answer(conn, parts[3], response, actor="user")
+                woken = timers.wake_due(conn, home)
+                run = runtime.display_run(runtime.get_run(conn, task["run_id"]))
+                return 200, {
+                    "task": human.describe(human.get(conn, task["id"])),
+                    "run": run,
+                    "woken": [
+                        {"id": item["id"], "late_by_seconds": item["late_by_seconds"]}
+                        for item in woken
+                    ],
+                }
             if method == "GET" and path == "/v1/candidates":
                 limit, offset = _paging(query)
                 return 200, proactivity.list_candidates(
@@ -2020,6 +2125,136 @@ def _make_handler(
             self.end_headers()
             self.wfile.write(encoded)
 
+        def _stream_events(self, conn, request_id: Optional[str]) -> None:
+            """Serve ``GET /v1/events`` as server-sent events (#105).
+
+            The log is the buffer: the cursor walks ``event_log`` and a
+            subscription only wakes this thread, so a slow client cannot grow a
+            per-client queue here. A cursor the log cannot serve contiguously
+            (trimmed, ahead of the log, or further behind than ``api.sse_max_lag``)
+            is answered with ``resync`` instead of a silent gap.
+            """
+            supplied = self.headers.get("Last-Event-ID")
+            if supplied is None:
+                supplied = parse_qs(urlparse(self.path).query).get(
+                    "last_event_id", [None]
+                )[0]
+            after: Optional[int] = None
+            if supplied is not None:
+                try:
+                    after = int(str(supplied).strip())
+                except (TypeError, ValueError):
+                    after = -1  # unparseable: a resync, never a silent gap
+            heartbeat = _number_setting(conn, "api.sse_heartbeat_seconds", 15.0, 0.01)
+            max_lag = int(_number_setting(conn, "api.sse_max_lag", 512.0, 1.0))
+            write_timeout = _number_setting(
+                conn, "api.sse_write_timeout_seconds", 10.0, 0.1
+            )
+            max_clients = int(_number_setting(conn, "api.sse_max_clients", 16.0, 1.0))
+            if events.active_clients() >= max_clients:
+                # One bearer token, so this is the per-token stream cap: the
+                # seventeenth tab is told to come back, not left to exhaust the
+                # thread pool that serves every other route.
+                self._problem(
+                    error_for_code("rate_limited"),
+                    request_id,
+                    extra_headers={"Retry-After": "5"},
+                )
+                return
+            subscription = events.subscribe()
+            started = False
+            try:
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self._send_security_headers(FRAME_CONTENT_SECURITY_POLICY)
+                if request_id:
+                    self.send_header("X-Request-Id", request_id)
+                self.end_headers()
+                self.connection.settimeout(write_timeout)
+                self._sse_write("retry: 2000\n\n")
+                started = True
+                events.note("connected")
+                audit_counts["count"] += 1
+                if audit_counts["count"] % 100 == 1:
+                    try:
+                        obs.audit(
+                            conn,
+                            "api.sse.connected",
+                            actor="system",
+                            detail={"clients": events.active_clients()},
+                        )
+                    except Exception:  # noqa: BLE001 - audit never breaks a stream
+                        obs.get_logger().exception("event stream audit failed")
+                latest = events.last_id(conn)
+                cursor = latest if after is None else int(after)
+                if after is not None:
+                    reason = _resync_reason(
+                        conn, after, latest, max_lag
+                    )
+                    if reason:
+                        self._sse_frame(
+                            "resync", latest, {"latest": latest, "reason": reason}
+                        )
+                        events.note("resync")
+                        cursor = latest
+                    else:
+                        cursor = self._sse_replay(conn, cursor)
+                next_heartbeat = time.monotonic() + heartbeat
+                while not subscription.closed:
+                    subscription.wait(min(heartbeat, 1.0))
+                    if subscription.closed:
+                        break
+                    newest = events.last_id(conn)
+                    if newest - cursor > max_lag:
+                        self._sse_frame(
+                            "resync", newest, {"latest": newest, "reason": "lag"}
+                        )
+                        events.note("resync")
+                        cursor = newest
+                    else:
+                        cursor = self._sse_replay(conn, cursor)
+                    if time.monotonic() >= next_heartbeat:
+                        self._sse_frame(
+                            "heartbeat", None, {"ts": utc_now()}
+                        )
+                        events.note("heartbeats")
+                        next_heartbeat = time.monotonic() + heartbeat
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                # A client that stopped reading is dropped, not buffered. Its
+                # reconnect replays from Last-Event-ID or gets a resync.
+                events.note("dropped")
+            except Exception:
+                if not started:
+                    raise
+                obs.get_logger().exception("event stream failed")
+                events.note("dropped")
+            finally:
+                events.unsubscribe(subscription)
+
+        def _sse_replay(self, conn, cursor: int) -> int:
+            for row in events.replay(conn, cursor):
+                self._sse_frame(row["type"], row["id"], row["payload"])
+                cursor = int(row["id"])
+                events.note("events")
+            return cursor
+
+        def _sse_write(self, text: str) -> None:
+            self.wfile.write(text.encode("utf-8"))
+            self.wfile.flush()
+
+        def _sse_frame(self, name: str, event_id: Optional[int], payload: Any) -> None:
+            data = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            header = ""
+            if event_id is not None:
+                header = "id: {}\n".format(int(event_id))
+            self._sse_write(
+                "{}event: {}\ndata: {}\n\n".format(header, name, data)
+            )
+
         def _handle_webhook(self, path: str, conn, request_id: str) -> None:
             parts = path.split("/")
             if len(parts) != 4 or not re.match(r"^[A-Za-z0-9_.-]{1,64}$", parts[3]):
@@ -2310,11 +2545,66 @@ def _rate_limit(conn: sqlite3.Connection, token: str, limit: int, window: int = 
     return int(count) <= limit
 
 
+def _number_setting(
+    conn: sqlite3.Connection, name: str, default: float, minimum: float
+) -> float:
+    raw = get_setting(conn, name, None)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
+def _resync_reason(
+    conn: sqlite3.Connection, after: int, latest: int, max_lag: int
+) -> Optional[str]:
+    """Why a cursor cannot be replayed, or ``None`` when it can.
+
+    Three distinct gaps, three names a client can branch on: an id this log
+    never issued (``future``), an id whose successor rows were trimmed
+    (``truncated``), and a cursor too far behind to replay without building the
+    backlog the bound exists to prevent (``lag``).
+    """
+    if after > latest:
+        return "future"
+    if after < events.first_id(conn) - 1:
+        return "truncated"
+    if latest - after > max_lag:
+        return "lag"
+    return None
+
+
 def _prometheus(conn: sqlite3.Connection) -> str:
     lines = ["# TYPE daythread_metric gauge"]
     for name, value in obs.snapshot(conn).items():
         safe = re.sub(r"[^a-zA-Z0-9_]", "_", name)
         lines.append("daythread_{} {}".format(safe, value))
+    # The event stream's counters describe this process, not the database: a
+    # client that reconnects after a restart is new, and stale rows would lie.
+    sse = events.counters()
+    lines.append("# TYPE daythread_api_sse_clients gauge")
+    lines.append("daythread_api_sse_clients {}".format(events.active_clients()))
+    lines.append("# TYPE daythread_api_sse_queue_depth gauge")
+    lines.append(
+        "daythread_api_sse_queue_depth {}".format(events.queue_depth())
+    )
+    lines.append("# TYPE daythread_api_sse_events counter")
+    lines.append("daythread_api_sse_events {}".format(int(sse.get("events", 0))))
+    lines.append("# TYPE daythread_api_sse_resync counter")
+    lines.append("daythread_api_sse_resync {}".format(int(sse.get("resync", 0))))
+    lines.append("# TYPE daythread_api_sse_dropped counter")
+    lines.append("daythread_api_sse_dropped {}".format(int(sse.get("dropped", 0))))
+    lines.append("# TYPE daythread_api_sse_heartbeats counter")
+    lines.append(
+        "daythread_api_sse_heartbeats {}".format(int(sse.get("heartbeats", 0)))
+    )
+    lines.append("# TYPE daythread_api_sse_connected counter")
+    lines.append(
+        "daythread_api_sse_connected {}".format(int(sse.get("connected", 0)))
+    )
     egress = net.stats()
     lines.append("# TYPE daythread_net_denied_total counter")
     lines.append("daythread_net_denied_total {}".format(egress["denied_total"]))
@@ -2415,6 +2705,40 @@ def _openapi() -> Dict[str, Any]:
         "paths": {
             "/v1/health": {"get": {"summary": "Health check", "security": []}},
             "/v1/version": {"get": {"summary": "Version"}},
+            "/v1/events": {
+                "get": {
+                    "summary": "Stream typed events",
+                    "description": (
+                        "Server-sent events, authenticated with the bearer token "
+                        "(never in the URL). Frames carry `id: <n>`, `event: "
+                        "run|approval|notification|sync|resync|heartbeat`, and a "
+                        "`data` object of ids and scalars only. Reconnect with "
+                        "Last-Event-ID to replay; an id the log cannot serve "
+                        "answers `resync` with `{latest, reason}` where reason is "
+                        "`truncated`, `lag`, or `future`. `heartbeat` frames carry "
+                        "no id, so they never move the client's cursor. The "
+                        "per-token stream cap (`api.sse_max_clients`, default 16) "
+                        "answers 429 with Retry-After instead of queueing the "
+                        "client."
+                    ),
+                    "parameters": [
+                        {
+                            "name": "Last-Event-ID",
+                            "in": "header",
+                            "schema": {"type": "integer"},
+                            "description": "The id of the last event already seen.",
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "text/event-stream of typed events",
+                            "content": {"text/event-stream": {}},
+                        },
+                        "401": {"description": "Missing or wrong bearer token"},
+                        "429": {"description": "Per-token stream limit is in use"},
+                    },
+                }
+            },
             "/v1/today": {"get": {"summary": "Morning or evening brief"}},
             "/v1/facts": {
                 "get": {"summary": "List facts", "parameters": [_limit(), _offset()]},
@@ -2541,6 +2865,57 @@ def _openapi() -> Dict[str, Any]:
                 }
             },
             "/v1/runs/{id}/reject": {"post": {"summary": "Reject a run"}},
+            "/v1/runs/{id}/wake": {
+                "post": {
+                    "summary": "Wake a run a durable wait suspended",
+                    "description": (
+                        "Answers 409 unless the run is `waiting`. Waking is "
+                        "explicit, so it does not wait for `wake_at`; the wake "
+                        "record keeps `late_by_seconds` when the timer was already "
+                        "due, and the run resumes from the same checkpoint under "
+                        "the normal lease/fencing claim."
+                    ),
+                }
+            },
+            "/v1/human_tasks": {
+                "get": {
+                    "summary": "List human tasks",
+                    "description": (
+                        "A human task is a durable question a run is waiting on. "
+                        "`status` is one of pending, answered, timed_out; "
+                        "`pending` in the payload is the count of pending tasks "
+                        "across the store."
+                    ),
+                    "parameters": [
+                        {
+                            "name": "status",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["pending", "answered", "timed_out"],
+                            },
+                        },
+                        _limit(),
+                    ],
+                }
+            },
+            "/v1/human_tasks/{id}": {"get": {"summary": "Get a human task"}},
+            "/v1/human_tasks/{id}/answer": {
+                "post": {
+                    "summary": "Answer a pending human task",
+                    "description": (
+                        "The body is `{\"response\": {...}}`. The answer validates "
+                        "against the task's JSON schema; unknown keys, missing "
+                        "required keys and wrong types answer 400 with the field "
+                        "path. Only a pending, unexpired task accepts an answer "
+                        "(409 otherwise), and the bearer token acts as the "
+                        "assignee `user`, so a task assigned to a device must be "
+                        "answered on that device. Answering never approves a run: "
+                        "it only makes a waiting run due, and the scheduler or "
+                        "this request wakes it through the same path as a timer."
+                    ),
+                }
+            },
             "/v1/runs/{id}/undo": {"post": {"summary": "Undo a run"}},
             "/v1/runs/{id}/compensate": {
                 "post": {

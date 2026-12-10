@@ -214,6 +214,23 @@ def reflected_hash(
     return row["payload_hash"] if row is not None else None
 
 
+def known_version(conn: sqlite3.Connection, table: str, entity_id: str) -> int:
+    """Highest version this database has seen for one entity.
+
+    An unresolved conflict stores a peer version this device saw but refused to
+    apply. A local write must base on that version, not on the lower applied
+    version, or the peer reads the write as a stale branch and records a second
+    conflict instead of applying the decision.
+    """
+    applied = latest_version(conn, table, entity_id)
+    row = conn.execute(
+        "SELECT MAX(remote_version) FROM sync_conflicts "
+        "WHERE entity_table = ? AND entity_id = ? AND resolved_at IS NULL",
+        (table, entity_id),
+    ).fetchone()
+    return max(applied, int(row[0] or 0))
+
+
 def latest_version(conn: sqlite3.Connection, table: str, entity_id: str) -> int:
     """Version this database knows for one entity, or 0 for an unseen row.
 
@@ -268,9 +285,13 @@ def record(
     encoded = text.encode("utf-8")
     if len(encoded) > MAX_PAYLOAD_BYTES:
         raise ValueError("sync payload is larger than {} bytes".format(MAX_PAYLOAD_BYTES))
-    version = _next_version(conn, table)
     if base_version is None:
-        base_version = latest_version(conn, table, entity_id)
+        base_version = known_version(conn, table, entity_id)
+    # The counter must be at least the base the op names, including a rival
+    # version recorded in a conflict and never applied here; otherwise the op
+    # reuses a number the peer already published.
+    _bump_counter(conn, table, int(base_version))
+    version = _next_version(conn, table)
     op_id = uuid4().hex
     stamp = utc_now()
     owner = device or device_id(conn)
@@ -1373,6 +1394,12 @@ def resolve_conflict(
                         conflict_id, exc
                     )
                 )
+        # The stale gate above compares the caller's ``expected_local_version``
+        # with the applied version. The recorded op must instead base on the
+        # higher version this device has *seen* for the entity, including the
+        # rival row's ``remote_version``: that is the version the peer is at,
+        # so a lower base makes the decision look like a stale branch there.
+        base_version = known_version(conn, table, entity_id)
         if not live_row and mode == "keep_local":
             # The row is a tombstone locally, so the decision to propagate is
             # the deletion itself. An ``update`` op would be a row a fresh peer
@@ -1381,9 +1408,9 @@ def resolve_conflict(
             # row that was never there answer ``gone`` -- B1 again, one device
             # further out. A delete op is what the local delete sends too: a
             # peer applies a tombstone against a missing row.
-            op = record_tombstone(conn, table, entity_id, base_version=local_version)
+            op = record_tombstone(conn, table, entity_id, base_version=base_version)
         else:
-            op = _record_current(conn, table, entity_id, local_version)
+            op = _record_current(conn, table, entity_id, base_version)
         stamp = utc_now()
         closed = conn.execute(
             "UPDATE sync_conflicts SET resolved_at = ? "

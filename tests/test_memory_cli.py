@@ -66,7 +66,7 @@ class MemoryCliTest(unittest.TestCase):
             "fact", "add", "--type", "person", "--subject", "maya",
             "--predicate", "role", "--value", "founder", "--importance", "2",
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("validation_error", err)
         self.assertIn("importance", err)
 
@@ -129,10 +129,10 @@ class MemoryCliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["archived"], 0)
         code, out, err = self.cli("fact", "importance", fact["id"], "3")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("validation_error", err)
         code, out, err = self.cli("--json", "fact", "explain-score", "missing")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 3)
         self.assertIn("not_found", err)
 
     def test_conflicts_json_and_resolve(self):
@@ -152,7 +152,7 @@ class MemoryCliTest(unittest.TestCase):
         code, out, err = self.cli(
             "--json", "fact", "resolve", cluster["id"], "--merge", ""
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("validation_error", err)
         code, out, err = self.cli(
             "--json", "fact", "resolve", cluster["id"],
@@ -172,7 +172,7 @@ class MemoryCliTest(unittest.TestCase):
             "--json", "fact", "resolve", cluster["id"],
             "--merge", "UTC",
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("validation_error", err)
 
     def test_conflict_text_output_shows_taint(self):
@@ -232,10 +232,10 @@ class MemoryCliTest(unittest.TestCase):
         code, out, err = self.cli(
             "--json", "fact", "import", str(vault), "--strict"
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("validation_error", err)
         code, out, err = self.cli("fact", "import", str(self.home / "missing"))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("not exist", err)
 
     def test_markdown_import_accepts_format_and_path_option(self):
@@ -251,7 +251,7 @@ class MemoryCliTest(unittest.TestCase):
         self.assertEqual(result["vault"], "notes")
         self.assertEqual(result["counts"]["new"], 1)
         code, out, err = self.cli("fact", "import")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("needs a path", err)
 
     def test_json_import_remains_compatible(self):
@@ -274,6 +274,43 @@ class MemoryCliTest(unittest.TestCase):
         code, out, err = self.cli("--json", "fact", "import", str(path))
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["imported"], 1)
+        self.assertEqual(len(memory.list_facts(self._conn())), 1)
+
+    def test_json_import_dry_run_writes_nothing(self):
+        path = self.home / "facts.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "facts": [
+                        {
+                            "subject_type": "person",
+                            "subject_id": "maya",
+                            "predicate": "role",
+                            "object": "founder",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Explicit and inferred JSON both honour --dry-run.
+        for extra in (("--format", "json"), ()):
+            code, out, err = self.cli(
+                "--json", "fact", "import", str(path), "--dry-run", *extra
+            )
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            self.assertTrue(result["dry_run"])
+            self.assertEqual(result["imported"], 1)
+            self.assertEqual(memory.list_facts(self._conn()), [])
+        code, out, err = self.cli("fact", "import", str(path), "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("would import 1 fact(s)", out)
+        self.assertEqual(memory.list_facts(self._conn()), [])
+        # A real import still writes and does not claim to be a dry run.
+        code, out, err = self.cli("--json", "fact", "import", str(path))
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["dry_run"])
         self.assertEqual(len(memory.list_facts(self._conn())), 1)
 
     def _conn(self):

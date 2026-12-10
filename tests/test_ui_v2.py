@@ -9,11 +9,11 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import ledger, runtime, ui
+from daythread import ledger, memory, runtime, scheduler, ui, webhook
 from daythread.db import canonical, connect, init_db, set_setting
 from daythread.server import ApiServer
 
@@ -136,6 +136,60 @@ class TodayHome(UiV2Test):
         self.assertIn("send the deck", body)
 
 
+class TodayHero(UiV2Test):
+    def _task(self, task_id="t1", title="review the deck", status="open"):
+        self.conn.execute(
+            "INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES(?,?,?,?,?)",
+            (task_id, title, status, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+        self.conn.commit()
+
+    def test_hero_counts_have_stable_anchors(self):
+        self.fact("maya", "send the deck")
+        self._task()
+        self.pending()
+        _, _, body = self.get("/ui")
+        self.assertEqual(body.count('class="hero-stat"'), 4)
+        self.assertIn(
+            '<a class="hero-stat" href="#schedule"><strong>0</strong>'
+            "<span>events</span></a>",
+            body,
+        )
+        self.assertIn(
+            '<a class="hero-stat" href="#queue"><strong>1</strong>'
+            "<span>needs you</span></a>",
+            body,
+        )
+        self.assertIn(
+            '<a class="hero-stat" href="#tasks"><strong>1</strong>'
+            "<span>open task</span></a>",
+            body,
+        )
+        self.assertIn(
+            '<a class="hero-stat" href="/ui/runs"><strong>1</strong>'
+            "<span>recent run</span></a>",
+            body,
+        )
+
+    def test_empty_states_name_the_missing_source(self):
+        _, _, body = self.get("/ui")
+        self.assertIn("Nothing learned yet.", body)
+        self.assertIn("No runs yet.", body)
+        self.assertIn("No connected sources yet.", body)
+        self.assertNotIn("No sources yet.", body)
+
+    def test_agent_title_carries_the_full_intent(self):
+        intent = "send the quarterly deck to every regional lead"
+        run = self.pending(intent=intent)
+        _, _, body = self.get("/ui")
+        self.assertIn(
+            'class="agent-title" href="/ui/runs/{}" title="{}"'.format(
+                run["id"], intent
+            ),
+            body,
+        )
+
+
 class Palette(UiV2Test):
     def test_fuzzy_match_runs_facts_connectors(self):
         items = ui.palette_items(
@@ -155,6 +209,21 @@ class Palette(UiV2Test):
         self.assertEqual(ui.fuzzy_match("message.send", items)[0]["kind"], "run")
         self.assertEqual(ui.fuzzy_match("msgsnd", items)[0]["kind"], "run")
         self.assertEqual(ui.fuzzy_match("zzzz", items), [])
+
+    def test_theme_toggle_offers_light_and_dark(self):
+        _, _, body = self.get("/ui")
+        self.assertIn('class="theme-switch" role="group" aria-label="Theme"', body)
+        for option in ("auto", "light", "dark"):
+            self.assertIn('data-theme-option="{}"'.format(option), body)
+        self.assertIn('aria-pressed="true"', body)
+        self.assertIn("daythread-theme", body)
+        self.assertIn("(prefers-color-scheme: dark)", body)
+        self.assertNotIn("onclick=", body)
+        # Both palettes ship in the same stylesheet; dark is a token swap.
+        self.assertIn("html[data-theme=dark]", ui._CSS)
+        self.assertIn("--bg:#f4ede1", ui._CSS)
+        self.assertIn("--bg:#14100b", ui._CSS)
+        self.assertIn("--on-accent:", ui._CSS)
 
     def test_page_embeds_palette_data_and_cmdk(self):
         self.fact("maya", "send the deck")
@@ -270,8 +339,9 @@ class Security(UiV2Test):
         self.conn.commit()
         _, _, today = self.get("/ui")
         _, _, approvals = self.get("/ui/approvals")
-        self.assertEqual(today.count("<script"), 2)
-        self.assertEqual(approvals.count("<script"), 2)
+        # JSON payload + app script + the theme boot script.
+        self.assertEqual(today.count("<script"), 3)
+        self.assertEqual(approvals.count("<script"), 3)
         self.fact("xss", "<script>alert(1)</script>")
         _, _, today = self.get("/ui")
         self.assertIn("\\u003c", today)
@@ -693,6 +763,182 @@ class RunsLedger(UiV2Test):
         self.conn.commit()
         self.assertEqual(self.get("/ui/runs")[0], 404)
         self.assertEqual(self.get("/ui/runs/{}".format(run["id"]))[0], 404)
+
+
+class SystemHealth(UiV2Test):
+    def test_empty_db_is_unknown_and_fails_closed(self):
+        status, _, body = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertIn('data-system-health="unknown"', body)
+        for marker in (
+            "data-scheduler-panel",
+            "data-webhook-panel",
+            "data-breaker-panel",
+            "data-connector-health-panel",
+        ):
+            self.assertIn(marker, body)
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get("/ui/system")[0], 404)
+
+    def test_a_scheduler_tick_turns_health_ok(self):
+        scheduler.tick(
+            self.conn,
+            self.home,
+            "morning",
+            now=datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc),
+        )
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-system-health="ok"', body)
+
+    def test_a_failed_connector_flips_health_to_attention(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO connectors"
+            "(id, version, status, scopes, connected_at, last_sync, token_ref, error) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "local.rss",
+                "1.0.0",
+                "connected",
+                "[]",
+                now,
+                now,
+                None,
+                "feed <script>alert(1)</script> failed",
+            ),
+        )
+        self.conn.commit()
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-system-health="attention"', body)
+        self.assertIn("1 connector last sync failed", body)
+        self.assertIn('data-connector-health="local.rss"', body)
+        self.assertNotIn("<script>alert(1)</script>", body)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
+
+    def test_expiring_subscription_is_counted(self):
+        expires = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        webhook.create_subscription(
+            self.conn, self.home, "ops", expires_at=expires
+        )
+        self.conn.commit()
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-webhook="ops"', body)
+        self.assertIn("1 webhook subscription needs renewal", body)
+        self.assertIn('data-system-health="attention"', body)
+
+    def test_a_paused_subscription_is_not_a_renewal(self):
+        expires = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        webhook.create_subscription(
+            self.conn, self.home, "paused-ops", expires_at=expires
+        )
+        webhook.set_subscription_status(self.conn, "paused-ops", "paused")
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-webhook="paused-ops"', body)
+        self.assertNotIn("needs renewal", body)
+        self.assertNotIn("expire within", body)
+        self.assertIn('data-system-health="ok"', body)
+
+    def test_scheduler_badge_does_not_look_like_an_error_payload(self):
+        # #124 reads every "error": "<word>" literal under daythread/ as an
+        # emitted error code. The scheduler badge maps status values to tones,
+        # so it must not build that mapping from a code-shaped literal.
+        source = Path(ui.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r'"error":\s*"[a-z0-9_]+"')
+
+    def test_an_open_breaker_is_listed(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT INTO circuit_breakers"
+            "(key, state, failures, opened_at, next_probe_at, updated_at) "
+            "VALUES(?,?,?,?,?,?)",
+            ("message.send", "open", 3, now, now, now),
+        )
+        self.conn.commit()
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-breaker="message.send"', body)
+        self.assertIn("3 failures", body)
+        self.assertIn('data-system-health="attention"', body)
+
+
+class FactWhy(UiV2Test):
+    def add_fact(self, **kwargs):
+        fact = memory.add_fact(
+            self.conn, "person", "maya", "timezone", "Asia/Shanghai", **kwargs
+        )
+        self.conn.commit()
+        return fact
+
+    def test_detail_lists_evidence_and_extraction(self):
+        fact = self.add_fact()
+        status, _, body = self.get("/ui/facts/{}".format(fact["id"]))
+        self.assertEqual(status, 200)
+        self.assertIn('data-fact-detail="{}"'.format(fact["id"]), body)
+        self.assertIn("Asia/Shanghai", body)
+        self.assertIn("data-evidence-panel", body)
+        self.assertIn('data-evidence="{}"'.format(fact["primary_evidence_id"]), body)
+        self.assertIn("relation asserted", body)
+        self.assertIn("data-extraction-panel", body)
+        self.assertIn(
+            'data-event="{}"'.format(fact["provenance"][0]), body
+        )
+        self.assertIn('href="/ui/facts"', body)
+
+    def test_memory_rows_link_to_their_why_page(self):
+        fact = self.add_fact()
+        status, _, body = self.get("/ui/facts")
+        self.assertEqual(status, 200)
+        self.assertIn(
+            '<a class="memory-line" href="/ui/facts/{}"'.format(fact["id"]),
+            body,
+        )
+
+    def test_evidence_snippet_is_escaped(self):
+        fact = self.add_fact()
+        payload = "<img src=x onerror=alert(1)>"
+        self.conn.execute(
+            "UPDATE evidence SET snippet = ? WHERE id = ?",
+            (payload, fact["primary_evidence_id"]),
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/facts/{}".format(fact["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(payload, body)
+        self.assertIn(html.escape(payload), body)
+
+    def test_restricted_fact_hides_value_and_snippet(self):
+        secret = "sk-live-SECRET"
+        fact = memory.add_fact(
+            self.conn,
+            "person",
+            "maya",
+            "api_key",
+            secret,
+            sensitivity="secret",
+        )
+        self.conn.commit()
+        self.conn.execute(
+            "UPDATE evidence SET snippet = ? WHERE id = ?",
+            (secret, fact["primary_evidence_id"]),
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/facts/{}".format(fact["id"]))
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret, body)
+        self.assertIn("[restricted: sensitivity=secret]", body)
+        self.assertIn('data-sensitivity="secret"', body)
+
+    def test_unknown_or_malformed_fact_ids_are_404(self):
+        self.assertEqual(self.get("/ui/facts/" + "0" * 32)[0], 404)
+        self.assertEqual(self.get("/ui/facts/not-a-fact")[0], 404)
+        self.assertEqual(self.get("/ui/facts/a/b")[0], 404)
+
+    def test_detail_fails_closed_when_ui_is_disabled(self):
+        fact = self.add_fact()
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get("/ui/facts/{}".format(fact["id"]))[0], 404)
+        self.assertEqual(self.get("/ui/facts")[0], 404)
 
 
 if __name__ == "__main__":

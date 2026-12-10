@@ -124,6 +124,25 @@ python3 -m pip install -e ".[crypto]"
 dt doctor
 ```
 
+For an isolated install that does not touch a project environment, use pipx or
+uv and pin a release tag:
+
+```bash
+pipx install "git+https://github.com/HugoXK/daythread.git@v0.25.0"
+uv tool install "git+https://github.com/HugoXK/daythread.git@v0.25.0"
+```
+
+Upgrade by reinstalling with the new tag, and roll back by pinning the
+previous one; both commands replace the installed version in place:
+
+```bash
+pipx install --force "git+https://github.com/HugoXK/daythread.git@<tag>"
+uv tool install --force "git+https://github.com/HugoXK/daythread.git@<tag>"
+```
+
+A Homebrew formula is not published yet; `#123` tracks it alongside a tap. Until
+then, `pipx`/`uv` above and the container below are the supported paths.
+
 Use a custom home:
 
 ```bash
@@ -134,7 +153,7 @@ dt init
 ## Command map
 
 ```text
-dt init | migrate | doctor | demo
+dt init | migrate | doctor | demo | completion bash|zsh|fish
 
 dt fact add|list|show|edit|rm|search|extract|history
 dt fact pin|unpin|archive|restore|importance|explain-score|decay|archive-stale
@@ -146,8 +165,8 @@ dt act <tool> --arg k=v [--idempotency-key K]
 dt runs | show | approve | reject | undo | resume | cancel | ledger
 dt policy show|set
 
-dt ask "<text>" [--task NAME] [--no-cache] [--stream]
-dt model list|usage
+dt ask "<text>" [--task NAME] [--no-cache] [--stream] [--sensitivity P]
+dt model list|usage|cache stats|clear
 
 dt mcp add|list|remove|tools|call|serve
 dt webhook secret set|rm | webhook sign | webhook events
@@ -170,7 +189,7 @@ dt relay devices add|list|remove [--file PATH]
 dt bench [--facts N] [--runs N]
 
 dt ui [--port 8765] [--no-browser]
-dt config show|set
+dt config show [--reveal]|set
 dt metrics | audit | export [--format md|json] [--include-sensitive]
 dt maintenance stats|prune [--older-than N] [--keep-runs N] [--vacuum]
 dt privacy export|forget|purge
@@ -277,10 +296,35 @@ dt config set connector.local.rss.path "/absolute/path/feed.xml"
 dt connector connect local.rss
 dt connector sync local.rss
 
+# Local notes directory (no OAuth, no network).
+dt config set connector.local.files.path "/absolute/path/notes"
+dt connector connect local.files
+dt connector sync local.files
+dt connector call local.files list_documents
+
+# Local Maildir (no OAuth, no network, no sending).
+dt config set connector.local.maildir.path "/absolute/path/Maildir"
+dt connector connect local.maildir
+dt connector sync local.maildir
+dt connector call local.maildir list_messages
+
+# Local weather cache (no OAuth, no network, no location lookup).
+dt config set connector.local.weather.path "/absolute/path/forecast.json"
+dt connector connect local.weather
+dt connector sync local.weather
+dt connector call local.weather list_forecast
+
 # Local iCalendar (no OAuth, no network; bounded 90-day recurrence window).
 dt config set connector.local.ics.path "/absolute/path/calendar.ics"
 dt connector connect local.ics
 dt connector sync local.ics
+
+# Local Git history (no OAuth, read-only, no push).
+dt config set connector.local.git.path "/absolute/path/repo"
+dt connector connect local.git
+dt connector sync local.git
+dt connector call local.git list_commits
+
 
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"
@@ -349,6 +393,23 @@ dt serve --certfile cert.pem --keyfile key.pem
 Register this loopback redirect URI in the Google Cloud console for the client:
 `http://127.0.0.1` (dynamic port). Tokens are AES-GCM encrypted at rest; sync
 happens only after an explicit authorization.
+
+### Container
+
+`make docker` builds `daythread:latest`. The image runs as uid `10001`, not
+root, and `/data` is the only writable path, so a read-only root with a data
+volume works:
+
+```bash
+docker volume create daythread-data
+docker run --rm --read-only --tmpfs /tmp \
+  -v daythread-data:/data daythread:latest doctor
+```
+
+No Docker socket is mounted. For a server, publish loopback only
+(`-p 127.0.0.1:8765:8765`) and use the token printed by
+`dt serve --print-token`; a public listener needs TLS and authentication in
+front of it.
 
 ## Architecture
 

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -21,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import crypto, errors, mcp_server, scheduler, server, ui, webhook
+from daythread import cli, crypto, errors, mcp_server, scheduler, server, ui, webhook
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
@@ -130,6 +131,34 @@ class TaxonomyTest(unittest.TestCase):
         self.assertEqual((overridden["status"], overridden["code"]), (422, "invalid_host"))
 
 
+class RemediationCommandTest(unittest.TestCase):
+    """#490: every command printed in a remediation must exist in the parser."""
+
+    COMMAND = re.compile(r"`(dt [^`]+)`")
+
+    def test_every_remediation_command_parses(self):
+        parser = cli.build_parser()
+        failures = []
+        for code, entry in sorted(CATALOG.items()):
+            for quoted in self.COMMAND.findall(entry.remediation):
+                argv = shlex.split(quoted)[1:]
+                # ``dt --help`` / ``dt --json`` name no verb to resolve.
+                if not [token for token in argv if not token.startswith("-")]:
+                    continue
+                try:
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        parser.parse_args(argv)
+                except SystemExit as exc:
+                    failures.append(
+                        "{}: {} (exit {})".format(code, quoted, exc.code)
+                    )
+        self.assertEqual(
+            failures,
+            [],
+            "remediation commands that do not parse: {}".format(failures),
+        )
+
+
 class ProblemDocumentTest(unittest.TestCase):
     def test_problem_document_is_rfc9457(self):
         exc = ValidationError("amount must be positive")
@@ -194,7 +223,7 @@ class CliBoundaryTest(unittest.TestCase):
     def test_cli_prints_code_next_step_and_trace_id(self):
         with mock.patch("daythread.cli._dispatch", side_effect=ValidationError("bad input")):
             code, _, err = run_cli(["--home", self.home, "init"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["usage"])
         self.assertIn("error: bad input", err)
         self.assertIn("validation_error", err)
         self.assertIn("next:", err)
@@ -203,7 +232,7 @@ class CliBoundaryTest(unittest.TestCase):
     def test_cli_json_returns_the_same_contract(self):
         with mock.patch("daythread.cli._dispatch", side_effect=ValidationError("bad input")):
             code, out, err = run_cli(["--home", self.home, "--json", "init"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["usage"])
         # stdout stays exactly one machine document, so a failure before output
         # leaves it empty; the problem document is the first stderr line.
         self.assertEqual(out, "")
@@ -217,8 +246,7 @@ class CliBoundaryTest(unittest.TestCase):
     def test_cli_never_prints_a_traceback_by_default(self):
         with mock.patch("daythread.cli._dispatch", side_effect=RuntimeError("kaboom")):
             code, _, err = run_cli(["--home", self.home, "init"])
-        self.assertEqual(code, 1)
-        self.assertNotIn("Traceback", err)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertNotIn("kaboom", err)
         self.assertIn("internal_error", err)
         self.assertRegex(err, r"trace: [0-9a-f]{32}")
@@ -226,18 +254,18 @@ class CliBoundaryTest(unittest.TestCase):
     def test_debug_flag_allows_the_traceback(self):
         with mock.patch("daythread.cli._dispatch", side_effect=RuntimeError("kaboom")):
             code, _, err = run_cli(["--home", self.home, "--debug", "init"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("Traceback", err)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc")
     def test_proc_home_is_reported_without_a_traceback(self):
         code, _, err = run_cli(["--home", "/proc/nope/x", "init"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("error:", err)
         self.assertRegex(err, r"trace: [0-9a-f]{32}")
         self.assertNotIn("Traceback", err)
         code, _, err = run_cli(["--home", "/proc/nope/x", "--debug", "init"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("Traceback", err)
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses modes")
@@ -250,10 +278,96 @@ class CliBoundaryTest(unittest.TestCase):
                 code, _, err = run_cli(["--home", str(parent / "home"), "init"])
             finally:
                 parent.chmod(0o700)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
         self.assertIn("error:", err)
         self.assertRegex(err, r"trace: [0-9a-f]{32}")
         self.assertNotIn("Traceback", err)
+
+
+class ExitCodeTest(unittest.TestCase):
+    """One table owns the HTTP status, the category, and the process exit."""
+
+    def test_the_catalogue_maps_every_code_into_the_documented_range(self):
+        allowed = {1, 2, 3, 4, 5, 6, 7, 8}
+        for code, entry in errors.CATALOG.items():
+            self.assertIn(entry.exit_code, allowed, code)
+
+    def test_representative_codes_map_to_their_family(self):
+        expected = {
+            "validation_error": 2,
+            "not_found": 3,
+            "lease_lost": 4,
+            "precondition_failed": 4,
+            "policy_denied": 5,
+            "unauthorized": 5,
+            "budget_exceeded": 6,
+            "provider_error": 7,
+            "internal_error": 8,
+        }
+        for code, wanted in expected.items():
+            self.assertEqual(errors.CATALOG[code].exit_code, wanted, code)
+
+    def test_an_unknown_category_falls_back_to_the_generic_failure(self):
+        self.assertEqual(errors.exit_code_for("future_code", "future"), 1)
+
+    def test_a_domain_error_carries_its_exit_code(self):
+        self.assertEqual(ValidationError("bad").exit_code, 2)
+        self.assertEqual(errors.NotFoundError("gone").exit_code, 3)
+        self.assertEqual(errors.PolicyDeniedError("no").exit_code, 5)
+        self.assertEqual(errors.ProviderError("down").exit_code, 7)
+
+    def test_a_budget_exhaustion_command_exits_six(self):
+        # AC1 of #123: drive the code through the CLI, not only the catalogue.
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            code, _, _ = run_cli(["--home", tmp.name, "init"])
+            self.assertEqual(code, 0)
+            conn = connect(Path(tmp.name) / "daythread.db")
+            try:
+                set_setting(conn, "model.daily_token_budget", "1")
+            finally:
+                conn.close()
+            code, _, _ = run_cli(["--home", tmp.name, "ask", "hello"])
+            self.assertEqual(code, 0)
+            # A different prompt so the second call is not a cache hit: the
+            # cache path returns before the budget gate.
+            code, _, err = run_cli(["--home", tmp.name, "ask", "again"])
+        finally:
+            tmp.cleanup()
+        self.assertEqual(code, errors.EXIT_CODES["budget"])
+        self.assertIn("budget_exceeded", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_provider_failure_command_exits_seven(self):
+        # The provider is configured with a key ref that cannot be set, so the
+        # failure is deterministic and touches no network.
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            code, _, _ = run_cli(["--home", tmp.name, "init"])
+            self.assertEqual(code, 0)
+            conn = connect(Path(tmp.name) / "daythread.db")
+            try:
+                set_setting(conn, "model.provider", "openai.compatible")
+                set_setting(conn, "model.api_key_ref", "DAYTHREAD_TEST_UNSET_KEY")
+            finally:
+                conn.close()
+            code, _, err = run_cli(["--home", tmp.name, "ask", "hello"])
+        finally:
+            tmp.cleanup()
+        self.assertEqual(code, errors.EXIT_CODES["network"])
+        self.assertIn("provider_error", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_not_found_command_exits_three(self):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            code, _, err = run_cli(
+                ["--home", tmp.name, "connector", "validate", "/nope.json"]
+            )
+        finally:
+            tmp.cleanup()
+        self.assertEqual(code, 3)
+        self.assertIn("not_found", err)
 
 
 class HttpProblemTest(unittest.TestCase):

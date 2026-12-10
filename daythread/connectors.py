@@ -8,10 +8,13 @@ import codecs
 import errno
 import hashlib
 import json
+import math
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -22,11 +25,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import connector_governor, controls, net, obs, syncops
@@ -136,6 +141,10 @@ class ConnectorSpec:
     # before and drops the local row when the provider no longer lists it.
     # The default keeps feed-like connectors append-only.
     reconcile: bool = False
+    # A local connector points at one file by default; a Maildir or a notes
+    # directory points at a directory. ``connect`` validates the shape
+    # before seeding the path.
+    local_path: str = "file"
 
 
 def _det_id(seed: str) -> str:
@@ -401,6 +410,7 @@ def _http_json(
     method: str = "GET",
     body: Optional[Dict[str, Any]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
+    want_headers: bool = False,
 ) -> Any:
     """Parse a provider JSON body, object or array.
 
@@ -435,12 +445,20 @@ def _http_json(
                 raw = HTTP_OPENER(request)
             else:
                 raw = net.fetch(request, timeout=30)
+            response_headers: Dict[str, str] = {}
+            if hasattr(raw, "headers"):
+                try:
+                    response_headers = {
+                        str(key).lower(): str(value)
+                        for key, value in raw.headers.items()
+                    }
+                except (AttributeError, TypeError):
+                    response_headers = {}
             if hasattr(raw, "read"):
                 raw = raw.read()
             text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-            if not text.strip():
-                return {}
-            return json.loads(text)
+            payload: Any = {} if not text.strip() else json.loads(text)
+            return (payload, response_headers) if want_headers else payload
         except urllib.error.HTTPError as exc:
             last_error = exc
             if exc.code == 429:
@@ -1374,6 +1392,7 @@ def _action_microsoft_mail_send(conn, home, token, args, opener=None):
 
 GITHUB_API = "https://api.github.com"
 GITHUB_PAGE_SIZE = 50
+GITHUB_MAX_PAGES = 3
 GITHUB_HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -1383,19 +1402,43 @@ GITHUB_HEADERS = {
 class _GitHubListing(list):
     """Sync result that also says whether the unread pass saw every thread.
 
-    GitHub pages with a ``Link`` header. This adapter deliberately reads one
-    page; a short page (fewer than ``GITHUB_PAGE_SIZE`` threads) is the whole
-    unread queue, and a full page means there may be more. Only a complete
-    pass may delete local rows, so the distinction has to travel with the
-    listing rather than be inferred from its length by the caller.
+    A short page (fewer than ``GITHUB_PAGE_SIZE`` threads) is the whole unread
+    queue, and a full page means there may be more. Only a complete pass may
+    delete local rows, so the distinction travels with the listing rather than
+    being inferred from its length by the caller.
     """
 
     def __init__(
-        self, items: List[Dict[str, Any]], complete: bool, capped: bool
+        self, items: List[Dict[str, Any]], complete: bool, capped: bool,
+        pages: int = 1,
     ) -> None:
         super(_GitHubListing, self).__init__(items)
         self.complete = complete
         self.capped = capped
+        self.pages = pages
+
+
+GITHUB_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+GITHUB_NEXT_REL_RE = re.compile(r'rel="next"')
+
+
+def _github_advertises_next(link: str) -> bool:
+    """True when the header names a ``rel="next"`` page, followable or not."""
+    return bool(GITHUB_NEXT_REL_RE.search(link or ""))
+
+
+def _github_next_url(link: str) -> Optional[str]:
+    """The next page URL when it is an ``api.github.com`` https URL.
+
+    GitHub's ``Link`` header is provider-controlled text; a next page on any
+    other host is refused rather than dereferenced, the same rule the adapter
+    already applies to a notification's ``subject.url``.
+    """
+    for match in GITHUB_NEXT_LINK_RE.finditer(link or ""):
+        parsed = urlparse(match.group(1))
+        if parsed.scheme == "https" and parsed.netloc == "api.github.com":
+            return match.group(1)
+    return None
 
 
 def _json_list(payload: Any) -> List[Any]:
@@ -1432,7 +1475,7 @@ def _sync_github_notifications(
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
     state: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Read the current unread GitHub notification queue in one bounded pass.
+    """Read the unread GitHub notification queue, following bounded Link pages.
 
     This is the read half of the GitHub connector: it asks only for unread
     notification threads and never calls a write endpoint or follows a
@@ -1440,21 +1483,44 @@ def _sync_github_notifications(
     mapping ``_http_json`` may return, hence ``_json_list``.
 
     The queue is a state mirror, so the listing is marked ``complete`` only
-    when the page was short: the caller upserts every thread and, on a
-    complete pass, deletes the rows GitHub no longer lists. A full page leaves
-    ``complete`` false, which keeps a busy inbox's rows even though the extra
-    threads are not read yet. Link-header paging is a documented follow-up.
+    when the pass saw a short page or a provider-confirmed end: the caller
+    upserts every thread and, on a complete pass, deletes the rows GitHub no
+    longer lists. A full page with a next link is followed up to
+    ``GITHUB_MAX_PAGES``; hitting the cap leaves ``complete`` false so a busy
+    inbox's rows survive. A next link on a foreign host is refused and also
+    leaves the pass incomplete, because more threads exist that were not read.
     """
-    threads = _json_list(
-        _http_json(
-            GITHUB_API + "/notifications?all=false&per_page={}".format(
-                GITHUB_PAGE_SIZE
-            ),
+    threads: List[Any] = []
+    pages = 0
+    next_url: Optional[str] = GITHUB_API + "/notifications?all=false&per_page={}".format(
+        GITHUB_PAGE_SIZE
+    )
+    complete = False
+    while next_url is not None:
+        payload, headers = _http_json(
+            next_url,
             token,
             opener,
             extra_headers=GITHUB_HEADERS,
+            want_headers=True,
         )
-    )
+        page = _json_list(payload)
+        threads.extend(page)
+        pages += 1
+        link = headers.get("link", "")
+        candidate = _github_next_url(link)
+        if len(page) < GITHUB_PAGE_SIZE:
+            complete = True
+            break
+        if candidate and pages < GITHUB_MAX_PAGES:
+            next_url = candidate
+            continue
+        # A full page that advertises a next page we may not follow (foreign
+        # host or page cap) means more threads remain. A full page whose Link
+        # header names only prev/first is the provider's last page. Missing
+        # header information proves nothing, so the pass stays incomplete.
+        complete = bool(headers) and not _github_advertises_next(link)
+        break
     items: List[Dict[str, Any]] = []
     for thread in threads:
         if not isinstance(thread, dict) or thread.get("id") is None:
@@ -1494,8 +1560,9 @@ def _sync_github_notifications(
                 },
             }
         )
-    complete = len(threads) < GITHUB_PAGE_SIZE
-    return _GitHubListing(items, complete=complete, capped=not complete)
+    return _GitHubListing(
+        items, complete=complete, capped=not complete, pages=pages
+    )
 
 
 def _action_github_list_notifications(conn, home, token, args, opener=None):
@@ -1561,6 +1628,70 @@ def _require_local_feed_file(path: Path, connector_id: str) -> None:
         raise ValidationError(
             "{} is not a regular file: dt config set connector.{}.path "
             "/absolute/path".format(path, connector_id)
+        )
+
+
+def _require_local_directory(path: Path, connector_id: str, leaf: str) -> None:
+    """Refuse at connect time a local connector path that is not a real directory.
+
+    ``leaf`` is the last segment of the path the configuration hint names
+    (``maildir``, ``repo``). Which shape that directory must have is the
+    adapter's own check, run by the caller.
+    """
+    try:
+        info = os.lstat(str(path))
+    except OSError as exc:
+        raise ValidationError(
+            "{} is not a readable directory ({}): dt config set "
+            "connector.{}.path /absolute/{}".format(
+                path, exc.strerror or exc, connector_id, leaf
+            )
+        )
+    if stat.S_ISLNK(info.st_mode):
+        raise ValidationError(
+            "{} is a symlink; point at the real directory: dt config set "
+            "connector.{}.path /absolute/{}".format(path, connector_id, leaf)
+        )
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValidationError(
+            "{} is not a directory: dt config set connector.{}.path "
+            "/absolute/{}".format(path, connector_id, leaf)
+        )
+
+
+def _require_local_maildir(path: Path, connector_id: str) -> None:
+    """Refuse at connect time a Maildir that is not a real directory.
+
+    The check is on the path itself, then on ``cur``/``new``: a symlinked root
+    is refused even if it resolves to a Maildir, and a symlinked subfolder is
+    ignored by the reader.
+    """
+    _require_local_directory(path, connector_id, "maildir")
+    if not any(_maildir_subdir(path / name) for name in ("cur", "new")):
+        raise ValidationError(
+            "{} is not a Maildir (no cur/ or new/ directory): dt config set "
+            "connector.{}.path /absolute/maildir".format(path, connector_id)
+        )
+
+
+def _require_local_git_repo(path: Path, connector_id: str) -> None:
+    """Refuse at connect time a path that is not a repository working tree."""
+    _require_local_directory(path, connector_id, "repo")
+    marker = path / ".git"
+    try:
+        marker_info = os.lstat(str(marker))
+    except OSError:
+        raise ValidationError(
+            "{} has no .git entry: dt config set connector.{}.path "
+            "/absolute/repo".format(path, connector_id)
+        )
+    if stat.S_ISLNK(marker_info.st_mode):
+        raise ValidationError(
+            "{}/.git is a symlink; point at a repository with a real .git".format(path)
+        )
+    if not (stat.S_ISDIR(marker_info.st_mode) or stat.S_ISREG(marker_info.st_mode)):
+        raise ValidationError(
+            "{}/.git is not a directory or gitfile".format(path)
         )
 
 
@@ -1698,32 +1829,35 @@ def _refuse_dtd_with_expat(data: bytes, path: Path) -> None:
         pass
 
 
-def _read_local_feed(path: Path) -> bytes:
-    """Read a local connector file under a byte cap without following a symlink.
+def _read_local_feed(
+    path: Path, noun: str = "local feed", limit: Optional[int] = None
+) -> bytes:
+    """Read a regular file under a byte cap without following a symlink.
 
     ``Path.read_bytes`` reads the whole file before the caller can check its
     size, so a special file is opened non-blocking and refused unless regular.
+    ``noun`` only shapes the refusal text for the caller's file kind.
     """
+    if limit is None:
+        limit = LOCAL_FEED_MAX_BYTES
     flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
         handle = os.open(str(path), flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ProviderError(
-                "local connector file {} is a symlink; point at the real file".format(path)
+                "{} {} is a symlink; point at the real file".format(noun, path)
             )
         raise ProviderError(
-            "local connector file {} cannot be read: {}".format(path, exc.strerror or exc)
+            "{} {} cannot be read: {}".format(noun, path, exc.strerror or exc)
         )
     try:
         info = os.fstat(handle)
         if not stat.S_ISREG(info.st_mode):
-            raise ProviderError("local connector file {} is not a regular file".format(path))
-        if info.st_size > LOCAL_FEED_MAX_BYTES:
+            raise ProviderError("{} {} is not a regular file".format(noun, path))
+        if info.st_size > limit:
             raise ProviderError(
-                "local connector file {} is larger than the {} byte limit".format(
-                    path, LOCAL_FEED_MAX_BYTES
-                )
+                "{} {} is larger than the {} byte limit".format(noun, path, limit)
             )
         chunks = []
         total = 0
@@ -1732,17 +1866,15 @@ def _read_local_feed(path: Path) -> bytes:
             if not chunk:
                 break
             total += len(chunk)
-            if total > LOCAL_FEED_MAX_BYTES:
+            if total > limit:
                 raise ProviderError(
-                    "local connector file {} is larger than the {} byte limit".format(
-                        path, LOCAL_FEED_MAX_BYTES
-                    )
+                    "{} {} is larger than the {} byte limit".format(noun, path, limit)
                 )
             chunks.append(chunk)
         return b"".join(chunks)
     except OSError as exc:
         raise ProviderError(
-            "local connector file {} cannot be read: {}".format(path, exc.strerror or exc)
+            "{} {} cannot be read: {}".format(noun, path, exc.strerror or exc)
         )
     finally:
         try:
@@ -1801,6 +1933,542 @@ def _sync_local_rss(
             }
         )
     return items
+
+
+class _MaildirListing(list):
+    """Sync result that says how many leading items are unread mail.
+
+    ``sync`` slices a listing to ``connector.max_items``. Maildir hands its
+    unread messages first and only then the newest read mail, so the slice keeps
+    unread mail ahead of read mail. A plain timestamp sort would let a newer read
+    message displace an older unread one out of the window, and no later pass
+    would bring it back.
+    """
+
+    def __init__(self, items: List[Dict[str, Any]], unread_ids) -> None:
+        super(_MaildirListing, self).__init__(items)
+        self.unread_ids = frozenset(unread_ids)
+
+
+#: Maildir sync bounds. One pass scans at most 2000 messages, and one message
+#: never exceeds 2 MiB; a larger or unreadable file is skipped rather than
+#: failing the whole folder. There is deliberately no smaller staging cap: the
+#: drop of already-stored rows runs on this full list in ``sync``, so capping it
+#: here would hide every message past the cap from every later pass.
+MAILDIR_MAX_SCANNED = 2000
+MAILDIR_MAX_MESSAGE_BYTES = 2 * 1024 * 1024
+MAILDIR_BODY_CHARS = 2000
+
+
+def _maildir_subdir(folder: Path) -> bool:
+    """True for a real ``cur``/``new`` directory, false for a symlink or file."""
+    try:
+        info = os.lstat(str(folder))
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _maildir_files(root: Path) -> List[Path]:
+    """Regular message files under ``cur`` and ``new``, newest first.
+
+    A symlinked message or a special file is skipped: the reader opens with
+    ``O_NOFOLLOW``, so it could never be read anyway, and skipping it keeps a
+    planted link from failing (or silencing) the rest of the folder.
+    """
+    found: List[Tuple[float, Path]] = []
+    scanned = 0
+    # ``new/`` holds unread mail and is small by construction; scan it before
+    # ``cur/`` so a large read folder cannot consume the budget and starve the
+    # messages this connector exists to surface. Within a folder, Maildir names
+    # begin with a delivery timestamp, so a reverse-name order keeps the newest
+    # files before the budget runs out.
+    for name in ("new", "cur"):
+        folder = root / name
+        if not _maildir_subdir(folder):
+            continue
+        try:
+            entries = sorted(
+                folder.iterdir(), key=lambda entry: entry.name, reverse=True
+            )
+        except OSError:
+            continue
+        for entry in entries:
+            if scanned >= MAILDIR_MAX_SCANNED:
+                break
+            scanned += 1
+            try:
+                info = os.lstat(str(entry))
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            found.append((info.st_mtime, entry))
+        if scanned >= MAILDIR_MAX_SCANNED:
+            break
+    found.sort(key=lambda pair: (-pair[0], pair[1].name))
+    return [path for _, path in found]
+
+
+def _maildir_body(message: Any) -> str:
+    """The first inline text/plain part, whitespace-collapsed and capped."""
+    parts = list(message.walk()) if message.is_multipart() else [message]
+    for part in parts:
+        if part.get_content_type() != "text/plain":
+            continue
+        if "attachment" in str(part.get("Content-Disposition") or "").lower():
+            continue
+        try:
+            payload = part.get_payload(decode=True)
+        except Exception:  # noqa: BLE001 - a bad transfer encoding is one bad part
+            continue
+        if payload is None:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            text = payload.decode(charset, errors="replace")
+        except LookupError:
+            # A bogus charset label is common in bulk mail; replace undecodable
+            # bytes rather than aborting the whole folder.
+            text = payload.decode("utf-8", errors="replace")
+        return re.sub(r"\s+", " ", text).strip()[:MAILDIR_BODY_CHARS]
+    return ""
+
+
+def _maildir_attachments(message: Any) -> List[Dict[str, Any]]:
+    """Attachment metadata only; the bytes are counted, never stored."""
+    if not message.is_multipart():
+        return []
+    result: List[Dict[str, Any]] = []
+    for part in message.walk():
+        filename = part.get_filename()
+        if not filename:
+            continue
+        try:
+            size = len(part.get_payload(decode=True) or b"")
+        except Exception:  # noqa: BLE001 - metadata survives a bad payload
+            size = 0
+        result.append(
+            {
+                "filename": str(filename)[:200],
+                "content_type": part.get_content_type(),
+                "bytes": size,
+            }
+        )
+    return result
+
+
+def _maildir_time(message: Any, path: Path) -> str:
+    """The Date header in UTC, falling back to the file mtime."""
+    value = message.get("Date")
+    if value:
+        try:
+            parsed = parsedate_to_datetime(str(value))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            parsed = None
+        if parsed is not None:
+            try:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return (
+                    parsed.astimezone(timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                )
+            except (OverflowError, OSError, ValueError):
+                pass
+    try:
+        mtime = os.lstat(str(path)).st_mtime
+    except OSError:
+        mtime = 0.0
+    try:
+        return (
+            datetime.fromtimestamp(mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    except (OverflowError, OSError, ValueError):
+        return datetime(1970, 1, 1, tzinfo=timezone.utc).isoformat()
+
+
+def _action_local_maildir_list_messages(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.maildir", kind="message")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_maildir(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a Maildir folder without a socket, a send, or an attachment body."""
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.maildir has no configured path; set connector.local.maildir.path "
+            "and run dt connector connect local.maildir"
+        )
+    root = Path(raw_path)
+    # ``is_dir()`` follows a symlink, so re-run the connect-time shape check at
+    # sync time: replacing the configured folder with a link after connect must
+    # not index mail from outside the configured path.
+    _require_local_maildir(root, "local.maildir")
+    built: List[Tuple[bool, Dict[str, Any]]] = []
+    for path in _maildir_files(root):
+        try:
+            # One unreadable, unparsable, or otherwise broken message is skipped;
+            # the rest of the folder still syncs, matching #87's per-item policy.
+            data = _read_local_feed(
+                path, noun="maildir message", limit=MAILDIR_MAX_MESSAGE_BYTES
+            )
+            # ``compat32`` keeps headers as raw strings: the modern policy parses
+            # a Date header eagerly and an out-of-range year would raise before
+            # ``_maildir_time`` can fall back to the file mtime.
+            message = BytesParser(policy=policy.compat32).parsebytes(data)
+            message_id = str(message.get("Message-ID") or "").strip().strip("<>")
+            subject = re.sub(r"\s+", " ", str(message.get("Subject") or "")).strip()
+            body = _maildir_body(message)
+            payload: Dict[str, Any] = {
+                "sender": re.sub(
+                    r"\s+", " ", str(message.get("From") or "")
+                ).strip()[:320],
+                "subject": subject[:200] or "(no subject)",
+                "snippet": body[:280],
+                "body": body,
+                "ts": _maildir_time(message, path),
+            }
+            attachments = _maildir_attachments(message)
+            if attachments:
+                payload["attachments"] = attachments
+            built.append(
+                (
+                    path.parent.name == "new",
+                    {
+                        "kind": "message",
+                        "external_id": message_id
+                        or "{}/{}".format(path.parent.name, path.name),
+                        "payload": payload,
+                    },
+                )
+            )
+        except Exception:  # noqa: BLE001 - one bad message must not fail the folder
+            continue
+    # Unread mail is the reason this connector exists: keep it in the window
+    # even when older ``cur/`` mail carries a newer Date header, then fill the
+    # remaining slots with the newest read mail.
+    unread = sorted(
+        (item for is_new, item in built if is_new),
+        key=lambda item: (item["payload"]["ts"], item["external_id"]),
+        reverse=True,
+    )
+    read = sorted(
+        (item for is_new, item in built if not is_new),
+        key=lambda item: (item["payload"]["ts"], item["external_id"]),
+        reverse=True,
+    )
+    # Unread first, newest first inside each group, and no timestamp re-sort:
+    # ``sync`` drops the rows this connector already stores and only then slices
+    # to ``connector.max_items``, so a folder wider than one slice advances
+    # instead of re-reading its first page forever. A plain date sort here would
+    # push older unread mail out of that slice for good.
+    return _MaildirListing(unread + read, (item["external_id"] for item in unread))
+#: Local notes indexing bounds. One pass reads at most 500 documents out of a
+#: 5000-file scan, eight directories deep; a text file is capped at 512 KiB and
+#: a PDF contributes metadata only. A symlink or special file is skipped.
+FILES_MAX_DOCUMENTS = 500
+FILES_MAX_SCANNED = 5000
+FILES_MAX_DEPTH = 8
+FILES_MAX_BYTES = 512 * 1024
+FILES_TEXT_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".org", ".adoc")
+FILES_PDF_SUFFIXES = (".pdf",)
+
+
+class _FilesListing(list):
+    """Files result that says whether the walk or the item cap truncated it.
+
+    ``sync`` slices every listing to ``connector.max_items`` before storing it,
+    so a mirror cannot infer completeness from the returned length. Only a pass
+    that saw the whole directory may delete a row; the flag travels with the
+    listing the way the GitHub and Feishu listings do.
+    """
+
+    def __init__(
+        self, items: List[Dict[str, Any]], complete: bool, capped: bool
+    ) -> None:
+        super(_FilesListing, self).__init__(items)
+        self.complete = complete
+        self.capped = capped
+
+
+def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
+    """Regular note files under ``root``, relative path order, and two flags.
+
+    ``os.walk`` does not follow a symlinked directory; a symlinked file is
+    skipped explicitly because the reader opens with ``O_NOFOLLOW``. Hidden
+    directories and files are ignored so a repository's ``.git`` is not indexed.
+    The second return value is true when the scan budget stopped the walk, and
+    the third when a directory could not be listed at all: without ``onerror``
+    ``os.walk`` reports an unreadable directory as an empty one, and the caller
+    must not treat that as a complete listing.
+    """
+    found: List[Path] = []
+    scanned = 0
+    unreadable = False
+
+    def _onerror(_exc: OSError) -> None:
+        # Keep walking the siblings that are readable; the flag keeps the pass
+        # from deleting the rows it merely failed to see.
+        nonlocal unreadable
+        unreadable = True
+
+    for current, dirs, names in os.walk(
+        str(root), followlinks=False, onerror=_onerror
+    ):
+        here = Path(current)
+        depth = len(here.relative_to(root).parts)
+        dirs[:] = sorted(
+            name
+            for name in dirs
+            if not name.startswith(".")
+            and not os.path.islink(os.path.join(current, name))
+        )
+        if depth >= FILES_MAX_DEPTH:
+            dirs[:] = []
+        for name in sorted(names):
+            if scanned >= FILES_MAX_SCANNED:
+                break
+            scanned += 1
+            if name.startswith("."):
+                continue
+            path = here / name
+            suffix = path.suffix.lower()
+            if suffix not in FILES_TEXT_SUFFIXES and suffix not in FILES_PDF_SUFFIXES:
+                continue
+            try:
+                info = os.lstat(str(path))
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            found.append(path)
+        if scanned >= FILES_MAX_SCANNED:
+            break
+    return found, scanned >= FILES_MAX_SCANNED, unreadable
+
+
+def _files_title(path: Path, text: str) -> str:
+    """The first Markdown heading, else the first non-empty line, else the stem."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                return heading[:200]
+            # A bare run of ``#`` is not a title; keep looking, then use the
+            # file stem rather than returning the marker itself.
+            continue
+        return stripped[:200]
+    return path.stem[:200] or "(untitled note)"
+
+
+def _files_time(path: Path) -> str:
+    try:
+        mtime = os.lstat(str(path)).st_mtime
+    except OSError:
+        mtime = 0.0
+    try:
+        return (
+            datetime.fromtimestamp(mtime, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    except (OverflowError, OSError, ValueError):
+        return datetime(1970, 1, 1, tzinfo=timezone.utc).isoformat()
+
+
+def _action_local_files_list_documents(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.files", kind="note")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_files(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Index Markdown/text notes in a directory; PDFs are metadata only."""
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.files has no configured path; set connector.local.files.path "
+            "and run dt connector connect local.files"
+        )
+    root = Path(raw_path)
+    # ``is_dir()`` follows a symlink, so re-run the connect-time shape check at
+    # sync time; a root swapped for a link after connect must not index notes
+    # from outside the configured directory.
+    _require_local_directory(root, "local.files", "notes")
+    walked, scan_capped, unreadable = _files_walk(root)
+    items: List[Dict[str, Any]] = []
+    item_capped = False
+    for index, path in enumerate(walked):
+        relative = path.relative_to(root).as_posix()
+        suffix = path.suffix.lower()
+        try:
+            size = os.lstat(str(path)).st_size
+        except OSError:
+            continue
+        payload: Dict[str, Any] = {
+            "title": path.stem[:200] or "(untitled note)",
+            "path": relative[:400],
+            "ts": _files_time(path),
+            "bytes": int(size),
+        }
+        if suffix in FILES_PDF_SUFFIXES:
+            payload["media"] = "application/pdf"
+            payload["snippet"] = "PDF, {} bytes; content is not extracted".format(size)
+            payload["body"] = ""
+        else:
+            try:
+                data = _read_local_feed(path, noun="local file", limit=FILES_MAX_BYTES)
+            except ProviderError:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            payload["media"] = "text/plain"
+            payload["title"] = _files_title(path, text)
+            payload["snippet"] = re.sub(r"\s+", " ", text).strip()[:280]
+            payload["body"] = text[:4000]
+        items.append(
+            {
+                "kind": "note",
+                "external_id": "file:{}".format(relative),
+                "payload": payload,
+            }
+        )
+        if len(items) >= FILES_MAX_DOCUMENTS:
+            # Reaching the bound on the last candidate is a complete pass; the
+            # flag is about work left behind, not about touching the number.
+            item_capped = index + 1 < len(walked)
+            break
+    capped = scan_capped or item_capped
+    return _FilesListing(
+        items, complete=not capped and not unreadable, capped=capped
+    )
+
+
+#: Weather cache bounds: a small JSON document, at most 14 forecast days.
+WEATHER_MAX_ENTRIES = 14
+WEATHER_MAX_BYTES = 256 * 1024
+
+
+def _weather_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    # ``json.loads`` accepts NaN/Infinity; storing them would write a payload
+    # that a strict JSON reader cannot parse, so a non-finite day is skipped.
+    return number if math.isfinite(number) else None
+
+
+def _action_local_weather_list_forecast(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.weather", kind="weather")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_weather(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read a cached forecast JSON file; no network and no location lookup.
+
+    The file shape is::
+
+        {"location": "Hangzhou",
+         "forecast": [{"date": "2026-12-08", "high_c": 12.0, "low_c": 4.0,
+                       "condition": "Cloudy", "precip_mm": 0.0}]}
+
+    A malformed entry is skipped; a non-object root, a missing location, or a
+    non-list forecast refuses the file with a typed provider error.
+    """
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.weather has no configured path; set connector.local.weather.path "
+            "and run dt connector connect local.weather"
+        )
+    path = Path(raw_path)
+    data = _read_local_feed(path)
+    if len(data) > WEATHER_MAX_BYTES:
+        raise ProviderError(
+            "weather cache {} is larger than the {} byte limit".format(
+                path, WEATHER_MAX_BYTES
+            )
+        )
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ProviderError("weather cache {} is not valid JSON: {}".format(path, exc))
+    if not isinstance(document, dict):
+        raise ProviderError("weather cache {} must be a JSON object".format(path))
+    location = str(document.get("location") or "").strip()
+    if not location:
+        raise ProviderError(
+            "weather cache {} has no location string".format(path)
+        )
+    forecast = document.get("forecast")
+    if not isinstance(forecast, list):
+        raise ProviderError(
+            "weather cache {} has no forecast list".format(path)
+        )
+    items: List[Dict[str, Any]] = []
+    for entry in forecast:
+        if not isinstance(entry, dict):
+            continue
+        date = str(entry.get("date") or "").strip()
+        try:
+            moment = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        high = _weather_number(entry.get("high_c"))
+        low = _weather_number(entry.get("low_c"))
+        if high is None or low is None:
+            continue
+        condition = re.sub(
+            r"\s+", " ", str(entry.get("condition") or "")
+        ).strip()[:80]
+        payload: Dict[str, Any] = {
+            "title": "{} · {}".format(location[:80], condition or date),
+            "location": location[:120],
+            "date": date,
+            "high_c": high,
+            "low_c": low,
+            "ts": moment.isoformat(),
+        }
+        if condition:
+            payload["condition"] = condition
+        precip = _weather_number(entry.get("precip_mm"))
+        if precip is not None:
+            payload["precip_mm"] = precip
+        items.append(
+            {
+                "kind": "weather",
+                "external_id": "forecast:{}:{}".format(location[:120], date),
+                "payload": payload,
+            }
+        )
+    # A forecast is a mirror: sort by date, keep today and later, then apply the
+    # 14-day bound. The provider's file order must not decide which days a user
+    # sees, and a past day is not a forecast.
+    items.sort(key=lambda item: item["payload"]["date"])
+    today = now.date().isoformat()
+    upcoming = [item for item in items if item["payload"]["date"] >= today]
+    return upcoming[:WEATHER_MAX_ENTRIES]
 
 
 ICS_HORIZON_DAYS = 90
@@ -2120,6 +2788,141 @@ def _sync_local_ics(
     return items
 
 
+#: Git read bounds. A pass asks for at most 100 commits and gives the process
+#: ten seconds; the output is parsed as four NUL-separated fields per commit.
+GIT_MAX_COMMITS = 100
+GIT_TIMEOUT_SECONDS = 10.0
+GIT_LOG_FORMAT = "%H%x00%an%x00%aI%x00%s"
+
+
+def _git_environment() -> Dict[str, str]:
+    """A minimal environment so a repository's own config cannot redirect git.
+
+    No system or global config, no pager, no prompts, no optional locks and no
+    fsmonitor: ``git log`` runs as a fixed argv in this environment and can only
+    read the repository it is pointed at.
+    """
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_PAGER": "cat",
+    }
+
+
+def _action_local_git_list_commits(conn, home, token, args, opener=None):
+    items = list_items(conn, "local.git", kind="commit")
+    return {"items": items, "count": len(items)}
+
+
+def _sync_local_git(
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read recent commits from a local repository; never push or run a hook."""
+    raw_path = str((state or {}).get("path") or "").strip()
+    if not raw_path:
+        raise ValidationError(
+            "local.git has no configured path; set connector.local.git.path "
+            "and run dt connector connect local.git"
+        )
+    root = Path(raw_path)
+    # ``is_dir()`` follows a symlink; re-run the connect-time shape check so a
+    # root (or .git) swapped for a link after connect is refused.
+    _require_local_git_repo(root, "local.git")
+    git = shutil.which("git")
+    if not git:
+        raise ProviderError("git is not installed; local.git cannot read the repository")
+    command = [
+        git,
+        "-C",
+        str(root),
+        "--no-pager",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "log.showSignature=false",
+        # Pin the output encoding so a repository-local i18n.logOutputEncoding
+        # cannot make git emit bytes we do not expect.
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
+        "-c",
+        "i18n.commitEncoding=UTF-8",
+        "log",
+        "--no-show-signature",
+        "--no-decorate",
+        "--format={}".format(GIT_LOG_FORMAT),
+        "-n",
+        str(GIT_MAX_COMMITS),
+        "--",
+    ]
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=_git_environment(),
+        )
+    except subprocess.TimeoutExpired:
+        raise ProviderError(
+            "git log in {} timed out after {}s".format(root, GIT_TIMEOUT_SECONDS)
+        )
+    except OSError as exc:
+        raise ProviderError("git cannot read {}: {}".format(root, exc))
+    stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
+    stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        detail = (stderr or stdout).strip()[:300]
+        raise ProviderError(
+            "git log in {} failed ({}): {}".format(root, proc.returncode, detail)
+        )
+    items: List[Dict[str, Any]] = []
+    # Split on LF only: ``splitlines`` also splits a carriage return inside a
+    # subject, which would drop the rest of the record.
+    for line in stdout.split("\n"):
+        fields = line.split("\x00")
+        if len(fields) != 4:
+            continue
+        sha, author, stamp, subject = fields
+        sha = sha.strip()
+        if not sha:
+            continue
+        try:
+            moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            moment = now
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        items.append(
+            {
+                "kind": "commit",
+                "external_id": sha,
+                "payload": {
+                    "title": re.sub(r"\s+", " ", subject).strip()[:200] or "(no subject)",
+                    "author": re.sub(r"\s+", " ", author).strip()[:120],
+                    "sha": sha,
+                    "short": sha[:7],
+                    "ts": moment.astimezone(timezone.utc).replace(
+                        microsecond=0
+                    ).isoformat(),
+                },
+            }
+        )
+        if len(items) >= GIT_MAX_COMMITS:
+            break
+    return items
+
 REGISTRY: Dict[str, ConnectorSpec] = {
     "mock.gcal": ConnectorSpec(
         id="mock.gcal",
@@ -2156,6 +2959,51 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read entries from a local RSS 2.0 or Atom file; no network.",
         action_handlers={"list_entries": _action_local_rss_list_entries},
     ),
+    "local.files": ConnectorSpec(
+        id="local.files",
+        name="Local notes",
+        version="1.0.0",
+        auth="local",
+        scopes=["files.read"],
+        actions=[{"name": "list_documents", "risk": "read"}],
+        sync=_sync_local_files,
+        description="Index Markdown and text files in a local directory; no network.",
+        local_path="directory",
+        reconcile=True,
+        action_handlers={
+            "list_documents": _action_local_files_list_documents,
+        },
+    ),
+
+    "local.maildir": ConnectorSpec(
+        id="local.maildir",
+        name="Local Maildir",
+        version="1.0.0",
+        auth="local",
+        scopes=["mail.read"],
+        actions=[{"name": "list_messages", "risk": "read"}],
+        sync=_sync_local_maildir,
+        description="Read messages from a local Maildir; no network, no sending.",
+        local_path="directory",
+        action_handlers={
+            "list_messages": _action_local_maildir_list_messages,
+        },
+    ),
+
+    "local.weather": ConnectorSpec(
+        id="local.weather",
+        name="Local weather cache",
+        version="1.0.0",
+        auth="local",
+        scopes=["weather.read"],
+        actions=[{"name": "list_forecast", "risk": "read"}],
+        sync=_sync_local_weather,
+        description="Read a cached forecast JSON file; no network, no location lookup.",
+        reconcile=True,
+        action_handlers={
+            "list_forecast": _action_local_weather_list_forecast,
+        },
+    ),
     "local.ics": ConnectorSpec(
         id="local.ics",
         name="Local iCalendar",
@@ -2166,6 +3014,18 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         sync=_sync_local_ics,
         description="Read a local .ics file, including bounded recurrences; no network.",
         action_handlers={"list_events": _action_local_ics_list_events},
+    ),
+    "local.git": ConnectorSpec(
+        id="local.git",
+        name="Local Git history",
+        version="1.0.0",
+        auth="local",
+        scopes=["repo.read"],
+        actions=[{"name": "list_commits", "risk": "read"}],
+        sync=_sync_local_git,
+        description="Read recent commits from a local Git repository; no push, no hooks.",
+        local_path="directory",
+        action_handlers={"list_commits": _action_local_git_list_commits},
     ),
     "google.calendar": ConnectorSpec(
         id="google.calendar",
@@ -2453,6 +3313,7 @@ def manifest(connector_id: str) -> Dict[str, Any]:
         "actions": spec.actions,
         "description": spec.description,
         "oauth_provider": spec.oauth_provider,
+        "local_path": spec.local_path,
     }
 
 
@@ -2493,7 +3354,19 @@ def connect(
         )
     if spec.auth == "local":
         path = _local_connector_path(conn, connector_id)
-        _require_local_feed_file(path, connector_id)
+        # ``local_path`` on the spec says the target is a folder rather than a
+        # file; which folder shape is acceptable is still the adapter's own
+        # check, so a connector with its own validator is matched first.
+        if connector_id == "local.git":
+            _require_local_git_repo(path, connector_id)
+        elif connector_id == "local.maildir":
+            _require_local_maildir(path, connector_id)
+        elif connector_id == "local.files":
+            _require_local_directory(path, connector_id, "notes")
+        elif spec.local_path == "directory":
+            _require_local_directory(path, connector_id, "directory")
+        else:
+            _require_local_feed_file(path, connector_id)
         # The sync callable cannot read settings, so seed the path into state.
         local_state = get_state(conn, connector_id)
         local_state["path"] = str(path)
@@ -2541,6 +3414,73 @@ def disconnect(
     return {"id": connector_id, "status": "disconnected"}
 
 
+def _connector_token_version(conn: sqlite3.Connection, connector_id: str) -> int:
+    row = conn.execute(
+        "SELECT token_version FROM connectors WHERE id = ?", (connector_id,)
+    ).fetchone()
+    if row is None or row["token_version"] is None:
+        return 1
+    return int(row["token_version"])
+
+
+def _set_connector_token_version(
+    conn: sqlite3.Connection, connector_id: str, version: int, refreshed_at: str
+) -> None:
+    conn.execute(
+        "UPDATE connectors SET token_version = ?, last_refresh_at = ? WHERE id = ?",
+        (version, refreshed_at, connector_id),
+    )
+    conn.commit()
+
+
+def _mark_token_reuse(
+    conn: sqlite3.Connection, connector_id: str, presented: int, stored: int
+) -> None:
+    """Disconnect after a rotated-out token is presented; never retry it."""
+    message = "refresh token version {} reused after version {}".format(
+        presented, stored
+    )
+    conn.execute(
+        "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+        "error = ? WHERE id = ?",
+        (message, connector_id),
+    )
+    conn.commit()
+    try:
+        obs.audit(
+            conn,
+            "connector.token_reused",
+            actor="agent",
+            target=connector_id,
+            detail={"presented_version": presented, "stored_version": stored},
+        )
+    except Exception:  # noqa: BLE001 - the disconnect already happened
+        logger.warning("could not audit token reuse for %s", connector_id)
+
+
+def _mark_grant_revoked(
+    conn: sqlite3.Connection, connector_id: str, reason: str
+) -> None:
+    """Disconnect after the provider retired the grant, keeping the code."""
+    message = "provider revoked the grant ({})".format(reason)
+    conn.execute(
+        "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+        "error = ? WHERE id = ?",
+        (message, connector_id),
+    )
+    conn.commit()
+    try:
+        obs.audit(
+            conn,
+            "connector.disconnected",
+            actor="provider",
+            target=connector_id,
+            detail={"reason": reason},
+        )
+    except Exception:  # noqa: BLE001 - the revoke already happened
+        logger.warning("could not audit grant revocation for %s", connector_id)
+
+
 def _get_token(
     conn: sqlite3.Connection,
     spec: ConnectorSpec,
@@ -2553,14 +3493,26 @@ def _get_token(
     if home is None:
         raise ValidationError("home is required for OAuth connectors")
     from .oauth import (
+        GrantRevoked,
+        ReauthorizeRequired,
+        TokenReused,
         TokenStore,
+        action_scopes,
         connector_lock,
+        enabled_actions,
         ensure_token,
         get_oauth_config,
         is_expired,
+        missing_scopes,
+        record_audit,
+        token_version,
     )
 
     target = connector_id or spec.id
+    # Only the enabled actions' scopes are required. Identity scopes are
+    # requested at authorization time but an older grant without them still
+    # works, so they are not part of the re-authorization check.
+    required = action_scopes(target, enabled_actions(conn, spec))
     store = TokenStore(conn, home)
     with connector_lock(home, target):
         token = store.load(target)
@@ -2568,19 +3520,45 @@ def _get_token(
             raise ValidationError(
                 "connector {} is not authorized: dt connector auth {}".format(target, target)
             )
+        stored = _connector_token_version(conn, target)
+        presented = token_version(token, stored)
+        if presented < stored:
+            # A refresh token from an earlier rotation is being replayed.
+            store.delete(target)
+            _mark_token_reuse(conn, target, presented, stored)
+            raise TokenReused(target, presented, stored)
         granted = token.get("scope") or token.get("scopes")
         if granted:
-            granted = _granted_scopes(granted)
-            if not oauth_scopes_ok(spec.scopes, granted):
-                raise ValidationError(
-                    "connector {} is missing scopes; re-authorize: dt connector auth {}".format(
-                        target, target
-                    )
-                )
+            missing = missing_scopes(required, _granted_scopes(granted))
+            if missing:
+                # A refresh must not widen the grant: name the missing scopes
+                # and send the user back through consent instead.
+                raise ReauthorizeRequired(target, missing)
         if is_expired(token):
-            config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
-            token = ensure_token(config, token, opener)
-            store.save(target, token)
+            if not token.get("refresh_token"):
+                raise ValidationError(
+                    "connector {} token has no refresh_token; re-authorize: "
+                    "dt connector auth {}".format(target, target)
+                )
+            config = get_oauth_config(conn, spec.oauth_provider, required, home)
+            # The exchange runs inside the lock; the old mapping stays in the
+            # vault until the response has parsed. A retired grant is not
+            # retried: drop the token, explain why, and name the fix.
+            try:
+                token = ensure_token(config, token, opener)
+            except GrantRevoked as exc:
+                store.delete(target)
+                _mark_grant_revoked(conn, target, exc.reason)
+                raise GrantRevoked(exc.reason, target)
+            refreshed_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            token["last_refresh_at"] = refreshed_at
+            # save() owns the version; the row reads it back, so a grant and a
+            # refresh cannot leave the two ledgers at different numbers.
+            token = store.save(target, token, kind="refresh")
+            _set_connector_token_version(
+                conn, target, token_version(token), refreshed_at
+            )
+            record_audit(conn, "refresh", target, token)
         return token
 
 
@@ -2609,19 +3587,54 @@ def _granted_scopes(value: Any) -> List[str]:
     return []
 
 
-def revoke(conn: sqlite3.Connection, home: Optional[Any], connector_id: str) -> Dict[str, Any]:
-    spec = get_connector(connector_id)
+def revoke(
+    conn: sqlite3.Connection,
+    home: Optional[Any],
+    connector_id: str,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+) -> Dict[str, Any]:
+    """Best-effort provider revocation, then always delete the local token."""
+    try:
+        spec = get_connector(connector_id)
+    except KeyError:
+        raise ValidationError("unknown connector: {}".format(connector_id))
+    row = conn.execute(
+        "SELECT status FROM connectors WHERE id = ?", (connector_id,)
+    ).fetchone()
+    already = row is not None and row["status"] == "disconnected"
+    provider_revocation = "local-only"
     if spec.auth == "oauth2" and home is not None:
-        from .oauth import TokenStore
+        from .oauth import TokenStore, get_oauth_config, record_audit, revoke_token
 
-        TokenStore(conn, home).delete(connector_id)
-    conn.execute(
-        "UPDATE connectors SET status = 'disconnected', token_ref = NULL WHERE id = ?",
-        (connector_id,),
-    )
-    conn.commit()
-    obs.audit(conn, "connector.revoked", actor="user", target=connector_id)
-    return {"id": connector_id, "status": "disconnected"}
+        store = None
+        token = None
+        try:
+            store = TokenStore(conn, home)
+        except Exception:  # noqa: BLE001 - an unreadable vault must not block a revoke
+            store = None
+        if store is not None:
+            token = store._load_quiet(connector_id)
+        if token:
+            try:
+                config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
+                provider_revocation = revoke_token(spec.oauth_provider, token, config, opener)
+            except Exception:  # noqa: BLE001 - the user asked for the token gone
+                provider_revocation = "failed"
+            record_audit(conn, "revoke", connector_id, token)
+        if store is not None:
+            store.delete(connector_id)
+    if not already:
+        conn.execute(
+            "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+            "error = NULL WHERE id = ?",
+            (connector_id,),
+        )
+        conn.commit()
+        obs.audit(conn, "connector.revoked", actor="user", target=connector_id,
+                  detail={"provider_revocation": provider_revocation})
+    return {"id": connector_id, "status": "disconnected",
+            "already_disconnected": already,
+            "provider_revocation": provider_revocation}
 
 
 def _action_metadata(spec: ConnectorSpec, action: str) -> Dict[str, Any]:
@@ -2925,6 +3938,44 @@ def _record_sync_failure(
             pass
 
 
+def _drop_stored_maildir_rows(
+    conn: sqlite3.Connection,
+    connector_id: str,
+    listing: "_MaildirListing",
+) -> "_MaildirListing":
+    """Drop the maildir rows this connector already stores.
+
+    A Maildir pass is a fixed, newest-first window, so without this filter a
+    folder holding more messages than ``connector.max_items`` re-reads its first
+    page forever and everything below that page — including unread mail — is
+    never stored. Filtering the stored rows hands the next pass the unseen ones,
+    and the window advances until the folder is drained. The filter therefore
+    has to see the whole window: capping the listing before this point (at 200
+    messages, say) leaves everything past the cap unreachable, because every
+    later pass re-reads that same capped window.
+    """
+    ids = [item["external_id"] for item in listing]
+    if not ids:
+        return listing
+    unread_ids = getattr(listing, "unread_ids", frozenset())
+    stored: Set[str] = set()
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            """
+            SELECT external_id FROM connector_items
+            WHERE connector = ? AND kind = 'message' AND external_id IN ({})
+            """.format(marks),
+            [connector_id] + chunk,
+        ).fetchall()
+        stored.update(row["external_id"] for row in rows)
+    if not stored:
+        return listing
+    kept = [item for item in listing if item["external_id"] not in stored]
+    return _MaildirListing(kept, set(unread_ids) & {item["external_id"] for item in kept})
+
+
 def sync(
     conn: sqlite3.Connection,
     connector_id: str,
@@ -2971,6 +4022,8 @@ def sync(
         listing = _drop_stored_task_rows(
             conn, connector_id, listing, task_cursor, task_floor
         )
+    if connector_id == "local.maildir":
+        listing = _drop_stored_maildir_rows(conn, connector_id, listing)
     items = listing[:limit]
     # Tasks are listed newest-first, so ``items`` is the newest slice of the
     # window and ``oldest`` is the floor for the rows still waiting below it.
@@ -2996,8 +4049,7 @@ def sync(
         stored = {
             row["external_id"]
             for row in conn.execute(
-                "SELECT external_id FROM connector_items "
-                "WHERE connector = ? AND kind = 'message'",
+                "SELECT external_id FROM connector_items WHERE connector = ?",
                 (connector_id,),
             ).fetchall()
         }
@@ -3135,20 +4187,27 @@ def sync(
     removed = 0
     # Only a pass that saw the whole provider queue may delete: a full page or
     # a truncated window leaves the rows GitHub did not list this time intact.
-    if reconcile and complete and len(listing) <= len(items):
-        current = {
-            item["external_id"] for item in items if item["kind"] == "message"
-        }
+    explicit_complete = hasattr(listing, "complete")
+    if reconcile and complete and (explicit_complete or len(listing) <= len(items)):
+        current = {item["external_id"] for item in listing}
         for external_id in sorted(stored - current):
+            existing = conn.execute(
+                "SELECT kind FROM connector_items "
+                "WHERE connector = ? AND external_id = ?",
+                (connector_id, external_id),
+            ).fetchone()
+            if existing is None:
+                continue
             conn.execute(
                 "DELETE FROM connector_items "
-                "WHERE connector = ? AND kind = 'message' AND external_id = ?",
+                "WHERE connector = ? AND external_id = ?",
                 (connector_id, external_id),
             )
-            conn.execute(
-                "DELETE FROM messages WHERE id = ?",
-                (_det_id("{}:{}".format(connector_id, external_id)),),
-            )
+            if existing["kind"] == "message":
+                conn.execute(
+                    "DELETE FROM messages WHERE id = ?",
+                    (_det_id("{}:{}".format(connector_id, external_id)),),
+                )
             removed += 1
 
     # A task listing that failed its own page walk reports no clean boundary and
@@ -3199,9 +4258,9 @@ def sync(
         cap_hit = bool(inserted) and (
             left > 0 or (capped and page_token is not None)
         )
-    elif reconcile and capped and (inserted or updated):
-        # A full page may hide more unread threads; say so instead of leaving
-        # the store looking complete.
+    elif reconcile and (capped or len(listing) > len(items)):
+        # The provider window or the engine slice may hide rows that this pass
+        # did not store; say so instead of leaving the mirror looking complete.
         cap_hit = True
     # Cursor and rows commit together: a watermark that moved past a row whose
     # insert failed would skip that task forever.

@@ -11,7 +11,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import obs
+from . import events, obs
 from .db import utc_now
 from .errors import NotFoundError, ValidationError, redact
 
@@ -99,6 +99,24 @@ def _preview(row: Dict[str, Any], preview: bool) -> Tuple[str, str]:
     return title, body
 
 
+def _failure_reason(returncode: int, detail: str, preview: bool) -> str:
+    """A persisted failure reason that cannot carry the preview text.
+
+    A failing ``--adapter command`` script commonly prints the argv it could
+    not handle, and on ``--preview`` that argv contains the brief, whether the
+    script echoes it exactly or quotes/serialises it. So on ``--preview`` the
+    adapter output is not persisted at all: only the exit code is. The
+    non-preview argv holds the generic body, so its redacted output stays for
+    diagnosis.
+    """
+    if preview:
+        return "adapter exited {}".format(returncode)
+    text = redact(detail)
+    if not text:
+        return "adapter exited {}".format(returncode)
+    return "adapter exited {}: {}".format(returncode, text)
+
+
 def _report(
     row: Dict[str, Any], adapter: str, status: str, reason: str,
     preview: bool = False,
@@ -167,9 +185,9 @@ def deliver(
             timeout=max(0.1, float(timeout)), check=False,
         )
         ok = proc.returncode == 0
-        error = None if ok else redact(
-            (proc.stderr or proc.stdout or "").strip()
-            or "adapter exited {}".format(proc.returncode)
+        error = None if ok else _failure_reason(
+            proc.returncode, (proc.stderr or proc.stdout or "").strip(),
+            preview,
         )
     except subprocess.TimeoutExpired:
         # The exception string carries the argv, which is the preview body on
@@ -177,6 +195,11 @@ def deliver(
         ok, error = False, "adapter timed out after {}s".format(timeout)
     except OSError as exc:
         ok, error = False, redact(str(exc))
+    except UnicodeDecodeError:
+        # The parent could not decode what the adapter wrote (a non-UTF-8
+        # locale). That is an output problem and must not be reported as an
+        # encoding failure of the notification text.
+        ok, error = False, "adapter output could not be decoded"
     except UnicodeError:
         # Defensive: a future adapter could add a non-UTF-8 argument. The row
         # must become a failed attempt, not an uncaught crash after the claim.
@@ -202,6 +225,14 @@ def deliver(
         detail={"adapter": name, "attempts": attempts, "status": status},
     )
     obs.incr(conn, "notification.delivered" if ok else "notification.failed")
+    if not preview:
+        # #105: a preview is a dry run and records nothing else, so it must not
+        # appear in the stream either.
+        events.emit_safely(
+            conn,
+            "notification",
+            {"notification_id": notification_id, "status": status, "adapter": name},
+        )
     return {
         "id": notification_id, "adapter": name, "status": status,
         "attempts": attempts, "delivered": ok, "preview": preview,

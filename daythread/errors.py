@@ -39,14 +39,14 @@ _TAXONOMY = {
     "approval_scope": (409, "conflict", False, "Re-read the approval: it was already consumed, or it is bound to a different session than the one presenting it.", "Approval scope"),
     "uncertain_outcome": (409, "conflict", False, "Inspect the step result before resuming; a non-idempotent call may have run.", "Uncertain outcome"),
     "fencing_rejected": (409, "conflict", False, "Re-read the run: a newer claim owns it, so this executor must stop without writing.", "Stale fencing token"),
-    "provider_error": (502, "network", True, "Reconnect the provider (`dt provider connect <name>`) and retry; rate limits clear on their own.", "Provider failed"),
-    "backup_error": (400, "internal", False, "Check the backup path and free space, then run `dt backup create` again.", "Backup failed"),
-    "migration_error": (500, "internal", False, "Run `dt db status`; if the plan fails again, restore from `dt db backup`.", "Migration failed"),
+    "provider_error": (502, "network", True, "Reconnect the provider (`dt connector connect <name>`) and retry; rate limits clear on their own.", "Provider failed"),
+    "backup_error": (400, "internal", False, "Check the backup path and free space, then run `dt backup --out <dir>` again.", "Backup failed"),
+    "migration_error": (500, "internal", False, "Run `dt db status`; if the plan fails again, restore from `dt backup --out <dir>`.", "Migration failed"),
     "migration_drift": (409, "conflict", False, "Restore the matching build or run `dt db migrate --accept-drift` deliberately.", "Migration drift"),
     "mcp_error": (502, "network", True, "Restart the MCP server and retry; check `dt mcp list` for its status.", "MCP server failed"),
-    "bench_error": (500, "internal", False, "Fix the failing bench scenario; `dt bench --json` names the case.", "Bench failed"),
-    "ledger_corrupt": (500, "internal", False, "Restore the ledger from `dt db backup`; a corrupted step cannot be replayed.", "Ledger corrupt"),
-    "egress_denied": (403, "policy", False, "Add the host to the network policy with `dt net allow <host>` if it is intended.", "Egress denied"),
+    "bench_error": (500, "internal", False, "Fix the failing bench scenario; `dt --json bench` names the case.", "Bench failed"),
+    "ledger_corrupt": (500, "internal", False, "Restore with `dt backup --out <dir>`, then replace the current ledger with `dt restore <file> --replace`; a corrupted step cannot be replayed.", "Ledger corrupt"),
+    "egress_denied": (403, "policy", False, "Add the host to the network policy with `dt net allowlist add <host>` if it is intended.", "Egress denied"),
     "recording_error": (500, "internal", False, "Inspect the run step named in the detail; the response could not be redacted or stored, so replay reports a missing recording instead of using it.", "Recording failed"),
     "token_permission": (500, "internal", False, "Fix the token file mode or path named in the detail, then restart the API.", "Token permission"),
     "crypto_unavailable": (501, "usage", False, "Install the optional dependency: pip install 'daythread[crypto]'.", "Encryption unavailable"),
@@ -58,8 +58,8 @@ _TAXONOMY = {
     "csrf_failed": (403, "auth", False, "Reload the page so the CSRF token matches, then submit again.", "CSRF check failed"),
     "invalid_decision": (400, "usage", False, "Send a decision of approve or reject for a pending run.", "Invalid decision"),
     "conflict": (409, "conflict", False, "Re-read the object; it changed since it was loaded.", "Conflict"),
-    "invalid_webhook_source": (400, "usage", False, "Register the sending provider with `dt webhook add` before delivering events.", "Unknown webhook source"),
-    "webhook_paused": (409, "conflict", True, "Resume the subscription with `dt webhook resume <id>` and resend the event.", "Webhook paused"),
+    "invalid_webhook_source": (400, "usage", False, "Register the sending provider with `dt webhook sub add <source>` before delivering events.", "Unknown webhook source"),
+    "webhook_paused": (409, "conflict", True, "Resume the subscription with `dt webhook sub resume <id>` and resend the event.", "Webhook paused"),
     "invalid_signature": (401, "auth", False, "Check the webhook secret configured for this subscription matches the sender.", "Invalid signature"),
     "invalid_json": (400, "usage", False, "Send a JSON object as the request body (`GET /v1/openapi.json` lists shapes).", "Invalid JSON"),
     "payload_must_be_object": (400, "usage", False, "Wrap the request body in a JSON object; arrays and scalars are rejected.", "Payload must be an object"),
@@ -106,6 +106,10 @@ class CatalogEntry(NamedTuple):
     def docs_url(self) -> str:
         return _doc_url(self.code)
 
+    @property
+    def exit_code(self) -> int:
+        return exit_code_for(self.code, self.category)
+
 
 def _doc_url(code: str) -> str:
     return "{}#{}".format(DOCS_BASE, code)
@@ -114,6 +118,40 @@ def _doc_url(code: str) -> str:
 def new_trace_id() -> str:
     """A random, unguessable trace id (32 hex characters)."""
     return secrets.token_hex(16)
+
+
+#: Process exit codes for the CLI. 0 and 1 keep their historical meaning
+#: (success, generic handled failure); 2-8 name a family so a script can branch
+#: without parsing English. The category owns the mapping, with one exception:
+#: ``not_found`` is a ``usage`` entry but a distinct exit, because a script that
+#: retries a typo is not the same as one that retries a denied action.
+EXIT_OK = 0
+EXIT_FAILED = 1
+NOT_FOUND_EXIT = 3
+EXIT_CODES = {
+    "usage": 2,
+    "conflict": 4,
+    "auth": 5,
+    "policy": 5,
+    "budget": 6,
+    "network": 7,
+    "internal": 8,
+}
+
+
+#: Codes that report a verdict rather than an error. A bench regression or a
+#: red-team corpus failure is the command's answer, so it keeps the generic
+#: ``1``; a caller branches on the JSON report, not on ``internal``.
+VERDICT_CODES = {"bench_error"}
+
+
+def exit_code_for(code: str, category: str) -> int:
+    """The process exit code for one taxonomy entry."""
+    if code in VERDICT_CODES:
+        return EXIT_FAILED
+    if code == "not_found":
+        return NOT_FOUND_EXIT
+    return EXIT_CODES.get(category, EXIT_FAILED)
 
 
 CATALOG = {
@@ -179,6 +217,10 @@ class DaythreadError(Exception):
     @property
     def docs_url(self) -> str:
         return _doc_url(self.code)
+
+    @property
+    def exit_code(self) -> int:
+        return exit_code_for(self.code, self.category)
 
     def problem(self, *, status: Optional[int] = None) -> Dict[str, Any]:
         """The RFC 9457 document for this error; the CLI --json form is the same."""

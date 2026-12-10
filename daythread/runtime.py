@@ -30,6 +30,7 @@ from . import (
     consent,
     controls,
     dlp,
+    events,
     obs,
     outbound,
     planner,
@@ -37,6 +38,7 @@ from . import (
     policy_store,
     recordings,
     sandbox,
+    timers,
 )
 from . import (
     taint as taint_store,
@@ -82,6 +84,7 @@ FINAL_STATES = (
     "undo_failed",
     "compensated",
     "compensation_failed",
+    "timed_out",
 )
 # A claim that races another writer is retried a bounded number of times with
 # exponential backoff; after that the caller gets a typed conflict, never a
@@ -121,6 +124,15 @@ def _update_state(
         _commit_fenced(
             cursor, conn, run_id, int(fencing_token), "state {}".format(state)
         )
+    # #105: the stream learns every transition from this one choke point, so a
+    # resumed or cancelled run is visible without polling.  The insert joins the
+    # caller's open transaction when there is one; otherwise it commits now.
+    events.emit_safely(
+        conn,
+        "run",
+        {"run_id": run_id, "state": state},
+        commit=not conn.in_transaction,
+    )
 
 
 def _lease_owner() -> str:
@@ -1594,6 +1606,11 @@ def propose_plan(
         trace_id=trace_id,
     )
     obs.incr(conn, "runs.created")
+    # #105: a newly proposed run is an event too; every later transition goes
+    # through ``_update_state``, so the stream sees one ordered story.
+    events.emit_safely(
+        conn, "run", {"run_id": run_id, "state": aggregate["state"]}
+    )
 
     if aggregate["state"] == "approved":
         return execute_run(conn, home, run_id)
@@ -1643,6 +1660,9 @@ def get_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
     }
     run["budget"] = json_load(run.get("budget") or "{}")
     run["checkpoint"] = json_load(run.get("checkpoint") or "{}")
+    # #60: `waiting_on` is JSON text on the row; every reader (CLI, API, UI)
+    # gets the decoded object instead of having to know the storage format.
+    run["waiting_on"] = json_load(run["waiting_on"]) if run.get("waiting_on") else {}
     run["steps"] = get_steps(conn, run_id)
     try:
         run["approvals"] = approvals.for_run(conn, run_id)
@@ -1905,6 +1925,16 @@ def approve(
     append_step(conn, run_id, "approval", approval_detail)
     obs.audit(conn, "run.approved", actor=approver, target=run_id, detail={"risk": run["risk"], **approval_detail}, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.approved")
+    events.emit_safely(
+        conn,
+        "approval",
+        {
+            "run_id": run_id,
+            "approval_id": binding["id"],
+            "decision": "approved",
+            "scope": chosen,
+        },
+    )
     execute_run(conn, home, run_id, session_id=session_id)
     return get_run(conn, run_id)
 
@@ -1921,6 +1951,15 @@ def reject(conn: sqlite3.Connection, run_id: str, approver: str = "user") -> Dic
     _update_state(conn, run_id, "rejected")
     obs.audit(conn, "run.rejected", actor=approver, target=run_id, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.rejected")
+    events.emit_safely(
+        conn,
+        "approval",
+        {
+            "run_id": run_id,
+            "approval_id": binding["id"] if binding is not None else None,
+            "decision": "rejected",
+        },
+    )
     return get_run(conn, run_id)
 
 
@@ -2144,6 +2183,11 @@ def execute_run(
     try:
         parallel = _max_parallel(conn)
         pending_steps = [step for step in steps if step["id"] not in completed]
+        # #60: a durable wait is an ordering barrier — the steps after it must
+        # not start while the run is suspended — so a plan that carries one runs
+        # sequentially even when the parallel scheduler is enabled.
+        if any(step["tool"] in timers.WAIT_TOOLS for step in pending_steps):
+            parallel = 1
         if parallel > 1 and db_file and len(pending_steps) > 1:
             failure = _execute_parallel(
                 conn,
@@ -2182,6 +2226,44 @@ def execute_run(
                         "dependency not satisfied for {}".format(step["id"]),
                         fencing_token=fencing_token,
                     )
+                if step["tool"] in timers.WAIT_TOOLS:
+                    # A wait step consumes no launch budget and runs no tool: it
+                    # either fires now (a due timestamp, an answered task) or the
+                    # run suspends here and resumes from this same checkpoint.
+                    try:
+                        paused = timers.on_step(
+                            conn,
+                            run,
+                            step,
+                            clock=clock,
+                            fencing_token=fencing_token,
+                        )
+                    except ValidationError as exc:
+                        # A wait step can refuse to continue (a human task that
+                        # already expired, a question that cannot be asked
+                        # again). The tool path below turns such a refusal into
+                        # ``_fail_run``; without the same treatment here the
+                        # exception escapes ``execute_run`` with the claim still
+                        # held, and every later ``dt resume`` re-leases the run
+                        # only to fail the same way.
+                        return _fail_run(
+                            conn,
+                            run_id,
+                            str(exc),
+                            fencing_token=fencing_token,
+                            home=home,
+                        )
+                    except BaseException:
+                        _release_lease(conn, run_id, fencing_token)
+                        raise
+                    if paused is not None:
+                        return paused
+                    completed.add(step["id"])
+                    checkpoint["completed"] = sorted(completed)
+                    _update_checkpoint(
+                        conn, run_id, checkpoint, fencing_token=fencing_token
+                    )
+                    continue
                 if launches >= int(budget["max_steps"]):
                     return _fail_run(
                         conn,

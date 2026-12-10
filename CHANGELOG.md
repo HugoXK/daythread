@@ -2,6 +2,199 @@
 
 ## Unreleased
 
+- A plan can wait without holding a process (#60). Two step tools suspend the
+  run instead of running anything: `wait.until` takes an offset-carrying `at`
+  (a naive timestamp is refused at plan time), and `human.input` takes a
+  `prompt`, a JSON `schema` and an optional `expires_in`/`assignee` and stores
+  one row in the new `human_tasks` table. The suspended run keeps no lease and
+  carries `wake_at`, `waiting_on` and `wait_reason`, so a restart does not lose
+  the wait; `dt runs --waiting` lists it, and the scheduler tick wakes a due
+  timer through the existing lease/fencing claim, so two racing ticks wake it
+  exactly once and a late wake records `late_by_seconds`. `dt run wake <id>`
+  (and `POST /v1/runs/{id}/wake`) resumes a run explicitly before `wake_at`.
+  `dt human list|show|answer` and `GET/POST /v1/human_tasks` handle the
+  questions: the answer is validated field by field against its schema (unknown
+  keys refused unless `additionalProperties: true`, and a step with no schema
+  takes a free-form object), only the assignee may
+  answer, the ledger and audit chain keep the answer's keys, SHA-256 and byte
+  count but never its value, and an answer never approves a run - it makes the
+  run due for the normal wake path. A task past `expires_at` becomes
+  `timed_out` and its run closes `timed_out` with `human_task_timed_out`.
+  Migration v42 is destructive (pre-migration snapshot) and adds the wait
+  columns, `human_tasks` and its indexes. Risk T2; undo = restore the
+  pre-migration snapshot (reverting the code alone cannot open a v42 store).
+- Native notification adapters deliver through a fixed argv (#104):
+  `osascript` on macOS, `notify-send` on Linux, or an explicit
+  `--adapter command --command PATH` that receives `title` and `body` as two
+  argv elements and never a shell. A row is claimed (`sending`, with a lease)
+  before the adapter runs, retried on failure, and moved to a terminal
+  `dead_letter` after three attempts. The body is generic by default and
+  carries the brief only with `--preview`, so a lock screen does not leak it;
+  `last_error` is redacted, and an adapter whose output the parent cannot
+  decode reports a decode failure rather than an encoding one.
+- The API can stream instead of being polled (#105): `GET /v1/events` serves
+  server-sent events authenticated with the same bearer token as every other
+  `/v1` route (never in the URL), typed as `run`, `approval`, `notification`,
+  and `sync`, with `heartbeat` frames that carry no id and never move the
+  client's cursor. Ids are monotonic and persisted in a bounded `event_log`
+  (10,000 rows / 24h by default, `api.sse_keep_rows`/`api.sse_keep_seconds`);
+  `Last-Event-ID` (or `?last_event_id=`) replays from the log, and a cursor the
+  log cannot serve contiguously gets `resync` with
+  `truncated`/`lag`/`future` instead of a silent gap. The log is the only
+  buffer: a client that stops reading is dropped after
+  `api.sse_write_timeout_seconds` and resynced rather than buffered, and
+  `api.sse_max_clients` (default 16) bounds concurrent streams per token with
+  `429` and `Retry-After`. Payloads carry ids and scalars only, so a fact body,
+  a plan, or a token cannot ride the stream. `/metrics` adds
+  `daythread_api_sse_queue_depth` and `daythread_api_sse_connected`, and the
+  first stream of a process plus every hundredth writes an `api.sse.connected`
+  audit row. The Today page ships the `fetch()`-based client when
+  `api.ui_embed_token=1`. Migration v41 adds `event_log`; the stream is
+  observability, so reverting the code leaves a table nothing reads. Risk T2;
+  undo = drop `event_log` (no canonical state is deleted).
+- The model response cache is partitioned by sensitivity (#95):
+  `normal`/`pii`/`health`/`secret` are separate entries, `secret` and `health`
+  are only written when `model.cache_allow_sensitive=1`, an unknown partition
+  is refused instead of defaulting to `normal`, and an expired or
+  mis-partitioned row is a miss. `dt ask --sensitivity P` names the partition,
+  and `dt model cache stats|clear [--partition P] [--expired-only]` inspects and
+  clears it (audited as `model.cache_cleared`). Migration v40 adds the column
+  and backfills existing rows to `normal`; reverting the code needs a restored
+  copy. Risk T1; undo = the cache refills itself, nothing canonical is deleted.
+- `dt db migrate --target N` no longer risks stranding an existing database
+  (#119). A bounded target can stop below the head version, and the old
+  snapshot rule only fired for destructive batches, so a non-destructive
+  bounded run wrote with no backup. It now refuses before writing and names the
+  target when no snapshot would be taken; take a backup or pass
+  `--no-snapshot` explicitly. A batch that does contain a destructive migration
+  snapshots as before and proceeds.
+- A performance profile is now a regression gate, not only a measurement
+  (#126): `dt profile run <scenario> --repeat N` reports the median of each
+  metric and a step-level `p95_ms`, and compares it with
+  `bench/baselines/perf.json`. A `p95_ms` more than 10% above its baseline, an
+  `rss_mb` more than 15% above it, or a lost hot index exits non-zero. Bands are
+  compared like for like: `p95_ms` blocks only on the recording host, and a
+  different `--repeat`/`seed`/`warmup` is reported without demoting it; off-host
+  `rss_mb` is judged against the absolute ceiling `thresholds.rss_absolute_mb`,
+  so the recorder's laptop reading is never a pass condition elsewhere. An
+  unmeasurable `p95_ms` or RSS is `unsupported`, never a pass, and a baseline
+  entry missing for a gated scenario follows the release/feature-branch
+  decision instead of warning and then failing on it. The step samples reach
+  the profile document in `durations_ms` (`null` = the child did not collect
+  them, `[]` = the scenario has no steps; both block and say which), and a
+  zero threshold or baseline value is refused as a recording error rather than
+  read as "no change".
+- A data migration can now be a resumable backfill (#119). Mark it
+  `kind="backfill"` and call `migrations.backfill(conn, version, name, total,
+  unit)`: each unit and its marker commit together, so an interrupted
+  `dt db migrate` resumes at the first unit that never committed and a
+  completed run is a no-op on the next start. A backfill changes rows only;
+  DDL stays atomic in a normal migration. A failed unit reports its version,
+  name and marker and leaves the previous schema version intact, and
+  `dt db status` lists an interrupted backfill with its marker.
+- CLI failures now name their family in the exit status (#123): `0` success,
+  `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
+  failed precondition, `5` policy or authentication denied, `6` budget
+  exceeded, `7` external/provider error, `8` internal. The numbers come from the
+  same `daythread/errors.py` catalogue as the HTTP status, so one table governs
+  both surfaces and a script can branch without parsing English. A bench or
+  red-team verdict keeps `1`, and `dt dlp scan`/`dt outbound check` keep their
+  own documented verdict codes. See the `Exit codes` table in `docs/CLI.md`.
+- Deprecated commands now warn on stderr with their removal version and a
+  replacement (#123 S4): `dt migrate` points at `dt db migrate` and says it will
+  be removed in 0.30. The warning fires once per invocation, never on stdout, so
+  `--json` stays machine-readable. `docs/CLI.md` states the two-minor-release
+  minimum window.
+
+- `docs/man/dt.1` is generated from the argparse parser by
+  `scripts/gen_man.py` (#123 S2); CI regenerates the page and fails on a diff,
+  so the man page cannot drift from the CLI.
+- The UI and CLI gain a dependency-free i18n layer (#122): `en` and `zh-CN`
+  catalogs under `daythread/locales/`, resolution by `DAYTHREAD_LANG` >
+  `ui.language` > OS locale > `en`, explicit date/time patterns, and
+  `dt i18n check` as a parity, placeholder and unused-key gate. The Today header
+  is the first translated surface.
+- `dt config show` masks secret-valued settings (#431): a value whose final key
+  segment is a credential (`token`, `secret`, `password`, `authorization`,
+  `api_key`, `cookie`, or a `*_secret_ref`/`*_api_key_ref`) prints
+  `[REDACTED]` in both the table and `--json`, and `config set` masks its
+  confirmation the same way. `--reveal` prints the values on request. Limits
+  and switches named like `budget.max_tokens` or `api.ui_embed_token` stay
+  readable because the match is on the final segment, not a substring.
+- A token refresh that omits `scope` in the provider response keeps the stored
+  grant record instead of dropping it (#485): the token status scopes and any
+  enabled-action check keep answering from what was actually granted, while a
+  refresh that echoes a narrower `scope` still narrows the record. A fresh
+  grant never inherits a previous scope.
+- OAuth grants, refreshes and revokes are audited without token material, and
+  provider errors are redacted at the formatting boundary (#438):
+  `redact_secret_like()` replaces token-shaped runs and
+  `access_token=`/`refresh_token=`/`client_secret=`/`code=` with
+  `<redacted:kind>`. Each action writes one `oauth.*` row with connector,
+  outcome, token version, scope count and request id; a failed write is logged.
+  Tokens carry `token_version`/`issued_at`/`refreshed_at`, and
+  `dt connector token status [id] [--json]` reports liveness, `token_version`
+  and sorted scopes without printing the token.
+- The GitHub notifications connector follows `Link: rel="next"` pages up to
+  three per sync instead of reading only the first page (#458). A short page, a
+  full page with no `rel="next"` (GitHub's last page names only `prev`/`first`),
+  or a provider-confirmed end completes the pass; a page cap or a next link on a
+  foreign host leaves it incomplete, so unread rows are kept rather than
+  deleted. Each page spends one governor slot.
+- A failed notification delivery no longer copies the preview brief into
+  `last_error` when the adapter echoes its argv (#456). On `--preview` the
+  persisted reason is only `adapter exited N`: adapter output is not stored, so
+  no brief text reaches it whether the adapter echoes, quotes or serialises argv.
+- A provider `invalid_grant` / `unauthorized_client` now disconnects the
+  connector (#437): the token is deleted, the row is marked disconnected with
+  the provider code, an audit row names the provider, and the caller gets a
+  re-authorize error instead of a provider stack trace. Transient `5xx`/`429`/
+  timeout failures retry three times with backoff and never disconnect.
+  `dt connector revoke` is idempotent, calls the provider's revocation endpoint
+  when one exists, always deletes the local token, and a second revoke prints
+  `already disconnected` and exits 0.
+- A resolved sync divergence now converges when the rival op's version is
+  ahead (#444): a conflict records a peer version this device saw but did not
+  apply, so the next local write for that entity bases on it and mints above
+  it. `keep_local` on a divergence whose `remote_version` is ahead applies on
+  the peer instead of producing a second conflict; the same arithmetic makes an
+  ordinary edit after a conflict apply. A peer that advanced past the recorded
+  rival version still records a new conflict rather than being overwritten by
+  version arithmetic, so the choice of side is never last-write-wins.
+- OAuth authorization now asks only for the scopes its enabled actions need
+  (#436). `dt connector auth <id> --scopes` prints the exact set and exits;
+  every scope is checked against a per-provider allowlist before a URL exists;
+  and an action enabled after the grant fails with a re-authorize error naming
+  the missing scopes instead of widening the grant at refresh. The check parses
+  GitHub's comma separated and Google/Microsoft's space separated scope strings,
+  and a Microsoft `*.ReadWrite` grant satisfies `*.Read`.
+- The local Ollama runtime is a first-class model provider (#317):
+  `model.provider=local.ollama` reuses the OpenAI-compatible
+  `/chat/completions` shape (including SSE and `usage`) with `keep_alive` from
+  `model.local.keep_alive`; an empty `model.local.model` resolves the first
+  `/api/tags` name on every call, and `dt model local list|status [--json]`
+  shows discovery and health. Every request goes through one transport,
+  `net.fetch_loopback`: a non-loopback base URL is refused unless both
+  `model.local.allow_remote=1` and a matching `net.allow_hosts` entry are set,
+  and `model.egress=local_only` refuses a remote runtime regardless; HTTP 3xx
+  is not followed, the body cap is 1 MiB, and a stopped runtime is reported
+  with `ollama serve` advice rather than started. Six inert-until-selected
+  `model.local.*` settings are added; no migration runs.
+- OAuth refresh now rotates a persisted token version (#435). `TokenStore.save`
+  owns the version and the connector row reads it back, so a grant and a
+  refresh keep both ledgers equal; the new mapping and `last_refresh_at` are
+  written only after the response parses, so an interrupted exchange leaves the
+  old token usable. A stored token older than the row is a rotated-out or
+  hand-edited vault entry: the token is deleted, the connector disconnects with
+  the version gap, `connector.token_reused` is audited, and `TokenReused` is
+  raised without contacting the provider. `invalid_grant` and
+  `unauthorized_client` are not retried: the token is deleted, the connector
+  disconnects with the provider code, `connector.disconnected` records actor
+  `provider`, and `GrantRevoked` is raised. `5xx`/`429`/timeout/connection reset
+  retry three times with bounded backoff and keep the token, and the connector
+  lock waits at most ten seconds before raising `ConnectorLockTimeout` instead
+  of attempting a second exchange. Migration 42 adds `token_version` and
+  `last_refresh_at` with existing connectors at version 1.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when

@@ -398,6 +398,24 @@ class RegistryManifestTest(unittest.TestCase):
         # mapping would change gate decisions, so the schema accepts both.
         self.assertIn("external", connector_schema.load_schema()["properties"]["actions"]["items"]["properties"]["risk"]["enum"])
 
+    def test_a_local_connector_declares_the_shape_of_its_root(self):
+        # ``manifest()`` emits ``local_path`` for every connector, so the
+        # fail-closed schema has to declare it or no manifest validates (#450,
+        # #451). The value is closed: an unknown root shape is refused.
+        declared = connector_schema.load_schema()["properties"]["local_path"]
+        self.assertEqual(declared["type"], "string")
+        self.assertEqual(declared["enum"], ["file", "directory"])
+        local = [cid for cid in sorted(connectors.REGISTRY) if connectors.get_connector(cid).auth == "local"]
+        self.assertTrue(local)
+        for connector_id in local:
+            manifest = connectors.manifest(connector_id)
+            self.assertIn(manifest["local_path"], ("file", "directory"))
+            connector_schema.validate(manifest)
+        base = connectors.manifest(local[0])
+        with self.assertRaises(connector_schema.ManifestInvalid) as caught:
+            connector_schema.validate(dict(base, local_path="socket"))
+        self.assertIn("local_path", str(caught.exception))
+
 
 class SchemaDocumentTest(unittest.TestCase):
     def test_an_unimplemented_keyword_is_refused_at_load(self):
@@ -531,14 +549,14 @@ class CommandTest(unittest.TestCase):
         code, out, err = run_cli(
             ["connector", "validate", str(FIXTURES / "missing_fields.json"), "--json"]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertEqual(out, "")
         document = json.loads(err.splitlines()[0])
         self.assertEqual(document["code"], "connector_manifest_invalid")
 
     def test_cli_refusal_names_the_file_the_json_path_and_the_expectation(self):
         code, out, err = run_cli(["connector", "validate", str(FIXTURES / "bad_risk.json")])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("bad_risk.json", err)
         self.assertIn("actions[1].risk: expected one of", err)
         self.assertEqual(out, "")
@@ -547,7 +565,7 @@ class CommandTest(unittest.TestCase):
         code, out, err = run_cli(
             ["--json", "connector", "validate", str(FIXTURES / "missing_fields.json")]
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         document = json.loads(err.splitlines()[0])
         self.assertEqual(document["code"], "connector_manifest_invalid")
 
@@ -556,7 +574,7 @@ class CommandTest(unittest.TestCase):
         failure = OSError(errno.EIO, "Input/output error")
         with mock.patch("os.read", side_effect=failure):
             code, out, err = run_cli(["connector", "validate", str(EXAMPLE)])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 8)
         self.assertEqual(out, "")
         self.assertIn("error: connector manifest cannot be read", err)
         self.assertIn("code: connector_manifest_unreadable", err)
@@ -568,7 +586,7 @@ class CommandTest(unittest.TestCase):
         failure = OSError(errno.EIO, "Input/output error")
         with mock.patch("os.read", side_effect=failure):
             code, out, err = run_cli(["connector", "validate", str(EXAMPLE), "--json"])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 8)
         self.assertEqual(out, "")
         document = json.loads(err.splitlines()[0])
         self.assertEqual(document["code"], "connector_manifest_unreadable")

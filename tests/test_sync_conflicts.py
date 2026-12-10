@@ -749,6 +749,95 @@ class SyncConflictResolveTest(unittest.TestCase):
         self.assert_no_row(conn_c, fact_id)
 
 
+    # -- version arithmetic after a conflict -------------------------------
+    def ahead_rival(self):
+        """A stays at v1; B edits to v4 without pushing v2-v4 to A."""
+        fact = memory.add_fact(
+            self.conn_a, "person", "maya", "role", "co-founder"
+        )
+        self.push(self.conn_a, self.home_a)
+        self.pull(self.conn_b, self.home_b)
+        for value in ("b-v2", "b-v3", "b-v4"):
+            memory.edit_fact(self.conn_b, fact["id"], value=value)
+        op = dict(
+            self.conn_b.execute(
+                "SELECT * FROM sync_ops WHERE entity_id = ? AND version = 4",
+                (fact["id"],),
+            ).fetchone()
+        )
+        with self.conn_a:
+            counts = syncops.apply_ops(
+                self.conn_a, [op], str(op["device_id"])
+            )
+        self.assertEqual(counts["conflicts"], 1)
+        conflict = self.open_conflict(self.conn_a)
+        self.assertEqual(conflict["remote_version"], 4)
+        return fact["id"], conflict
+
+    def last_op(self, fact_id):
+        return self.conn_a.execute(
+            "SELECT * FROM sync_ops WHERE entity_id = ? ORDER BY version DESC "
+            "LIMIT 1",
+            (fact_id,),
+        ).fetchone()
+
+    def test_keep_local_converges_when_the_rivals_version_is_ahead(self):
+        fact_id, conflict = self.ahead_rival()
+        syncops.resolve_conflict(
+            self.conn_a,
+            conflict["id"],
+            "keep_local",
+            expected_local_version=conflict["local_version"],
+        )
+        op = self.last_op(fact_id)
+        # The op bases on the rival 4 and mints above it; a base of 1 made the
+        # peer read version 5 as a stale branch and record a second conflict.
+        self.assertEqual((op["version"], op["base_version"]), (5, 4))
+        self.assertEqual(syncops.status(self.conn_a)["conflicts"], 0)
+        self.push(self.conn_a, self.home_a)
+        counts = self.pull(self.conn_b, self.home_b)
+        self.assertEqual(counts["conflicts"], 0)
+        self.assertEqual(
+            memory.get_fact(self.conn_b, fact_id)["object"], "co-founder"
+        )
+        self.assertEqual(
+            syncops.latest_version(self.conn_a, "facts", fact_id),
+            syncops.latest_version(self.conn_b, "facts", fact_id),
+        )
+        self.assertEqual(
+            syncops.latest_version(self.conn_b, "facts", fact_id), 5
+        )
+
+    def test_a_plain_edit_after_a_conflict_is_applied_by_the_peer(self):
+        # The same arithmetic applies without a resolution: a local write may
+        # not reuse a version this database saw in the rival branch.
+        fact_id, _ = self.ahead_rival()
+        memory.edit_fact(self.conn_a, fact_id, value="a-after-conflict")
+        op = self.last_op(fact_id)
+        self.assertEqual((op["version"], op["base_version"]), (5, 4))
+        self.push(self.conn_a, self.home_a)
+        counts = self.pull(self.conn_b, self.home_b)
+        self.assertEqual(counts["conflicts"], 0)
+        self.assertEqual(
+            memory.get_fact(self.conn_b, fact_id)["object"], "a-after-conflict"
+        )
+
+    def test_a_peer_ahead_of_the_rival_version_is_not_overwritten(self):
+        fact_id, conflict = self.ahead_rival()
+        memory.edit_fact(self.conn_b, fact_id, value="b-v5")
+        syncops.resolve_conflict(
+            self.conn_a,
+            conflict["id"],
+            "keep_local",
+            expected_local_version=conflict["local_version"],
+        )
+        self.push(self.conn_a, self.home_a)
+        counts = self.pull(self.conn_b, self.home_b)
+        # B is at 5 and A's decision is also version 5: a real collision, not
+        # convergence, so B records a conflict and keeps its bytes.
+        self.assertEqual(counts["conflicts"], 1)
+        self.assertEqual(memory.get_fact(self.conn_b, fact_id)["object"], "b-v5")
+
 @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
 class SyncConflictUiTest(unittest.TestCase):
     """`/ui/conflicts` carries the sync plane's rows and can resolve them (#82)."""
@@ -851,6 +940,7 @@ class SyncConflictUiTest(unittest.TestCase):
         self.assertIn("kept by A", body)
         self.assertIn("kept by B", body)
         self.assertIn("Keep local", body)
+        self.assertIn("Keep remote", body)
         status, headers, _ = self.post_form(
             "/ui/sync-conflicts/{}".format(self.conflict["id"]),
             {
@@ -873,6 +963,78 @@ class SyncConflictUiTest(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(rows, 1)
 
+    def deleted_row_conflict(self):
+        """A second fact with a delete-vs-edit conflict recorded by the pull.
+
+        The local side is a soft-deleted ``facts`` row; the conflict row is
+        written while the row is already deleted, so its ``local_version`` is
+        the live version and the rendered Keep local button is actionable.
+        """
+        conn_b = connect(self.home_b / "db.sqlite")
+        self.addCleanup(conn_b.close)
+        fact = memory.add_fact(
+            self.conn_a, "person", "maya-deleted", "role", "co-founder"
+        )
+        sync.push(
+            self.conn_a, self.home_a, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        sync.pull(
+            conn_b, self.home_b, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        memory.edit_fact(conn_b, fact["id"], value="kept by the peer")
+        sync.push(
+            conn_b, self.home_b, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        memory.delete_fact(self.conn_a, fact["id"])
+        sync.pull(
+            self.conn_a, self.home_a, PASSPHRASE, self.relay.url, "relay-token",
+            remote_device="device-a",
+        )
+        conflict = self.conn_a.execute(
+            "SELECT * FROM sync_conflicts WHERE resolved_at IS NULL "
+            "AND entity_id = ?",
+            (fact["id"],),
+        ).fetchone()
+        self.assertIsNotNone(conflict)
+        return fact["id"], conflict
+
+    def test_a_deleted_local_row_offers_only_keep_local(self):
+        # A soft-deleted row is present, so the dict branch used to render both
+        # forms; keep_remote is refused with sync_conflict_tombstoned.
+        fact_id, conflict = self.deleted_row_conflict()
+        token, body = self.csrf()
+        marker = 'data-sync-conflict="{}"'.format(conflict["id"])
+        card = body[body.index(marker):]
+        card = card[: card.index("</li>")]
+        self.assertIn("The local row is deleted.", card)
+        self.assertIn("Keep local", card)
+        self.assertNotIn('name="mode" value="keep_remote"', card)
+        version = re.search(
+            r'name="expected_local_version" value="([0-9]+)"', card
+        ).group(1)
+        status, headers, _ = self.post_form(
+            "/ui/sync-conflicts/{}".format(conflict["id"]),
+            {
+                "csrf": token,
+                "mode": "keep_local",
+                "expected_local_version": version,
+            },
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("location"), "/ui/conflicts")
+        row = self.conn_a.execute(
+            "SELECT deleted_at FROM facts WHERE id = ?", (fact_id,)
+        ).fetchone()
+        self.assertIsNotNone(row["deleted_at"], "the deletion must be kept")
+        resolved = self.conn_a.execute(
+            "SELECT resolved_at FROM sync_conflicts WHERE id = ?",
+            (conflict["id"],),
+        ).fetchone()
+        self.assertIsNotNone(resolved["resolved_at"])
+
     def test_the_page_rejects_a_bad_csrf_and_a_stale_version(self):
         token, _ = self.csrf()
         status, _, _ = self.post_form(
@@ -894,6 +1056,26 @@ class SyncConflictUiTest(unittest.TestCase):
         )
         self.assertEqual(status, 409)
         self.assertEqual(syncops.status(self.conn_a)["conflicts"], 1)
+
+    def test_a_missing_local_row_is_not_reported_as_sensitive(self):
+        # ``_local_row`` returns None when the row is absent, so the view stores
+        # the ``missing`` sentinel. That is not a sensitivity lock and the
+        # resolver refuses the row with sync_conflict_gone, so the card must
+        # say so and offer neither the opt-in link nor an action button.
+        self.conn_a.execute("DELETE FROM facts WHERE id = ?", (self.fact_id,))
+        self.conn_a.commit()
+        view = syncops.get_conflict(self.conn_a, self.conflict["id"])
+        self.assertEqual(view["local"], "missing")
+        status, body = self.page()
+        self.assertEqual(status, 200)
+        marker = 'data-sync-conflict="{}"'.format(self.conflict["id"])
+        card = body[body.index(marker):]
+        card = card[: card.index("</li>")]
+        self.assertIn("No local row exists for this conflict", card)
+        self.assertNotIn("Sensitive", card)
+        self.assertNotIn("include_sensitive", card)
+        self.assertNotIn("Keep local</button>", card)
+        self.assertNotIn("Keep remote</button>", card)
 
     def test_a_locked_sensitive_row_offers_no_button_until_the_opt_in(self):
         memory.edit_fact(
