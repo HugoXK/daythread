@@ -1950,7 +1950,10 @@ class GovernorTest(unittest.TestCase):
             ("example.echo", "echo", "m:2000-01-01T00:00", 2),
         )
         self.conn.commit()
-        removed = maintenance.prune(self.conn)
+        # Prune on the governor's clock: `trim` judges usage rows against
+        # USAGE_RETENTION_DAYS, so once the frozen clock ages past that window
+        # wall-clock pruning would delete the "current" rows too.
+        removed = maintenance.prune(self.conn, now=self.clock())
         self.assertEqual(removed.get("connector_usage"), 1)
 
     def test_corrupt_reset_is_audited(self):
