@@ -940,12 +940,40 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
 .focus-label{font-size:14px;line-height:1.4;font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere}
 .focus-go{display:flex;align-items:center;gap:5px;margin-top:2px;font-size:11.5px;color:var(--muted)}
 .focus-empty{padding:12px 0}
-.brief-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:auto}
-.brief-stat{display:flex;flex-direction:column;gap:2px;padding:9px 10px;border:1px solid var(--border);border-radius:9px;background:rgba(10,11,13,.32);color:var(--text);text-decoration:none;transition:border-color .15s,background .15s}
-.brief-stat:hover{border-color:var(--border-strong);background:rgba(10,11,13,.55);color:var(--text)}
-.brief-stat strong{font-size:18px;line-height:1;letter-spacing:-.03em}
-.brief-stat span{font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:600;line-height:1.3}
 .hero-clear .hero-time{font-size:30px}
+/* v3 Today command center: one hero, four counts, no stranded column. */
+.hero.hero-v3{grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:26px 32px;padding:26px 28px 0}
+.hero-v3 .hero-main{display:flex;flex-direction:column}
+.hero-v3 .hero-time span{padding:3px 8px;border:1px solid rgba(163,173,255,.32);border-radius:999px;background:rgba(163,173,255,.10);font-size:10.5px;letter-spacing:.03em}
+.hero-v3 .hero-meta{margin-top:2px}
+.hero-v3 .hero-side>.eyebrow{margin-bottom:2px}
+.hero-v3 .focus-card{flex:1;min-height:112px;justify-content:center}
+.hero-v3 .hero-foot{position:relative;z-index:1;grid-column:1/-1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:22px -28px 0;border-top:1px solid var(--border)}
+.hero-v3 .hero-stat{display:flex;align-items:baseline;gap:9px;padding:13px 16px 15px;border-left:1px solid var(--border);color:var(--text);text-decoration:none;transition:background .15s}
+.hero-v3 .hero-stat:first-child{border-left:0;padding-left:22px}
+.hero-v3 .hero-stat:last-child{padding-right:22px}
+.hero-v3 .hero-stat:hover{background:rgba(255,255,255,.03);color:var(--text)}
+.hero-v3 .hero-stat strong{font-size:22px;line-height:1;letter-spacing:-.04em}
+.hero-v3 .hero-stat span{font-size:9.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);font-weight:600}
+.mini-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:0 0 4px}
+.mini-stat{display:flex;flex-direction:column;gap:1px;padding:8px 9px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,.018)}
+.mini-stat strong{font-size:17px;line-height:1;letter-spacing:-.03em}
+.mini-stat span{font-size:8.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:600;line-height:1.25}
+.empty code{color:var(--muted)}
+.empty a{color:var(--accent);text-decoration:none}
+.empty a:hover{text-decoration:underline}
+@media (max-width:900px){
+ .hero.hero-v3{grid-template-columns:minmax(0,1fr);gap:20px;padding:22px 22px 0}
+ .hero-v3 .hero-foot{grid-template-columns:repeat(2,minmax(0,1fr));margin:18px -22px 0}
+ .hero-v3 .hero-stat{border-left:0;border-top:1px solid var(--border);padding:11px 14px}
+ .hero-v3 .hero-stat:nth-child(-n+2){border-top:0}
+ .hero-v3 .hero-stat:nth-child(odd){padding-left:22px}
+}
+@media (max-width:700px){
+ .hero.hero-v3 .hero-foot{grid-template-columns:minmax(0,1fr)}
+ .hero-v3 .hero-stat,.hero-v3 .hero-stat:nth-child(odd){padding-left:22px}
+ .hero-v3 .hero-stat:nth-child(2){border-top:1px solid var(--border)}
+}
 .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 14px}
 .panel-head h2{margin:0}
 .panel-head .muted{font-size:11px;color:var(--faint);white-space:nowrap}
@@ -1847,24 +1875,28 @@ def today_page(
         hero_class = "hero hero-clear"
 
     hero = (
-        '<section class="{cls}" aria-labelledby="next-up">'
+        '<section class="{cls} hero-v3" aria-labelledby="next-up">'
         '<div class="hero-main"><p class="eyebrow" id="next-up">Next up</p>'
         "{when}{title}{meta}</div>"
-        '<div class="hero-side"><p class="eyebrow">Do this next</p>{focus}'
-        '<div class="brief-stats">'
-        '<a class="brief-stat" href="#queue"><strong>{needs}</strong>'
+        '<div class="hero-side"><p class="eyebrow">Do this next</p>{focus}</div>'
+        '<div class="hero-foot">'
+        '<a class="hero-stat" href="#schedule"><strong>{events}</strong>'
+        "<span>{events_label}</span></a>"
+        '<a class="hero-stat" href="#queue"><strong>{needs}</strong>'
         "<span>{needs_label}</span></a>"
-        '<a class="brief-stat" href="#tasks"><strong>{tasks}</strong>'
+        '<a class="hero-stat" href="#tasks"><strong>{tasks}</strong>'
         "<span>{tasks_label}</span></a>"
-        '<a class="brief-stat" href="/ui/runs"><strong>{runs}</strong>'
+        '<a class="hero-stat" href="/ui/runs"><strong>{runs}</strong>'
         "<span>{runs_label}</span></a>"
-        "</div></div></section>"
+        "</div></section>"
     ).format(
         cls=hero_class,
         when=hero_time,
         title=hero_title,
         meta=hero_meta,
         focus=focus_card,
+        events=len(agenda),
+        events_label="event" if len(agenda) == 1 else "events",
         needs=waiting_total,
         needs_label="needs you" if waiting_total == 1 else "need you",
         tasks=task_counts["open"],
@@ -1924,7 +1956,7 @@ def today_page(
             '<li class="agent-row">'
             '<span class="badge {cls}">{state}</span>'
             '<span class="agent-main">'
-            '<a class="agent-title" href="/ui/runs/{id}">{intent}</a>'
+            '<a class="agent-title" href="/ui/runs/{id}" title="{intent}">{intent}</a>'
             '<span class="agent-time">{when}</span></span></li>'.format(
                 cls=esc(_state_class(state)),
                 state=esc(_state_label(state)),
@@ -1952,7 +1984,8 @@ def today_page(
         memory_rows.append(
             '<li class="memory-row">'
             '<span class="memory-subject">{subject}</span>'
-            '<span class="memory-fact">{predicate} · {value}</span></li>'.format(
+            '<span class="memory-fact"><span class="memory-predicate">'
+            "{predicate}</span> &middot; {value}</span></li>".format(
                 subject=esc(fact.get("subject_id") or "memory"),
                 predicate=esc(fact.get("predicate") or "fact"),
                 value=esc(_compact(fact.get("object"), 72)),
@@ -2009,7 +2042,6 @@ def today_page(
         '<p class="muted">{summary}</p>'
         '<p class="health-line">health: <span class="health">{health}</span></p>'
         "</div><div class=\"head-meta\">"
-        '<span class="badge ok">Morning brief</span>'
         '<a class="head-link" href="/ui/inbox">Inbox <span aria-hidden="true">→</span></a>'
         '<a class="head-link" href="/ui/runs">Activity <span aria-hidden="true">→</span></a>'
         "</div></header>".format(
@@ -2062,7 +2094,8 @@ def today_page(
         '<a class="panel-link" href="/ui/facts">All facts</a></div>'
         '<ul class="memory-list">{}</ul></section>'.format(
             "".join(memory_rows)
-            or '<li class="muted">No memory yet.</li>'
+            or '<li class="empty">Nothing learned yet. <code>dt fact add</code> '
+            "teaches one fact the agent can cite.</li>"
         ),
         '</div><div class="col col-side">',
         '<section class="panel" aria-labelledby="agent">'
@@ -2070,14 +2103,17 @@ def today_page(
         '<a class="panel-link" href="/ui/runs">All runs</a></div>'
         '<ul class="agent-list">{}</ul></section>'.format(
             "".join(agent_rows)
-            or '<li class="muted">No activity yet.</li>'
+            or '<li class="empty">No runs yet. Activity appears here with the '
+            "intent and outcome.</li>"
         ),
         '<section class="panel" aria-labelledby="proactivity">'
         '<div class="panel-head"><h2 id="proactivity">Proactivity</h2>'
         '<a class="panel-link" href="/ui/proactivity">Report</a></div>'
-        '<p class="metric-line"><strong>{}</strong> interrupts · '
-        "{} deferred · {} false positives</p>"
-        "{}"
+        '<div class="mini-stats">'
+        '<div class="mini-stat"><strong>{}</strong><span>interrupts</span></div>'
+        '<div class="mini-stat"><strong>{}</strong><span>deferred</span></div>'
+        '<div class="mini-stat"><strong>{}</strong><span>false positives</span></div>'
+        "</div>{}"
         '<p class="muted budget-note">{} of {} interrupt budget used today.</p>'
         "</section>".format(
             report["interrupts"],
@@ -2102,7 +2138,9 @@ def today_page(
         "vault.</p></section>".format(
             len(connected),
             len(connector_items),
-            conn_rows or '<li class="muted">No connectors connected.</li>',
+            conn_rows
+            or '<li class="empty">No connected sources yet. '
+            '<a href="/ui/connections">Connect a calendar or inbox</a>.</li>',
         ),
         "</div></div>",
         '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '

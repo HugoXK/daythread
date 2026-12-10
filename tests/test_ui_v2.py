@@ -136,6 +136,60 @@ class TodayHome(UiV2Test):
         self.assertIn("send the deck", body)
 
 
+class TodayHero(UiV2Test):
+    def _task(self, task_id="t1", title="review the deck", status="open"):
+        self.conn.execute(
+            "INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES(?,?,?,?,?)",
+            (task_id, title, status, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+        self.conn.commit()
+
+    def test_hero_counts_have_stable_anchors(self):
+        self.fact("maya", "send the deck")
+        self._task()
+        self.pending()
+        _, _, body = self.get("/ui")
+        self.assertEqual(body.count('class="hero-stat"'), 4)
+        self.assertIn(
+            '<a class="hero-stat" href="#schedule"><strong>0</strong>'
+            "<span>events</span></a>",
+            body,
+        )
+        self.assertIn(
+            '<a class="hero-stat" href="#queue"><strong>1</strong>'
+            "<span>needs you</span></a>",
+            body,
+        )
+        self.assertIn(
+            '<a class="hero-stat" href="#tasks"><strong>1</strong>'
+            "<span>open task</span></a>",
+            body,
+        )
+        self.assertIn(
+            '<a class="hero-stat" href="/ui/runs"><strong>1</strong>'
+            "<span>recent run</span></a>",
+            body,
+        )
+
+    def test_empty_states_name_the_missing_source(self):
+        _, _, body = self.get("/ui")
+        self.assertIn("Nothing learned yet.", body)
+        self.assertIn("No runs yet.", body)
+        self.assertIn("No connected sources yet.", body)
+        self.assertNotIn("No sources yet.", body)
+
+    def test_agent_title_carries_the_full_intent(self):
+        intent = "send the quarterly deck to every regional lead"
+        run = self.pending(intent=intent)
+        _, _, body = self.get("/ui")
+        self.assertIn(
+            'class="agent-title" href="/ui/runs/{}" title="{}"'.format(
+                run["id"], intent
+            ),
+            body,
+        )
+
+
 class Palette(UiV2Test):
     def test_fuzzy_match_runs_facts_connectors(self):
         items = ui.palette_items(
