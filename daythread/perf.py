@@ -576,8 +576,10 @@ def update_perf_baseline(
         "rss_mb": profile["rss_mb"],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
         json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    os.replace(temporary, path)
     return existing
 
