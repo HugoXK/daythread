@@ -623,7 +623,7 @@ class InboxTest(Base):
 
 class MigrationAndDocsContractTest(Base):
     def test_the_schema_carries_the_wait_columns_and_the_task_table(self):
-        self.assertEqual(migrations.LATEST_VERSION, 42)
+        self.assertEqual(migrations.LATEST_VERSION, 43)
         columns = {
             row["name"]
             for row in self.conn.execute("PRAGMA table_info(runs)").fetchall()
