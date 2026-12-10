@@ -88,6 +88,11 @@
 - `docs/man/dt.1` is generated from the argparse parser by
   `scripts/gen_man.py` (#123 S2); CI regenerates the page and fails on a diff,
   so the man page cannot drift from the CLI.
+- The UI and CLI gain a dependency-free i18n layer (#122): `en` and `zh-CN`
+  catalogs under `daythread/locales/`, resolution by `DAYTHREAD_LANG` >
+  `ui.language` > OS locale > `en`, explicit date/time patterns, and
+  `dt i18n check` as a parity, placeholder and unused-key gate. The Today header
+  is the first translated surface.
 - `dt config show` masks secret-valued settings (#431): a value whose final key
   segment is a credential (`token`, `secret`, `password`, `authorization`,
   `api_key`, `cookie`, or a `*_secret_ref`/`*_api_key_ref`) prints

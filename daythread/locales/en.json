@@ -1,0 +1,18 @@
+{
+  "common.today": "Today",
+  "common.inbox": "Inbox",
+  "common.activity": "Activity",
+  "today.eyebrow": "{day} · {clock} local",
+  "today.greeting.morning": "Good morning.",
+  "today.greeting.afternoon": "Good afternoon.",
+  "today.greeting.evening": "Good evening.",
+  "today.brief_badge": "Morning brief",
+  "today.nothing_scheduled": "Nothing scheduled.",
+  "i18n.check.ok": "i18n: {keys} keys across {locales} locales; parity ok",
+  "i18n.check.failed": "i18n: catalog check failed",
+  "i18n.check.missing": "{lang}: missing keys: {keys}",
+  "i18n.check.unused": "unused keys: {keys}",
+  "i18n.check.placeholder": "{lang}: placeholder mismatch in {key}",
+  "i18n.check.unreadable": "{lang}: catalog could not be loaded",
+  "i18n.check.extra": "{lang}: keys not in en: {keys}"
+}
