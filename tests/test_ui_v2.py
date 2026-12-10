@@ -757,6 +757,18 @@ class SystemHealth(UiV2Test):
         self.assertIn("1 webhook subscription needs renewal", body)
         self.assertIn('data-system-health="attention"', body)
 
+    def test_a_paused_subscription_is_not_a_renewal(self):
+        expires = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        webhook.create_subscription(
+            self.conn, self.home, "paused-ops", expires_at=expires
+        )
+        webhook.set_subscription_status(self.conn, "paused-ops", "paused")
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-webhook="paused-ops"', body)
+        self.assertNotIn("needs renewal", body)
+        self.assertNotIn("expire within", body)
+        self.assertIn('data-system-health="ok"', body)
+
     def test_an_open_breaker_is_listed(self):
         now = datetime.now(timezone.utc).isoformat()
         self.conn.execute(

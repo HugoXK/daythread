@@ -3398,7 +3398,9 @@ def system_page(
         warn_days = int(get_setting(conn, "webhook.expiry_warn_days", "14") or 14)
     except (TypeError, ValueError):
         warn_days = 14
-    expiring = webhook.list_subscriptions(conn, expiring_days=warn_days)
+    expiring = webhook.list_subscriptions(
+        conn, include_inactive=False, expiring_days=warn_days
+    )
     breaker_rows = [dict(row) for row in breakers.list_rows(conn)]
     connector_rows = connectors_module.list_connectors(conn)
     connected = [item for item in connector_rows if item.get("status") == "connected"]
@@ -3409,7 +3411,11 @@ def system_page(
         for item in breaker_rows
         if item.get("state") in (breakers.OPEN, breakers.HALF_OPEN)
     ]
-    renewals = [item for item in subscriptions if item.get("renew_required")]
+    renewals = [
+        item
+        for item in subscriptions
+        if item.get("status") == "active" and item.get("renew_required")
+    ]
 
     reasons = []
     if failed_connectors:
