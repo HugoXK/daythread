@@ -1159,9 +1159,8 @@ by `[REDACTED]`. `--risk` and `--principal` override the registry.
 `chain` (`rule_id`, `decision`, `specificity`, `priority`, `reason`, `selected`)
 and the winning `rule_id`, `decision`, `reason`; a legacy install reports
 `policy_version: null`. Exit codes: `0` explained, `2` malformed invocation
-(unknown tool, `--args` not a JSON object or a non-string context value), `1`
-when the active policy cannot be read — rules the gate would not use are never
-explained.
+(unknown tool, `--args` not a JSON object or a non-string context value) or an
+unreadable active policy — rules the gate would not use are never explained.
 
 ### Exporting and importing
 
