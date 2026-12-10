@@ -1002,6 +1002,10 @@
   --full` repair hint (add never arrived). Hard erase writes tombstones and
   scrubs the erased payloads from the log. Compaction and delta-aware relay
   accumulation are deferred.
+- `docs/PERFORMANCE.md` now describes what `dt profile run --repeat N`
+  actually returns (#526): `durations_ms` is the sample list of the last run
+  only (the runs are pooled for `p95_ms`, not for that field), and `runs`
+  keeps each run's metrics with no samples in it.
 
 ## 0.24.0 — brand and UI redesign
 

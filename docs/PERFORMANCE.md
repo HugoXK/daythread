@@ -58,10 +58,11 @@ Only `cpu_ms`, `rss_mb`, `rss_supported`, and `checks.rss` change on Windows.
 
 `dt profile run <scenario> --repeat N --json` runs the profile N times
 (default 3) and reports the median of `wall_ms`, `scenario_ms`, `cpu_ms`,
-`rss_mb` and `alloc_peak_mb`, with every run kept in `runs`. `p95_ms` is the
-nearest-rank p95 over the scenario's measured steps from all runs, so
+`rss_mb` and `alloc_peak_mb`, with every run's metrics kept in `runs`. `p95_ms`
+is the nearest-rank p95 over the scenario's measured steps from all runs, so
 interpreter start and imports do not dominate it. The samples travel from the
-scenario child to the profile document in **`durations_ms`**, one list per run:
+scenario child to the profile document in **`durations_ms`**, the list from the
+last run — `runs` keeps metrics, not samples — so:
 `null` means the child did not collect them (the profiling child did not run),
 `[]` means it collected them and the scenario has no measured steps. Both block;
 the verdict names which one it was (`unmeasured` or `no_steps`) so a red gate
