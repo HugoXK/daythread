@@ -4107,6 +4107,14 @@ def system_page(
     run_items = []
     for run in runs:
         status = str(run.get("status") or "unknown")
+        if status == "error":
+            tone = "bad"
+        elif status == "delivered":
+            tone = "ok"
+        elif status == "queued":
+            tone = "warn"
+        else:
+            tone = "tag"
         run_items.append(
             (
                 '<li class="card health-row" data-scheduler-run="{id}">'
@@ -4118,12 +4126,7 @@ def system_page(
                 id=esc(run.get("id")),
                 job=esc(run.get("job") or "job"),
                 scheduled=esc(run.get("scheduled_for") or "—"),
-                status_badge=badge(
-                    status,
-                    {"error": "bad", "delivered": "ok", "queued": "warn"}.get(
-                        status, "tag"
-                    ),
-                ),
+                status_badge=badge(status, tone),
                 started=esc(_health_time(run.get("started_at"))),
                 finished=esc(_health_time(run.get("finished_at"))),
                 already=badge("already ran") if run.get("already_ran") else "",
