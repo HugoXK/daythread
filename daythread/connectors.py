@@ -2174,7 +2174,7 @@ def _sync_local_maildir(
     # push older unread mail out of that slice for good.
     return _MaildirListing(unread + read, (item["external_id"] for item in unread))
 #: Local notes indexing bounds. One pass reads at most 500 documents out of a
-#: 5000-entry scan, eight directories deep; a text file is capped at 512 KiB and
+#: 5000-file scan, eight directories deep; a text file is capped at 512 KiB and
 #: a PDF contributes metadata only. A symlink or special file is skipped.
 FILES_MAX_DOCUMENTS = 500
 FILES_MAX_SCANNED = 5000
@@ -2267,6 +2267,9 @@ def _files_title(path: Path, text: str) -> str:
             heading = stripped.lstrip("#").strip()
             if heading:
                 return heading[:200]
+            # A bare run of ``#`` is not a title; keep looking, then use the
+            # file stem rather than returning the marker itself.
+            continue
         return stripped[:200]
     return path.stem[:200] or "(untitled note)"
 
@@ -2311,7 +2314,8 @@ def _sync_local_files(
     _require_local_directory(root, "local.files", "notes")
     walked, scan_capped, unreadable = _files_walk(root)
     items: List[Dict[str, Any]] = []
-    for path in walked:
+    item_capped = False
+    for index, path in enumerate(walked):
         relative = path.relative_to(root).as_posix()
         suffix = path.suffix.lower()
         try:
@@ -2346,8 +2350,10 @@ def _sync_local_files(
             }
         )
         if len(items) >= FILES_MAX_DOCUMENTS:
+            # Reaching the bound on the last candidate is a complete pass; the
+            # flag is about work left behind, not about touching the number.
+            item_capped = index + 1 < len(walked)
             break
-    item_capped = len(items) >= FILES_MAX_DOCUMENTS
     capped = scan_capped or item_capped
     return _FilesListing(
         items, complete=not capped and not unreadable, capped=capped
@@ -3436,15 +3442,23 @@ def _get_token(
         raise ValidationError("home is required for OAuth connectors")
     from .oauth import (
         GrantRevoked,
+        ReauthorizeRequired,
         TokenStore,
+        action_scopes,
         connector_lock,
+        enabled_actions,
         ensure_token,
         get_oauth_config,
         is_expired,
+        missing_scopes,
         record_audit,
     )
 
     target = connector_id or spec.id
+    # Only the enabled actions' scopes are required. Identity scopes are
+    # requested at authorization time but an older grant without them still
+    # works, so they are not part of the re-authorization check.
+    required = action_scopes(target, enabled_actions(conn, spec))
     store = TokenStore(conn, home)
     with connector_lock(home, target):
         token = store.load(target)
@@ -3454,15 +3468,13 @@ def _get_token(
             )
         granted = token.get("scope") or token.get("scopes")
         if granted:
-            granted = _granted_scopes(granted)
-            if not oauth_scopes_ok(spec.scopes, granted):
-                raise ValidationError(
-                    "connector {} is missing scopes; re-authorize: dt connector auth {}".format(
-                        target, target
-                    )
-                )
+            missing = missing_scopes(required, _granted_scopes(granted))
+            if missing:
+                # A refresh must not widen the grant: name the missing scopes
+                # and send the user back through consent instead.
+                raise ReauthorizeRequired(target, missing)
         if is_expired(token):
-            config = get_oauth_config(conn, spec.oauth_provider, spec.scopes, home)
+            config = get_oauth_config(conn, spec.oauth_provider, required, home)
             try:
                 token = ensure_token(config, token, opener)
             except GrantRevoked as exc:
@@ -4170,9 +4182,9 @@ def sync(
         cap_hit = bool(inserted) and (
             left > 0 or (capped and page_token is not None)
         )
-    elif reconcile and capped and (inserted or updated):
-        # A full page may hide more unread threads; say so instead of leaving
-        # the store looking complete.
+    elif reconcile and (capped or len(listing) > len(items)):
+        # The provider window or the engine slice may hide rows that this pass
+        # did not store; say so instead of leaving the mirror looking complete.
         cap_hit = True
     # Cursor and rows commit together: a watermark that moved past a row whose
     # insert failed would skip that task forever.

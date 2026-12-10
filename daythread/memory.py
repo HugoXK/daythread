@@ -2389,10 +2389,15 @@ def apply_extracted(
     return facts
 
 
-def import_json(conn: sqlite3.Connection, data: Dict[str, Any]) -> int:
+def import_json(
+    conn: sqlite3.Connection, data: Dict[str, Any], dry_run: bool = False
+) -> int:
     count = 0
     for item in data.get("facts", []):
         if item.get("deleted_at"):
+            continue
+        if dry_run:
+            count += 1
             continue
         add_fact(
             conn,

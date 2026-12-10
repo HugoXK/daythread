@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+- Native notification adapters deliver through a fixed argv (#104):
+  `osascript` on macOS, `notify-send` on Linux, or an explicit
+  `--adapter command --command PATH` that receives `title` and `body` as two
+  argv elements and never a shell. A row is claimed (`sending`, with a lease)
+  before the adapter runs, retried on failure, and moved to a terminal
+  `dead_letter` after three attempts. The body is generic by default and
+  carries the brief only with `--preview`, so a lock screen does not leak it;
+  `last_error` is redacted, and an adapter whose output the parent cannot
+  decode reports a decode failure rather than an encoding one.
+- The API can stream instead of being polled (#105): `GET /v1/events` serves
+  server-sent events authenticated with the same bearer token as every other
+  `/v1` route (never in the URL), typed as `run`, `approval`, `notification`,
+  and `sync`, with `heartbeat` frames that carry no id and never move the
+  client's cursor. Ids are monotonic and persisted in a bounded `event_log`
+  (10,000 rows / 24h by default, `api.sse_keep_rows`/`api.sse_keep_seconds`);
+  `Last-Event-ID` (or `?last_event_id=`) replays from the log, and a cursor the
+  log cannot serve contiguously gets `resync` with
+  `truncated`/`lag`/`future` instead of a silent gap. The log is the only
+  buffer: a client that stops reading is dropped after
+  `api.sse_write_timeout_seconds` and resynced rather than buffered, and
+  `api.sse_max_clients` (default 16) bounds concurrent streams per token with
+  `429` and `Retry-After`. Payloads carry ids and scalars only, so a fact body,
+  a plan, or a token cannot ride the stream. `/metrics` adds
+  `daythread_api_sse_queue_depth` and `daythread_api_sse_connected`, and the
+  first stream of a process plus every hundredth writes an `api.sse.connected`
+  audit row. The Today page ships the `fetch()`-based client when
+  `api.ui_embed_token=1`. Migration v41 adds `event_log`; the stream is
+  observability, so reverting the code leaves a table nothing reads. Risk T2;
+  undo = drop `event_log` (no canonical state is deleted).
+- The model response cache is partitioned by sensitivity (#95):
+  `normal`/`pii`/`health`/`secret` are separate entries, `secret` and `health`
+  are only written when `model.cache_allow_sensitive=1`, an unknown partition
+  is refused instead of defaulting to `normal`, and an expired or
+  mis-partitioned row is a miss. `dt ask --sensitivity P` names the partition,
+  and `dt model cache stats|clear [--partition P] [--expired-only]` inspects and
+  clears it (audited as `model.cache_cleared`). Migration v40 adds the column
+  and backfills existing rows to `normal`; reverting the code needs a restored
+  copy. Risk T1; undo = the cache refills itself, nothing canonical is deleted.
+- `dt db migrate --target N` no longer risks stranding an existing database
+  (#119). A bounded target can stop below the head version, and the old
+  snapshot rule only fired for destructive batches, so a non-destructive
+  bounded run wrote with no backup. It now refuses before writing and names the
+  target when no snapshot would be taken; take a backup or pass
+  `--no-snapshot` explicitly. A batch that does contain a destructive migration
+  snapshots as before and proceeds.
+- A performance profile is now a regression gate, not only a measurement
+  (#126): `dt profile run <scenario> --repeat N` reports the median of each
+  metric and a step-level `p95_ms`, and compares it with
+  `bench/baselines/perf.json`. A `p95_ms` more than 10% above its baseline, an
+  `rss_mb` more than 15% above it, or a lost hot index exits non-zero. Bands are
+  compared like for like: `p95_ms` blocks only on the recording host, and a
+  different `--repeat`/`seed`/`warmup` is reported without demoting it; off-host
+  `rss_mb` is judged against the absolute ceiling `thresholds.rss_absolute_mb`,
+  so the recorder's laptop reading is never a pass condition elsewhere. An
+  unmeasurable `p95_ms` or RSS is `unsupported`, never a pass, and a baseline
+  entry missing for a gated scenario follows the release/feature-branch
+  decision instead of warning and then failing on it. The step samples reach
+  the profile document in `durations_ms` (`null` = the child did not collect
+  them, `[]` = the scenario has no steps; both block and say which), and a
+  zero threshold or baseline value is refused as a recording error rather than
+  read as "no change".
+
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
   failed precondition, `5` policy or authentication denied, `6` budget
@@ -26,6 +88,11 @@
   confirmation the same way. `--reveal` prints the values on request. Limits
   and switches named like `budget.max_tokens` or `api.ui_embed_token` stay
   readable because the match is on the final segment, not a substring.
+- A token refresh that omits `scope` in the provider response keeps the stored
+  grant record instead of dropping it (#485): the token status scopes and any
+  enabled-action check keep answering from what was actually granted, while a
+  refresh that echoes a narrower `scope` still narrows the record. A fresh
+  grant never inherits a previous scope.
 - OAuth grants, refreshes and revokes are audited without token material, and
   provider errors are redacted at the formatting boundary (#438):
   `redact_secret_like()` replaces token-shaped runs and
@@ -53,6 +120,33 @@
   `dt connector revoke` is idempotent, calls the provider's revocation endpoint
   when one exists, always deletes the local token, and a second revoke prints
   `already disconnected` and exits 0.
+- A resolved sync divergence now converges when the rival op's version is
+  ahead (#444): a conflict records a peer version this device saw but did not
+  apply, so the next local write for that entity bases on it and mints above
+  it. `keep_local` on a divergence whose `remote_version` is ahead applies on
+  the peer instead of producing a second conflict; the same arithmetic makes an
+  ordinary edit after a conflict apply. A peer that advanced past the recorded
+  rival version still records a new conflict rather than being overwritten by
+  version arithmetic, so the choice of side is never last-write-wins.
+- OAuth authorization now asks only for the scopes its enabled actions need
+  (#436). `dt connector auth <id> --scopes` prints the exact set and exits;
+  every scope is checked against a per-provider allowlist before a URL exists;
+  and an action enabled after the grant fails with a re-authorize error naming
+  the missing scopes instead of widening the grant at refresh. The check parses
+  GitHub's comma separated and Google/Microsoft's space separated scope strings,
+  and a Microsoft `*.ReadWrite` grant satisfies `*.Read`.
+- The local Ollama runtime is a first-class model provider (#317):
+  `model.provider=local.ollama` reuses the OpenAI-compatible
+  `/chat/completions` shape (including SSE and `usage`) with `keep_alive` from
+  `model.local.keep_alive`; an empty `model.local.model` resolves the first
+  `/api/tags` name on every call, and `dt model local list|status [--json]`
+  shows discovery and health. Every request goes through one transport,
+  `net.fetch_loopback`: a non-loopback base URL is refused unless both
+  `model.local.allow_remote=1` and a matching `net.allow_hosts` entry are set,
+  and `model.egress=local_only` refuses a remote runtime regardless; HTTP 3xx
+  is not followed, the body cap is 1 MiB, and a stopped runtime is reported
+  with `ollama serve` advice rather than started. Six inert-until-selected
+  `model.local.*` settings are added; no migration runs.
 - A decision now expires and has a scope (#359): `dt approve --scope
   once|session|standing` records how often the approval may be used. `once`
   (the default) authorises one completed run and is marked `consumed_at` when

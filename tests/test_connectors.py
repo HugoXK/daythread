@@ -756,6 +756,9 @@ class ConnectorTest(unittest.TestCase):
         # The default connector window is 100 of 150 notes; deletion must not be
         # suppressed by the window cut, and the removed note must not linger.
         self.assertEqual(result["removed"], 1)
+        # The engine slice is the truncation, not the walk: a pass that stored
+        # 100 of 149 notes must say it was capped.
+        self.assertTrue(result["cap_hit"])
         listed = connectors.call_action(
             self.conn, None, "local.files", "list_documents", {}
         )
@@ -763,6 +766,63 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("file:n000.md", ids)
         self.assertNotIn("file:n149.md", ids)
         self.assertEqual(len(ids), 100)
+
+    def test_local_files_exact_document_cap_is_complete(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(connectors.FILES_MAX_DOCUMENTS):
+            (root / "n{:04d}.md".format(index)).write_text(
+                "# note {}".format(index), encoding="utf-8"
+            )
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        exact = connectors._sync_local_files(now, state={"path": str(root)})
+        self.assertEqual(len(exact), connectors.FILES_MAX_DOCUMENTS)
+        self.assertTrue(exact.complete)
+        self.assertFalse(exact.capped)
+
+        (root / "n9999.md").write_text("# one more", encoding="utf-8")
+        over = connectors._sync_local_files(now, state={"path": str(root)})
+        self.assertEqual(len(over), connectors.FILES_MAX_DOCUMENTS)
+        self.assertFalse(over.complete)
+        self.assertTrue(over.capped)
+
+    def test_local_files_hash_only_heading_falls_back_to_the_stem(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "bare.md").write_text("#\n", encoding="utf-8")
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        items = connectors._sync_local_files(now, state={"path": str(root)})
+        self.assertEqual(items[0]["payload"]["title"], "bare")
+
+    def test_local_files_rename_at_exact_cap_removes_stale_rows(self):
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        for index in range(connectors.FILES_MAX_DOCUMENTS):
+            (root / "n{:04d}.md".format(index)).write_text(
+                "# note {}".format(index), encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        first = connectors.sync(self.conn, "local.files")
+        self.assertEqual(first["inserted"], 100)
+        # The engine window still cut 500 to 100, so the pass is capped; the
+        # point of the next assertion is that the *walk* is complete.
+        self.assertTrue(first["cap_hit"])
+
+        for index in range(connectors.FILES_MAX_DOCUMENTS):
+            (root / "n{:04d}.md".format(index)).rename(
+                root / "z{:04d}.md".format(index)
+            )
+        second = connectors.sync(self.conn, "local.files")
+        # Exactly at the document cap is a complete pass, so the old names are
+        # removed instead of being kept as a capped mirror.
+        self.assertEqual(second["removed"], 100)
+        listed = connectors.call_action(
+            self.conn, None, "local.files", "list_documents", {}
+        )
+        ids = {item["external_id"] for item in listed["result"]["items"]}
+        self.assertNotIn("file:n0000.md", ids)
+        self.assertIn("file:z0000.md", ids)
 
     def test_an_unreadable_directory_does_not_empty_the_mirror(self):
         # os.walk without onerror cannot tell "empty" from "could not list", so
@@ -1621,7 +1681,11 @@ class _Clock:
     """Controllable UTC clock: the governor must never read wall time itself."""
 
     def __init__(self):
-        self.now = datetime(2026, 12, 7, 4, 41, 5, tzinfo=timezone.utc)
+        # Anchor at the real clock, not a literal date. ``maintenance.prune``
+        # builds its own wall-clock governor, so a frozen fixture slowly drifts
+        # out of that governor's two-day usage retention and the prune test
+        # starts deleting the row it just acquired.
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
 
     def __call__(self):
         return self.now
@@ -1950,7 +2014,10 @@ class GovernorTest(unittest.TestCase):
             ("example.echo", "echo", "m:2000-01-01T00:00", 2),
         )
         self.conn.commit()
-        removed = maintenance.prune(self.conn)
+        # Prune on the governor's clock: `trim` judges usage rows against
+        # USAGE_RETENTION_DAYS, so once the frozen clock ages past that window
+        # wall-clock pruning would delete the "current" rows too.
+        removed = maintenance.prune(self.conn, now=self.clock())
         self.assertEqual(removed.get("connector_usage"), 1)
 
     def test_corrupt_reset_is_audited(self):

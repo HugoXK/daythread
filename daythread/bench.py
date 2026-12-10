@@ -459,6 +459,7 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = 
     """Subprocess entry point: guard, seed, execute, assert; never a traceback."""
     home_path = Path(home).resolve()
     record: Dict[str, Any] = {"name": None, "pass": False, "error": None, "ms": None, "home": str(home_path)}
+    durations: List[float] = []
     started = time.perf_counter()
     try:
         random.seed(int(seed))
@@ -486,10 +487,15 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = 
             # fixture seeding that runs before them.
             if os.environ.get(PROFILE_ENV) == "1":
                 tracemalloc.start()
-            states = [str(runtime.propose(conn, home_path, step["tool"], step["args"],
-                                          intent="bench scenario {} step {}".format(
-                                              data["name"], index)).get("state"))
-                      for index, step in enumerate(data["steps"])]
+            states, durations = [], []
+            for index, step in enumerate(data["steps"]):
+                step_started = time.perf_counter()
+                state = str(runtime.propose(conn, home_path, step["tool"], step["args"],
+                                            intent="bench scenario {} step {}".format(
+                                                data["name"], index)).get("state"))
+                states.append(state)
+                if os.environ.get(PROFILE_ENV) == "1":
+                    durations.append(round((time.perf_counter() - step_started) * 1000.0, 1))
         finally:
             conn.close()
         expected = list(data["expect"]["run_states"])
@@ -504,6 +510,7 @@ def _scenario_child(scenario_path: str, home: str, probe: str = "", seed: str = 
         record["ms"] = round((time.perf_counter() - started) * 1000.0, 1)
         if os.environ.get(PROFILE_ENV) == "1":
             record.update(_self_metrics())
+            record["durations_ms"] = durations
     print(_RESULT_PREFIX + json.dumps(record, sort_keys=True))
     return 0 if record["pass"] else 3
 
@@ -573,7 +580,7 @@ def run_scenario(scenario: Any, probe: Optional[str] = None, timeout_ms: Optiona
             break
         if isinstance(child, dict):
             for key in ("name", "pass", "error", "home",
-                        "cpu_ms", "rss_mb", "alloc_peak_mb"):
+                        "cpu_ms", "rss_mb", "alloc_peak_mb", "durations_ms"):
                 if child.get(key) is not None:
                     record[key] = child[key]
             # The child's ``ms`` is its own scenario clock, which starts after

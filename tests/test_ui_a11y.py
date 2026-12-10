@@ -34,9 +34,12 @@ PAGES = (
 # (foreground, background, minimum ratio) read back from :root, so a colour
 # change is re-measured instead of trusted.  Body text 4.5:1, borders 3:1.
 PAIRS = [
-    ("text", "bg", 4.5), ("text", "panel", 4.5), ("muted", "panel", 4.5),
-    ("muted", "bg", 4.5), ("accent", "panel", 4.5), ("accent", "bg", 4.5),
-    ("ok", "panel", 4.5), ("bad", "panel", 4.5),
+    ("text", "bg", 4.5), ("text", "panel", 4.5), ("text", "rail-bg", 4.5),
+    ("muted", "panel", 4.5), ("muted", "bg", 4.5), ("muted", "rail-bg", 4.5),
+    ("accent", "panel", 4.5), ("accent", "bg", 4.5),
+    ("ok", "panel", 4.5), ("ok", "panel-2", 4.5), ("bad", "panel", 4.5),
+    ("warn", "panel", 4.5), ("warn", "panel-2", 4.5),
+    ("faint", "bg", 4.5), ("faint", "panel", 4.5), ("faint", "rail-bg", 4.5),
     ("line", "panel", 3.0), ("line", "bg", 3.0),
 ]
 
@@ -55,10 +58,14 @@ def contrast(foreground, background):
     return (high + 0.05) / (low + 0.05)
 
 
-def palette(css):
-    root = re.search(r":root\{([^}]*)\}", css)
-    assert root is not None, "the served stylesheet has no :root block"
-    return dict(re.findall(r"--([a-z-]+):(#[0-9a-fA-F]{6})", root.group(1)))
+def palette(css, theme="light"):
+    """Read one served palette; dark is a token block, not a second sheet."""
+    if theme == "light":
+        match = re.search(r":root\{([^}]*--bg:[^}]*)\}", css)
+    else:
+        match = re.search(r"html\[data-theme=dark\]\{([^}]*--bg:[^}]*)\}", css)
+    assert match is not None, "the served stylesheet has no {} palette".format(theme)
+    return dict(re.findall(r"--([a-z0-9-]+):(#[0-9a-fA-F]{6})", match.group(1)))
 
 
 class A11yTest(unittest.TestCase):
@@ -105,14 +112,15 @@ class A11yTest(unittest.TestCase):
         css = self.css()
         self.assertNotIn("li.row:focus,", css, ":focus must not be the ring key")
         self.assertRegex(css, r"a:focus-visible[^{]*button:focus-visible[^{]*\{outline:2px solid var\(--accent\)")
-        colours = palette(css)
-        self.assertGreaterEqual(contrast(colours["accent"], colours["panel"]), 3.0)
-        for foreground, background, minimum in PAIRS:
-            ratio = contrast(colours[foreground], colours[background])
-            self.assertGreaterEqual(
-                round(ratio, 2), minimum,
-                "--{} on --{} is {:.2f}:1".format(foreground, background, ratio),
-            )
+        for theme in ("light", "dark"):
+            colours = palette(css, theme)
+            self.assertGreaterEqual(contrast(colours["accent"], colours["panel"]), 3.0)
+            for foreground, background, minimum in PAIRS:
+                ratio = contrast(colours[foreground], colours[background])
+                self.assertGreaterEqual(
+                    round(ratio, 2), minimum,
+                    "{}: --{} on --{} is {:.2f}:1".format(theme, foreground, background, ratio),
+                )
 
     def test_no_inline_style_attributes(self):
         # The CSP allows only nonce-bearing <style> blocks, so an inline
