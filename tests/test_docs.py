@@ -370,13 +370,47 @@ def not_run_reason(body):
     return None
 
 
+PROXY_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+# `docs/RECIPES.md` promises every runnable block works with no network. That is
+# enforced, not assumed: the block's interpreter imports this shim first, and an
+# outbound connect or name lookup raises, so a block that grows a network
+# dependency fails here instead of on a user's machine.
+NETWORK_SHIM = '''\
+"""Deny outbound network calls while the documented recipe blocks run."""
+
+import socket
+
+
+def _deny(*args, **kwargs):
+    raise OSError("network access is disabled while running the documented recipes")
+
+
+socket.socket.connect = _deny
+socket.socket.connect_ex = _deny
+socket.create_connection = _deny
+socket.getaddrinfo = _deny
+'''
+
+
 class RecipeBlocksRunTest(unittest.TestCase):
     """#474/#457: a documented command that no longer works fails here, not for a user.
 
     Each block runs in a fresh temporary `DAYTHREAD_HOME` with a fresh working
-    directory, no network, `LC_ALL=C` and a pinned `TMPDIR`, under
-    `bash -euo pipefail` — so a command that starts exiting non-zero is a test
-    failure instead of a runtime surprise. `dt` and `python3` are shimmed to the
+    directory, `LC_ALL=C` and a pinned `TMPDIR`, under `bash -euo pipefail` — so
+    a command that starts exiting non-zero is a test failure instead of a
+    runtime surprise. Every socket connect and name lookup in that interpreter
+    is denied by the `sitecustomize` shim this class writes, so "no network" is
+    enforced rather than assumed. `dt` and `python3` are shimmed to the
     interpreter running the suite, which is what lets a checkout run the blocks
     before anything is installed.
     """
@@ -390,16 +424,22 @@ class RecipeBlocksRunTest(unittest.TestCase):
     def _run(self, bash, body):
         workdir = tempfile.mkdtemp(prefix="dt-recipe-cwd.")
         home = tempfile.mkdtemp(prefix="dt-recipe-home.")
+        shim = tempfile.mkdtemp(prefix="dt-recipe-net.")
         try:
+            Path(shim, "sitecustomize.py").write_text(NETWORK_SHIM, encoding="utf-8")
             preamble = (
                 "set -euo pipefail\n"
                 "dt() {{ {py} -m daythread \"$@\"; }}\n"
                 "python3() {{ {py} \"$@\"; }}\n".format(py=shlex.quote(sys.executable))
             )
             env = dict(os.environ)
+            # A proxy would make a network call look like a local one; drop the
+            # whole family so a block cannot route through the host's proxy.
+            for key in PROXY_VARS:
+                env.pop(key, None)
             env.update(
                 {
-                    "PYTHONPATH": str(ROOT),
+                    "PYTHONPATH": os.pathsep.join((shim, str(ROOT))),
                     "DAYTHREAD_HOME": home,
                     "TMPDIR": tempfile.gettempdir(),
                     "LC_ALL": "C",
@@ -416,12 +456,13 @@ class RecipeBlocksRunTest(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                timeout=180,
+                timeout=120,
             )
             return completed.returncode, completed.stdout.decode("utf-8", "replace")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
             shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(shim, ignore_errors=True)
 
     def test_every_documented_shell_block_runs_end_to_end(self):
         bash = self._bash()
@@ -517,6 +558,21 @@ class RecipeBlocksRunTest(unittest.TestCase):
         )
         self.assertEqual(reason, "needs two devices")
         self.assertIsNone(not_run_reason("\ndt init\n"))
+
+    def test_the_runner_denies_network_access(self):
+        """#474/#457: "no network" is enforced by the shim, not merely asserted.
+
+        A block that reaches out has to fail here, with the denial readable, so
+        a recipe cannot quietly start depending on a reachable host.
+        """
+        bash = self._bash()
+        body = (
+            "python3 -c \"import socket; "
+            "socket.create_connection(('example.invalid', 80), timeout=2)\""
+        )
+        code, output = self._run(bash, body)
+        self.assertNotEqual(code, 0, "a network call must fail inside a recipe block")
+        self.assertIn("network access is disabled", output)
 
     def test_the_json_dry_run_claim_is_what_the_cli_does(self):
         """Recipe 3 used to say a JSON `--dry-run` still writes; the CLI says otherwise."""

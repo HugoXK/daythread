@@ -2,8 +2,10 @@
 
 Five things people actually do with Daythread, each with the exact commands and
 the output they produce. Every runnable `sh` block below is executed by
-`tests/test_docs.py` in a throwaway home with no network, and one block is
-skipped by design; a command that stops working fails CI, not your terminal.
+`tests/test_docs.py` in a throwaway home with no network — every socket connect
+and name lookup in the block's interpreter raises, so the promise is enforced —
+and one block is skipped by design; a command that stops working fails CI, not
+your terminal.
 
 How the blocks are run:
 
