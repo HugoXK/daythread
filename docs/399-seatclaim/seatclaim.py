@@ -32,6 +32,7 @@ CLAIM = re.compile(
 )
 SUPERSEDES = re.compile(r"^Supersedes:\s*(?P<id>\d+)\s*$")
 REVIEWER_LINE = re.compile(r"^Reviewer:\s*(?P<who>\S.*?)\s*$")
+LOGIN_SUFFIX = re.compile(r"\s*\([^()]*\)\s*$")
 
 
 class SeatClaimError(ValueError):
@@ -136,11 +137,24 @@ def parse_claim(comment_id: str, author: str, body: str) -> SeatClaim:
     )
 
 
+def canonical(who: Optional[str]) -> Optional[str]:
+    """The seat a ``Reviewer:`` tail names, without the login that speaks for it.
+
+    Live objects read ``Reviewer: Daythread Reviewer 1 (HugoXK-bot)``: the seat
+    plus the bots allowed to answer for it. An allocation names the seat alone,
+    so every comparison of an object against a claim goes through here; done on
+    the raw strings it reports a correctly seated object as unbound.
+    """
+    if who is None:
+        return None
+    return LOGIN_SUFFIX.sub("", who).strip() or None
+
+
 def object_identity(body: str) -> Optional[str]:
     for line in body.splitlines():
         found = REVIEWER_LINE.match(line.strip())
         if found is not None:
-            return found.group("who")
+            return canonical(found.group("who"))
     return None
 
 
@@ -161,7 +175,11 @@ def resolve(claims: Sequence[SeatClaim], sha: str, lead: str = LEAD) -> Allocati
             allocation.governing = later
         else:
             allocation.conflicts.append(
-                {"earlier": allocation.governing.comment_id, "later": later.comment_id}
+                {
+                    "earlier": allocation.governing.comment_id,
+                    "later": later.comment_id,
+                    "reviewer": later.reviewer,
+                }
             )
     return allocation
 
@@ -184,7 +202,18 @@ def reviewer_status(
     earliest = min(allocation.claims, key=lambda item: (item.at, int(item.comment_id)))
     if claim.comment_id != earliest.comment_id:
         return "void: later than the earliest seat line at this head"
-    arrival = [item for item in objects if item.reviewer == claim.reviewer]
+    arrival = sorted(
+        (
+            item
+            for item in objects
+            if canonical(item.reviewer) == canonical(claim.reviewer)
+        ),
+        key=lambda item: item.at,
+    )
+    if arrival and arrival[0].at < claim.at:
+        # R3 forbids binding retroactively: a claim cannot adopt work that was
+        # already on the head before it spoke.
+        return "void: first object {} predates the claim".format(arrival[0].object_id)
     if arrival and arrival[0].at <= claim.at + PROVISIONAL_WINDOW:
         return "valid: provisional claim landed its first object"
     if now > claim.at + PROVISIONAL_WINDOW:
@@ -200,8 +229,27 @@ def gate(
     if allocation.governing is None:
         verdict = "WARN" if warn else "FAIL"
         return verdict, "no governing Seat-claim at {}".format(short), 0 if warn else 1
-    identity = allocation.governing.reviewer
-    if not any(item.reviewer == identity for item in objects if not item.dismissed):
+    identity = canonical(allocation.governing.reviewer)
+    if allocation.conflicts:
+        # A later Lead dispatch that does not name the governing comment in a
+        # ``Supersedes:`` line is a second allocation at one head (R5), so the
+        # gate has to fail on it instead of letting the binding check pass.
+        pairs = ", ".join(
+            "{} -> {}".format(item["earlier"], item["later"])
+            for item in allocation.conflicts
+        )
+        verdict = "WARN" if warn else "FAIL"
+        return (
+            verdict,
+            "{} Lead dispatch(es) at {} are not a Supersedes chain of the "
+            "governing {}: {}".format(
+                len(allocation.conflicts), short, allocation.governing.comment_id, pairs
+            ),
+            0 if warn else 1,
+        )
+    if not any(
+        canonical(item.reviewer) == identity for item in objects if not item.dismissed
+    ):
         verdict = "WARN" if warn else "FAIL"
         return (
             verdict,
@@ -216,20 +264,28 @@ def surplus(
 ) -> Dict[str, Any]:
     """R4/R5: surplus objects and dispatches that never landed."""
     live = [item for item in objects if not item.dismissed]
-    identities = {item.reviewer for item in live if item.reviewer is not None}
+    identities = {canonical(item.reviewer) for item in live if item.reviewer is not None}
     base = max(0, len(identities) - max(required, 1))
+    governing = None if allocation.governing is None else canonical(allocation.governing.reviewer)
     surplus_objects: List[str] = []
     if allocation.governing is not None:
         for item in live:
-            if item.reviewer != allocation.governing.reviewer:
+            if canonical(item.reviewer) != governing:
                 surplus_objects.append(item.object_id)
     landed = allocation.governing is not None and any(
-        item.reviewer == allocation.governing.reviewer for item in live
+        canonical(item.reviewer) == governing for item in live
     )
+    unlanded = [
+        item
+        for item in allocation.conflicts
+        if canonical(item.get("reviewer")) not in identities
+    ]
     return {
-        "surplus_seat": base + len(surplus_objects),
+        "surplus_seat": base + len(surplus_objects) + len(unlanded),
         "surplus_objects": surplus_objects,
-        "dispatched_not_landed": int(allocation.governing is not None and not landed),
+        "dispatched_not_landed": int(allocation.governing is not None and not landed)
+        + len(unlanded),
+        "conflict_count": len(allocation.conflicts),
         "governing": None
         if allocation.governing is None
         else {
@@ -255,6 +311,16 @@ def _object(oid, at, reviewer, dismissed=False):
     return FormalObject(
         object_id=oid,
         reviewer=reviewer,
+        at=parse_instant(at),
+        dismissed=dismissed,
+    )
+
+
+def _object_from_body(oid, at, body, dismissed=False):
+    """Build the object the way a live comment does: from its ``Reviewer:`` line."""
+    return FormalObject(
+        object_id=oid,
+        reviewer=object_identity(body),
         at=parse_instant(at),
         dismissed=dismissed,
     )
@@ -301,7 +367,10 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         )
         report = surplus(conflict, [], 0)
         assert report["governing"]["comment_id"] == "10", report
-        assert report["conflicts"] == [{"earlier": "10", "later": "11"}], report
+        assert report["conflicts"] == [
+            {"earlier": "10", "later": "11", "reviewer": REVIEWERS[1]}
+        ], report
+        assert report["conflict_count"] == 1 and report["surplus_seat"] == 1, report
         chain = resolve(
             [
                 _claim("10", "2026-12-09T00:00:00Z", REVIEWERS[0]),
@@ -330,6 +399,46 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         assert landed.startswith("valid"), landed
         expired = reviewer_status(claim, resolve([claim], HEAD), [], datetime(2026, 12, 9, 0, 16, tzinfo=timezone.utc))
         assert expired.startswith("void"), expired
+
+    def real_body_identity():
+        # A live object names the seat and the login that speaks for it; the
+        # allocation names the seat alone. Both must resolve to one seat.
+        body = (
+            "Verdict: REQUEST_CHANGES at {}".format(HEAD)
+            + "\n\nWritten-by: HugoXK-bot\n"
+            + "Reviewer: {} (HugoXK-bot)\n".format(REVIEWERS[0])
+            + "Seat: 1 of 1\n"
+        )
+        assert object_identity(body) == REVIEWERS[0], object_identity(body)
+        allocation = resolve([_claim("50", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
+        obj = _object_from_body("o1", "2026-12-09T00:05:00Z", body)
+        verdict, message, code = gate(allocation, [obj], False)
+        assert (verdict, code) == ("PASS", 0), (verdict, message)
+        report = surplus(allocation, [obj], 1)
+        assert report["dispatched_not_landed"] == 0, report
+        assert report["surplus_seat"] == 0 and report["surplus_objects"] == [], report
+
+    def object_before_claim_is_void():
+        claim = _claim("60", "2026-12-09T00:15:00Z", REVIEWERS[0], by="ReviewerLogin")
+        objects = [_object("r9", "2026-12-09T00:00:00Z", REVIEWERS[0])]
+        status = reviewer_status(
+            claim, resolve([claim], HEAD), objects, datetime(2026, 12, 9, 2, tzinfo=timezone.utc)
+        )
+        assert status.startswith("void") and "predates" in status, status
+
+    def conflicting_dispatch_fails_gate():
+        allocation = resolve(
+            [
+                _claim("70", "2026-12-09T00:00:00Z", REVIEWERS[0]),
+                _claim("71", "2026-12-09T00:01:00Z", REVIEWERS[1]),
+            ],
+            HEAD,
+        )
+        verdict, message, code = gate(allocation, [], False)
+        assert verdict == "FAIL" and code != 0 and "Supersedes" in message, (verdict, message)
+        assert gate(allocation, [], True)[0] == "WARN"
+        report = surplus(allocation, [], 1)
+        assert report["conflict_count"] == 1 and report["surplus_seat"] == 1, report
 
     def mismatched_object_is_surplus():
         allocation = resolve([_claim("40", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
@@ -360,6 +469,9 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         ("conflict governs earlier, an explicit Supersedes chain moves it", allocation_rules),
         ("a reviewer line never governs over the Lead", reviewer_line_never_governs),
         ("provisional claim lands in 5m and expires with no object", provisional_rules),
+        ("a real Reviewer: body resolves to the seat the claim names", real_body_identity),
+        ("an object older than the claim never binds it", object_before_claim_is_void),
+        ("a second Lead dispatch without Supersedes fails the gate", conflicting_dispatch_fails_gate),
         ("mismatched object is surplus until dismissed", mismatched_object_is_surplus),
         ("undeclared seat still reports one surplus", undeclared_seat_still_reports_one),
         ("no claim is WARN then FAIL", warn_then_fail),
