@@ -915,14 +915,18 @@ class SecurityPaginationTest(unittest.TestCase):
 
     def _evaluate(self, comments):
         # The PASS arrives as an approving review, so this class measures the
-        # Security read's page walk and not the verdict read's (which the card
-        # leaves unchanged).
+        # Security read's page walk and not the verdict read's.
         reviews = [
             {
                 "user": {"login": "HugoXK-bot"},
                 "commit_id": HEAD,
                 "state": "APPROVED",
                 "submitted_at": "2026-01-02T00:00:00Z",
+                "body": (
+                    "Verdict: PASS at {}\n"
+                    "Reviewer: Daythread Reviewer 1\n"
+                    "Written-by: HugoXK-bot"
+                ).format(HEAD[:7]),
             }
         ]
         fake = FakeApi(issue_comments=comments, reviews=reviews)
