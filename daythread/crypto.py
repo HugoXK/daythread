@@ -93,8 +93,14 @@ def decrypt_with_key(key: bytes, nonce: str, ciphertext: str) -> bytes:
         raise DaythreadError("decryption failed (wrong key or corrupted data)")
 
 
-def load_or_create_master_key(home: Path) -> bytes:
-    ensure_crypto()
+def load_master_key_material(home: Path) -> bytes:
+    """Read or create the home's 32-byte master key without needing AES-GCM.
+
+    The key file is plain random bytes, so cursor signing (#106) can use the
+    same rotation surface as the receipt MAC on a dependency-free install.
+    Creation is ``O_EXCL`` at mode 0600; a race is resolved by reading the
+    winner's key instead of overwriting it.
+    """
     path = Path(home) / "master.key"
     if path.exists():
         key = path.read_bytes()
@@ -102,10 +108,18 @@ def load_or_create_master_key(home: Path) -> bytes:
             raise DaythreadError("master.key must be {} bytes".format(KEY_LENGTH))
         return key
     key = random_bytes(KEY_LENGTH)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return load_master_key_material(home)
     with os.fdopen(fd, "wb") as handle:
         handle.write(key)
     return key
+
+
+def load_or_create_master_key(home: Path) -> bytes:
+    ensure_crypto()
+    return load_master_key_material(home)
 
 
 class SecretVault:

@@ -341,6 +341,25 @@ def backfill(
     for index in range(position, total):
         _begin_immediate(conn)
         try:
+            # Re-read the marker under the write lock.  The ``position`` above
+            # was read without one, so a second migrator may have committed
+            # units in the gap; running them again would duplicate their data
+            # writes and the ``ON CONFLICT DO UPDATE`` marker would not notice
+            # (#524 review finding 4).
+            if _backfill_recorded(conn, version):
+                # A peer finished the whole backfill while this connection
+                # waited: completion writes the registry row and deletes the
+                # marker in one transaction, so a missing marker alone would
+                # read as "not started" and replay every unit.
+                conn.execute("ROLLBACK")
+                return
+            row = conn.execute(
+                "SELECT position FROM migration_backfills WHERE version = ?",
+                (version,),
+            ).fetchone()
+            if row is not None and int(row["position"]) > index:
+                conn.execute("ROLLBACK")
+                continue
             unit(index)
             _write_backfill_marker(conn, version, name, index + 1, total)
             conn.execute("COMMIT")
@@ -356,6 +375,16 @@ def backfill(
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+
+
+def _backfill_recorded(conn: sqlite3.Connection, version: int) -> bool:
+    """Whether ``version`` is already recorded, i.e. a peer finished it."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
+        ).fetchone()
+        is not None
+    )
 
 
 def _assert_backfill_complete(
@@ -990,6 +1019,12 @@ def apply(
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 _begin_immediate(conn)
                 try:
+                    if _backfill_recorded(conn, migration.version):
+                        # A peer recorded this backfill while this process was
+                        # inside it; its registry row is the completion, and
+                        # writing a second one would collide on the primary key.
+                        conn.execute("ROLLBACK")
+                        continue
                     _assert_backfill_complete(conn, migration)
                     _insert_registry_row(conn, migration, duration_ms)
                     conn.execute(

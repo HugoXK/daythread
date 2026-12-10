@@ -41,6 +41,7 @@ from . import (
     net,
     oauth,
     obs,
+    paging,
     proactivity,
     receipt,
     runtime,
@@ -830,6 +831,12 @@ def _make_handler(
                 return 200, payload
             if method == "GET" and path == "/v1/facts":
                 limit, offset = _paging(query)
+                cursor = query.get("cursor", [None])[0] or None
+                if cursor and "offset" in query:
+                    raise ValueError(
+                        "cursor and offset are mutually exclusive; "
+                        "drop offset and resync from the first page"
+                    )
                 q = query.get("q", [""])[0]
                 include_sensitive = query.get("include_sensitive", ["0"])[0] in (
                     "1",
@@ -841,28 +848,97 @@ def _make_handler(
                     "true",
                     "yes",
                 )
+                fact_filters = {
+                    "type": query.get("type", [None])[0],
+                    "subject": query.get("subject", [None])[0],
+                    "q": q or None,
+                    "include_sensitive": include_sensitive,
+                    "include_archived": include_archived,
+                }
+                # The two views of /v1/facts page on different keys: the plain
+                # list on (updated_at, id), the ranked one on the six-part sort
+                # key. The filter digest already separates them by ``q``; the
+                # arity check turns a cross-view replay into the documented
+                # 400 instead of an IndexError inside the page builder.
+                cursor_payload = (
+                    paging.decode(
+                        home,
+                        "facts",
+                        fact_filters,
+                        cursor,
+                        key_arity=4 if q else 2,
+                    )
+                    if cursor
+                    else None
+                )
                 if q:
                     explain = query.get("explain", ["0"])[0] in ("1", "true", "yes")
-                    payload = memory.hybrid_search(
+                    if explain:
+                        if cursor:
+                            raise ValueError(
+                                "cursor pagination is not available with explain; "
+                                "drop explain or resync without a cursor"
+                            )
+                        return 200, memory.hybrid_search(
+                            conn,
+                            q,
+                            limit=limit,
+                            include_sensitive=include_sensitive,
+                            include_archived=include_archived,
+                            explain=True,
+                        )
+                    moment = _cursor_moment(cursor_payload) or datetime.now(
+                        timezone.utc
+                    )
+                    data = memory.hybrid_search(
                         conn,
                         q,
-                        limit=limit,
+                        limit=limit + 1,
                         include_sensitive=include_sensitive,
                         include_archived=include_archived,
-                        explain=explain,
+                        now=moment,
+                        after=(cursor_payload or {}).get("k"),
                     )
-                    if explain:
-                        return 200, payload
-                    return 200, payload["results"]
-                return 200, memory.list_facts(
+                    included = [
+                        entry
+                        for entry in data["candidates"]
+                        if entry["included"] and not entry.get("cursor_before")
+                    ]
+                    page = data["results"][:limit]
+                    next_cursor = None
+                    if len(data["results"]) > limit and page:
+                        entry = included[len(page) - 1]
+                        next_cursor = paging.encode(
+                            home,
+                            "facts",
+                            fact_filters,
+                            [
+                                entry["score"],
+                                entry["confidence"],
+                                entry["updated_at"],
+                                entry["fact_id"],
+                            ],
+                            as_of=moment.isoformat(),
+                        )
+                    return _paged_result(page, next_cursor, cursor is not None)
+                before = (cursor_payload or {}).get("k")
+                rows = memory.list_facts(
                     conn,
                     subject_type=query.get("type", [None])[0],
                     subject_id=query.get("subject", [None])[0],
                     include_sensitive=include_sensitive,
                     include_archived=include_archived,
-                    limit=limit,
+                    limit=limit + 1,
                     offset=offset,
+                    before=tuple(before) if before else None,
                 )
+                next_cursor = None
+                if len(rows) > limit and limit:
+                    last = rows[limit - 1]
+                    next_cursor = paging.encode(
+                        home, "facts", fact_filters, [last["updated_at"], last["id"]]
+                    )
+                return _paged_result(rows[:limit], next_cursor, cursor is not None)
             if method == "POST" and path == "/v1/facts":
                 for flag in ("pinned", "decay_exempt"):
                     if flag in body and not isinstance(body[flag], bool):
@@ -1122,14 +1198,60 @@ def _make_handler(
                 return 200, consent.revoke(conn, path.split("/")[3])
             if method == "GET" and path == "/v1/runs":
                 limit, offset = _paging(query)
-                if query.get("stale", ["0"])[0] in ("1", "true", "yes"):
+                cursor = query.get("cursor", [None])[0] or None
+                if cursor and "offset" in query:
+                    raise ValueError(
+                        "cursor and offset are mutually exclusive; "
+                        "drop offset and resync from the first page"
+                    )
+                stale = query.get("stale", ["0"])[0] in ("1", "true", "yes")
+                run_filters = {"stale": stale}
+                cursor_payload = (
+                    paging.decode(home, "runs", run_filters, cursor)
+                    if cursor
+                    else None
+                )
+                before = (cursor_payload or {}).get("k")
+                if stale:
+                    if cursor or "limit" in query:
+                        rows = runtime.stale_runs(
+                            conn,
+                            limit=limit + 1,
+                            after=tuple(before) if before else None,
+                        )
+                        next_cursor = None
+                        if len(rows) > limit and limit:
+                            next_cursor = paging.encode(
+                                home,
+                                "runs",
+                                run_filters,
+                                [rows[limit - 1]["updated_at"], rows[limit - 1]["id"]],
+                            )
+                        return _paged_result(
+                            [runtime.display_run(item) for item in rows[:limit]],
+                            next_cursor,
+                            cursor is not None,
+                        )
                     return 200, [
                         runtime.display_run(item) for item in runtime.stale_runs(conn)
                     ]
-                return 200, [
-                    runtime.display_run(item)
-                    for item in runtime.list_runs(conn, limit=limit, offset=offset)
-                ]
+                rows = runtime.list_runs(
+                    conn,
+                    limit=limit + 1,
+                    offset=offset,
+                    before=tuple(before) if before else None,
+                )
+                next_cursor = None
+                if len(rows) > limit and limit:
+                    last = rows[limit - 1]
+                    next_cursor = paging.encode(
+                        home, "runs", run_filters, [last["created_at"], last["id"]]
+                    )
+                return _paged_result(
+                    [runtime.display_run(item) for item in rows[:limit]],
+                    next_cursor,
+                    cursor is not None,
+                )
             if method == "POST" and path == "/v1/runs":
                 run = runtime.propose_plan(
                     conn,
@@ -1406,7 +1528,35 @@ def _make_handler(
                 )
                 return 201, runtime.display_run(run)
             if method == "GET" and path == "/v1/notifications":
-                return 200, scheduler.list_notifications(conn, limit=_paging(query)[0])
+                limit, _offset = _paging(query)
+                cursor = query.get("cursor", [None])[0] or None
+                if cursor and "offset" in query:
+                    raise ValueError(
+                        "cursor and offset are mutually exclusive; "
+                        "drop offset and resync from the first page"
+                    )
+                notification_filters: Dict[str, Any] = {}
+                cursor_payload = (
+                    paging.decode(home, "notifications", notification_filters, cursor)
+                    if cursor
+                    else None
+                )
+                before = (cursor_payload or {}).get("k")
+                rows = scheduler.list_notifications(
+                    conn,
+                    limit=limit + 1,
+                    before=tuple(before) if before else None,
+                )
+                next_cursor = None
+                if len(rows) > limit and limit:
+                    last = rows[limit - 1]
+                    next_cursor = paging.encode(
+                        home,
+                        "notifications",
+                        notification_filters,
+                        [last["ts"], last["id"]],
+                    )
+                return _paged_result(rows[:limit], next_cursor, cursor is not None)
             if method == "POST" and path == "/v1/tick":
                 result = scheduler.tick(
                     conn,
@@ -2691,6 +2841,31 @@ def _paging(query: Dict[str, list]) -> Tuple[int, int]:
     return max(0, min(limit, 200)), max(0, offset)
 
 
+def _cursor_moment(payload: Optional[Dict[str, Any]]) -> Optional[datetime]:
+    raw = (payload or {}).get("n")
+    if not isinstance(raw, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        raise paging.invalid_cursor()
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _paged_result(
+    page: Any, next_cursor: Optional[str], cursor_requested: bool
+) -> _Tagged:
+    """Cursor requests get ``{items, next_cursor}``; array pages stay a list.
+
+    The first cursor is `X-Next-Cursor` on the array response; ``next_cursor``
+    is null on the last page.
+    """
+    headers = {"X-Next-Cursor": next_cursor} if next_cursor else {}
+    if cursor_requested:
+        return _Tagged(200, {"items": page, "next_cursor": next_cursor}, headers)
+    return _Tagged(200, page, headers)
+
+
 def _openapi() -> Dict[str, Any]:
     document = {
         "openapi": "3.1.0",
@@ -2741,7 +2916,11 @@ def _openapi() -> Dict[str, Any]:
             },
             "/v1/today": {"get": {"summary": "Morning or evening brief"}},
             "/v1/facts": {
-                "get": {"summary": "List facts", "parameters": [_limit(), _offset()]},
+                "get": {
+                    "summary": "List facts",
+                    "parameters": [_limit(), _offset(), _cursor()],
+                    "responses": {"400": _invalid_cursor_response()},
+                },
                 "post": {"summary": "Add a fact"},
             },
             "/v1/facts/{id}": {
@@ -2827,7 +3006,8 @@ def _openapi() -> Dict[str, Any]:
                         "With stale=1, returns only runs in `running` whose lease "
                         "expired: the candidates of the startup recovery sweep."
                     ),
-                    "parameters": [_limit(), _offset()],
+                    "parameters": [_limit(), _offset(), _cursor()],
+                    "responses": {"400": _invalid_cursor_response()},
                 },
                 "post": {"summary": "Propose a plan"},
             },
@@ -2963,7 +3143,13 @@ def _openapi() -> Dict[str, Any]:
             "/v1/connectors/{id}/actions/{action}": {
                 "post": {"summary": "Propose a connector action"}
             },
-            "/v1/notifications": {"get": {"summary": "List notifications"}},
+            "/v1/notifications": {
+                "get": {
+                    "summary": "List notifications",
+                    "parameters": [_limit(), _offset(), _cursor()],
+                    "responses": {"400": _invalid_cursor_response()},
+                }
+            },
             "/v1/tick": {"post": {"summary": "Run a scheduler job"}},
             "/v1/models": {"get": {"summary": "Model gateway config and usage"}},
             "/v1/ask": {"post": {"summary": "Ask the configured model"}},
@@ -3042,6 +3228,28 @@ def _document_problem_responses(document: Dict[str, Any]) -> Dict[str, Any]:
 
 def _limit() -> Dict[str, Any]:
     return {"name": "limit", "in": "query", "schema": {"type": "integer", "maximum": 200}}
+
+
+def _cursor() -> Dict[str, Any]:
+    return {
+        "name": "cursor",
+        "in": "query",
+        "schema": {"type": "string"},
+        "description": (
+            "Keyset cursor from `next_cursor` or `X-Next-Cursor`. Bound to one "
+            "endpoint, filter set and home; refused 400 `invalid_cursor` when "
+            "tampered or replayed elsewhere. Mutually exclusive with `offset`."
+        ),
+    }
+
+
+def _invalid_cursor_response() -> Dict[str, Any]:
+    return {
+        "description": (
+            "The cursor did not verify for this endpoint, filter set or home; "
+            "resync from the first page without it."
+        )
+    }
 
 
 def _if_match() -> Dict[str, Any]:

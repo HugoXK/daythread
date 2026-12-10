@@ -7,7 +7,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from . import brief, human, maintenance, memory, obs, proactivity, timers, webhook
@@ -232,13 +232,19 @@ def daemon(
         time.sleep(max(interval, 1))
 
 
-def list_notifications(conn: sqlite3.Connection, limit: int = 50) -> List[Dict[str, Any]]:
-    return [
-        dict(row)
-        for row in conn.execute(
-            "SELECT * FROM notifications ORDER BY ts DESC LIMIT ?", (limit,)
-        ).fetchall()
-    ]
+def list_notifications(
+    conn: sqlite3.Connection,
+    limit: int = 50,
+    before: Optional[Tuple[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    sql = "SELECT * FROM notifications"
+    params: List[Any] = []
+    if before is not None:
+        sql += " WHERE (ts < ? OR (ts = ? AND id < ?))"
+        params.extend([before[0], before[0], before[1]])
+    sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+    params.append(limit)
+    return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
 def list_scheduler_runs(conn: sqlite3.Connection, limit: int = 20) -> List[Dict[str, Any]]:
