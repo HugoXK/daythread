@@ -76,6 +76,30 @@ can be read without guessing.
 | `runtime_writes` | 398.7 | 31.38 |
 | `retrieval_recall` | 393.9 | 31.71 |
 
+Record or refresh one entry, on an idle machine and a clean tree:
+
+```bash
+dt profile run memory-smoke --repeat 3 --update-baseline
+```
+
+It rewrites only that scenario, and refuses a dirty tree, a busy host or a
+provenance mismatch (`seed`, `repeat`, `warmup`, Python, platform, CPU count and
+model). It also refuses the profile itself when it is not a usable reference: a
+failed `checks` entry (`scenario`, `query_plan`, `rss`), or a metric with no
+measurement (`p95_ms` from a run with no sampled steps, `rss_mb` on a host where
+RSS is unsupported), stops the command before anything is written, so
+`perf.json` never gains a `null` the loader would then reject.
+
+Record on `main` and commit the file. `perf-gate` refuses a pull request that
+edits an existing `bench/baselines/perf.json`, so the recording run belongs on
+`main`, not on the branch that is being reviewed.
+
+`perf-gate` is its own workflow, so it is not part of the `ci-ok` aggregate in
+`.github/workflows/ci.yml`; while the protected contexts do not name it, a red
+`perf-gate` does not block a merge by itself. Treat a red run as a review
+blocker anyway, and do not describe the gate as merge-blocking until the Lead
+adds it to the protected contexts.
+
 When an entry exists, a profile prints a verdict per metric and exits
 non-zero if `p95_ms` is more than 10% above the baseline, `rss_mb` more than
 15% above it, or a hot statement lost its index. A metric the run could not
@@ -104,9 +128,35 @@ closed on a release branch and warns on a feature branch; a baseline that has no
 entry for the scenario follows the same decision instead of announcing the
 warning and then failing anyway.
 
+### Recording the runner baseline
+
+The 10% p95 and 15% RSS bands only block on the host that recorded the entry, so
+a baseline whose `environment.platform` is `darwin-x86_64` cannot gate the
+`ubuntu-22.04` runner: there the run is judged by the absolute RSS ceiling and
+the relative deltas are warnings. Replacing the laptop numbers with runner
+numbers is a `main` operation, not a pull request, because the gate refuses any
+PR that edits an already-recorded `perf.json` (a PR must not lower its own bar).
+
+- Who: a maintainer with push rights on `main`.
+- Where: a host matching `.github/workflows/perf-gate.yml` — `ubuntu-22.04`,
+  Python 3.12, the same checkout of `main`.
+- How: on a clean tree at the tip of `main`,
+  `python -m daythread profile run <scenario> --repeat 3 --update-baseline` for
+  each of `memory-smoke`, `runtime-writes` and `retrieval-recall`, then commit
+  the resulting `bench/baselines/perf.json` straight to `main`. The command
+  refuses a provenance mismatch, so it cannot silently blend two hosts.
+- When: whenever a graded scenario changes shape, and after a runner image or
+  Python bump. Until that happens the CI gate stays on the absolute ceiling and
+  the band is documented as not operational there rather than pretended.
+
+`.github/workflows/perf-gate.yml` profiles `memory-smoke`, `runtime-writes` and
+`retrieval-recall` on every pull request, keeps every scenario's JSON for 14
+days, and refuses a pull request that edits an already-recorded `perf.json`.
+
 ## Artifacts and retention
 
-Profiles are printed to stdout. They contain plan text and SQL, but not row
+Profiles are printed to stdout and the CI gate uploads them as a `perf-gate`
+artifact with `retention-days: 14`. They contain plan text and SQL, but not row
 contents; the throwaway home and its database are deleted once the plans are
 read, and are never referenced in the JSON. A failed profile reports a stable
 error with the temp path replaced by `<temp-home>`, so the JSON can be shared

@@ -459,3 +459,118 @@ def evaluate_profile(
         "warnings": warnings,
         "checks": checks,
     }
+
+
+def describe_breaches(scenario: str, verdict: Dict[str, Any]) -> List[str]:
+    """Name every blocking metric with its baseline and observed value.
+
+    The line the gate raises today says only which metrics failed, and the
+    workflow captures the run's stdout into an artifact, so a red check used to
+    require opening the JSON to learn what moved (#126 AC5). These lines go to
+    stderr before the exception, which the step log keeps.
+    """
+    blocking = list(verdict.get("blocking") or [])
+    if not blocking:
+        return []
+    checks = verdict.get("checks") or []
+    lines = ["profile {} baseline breach".format(scenario)]
+    named = set()
+    for item in checks:
+        metric = item.get("metric")
+        if metric not in blocking:
+            continue
+        named.add(metric)
+        lines.append(
+            "  {}: baseline {} -> observed {}".format(
+                metric, item.get("baseline"), item.get("observed")
+            )
+        )
+    for name in blocking:
+        if name not in named:
+            lines.append("  {}: no comparable baseline value".format(name))
+    return lines
+
+
+def update_refusals(profile: Dict[str, Any]) -> List[str]:
+    """Why this profile must not become the recorded baseline, if it must not.
+
+    The recorder writes the gate's own input, so a profile the gate would reject
+    cannot reach the file. Two ways that happens today: a metric with no
+    measurement (`p95_ms` from a scenario with no sampled steps, `rss_mb` on a
+    host where RSS is unsupported) is written as ``null``, and
+    `_validate_perf_baseline` then refuses the whole file; and a profile whose
+    own ``checks`` say the scenario or the query plan failed would be recorded
+    as the reference the next run is measured against.
+    """
+    refusals = []
+    for name, ok in sorted((profile.get("checks") or {}).items()):
+        if ok is False:
+            refusals.append("check {} failed".format(name))
+    for metric in PERF_METRICS:
+        value = profile.get(metric)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            refusals.append(
+                "{} is {}: a baseline needs a measured number".format(
+                    metric, "unsupported on this host" if value is None else repr(value)
+                )
+            )
+        elif value <= 0:
+            refusals.append(
+                "{} is {}: a baseline needs a positive number".format(metric, value)
+            )
+    return refusals
+
+
+def update_perf_baseline(
+    profile: Dict[str, Any],
+    root: Optional[Path] = None,
+    explicit: bool = False,
+    load_reader=None,
+) -> Dict[str, Any]:
+    """Record one scenario's metrics; every other entry is left byte-identical."""
+    # Refuse before anything else: an unusable profile is a bug in the caller,
+    # not a machine-state problem, and no write may happen on that path.
+    refusals = update_refusals(profile)
+    if refusals:
+        raise bench.BenchBaselineError(
+            "baseline update refused: {}".format("; ".join(refusals))
+        )
+    repo_root = _repo_root(root)
+    bench.require_update_allowed(explicit, repo_root, load_reader)
+    path = _perf_baseline_path(root)
+    existing = load_perf_baseline(root)
+    if existing is None:
+        existing = {
+            "format": PERF_BASELINE_FORMAT,
+            "version": 1,
+            "seed": int(profile.get("seed") or 0),
+            "repeat": int(profile.get("repeat") or 1),
+            "warmup": int(profile.get("warmup") or 0),
+            "environment": profile["environment"],
+            "git": profile.get("git") or {},
+            "thresholds": dict(PERF_THRESHOLDS),
+            "scenarios": {},
+        }
+    else:
+        mismatches = bench.provenance_mismatches(profile, existing)
+        if mismatches:
+            raise bench.BenchBaselineError(
+                "baseline update refused: provenance mismatch: {}".format(
+                    ", ".join(mismatches)
+                )
+            )
+    name = profile.get("scenario")
+    if not name:
+        raise bench.BenchBaselineError("profile has no scenario name")
+    existing["scenarios"][str(name)] = {
+        "p95_ms": profile["p95_ms"],
+        "rss_mb": profile["rss_mb"],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    os.replace(temporary, path)
+    return existing
+

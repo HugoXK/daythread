@@ -1218,6 +1218,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="profile the scenario N times and report the median (default 3)",
     )
     profile_run.add_argument(
+        "--update-baseline", action="store_true",
+        help="record this scenario's metrics in bench/baselines/perf.json",
+    )
+    profile_run.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
@@ -4655,28 +4659,33 @@ def _profile(args: argparse.Namespace) -> None:
     result = perf.run_profile_repeated(args.scenario, repeat=args.repeat)
     verdict = None
     missing = None
-    baseline = perf.load_perf_baseline()
-    if baseline is None:
-        decision = bench.baseline_missing_decision()
-        result["baseline"] = {"missing": True, "decision": decision}
-        missing = decision
+    if getattr(args, "update_baseline", False):
+        perf.update_perf_baseline(result, explicit=True)
+        result["baseline"] = {"updated": True}
     else:
-        verdict = perf.evaluate_profile(result, baseline)
-        result["baseline"] = verdict
-        if verdict.get("missing_entry"):
+        baseline = perf.load_perf_baseline()
+        if baseline is None:
             decision = bench.baseline_missing_decision()
-            verdict["decision"] = decision
+            result["baseline"] = {"missing": True, "decision": decision}
             missing = decision
-            if not decision["exit_code"]:
-                # A feature branch is not gated, so the decision is "warn and
-                # continue" — then continue: drop the entry from the blocking set
-                # instead of announcing the warning and failing on it anyway.
-                verdict["blocking"] = [
-                    item for item in verdict["blocking"]
-                    if item != "missing_entry"
-                ]
-                verdict["pass"] = not verdict["blocking"]
-                verdict["missing_entry_warned"] = True
+        else:
+            verdict = perf.evaluate_profile(result, baseline)
+            result["baseline"] = verdict
+            if verdict.get("missing_entry"):
+                decision = bench.baseline_missing_decision()
+                verdict["decision"] = decision
+                missing = decision
+                if not decision["exit_code"]:
+                    # A feature branch is not gated, so the decision is "warn
+                    # and continue" — then continue: drop the entry from the
+                    # blocking set instead of announcing the warning and
+                    # failing on it anyway.
+                    verdict["blocking"] = [
+                        item for item in verdict["blocking"]
+                        if item != "missing_entry"
+                    ]
+                    verdict["pass"] = not verdict["blocking"]
+                    verdict["missing_entry_warned"] = True
     if args.as_json:
         _print_json(result)
     else:
@@ -4698,6 +4707,11 @@ def _profile(args: argparse.Namespace) -> None:
             raise BenchError(missing["message"])
         print("warning: {}".format(missing["message"]), file=sys.stderr)
     if verdict is not None and verdict["blocking"]:
+        # Name the scenario and both numbers on stderr: the workflow keeps the
+        # step log but redirects stdout into an artifact, so the exception text
+        # alone would make a red check unreadable without downloading it.
+        for line in perf.describe_breaches(result["scenario"], verdict):
+            print(line, file=sys.stderr)
         raise BenchError(
             "profile baseline breach: {}".format(", ".join(verdict["blocking"]))
         )
