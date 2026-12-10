@@ -36,8 +36,8 @@ dt approve "$run"
 dt ledger "$run" --verify
 ```
 
-`dt init` prints `initialized <path> (schema v39)`; the version is the one your
-build carries, not a constant in this document. `dt demo` ends with the line
+`dt init` prints `initialized <path> (schema v<n>)`; the version is the one
+your build carries, not a constant in this document. `dt demo` ends with the line
 `Approve with: dt approve <id>` and re-running it does not create a second copy
 of the demo data. `dt --json runs` returns an array whose objects carry `id`,
 `state`, `intent` and `tool` — there is no `status` key, so wait on `state`.

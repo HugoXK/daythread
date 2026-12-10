@@ -204,16 +204,6 @@ def deliver(
         # Defensive: a future adapter could add a non-UTF-8 argument. The row
         # must become a failed attempt, not an uncaught crash after the claim.
         ok, error = False, "notification text could not be encoded"
-    except UnicodeDecodeError:
-        # ``text=True`` decodes adapter output with the parent's locale, so an
-        # adapter that writes bytes this locale cannot read fails here, not in
-        # the argv. Naming it an encoding failure sent the reader to the wrong
-        # half of the pipe (#474); neither message carries argv or body text.
-        ok, error = False, "adapter output could not be decoded"
-    except UnicodeError:
-        # Any other Unicode fault happens on the way out to the adapter, since
-        # the decode direction is covered above.
-        ok, error = False, "notification text could not be encoded"
 
     status = "delivered" if ok else (
         "dead_letter" if attempts >= MAX_ATTEMPTS else "failed"

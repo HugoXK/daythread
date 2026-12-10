@@ -1639,8 +1639,7 @@ retry.
 `dt notifications send <id>` and `dt notifications flush` are the native
 transport: `osascript` (macOS), `notify-send` (Linux), or `--adapter command
 --command PATH`, which receives `title` and `body` as two argv elements and
-never a shell. `--limit` belongs to `dt notifications`, not to the verb, so the
-bounded form is `dt notifications --limit N flush`. The default body is generic ("Your morning brief is ready.");
+never a shell. The default body is generic ("Your morning brief is ready.");
 the stored brief reaches the OS only with `--preview`, so a lock screen does
 not leak it. `attempts` and redacted `last_error` are persisted, and `ack_at` is when the
 adapter accepted. A row is claimed (`sending`, with a `claimed_at` lease) before
