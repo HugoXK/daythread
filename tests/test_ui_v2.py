@@ -839,6 +839,13 @@ class SystemHealth(UiV2Test):
         self.assertNotIn("expire within", body)
         self.assertIn('data-system-health="ok"', body)
 
+    def test_scheduler_badge_does_not_look_like_an_error_payload(self):
+        # #124 reads every "error": "<word>" literal under daythread/ as an
+        # emitted error code. The scheduler badge maps status values to tones,
+        # so it must not build that mapping from a code-shaped literal.
+        source = Path(ui.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r'"error":\s*"[a-z0-9_]+"')
+
     def test_an_open_breaker_is_listed(self):
         now = datetime.now(timezone.utc).isoformat()
         self.conn.execute(
