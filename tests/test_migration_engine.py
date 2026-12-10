@@ -63,8 +63,9 @@ class RegistryTest(unittest.TestCase):
         # the approval scope and session binding; v39 adds notification retry
         # state; v40 adds the model cache sensitivity partition; v41 adds the
         # local event log; v42 adds the OAuth token version and last refresh
-        # columns; v43 adds the durable wait columns and the human_tasks table.
-        self.assertEqual(migrations.LATEST_VERSION, 43)
+        # columns; v43 adds the durable wait columns and the human_tasks table;
+        # v44 adds the devices table (key material and trust store).
+        self.assertEqual(migrations.LATEST_VERSION, 44)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:

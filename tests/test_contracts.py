@@ -30,6 +30,7 @@ class ContractTest(unittest.TestCase):
             "serve",
             "bench",
             "webhook",
+            "device",
         ):
             self.assertIn(command, choices)
 

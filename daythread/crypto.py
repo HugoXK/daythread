@@ -6,19 +6,31 @@ import base64
 import os
 import sqlite3
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .db import utc_now
 from .errors import DaythreadError
 
 try:  # optional dependency: pip install daythread[crypto]
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
 
     HAVE_CRYPTO = True
 except Exception:  # noqa: BLE001 - keep the stdlib-only baseline importable
+    Ed25519PrivateKey = None
     AESGCM = None
     Scrypt = None
+    Encoding = None
+    NoEncryption = None
+    PrivateFormat = None
+    PublicFormat = None
     HAVE_CRYPTO = False
 
 SCRYPT_N = 2 ** 14
@@ -37,6 +49,36 @@ def ensure_crypto() -> None:
         raise CryptoUnavailable(
             "encryption requires the optional dependency: pip install 'daythread[crypto]'"
         )
+
+
+def generate_ed25519_keypair() -> Tuple[bytes, bytes]:
+    """A raw Ed25519 keypair: ``(32-byte seed, 32-byte public key)``.
+
+    Raw bytes only, through ``cryptography``: no hand-rolled curve arithmetic
+    and no fallback key type when the extra is missing (#320).  The seed is the
+    private value; the caller stores it in the encrypted vault and nowhere else.
+    """
+    ensure_crypto()
+    private = Ed25519PrivateKey.generate()
+    seed = private.private_bytes(
+        encoding=Encoding.Raw,
+        format=PrivateFormat.Raw,
+        encryption_algorithm=NoEncryption(),
+    )
+    public = private.public_key().public_bytes(
+        encoding=Encoding.Raw, format=PublicFormat.Raw
+    )
+    return seed, public
+
+
+def public_key_from_seed(seed: bytes) -> bytes:
+    """Derive the raw 32-byte public key of a raw Ed25519 seed."""
+    ensure_crypto()
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise DaythreadError("an Ed25519 seed is exactly 32 bytes")
+    return Ed25519PrivateKey.from_private_bytes(bytes(seed)).public_key().public_bytes(
+        encoding=Encoding.Raw, format=PublicFormat.Raw
+    )
 
 
 def random_bytes(length: int) -> bytes:

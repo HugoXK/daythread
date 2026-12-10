@@ -392,7 +392,7 @@ class UiV3Test(unittest.TestCase):
 
     # AC 11/12 -- no schema change, no write path, docs name the routes
     def test_no_schema_change_and_docs_name_the_routes(self):
-        self.assertEqual(migrations.LATEST_VERSION, 43)
+        self.assertEqual(migrations.LATEST_VERSION, 44)
         run = self.completed()
         for path in ("/ui/runs", "/ui/runs/{}".format(run["id"])):
             request = urllib.request.Request(

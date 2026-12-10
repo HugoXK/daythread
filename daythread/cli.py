@@ -39,6 +39,7 @@ from . import (
     export,
     human,
     i18n,
+    identity,
     maintenance,
     mcp,
     memory,
@@ -624,6 +625,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-run", action="store_true",
         help="record the answer but leave the run for the next tick",
     )
+
+    device_p = sub.add_parser(
+        "device", help="device identity: key material and the trust store"
+    )
+    device_sub = device_p.add_subparsers(dest="device_cmd", required=True)
+    device_init = device_sub.add_parser(
+        "init", help="create this device's identity (a second run is a no-op)"
+    )
+    device_init.add_argument("--name", required=True, help="a printable name, 1-64 characters")
+    device_init.add_argument(
+        "--platform", choices=identity.PLATFORMS, default=None,
+        help="default: this machine's platform",
+    )
+    device_list = device_sub.add_parser("list", help="list known devices, sorted by id")
+    device_list.add_argument("--json", action="store_true", dest="as_json", help="machine-readable output")
+    device_show = device_sub.add_parser("show", help="show one device")
+    device_show.add_argument("device_id")
+    device_show.add_argument("--json", action="store_true", dest="as_json", help="machine-readable output")
+    device_trust = device_sub.add_parser("trust", help="mark a pending device trusted")
+    device_trust.add_argument("device_id")
+    device_revoke = device_sub.add_parser("revoke", help="mark a trusted device revoked (one-way)")
+    device_revoke.add_argument("device_id")
+    device_forget = device_sub.add_parser(
+        "forget", help="destroy the private key, then the row"
+    )
+    device_forget.add_argument("device_id")
 
     brief_p = sub.add_parser("brief", help="print the morning or evening brief")
     brief_p.add_argument("--evening", action="store_true")
@@ -1587,6 +1614,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _task(args, conn, home)
     elif cmd == "human":
         _human(args, conn, home)
+    elif cmd == "device":
+        _device(args, conn, home)
     elif cmd == "brief":
         kind = args.kind or ("evening" if args.evening else "morning")
         record = brief.compose(
@@ -2403,6 +2432,69 @@ def _fact(args: argparse.Namespace, conn) -> None:
                         "would import" if args.dry_run else "imported", count
                     )
                 )
+
+
+def _device(args: argparse.Namespace, conn, home: Path) -> None:
+    """`dt device` reads and writes one identity; `dt sync devices` is separate."""
+    if args.device_cmd == "init":
+        device = identity.init_identity(
+            conn, home, name=args.name, platform=args.platform
+        )
+        if args.as_json:
+            _print_json(device)
+            return
+        print("device {} {}".format(device["device_id"], device["status"]))
+        print(
+            "fingerprint: {}  platform: {}  key: {}".format(
+                device["fingerprint"], device["platform"], device["key_storage"]
+            )
+        )
+        return
+    if args.device_cmd == "list":
+        devices = identity.list_devices(conn)
+        if args.as_json:
+            _print_json(devices)
+            return
+        if not devices:
+            print("no devices")
+            return
+        for device in devices:
+            print(
+                "{}  {:<8} {:<16} {:<8} fp={}".format(
+                    device["device_id"],
+                    device["status"],
+                    device["name"][:16],
+                    device["platform"],
+                    device["fingerprint"],
+                )
+            )
+        return
+    if args.device_cmd == "show":
+        device = identity.get_device(conn, args.device_id)
+        if args.as_json:
+            _print_json(device)
+            return
+        print("{}  {}  {}".format(device["device_id"], device["status"], device["name"]))
+        print("platform: {}  key_version: {}  key_storage: {}".format(
+            device["platform"], device["key_version"], device["key_storage"]
+        ))
+        print("fingerprint: {}".format(device["fingerprint"]))
+        print("paired_at: {}  last_seen: {}  revoked_at: {}".format(
+            device.get("paired_at") or "-",
+            device.get("last_seen") or "-",
+            device.get("revoked_at") or "-",
+        ))
+        return
+    if args.device_cmd == "trust":
+        identity.trust_device(conn, args.device_id)
+        print("device {} trusted".format(args.device_id))
+        return
+    if args.device_cmd == "revoke":
+        identity.revoke_device(conn, args.device_id)
+        print("device {} revoked".format(args.device_id))
+        return
+    identity.forget_device(conn, home, args.device_id)
+    print("device {} forgotten".format(args.device_id))
 
 
 def _human(args: argparse.Namespace, conn, home: Path) -> None:

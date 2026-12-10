@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- A database can now carry a device identity (#320). `dt device init --name
+  laptop` writes one `devices` row — a raw Ed25519 public key, its 16-hex
+  SHA-256 fingerprint, `key_version` and `status=pending` — and stores the
+  private seed only in the encrypted vault under `device:<id>:private`; a
+  second init returns the same identity instead of rotating it.
+  `dt device list|show [--json]` read it, `dt device trust|revoke` record the
+  one-way trust transitions (`pending -> trusted`, `trusted -> revoked`), and
+  `dt device forget` deletes the vault entry first and the row second, so a
+  failed vault delete leaves the row untouched and audits nothing. Without the
+  optional crypto extra the command fails closed before writing a row, a vault
+  entry or `master.key`. Migration v44 is destructive (pre-migration snapshot)
+  and adds the `devices` table. Nothing verifies a signature yet: `revoked` is
+  a record for the signing slice, not a live block, and `dt sync push|pull` are
+  unchanged. Risk T3 (key material); undo = revert the code (the table is left
+  unread) or restore the pre-migration snapshot.
 - A plan can wait without holding a process (#60). Two step tools suspend the
   run instead of running anything: `wait.until` takes an offset-carrying `at`
   (a naive timestamp is refused at plan time), and `human.input` takes a
