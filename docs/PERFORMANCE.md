@@ -93,11 +93,14 @@ measure (no step samples, or RSS unsupported) is `unsupported` and blocks; it
 is never written as `0.0`, which would read as a pass.
 
 The bands are compared like for like. `p95_ms` is a property of the machine
-that recorded it, so it blocks only when the run's **environment** fingerprint
-(`python`, `platform`, `cpu_count`, `cpu_model`) matches the baseline's; on
-another host the same delta is a warning. A different `--repeat`, `seed` or
-`warmup` is a parameter, not a host: it is reported in `run_parameters` and
-never demotes a p95 regression to a warning.
+that recorded it, so on the recording host it blocks against the recorded
+number, and on another host it blocks against a **runner ceiling** of
+`baseline x (1 + band)`: the run's **environment** fingerprint (`python`,
+`platform`, `cpu_count`, `cpu_model`) decides which comparison applies, and an
+over-band p95 is never demoted to a warning just because the host differs — the
+CI gate itself runs off-host. A different `--repeat`, `seed` or `warmup` is a
+parameter, not a host: it is reported in `run_parameters` and never demotes a
+p95 regression to a warning.
 
 `rss_mb` is host-dependent too, for a different reason (interpreter build and
 allocator), so it is judged two ways. On the recording host the 15% band
@@ -113,6 +116,29 @@ recorded laptop until the runner re-records them. A missing baseline file fails
 closed on a release branch and warns on a feature branch; a baseline that has no
 entry for the scenario follows the same decision instead of announcing the
 warning and then failing anyway.
+
+### Recording the runner baseline
+
+A baseline whose `environment.platform` is `darwin-x86_64` cannot gate the
+`ubuntu-22.04` runner by its absolute numbers, so there the 10% p95 band is
+enforced as a runner ceiling and `rss_mb` is judged against the absolute
+ceiling. Recording the runner's own numbers on `main` makes both bands relative
+again, which is tighter than the derived ceiling: it is the intended end state,
+not a prerequisite for the gate to block. Replacing the laptop numbers is a
+`main` operation, not a pull request, because the gate refuses any PR that
+edits an already-recorded `perf.json` (a PR must not lower its own bar).
+
+- Who: a maintainer with push rights on `main`.
+- Where: a host matching `.github/workflows/perf-gate.yml` — `ubuntu-22.04`,
+  Python 3.12, the same checkout of `main`.
+- How: on a clean tree at the tip of `main`,
+  `python -m daythread profile run <scenario> --repeat 3 --update-baseline` for
+  each of `memory-smoke`, `runtime-writes` and `retrieval-recall`, then commit
+  the resulting `bench/baselines/perf.json` straight to `main`. The command
+  refuses a provenance mismatch, so it cannot silently blend two hosts.
+- When: whenever a graded scenario changes shape, and after a runner image or
+  Python bump. Until that happens the runner is graded by the p95 runner ceiling
+  and the absolute RSS ceiling, never by the recorder's absolute numbers.
 
 `.github/workflows/perf-gate.yml` profiles `memory-smoke`, `runtime-writes` and
 `retrieval-recall` on every pull request, keeps every scenario's JSON for 14

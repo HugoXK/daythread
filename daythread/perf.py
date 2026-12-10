@@ -365,11 +365,14 @@ def evaluate_profile(
 ) -> Dict[str, Any]:
     """Verdict for one repeated profile against its baseline entry.
 
-    The p95 band is a host property: it blocks when the run's environment matches
-    the baseline's, and is only a warning elsewhere. A different ``repeat``,
-    ``seed`` or ``warmup`` is a parameter, not a host, so it never demotes a real
-    p95 regression to a warning — comparing another sample size does not make the
-    slowdown go away.
+    The p95 band is a host property: when the run's environment matches the
+    baseline's it blocks against the recorded number; on another host it blocks
+    against a runner ceiling of ``baseline x (1 + band)`` instead of lapsing to a
+    warning, because the CI gate runs on a different machine than the recorder and
+    a demoted breach there would let a real regression through. A different
+    ``repeat``, ``seed`` or ``warmup`` is a parameter, not a host, so it never
+    demotes a real p95 regression to a warning — comparing another sample size
+    does not make the slowdown go away.
 
     RSS is host-dependent too, for a different reason (interpreter build and
     allocator). Off-host it is judged against an absolute ceiling
@@ -424,7 +427,13 @@ def evaluate_profile(
             "verdict": "relative_delta" if over_band else "pass",
         }
         if over_band and metric == "p95_ms" and not same_host:
-            warnings.append(metric)
+            # The recorder's absolute number is not comparable here, but the band
+            # still is: enforce it as the runner ceiling baseline x (1 + band).
+            # Demoting it to a warning made a real p95 regression green on the
+            # ubuntu runner, which is exactly where the gate runs (#126 review).
+            record["verdict"] = "runner_ceiling"
+            record["ceiling"] = round(base * (1.0 + float(thresholds[metric])), 3)
+            blocking.append(metric)
         elif over_band and metric == "rss_mb" and not same_host:
             if rss_ceiling is None:
                 record["verdict"] = "unsupported_off_host"
@@ -459,6 +468,36 @@ def evaluate_profile(
         "warnings": warnings,
         "checks": checks,
     }
+
+
+def describe_breaches(scenario: str, verdict: Dict[str, Any]) -> List[str]:
+    """Name every blocking metric with its baseline and observed value.
+
+    The line the gate raises today says only which metrics failed, and the
+    workflow captures the run's stdout into an artifact, so a red check used to
+    require opening the JSON to learn what moved (#126 AC5). These lines go to
+    stderr before the exception, which the step log keeps.
+    """
+    blocking = list(verdict.get("blocking") or [])
+    if not blocking:
+        return []
+    checks = verdict.get("checks") or []
+    lines = ["profile {} baseline breach".format(scenario)]
+    named = set()
+    for item in checks:
+        metric = item.get("metric")
+        if metric not in blocking:
+            continue
+        named.add(metric)
+        lines.append(
+            "  {}: baseline {} -> observed {}".format(
+                metric, item.get("baseline"), item.get("observed")
+            )
+        )
+    for name in blocking:
+        if name not in named:
+            lines.append("  {}: no comparable baseline value".format(name))
+    return lines
 
 
 def update_perf_baseline(

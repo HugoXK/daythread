@@ -73,7 +73,8 @@
   metric and a step-level `p95_ms`, and compares it with
   `bench/baselines/perf.json`. A `p95_ms` more than 10% above its baseline, an
   `rss_mb` more than 15% above it, or a lost hot index exits non-zero. Bands are
-  compared like for like: `p95_ms` blocks only on the recording host, and a
+  compared like for like: off-host `p95_ms` blocks against a runner ceiling of
+  `baseline x (1 + band)` rather than lapsing to a warning, and a
   different `--repeat`/`seed`/`warmup` is reported without demoting it; off-host
   `rss_mb` is judged against the absolute ceiling `thresholds.rss_absolute_mb`,
   so the recorder's laptop reading is never a pass condition elsewhere. An

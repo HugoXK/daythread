@@ -1,5 +1,6 @@
 """Performance profile and query-plan gate tests (#126)."""
 
+import argparse
 import io
 import json
 import tempfile
@@ -9,7 +10,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import bench, perf
+from daythread import bench, errors, perf
+from daythread.cli import _profile as cli_profile
 from daythread.cli import main
 from daythread.db import connect, init_db
 
@@ -259,6 +261,31 @@ class PerfBaselineTest(unittest.TestCase):
                 self.assertIn("p95_ms", verdict["blocking"])
                 self.assertEqual(verdict["warnings"], [])
 
+    def test_off_host_p95_over_band_blocks_at_the_runner_ceiling(self):
+        """The band is the only ceiling off-host, so a breach blocks there too.
+
+        The gate runs on the ubuntu runner against a baseline recorded on a
+        laptop; demoting the breach to a warning left the reviewed regression
+        green (#126), so an off-host over-band is a hard failure at
+        ``baseline x (1 + band)``.
+        """
+        verdict = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "p95_ms": 111.0}), _baseline()
+        )
+        self.assertFalse(verdict["pass"])
+        self.assertIn("p95_ms", verdict["blocking"])
+        self.assertNotIn("p95_ms", verdict["warnings"])
+        self.assertEqual(verdict["checks"][0]["verdict"], "runner_ceiling")
+        self.assertEqual(verdict["checks"][0]["ceiling"], 110.0)
+
+    def test_off_host_p95_inside_the_band_still_passes(self):
+        verdict = perf.evaluate_profile(
+            _profile({"environment": self._OTHER_HOST, "p95_ms": 109.0}), _baseline()
+        )
+        self.assertTrue(verdict["pass"], verdict["blocking"])
+        self.assertNotIn("p95_ms", verdict["warnings"])
+        self.assertEqual(verdict["checks"][0]["verdict"], "pass")
+
     def test_off_host_rss_uses_the_absolute_ceiling(self):
         baseline = _baseline({"thresholds": {
             "p95_ms": 0.10, "rss_mb": 0.15, "rss_absolute_mb": 200,
@@ -428,6 +455,65 @@ class RepeatedProfileShapeTest(unittest.TestCase):
             document = perf.run_profile_repeated("memory-smoke", repeat=2)
         self.assertEqual(document["durations_ms"], [])
         self.assertIsNone(document["p95_ms"])
+
+class BreachReportTest(unittest.TestCase):
+    """AC5: a red gate names the scenario and both numbers, not just metrics."""
+
+    def test_a_breach_line_carries_the_scenario_baseline_and_observed(self):
+        verdict = {
+            "blocking": ["p95_ms", "rss_mb"],
+            "checks": [
+                {"metric": "p95_ms", "verdict": "fail", "baseline": 500.0,
+                 "observed": 700.0},
+                {"metric": "rss_mb", "verdict": "fail", "baseline": 20.0,
+                 "observed": 30.0},
+            ],
+        }
+        lines = perf.describe_breaches("memory-smoke", verdict)
+        self.assertIn("memory-smoke", lines[0])
+        self.assertIn("  p95_ms: baseline 500.0 -> observed 700.0", lines)
+        self.assertIn("  rss_mb: baseline 20.0 -> observed 30.0", lines)
+
+    def test_a_blocking_name_without_a_comparable_value_is_still_named(self):
+        verdict = {
+            "blocking": ["missing_entry"],
+            "checks": [],
+        }
+        lines = perf.describe_breaches("retrieval-recall", verdict)
+        self.assertIn("retrieval-recall", lines[0])
+        self.assertTrue(any("missing_entry" in line for line in lines))
+
+    def test_a_passing_verdict_produces_no_lines(self):
+        self.assertEqual(perf.describe_breaches("memory-smoke", {"blocking": [],
+                                                                "checks": []}), [])
+
+    def test_the_cli_writes_the_breach_report_to_stderr(self):
+        profile = {
+            "scenario": "memory-smoke", "repeat": 3, "p95_ms": 700.0,
+            "wall_ms": 1.0, "cpu_ms": 1.0, "rss_mb": 30.0,
+            "alloc_peak_mb": None, "query_plans": [],
+            "checks": {"scenario": True, "query_plan": True, "rss": True},
+            "environment": {}, "git": {}, "seed": 0, "warmup": 0,
+        }
+        verdict = {
+            "blocking": ["p95_ms"], "warnings": [],
+            "checks": [{"metric": "p95_ms", "verdict": "fail",
+                        "baseline": 500.0, "observed": 700.0}],
+        }
+        stderr = io.StringIO()
+        with mock.patch.object(perf, "run_profile_repeated", return_value=profile), \
+                mock.patch.object(perf, "load_perf_baseline", return_value={}), \
+                mock.patch.object(perf, "evaluate_profile", return_value=verdict), \
+                redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+            args = argparse.Namespace(
+                scenario="memory-smoke", repeat=3, as_json=True,
+                update_baseline=False,
+            )
+            with self.assertRaises(errors.BenchError):
+                cli_profile(args)
+        text = stderr.getvalue()
+        self.assertIn("profile memory-smoke baseline breach", text)
+        self.assertIn("p95_ms: baseline 500.0 -> observed 700.0", text)
 
 
 if __name__ == "__main__":

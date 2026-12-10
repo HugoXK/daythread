@@ -4707,6 +4707,11 @@ def _profile(args: argparse.Namespace) -> None:
             raise BenchError(missing["message"])
         print("warning: {}".format(missing["message"]), file=sys.stderr)
     if verdict is not None and verdict["blocking"]:
+        # Name the scenario and both numbers on stderr: the workflow keeps the
+        # step log but redirects stdout into an artifact, so the exception text
+        # alone would make a red check unreadable without downloading it.
+        for line in perf.describe_breaches(result["scenario"], verdict):
+            print(line, file=sys.stderr)
         raise BenchError(
             "profile baseline breach: {}".format(", ".join(verdict["blocking"]))
         )
