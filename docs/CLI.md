@@ -783,10 +783,10 @@ ledger, not an attacker who rewrites both the ledger and the exported receipt,
 and it says nothing about another machine's copy. There is no signing, keyed
 digest, or remote attestation; do not present a receipt as tamper-proof.
 
-Missing fields, a bad version, or unreadable JSON exit 1 with `error: …` and no
-traceback. A broken link, a malformed `hash`, or a `chain_head` that no longer
+Missing fields, a bad version, or unreadable JSON exit 2 with
+`code: validation_error` and no traceback. A broken link, a malformed `hash`, or a `chain_head` that no longer
 matches the last step all report `first broken step: <seq>`. `--verify` cannot
-be combined with `--out` or `--json` (it exits 1). `dt ledger <id> --verify`
+be combined with `--out` or `--json` (it exits 2). `dt ledger <id> --verify`
 keeps its old lines and exit codes; on a migrated database it also prints one
 `checkpoints:` line (see below), which is additive.
 
@@ -877,8 +877,8 @@ has it) checks that the named checkpoint exists, covers that `seq`, carries the
 same root, that the step stored at that `seq` still hashes to exactly that leaf
 (the body is recomputed, not just compared to its `hash` column), and that the
 signature is valid. A proof for another run, another `seq`, a corrupt
-sibling, or an unknown checkpoint fails closed; malformed JSON exits 1 with
-`error: …`. The proof binds the leaf to its `seq` only when the verifying side
+sibling, or an unknown checkpoint fails closed; malformed JSON exits 2 with
+`code: validation_error`. The proof binds the leaf to its `seq` only when the verifying side
 has the ledger rows; with the file and anchor alone it proves membership in the
 checkpoint root, not the run's authorship.
 
@@ -1320,9 +1320,8 @@ by `[REDACTED]`. `--risk` and `--principal` override the registry.
 `chain` (`rule_id`, `decision`, `specificity`, `priority`, `reason`, `selected`)
 and the winning `rule_id`, `decision`, `reason`; a legacy install reports
 `policy_version: null`. Exit codes: `0` explained, `2` malformed invocation
-(unknown tool, `--args` not a JSON object or a non-string context value), `1`
-when the active policy cannot be read — rules the gate would not use are never
-explained.
+(unknown tool, `--args` not a JSON object or a non-string context value) or an
+unreadable active policy — rules the gate would not use are never explained.
 
 ### Exporting and importing
 
@@ -1335,13 +1334,13 @@ dt policy import -            # read from stdin
 `export` writes the active document as versioned JSON (activation `version`,
 `digest` of its canonical bytes, `rule_count`, `document`) atomically: a
 temporary file is renamed over the target. A settings-only install has no active
-version and is refused (exit `1`, nothing written).
+version and is refused (exit `2`, nothing written).
 
 `import` accepts that export or a bare `{"version": 1, "rules": [...]}` document
 and validates before touching state: an unreadable path, invalid JSON or a
 non-string context value is exit `2` and activates nothing; an unknown match
 dimension, a malformed rule, an unknown export field or a `digest` that does not
-match is exit `1` and the active version is unchanged. Activation is one
+match is exit `2` and the active version is unchanged. Activation is one
 transaction, so a document is fully active or not at all. Importing the active
 document is a successful no-op (`policy document already active: version N (no
 change)`), so the history does not fork; bytes already stored under an older
@@ -1363,7 +1362,7 @@ dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 without executing it (`--json` also works as the global flag before `connector`):
 exit `0` prints the schema version and the canonical digest
 (sha256 of the parsed object, so key order and indentation do not change it),
-exit `1` prints `<path>: <json path>: expected <shape>`. An unknown key at any
+exit `2` prints `<path>: <json path>: expected <shape>`. An unknown key at any
 level, an unimplemented schema directive, a manifest over 256 KiB, a byte-order
 mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
