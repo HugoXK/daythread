@@ -84,7 +84,15 @@ dt profile run memory-smoke --repeat 3 --update-baseline
 
 It rewrites only that scenario, and refuses a dirty tree, a busy host or a
 provenance mismatch (`seed`, `repeat`, `warmup`, Python, platform, CPU count and
-model).
+model). It also refuses the profile itself when it is not a usable reference: a
+failed `checks` entry (`scenario`, `query_plan`, `rss`), or a metric with no
+measurement (`p95_ms` from a run with no sampled steps, `rss_mb` on a host where
+RSS is unsupported), stops the command before anything is written, so
+`perf.json` never gains a `null` the loader would then reject.
+
+Record on `main` and commit the file. `perf-gate` refuses a pull request that
+edits an existing `bench/baselines/perf.json`, so the recording run belongs on
+`main`, not on the branch that is being reviewed.
 
 When an entry exists, a profile prints a verdict per metric and exits
 non-zero if `p95_ms` is more than 10% above the baseline, `rss_mb` more than

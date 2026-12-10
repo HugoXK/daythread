@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import subprocess
 import tempfile
 import time
 import unittest
@@ -514,6 +515,196 @@ class BreachReportTest(unittest.TestCase):
         text = stderr.getvalue()
         self.assertIn("profile memory-smoke baseline breach", text)
         self.assertIn("p95_ms: baseline 500.0 -> observed 700.0", text)
+
+
+def _git(repo, *argv):
+    subprocess.run(
+        ["git", "-C", str(repo), *argv], check=True, capture_output=True, text=True
+    )
+
+
+def _repo(tmp, branch="main"):
+    """A real repository, because the recorder checks the tree and the branch."""
+    repo = Path(tmp)
+    _git(repo, "init", "-q", "-b", branch)
+    _git(repo, "config", "user.name", "Daythread Test")
+    _git(repo, "config", "user.email", "test@daythread.invalid")
+    (repo / "keep.txt").write_text("x", encoding="utf-8")
+    _git(repo, "add", "keep.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    return repo
+
+
+def _write_perf_baseline(repo, overrides=None):
+    path = Path(repo) / "bench" / "baselines" / "perf.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(_baseline(overrides), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", str(path))
+    _git(repo, "commit", "-q", "-m", "baseline")
+    return path
+
+
+def _idle():
+    return (0.0, 0.0, 0.0)
+
+
+class PerfBaselineUpdateTest(unittest.TestCase):
+    """#126: `dt profile run --update-baseline` writes the gate's own input.
+
+    The prior head had no test for this path and wrote the profile before
+    evaluating it, so a `null` metric or a failed check could become the
+    recorded reference. Every test here asserts both the refusal and that the
+    file on disk is untouched.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = _repo(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _update(self, profile, **kwargs):
+        return perf.update_perf_baseline(
+            profile, root=self.repo, explicit=True, load_reader=_idle, **kwargs
+        )
+
+    def test_a_round_trip_records_the_scenario_and_leaves_the_others_alone(self):
+        path = _write_perf_baseline(
+            self.repo,
+            {
+                "scenarios": {
+                    "memory-smoke": {"p95_ms": 100.0, "rss_mb": 10.0},
+                    "retrieval-recall": {"p95_ms": 50.0, "rss_mb": 5.0},
+                }
+            },
+        )
+        before = json.loads(path.read_text(encoding="utf-8"))
+        self._update(_profile({"p95_ms": 110.0, "rss_mb": 11.0}))
+        after = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            after["scenarios"]["memory-smoke"], {"p95_ms": 110.0, "rss_mb": 11.0}
+        )
+        self.assertEqual(
+            after["scenarios"]["retrieval-recall"],
+            before["scenarios"]["retrieval-recall"],
+        )
+        for field in ("format", "version", "seed", "repeat", "warmup",
+                      "environment", "git", "thresholds"):
+            self.assertEqual(after[field], before[field], field)
+        self.assertEqual(perf.load_perf_baseline(self.repo)["scenarios"],
+                         after["scenarios"])
+
+    def test_a_second_commit_of_an_unmeasurable_metric_is_refused(self):
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        for overrides, metric in (
+            ({"p95_ms": None}, "p95_ms"),
+            ({"rss_mb": None, "rss_supported": False}, "rss_mb"),
+        ):
+            with self.subTest(metric=metric):
+                with self.assertRaises(bench.BenchBaselineError) as ctx:
+                    self._update(_profile(overrides))
+                self.assertIn(metric, str(ctx.exception))
+                self.assertIn("baseline update refused", str(ctx.exception))
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_a_zero_metric_is_refused(self):
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        with self.assertRaises(bench.BenchBaselineError) as ctx:
+            self._update(_profile({"p95_ms": 0.0}))
+        self.assertIn("positive number", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_a_failed_check_is_refused_before_the_write(self):
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        for name in ("scenario", "query_plan", "rss"):
+            with self.subTest(check=name):
+                checks = {"scenario": True, "query_plan": True, "rss": True}
+                checks[name] = False
+                with self.assertRaises(bench.BenchBaselineError) as ctx:
+                    self._update(_profile({"checks": checks}))
+                self.assertIn("check {}".format(name), str(ctx.exception))
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_a_provenance_mismatch_is_refused(self):
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        with self.assertRaises(bench.BenchBaselineError) as ctx:
+            self._update(_profile({"seed": 7}))
+        self.assertIn("provenance mismatch", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_a_dirty_tree_is_refused(self):
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        (self.repo / "uncommitted.txt").write_text("x", encoding="utf-8")
+        with self.assertRaises(bench.BenchBaselineError) as ctx:
+            self._update(_profile())
+        self.assertIn("working tree is not clean", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_a_busy_host_is_refused(self):
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        busy = (9.0, 9.0, 9.0)
+        with self.assertRaises(bench.BenchBaselineError) as ctx:
+            perf.update_perf_baseline(
+                _profile(), root=self.repo, explicit=True, load_reader=lambda: busy
+            )
+        self.assertIn("host load average", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_an_implicit_update_is_refused(self):
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        with self.assertRaises(bench.BenchBaselineError) as ctx:
+            perf.update_perf_baseline(
+                _profile(), root=self.repo, explicit=False, load_reader=_idle
+            )
+        self.assertIn("--update-baseline", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_cli_refuses_a_failed_profile_and_writes_nothing(self):
+        """The write used to happen before `_profile` computed the check verdict."""
+        path = _write_perf_baseline(self.repo)
+        before = path.read_bytes()
+        profile = _profile({"checks": {"scenario": True, "query_plan": False,
+                                       "rss": True}})
+        args = argparse.Namespace(
+            scenario="memory-smoke", repeat=3, as_json=True, update_baseline=True
+        )
+        with mock.patch.object(perf, "run_profile_repeated", return_value=profile), \
+                mock.patch.object(perf, "_repo_root", return_value=self.repo), \
+                mock.patch.object(bench, "require_idle_host"), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(bench.BenchBaselineError) as ctx:
+                cli_profile(args)
+        self.assertIn("query_plan", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_cli_records_a_good_profile(self):
+        path = _write_perf_baseline(self.repo)
+        profile = _profile({"p95_ms": 120.0})
+        args = argparse.Namespace(
+            scenario="memory-smoke", repeat=3, as_json=True, update_baseline=True
+        )
+        out = io.StringIO()
+        with mock.patch.object(perf, "run_profile_repeated", return_value=profile), \
+                mock.patch.object(perf, "_repo_root", return_value=self.repo), \
+                mock.patch.object(bench, "require_idle_host"), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            cli_profile(args)
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8"))["scenarios"]["memory-smoke"],
+            {"p95_ms": 120.0, "rss_mb": 10.0},
+        )
+        self.assertTrue(json.loads(out.getvalue())["baseline"]["updated"])
 
 
 if __name__ == "__main__":
