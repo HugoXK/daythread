@@ -5,7 +5,7 @@ import json
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -65,6 +65,16 @@ class FormattingTest(unittest.TestCase):
         self.assertEqual(i18n.format_date(self.moment, "zh-CN"), "2026年12月8日")
         self.assertEqual(i18n.format_time(self.moment, "en"), "09:05")
 
+    def test_weekday_date_puts_the_weekday_first_in_english(self):
+        # The Today eyebrow renders this string; the earlier order was
+        # "December 8, Tuesday", and the previous test only checked "December".
+        self.assertEqual(
+            i18n.format_weekday_date(self.moment.date(), "en"), "Tuesday, December 8"
+        )
+        self.assertEqual(
+            i18n.format_weekday_date(self.moment.date(), "zh-CN"), "12月8日 星期二"
+        )
+
 
 class CatalogCheckTest(unittest.TestCase):
     def _check(self, en, zh):
@@ -73,10 +83,11 @@ class CatalogCheckTest(unittest.TestCase):
         root = Path(tmp)
         locales = root / "daythread" / "locales"
         locales.mkdir(parents=True)
-        (locales / "en.json").write_text(json.dumps(en), encoding="utf-8")
+        (root / "daythread" / "mod.py").write_text('x = "common.today"', encoding="utf-8")
+        if en is not None:
+            (locales / "en.json").write_text(json.dumps(en), encoding="utf-8")
         if zh is not None:
             (locales / "zh-CN.json").write_text(json.dumps(zh), encoding="utf-8")
-        (root / "daythread" / "mod.py").write_text('x = "common.today"', encoding="utf-8")
         with mock.patch.object(i18n, "CATALOG_DIR", locales):
             i18n._catalog_cache.clear()
             self.addCleanup(i18n._catalog_cache.clear)
@@ -86,6 +97,11 @@ class CatalogCheckTest(unittest.TestCase):
         report = self._check({"common.today": "Today"}, None)
         self.assertFalse(report["ok"])
         self.assertEqual(report["unreadable"], ["zh-CN"])
+
+    def test_an_unreadable_english_catalog_fails_the_check(self):
+        report = self._check(None, {"common.today": "今天"})
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unreadable"], ["en"])
 
     def test_a_key_only_in_the_translation_is_reported(self):
         report = self._check(
@@ -104,6 +120,45 @@ class CatalogCheckTest(unittest.TestCase):
             code = main(["--json", "i18n", "check"])
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out.getvalue())["ok"])
+
+
+class CliCheckFailureTest(unittest.TestCase):
+    """`dt i18n check` must print the locale and the key, not just exit 1."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.locales = Path(self.tmp) / "locales"
+        shutil.copytree(i18n.CATALOG_DIR, self.locales)
+        patcher = mock.patch.object(i18n, "CATALOG_DIR", self.locales)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(i18n._catalog_cache.clear)
+        i18n._catalog_cache.clear()
+
+    def _run(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(["i18n", "check"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_missing_catalog_names_the_locale(self):
+        (self.locales / "zh-CN.json").unlink()
+        i18n._catalog_cache.clear()
+        code, _, err = self._run()
+        self.assertEqual(code, 1)
+        self.assertIn("i18n: catalog check failed", err)
+        self.assertIn("zh-CN: catalog could not be loaded", err)
+
+    def test_a_missing_key_names_the_locale_and_the_key(self):
+        catalog = json.loads((self.locales / "zh-CN.json").read_text(encoding="utf-8"))
+        catalog.pop("common.today")
+        (self.locales / "zh-CN.json").write_text(json.dumps(catalog), encoding="utf-8")
+        i18n._catalog_cache.clear()
+        code, _, err = self._run()
+        self.assertEqual(code, 1)
+        self.assertIn("zh-CN: missing keys:", err)
+        self.assertIn("common.today", err)
 
 
 class TodayPageLocaleTest(unittest.TestCase):
