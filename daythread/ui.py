@@ -1848,7 +1848,7 @@ def today_page(
             len(connected),
             len(connector_items),
             conn_rows
-            or '<li class="empty">No sources yet. '
+            or '<li class="empty">No connected sources yet. '
             '<a href="/ui/connections">Connect a calendar or inbox</a>.</li>',
         ),
         "</div></div>",
