@@ -87,11 +87,11 @@ you drop the flag: an import that disagrees with a fact you already have records
 a cluster for `dt fact conflicts` instead of overwriting, which is the point of
 doing it twice.
 
-Two limits of `--dry-run` are worth knowing here:
+Two things about `--dry-run` are worth knowing here:
 
-- it applies to Markdown/Obsidian imports only. A JSON import with `--dry-run`
-  is accepted by the parser and still writes — check the file, not the flag, when
-  importing JSON;
+- both import formats honour it. A JSON import prints `would import 1 fact(s)`
+  and writes nothing, the same contract as the Markdown line above; only the
+  count line differs between the two;
 - the path must be a **directory** for Markdown (the vault root). Pointing it at
   a single `.md` file refuses with `markdown import needs a directory`.
 

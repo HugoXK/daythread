@@ -518,6 +518,34 @@ class RecipeBlocksRunTest(unittest.TestCase):
         self.assertEqual(reason, "needs two devices")
         self.assertIsNone(not_run_reason("\ndt init\n"))
 
+    def test_the_json_dry_run_claim_is_what_the_cli_does(self):
+        """Recipe 3 used to say a JSON `--dry-run` still writes; the CLI says otherwise."""
+        text = (ROOT / "docs" / "RECIPES.md").read_text(encoding="utf-8")
+        self.assertNotIn("still writes", text, "recipe 3 must not claim the flag is ignored")
+        bash = self._bash()
+        body = "\n".join(
+            [
+                "dt init",
+                "cat > facts.json <<'JSON'",
+                '{"facts": [{"subject_type": "person", "subject_id": "maya",',
+                '             "predicate": "role", "object": "founder"}]}',
+                "JSON",
+                "dt fact import facts.json --format json --dry-run",
+                'echo "after_dry_run:"',
+                "dt fact list",
+                "dt fact import facts.json --format json > /dev/null",
+                'echo "after_real:"',
+                "dt fact list",
+            ]
+        )
+        code, output = self._run(bash, body)
+        self.assertEqual(code, 0, output[-2000:])
+        self.assertIn("would import 1 fact(s)", output)
+        dry_run_part, real_part = output.split("after_real:", 1)
+        self.assertIn("no facts", dry_run_part.split("after_dry_run:", 1)[1])
+        self.assertNotIn("no facts", real_part)
+        self.assertIn("maya", real_part)
+
 
 class RecipeDocShapeTest(unittest.TestCase):
     """The two documents have to keep the shape the recipes were written for."""
