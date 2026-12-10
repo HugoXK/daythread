@@ -46,7 +46,7 @@ def _plan(*extra):
         {
             "id": "s1",
             "tool": "wait.until",
-            "args": {"at": "2026-12-10T09:00:00+08:00"},
+            "args": {"at": "2031-12-10T09:00:00+08:00"},
         },
         {"id": "s2", "tool": "task.list", "args": {}, "depends_on": ["s1"]},
     ]
@@ -97,12 +97,12 @@ class Base(unittest.TestCase):
 class ParseAtTest(unittest.TestCase):
     def test_a_naive_timestamp_is_refused_instead_of_guessed(self):
         with self.assertRaises(ValidationError):
-            timers.parse_at("2026-12-10T09:00:00")
+            timers.parse_at("2031-12-10T09:00:00")
 
     def test_an_iso_timestamp_with_an_offset_is_the_same_instant_everywhere(self):
-        moment = timers.parse_at("2026-12-10T09:00:00+08:00")
-        self.assertEqual(moment, _at(2026, 12, 10, 1, 0, 0))
-        self.assertEqual(timers.parse_at("2026-12-10T01:00:00Z"), moment)
+        moment = timers.parse_at("2031-12-10T09:00:00+08:00")
+        self.assertEqual(moment, _at(2031, 12, 10, 1, 0, 0))
+        self.assertEqual(timers.parse_at("2031-12-10T01:00:00Z"), moment)
 
     def test_a_dst_fall_back_hour_names_two_different_instants(self):
         """01:30 happens twice on 2026-11-01 in New York; the offset decides."""
@@ -136,7 +136,7 @@ class WaitTimerTest(Base):
         run = self.propose(_plan())
         self.assertEqual(run["state"], "waiting")
         stored = runtime.get_run(self.conn, run["id"])
-        self.assertEqual(stored["wake_at"], "2026-12-10T01:00:00+00:00")
+        self.assertEqual(stored["wake_at"], "2031-12-10T01:00:00+00:00")
         self.assertIsNone(stored["lease_owner"])
         kinds = [step["kind"] for step in get_steps(self.conn, run["id"])]
         self.assertIn("run.waiting", kinds)
@@ -164,14 +164,14 @@ class WaitTimerTest(Base):
         self.assertEqual(
             [item["id"] for item in timers.waiting_runs(self.conn)], [run["id"]]
         )
-        early = timers.wake_due(self.conn, self.home, now=_at(2026, 12, 10, 0, 30))
+        early = timers.wake_due(self.conn, self.home, now=_at(2031, 12, 10, 0, 30))
         self.assertEqual(early, [])
         self.assertEqual(timers.count_waiting(self.conn), 1)
 
     def test_a_due_wake_completes_the_run_and_records_lateness(self):
         run = self.propose(_plan())
         woken = timers.wake_due(
-            self.conn, self.home, now=_at(2026, 12, 10, 1, 5)
+            self.conn, self.home, now=_at(2031, 12, 10, 1, 5)
         )
         self.assertEqual([item["id"] for item in woken], [run["id"]])
         self.assertEqual(woken[0]["late_by_seconds"], 300)
@@ -185,7 +185,7 @@ class WaitTimerTest(Base):
 
     def test_waking_twice_executes_the_step_once(self):
         run = self.propose(_plan())
-        moment = _at(2026, 12, 10, 1, 5)
+        moment = _at(2031, 12, 10, 1, 5)
         self.assertEqual(len(timers.wake_due(self.conn, self.home, now=moment)), 1)
         self.assertEqual(timers.wake_due(self.conn, self.home, now=moment), [])
         kinds = [step["kind"] for step in get_steps(self.conn, run["id"])]
@@ -220,11 +220,11 @@ class WaitTimerTest(Base):
         # instead of being silently trusted.
         self.conn.execute(
             "UPDATE runs SET updated_at = ? WHERE id = ?",
-            (_at(2026, 12, 10, 2, 0).isoformat(), run["id"]),
+            (_at(2031, 12, 10, 2, 0).isoformat(), run["id"]),
         )
         self.conn.commit()
         timers.wake_run(
-            self.conn, self.home, run["id"], now=_at(2026, 12, 10, 1, 1), manual=True
+            self.conn, self.home, run["id"], now=_at(2031, 12, 10, 1, 1), manual=True
         )
         actions = [row["action"] for row in obs.audit_history(self.conn, limit=200)]
         self.assertIn("run.clock_anomaly", actions)
@@ -234,7 +234,7 @@ class WaitTimerTest(Base):
         self.assertEqual(runtime.get_run(self.conn, run["id"])["state"], "waiting")
         self.assertEqual(obs.snapshot(self.conn)["runtime.waiting_runs"], 1.0)
         self.assertEqual(len(_actions(self.conn, "run.waiting")), 1)
-        timers.wake_due(self.conn, self.home, now=_at(2026, 12, 10, 1, 5))
+        timers.wake_due(self.conn, self.home, now=_at(2031, 12, 10, 1, 5))
         self.assertEqual(obs.snapshot(self.conn)["runtime.waiting_runs"], 0.0)
         self.assertGreaterEqual(obs.snapshot(self.conn)["runtime.wakeups"], 1.0)
         self.assertEqual(len(_actions(self.conn, "run.woken")), 1)
@@ -251,7 +251,7 @@ class WaitTimerTest(Base):
 class ConcurrentWakeTest(Base):
     def test_two_connections_wake_the_same_run_exactly_once(self):
         run = self.propose(_plan())
-        moment = _at(2026, 12, 10, 1, 5)
+        moment = _at(2031, 12, 10, 1, 5)
         barrier = threading.Barrier(2)
         results = []
         lock = threading.Lock()
@@ -433,7 +433,7 @@ class SchedulerWakeTest(Base):
     def test_a_tick_wakes_a_due_run_and_reports_it(self):
         run = self.propose(_plan())
         result = scheduler.tick(
-            self.conn, self.home, "maintenance", now=_at(2026, 12, 10, 1, 5)
+            self.conn, self.home, "maintenance", now=_at(2031, 12, 10, 1, 5)
         )
         self.assertEqual(result["wakeups"], 1)
         self.assertEqual(result["human_tasks_expired"], 0)
@@ -443,7 +443,7 @@ class SchedulerWakeTest(Base):
     def test_a_tick_does_not_wake_a_run_before_its_timer(self):
         run = self.propose(_plan())
         result = scheduler.tick(
-            self.conn, self.home, "maintenance", now=_at(2026, 12, 10, 0, 30)
+            self.conn, self.home, "maintenance", now=_at(2031, 12, 10, 0, 30)
         )
         self.assertEqual(result["wakeups"], 0)
         self.assertEqual(runtime.get_run(self.conn, run["id"])["state"], "waiting")
