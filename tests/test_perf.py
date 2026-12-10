@@ -9,7 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import perf
+from daythread import bench, perf
 from daythread.cli import main
 from daythread.db import connect, init_db
 
@@ -386,6 +386,48 @@ class PerfBaselineTest(unittest.TestCase):
                 perf.load_perf_baseline(Path(root))
         self.assertIn("perf.json", str(caught.exception))
         self.assertIn("version", str(caught.exception))
+
+
+class RepeatedProfileShapeTest(unittest.TestCase):
+    """#526: pin the shape `docs/PERFORMANCE.md` promises for `--repeat N`.
+
+    The page says the top-level `durations_ms` is the *last* run's sample list
+    and that `runs` keeps metrics, not samples. Both statements are one careless
+    edit away from being false — pooling every run into the top-level field, or
+    letting `runs` entries carry `durations_ms` again — and neither change would
+    fail any other test, so the shape is asserted here rather than read.
+    """
+
+    def test_the_last_run_owns_the_samples_and_runs_keep_metrics(self):
+        runs = [
+            _profile({"wall_ms": 300.0, "durations_ms": [10.0, 11.0, 12.0]}),
+            _profile({"wall_ms": 100.0, "durations_ms": [1.0, 2.0, 3.0]}),
+        ]
+        with mock.patch.object(perf, "run_profile", side_effect=runs):
+            document = perf.run_profile_repeated("memory-smoke", repeat=2)
+
+        self.assertEqual(document["repeat"], 2)
+        self.assertEqual(len(document["runs"]), 2)
+        # The last run's samples, exactly: run0 + run1 pooled would be six.
+        self.assertEqual(document["durations_ms"], [1.0, 2.0, 3.0])
+        # No run entry carries samples; `runs` is metrics only.
+        for entry in document["runs"]:
+            self.assertNotIn("durations_ms", entry)
+        # The p95 still pools every run's steps, so the slow run's tail shows up
+        # even though its sample list does not survive into the document.
+        self.assertEqual(document["p95_ms"],
+                         bench._percentile([10.0, 11.0, 12.0, 1.0, 2.0, 3.0], 95))
+        self.assertNotEqual(document["p95_ms"],
+                            bench._percentile([1.0, 2.0, 3.0], 95))
+
+    def test_a_scenario_without_steps_keeps_an_empty_list_not_a_pool(self):
+        # `[]` means "measured, no steps", and the last run owns the field, so
+        # two step-less runs must not grow the list to `[] + []` or to `None`.
+        runs = [_profile({"durations_ms": []}), _profile({"durations_ms": []})]
+        with mock.patch.object(perf, "run_profile", side_effect=runs):
+            document = perf.run_profile_repeated("memory-smoke", repeat=2)
+        self.assertEqual(document["durations_ms"], [])
+        self.assertIsNone(document["p95_ms"])
 
 
 if __name__ == "__main__":
