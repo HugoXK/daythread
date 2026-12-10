@@ -221,6 +221,65 @@ class CursorPaginationApiTest(unittest.TestCase):
         self.assertEqual(len(walked), len(set(walked)))
         self.assertEqual(set(walked), {item["id"] for item in unpaged})
 
+    def test_the_two_fact_views_refuse_each_others_cursors(self):
+        for index in range(4):
+            self.add_fact(predicate="note", value="tea {}".format(index),
+                          subject="p{}".format(index))
+        plain = self.request("GET", "/v1/facts?limit=1")[2]["X-Next-Cursor"]
+        ranked = self.request("GET", "/v1/facts?q=tea&limit=1")[2]["X-Next-Cursor"]
+        self.assertIsNotNone(plain)
+        self.assertIsNotNone(ranked)
+        # A list cursor replayed on the ranked view must be the documented 400,
+        # never an IndexError from the four-element sort key.
+        status, body, _ = self.request(
+            "GET", "/v1/facts?q=tea&limit=1&cursor={}".format(plain)
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["code"], "invalid_cursor")
+        status, body, _ = self.request(
+            "GET", "/v1/facts?limit=1&cursor={}".format(ranked)
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["code"], "invalid_cursor")
+
+    def test_a_cursor_does_not_bind_only_the_endpoint_but_also_q(self):
+        for index in range(3):
+            self.add_fact(predicate="note", value="tea {}".format(index),
+                          subject="p{}".format(index))
+        cursor = self.request("GET", "/v1/facts?q=tea&limit=1")[2]["X-Next-Cursor"]
+        self.assertIsNotNone(cursor)
+        status, body, _ = self.request(
+            "GET", "/v1/facts?q=coffee&limit=1&cursor={}".format(cursor)
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["code"], "invalid_cursor")
+
+    def test_a_ranked_walk_does_not_repeat_a_row_when_the_top_score_moves(self):
+        for index in range(6):
+            self.add_fact(predicate="note", value="tea {}".format(index),
+                          subject="p{}".format(index))
+        status, page, headers = self.request("GET", "/v1/facts?q=tea&limit=2")
+        self.assertEqual(status, 200, page)
+        seen = [item["id"] for item in page]
+        cursor = headers["X-Next-Cursor"]
+        self.assertIsNotNone(cursor)
+        # Adding a stronger match changes ``best`` (the denominator of the rrf
+        # component) while the walk is open; the cursor must still resume
+        # exactly, not re-serve or skip rows.
+        self.add_fact(predicate="note", value="tea tea", subject="fresh")
+        while cursor:
+            status, page, headers = self.request(
+                "GET", "/v1/facts?q=tea&limit=2&cursor={}".format(cursor)
+            )
+            self.assertEqual(status, 200, page)
+            items = page["items"] if isinstance(page, dict) else page
+            seen.extend(item["id"] for item in items)
+            cursor = page["next_cursor"] if isinstance(page, dict) else headers.get(
+                "X-Next-Cursor"
+            )
+        self.assertEqual(len(seen), len(set(seen)), "ranked walk repeated a row")
+        self.assertGreaterEqual(len(seen), 6)
+
     def test_run_and_notification_walks_are_keyset(self):
         for index in range(4):
             self.add_run("run {}".format(index))

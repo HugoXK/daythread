@@ -86,8 +86,15 @@ def decode(
     endpoint: str,
     filters: Mapping[str, Any],
     token: str,
+    key_arity: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Verify a cursor, or raise ``400 invalid_cursor`` without echoing it."""
+    """Verify a cursor, or raise ``400 invalid_cursor`` without echoing it.
+
+    ``key_arity`` is the number of elements the endpoint's own key carries. A
+    cursor minted for another shape (the plain fact list versus the ranked
+    search) verifies under the same filter set, so the arity is checked here
+    rather than left to the page builder that would index into it.
+    """
     try:
         if not isinstance(token, str) or not token or len(token) > _MAX_TOKEN:
             raise ValueError("bad cursor")
@@ -103,6 +110,11 @@ def decode(
             or "k" not in payload
         ):
             raise ValueError("bad claims")
+        key = payload["k"]
+        if not isinstance(key, list):
+            raise ValueError("bad claims")
+        if key_arity is not None and len(key) != key_arity:
+            raise ValueError("bad key arity")
     except Exception:  # noqa: BLE001 - every failure is the same refusal
         raise invalid_cursor()
     return payload

@@ -807,11 +807,23 @@ def _make_handler(
                 fact_filters = {
                     "type": query.get("type", [None])[0],
                     "subject": query.get("subject", [None])[0],
+                    "q": q or None,
                     "include_sensitive": include_sensitive,
                     "include_archived": include_archived,
                 }
+                # The two views of /v1/facts page on different keys: the plain
+                # list on (updated_at, id), the ranked one on the six-part sort
+                # key. The filter digest already separates them by ``q``; the
+                # arity check turns a cross-view replay into the documented
+                # 400 instead of an IndexError inside the page builder.
                 cursor_payload = (
-                    paging.decode(home, "facts", fact_filters, cursor)
+                    paging.decode(
+                        home,
+                        "facts",
+                        fact_filters,
+                        cursor,
+                        key_arity=4 if q else 2,
+                    )
                     if cursor
                     else None
                 )

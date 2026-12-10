@@ -1896,6 +1896,23 @@ def _candidate_sort_key(entry: Dict[str, Any]) -> Tuple[float, float, float, str
     )
 
 
+def _at_or_before(entry: Dict[str, Any], after_key: Tuple) -> bool:
+    """Is ``entry`` at or before the cursor's sort key?
+
+    The score is a rounded blend, so the cursor's key and a recomputed entry can
+    differ in the last decimal purely from rounding. Compare the score with a
+    small tolerance and fall through to the tie-breakers only when the scores
+    are equal, so a boundary row is neither served twice nor skipped.
+    """
+    key = _candidate_sort_key(entry)
+    delta = key[0] - after_key[0]
+    if delta > 1e-9:
+        return False
+    if delta < -1e-9:
+        return True
+    return key[1:] <= after_key[1:]
+
+
 def _fetch_fact_rows(
     conn: sqlite3.Connection,
     sql: str,
@@ -2239,21 +2256,35 @@ def hybrid_search(
             }
         )
     entries.sort(key=_candidate_sort_key)
+    boundary = None
     if after is not None:
-        after_key = _candidate_sort_key(
-            {
-                "score": after[0],
-                "confidence": after[1],
-                "updated_at": after[2],
-                "fact_id": after[3],
-            }
+        # Resume by position, not by the stored score alone: the rrf component
+        # is normalized by the best score of this candidate set, so an insert
+        # between pages re-scales every score and a row already served would
+        # rank after the cursor and be served twice. Finding the cursor row in
+        # the new ranking and continuing strictly past it keeps the walk exact.
+        for position, entry in enumerate(entries):
+            if entry["fact_id"] == after[3]:
+                boundary = position
+                break
+        after_key = (
+            None
+            if boundary is not None
+            else _candidate_sort_key(
+                {
+                    "score": after[0],
+                    "confidence": after[1],
+                    "updated_at": after[2],
+                    "fact_id": after[3],
+                }
+            )
         )
     else:
         after_key = None
     selected: List[Dict[str, Any]] = []
     per_subject: Dict[str, int] = {}
     seen = 0
-    scanning = after_key is None
+    scanning = after_key is None and boundary is None
     for position, entry in enumerate(entries, start=1):
         used = per_subject.get(entry["subject_key"], 0)
         if used >= subject_cap:
@@ -2261,18 +2292,25 @@ def hybrid_search(
                 subject_cap
             )
             continue
-        if not scanning:
-            if after_key is not None and _candidate_sort_key(entry) <= after_key:
-                # Replay the previous pages so the per-subject cap is exact,
-                # then start emitting after the cursor's sort key.
-                per_subject[entry["subject_key"]] = used + 1
-                seen += 1
-                entry["included"] = True
-                entry["rank"] = seen
-                entry["cursor_before"] = True
-                entry["reason"] = "before cursor"
-                continue
-            scanning = True
+        if boundary is not None:
+            # Everything at or above the cursor row in the current ranking was
+            # already served: replay it for the per-subject cap, never emit it.
+            at_or_before = position <= boundary + 1
+        elif not scanning:
+            at_or_before = after_key is not None and _at_or_before(entry, after_key)
+        else:
+            at_or_before = False
+        if at_or_before:
+            # Replay the previous pages so the per-subject cap is exact, then
+            # start emitting strictly after the cursor's row.
+            per_subject[entry["subject_key"]] = used + 1
+            seen += 1
+            entry["included"] = True
+            entry["rank"] = seen
+            entry["cursor_before"] = True
+            entry["reason"] = "before cursor"
+            continue
+        scanning = True
         if len(selected) >= limit:
             entry["reason"] = "below cutoff: rank {} > limit {}".format(position, limit)
             continue
