@@ -1,12 +1,21 @@
-"""Model gateway: providers, routing, caching, budgets, and usage."""
+"""Model gateway: providers, routing, caching, budgets, and usage.
+
+The response cache is partitioned by sensitivity.  A cached answer is an
+answer to one prompt, and serving it to a prompt from a different partition
+would move text across a boundary the store itself keeps (#95), so the
+partition is part of the cache key and of every read.  ``secret`` and
+``health`` are not cached at all unless ``model.cache_allow_sensitive=1``.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -17,7 +26,7 @@ from uuid import uuid4
 
 from . import __version__, controls, crypto, net, obs
 from .db import canonical, get_setting, json_load, utc_now
-from .errors import BudgetExceededError, ProviderError, ValidationError
+from .errors import BudgetExceededError, EgressDenied, ProviderError, ValidationError
 
 DEFAULTS = {
     "model.provider": "local.echo",
@@ -28,12 +37,23 @@ DEFAULTS = {
     "model.max_input_chars": "32000",
     "model.daily_token_budget": "0",
     "model.cache_ttl_hours": "24",
+    # A cache hit hands one response to another request, so the partitions
+    # whose reuse would be a leak stay out of the cache unless the operator
+    # says otherwise.  ``0`` means "cache only ``normal`` and ``pii``".
+    "model.cache_allow_sensitive": "0",
     "model.base_url": "https://api.openai.com/v1",
     "model.api_key_ref": "OPENAI_API_KEY",
     "model.timeout_seconds": "30",
     "model.retry_attempts": "2",
     "model.retry_backoff": "0.2",
     "model.egress": "allow",
+    # #317: local Ollama runtime. Inert until model.provider=local.ollama.
+    "model.local.base_url": "http://127.0.0.1:11434",
+    "model.local.kind": "ollama",
+    "model.local.model": "",
+    "model.local.timeout_seconds": "10",
+    "model.local.keep_alive": "5m",
+    "model.local.allow_remote": "0",
 }
 
 
@@ -117,12 +137,15 @@ class OpenAICompatibleProvider:
         temperature: float,
         max_tokens: int,
     ) -> ModelResponse:
+        model = self._request_model(model)
         payload = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
+            "stream": False,
         }
+        payload.update(self._payload_extra())
         request = urllib.request.Request(
             "{}/chat/completions".format(self.base_url),
             data=json.dumps(payload).encode("utf-8"),
@@ -137,10 +160,12 @@ class OpenAICompatibleProvider:
             if self.opener is not None:
                 raw = self.opener(request)
             else:
-                raw = net.fetch(request, timeout=self.timeout)
+                raw = self._fetch(request)
             if hasattr(raw, "read"):
                 raw = raw.read()
             data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        except ProviderError:
+            raise
         except urllib.error.HTTPError as exc:
             raise ProviderError("provider HTTP {}".format(exc.code))
         except Exception as exc:  # noqa: BLE001 - normalized to provider error
@@ -166,6 +191,7 @@ class OpenAICompatibleProvider:
         temperature: float,
         max_tokens: int,
     ) -> Iterator[str]:
+        model = self._request_model(model)
         payload = {
             "model": model,
             "messages": messages,
@@ -173,6 +199,7 @@ class OpenAICompatibleProvider:
             "max_tokens": max_tokens,
             "stream": True,
         }
+        payload.update(self._payload_extra())
         request = urllib.request.Request(
             "{}/chat/completions".format(self.base_url),
             data=json.dumps(payload).encode("utf-8"),
@@ -192,12 +219,301 @@ class OpenAICompatibleProvider:
                 for line in text.splitlines():
                     yield from _sse_chunks(line)
             else:
-                with net.stream(request, timeout=self.timeout) as response:
+                with self._stream(request) as response:
                     for line in response:
                         decoded = line.decode("utf-8", "replace").strip()
                         yield from _sse_chunks(decoded)
+        except ProviderError:
+            raise
         except Exception as exc:  # noqa: BLE001 - normalized provider error
             raise ProviderError("provider stream failed: {}".format(exc))
+
+    # Transport and payload hooks: the local runtime reuses the OpenAI-compatible
+    # request shape, but sends every request through `net.fetch_loopback` and
+    # adds `keep_alive`; it also resolves an empty model from discovery per call.
+    def _request_model(self, model: str) -> str:
+        return model
+
+    def _payload_extra(self) -> Dict[str, Any]:
+        return {}
+
+    def _fetch(self, request: urllib.request.Request) -> Any:
+        return net.fetch(request, timeout=self.timeout)
+
+    def _stream(self, request: urllib.request.Request) -> Any:
+        return net.stream(request, timeout=self.timeout)
+
+
+_KEEP_ALIVE_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?)(?:ns|us|µs|ms|s|m|h)?$")
+
+
+def _local_flag(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _validate_local_base_url(base_url: str) -> str:
+    """Validate and normalize ``model.local.base_url`` down to an origin."""
+    field = "model.local.base_url"
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValidationError("{} must be a non-empty URL".format(field))
+    if len(base_url) > net.MAX_URL_LENGTH:
+        raise ValidationError(
+            "{} exceeds net.MAX_URL_LENGTH ({} characters)".format(field, net.MAX_URL_LENGTH)
+        )
+    try:
+        parts = urllib.parse.urlsplit(base_url)
+    except ValueError as exc:
+        raise ValidationError("{} is malformed: {}".format(field, exc))
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValidationError(
+            "{} has an unsupported scheme {!r}; use http:// or https://".format(
+                field, parts.scheme
+            )
+        )
+    if parts.username is not None or parts.password is not None:
+        raise ValidationError("{} must not embed credentials".format(field))
+    if not parts.hostname:
+        raise ValidationError("{} has no host".format(field))
+    try:
+        parts.port
+    except ValueError as exc:
+        raise ValidationError("{} has an invalid port: {}".format(field, exc))
+    if parts.path not in ("", "/"):
+        raise ValidationError(
+            "{} must not carry a path (got {!r}); use the origin only".format(
+                field, parts.path
+            )
+        )
+    if parts.query or parts.fragment:
+        raise ValidationError("{} must not carry a query or fragment".format(field))
+    return base_url.rstrip("/")
+
+
+class LocalOllamaProvider(OpenAICompatibleProvider):
+    """The local Ollama runtime as a model provider (#317).
+
+    Wire-compatible with ``OpenAICompatibleProvider`` (same ``/chat/completions``
+    shape, so text, ``usage`` and SSE parsing are identical), but every request
+    goes through :func:`net.fetch_loopback` and carries ``keep_alive``. The
+    base URL is refused unless it is a loopback literal, or a host explicitly
+    allowed by ``model.local.allow_remote=1`` plus ``net.allow_hosts``; under
+    ``model.egress=local_only`` a remote runtime is refused regardless.
+    """
+
+    name = "local.ollama"
+    local = True
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        model: str = "",
+        timeout: float = 10.0,
+        keep_alive: str = "5m",
+        allow_remote: bool = False,
+        allow_hosts: Any = (),
+        egress: str = "allow",
+    ) -> None:
+        self.base_url = _validate_local_base_url(base_url)
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError):
+            raise ValidationError("model.local.timeout_seconds must be a number")
+        if timeout_value <= 0:
+            raise ValidationError("model.local.timeout_seconds must be greater than 0")
+        keep_alive_value = str(keep_alive or "")
+        if not _KEEP_ALIVE_RE.match(keep_alive_value):
+            raise ValidationError(
+                "model.local.keep_alive must be an Ollama duration such as 5m, 1h "
+                "or -1 (got {!r})".format(keep_alive_value)
+            )
+        self.model = str(model or "")
+        self.keep_alive = keep_alive_value
+        self.allow_remote = bool(allow_remote)
+        self.allow_hosts = frozenset(str(item) for item in allow_hosts if item)
+        host = urllib.parse.urlsplit(self.base_url).hostname or ""
+        self.host = net.normalize_allowlist_entry(host)
+        self._guard_host(egress)
+        super().__init__(self.base_url, "ollama", timeout_value)
+
+    def _guard_host(self, egress: str) -> None:
+        if net.is_loopback_host(self.host):
+            return
+        if egress == "local_only":
+            raise ProviderError(
+                "model.local.base_url host {!r} is not loopback and "
+                "model.egress=local_only forbids a remote model runtime; use "
+                "127.0.0.1 or set model.egress=allow".format(self.host)
+            )
+        if not self.allow_remote:
+            raise ProviderError(
+                "model.local.base_url host {!r} is not loopback; set "
+                "model.local.allow_remote=1 and list the host in net.allow_hosts "
+                "to permit a remote runtime".format(self.host)
+            )
+        if not any(net.host_matches(self.host, pattern) for pattern in self.allow_hosts):
+            raise ProviderError(
+                "model.local.base_url host {!r} is not loopback and is not listed "
+                "in net.allow_hosts; add it there (keep model.local.allow_remote=1) "
+                "or point the runtime at 127.0.0.1".format(self.host)
+            )
+
+    # -- transport -------------------------------------------------------
+
+    def _fetch(self, request: urllib.request.Request) -> Any:
+        return self._loopback(request, stream=False)
+
+    def _stream(self, request: urllib.request.Request) -> Any:
+        return self._loopback(request, stream=True)
+
+    def _loopback(self, request: urllib.request.Request, *, stream: bool) -> Any:
+        url = request.full_url
+        try:
+            return net.fetch_loopback(
+                request,
+                timeout=self.timeout,
+                stream=stream,
+                allow_remote=self.allow_remote,
+                allow_hosts=self.allow_hosts,
+            )
+        except urllib.error.HTTPError as exc:
+            raise ProviderError(
+                "local model endpoint {} returned HTTP {}".format(url, exc.code)
+            )
+        except EgressDenied as exc:
+            reason = getattr(exc, "reason", "")
+            if reason == "too_many_redirects":
+                raise ProviderError(
+                    "local model endpoint {} answered with a redirect; redirects "
+                    "are not followed and no second request was made".format(url)
+                )
+            if reason == "response_too_large":
+                raise ProviderError(
+                    "local model response from {} exceeds the {} byte cap "
+                    "(net.LOOPBACK_MAX_BYTES)".format(url, net.LOOPBACK_MAX_BYTES)
+                )
+            if reason in ("connect_failed", "read_failed", "dns_failed", "timeout"):
+                raise ProviderError(
+                    "model.local.base_url is unreachable at {}: {}; start the "
+                    "runtime with `ollama serve`".format(url, exc)
+                )
+            raise ProviderError(
+                "model.local.base_url request to {} was refused: {}".format(url, exc)
+            )
+
+    # -- payload / model resolution --------------------------------------
+
+    def _request_model(self, model: str) -> str:
+        if self.model:
+            return self.model
+        names = self.list_local_models()
+        if not names:
+            raise ProviderError(
+                "model.local.model is empty and {}/api/tags lists no models; "
+                "start the runtime with `ollama serve` and pull a model".format(
+                    self.base_url
+                )
+            )
+        return names[0]
+
+    def _payload_extra(self) -> Dict[str, Any]:
+        return {"keep_alive": self.keep_alive}
+
+    # -- discovery and health --------------------------------------------
+
+    def list_local_models(self) -> List[str]:
+        data = self._get_json(self.base_url + "/api/tags")
+        models = data.get("models")
+        if not isinstance(models, list):
+            raise ProviderError(
+                "local model endpoint {}/api/tags returned an unexpected payload".format(
+                    self.base_url
+                )
+            )
+        names: List[str] = []
+        for item in models:
+            if not isinstance(item, dict) or not item.get("name"):
+                raise ProviderError(
+                    "local model endpoint {}/api/tags returned an unexpected "
+                    "payload".format(self.base_url)
+                )
+            names.append(str(item["name"]))
+        return sorted(names)
+
+    def local_health(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {
+            "base_url": self.base_url,
+            "reachable": False,
+            "version": "",
+            "model": "",
+            "degraded": True,
+        }
+        try:
+            data = self._get_json(self.base_url + "/api/version")
+        except ProviderError:
+            return result
+        result["reachable"] = True
+        result["version"] = str(data.get("version") or "")
+        try:
+            names = self.list_local_models()
+        except ProviderError:
+            names = []
+            discovery_ok = False
+        else:
+            discovery_ok = True
+        result["model"] = self.model or (names[0] if names else "")
+        result["degraded"] = (
+            not discovery_ok
+            or not names
+            or bool(self.model and self.model not in names)
+        )
+        return result
+
+    def _get_json(self, url: str) -> Dict[str, Any]:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "daythread/{}".format(__version__)}, method="GET"
+        )
+        response = self._fetch(request)
+        try:
+            data = json.loads(response.read().decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ProviderError("local model endpoint {} did not return JSON".format(url))
+        if not isinstance(data, dict):
+            raise ProviderError(
+                "local model endpoint {} returned an unexpected payload".format(url)
+            )
+        return data
+
+
+def local_provider(
+    conn: sqlite3.Connection, config: Optional[Dict[str, Any]] = None
+) -> LocalOllamaProvider:
+    """Build the local provider from settings, refusing an unknown kind."""
+    config = config or ModelGateway(conn).config()
+    local = config["local"]
+    if local["kind"] != "ollama":
+        raise ProviderError(
+            "unknown model.local.kind: {!r}; supported kinds: ollama".format(
+                local["kind"]
+            )
+        )
+    raw_hosts = get_setting(conn, "net.allow_hosts", "") or ""
+    hosts = frozenset(
+        net.normalize_allowlist_entry(item)
+        for item in raw_hosts.split(",")
+        if item.strip()
+    )
+    return LocalOllamaProvider(
+        local["base_url"],
+        model=local["model"],
+        timeout=local["timeout_seconds"],
+        keep_alive=local["keep_alive"],
+        allow_remote=local["allow_remote"],
+        allow_hosts=hosts,
+        egress=config["egress"],
+    )
 
 
 class ModelGateway:
@@ -230,12 +546,25 @@ class ModelGateway:
             "max_input_chars": int(_setting(self.conn, "model.max_input_chars")),
             "daily_token_budget": int(_setting(self.conn, "model.daily_token_budget")),
             "cache_ttl_hours": int(_setting(self.conn, "model.cache_ttl_hours")),
+            "cache_allow_sensitive": _setting(self.conn, "model.cache_allow_sensitive"),
             "base_url": _setting(self.conn, "model.base_url"),
             "api_key_ref": _setting(self.conn, "model.api_key_ref"),
             "timeout_seconds": float(_setting(self.conn, "model.timeout_seconds")),
             "retry_attempts": int(_setting(self.conn, "model.retry_attempts")),
             "retry_backoff": float(_setting(self.conn, "model.retry_backoff")),
             "egress": egress,
+            "local": {
+                "base_url": _setting(self.conn, "model.local.base_url"),
+                "kind": _setting(self.conn, "model.local.kind"),
+                "model": _setting(self.conn, "model.local.model"),
+                "timeout_seconds": float(
+                    _setting(self.conn, "model.local.timeout_seconds")
+                ),
+                "keep_alive": _setting(self.conn, "model.local.keep_alive"),
+                "allow_remote": _local_flag(
+                    _setting(self.conn, "model.local.allow_remote")
+                ),
+            },
         }
 
     def chat(
@@ -246,17 +575,32 @@ class ModelGateway:
         max_tokens: Optional[int] = None,
         run_id: Optional[str] = None,
         step_id: Optional[str] = None,
+        sensitivity: str = "normal",
     ) -> ModelResponse:
         normalized = _validate_messages(messages)
         config = self.config()
+        partition = cache_partition(sensitivity)
         input_chars = sum(len(item["content"]) for item in normalized)
         if input_chars > config["max_input_chars"]:
             raise ValidationError(
                 "input is too large ({} > {} chars)".format(input_chars, config["max_input_chars"])
             )
-        cache_key = _cache_key(config["provider"], config["model"], normalized, config["temperature"], max_tokens)
-        if use_cache:
-            cached = self._get_cache(cache_key)
+        cacheable = (
+            use_cache
+            and config["cache_ttl_hours"] > 0
+            and (partition not in SENSITIVE_PARTITIONS
+                 or _as_bool(config["cache_allow_sensitive"]))
+        )
+        cache_key = _cache_key(
+            config["provider"],
+            config["model"],
+            normalized,
+            config["temperature"],
+            max_tokens,
+            partition,
+        )
+        if cacheable:
+            cached = self._get_cache(cache_key, partition)
             if cached is not None:
                 self._record_usage(cached, task, ok=True, cached=True)
                 self._record_budget(cached, run_id, step_id)
@@ -293,8 +637,13 @@ class ModelGateway:
                         self._record_budget(
                             response, run_id, step_id, provider=provider_name
                         )
-                        if use_cache:
-                            self._set_cache(cache_key, response, config["cache_ttl_hours"])
+                        if cacheable:
+                            self._set_cache(
+                                cache_key,
+                                response,
+                                config["cache_ttl_hours"],
+                                partition,
+                            )
                         obs.incr(self.conn, "model.calls")
                         obs.incr(self.conn, "model.tokens", response.prompt_tokens + response.completion_tokens)
                         obs.audit(
@@ -414,6 +763,10 @@ class ModelGateway:
     def _provider(self, name: str, config: Dict[str, Any]):
         if name in self.providers:
             return self.providers[name]
+        if name == "local.ollama":
+            # Not cached: an empty model.local.model resolves from discovery on
+            # every call, and settings are re-read on every construction.
+            return local_provider(self.conn, config)
         if name == "openai.compatible":
             api_key = os.environ.get(config["api_key_ref"], "")
             if not api_key:
@@ -427,12 +780,13 @@ class ModelGateway:
             return provider
         raise ProviderError("unknown model provider: {}".format(name))
 
-    def _get_cache(self, key: str) -> Optional[ModelResponse]:
+    def _get_cache(self, key: str, partition: str = "normal") -> Optional[ModelResponse]:
         if self.home is None or not crypto.HAVE_CRYPTO:
             return None
         row = self.conn.execute(
-            "SELECT * FROM model_cache WHERE key = ? AND expires_at > ?",
-            (key, utc_now()),
+            "SELECT * FROM model_cache "
+            "WHERE key = ? AND sensitivity = ? AND expires_at > ?",
+            (key, partition, utc_now()),
         ).fetchone()
         if row is None:
             return None
@@ -458,10 +812,18 @@ class ModelGateway:
             raw=payload.get("raw", {}),
         )
 
-    def _set_cache(self, key: str, response: ModelResponse, ttl_hours: int) -> None:
+    def _set_cache(
+        self,
+        key: str,
+        response: ModelResponse,
+        ttl_hours: int,
+        partition: str = "normal",
+    ) -> None:
         if self.home is None or not crypto.HAVE_CRYPTO:
             return
-        expires = (datetime.now(timezone.utc) + timedelta(hours=max(ttl_hours, 0))).isoformat()
+        if ttl_hours <= 0:
+            return
+        expires = (datetime.now(timezone.utc) + timedelta(hours=ttl_hours)).isoformat()
         key_bytes = crypto.load_or_create_master_key(self.home)
         plaintext = canonical(response.to_dict() | {"raw": response.raw}).encode("utf-8")
         envelope = crypto.encrypt_with_key(key_bytes, plaintext)
@@ -472,8 +834,9 @@ class ModelGateway:
         }
         self.conn.execute(
             """
-            INSERT OR REPLACE INTO model_cache(key, provider, model, response, created_at, expires_at)
-            VALUES(?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO model_cache(
+                key, provider, model, response, created_at, expires_at, sensitivity
+            ) VALUES(?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 key,
@@ -482,9 +845,74 @@ class ModelGateway:
                 canonical(stored),
                 utc_now(),
                 expires,
+                partition,
             ),
         )
         self.conn.commit()
+
+    def cache_stats(self) -> Dict[str, Any]:
+        """Live and expired cache rows per sensitivity partition.
+
+        ``live`` counts rows a read could return right now; ``expired`` counts
+        rows that are still on disk but already cold.  The two are reported
+        apart so an operator clearing the cache can see what a full clear
+        actually frees.
+        """
+        now = utc_now()
+        rows = self.conn.execute(
+            "SELECT sensitivity, expires_at FROM model_cache"
+        ).fetchall()
+        partitions: Dict[str, int] = {}
+        expired = 0
+        for row in rows:
+            if row["expires_at"] <= now:
+                expired += 1
+                continue
+            name = str(row["sensitivity"])
+            partitions[name] = partitions.get(name, 0) + 1
+        return {
+            "live": sum(partitions.values()),
+            "expired": expired,
+            "partitions": dict(sorted(partitions.items())),
+            "enabled": bool(crypto.HAVE_CRYPTO and self.home is not None),
+        }
+
+    def clear_cache(
+        self,
+        partition: Optional[str] = None,
+        expired_only: bool = False,
+    ) -> int:
+        """Delete cache rows and return how many went away.
+
+        ``partition`` narrows the delete to one sensitivity partition and is
+        validated like a write's, so a typo cannot silently clear everything.
+        ``expired_only`` keeps the rows a read would still serve.
+        """
+        clauses = []
+        values: List[Any] = []
+        if partition is not None:
+            clauses.append("sensitivity = ?")
+            values.append(cache_partition(partition))
+        if expired_only:
+            clauses.append("expires_at <= ?")
+            values.append(utc_now())
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        before = self.conn.execute(
+            "SELECT COUNT(*) FROM model_cache" + where, values
+        ).fetchone()[0]
+        self.conn.execute("DELETE FROM model_cache" + where, values)
+        self.conn.commit()
+        obs.audit(
+            self.conn,
+            "model.cache_cleared",
+            actor="user",
+            target=partition or "all",
+            detail={
+                "removed": int(before),
+                "expired_only": bool(expired_only),
+            },
+        )
+        return int(before)
 
     def _record_failure(self, provider: str, model: str, task: str, error: str) -> None:
         self.conn.execute(
@@ -561,7 +989,7 @@ def list_models(conn: sqlite3.Connection) -> Dict[str, Any]:
     gateway = ModelGateway(conn)
     config = gateway.config()
     usage = gateway.usage_today()
-    providers = ["local.echo", "openai.compatible"]
+    providers = ["local.echo", "openai.compatible", "local.ollama"]
     return {"config": config, "providers": providers, "usage_today": usage}
 
 
@@ -573,6 +1001,7 @@ def ask(
     home: Optional[Path] = None,
     run_id: Optional[str] = None,
     step_id: Optional[str] = None,
+    sensitivity: str = "normal",
 ) -> ModelResponse:
     gateway = ModelGateway(conn, home=home)
     return gateway.chat(
@@ -581,6 +1010,7 @@ def ask(
         use_cache=use_cache,
         run_id=run_id,
         step_id=step_id,
+        sensitivity=sensitivity,
     )
 
 
@@ -641,12 +1071,50 @@ def _sse_chunks(line: str):
         yield str(content)
 
 
+#: The sensitivity partitions, in the order the store uses them.  Imported
+#: lazily from :mod:`daythread.memory` below so a large partition list only
+#: lives in one place; ``secret`` and ``health`` are the two that are copied
+#: nowhere by default.
+SENSITIVE_PARTITIONS = ("health", "secret")
+
+
+def _sensitivities() -> tuple:
+    from . import memory
+
+    return tuple(memory.SENSITIVITIES)
+
+
+def cache_partition(sensitivity: Any) -> str:
+    """Validate a sensitivity name; refuse an unknown one instead of guessing.
+
+    A silent fall back to ``normal`` would put the most sensitive prompt in the
+    partition that is shared first, so an unknown name is an error, not a
+    default.
+    """
+    value = "normal" if sensitivity is None else str(sensitivity)
+    allowed = _sensitivities()
+    if value not in allowed:
+        raise ValidationError(
+            "sensitivity must be one of {}, got {!r}".format(
+                ", ".join(allowed), value
+            )
+        )
+    return value
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _cache_key(
     provider: str,
     model: str,
     messages: List[Dict[str, str]],
     temperature: float,
     max_tokens: Optional[int],
+    sensitivity: str = "normal",
 ) -> str:
     return sha256(
         canonical(
@@ -656,6 +1124,7 @@ def _cache_key(
                 "messages": messages,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "sensitivity": sensitivity,
             }
         ).encode("utf-8")
     ).hexdigest()

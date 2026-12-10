@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -198,6 +199,62 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("0", proc.stdout.splitlines()[0])
         self.assertIn("提醒正文", proc.stdout)
+
+    def test_adapter_output_that_is_not_utf8_names_a_decode_failure(self):
+        # #474 AC3/AC4: under a C locale the parent cannot decode what the
+        # adapter wrote. That is an output problem, not an input one, and it
+        # must be a typed failure rather than an exception after the claim.
+        adapter = self.home / "raw-bytes.sh"
+        adapter.write_bytes(b"#!/bin/sh\nprintf '\\377\\376\\n'\nexit 0\n")
+        adapter.chmod(0o755)
+        driver = self.home / "driver.py"
+        driver.write_text(textwrap.dedent("""
+            import json, sys
+            from pathlib import Path
+            from daythread import notify
+            from daythread.db import connect, init_db, utc_now
+
+            home, adapter = Path(sys.argv[1]) / "child", sys.argv[2]
+            home.mkdir()
+            conn = connect(home / "daythread.db")
+            init_db(conn)
+            conn.execute(
+                "INSERT INTO notifications(id, ts, kind, title, body, status)"
+                " VALUES('n1', ?, 'morning', 'Morning brief', 'text', 'queued')",
+                (utc_now(),),
+            )
+            conn.commit()
+            out = {"error": None}
+            try:
+                out["result"] = notify.deliver(
+                    conn, "n1", adapter="command", command=adapter
+                )
+            except Exception as exc:  # noqa: BLE001 - the test reports it
+                out["error"] = type(exc).__name__ + ": " + str(exc)
+            out["row"] = dict(conn.execute(
+                "SELECT status, attempts, last_error FROM notifications"
+                " WHERE id = 'n1'"
+            ).fetchone())
+            print(json.dumps(out))
+        """), encoding="utf-8")
+        env = dict(
+            os.environ, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", LC_ALL="C",
+            PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+        )
+        proc = subprocess.run(
+            [sys.executable, str(driver), str(self.home), str(adapter)],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertIsNone(payload["error"], payload["error"])
+        self.assertFalse(payload["result"]["delivered"])
+        self.assertEqual(payload["result"]["status"], "failed")
+        self.assertEqual(payload["result"]["attempts"], 1)
+        self.assertEqual(payload["row"]["status"], "failed")
+        self.assertEqual(
+            payload["row"]["last_error"], "adapter output could not be decoded"
+        )
 
     def test_a_failing_echo_does_not_store_the_preview_body(self):
         # A failing --adapter command often prints the argv it could not

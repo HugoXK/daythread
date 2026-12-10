@@ -39,6 +39,9 @@ from .db import get_setting
 from .errors import EgressDenied
 
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+# A local model runtime answers on loopback; 1 MiB is far more than a model
+# list or one chat completion needs, and it bounds a hostile local listener.
+LOOPBACK_MAX_BYTES = 1024 * 1024
 DEFAULT_MAX_HEADER_BYTES = 64 * 1024
 DEFAULT_MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT = 30.0
@@ -315,6 +318,30 @@ def parse_url(url: str, policy: EgressPolicy) -> Target:
     if parts.query:
         path = "{}?{}".format(path, parts.query)
     return Target(scheme=scheme, host=host, port=port, path=path, url=url)
+
+
+def is_loopback_host(host: str) -> bool:
+    """True when ``host`` is a loopback *literal* after normalization.
+
+    ``127.0.0.0/8`` and ``::1`` count (``ipaddress.is_loopback``); the names
+    ``localhost`` and any IPv4-mapped loopback (``::ffff:127.0.0.1``) count
+    too. A hostname that merely resolves to loopback does not: discovery has
+    to fail closed on a literal a request can be pinned to.
+    """
+    try:
+        normalized = _normalize_host(host)
+    except EgressDenied:
+        return False
+    normalized = normalized.strip("[]")
+    if normalized == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
 
 
 def _resolve(host: str, port: int) -> List[str]:
@@ -845,3 +872,59 @@ def fetch(request, *, timeout=None, policy=None) -> Response:
 
 def stream(request, *, timeout=None, policy=None) -> StreamResponse:
     return open(request, timeout=timeout, policy=policy, stream=True)
+
+
+def fetch_loopback(request, *, timeout, stream=False, allow_remote=False,
+                   allow_hosts: Iterable[str] = ()) -> Any:
+    """The one transport for a local model runtime (#317).
+
+    The destination is a loopback literal by default, so nothing on the normal
+    egress path is involved: no public host, no DNS, no redirect. The rules:
+
+    * the URL host must be a loopback literal (``is_loopback_host``) unless
+      ``allow_remote`` is set *and* the host matches ``allow_hosts`` (the
+      caller maps those from ``model.local.allow_remote`` and
+      ``net.allow_hosts``; the decision to allow either stays with the model
+      layer, which also applies ``model.egress=local_only``);
+    * a 3xx is refused rather than followed (``max_redirects = 0``);
+    * the body is capped at :data:`LOOPBACK_MAX_BYTES`, not the 8 MiB default;
+    * ``timeout`` and a 64 KiB header budget are applied.
+
+    ``request`` is a URL string or ``urllib.request.Request``; the return
+    value is :class:`Response` or, with ``stream=True``, :class:`StreamResponse`.
+    """
+    hosts = frozenset(normalize_allowlist_entry(item) for item in allow_hosts if item)
+    method, url, body, headers = _request_parts(request)
+    # Parse under ``allow_private``: the loopback/allowlist question is answered
+    # below, and parse_url's own private/plaintext waiver must not decide it.
+    permissive = EgressPolicy(allow_private=True, max_redirects=0, timeout=timeout)
+    target = parse_url(url, permissive)
+    if not is_loopback_host(target.host):
+        if not allow_remote:
+            raise _deny(
+                "non_loopback_host",
+                "model.local.base_url host {!r} is not loopback; set "
+                "model.local.allow_remote=1 and allowlist the host in net.allow_hosts "
+                "to permit a remote runtime".format(target.host),
+                host=target.host,
+                url=url,
+            )
+        if not any(host_matches(target.host, pattern) for pattern in hosts):
+            raise _deny(
+                "non_loopback_host",
+                "model.local.base_url host {!r} is not loopback and is not listed in "
+                "net.allow_hosts; add it there (and keep model.local.allow_remote=1) "
+                "or point the runtime at 127.0.0.1".format(target.host),
+                host=target.host,
+                url=url,
+            )
+    policy = EgressPolicy(
+        allow_hosts=hosts | {target.host},
+        allow_private=False,
+        allow_http=False,
+        max_bytes=LOOPBACK_MAX_BYTES,
+        max_redirects=0,
+        timeout=timeout,
+    )
+    forwarded = urllib.request.Request(url, data=body, headers=headers, method=method)
+    return open(forwarded, timeout=timeout, policy=policy, stream=stream)

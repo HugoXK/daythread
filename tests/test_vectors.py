@@ -290,7 +290,7 @@ class MigrationV34Test(unittest.TestCase):
         memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
         memory.add_fact(self.conn, "person", "sam", "role", "engineer")
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
-        self.assertEqual(migrations.LATEST_VERSION, 39)
+        self.assertEqual(migrations.LATEST_VERSION, 41)
         self.assertEqual(vectors.count(self.conn), 0)
         tables = {
             row["name"]

@@ -120,6 +120,10 @@ class Migration:
     name: str
     apply: Callable[[sqlite3.Connection], None]
     destructive: bool = False
+    # ``ddl`` runs inside one ``BEGIN IMMEDIATE`` like every released entry.
+    # ``backfill`` is data-only and commits in resumable units via
+    # ``backfill()``; it must not change the schema (#119).
+    kind: str = "ddl"
 
     @property
     def checksum(self) -> str:
@@ -177,6 +181,7 @@ class MigrationPlan:
                     "version": item.version,
                     "name": item.name,
                     "destructive": item.destructive,
+                    "kind": item.kind,
                 }
                 for item in self.pending
             ],
@@ -197,6 +202,18 @@ def _registry(migrations: Optional[Iterable[Migration]]) -> Tuple[Migration, ...
         raise MigrationError("migration registry must be ordered with unique versions")
     if not items or items[0].version != 1:
         raise MigrationError("migration registry must start at version 1")
+    for item in items:
+        if item.kind not in ("ddl", "backfill"):
+            raise MigrationError(
+                "migration v{} has unknown kind {!r} (expected ddl or backfill)".format(
+                    item.version, item.kind
+                )
+            )
+        if item.kind == "backfill" and item.destructive:
+            raise MigrationError(
+                "migration v{} is a backfill and cannot be destructive; a "
+                "backfill changes rows, not the schema".format(item.version)
+            )
     return items
 
 
@@ -226,6 +243,168 @@ def _ensure_registry_table(conn: sqlite3.Connection) -> None:
             "cannot prepare the migration registry: {} (the database is "
             "locked by another process; retry when it exits)".format(exc)
         ) from exc
+
+
+SCHEMA_BACKFILLS = """
+CREATE TABLE IF NOT EXISTS migration_backfills (
+    version    INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    position   INTEGER NOT NULL,
+    total      INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+
+
+def _ensure_backfill_table(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute(SCHEMA_BACKFILLS)
+        conn.commit()
+    except sqlite3.OperationalError as exc:
+        raise MigrationError(
+            "cannot prepare the backfill progress table: {} (the database is "
+            "locked by another process; retry when it exits)".format(exc)
+        ) from exc
+
+
+def _write_backfill_marker(
+    conn: sqlite3.Connection, version: int, name: str, position: int, total: int
+) -> None:
+    conn.execute(
+        "INSERT INTO migration_backfills"
+        "(version, name, position, total, updated_at) "
+        "VALUES(?,?,?,?,?) "
+        "ON CONFLICT(version) DO UPDATE SET "
+        "name = excluded.name, position = excluded.position, "
+        "total = excluded.total, updated_at = excluded.updated_at",
+        (version, name, position, total, _utc_now()),
+    )
+
+
+def backfill(
+    conn: sqlite3.Connection,
+    version: int,
+    name: str,
+    total: int,
+    unit: Callable[[int], None],
+) -> None:
+    """Run a data backfill as ``total`` resumable units (#119).
+
+    Each unit and its progress marker commit in the *same* ``BEGIN IMMEDIATE``
+    transaction, so a crash mid-unit rolls the unit and the marker back
+    together.  On restart the next ``dt db migrate`` reads the marker and
+    starts at the first unit that never committed.  A unit is therefore free
+    to be non-atomic on its own; it only has to be deterministic for a given
+    index, so replaying an interrupted index is safe.
+
+    A backfill migration must not change the schema: DDL stays in a ``ddl``
+    migration where the engine can keep it atomic.  A failure names the
+    version, the migration name and the marker it stopped at, and raises
+    before the registry row is written, so the database keeps its previous
+    version.
+    """
+    if total < 0:
+        raise MigrationError(
+            "backfill v{} ({}) has a negative unit count {}".format(
+                version, name, total
+            )
+        )
+    _ensure_backfill_table(conn)
+    row = conn.execute(
+        "SELECT position, total FROM migration_backfills WHERE version = ?",
+        (version,),
+    ).fetchone()
+    if row is not None and int(row["total"]) != int(total):
+        raise MigrationError(
+            "backfill v{} ({}) recorded {} units but the migration now asks "
+            "for {}; add a new migration instead of changing a backfill's "
+            "unit count".format(version, name, int(row["total"]), total)
+        )
+    position = int(row["position"]) if row is not None else 0
+    if position > total:
+        raise MigrationError(
+            "backfill v{} ({}) recorded marker {} past its {} units; the "
+            "progress table is inconsistent".format(version, name, position, total)
+        )
+    if total == 0:
+        # Nothing to do, but record completion so the engine can tell a
+        # deliberate empty backfill from a migration that never called us.
+        _begin_immediate(conn)
+        try:
+            _write_backfill_marker(conn, version, name, 0, 0)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        return
+    for index in range(position, total):
+        _begin_immediate(conn)
+        try:
+            unit(index)
+            _write_backfill_marker(conn, version, name, index + 1, total)
+            conn.execute("COMMIT")
+        except Exception as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise MigrationError(
+                "backfill v{} ({}) failed at marker {} of {}: {}".format(
+                    version, name, index, total, exc
+                )
+            ) from exc
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+
+def _assert_backfill_complete(
+    conn: sqlite3.Connection, migration: Migration
+) -> None:
+    """Refuse to record a backfill migration whose marker never reached total."""
+    row = conn.execute(
+        "SELECT position, total FROM migration_backfills WHERE version = ?",
+        (migration.version,),
+    ).fetchone()
+    if row is None or int(row["position"]) < int(row["total"]):
+        seen = "no marker" if row is None else "marker {}".format(int(row["position"]))
+        raise MigrationError(
+            "backfill v{} ({}) did not record completion ({}); the migration "
+            "must call backfill(conn, {}, ...) with its own version".format(
+                migration.version, migration.name, seen, migration.version
+            )
+        )
+
+
+def _finish_backfill(conn: sqlite3.Connection, migration: Migration) -> None:
+    conn.execute(
+        "DELETE FROM migration_backfills WHERE version = ?", (migration.version,)
+    )
+
+
+def interrupted_backfills(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """The marker rows of backfills that did not reach their final unit."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'migration_backfills'"
+    ).fetchone()
+    if exists is None:
+        return []
+    rows = conn.execute(
+        "SELECT version, name, position, total, updated_at "
+        "FROM migration_backfills ORDER BY version"
+    ).fetchall()
+    return [
+        {
+            "version": int(row["version"]),
+            "name": str(row["name"]),
+            "position": int(row["position"]),
+            "total": int(row["total"]),
+            "updated_at": str(row["updated_at"]),
+        }
+        for row in rows
+        if int(row["position"]) < int(row["total"])
+    ]
 
 
 def _read_applied(conn: sqlite3.Connection) -> Tuple[Dict[str, Any], ...]:
@@ -739,6 +918,7 @@ def apply(
     accept_drift: bool = False,
     snapshot: Optional[bool] = None,
     snapshot_dir: Optional[Path] = None,
+    bounded: bool = False,
 ) -> int:
     entries = registry()
     if plan_.drift:
@@ -763,12 +943,25 @@ def apply(
             )
     if not plan_.pending:
         return ApplyResult(current_version(conn))
-    _ensure_registry_table(conn)
     want_snapshot = snapshot
     if want_snapshot is None:
         want_snapshot = plan_.current > 0 and any(
             item.destructive for item in plan_.pending
         )
+    # #119: a bounded target can stop at a non-head version, and the current
+    # batch may hold no destructive migration, so the engine would take no
+    # snapshot. That is exactly the shape that strands a database with no way
+    # back, so refuse before a single byte is written unless the operator
+    # accepted the risk with `--no-snapshot` or the batch already takes one.
+    if bounded and plan_.current > 0 and not want_snapshot and snapshot is not False:
+        raise MigrationError(
+            "refusing bounded target v{}: this batch takes no pre-migration "
+            "snapshot and a partial database would have no way back; take a "
+            "backup first, or re-run with --no-snapshot to accept the risk".format(
+                plan_.target
+            )
+        )
+    _ensure_registry_table(conn)
     snapshot_path = _snapshot(conn, plan_, snapshot_dir) if want_snapshot else None
     foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
     previous_isolation = conn.isolation_level
@@ -778,6 +971,51 @@ def apply(
             conn.execute("PRAGMA foreign_keys = OFF")
         written: List[int] = []
         for migration in plan_.pending:
+            if migration.kind == "backfill":
+                _begin_immediate(conn)
+                try:
+                    already = conn.execute(
+                        "SELECT 1 FROM schema_migrations WHERE version = ?",
+                        (migration.version,),
+                    ).fetchone()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                conn.execute("COMMIT")
+                if already is not None:
+                    continue
+                started = time.perf_counter()
+                migration.apply(conn)
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                _begin_immediate(conn)
+                try:
+                    _assert_backfill_complete(conn, migration)
+                    _insert_registry_row(conn, migration, duration_ms)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) "
+                        "VALUES('schema_version', ?)",
+                        (str(migration.version),),
+                    )
+                    _finish_backfill(conn, migration)
+                    _audit(
+                        conn,
+                        "schema.migrate",
+                        {
+                            "version": migration.version,
+                            "name": migration.name,
+                            "duration_ms": duration_ms,
+                            "snapshot": snapshot_path,
+                            "kind": migration.kind,
+                        },
+                    )
+                    written.append(migration.version)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                continue
             _begin_immediate(conn)
             try:
                 already = conn.execute(
@@ -855,6 +1093,7 @@ def status(
         "pending": list(plan_.to_dict()["pending"]),
         "drift": list(plan_.drift),
         "needs_bootstrap": plan_.needs_bootstrap,
+        "interrupted": interrupted_backfills(conn),
     }
 
 
@@ -2271,6 +2510,46 @@ def _migrate_v39(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v40(conn: sqlite3.Connection) -> None:
+    # #95: the response cache is partitioned by sensitivity.  The partition is
+    # hashed into the cache key, so a row written before this version carries a
+    # key this code can never produce for the same prompt: those rows are
+    # unreachable, not ``normal`` rows.  Nothing serves them; they sit until
+    # ``expires_at`` passes and maintenance prunes them, and the
+    # ``NOT NULL DEFAULT 'normal'`` column grants no read on its own.
+    _add_column(
+        conn, "model_cache", "sensitivity", "TEXT NOT NULL DEFAULT 'normal'"
+    )
+    _exec_script(
+        conn,
+        """
+        CREATE INDEX IF NOT EXISTS idx_model_cache_partition
+            ON model_cache(sensitivity, expires_at);
+        """,
+    )
+
+
+def _migrate_v41(conn: sqlite3.Connection) -> None:
+    # #105: the API event stream needs ids a reconnect can replay from, so the
+    # log is persisted rather than kept in memory.  The payload is JSON text of
+    # ids and scalars only (``daythread/events.py`` enforces that); retention is
+    # a bounded row count and window, trimmed by the writer.  No existing table
+    # changes, and no row is backfilled: the stream starts at the next event.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS event_log (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            type         TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_log_created
+            ON event_log(created_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2355,6 +2634,22 @@ MIGRATIONS: Tuple[Migration, ...] = (
     # v39 adds columns, but the version bump still blocks a v38 binary (#104).
     # It takes 39 because v38 is the approval scope/session migration (#359).
     Migration(39, "notification delivery attempts and ack", _migrate_v39, destructive=True),
+    # v40 adds a column, but the version bump still blocks a v39 binary.  A
+    # revert is only safe on a restored copy (#95).
+    Migration(
+        40,
+        "model cache sensitivity partition",
+        _migrate_v40,
+        destructive=True,
+    ),
+    # v41 adds a table, but the version bump still blocks a v40 binary.  A
+    # revert is only safe on a restored copy (#105).
+    Migration(
+        41,
+        "local event log for the API event stream",
+        _migrate_v41,
+        destructive=True,
+    ),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

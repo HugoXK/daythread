@@ -276,6 +276,43 @@ class MemoryCliTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["imported"], 1)
         self.assertEqual(len(memory.list_facts(self._conn())), 1)
 
+    def test_json_import_dry_run_writes_nothing(self):
+        path = self.home / "facts.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "facts": [
+                        {
+                            "subject_type": "person",
+                            "subject_id": "maya",
+                            "predicate": "role",
+                            "object": "founder",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Explicit and inferred JSON both honour --dry-run.
+        for extra in (("--format", "json"), ()):
+            code, out, err = self.cli(
+                "--json", "fact", "import", str(path), "--dry-run", *extra
+            )
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            self.assertTrue(result["dry_run"])
+            self.assertEqual(result["imported"], 1)
+            self.assertEqual(memory.list_facts(self._conn()), [])
+        code, out, err = self.cli("fact", "import", str(path), "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("would import 1 fact(s)", out)
+        self.assertEqual(memory.list_facts(self._conn()), [])
+        # A real import still writes and does not claim to be a dry run.
+        code, out, err = self.cli("--json", "fact", "import", str(path))
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["dry_run"])
+        self.assertEqual(len(memory.list_facts(self._conn())), 1)
+
     def _conn(self):
         return connect(self.db)
 

@@ -38,6 +38,7 @@ written.
 | GET | `/v1/health` | liveness |
 | GET | `/v1/version` | version |
 | GET | `/v1/openapi.json` | OpenAPI document |
+| GET | `/v1/events` | authenticated server-sent event stream (see below) |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
 | GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`); `q` runs hybrid ranking, `q`+`explain=1` returns the `daythread.fact_search.v1` payload |
 | GET/DELETE | `/v1/facts/{id}` | get (returns `ETag`)/tombstone (`If-Match` required) |
@@ -116,6 +117,59 @@ anything to a third party - authenticity and remote trust are out of scope.
 Unknown runs return `404`,
 unfinished runs `400`, and error bodies carry no home path or traceback.
 `X-Request-Id` is echoed.
+
+### Event stream (`/v1/events`)
+
+`GET /v1/events` is a server-sent event stream, authenticated with the same
+bearer token as every other `/v1` route. The token travels in the
+`Authorization` header, never in the URL, so a browser client has to use
+`fetch()` and read the body — `EventSource` cannot set the header. The Today
+page ships that client when the page carries an embedded token
+(`api.ui_embed_token=1`); with embedding off the panel is absent rather than
+broken.
+
+Every frame is `id: <n>`, `event: <type>`, and one `data:` JSON object:
+
+```
+id: 42
+event: run
+data: {"run_id": "…", "state": "pending_approval"}
+```
+
+Types are `run` (every run state transition, including a newly proposed run),
+`approval` (a decision: `run_id`, `approval_id`, `decision`, and `scope` when
+approved), `notification` (a real delivery attempt: `notification_id`,
+`status`, `adapter`; a `--preview` delivery is not an event), and `sync`
+(`direction`, `device`, `ops`). Payloads carry ids and scalars only — a fact
+body, a plan, a prompt, or a token does not fit the shape, and the writer
+refuses a nested or oversized object. `heartbeat` frames arrive every
+`api.sse_heartbeat_seconds` (default 15s) and carry **no id**, so they never
+move the client's cursor.
+
+Reconnect with `Last-Event-ID` (or `?last_event_id=N`) to replay from the log.
+A cursor the log cannot serve contiguously is answered with `event: resync`,
+`data: {"latest": N, "reason": R}`:
+
+* `truncated` — the rows after the cursor were trimmed by retention;
+* `lag` — the cursor is more than `api.sse_max_lag` events behind (default
+  512); the backlog is not replayed;
+* `future` — the id was never issued by this log.
+
+The log is the only buffer: a stream reads `event_log` from its cursor and a
+subscription merely wakes the reader, so a slow client cannot grow a per-client
+queue. A client that stops reading its socket is dropped after
+`api.sse_write_timeout_seconds` (default 10s); its reconnect replays or gets a
+`resync`. Retention is 10,000 rows or 24h by default (`api.sse_keep_rows`,
+`api.sse_keep_seconds`), trimmed by the writer. One bearer token is one
+subscriber identity here, so the concurrency bound is per token:
+`api.sse_max_clients` (default 16) live streams; the next request is refused
+with `429 rate_limited` and `Retry-After: 5` rather than left to starve the
+threads that serve every other route. `/metrics` exposes
+`daythread_api_sse_clients` and `daythread_api_sse_queue_depth` (gauges), plus
+`_events`, `_resync`, `_dropped`, `_heartbeats`, and `_connected` counters for
+the current process. A connection writes one `api.sse.connected` audit row when
+it is the first stream since start and then every hundredth connection, so the
+chain records that streaming happened without one row per reconnect.
 
 ### `time_range` conflict resolve
 

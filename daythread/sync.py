@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote
 
-from . import backup, controls, crypto, migrations, net, obs, syncops
+from . import backup, controls, crypto, events, migrations, net, obs, syncops
 from .db import canonical, utc_now
 from .errors import BackupError, DaythreadError, ProviderError
 
@@ -401,6 +401,15 @@ def push(
             "full": full,
         },
     )
+    events.emit_safely(
+        conn,
+        "sync",
+        {
+            "direction": "push",
+            "device": target,
+            "ops": int(bundle.get("op_count", 0) or 0),
+        },
+    )
     return result
 
 
@@ -443,6 +452,15 @@ def pull(
         actor="user",
         target=target,
         detail={"full": full, "ops": counts.get("ops", 0)},
+    )
+    events.emit_safely(
+        conn,
+        "sync",
+        {
+            "direction": "pull",
+            "device": target,
+            "ops": int(counts.get("ops", 0) or 0),
+        },
     )
     return counts
 

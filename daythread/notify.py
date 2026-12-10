@@ -11,7 +11,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import obs
+from . import events, obs
 from .db import utc_now
 from .errors import NotFoundError, ValidationError, redact
 
@@ -195,6 +195,11 @@ def deliver(
         ok, error = False, "adapter timed out after {}s".format(timeout)
     except OSError as exc:
         ok, error = False, redact(str(exc))
+    except UnicodeDecodeError:
+        # The parent could not decode what the adapter wrote (a non-UTF-8
+        # locale). That is an output problem and must not be reported as an
+        # encoding failure of the notification text.
+        ok, error = False, "adapter output could not be decoded"
     except UnicodeError:
         # Defensive: a future adapter could add a non-UTF-8 argument. The row
         # must become a failed attempt, not an uncaught crash after the claim.
@@ -220,6 +225,14 @@ def deliver(
         detail={"adapter": name, "attempts": attempts, "status": status},
     )
     obs.incr(conn, "notification.delivered" if ok else "notification.failed")
+    if not preview:
+        # #105: a preview is a dry run and records nothing else, so it must not
+        # appear in the stream either.
+        events.emit_safely(
+            conn,
+            "notification",
+            {"notification_id": notification_id, "status": status, "adapter": name},
+        )
     return {
         "id": notification_id, "adapter": name, "status": status,
         "attempts": attempts, "delivered": ok, "preview": preview,

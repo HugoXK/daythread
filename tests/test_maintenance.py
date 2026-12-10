@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from daythread import backup, maintenance, runtime
@@ -169,6 +170,82 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM runs WHERE id='old-run'").fetchone()[0], 1
         )
+
+class PruneClockTest(unittest.TestCase):
+    """`prune(now=...)` must pick one instant regardless of the offset given.
+
+    Every retention comparison is lexicographic against stored UTC strings, so
+    an aware clock in another offset used to emit a cutoff like
+    `2026-12-08T00:00:00+08:00` that sorts after rows it should keep and
+    deleted them (#515).
+    """
+
+    INSIDE = "2026-12-07T17:00:00+00:00"  # after the cutoff
+    OUTSIDE = "2026-12-07T15:00:00+00:00"  # before it
+    REFERENCE = datetime(2026, 12, 8, 16, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        for run_id, stamp in (("run-inside", self.INSIDE), ("run-outside", self.OUTSIDE)):
+            self.conn.execute(
+                "INSERT INTO runs(id, intent, tool, args, state, risk, decision,"
+                " created_at, updated_at) VALUES(?, 'x', 'note.write', '{}',"
+                " 'completed', 'write', 'allow', ?, ?)",
+                (run_id, stamp, stamp),
+            )
+        for event_id, stamp in (("evt-inside", self.INSIDE), ("evt-outside", self.OUTSIDE)):
+            self.conn.execute(
+                "INSERT INTO events(id, ts, source, type, payload, hash)"
+                " VALUES(?, ?, 'x', 'y', '{}', 'h')",
+                (event_id, stamp),
+            )
+        # api_rate has its own fixed two-day window, not `older_than_days`.
+        self.conn.execute(
+            "INSERT INTO api_rate(key, window_start, count) VALUES('k-inside', ?, 1)",
+            (int(self.REFERENCE.timestamp()),),
+        )
+        self.conn.execute(
+            "INSERT INTO api_rate(key, window_start, count) VALUES('k-outside', ?, 1)",
+            (int(self.REFERENCE.timestamp()) - 3 * 86400,),
+        )
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _only_new_rows_survive(self, now):
+        removed = maintenance.prune(
+            self.conn, older_than_days=1, keep_recent_runs=0, now=now
+        )
+        for table, column, keep in (
+            ("runs", "id", "run-inside"),
+            ("events", "id", "evt-inside"),
+            ("api_rate", "key", "k-inside"),
+        ):
+            left = {
+                row[0]
+                for row in self.conn.execute("SELECT {} FROM {}".format(column, table))
+            }
+            self.assertEqual(left, {keep}, table)
+        self.assertEqual(removed["runs"], 1)
+        self.assertEqual(removed["events"], 1)
+        self.assertEqual(removed["api_rate"], 1)
+
+    def test_aware_offset_clock_is_normalized_to_utc(self):
+        # 2026-12-09T00:00+08:00 is the same instant as REFERENCE.
+        self._only_new_rows_survive(
+            datetime(2026, 12, 9, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        )
+
+    def test_the_same_instant_in_utc_agrees(self):
+        self._only_new_rows_survive(self.REFERENCE)
+
+    def test_a_naive_clock_is_read_as_utc(self):
+        self._only_new_rows_survive(self.REFERENCE.replace(tzinfo=None))
+
 
 
 if __name__ == "__main__":
