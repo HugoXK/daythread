@@ -528,16 +528,24 @@ class HumanTaskApiTest(Base):
         self.assertEqual(status, 409)
         self.assertEqual(payload["code"], "conflict")
 
-    def test_waking_a_run_over_the_api_returns_the_run_view(self):
-        run, _task = self._seed()
-        status, payload = self._request(
-            "POST", "/v1/runs/{}/wake".format(run["id"])
+    def test_waking_a_run_over_the_api_refuses_a_pending_question(self):
+        run, task = self._seed()
+        url = "/v1/runs/{}/wake".format(run["id"])
+        status, payload = self._request("POST", url)
+        # A human wait is not a timer: waking it would clear the question, so
+        # the API answers with the same conflict the CLI does.
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "conflict")
+        self.assertTrue(
+            "dt human answer" in str(payload.get("error") or payload),
+            payload,
         )
-        self.assertEqual(status, 200)
-        self.assertTrue(payload["woke"])
-        status, payload = self._request(
-            "POST", "/v1/runs/{}/wake".format(run["id"])
-        )
+        conn = connect(self.db_path)
+        try:
+            self.assertEqual(human.get(conn, task["id"])["status"], "pending")
+        finally:
+            conn.close()
+        status, _payload = self._request("POST", url)
         self.assertEqual(status, 409)
 
     def test_the_openapi_document_names_the_new_endpoints(self):
@@ -592,6 +600,15 @@ class HumanTaskCliTest(Base):
         self.assertNotEqual(code, 0)
         self.assertIn("--response", err)
 
+    def test_run_wake_refuses_to_clear_a_question_that_is_still_pending(self):
+        run = self.propose(_human_plan())
+        task = human.pending(self.conn)[0]
+        code, _out, err = run_cli(["--home", self.home_arg, "run", "wake", run["id"]])
+        self.assertNotEqual(code, 0)
+        self.assertIn("dt human answer", err)
+        self.assertEqual(human.get(self.conn, task["id"])["status"], "pending")
+        self.assertEqual(runtime.get_run(self.conn, run["id"])["state"], "waiting")
+
     def test_run_wake_over_the_cli_reports_the_new_state(self):
         run = self.propose(_plan())
         code, out, _ = run_cli(
@@ -599,6 +616,27 @@ class HumanTaskCliTest(Base):
         )
         self.assertEqual(code, 0)
         self.assertIn("completed", out)
+
+
+class UnresumableQuestionTest(HumanTaskTest):
+    def test_a_question_that_already_timed_out_ends_the_run_instead_of_looping(self):
+        run, task = self._waiting()
+        # The state a resume used to inherit: the question is closed but the run
+        # still points at it. Without the wait-step failure going through
+        # ``_fail_run`` the run stays leased and every resume fails the same way.
+        self.conn.execute(
+            "UPDATE human_tasks SET status = 'timed_out' WHERE id = ?", (task["id"],)
+        )
+        self.conn.execute(
+            "UPDATE runs SET state = 'paused' WHERE id = ?", (run["id"],)
+        )
+        self.conn.commit()
+        resumed = runtime.resume_run(self.conn, self.home, run["id"])
+        self.assertEqual(resumed["state"], "failed")
+        self.assertIn("already timed out", resumed["error"])
+        self.assertIsNone(resumed["lease_owner"])
+        kinds = [step["kind"] for step in get_steps(self.conn, run["id"])]
+        self.assertIn("run.failed", kinds)
 
 
 class InboxTest(Base):

@@ -396,12 +396,33 @@ def wake_run(
             "conflict",
             "run {} is {}; only a waiting run can be woken".format(run_id, run["state"]),
         )
+    waiting_on = run.get("waiting_on") or {}
+    task_id = waiting_on.get("human_task") if isinstance(waiting_on, dict) else None
+    if manual and task_id:
+        # ``wake_at`` on a human wait is the question's expiry, not a timer: the
+        # pins below would send the run into the future, the wait step would
+        # expire the very question it was called to clear, and the task could
+        # never be answered again. A question still pending is answered with
+        # ``dt human answer``; that path resumes the run itself.
+        try:
+            task = human.get(conn, str(task_id))
+        except Exception:
+            task = None
+        if task is not None and task["status"] == human.PENDING:
+            raise error_for_code(
+                "conflict",
+                "run {} is waiting on human task {}; answer it with "
+                "`dt human answer {}` instead of waking the run".format(
+                    run_id, task_id, task_id
+                ),
+            )
     # A manual wake says "continue now", so the wait step at the front is
     # satisfied even when its own timestamp is still in the future. The resumed
     # run has to judge that step against the same moment, or the wall clock puts
-    # it straight back to sleep on the timer a human just cleared.
+    # it straight back to sleep on the timer a human just cleared. A human wait
+    # carries no timer to clear: it resumes at the waking moment.
     pinned = moment
-    if manual and run.get("wake_at"):
+    if manual and not task_id and run.get("wake_at"):
         wake_at = datetime.fromisoformat(str(run["wake_at"]))
         if wake_at.tzinfo is None:
             wake_at = wake_at.replace(tzinfo=timezone.utc)

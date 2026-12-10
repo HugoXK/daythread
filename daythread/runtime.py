@@ -2230,13 +2230,32 @@ def execute_run(
                     # A wait step consumes no launch budget and runs no tool: it
                     # either fires now (a due timestamp, an answered task) or the
                     # run suspends here and resumes from this same checkpoint.
-                    paused = timers.on_step(
-                        conn,
-                        run,
-                        step,
-                        clock=clock,
-                        fencing_token=fencing_token,
-                    )
+                    try:
+                        paused = timers.on_step(
+                            conn,
+                            run,
+                            step,
+                            clock=clock,
+                            fencing_token=fencing_token,
+                        )
+                    except ValidationError as exc:
+                        # A wait step can refuse to continue (a human task that
+                        # already expired, a question that cannot be asked
+                        # again). The tool path below turns such a refusal into
+                        # ``_fail_run``; without the same treatment here the
+                        # exception escapes ``execute_run`` with the claim still
+                        # held, and every later ``dt resume`` re-leases the run
+                        # only to fail the same way.
+                        return _fail_run(
+                            conn,
+                            run_id,
+                            str(exc),
+                            fencing_token=fencing_token,
+                            home=home,
+                        )
+                    except BaseException:
+                        _release_lease(conn, run_id, fencing_token)
+                        raise
                     if paused is not None:
                         return paused
                     completed.add(step["id"])
