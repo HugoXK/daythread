@@ -235,6 +235,21 @@ gap, or a database that is newer than the binary.
   registry, skips already-applied versions, and reports only the versions it
   actually applied.
 
+### Resumable backfills
+
+A data backfill is a migration with `kind="backfill"` whose `apply()` calls
+`migrations.backfill(conn, version, name, total, unit)`. Each unit and its
+progress marker commit in the same `BEGIN IMMEDIATE`, so an interruption rolls
+the unit back with the marker and the next `dt db migrate` resumes at the first
+unit that never committed. A second run after completion is a no-op because the
+registry row is written. A backfill changes rows only: DDL stays in a `ddl`
+migration where the engine keeps it atomic. The unit count is recorded with the
+marker, so changing it requires a new migration, and a failed unit names its
+version, name and marker before the registry row is written, leaving the
+previous schema version intact. `dt db status` reports an interrupted backfill
+as `interrupted: v<version> (<name>) at marker <done>/<total>`; the same record
+is the `interrupted` array in `dt db status --json`.
+
 Policy: never edit, reorder, or reformat a released migration. Add a new one.
 
 ## Circuit breakers

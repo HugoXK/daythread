@@ -63,7 +63,14 @@
   them, `[]` = the scenario has no steps; both block and say which), and a
   zero threshold or baseline value is refused as a recording error rather than
   read as "no change".
-
+- A data migration can now be a resumable backfill (#119). Mark it
+  `kind="backfill"` and call `migrations.backfill(conn, version, name, total,
+  unit)`: each unit and its marker commit together, so an interrupted
+  `dt db migrate` resumes at the first unit that never committed and a
+  completed run is a no-op on the next start. A backfill changes rows only;
+  DDL stays atomic in a normal migration. A failed unit reports its version,
+  name and marker and leaves the previous schema version intact, and
+  `dt db status` lists an interrupted backfill with its marker.
 - CLI failures now name their family in the exit status (#123): `0` success,
   `1` a generic handled failure, `2` usage, `3` not found, `4` conflict or a
   failed precondition, `5` policy or authentication denied, `6` budget
