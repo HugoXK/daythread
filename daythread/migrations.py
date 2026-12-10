@@ -341,6 +341,18 @@ def backfill(
     for index in range(position, total):
         _begin_immediate(conn)
         try:
+            # Re-read the marker under the write lock.  The ``position`` above
+            # was read without one, so a second migrator may have committed
+            # units in the gap; running them again would duplicate their data
+            # writes and the ``ON CONFLICT DO UPDATE`` marker would not notice
+            # (#524 review finding 4).
+            row = conn.execute(
+                "SELECT position FROM migration_backfills WHERE version = ?",
+                (version,),
+            ).fetchone()
+            if row is not None and int(row["position"]) > index:
+                conn.execute("ROLLBACK")
+                continue
             unit(index)
             _write_backfill_marker(conn, version, name, index + 1, total)
             conn.execute("COMMIT")
