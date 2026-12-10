@@ -30,17 +30,28 @@ jobs:
       - name: Install
         run: python -m pip install -e .
 
-      - name: Refuse a baseline edit once one is recorded
-        # The first PR may add perf.json; after that a pull request that edits
-        # its numbers would lower its own bar, so it is a named failure.
+      - name: Resolve the base and refuse a baseline edit once one is recorded
+        # The base is resolved through `pulls/{n}.base`, never trusted from the event
+        # payload: a retargeted pull request can arrive carrying its old base (#204).
+        # The helper fails closed, and it fetches the base commit before the guard runs,
+        # so a missing base is a named failure instead of a guard that silently turns off.
+        # The first pull request may add perf.json; after that a change to its numbers
+        # would lower the bar its own head is measured against, so it is a named failure.
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
         run: |
-          if git cat-file -e "origin/${GITHUB_BASE_REF}:bench/baselines/perf.json" 2>/dev/null; then
-            if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" | grep -qx 'bench/baselines/perf.json'; then
-              echo "::error::bench/baselines/perf.json may not change in a pull request; record it on main"
-              exit 1
-            fi
+          python3 .github/scripts/bench_base.py \
+            --pull "${{ github.event.pull_request.number }}" \
+            --payload-base-ref "$GITHUB_BASE_REF"
+          base="$(git rev-parse --verify FETCH_HEAD^{commit})"
+          if ! git cat-file -e "${base}:bench/baselines/perf.json" 2>/dev/null; then
+            echo "no bench/baselines/perf.json at base ${base}: a first baseline may be added"
+            exit 0
+          fi
+          if git diff --name-only "${base}...HEAD" | grep -qx 'bench/baselines/perf.json'; then
+            echo "::error::bench/baselines/perf.json may not change in a pull request; record it on main"
+            exit 1
           fi
 
       - name: Profile the core scenarios

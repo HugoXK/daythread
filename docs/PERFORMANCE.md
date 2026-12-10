@@ -94,6 +94,12 @@ Record on `main` and commit the file. `perf-gate` refuses a pull request that
 edits an existing `bench/baselines/perf.json`, so the recording run belongs on
 `main`, not on the branch that is being reviewed.
 
+`perf-gate` is its own workflow, so it is not part of the `ci-ok` aggregate in
+`.github/workflows/ci.yml`; while the protected contexts do not name it, a red
+`perf-gate` does not block a merge by itself. Treat a red run as a review
+blocker anyway, and do not describe the gate as merge-blocking until the Lead
+adds it to the protected contexts.
+
 When an entry exists, a profile prints a verdict per metric and exits
 non-zero if `p95_ms` is more than 10% above the baseline, `rss_mb` more than
 15% above it, or a hot statement lost its index. A metric the run could not

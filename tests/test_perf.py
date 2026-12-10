@@ -573,6 +573,31 @@ class PerfBaselineUpdateTest(unittest.TestCase):
         self.assertEqual(perf.load_perf_baseline(self.repo)["scenarios"],
                          after["scenarios"])
 
+    def test_the_first_record_creates_the_document_on_an_empty_tree(self):
+        """The branch that records the runner baseline had no test of its own."""
+        self.assertIsNone(perf.load_perf_baseline(self.repo))
+        self._update(_profile({"p95_ms": 120.0, "rss_mb": 12.0}))
+        document = perf.load_perf_baseline(self.repo)
+        self.assertEqual(document["version"], 1)
+        self.assertEqual(document["thresholds"], dict(perf.PERF_THRESHOLDS))
+        self.assertEqual(
+            document["scenarios"],
+            {"memory-smoke": {"p95_ms": 120.0, "rss_mb": 12.0}},
+        )
+        # A second scenario keeps the first and leaves the header alone. The
+        # document is committed between records, as it is on `main`.
+        _git(self.repo, "add", "bench/baselines/perf.json")
+        _git(self.repo, "commit", "-q", "-m", "record the first baseline")
+        self._update(_profile({"scenario": "runtime_writes", "p95_ms": 90.0}))
+        document = json.loads(
+            (self.repo / "bench" / "baselines" / "perf.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(sorted(document["scenarios"]),
+                         ["memory-smoke", "runtime_writes"])
+        self.assertEqual(document["scenarios"]["memory-smoke"]["p95_ms"], 120.0)
+
     def test_a_second_commit_of_an_unmeasurable_metric_is_refused(self):
         path = _write_perf_baseline(self.repo)
         before = path.read_bytes()
