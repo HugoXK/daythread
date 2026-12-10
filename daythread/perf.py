@@ -461,6 +461,36 @@ def evaluate_profile(
     }
 
 
+def describe_breaches(scenario: str, verdict: Dict[str, Any]) -> List[str]:
+    """Name every blocking metric with its baseline and observed value.
+
+    The line the gate raises today says only which metrics failed, and the
+    workflow captures the run's stdout into an artifact, so a red check used to
+    require opening the JSON to learn what moved (#126 AC5). These lines go to
+    stderr before the exception, which the step log keeps.
+    """
+    blocking = list(verdict.get("blocking") or [])
+    if not blocking:
+        return []
+    checks = verdict.get("checks") or []
+    lines = ["profile {} baseline breach".format(scenario)]
+    named = set()
+    for item in checks:
+        metric = item.get("metric")
+        if metric not in blocking:
+            continue
+        named.add(metric)
+        lines.append(
+            "  {}: baseline {} -> observed {}".format(
+                metric, item.get("baseline"), item.get("observed")
+            )
+        )
+    for name in blocking:
+        if name not in named:
+            lines.append("  {}: no comparable baseline value".format(name))
+    return lines
+
+
 def update_perf_baseline(
     profile: Dict[str, Any],
     root: Optional[Path] = None,

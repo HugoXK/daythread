@@ -114,6 +114,27 @@ closed on a release branch and warns on a feature branch; a baseline that has no
 entry for the scenario follows the same decision instead of announcing the
 warning and then failing anyway.
 
+### Recording the runner baseline
+
+The 10% p95 and 15% RSS bands only block on the host that recorded the entry, so
+a baseline whose `environment.platform` is `darwin-x86_64` cannot gate the
+`ubuntu-22.04` runner: there the run is judged by the absolute RSS ceiling and
+the relative deltas are warnings. Replacing the laptop numbers with runner
+numbers is a `main` operation, not a pull request, because the gate refuses any
+PR that edits an already-recorded `perf.json` (a PR must not lower its own bar).
+
+- Who: a maintainer with push rights on `main`.
+- Where: a host matching `.github/workflows/perf-gate.yml` — `ubuntu-22.04`,
+  Python 3.12, the same checkout of `main`.
+- How: on a clean tree at the tip of `main`,
+  `python -m daythread profile run <scenario> --repeat 3 --update-baseline` for
+  each of `memory-smoke`, `runtime-writes` and `retrieval-recall`, then commit
+  the resulting `bench/baselines/perf.json` straight to `main`. The command
+  refuses a provenance mismatch, so it cannot silently blend two hosts.
+- When: whenever a graded scenario changes shape, and after a runner image or
+  Python bump. Until that happens the CI gate stays on the absolute ceiling and
+  the band is documented as not operational there rather than pretended.
+
 `.github/workflows/perf-gate.yml` profiles `memory-smoke`, `runtime-writes` and
 `retrieval-recall` on every pull request, keeps every scenario's JSON for 14
 days, and refuses a pull request that edits an already-recorded `perf.json`.
