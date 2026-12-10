@@ -11,11 +11,13 @@ and the payloads carry ids only — never a fact body, a token, or a plan.
 import http.client
 import json
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from daythread import crypto, events, notify, runtime, sync, ui
 from daythread.db import connect, init_db, set_setting
@@ -182,6 +184,14 @@ class EventStreamApiTest(unittest.TestCase):
         client.request("GET", "/v1/events", headers=headers)
         return client, client.getresponse()
 
+    def _tail(self):
+        """The id a fresh stream will resume after."""
+        conn = connect(self.db_path)
+        try:
+            return events.last_id(conn)
+        finally:
+            conn.close()
+
     def _emit(self, kind="run", payload=None):
         conn = connect(self.db_path)
         try:
@@ -193,7 +203,13 @@ class EventStreamApiTest(unittest.TestCase):
         event = {"id": None, "event": "message", "data": None}
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            line = response.readline()
+            try:
+                line = response.readline()
+            except (TimeoutError, OSError):
+                # The socket timeout is not the budget under test: report the
+                # budget, so a starved host reads as "no event", not as a
+                # traceback from deep inside http.client.
+                break
             if not line:
                 raise AssertionError("the stream closed before an event arrived")
             text = line.decode("utf-8").rstrip("\n")
@@ -222,7 +238,22 @@ class EventStreamApiTest(unittest.TestCase):
         self.assertIn("unauthorized", json.dumps(document))
 
     def test_the_stream_sends_typed_frames_with_monotonic_ids(self):
-        client, response = self._connection()
+        # This one keeps the default start position (no Last-Event-ID), so it
+        # waits for the handler to pick its cursor before it emits: otherwise
+        # the frame can land behind that cursor and the read waits forever.
+        cursor_chosen = threading.Event()
+        real_last_id = events.last_id
+
+        def signalling_last_id(conn):
+            value = real_last_id(conn)
+            if threading.current_thread() is not threading.main_thread():
+                cursor_chosen.set()
+            return value
+
+        with mock.patch.object(events, "last_id", signalling_last_id):
+            client, response = self._connection()
+            self.addCleanup(client.close)
+            self.assertTrue(cursor_chosen.wait(5), "the handler never read its cursor")
         try:
             self.assertEqual(response.status, 200)
             self.assertEqual(
@@ -243,6 +274,33 @@ class EventStreamApiTest(unittest.TestCase):
             self.assertEqual(int(frame["id"]), approval_id)
         finally:
             client.close()
+
+    def test_a_frame_emitted_while_the_handler_starts_is_not_skipped(self):
+        # The handler picks its start cursor after it has written the response
+        # headers, so a frame emitted in that gap sits behind the cursor of a
+        # stream that connected without Last-Event-ID. The client then waits
+        # for a frame that was already skipped, and the wait ends on the socket
+        # timeout rather than on any decision the test made. Hold the cursor
+        # read until the frame exists and require the frame to arrive.
+        emitted = threading.Event()
+        real_last_id = events.last_id
+
+        def blocked_last_id(conn):
+            if threading.current_thread() is not threading.main_thread():
+                emitted.wait(5)
+            return real_last_id(conn)
+
+        with mock.patch.object(events, "last_id", blocked_last_id):
+            client, response = self._connection(last_event_id=self._tail())
+            try:
+                self.assertEqual(response.status, 200)
+                run_id = self._emit("run", {"run_id": "r-1", "state": "running"})
+                emitted.set()
+                frame = self._read_event(response)
+                self.assertEqual(frame["event"], "run")
+                self.assertEqual(int(frame["id"]), run_id)
+            finally:
+                client.close()
 
     def test_last_event_id_replays_only_the_events_that_were_missed(self):
         first = self._emit("run", {"run_id": "r-1", "state": "queued"})
@@ -310,7 +368,7 @@ class EventStreamApiTest(unittest.TestCase):
             client.close()
 
     def test_metrics_report_the_live_stream_count(self):
-        client, response = self._connection()
+        client, response = self._connection(last_event_id=self._tail())
         try:
             self.assertEqual(response.status, 200)
             self._emit("run", {"run_id": "r-1", "state": "running"})
@@ -348,7 +406,7 @@ class EventStreamApiTest(unittest.TestCase):
             events.unsubscribe(held)
 
     def test_the_first_stream_writes_one_audit_row(self):
-        client, response = self._connection()
+        client, response = self._connection(last_event_id=self._tail())
         try:
             self.assertEqual(response.status, 200)
             self._emit("run", {"run_id": "r-1", "state": "running"})
