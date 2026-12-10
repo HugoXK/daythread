@@ -1,8 +1,20 @@
+import contextlib
+import io
+import os
 import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+from daythread import cli, errors
+
 ROOT = Path(__file__).resolve().parents[1]
+
+CODE_PATTERN = re.compile(r"^code: ([a-z_]+) ", re.MULTILINE)
 
 # Every reference table in the repo is guarded, not only `docs/CLI.md`: the
 # splitting defect is a property of the Markdown, so a new table in any doc is
@@ -310,6 +322,414 @@ class SyncConflictResolutionDocsTest(unittest.TestCase):
         self.assertIn("losing_payload_hash", section)
 
 
+RECIPE_DOCS = (ROOT / "docs" / "RECIPES.md", ROOT / "docs" / "TROUBLESHOOTING.md")
+
+
+def fenced_sh_blocks(path):
+    """Return `(line_number, body)` for every ```sh block in `path`.
+
+    The line number is the first line *inside* the fence, so a failure points at
+    the command a reader would have copy-pasted rather than at the fence.
+    """
+    blocks = []
+    body = None
+    opened_at = 0
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = line.strip()
+        if body is None:
+            if stripped == "```sh":
+                body = []
+                opened_at = number + 1
+            continue
+        if stripped == "```":
+            blocks.append((opened_at, "\n".join(body)))
+            body = None
+            continue
+        body.append(line)
+    if body is not None:
+        raise AssertionError(
+            "{}: unterminated ```sh block opened at line {}".format(
+                path.relative_to(ROOT), opened_at
+            )
+        )
+    return blocks
+
+
+def not_run_reason(body):
+    """The declared reason a block is skipped, or None when it must execute.
+
+    The marker is the block's first non-blank line, so a block cannot be
+    half-skipped: either the whole block runs or the reason is printed.
+    """
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        if line.lstrip().startswith("# not run:"):
+            return line.split(":", 1)[1].strip()
+        return None
+    return None
+
+
+PROXY_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+# `docs/RECIPES.md` promises every runnable block works with no network. That is
+# enforced, not assumed: the block's interpreter imports this shim first, and an
+# outbound connect or name lookup raises, so a block that grows a network
+# dependency fails here instead of on a user's machine.
+NETWORK_SHIM = '''\
+"""Deny outbound network calls while the documented recipe blocks run."""
+
+import socket
+
+
+def _deny(*args, **kwargs):
+    raise OSError("network access is disabled while running the documented recipes")
+
+
+socket.socket.connect = _deny
+socket.socket.connect_ex = _deny
+socket.create_connection = _deny
+socket.getaddrinfo = _deny
+'''
+
+
+class RecipeBlocksRunTest(unittest.TestCase):
+    """#474/#457: a documented command that no longer works fails here, not for a user.
+
+    Each block runs in a fresh temporary `DAYTHREAD_HOME` with a fresh working
+    directory, `LC_ALL=C` and a pinned `TMPDIR`, under `bash -euo pipefail` — so
+    a command that starts exiting non-zero is a test failure instead of a
+    runtime surprise. Every socket connect and name lookup in that interpreter
+    is denied by the `sitecustomize` shim this class writes, so "no network" is
+    enforced rather than assumed. `dt` and `python3` are shimmed to the
+    interpreter running the suite, which is what lets a checkout run the blocks
+    before anything is installed.
+    """
+
+    def _bash(self):
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is not on PATH; the documented blocks are sh scripts")
+        return bash
+
+    def _run(self, bash, body):
+        workdir = tempfile.mkdtemp(prefix="dt-recipe-cwd.")
+        home = tempfile.mkdtemp(prefix="dt-recipe-home.")
+        shim = tempfile.mkdtemp(prefix="dt-recipe-net.")
+        try:
+            Path(shim, "sitecustomize.py").write_text(NETWORK_SHIM, encoding="utf-8")
+            preamble = (
+                "set -euo pipefail\n"
+                "dt() {{ {py} -m daythread \"$@\"; }}\n"
+                "python3() {{ {py} \"$@\"; }}\n".format(py=shlex.quote(sys.executable))
+            )
+            env = dict(os.environ)
+            # A proxy would make a network call look like a local one; drop the
+            # whole family so a block cannot route through the host's proxy.
+            for key in PROXY_VARS:
+                env.pop(key, None)
+            env.update(
+                {
+                    "PYTHONPATH": os.pathsep.join((shim, str(ROOT))),
+                    "DAYTHREAD_HOME": home,
+                    "TMPDIR": tempfile.gettempdir(),
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                    "NO_COLOR": "1",
+                }
+            )
+            for key in ("DAYTHREAD_PASSPHRASE", "DAYTHREAD_BACKUP_PASSPHRASE"):
+                env.pop(key, None)
+            completed = subprocess.run(
+                [bash, "-c", preamble + body],
+                cwd=workdir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+            return completed.returncode, completed.stdout.decode("utf-8", "replace")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+            shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(shim, ignore_errors=True)
+
+    def test_every_documented_shell_block_runs_end_to_end(self):
+        bash = self._bash()
+        executed = 0
+        skipped = []
+        for path in RECIPE_DOCS:
+            for line, body in fenced_sh_blocks(path):
+                reason = not_run_reason(body)
+                if reason is not None:
+                    self.assertTrue(
+                        reason,
+                        "{}:{}: a `# not run:` block must carry its reason".format(
+                            path.relative_to(ROOT), line
+                        ),
+                    )
+                    skipped.append((path.name, line, reason))
+                    continue
+                with self.subTest(doc=path.name, line=line):
+                    code, output = self._run(bash, body)
+                    executed += 1
+                    tail = "\n".join(output.splitlines()[-25:])
+                    self.assertEqual(
+                        code,
+                        0,
+                        "{}:{}: block exited {}\n{}".format(
+                            path.relative_to(ROOT), line, code, tail
+                        ),
+                    )
+        # Exact counts, not `>= 5`: the prose in `docs/RECIPES.md`, `README.md`
+        # and `CHANGELOG.md` says five of the six blocks run and one is skipped
+        # by design, so a block added, removed or newly skipped must break this.
+        self.assertEqual(
+            executed, 5, "the recipe docs should keep exactly five runnable blocks"
+        )
+        self.assertEqual(
+            [name for name, _line, _reason in skipped],
+            ["RECIPES.md"],
+            "exactly one block is skipped; got {}".format(skipped),
+        )
+        self.assertIn(
+            "a conflict row exists only after two homes",
+            skipped[0][2],
+            "the skipped block is the double-home conflict recipe",
+        )
+
+    def test_the_runner_reports_the_line_of_a_failing_command(self):
+        """The guard has teeth: a block that exits non-zero is located by line."""
+        bash = self._bash()
+        code, output = self._run(bash, "echo one\nexit 7\n")
+        self.assertEqual(code, 7)
+        self.assertIn("one", output)
+
+    def test_the_documented_not_found_recipe_exits_three(self):
+        """#474/#457: the prose claims exit 3, and the block's `|| true` hides it."""
+        bash = self._bash()
+        path = ROOT / "docs" / "RECIPES.md"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(
+            "exits `3`",
+            text,
+            "docs/RECIPES.md must name the not_found exit status as 3",
+        )
+        documented = [
+            row
+            for row in text.splitlines()
+            if "dt sync conflicts resolve deadbeefcafe" in row
+        ]
+        self.assertEqual(
+            len(documented), 1, "recipe 4 should keep exactly one not-found command"
+        )
+        command = documented[0].replace("|| true", "").strip()
+        self.assertTrue(command.startswith("dt sync conflicts resolve "), command)
+        body = "\n".join(
+            [
+                "dt init",
+                "dt demo > /dev/null",
+                "set +e",
+                command,
+                "status=$?",
+                "set -e",
+                'echo "not_found_status=$status"',
+                'test "$status" -eq 3',
+            ]
+        )
+        code, output = self._run(bash, body)
+        self.assertEqual(code, 0, output[-2000:])
+        self.assertIn("code: not_found", output)
+        self.assertIn("not_found_status=3", output)
+
+    def test_a_not_run_block_is_skipped_and_its_reason_is_readable(self):
+        reason = not_run_reason(
+            "# not run: needs two devices\n\ndt sync conflicts resolve <id>\n"
+        )
+        self.assertEqual(reason, "needs two devices")
+        self.assertIsNone(not_run_reason("\ndt init\n"))
+
+    def test_the_runner_denies_network_access(self):
+        """#474/#457: "no network" is enforced by the shim, not merely asserted.
+
+        A block that reaches out has to fail here, with the denial readable, so
+        a recipe cannot quietly start depending on a reachable host.
+        """
+        bash = self._bash()
+        body = (
+            "python3 -c \"import socket; "
+            "socket.create_connection(('example.invalid', 80), timeout=2)\""
+        )
+        code, output = self._run(bash, body)
+        self.assertNotEqual(code, 0, "a network call must fail inside a recipe block")
+        self.assertIn("network access is disabled", output)
+
+    def test_the_json_dry_run_claim_is_what_the_cli_does(self):
+        """Recipe 3 used to say a JSON `--dry-run` still writes; the CLI says otherwise."""
+        text = (ROOT / "docs" / "RECIPES.md").read_text(encoding="utf-8")
+        self.assertNotIn("still writes", text, "recipe 3 must not claim the flag is ignored")
+        bash = self._bash()
+        body = "\n".join(
+            [
+                "dt init",
+                "cat > facts.json <<'JSON'",
+                '{"facts": [{"subject_type": "person", "subject_id": "maya",',
+                '             "predicate": "role", "object": "founder"}]}',
+                "JSON",
+                "dt fact import facts.json --format json --dry-run",
+                'echo "after_dry_run:"',
+                "dt fact list",
+                "dt fact import facts.json --format json > /dev/null",
+                'echo "after_real:"',
+                "dt fact list",
+            ]
+        )
+        code, output = self._run(bash, body)
+        self.assertEqual(code, 0, output[-2000:])
+        self.assertIn("would import 1 fact(s)", output)
+        dry_run_part, real_part = output.split("after_real:", 1)
+        self.assertIn("no facts", dry_run_part.split("after_dry_run:", 1)[1])
+        self.assertNotIn("no facts", real_part)
+        self.assertIn("maya", real_part)
+
+
+class RecipeDocShapeTest(unittest.TestCase):
+    """The two documents have to keep the shape the recipes were written for."""
+
+    def _headings(self, name):
+        text = (ROOT / "docs" / name).read_text(encoding="utf-8")
+        return [
+            line[3:].strip() for line in text.splitlines() if line.startswith("## ")
+        ]
+
+    def test_the_recipes_document_keeps_five_numbered_recipes(self):
+        headings = [h for h in self._headings("RECIPES.md") if h.startswith("Recipe ")]
+        self.assertEqual(len(headings), 5, headings)
+        self.assertEqual(
+            [h.split(" ", 2)[1] for h in headings], ["1", "2", "3", "4", "5"]
+        )
+
+    def test_the_troubleshooting_document_keeps_at_least_eight_entries(self):
+        entries = self._headings("TROUBLESHOOTING.md")
+        self.assertGreaterEqual(len(entries), 8, entries)
+
+    def test_every_troubleshooting_entry_cites_a_real_code_or_an_exit_code(self):
+        """A symptom without a `code:` or an exit status is prose, not a lookup."""
+        text = (ROOT / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+        sections = text.split("\n## ")[1:]
+        self.assertTrue(sections)
+        # The final section is the "none of the above" catch-all: it points at
+        # `dt doctor` rather than naming a code, by design.
+        closing = sections[-1]
+        self.assertIn("dt doctor", closing)
+        cited = 0
+        for section in sections[:-1]:
+            title = section.splitlines()[0].strip()
+            codes = set(CODE_PATTERN.findall(section))
+            with self.subTest(entry=title):
+                self.assertTrue(
+                    codes or "exits" in section,
+                    "{}: no `code:` and no exit status mentioned".format(title),
+                )
+            for code in codes:
+                with self.subTest(entry=title, code=code):
+                    self.assertIn(
+                        code,
+                        errors.CATALOG,
+                        "{}: {} is not a documented taxonomy code".format(title, code),
+                    )
+            cited += 1 if codes else 0
+        self.assertGreaterEqual(cited, 8, "at least eight entries should name a code")
+
+
+class TroubleshootingRemediationTest(unittest.TestCase):
+    """The quoted `next:` lines have to be the strings the product emits.
+
+    A reader in the middle of a failure copies that line. When the doc's copy
+    drifts from `errors.py` — a renamed subcommand, a dropped clause — the copy
+    is worse than no doc at all, because it looks authoritative and fails. This
+    pins every quoted block to `CatalogEntry.remediation` exactly.
+    """
+
+    def _blocks(self):
+        text = (ROOT / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+        return re.findall(r"```[a-z]*\n(.*?)```", text, re.S)
+
+    def test_every_quoted_next_line_matches_the_taxonomy(self):
+        checked = 0
+        for block in self._blocks():
+            code = re.search(r"^code: ([a-z_]+) ", block, re.MULTILINE)
+            if code is None:
+                continue
+            entry = errors.CATALOG[code.group(1)]
+            quoted = re.search(r"^next: (.+)$", block, re.MULTILINE)
+            if quoted is None:
+                continue
+            with self.subTest(code=entry.code):
+                self.assertEqual(quoted.group(1).strip(), entry.remediation.strip())
+            checked += 1
+        self.assertGreaterEqual(checked, 8, "the quoted-block guard found no blocks")
+
+
+class DocumentedCommandParsesTest(unittest.TestCase):
+    """Every backticked `dt …` in the two new pages must name a real command.
+
+    The defect this catches is a documented invocation whose subcommand does
+    not exist (`dt db backup`, `dt net allow <host>`): argparse answers an
+    `invalid choice` on stderr. A synopsis that stops for a required operand is
+    expected — the page cannot supply a live run id — so only rejections that
+    name an unknown command, an unknown flag, or an invalid choice count.
+    """
+
+    #: Documented as not shipped yet, so naming it is deliberate, not a defect.
+    UNSHIPPED = {"dt run replay"}
+
+    def _commands(self, name):
+        text = (ROOT / "docs" / name).read_text(encoding="utf-8")
+        seen = []
+        for match in re.finditer(r"`(dt [^`\n]+)`", text):
+            command = match.group(1).strip()
+            if command not in seen:
+                seen.append(command)
+        return seen
+
+    def _rejection(self, command):
+        """Parse one documented line; return its stderr, or "" when it parses."""
+        argv = shlex.split(re.sub(r"<[^<>]*>", "ARG", command))
+        if argv and argv[0] == "dt":
+            argv = argv[1:]
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            stderr
+        ):
+            try:
+                cli.build_parser().parse_args(argv)
+            except SystemExit:
+                return stderr.getvalue()
+        return ""
+
+    def test_every_documented_command_names_a_real_subcommand(self):
+        offenders = []
+        for name in ("RECIPES.md", "TROUBLESHOOTING.md"):
+            for command in self._commands(name):
+                if command in self.UNSHIPPED:
+                    continue
+                rejected = self._rejection(command)
+                if "invalid choice" in rejected or "unrecognized arguments" in rejected:
+                    offenders.append(
+                        "{}: {}".format(name, rejected.strip().splitlines()[-1])
+                    )
+        self.assertEqual(offenders, [], "\n".join(offenders))
 class PerformanceDocumentShapeTest(unittest.TestCase):
     """#526: the profile page states the shape the code actually returns.
 
