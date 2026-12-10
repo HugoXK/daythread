@@ -28,6 +28,7 @@ PAGES = (
     "/ui/facts",
     "/ui/connections",
     "/ui/trust",
+    "/ui/system",
 )
 
 # (foreground, background, minimum ratio) read back from :root, so a colour
@@ -186,7 +187,7 @@ class A11yTest(unittest.TestCase):
                 self.assertIn("aria-hidden=\"true\"", inner, href)
         # Every rail entry draws its own icon; nothing is fetched from a CDN.
         self.assertEqual(
-            len(re.findall(r'class="icon nav-icon"', body)), 11,
+            len(re.findall(r'class="icon nav-icon"', body)), 12,
             "expected one inline icon per navigation entry",
         )
         self.assertNotIn("<img", body)

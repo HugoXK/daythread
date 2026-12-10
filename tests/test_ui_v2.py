@@ -9,11 +9,11 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import ledger, memory, runtime, ui
+from daythread import ledger, memory, runtime, scheduler, ui, webhook
 from daythread.db import canonical, connect, init_db, set_setting
 from daythread.server import ApiServer
 
@@ -763,6 +763,102 @@ class RunsLedger(UiV2Test):
         self.conn.commit()
         self.assertEqual(self.get("/ui/runs")[0], 404)
         self.assertEqual(self.get("/ui/runs/{}".format(run["id"]))[0], 404)
+
+
+class SystemHealth(UiV2Test):
+    def test_empty_db_is_unknown_and_fails_closed(self):
+        status, _, body = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertIn('data-system-health="unknown"', body)
+        for marker in (
+            "data-scheduler-panel",
+            "data-webhook-panel",
+            "data-breaker-panel",
+            "data-connector-health-panel",
+        ):
+            self.assertIn(marker, body)
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get("/ui/system")[0], 404)
+
+    def test_a_scheduler_tick_turns_health_ok(self):
+        scheduler.tick(
+            self.conn,
+            self.home,
+            "morning",
+            now=datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc),
+        )
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-system-health="ok"', body)
+
+    def test_a_failed_connector_flips_health_to_attention(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO connectors"
+            "(id, version, status, scopes, connected_at, last_sync, token_ref, error) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "local.rss",
+                "1.0.0",
+                "connected",
+                "[]",
+                now,
+                now,
+                None,
+                "feed <script>alert(1)</script> failed",
+            ),
+        )
+        self.conn.commit()
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-system-health="attention"', body)
+        self.assertIn("1 connector last sync failed", body)
+        self.assertIn('data-connector-health="local.rss"', body)
+        self.assertNotIn("<script>alert(1)</script>", body)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
+
+    def test_expiring_subscription_is_counted(self):
+        expires = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        webhook.create_subscription(
+            self.conn, self.home, "ops", expires_at=expires
+        )
+        self.conn.commit()
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-webhook="ops"', body)
+        self.assertIn("1 webhook subscription needs renewal", body)
+        self.assertIn('data-system-health="attention"', body)
+
+    def test_a_paused_subscription_is_not_a_renewal(self):
+        expires = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        webhook.create_subscription(
+            self.conn, self.home, "paused-ops", expires_at=expires
+        )
+        webhook.set_subscription_status(self.conn, "paused-ops", "paused")
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-webhook="paused-ops"', body)
+        self.assertNotIn("needs renewal", body)
+        self.assertNotIn("expire within", body)
+        self.assertIn('data-system-health="ok"', body)
+
+    def test_scheduler_badge_does_not_look_like_an_error_payload(self):
+        # #124 reads every "error": "<word>" literal under daythread/ as an
+        # emitted error code. The scheduler badge maps status values to tones,
+        # so it must not build that mapping from a code-shaped literal.
+        source = Path(ui.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r'"error":\s*"[a-z0-9_]+"')
+
+    def test_an_open_breaker_is_listed(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT INTO circuit_breakers"
+            "(key, state, failures, opened_at, next_probe_at, updated_at) "
+            "VALUES(?,?,?,?,?,?)",
+            ("message.send", "open", 3, now, now, now),
+        )
+        self.conn.commit()
+        _, _, body = self.get("/ui/system")
+        self.assertIn('data-breaker="message.send"', body)
+        self.assertIn("3 failures", body)
+        self.assertIn('data-system-health="attention"', body)
 
 
 class FactWhy(UiV2Test):
