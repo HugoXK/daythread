@@ -1484,6 +1484,32 @@ write consent.
   A Microsoft `*.ReadWrite` grant satisfies its `*.Read` requirement, so an
   existing wider grant is not sent back through consent.
 
+### OAuth refresh rotation and failure paths
+
+`TokenStore.save()` is the version authority: a grant starts at `1`, every save
+advances it, and the connector row reads the returned number back, so the vault
+and the row cannot drift. A successful refresh exchanges the refresh token
+inside the connector lock and writes the new mapping only after the response
+parses; a failed or malformed exchange leaves the old token and version usable.
+
+A stored token whose version is older than the row's is a rolled-back or
+hand-edited vault entry, not a provider replay (a replay from outside never
+reaches this local comparison): the token is deleted, the connector is marked
+disconnected with the version gap in `error`, a `connector.token_reused` audit
+row records both versions, and `TokenReused` is raised without contacting the
+provider. `token_version` must be a positive integer; `0`, a negative number, a
+bool and a string are `ValidationError`s, and so is a token that needs a
+refresh but has no `refresh_token`.
+
+An `invalid_grant` or `unauthorized_client` token error is not retried: the
+token is deleted, the connector is marked disconnected with the provider code
+in `error`, a `connector.disconnected` row records actor `provider`, and
+`GrantRevoked` names `dt connector auth <id>`. `5xx`, `429`, a timeout and a
+connection error retry three times with bounded exponential backoff and jitter
+and leave the token and version untouched; the final `ProviderError` says
+`after N attempt(s)`. The connector lock waits at most ten seconds and then
+raises `ConnectorLockTimeout` instead of attempting a second exchange.
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by

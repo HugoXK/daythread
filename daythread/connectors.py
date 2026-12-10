@@ -3414,10 +3414,54 @@ def disconnect(
     return {"id": connector_id, "status": "disconnected"}
 
 
+def _connector_token_version(conn: sqlite3.Connection, connector_id: str) -> int:
+    row = conn.execute(
+        "SELECT token_version FROM connectors WHERE id = ?", (connector_id,)
+    ).fetchone()
+    if row is None or row["token_version"] is None:
+        return 1
+    return int(row["token_version"])
+
+
+def _set_connector_token_version(
+    conn: sqlite3.Connection, connector_id: str, version: int, refreshed_at: str
+) -> None:
+    conn.execute(
+        "UPDATE connectors SET token_version = ?, last_refresh_at = ? WHERE id = ?",
+        (version, refreshed_at, connector_id),
+    )
+    conn.commit()
+
+
+def _mark_token_reuse(
+    conn: sqlite3.Connection, connector_id: str, presented: int, stored: int
+) -> None:
+    """Disconnect after a rotated-out token is presented; never retry it."""
+    message = "refresh token version {} reused after version {}".format(
+        presented, stored
+    )
+    conn.execute(
+        "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+        "error = ? WHERE id = ?",
+        (message, connector_id),
+    )
+    conn.commit()
+    try:
+        obs.audit(
+            conn,
+            "connector.token_reused",
+            actor="agent",
+            target=connector_id,
+            detail={"presented_version": presented, "stored_version": stored},
+        )
+    except Exception:  # noqa: BLE001 - the disconnect already happened
+        logger.warning("could not audit token reuse for %s", connector_id)
+
+
 def _mark_grant_revoked(
     conn: sqlite3.Connection, connector_id: str, reason: str
 ) -> None:
-    """Record a provider-side revocation, keeping the code for the UI."""
+    """Disconnect after the provider retired the grant, keeping the code."""
     message = "provider revoked the grant ({})".format(reason)
     conn.execute(
         "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
@@ -3425,8 +3469,16 @@ def _mark_grant_revoked(
         (message, connector_id),
     )
     conn.commit()
-    obs.audit(conn, "connector.disconnected", actor="provider",
-              target=connector_id, detail={"reason": reason})
+    try:
+        obs.audit(
+            conn,
+            "connector.disconnected",
+            actor="provider",
+            target=connector_id,
+            detail={"reason": reason},
+        )
+    except Exception:  # noqa: BLE001 - the revoke already happened
+        logger.warning("could not audit grant revocation for %s", connector_id)
 
 
 def _get_token(
@@ -3443,6 +3495,7 @@ def _get_token(
     from .oauth import (
         GrantRevoked,
         ReauthorizeRequired,
+        TokenReused,
         TokenStore,
         action_scopes,
         connector_lock,
@@ -3452,6 +3505,7 @@ def _get_token(
         is_expired,
         missing_scopes,
         record_audit,
+        token_version,
     )
 
     target = connector_id or spec.id
@@ -3466,6 +3520,13 @@ def _get_token(
             raise ValidationError(
                 "connector {} is not authorized: dt connector auth {}".format(target, target)
             )
+        stored = _connector_token_version(conn, target)
+        presented = token_version(token, stored)
+        if presented < stored:
+            # A refresh token from an earlier rotation is being replayed.
+            store.delete(target)
+            _mark_token_reuse(conn, target, presented, stored)
+            raise TokenReused(target, presented, stored)
         granted = token.get("scope") or token.get("scopes")
         if granted:
             missing = missing_scopes(required, _granted_scopes(granted))
@@ -3474,14 +3535,29 @@ def _get_token(
                 # and send the user back through consent instead.
                 raise ReauthorizeRequired(target, missing)
         if is_expired(token):
+            if not token.get("refresh_token"):
+                raise ValidationError(
+                    "connector {} token has no refresh_token; re-authorize: "
+                    "dt connector auth {}".format(target, target)
+                )
             config = get_oauth_config(conn, spec.oauth_provider, required, home)
+            # The exchange runs inside the lock; the old mapping stays in the
+            # vault until the response has parsed. A retired grant is not
+            # retried: drop the token, explain why, and name the fix.
             try:
                 token = ensure_token(config, token, opener)
             except GrantRevoked as exc:
                 store.delete(target)
                 _mark_grant_revoked(conn, target, exc.reason)
-                raise GrantRevoked(exc.reason, target) from exc
+                raise GrantRevoked(exc.reason, target)
+            refreshed_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            token["last_refresh_at"] = refreshed_at
+            # save() owns the version; the row reads it back, so a grant and a
+            # refresh cannot leave the two ledgers at different numbers.
             token = store.save(target, token, kind="refresh")
+            _set_connector_token_version(
+                conn, target, token_version(token), refreshed_at
+            )
             record_audit(conn, "refresh", target, token)
         return token
 

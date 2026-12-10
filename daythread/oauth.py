@@ -507,15 +507,43 @@ class CallbackServer:
         return self.result or {}
 
 
+class ConnectorLockTimeout(DaythreadError):
+    """Another process held the connector lock past the deadline."""
+
+    def __init__(self, connector_id: str, seconds: float) -> None:
+        self.connector_id = connector_id
+        self.seconds = seconds
+        super(ConnectorLockTimeout, self).__init__(
+            "connector {} is busy: another process held its lock for more "
+            "than {:g}s; no second exchange was attempted".format(
+                connector_id, seconds
+            )
+        )
+
+
 @contextlib.contextmanager
-def connector_lock(home: Path, connector_id: str):
+def connector_lock(home: Path, connector_id: str, timeout: float = 10.0):
+    """Exclusive connector lock with a bounded wait.
+
+    A blocking ``flock`` waited forever when another process died mid-refresh.
+    The non-blocking loop gives the caller a named error instead of a second
+    exchange against a lock it does not hold.
+    """
     directory = Path(home) / "locks"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "oauth.{}.lock".format(connector_id.replace("/", "_"))
     handle = open(path, "a+")
     try:
         if fcntl is not None:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            deadline = time.monotonic() + max(0.0, timeout)
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise ConnectorLockTimeout(connector_id, timeout)
+                    time.sleep(0.05)
         yield
     finally:
         if fcntl is not None:
@@ -533,6 +561,37 @@ def _scope_ok(required: List[str], granted: List[str]) -> bool:
     return True
 
 
+class TokenReused(ValidationError):
+    """A rotated-out refresh token was presented; the grant is revoked."""
+
+    def __init__(self, connector_id: str, presented: int, stored: int) -> None:
+        self.connector_id = connector_id
+        self.presented_version = presented
+        self.stored_version = stored
+        super(TokenReused, self).__init__(
+            "connector {} presented refresh token version {} after version {} "
+            "was issued; the grant was revoked, re-authorize: "
+            "dt connector auth {}".format(
+                connector_id, presented, stored, connector_id
+            )
+        )
+
+
+def token_version(token: Dict[str, Any], default: int = 1) -> int:
+    """The stored ``token_version``, validated as a positive integer.
+
+    A token written before rotation existed has no field and reads as
+    ``default``. ``0``, a negative number, a bool and a string are refused so a
+    corrupted vault entry cannot look like a very old version and be reused.
+    """
+    value = token.get("token_version", default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationError(
+            "token_version must be a positive integer (got {!r})".format(value)
+        )
+    return value
+
+
 class TokenStore:
     def __init__(self, conn, home: Path) -> None:
         self.conn = conn
@@ -541,10 +600,21 @@ class TokenStore:
     def save(
         self, connector_id: str, token: Dict[str, Any], *, kind: str = "grant"
     ) -> Dict[str, Any]:
-        """Store a token, stamping its version and issue/refresh time."""
+        """Store a token, stamping its version and issue/refresh time.
+
+        The vault is the version authority: a grant starts at 1 and every save
+        that follows advances it. ``_get_token()`` writes the returned number to
+        the connector row, so the two ledgers cannot drift apart.
+        """
         previous = self._load_quiet(connector_id) or {}
+        current = previous.get("token_version", 0)
+        if isinstance(current, bool) or not isinstance(current, int) or current < 0:
+            raise ValidationError(
+                "stored token_version must be a non-negative integer "
+                "(got {!r})".format(current)
+            )
         stored = dict(token)
-        stored["token_version"] = int(previous.get("token_version", 0) or 0) + 1
+        stored["token_version"] = current + 1
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         if kind == "refresh":
             stored["issued_at"] = previous.get("issued_at") or now
@@ -669,7 +739,9 @@ def refresh_token(
 ) -> Dict[str, Any]:
     refresh = token.get("refresh_token")
     if not refresh:
-        raise DaythreadError("token has no refresh_token")
+        raise ValidationError(
+            "token has no refresh_token; re-authorize: dt connector auth"
+        )
     data = {
         "grant_type": "refresh_token",
         "refresh_token": refresh,
@@ -760,14 +832,15 @@ def authorize(
     token = TokenStore(conn, home).save(connector_id, token)
     conn.execute(
         """
-        INSERT OR REPLACE INTO connectors(id, version, status, scopes, connected_at, last_sync, token_ref, error)
-        VALUES(?, ?, 'connected', ?, ?, NULL, NULL, NULL)
+        INSERT OR REPLACE INTO connectors(id, version, status, scopes, connected_at, last_sync, token_ref, error, token_version)
+        VALUES(?, ?, 'connected', ?, ?, NULL, NULL, NULL, ?)
         """,
         (
             connector_id,
             spec.version,
             json.dumps(chosen),
             datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            token["token_version"],
         ),
     )
     conn.commit()
