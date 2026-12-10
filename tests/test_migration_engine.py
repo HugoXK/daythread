@@ -359,6 +359,118 @@ class MigrationLockTest(unittest.TestCase):
         )
 
 
+class BackfillResumeTest(unittest.TestCase):
+    """#119: a data backfill commits per unit and resumes from its marker."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.path = self.home / "db.sqlite"
+        self.conn = db.connect(self.path)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS backfill_rows(n INTEGER PRIMARY KEY)")
+        self.conn.commit()
+        # Derive the fixture's version from the registry: a literal collides with
+        # whatever migration main added last, and the duplicate makes every
+        # assertion below fail on the setup error instead of on the behaviour.
+        self.version = max(item.version for item in migrations.MIGRATIONS) + 1
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _migration(self, total=25, fail_at=None):
+        def apply(conn):
+            def unit(index):
+                if fail_at is not None and index == fail_at:
+                    raise RuntimeError("injected failure at {}".format(index))
+                conn.execute(
+                    "INSERT OR IGNORE INTO backfill_rows(n) VALUES(?)", (index,)
+                )
+            migrations.backfill(conn, self.version, "test backfill", total, unit)
+        return migrations.Migration(
+            self.version, "test backfill", apply, kind="backfill"
+        )
+
+    def _migrate(self, **kwargs):
+        registry = migrations.MIGRATIONS + (self._migration(**kwargs),)
+        with mock.patch.object(migrations, "MIGRATIONS", registry):
+            return migrations.migrate(self.conn, snapshot=False)
+
+    def _rows(self):
+        return self.conn.execute("SELECT COUNT(*) FROM backfill_rows").fetchone()[0]
+
+    def test_a_kill_resumes_from_the_marker_and_a_second_run_is_a_no_op(self):
+        with self.assertRaises(MigrationError) as caught:
+            self._migrate(fail_at=12)
+        message = str(caught.exception)
+        self.assertIn("v{}".format(self.version), message)
+        self.assertIn("test backfill", message)
+        self.assertIn("marker 12", message)
+        self.assertEqual(
+            migrations.current_version(self.conn), migrations.LATEST_VERSION
+        )
+        self.assertEqual(self._rows(), 12)
+        interrupted = migrations.status(self.conn)["interrupted"]
+        self.assertEqual(
+            [(item["version"], item["position"], item["total"]) for item in interrupted],
+            [(self.version, 12, 25)],
+        )
+        self.assertEqual(self._migrate(), self.version)
+        self.assertEqual(self._rows(), 25)
+        self.assertEqual(migrations.status(self.conn)["interrupted"], [])
+        self.assertEqual(self._migrate(), self.version)
+        self.assertEqual(self._rows(), 25)
+
+    def test_the_cli_resumes_an_interrupted_backfill_and_reruns_as_a_no_op(self):
+        with self.assertRaises(MigrationError):
+            self._migrate(fail_at=7)
+        registry = migrations.MIGRATIONS + (self._migration(),)
+        with mock.patch.object(migrations, "MIGRATIONS", registry):
+            code, _, err = run_cli(
+                ["--home", str(self.home), "--db", str(self.path), "db", "migrate"]
+            )
+            self.assertEqual(code, 0, err)
+            code, _, err = run_cli(
+                ["--home", str(self.home), "--db", str(self.path), "db", "migrate"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._rows(), 25)
+        self.assertEqual(migrations.current_version(self.conn), self.version)
+        self.assertEqual(migrations.status(self.conn)["interrupted"], [])
+
+    def test_registry_refuses_an_unknown_kind_and_a_destructive_backfill(self):
+        def noop(conn):
+            return None
+        # Free versions, not a literal: a version the registry already carries
+        # raises the duplicate-version error first, so the test would pass
+        # without ever reaching the kind and destructiveness rules.
+        unknown = self.version
+        destructive = self.version + 1
+        with self.assertRaises(MigrationError) as caught:
+            migrations._registry(migrations.MIGRATIONS + (
+                migrations.Migration(unknown, "x", noop, kind="nope"),
+            ))
+        self.assertIn("unknown kind", str(caught.exception))
+        with self.assertRaises(MigrationError) as caught:
+            migrations._registry(migrations.MIGRATIONS + (
+                migrations.Migration(
+                    destructive, "x", noop, kind="backfill", destructive=True
+                ),
+            ))
+        self.assertIn("cannot be destructive", str(caught.exception))
+
+    def test_status_renders_an_interrupted_marker(self):
+        with self.assertRaises(MigrationError):
+            self._migrate(fail_at=3)
+        code, out, _ = run_cli(
+            ["--home", str(self.home), "--db", str(self.path), "db", "status"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "interrupted: v{} (test backfill) at marker 3/25".format(self.version), out
+        )
+
+
 class MigrationCliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
