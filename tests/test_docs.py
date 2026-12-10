@@ -730,6 +730,31 @@ class DocumentedCommandParsesTest(unittest.TestCase):
                         "{}: {}".format(name, rejected.strip().splitlines()[-1])
                     )
         self.assertEqual(offenders, [], "\n".join(offenders))
+class PerformanceDocumentShapeTest(unittest.TestCase):
+    """#526: the profile page states the shape the code actually returns.
+
+    `dt profile run --repeat N --json` keeps the last run's samples in the
+    top-level `durations_ms` and only metrics in `runs`. The sentence is the
+    contract a reader (and the p95 discussion below it) relies on, so a reword
+    that flips it back to "one list per run" has to fail here rather than pass
+    silently.
+    """
+
+    def _profile_section(self):
+        text = (ROOT / "docs" / "PERFORMANCE.md").read_text(encoding="utf-8")
+        section = text.split("## Baselines and thresholds", 1)[1]
+        return " ".join(section.split("\n## ", 1)[0].split())
+
+    def test_the_page_puts_the_samples_on_the_last_run_only(self):
+        section = self._profile_section()
+        self.assertIn("`durations_ms`", section)
+        self.assertIn("the list from the last run", section)
+        self.assertIn("`runs` keeps metrics, not samples", section)
+
+    def test_the_page_does_not_claim_one_list_of_every_run(self):
+        section = self._profile_section()
+        self.assertNotIn("one list per run", section)
+        self.assertNotIn("every run's samples", section)
 
 
 if __name__ == "__main__":
