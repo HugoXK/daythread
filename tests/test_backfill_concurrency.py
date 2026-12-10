@@ -14,6 +14,12 @@ from unittest import mock
 
 from daythread import db, migrations
 
+# A version no real migration uses.  `db.init_db` applies every registry
+# migration, so a fake backfill numbered with an applied version looks finished
+# and runs no unit; and `MIGRATIONS + (migration,)` must stay uniquely
+# versioned.  Both broke when v43 landed (#524).
+VERSION = migrations.LATEST_VERSION + 1
+
 
 class ConcurrentBackfillTest(unittest.TestCase):
     def setUp(self):
@@ -39,7 +45,7 @@ class ConcurrentBackfillTest(unittest.TestCase):
                 other.execute(
                     "INSERT OR REPLACE INTO migration_backfills"
                     "(version, name, position, total, updated_at)"
-                    " VALUES(43, 'backfill rows', 2, 4, 'x')"
+                    f" VALUES({VERSION}, 'backfill rows', 2, 4, 'x')"
                 )
                 other.commit()
             real_begin(conn)
@@ -48,7 +54,7 @@ class ConcurrentBackfillTest(unittest.TestCase):
             ran.append(index)
 
         with mock.patch.object(migrations, "_begin_immediate", begin):
-            migrations.backfill(self.conn, 43, "backfill rows", 4, unit)
+            migrations.backfill(self.conn, VERSION, "backfill rows", 4, unit)
 
         self.assertEqual(ran, [2, 3])
 
@@ -69,15 +75,15 @@ class ConcurrentBackfillTest(unittest.TestCase):
                 other.execute(
                     "INSERT OR REPLACE INTO migration_backfills"
                     "(version, name, position, total, updated_at)"
-                    " VALUES(43, 'backfill rows', 4, 4, 'x')"
+                    f" VALUES({VERSION}, 'backfill rows', 4, 4, 'x')"
                 )
                 other.execute(
                     "INSERT OR REPLACE INTO schema_migrations"
                     "(version, name, checksum, applied_at, duration_ms, legacy)"
-                    " VALUES(43, 'backfill rows', 'x', 'x', 0, 0)"
+                    f" VALUES({VERSION}, 'backfill rows', 'x', 'x', 0, 0)"
                 )
                 other.execute(
-                    "DELETE FROM migration_backfills WHERE version = 43"
+                    f"DELETE FROM migration_backfills WHERE version = {VERSION}"
                 )
                 other.commit()
             real_begin(conn)
@@ -86,7 +92,7 @@ class ConcurrentBackfillTest(unittest.TestCase):
             ran.append(index)
 
         with mock.patch.object(migrations, "_begin_immediate", begin):
-            migrations.backfill(self.conn, 43, "backfill rows", 4, unit)
+            migrations.backfill(self.conn, VERSION, "backfill rows", 4, unit)
 
         self.assertEqual(ran, [])
 
@@ -101,10 +107,10 @@ class ConcurrentBackfillTest(unittest.TestCase):
             ran.append(index)
 
         def apply_backfill(conn):
-            migrations.backfill(conn, 43, "backfill rows", 4, unit)
+            migrations.backfill(conn, VERSION, "backfill rows", 4, unit)
 
         migration = migrations.Migration(
-            43, "backfill rows", apply_backfill, kind="backfill"
+            VERSION, "backfill rows", apply_backfill, kind="backfill"
         )
         registry = migrations.MIGRATIONS + (migration,)
 
@@ -116,10 +122,10 @@ class ConcurrentBackfillTest(unittest.TestCase):
                 other.execute(
                     "INSERT OR REPLACE INTO schema_migrations"
                     "(version, name, checksum, applied_at, duration_ms, legacy)"
-                    " VALUES(43, 'backfill rows', 'x', 'x', 0, 0)"
+                    f" VALUES({VERSION}, 'backfill rows', 'x', 'x', 0, 0)"
                 )
                 other.execute(
-                    "DELETE FROM migration_backfills WHERE version = 43"
+                    f"DELETE FROM migration_backfills WHERE version = {VERSION}"
                 )
                 other.commit()
             real_begin(conn)
@@ -130,7 +136,7 @@ class ConcurrentBackfillTest(unittest.TestCase):
 
         self.assertEqual(ran, [])
         rows = self.conn.execute(
-            "SELECT COUNT(*) FROM schema_migrations WHERE version = 43"
+            f"SELECT COUNT(*) FROM schema_migrations WHERE version = {VERSION}"
         ).fetchone()[0]
         self.assertEqual(rows, 1)
 
