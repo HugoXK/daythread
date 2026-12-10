@@ -255,6 +255,9 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(
             payload["row"]["last_error"], "adapter output could not be decoded"
         )
+        self.assertEqual(
+            payload["result"]["error"], "adapter output could not be decoded"
+        )
 
     def test_a_failing_echo_does_not_store_the_preview_body(self):
         # A failing --adapter command often prints the argv it could not
