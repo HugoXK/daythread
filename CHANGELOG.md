@@ -120,7 +120,9 @@
   in it runs in CI against a throwaway home (#457), and `docs/TROUBLESHOOTING.md`
   indexes failures by the `code:` line the CLI prints; a test asserts each
   cited code exists in `daythread.errors.CATALOG`, so the index cannot
-  drift from the taxonomy.
+  drift from the taxonomy. Each block runs with socket connects and name
+  lookups denied in the block's interpreter, so a recipe cannot start
+  depending on a reachable host.
 - `docs/man/dt.1` is generated from the argparse parser by
   `scripts/gen_man.py` (#123 S2); CI regenerates the page and fails on a diff,
   so the man page cannot drift from the CLI.
