@@ -1,0 +1,85 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "daythread"
+version = "0.25.0"
+description = "Local-first, auditable personal agent baseline."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Hugo Xu" }]
+keywords = ["personal-agent", "local-first", "memory", "audit", "cli"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+]
+dependencies = []
+
+[project.optional-dependencies]
+# The release job imports this in the process that holds the signing key, so
+# the pin is exact.  Bump it with requirements-release.txt and
+# scripts/crypto_pin.py in the same change; docs/RELEASE.md has the steps.
+crypto = ["cryptography==51.0.1"]
+dev = ["coverage==7.10.7", "mypy==1.19.1", "ruff==0.17.6"]
+sidecar = ["pyinstaller>=6"]
+# Nothing in the core imports this: V1 of the memory embeddings (#68) keeps its
+# vectors in plain SQLite columns and a default install stays dependency-free.
+# The extra only freezes the install surface now, so V3's cosine index can switch
+# on the native extension later without changing how daythread is installed.
+vector = ["sqlite-vec>=0.1.6"]
+
+[project.scripts]
+dt = "daythread.cli:main"
+
+[project.urls]
+Design = "docs/DESIGN.md"
+
+[tool.setuptools.packages.find]
+include = ["daythread*"]
+
+[tool.setuptools.package-data]
+# The manifest schema (#321) is data the validator reads through
+# importlib.resources, so it has to travel inside the wheel: without this line an
+# installed distribution refuses every manifest.
+daythread = ["py.typed", "schema/*.json"]
+
+[tool.mypy]
+python_version = "3.9"
+# Incremental gate: only the six core modules are reported. Imported modules are
+# still analysed (silent) so their stubs and signatures inform these checks.
+files = [
+    "daythread/memory.py",
+    "daythread/runtime.py",
+    "daythread/policy.py",
+    "daythread/ledger.py",
+    "daythread/server.py",
+    "daythread/models.py",
+]
+follow_imports = "silent"
+check_untyped_defs = true
+warn_unused_ignores = true
+show_error_codes = true
+show_column_numbers = false
+pretty = false
+
+# Per-module strictness: ledger already has no untyped definitions, so it can
+# enforce that today. The other modules start at the shared level above.
+[[tool.mypy.overrides]]
+module = "daythread.ledger"
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+

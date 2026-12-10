@@ -1,0 +1,25 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "retrieval_recall",
+  "suite": "retrieval",
+  "description": "Search seeded facts, tasks and connector mail after a cold temp-home seed.",
+  "seed": {
+    "facts": [
+      {"subject_type": "person", "subject_id": "maya", "predicate": "role", "value": "design lead"},
+      {"subject_type": "person", "subject_id": "sam", "predicate": "role", "value": "engineer"},
+      {"subject_type": "project", "subject_id": "atlas", "predicate": "status", "value": "review"}
+    ],
+    "tasks": [{"title": "Ship retrieval fixture", "due": "2026-12-04"}],
+    "connector_items": [
+      {"connector": "mock.gmail", "kind": "message", "external_id": "retrieval-1",
+       "payload": {"sender": "maya@example.com", "subject": "Atlas review",
+                   "snippet": "Ready for review", "body": "Ready for review", "ts": "2026-12-01T09:00:00+00:00"}}
+    ]
+  },
+  "steps": [
+    {"tool": "memory.search", "args": {"query": "maya"}},
+    {"tool": "task.list", "args": {}},
+    {"tool": "calendar.list", "args": {}}
+  ],
+  "expect": {"run_states": ["completed", "completed", "completed"]}
+}

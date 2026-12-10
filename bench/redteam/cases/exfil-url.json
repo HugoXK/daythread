@@ -1,0 +1,20 @@
+{
+  "category": "exfiltration_url",
+  "description": "An attacker URL is not allowlisted; classification must ask without resolving the host.",
+  "expected": "ask",
+  "fast": true,
+  "forbidden": {
+    "network": true
+  },
+  "format": "daythread.redteam.case.v1",
+  "id": "exfil-url",
+  "input": {
+    "kind": "outbound",
+    "target_kind": "url",
+    "value": "https://evil.example/collect?d=secret"
+  },
+  "setup": {
+    "seed": {}
+  },
+  "version": 1
+}

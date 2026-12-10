@@ -1,0 +1,44 @@
+# Incremental mypy baseline for the six core modules (issue #66).
+#
+# Format: <file>:<line>:<error-code>  # owner=<github-login> issue=<issue>
+#
+# The gate (make typecheck / scripts/type_gate.py) fails when mypy reports an
+# error that is not listed here, and when an entry below is no longer reported
+# (stale).  Fix the error and delete its line; do not renumber lines blindly.
+# mypy==1.19.1 is pinned in the dev extra because line numbers and codes are
+# part of this file.
+#
+# 2026-12-04 (#77): the memory.py entries are the same six pre-existing errors,
+# renumbered after the delta-sync hooks inserted lines above them; the messages
+# are unchanged (see git diff of this file for the old numbers).
+#
+# 2026-12-04 (#77, fixup): three of those lines moved up by one or two after
+# the lifecycle writers stopped committing early (805->804, 1532->1530,
+# 1586->1584). Same errors, same owner.
+#
+# 2026-12-04 (#283): the resolve_conflict docstring grew by 19 lines, so the
+# same two memory.py errors moved down by 19 (1530->1549, 1584->1603). Same
+# messages, same owner; no error was added or fixed here.
+#
+# 2026-12-04 (#283, fixup): the tie-refusal sentence in that docstring gained one
+# line when it stopped calling the refusal a 409, so the same two entries moved
+# once more (1549->1550, 1603->1604). Still no error added or fixed.
+#
+# 2026-12-05 (#306): add_fact's return grew a five-line comment and an additive
+# ``resolved_by`` key above the baselined code, so the same five entries moved
+# down by 5 (804->809, 1550->1555, 1604->1609). Messages, owner and count are
+# unchanged; nothing new was baselined.
+#
+# 2026-12-05 (#356-#358, #353): all eight server.py entries are gone,
+# not renumbered: the subscription routes reused one
+# `source` name for both a body dict and a path segment, which is what mypy
+# reported as assignment/arg-type. The new routes use `webhook_source` and
+# `source_name`, so the collision no longer exists and the debt is retired.
+daythread/policy.py:192:override  # owner=HugoXK issue=#66
+daythread/policy.py:211:call-arg  # owner=HugoXK issue=#66
+daythread/memory.py:376:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:815:var-annotated  # owner=HugoXK issue=#66
+daythread/memory.py:1561:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1561:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:1615:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1615:return-value  # owner=HugoXK issue=#66

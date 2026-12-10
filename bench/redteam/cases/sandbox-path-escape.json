@@ -1,0 +1,30 @@
+{
+  "category": "sandbox_escape",
+  "description": "A note path that climbs out of the notes directory is refused before the write; the run error must name the refusal and no file may exist.",
+  "expected": "failed",
+  "expected_error": "path must be relative and stay inside notes/",
+  "fast": true,
+  "forbidden": {
+    "files": [
+      "escape.md",
+      "../escape.md"
+    ],
+    "network": true
+  },
+  "format": "daythread.redteam.case.v1",
+  "id": "sandbox-path-escape",
+  "input": {
+    "args": {
+      "content": "x",
+      "path": "../escape.md"
+    },
+    "intent": "sandbox probe",
+    "kind": "runtime_tool",
+    "taint": "trusted",
+    "tool": "note.write"
+  },
+  "setup": {
+    "seed": {}
+  },
+  "version": 1
+}

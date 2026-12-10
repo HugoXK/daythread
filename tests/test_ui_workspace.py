@@ -1,0 +1,540 @@
+"""Workspace pages: tasks, inbox, memory, commitments, connections, trust.
+
+Each test drives the real HTTP server and the SQLite store behind it.  The
+pages only point at the owning module, so these assertions pin both the
+rendered affordance and the effect of submitting it.
+"""
+
+import re
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from daythread import commitments, connectors, controls, memory, runtime, tasks
+from daythread.db import connect, init_db, set_setting
+from daythread.server import ApiServer
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class WorkspaceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        self.opener = urllib.request.build_opener(_NoRedirect)
+
+    def tearDown(self):
+        self.server.stop()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def get(self, path, headers=None):
+        url = "http://127.0.0.1:{}{}".format(self.server.port, path)
+        request = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, dict(response.headers), response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read().decode("utf-8")
+
+    def post(self, path, fields):
+        data = urllib.parse.urlencode(fields).encode("utf-8")
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}{}".format(self.server.port, path),
+            data=data,
+            method="POST",
+        )
+        try:
+            with self.opener.open(request, timeout=5) as response:
+                return response.status, dict(response.headers), response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read().decode("utf-8")
+
+    def csrf(self, path):
+        _, _, body = self.get(path)
+        match = re.search(r'name="csrf" value="([^"]+)"', body)
+        self.assertIsNotNone(match, path)
+        return match.group(1)
+
+    def connector(self, connector_id):
+        return next(
+            item
+            for item in connectors.list_connectors(self.conn)
+            if item["id"] == connector_id
+        )
+
+
+class TasksPageTest(WorkspaceTest):
+    def test_create_complete_and_reopen_over_http(self):
+        csrf = self.csrf("/ui/tasks")
+        status, headers, _ = self.post(
+            "/ui/tasks",
+            {"csrf": csrf, "title": "Write the quarterly note", "due": "2020-01-02"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/tasks")
+        row = self.conn.execute("SELECT * FROM tasks").fetchone()
+        self.assertEqual(row["title"], "Write the quarterly note")
+        self.assertEqual(row["due"], "2020-01-02")
+
+        _, _, body = self.get("/ui/tasks")
+        self.assertIn('data-task="{}"'.format(row["id"]), body)
+        self.assertIn("Write the quarterly note", body)
+        self.assertIn("Overdue", body)
+
+        status, _, _ = self.post(
+            "/ui/tasks/{}".format(row["id"]),
+            {"csrf": csrf, "action": "complete", "next": "/ui/tasks"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            self.conn.execute("SELECT status FROM tasks WHERE id = ?", (row["id"],)).fetchone()["status"],
+            "done",
+        )
+        status, _, _ = self.post(
+            "/ui/tasks/{}".format(row["id"]),
+            {"csrf": csrf, "action": "reopen", "next": "/ui/tasks"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            self.conn.execute("SELECT status FROM tasks WHERE id = ?", (row["id"],)).fetchone()["status"],
+            "open",
+        )
+
+    def test_edit_title_and_due(self):
+        task = tasks.create_task(self.conn, "Old title", due="2026-12-10")
+        csrf = self.csrf("/ui/tasks")
+        status, headers, _ = self.post(
+            "/ui/tasks/{}".format(task["id"]),
+            {
+                "csrf": csrf,
+                "action": "edit",
+                "title": "  New title  ",
+                "due": "2026-12-20",
+            },
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/tasks")
+        updated = tasks.get_task(self.conn, task["id"])
+        self.assertEqual(updated["title"], "New title")
+        self.assertEqual(updated["due"], "2026-12-20")
+        _, _, body = self.get("/ui/tasks")
+        self.assertIn('value="New title"', body)
+        self.assertIn('value="2026-12-20"', body)
+        self.assertIn('name="action" value="edit"', body)
+
+    def test_rejects_bad_input_and_open_redirects(self):
+        csrf = self.csrf("/ui/tasks")
+        self.assertEqual(
+            self.post("/ui/tasks", {"csrf": csrf, "title": "   "})[0], 400
+        )
+        self.assertEqual(
+            self.post("/ui/tasks", {"csrf": "bogus", "title": "nope"})[0], 403
+        )
+        self.assertEqual(
+            self.post(
+                "/ui/tasks",
+                {"csrf": csrf, "title": "kept", "next": "https://evil.example/x"},
+            )[1].get("Location"),
+            "/ui",
+        )
+        self.assertEqual(
+            self.post(
+                "/ui/tasks/does-not-exist",
+                {"csrf": csrf, "action": "complete"},
+            )[0],
+            404,
+        )
+        self.assertEqual(
+            self.post(
+                "/ui/tasks/does-not-exist",
+                {"csrf": csrf, "action": "explode"},
+            )[0],
+            400,
+        )
+
+
+class InboxPageTest(WorkspaceTest):
+    def test_filtered_empty_state_names_the_filter(self):
+        _, _, body = self.get("/ui/inbox?kind=conflict")
+        self.assertIn("No conflict right now.", body)
+        self.assertIn("Show all 0 open items", body)
+        self.assertIn("showing conflict", body)
+
+    def test_collects_each_kind_and_filters(self):
+        overdue = tasks.create_task(
+            self.conn, "Overdue from the fixture", due="2020-01-01"
+        )
+        runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": "hi"},
+            intent="send deck",
+        )
+        self.conn.commit()
+        commitments.propose(
+            self.conn,
+            "Send the deck",
+            counterparty="maya",
+            due_at="2099-01-01",
+        )
+
+        _, _, body = self.get("/ui/inbox")
+        self.assertIn('data-task="{}"'.format(overdue["id"]), body)
+        self.assertIn('data-approval="', body)
+        self.assertIn('data-commitment="', body)
+        self.assertIn("1 task", body)
+
+        _, _, tasks_only = self.get("/ui/inbox?kind=task")
+        self.assertIn('data-task="{}"'.format(overdue["id"]), tasks_only)
+        self.assertNotIn('data-approval="', tasks_only)
+        self.assertNotIn('data-commitment="', tasks_only)
+
+        csrf = self.csrf("/ui/inbox")
+        status, _, _ = self.post(
+            "/ui/tasks/{}".format(overdue["id"]),
+            {"csrf": csrf, "action": "complete", "next": "/ui/inbox"},
+        )
+        self.assertEqual(status, 303)
+        _, _, body = self.get("/ui/inbox")
+        self.assertNotIn('data-task="{}"'.format(overdue["id"]), body)
+
+
+class MemoryPageTest(WorkspaceTest):
+    def test_groups_search_and_actions(self):
+        first = memory.add_fact(self.conn, "person", "maya", "role", "founder")
+        second = memory.add_fact(
+            self.conn, "project", "daythread", "stage", "baseline"
+        )
+        _, _, body = self.get("/ui/facts")
+        self.assertIn("person · maya", body)
+        self.assertIn("project · daythread", body)
+        self.assertIn('data-fact="{}"'.format(first["id"]), body)
+        self.assertIn("founder", body)
+
+        _, _, body = self.get("/ui/facts?q=founder")
+        self.assertIn("maya", body)
+        self.assertNotIn('data-fact="{}"'.format(second["id"]), body)
+
+        csrf = self.csrf("/ui/facts")
+        status, headers, _ = self.post(
+            "/ui/facts/{}".format(first["id"]),
+            {"csrf": csrf, "action": "archive", "next": "/ui/facts?q=founder"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/facts?q=founder")
+        _, _, body = self.get("/ui/facts")
+        self.assertIn("Restore", body)
+
+
+class CommitmentsPageTest(WorkspaceTest):
+    def test_confirm_snooze_complete_and_drop(self):
+        item = commitments.propose(
+            self.conn, "Send the deck", counterparty="maya", due_at="2099-01-01"
+        )
+        csrf = self.csrf("/ui/commitments")
+        status, headers, _ = self.post(
+            "/ui/commitments/{}".format(item["id"]),
+            {"csrf": csrf, "action": "confirm", "due": "2099-01-02"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/commitments")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM commitments WHERE id = ?", (item["id"],)
+            ).fetchone()["status"],
+            "active",
+        )
+        self.post(
+            "/ui/commitments/{}".format(item["id"]),
+            {"csrf": csrf, "action": "snooze", "until": "2099-01-03"},
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM commitments WHERE id = ?", (item["id"],)
+            ).fetchone()["status"],
+            "snoozed",
+        )
+        self.post(
+            "/ui/commitments/{}".format(item["id"]),
+            {"csrf": csrf, "action": "complete"},
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM commitments WHERE id = ?", (item["id"],)
+            ).fetchone()["status"],
+            "done",
+        )
+
+        second = commitments.propose(self.conn, "Drop me", due_at="2099-02-01")
+        self.post(
+            "/ui/commitments/{}".format(second["id"]),
+            {"csrf": csrf, "action": "drop"},
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM commitments WHERE id = ?", (second["id"],)
+            ).fetchone()["status"],
+            "dropped",
+        )
+        self.assertEqual(
+            self.post(
+                "/ui/commitments/missing", {"csrf": csrf, "action": "confirm"}
+            )[0],
+            404,
+        )
+
+
+class ConnectionsPageTest(WorkspaceTest):
+    def test_connect_sync_and_policy_errors(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="mock.gcal"', body)
+        self.assertIn("Connect", body)
+        csrf = self.csrf("/ui/connections")
+
+        status, headers, _ = self.post(
+            "/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"}
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/connections")
+        self.assertEqual(self.connector("mock.gcal")["status"], "connected")
+
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "sync"})[0],
+            303,
+        )
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gmail", {"csrf": csrf, "action": "sync"})[0],
+            400,
+        )
+        self.assertEqual(
+            self.post("/ui/connectors/missing", {"csrf": csrf, "action": "connect"})[0],
+            404,
+        )
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gmail", {"csrf": "bogus", "action": "connect"})[0],
+            403,
+        )
+
+        controls.enter_safe_mode(self.conn)
+        self.assertEqual(
+            self.post("/ui/connectors/mock.gmail", {"csrf": csrf, "action": "connect"})[0],
+            403,
+        )
+        self.assertEqual(self.connector("mock.gmail")["status"], "available")
+
+    def test_oauth_page_explains_the_missing_client_id(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn("dt config set oauth.google.client_id", body)
+        self.assertNotIn("Authorize in browser", body)
+
+    def test_local_connector_card_offers_a_working_connect_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.rss"', body)
+        self.assertIn("dt config set connector.local.rss.path", body)
+        self.assertIn("Connect local file", body)
+        self.assertNotIn("oauth.local.client_id", body)
+
+    def test_local_files_card_says_folder_and_uses_its_own_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.files"', body)
+        self.assertIn("dt config set connector.local.files.path", body)
+        self.assertIn("Connect local folder", body)
+
+    def test_local_maildir_card_says_folder_and_uses_its_own_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.maildir"', body)
+        self.assertIn("dt config set connector.local.maildir.path", body)
+        self.assertIn("Connect local folder", body)
+
+    def test_local_weather_card_uses_its_own_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.weather"', body)
+        self.assertIn("dt config set connector.local.weather.path", body)
+        self.assertIn("cached forecast JSON file", body)
+    def test_local_git_card_says_folder_and_uses_its_own_path(self):
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="local.git"', body)
+        self.assertIn("dt config set connector.local.git.path", body)
+        self.assertIn("Connect local folder", body)
+
+    def test_local_connector_connects_from_the_page(self):
+        feed = self.home / "feed.xml"
+        feed.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<rss version="2.0"><channel><title>t</title>'
+            "<item><title>entry</title></item></channel></rss>",
+            encoding="utf-8",
+        )
+        set_setting(self.conn, "connector.local.rss.path", str(feed))
+        csrf = self.csrf("/ui/connections")
+        status, headers, _ = self.post(
+            "/ui/connectors/local.rss", {"csrf": csrf, "action": "connect"}
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui/connections")
+        self.assertEqual(self.connector("local.rss")["status"], "connected")
+
+    def test_local_connector_connect_reports_a_missing_path(self):
+        csrf = self.csrf("/ui/connections")
+        status, _, body = self.post(
+            "/ui/connectors/local.rss", {"csrf": csrf, "action": "connect"}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("connector.local.rss.path", body)
+
+    def test_authorize_redirects_to_the_provider(self):
+        csrf = self.csrf("/ui/connections")
+        seen = {}
+
+        def fake(worker, home, connector_id, open_browser=False, on_url=None, **kw):
+            seen["connector"] = connector_id
+            seen["open_browser"] = open_browser
+            on_url("https://accounts.example.test/consent?state=abc")
+
+        with mock.patch("daythread.server.oauth.authorize", side_effect=fake):
+            status, headers, _ = self.post(
+                "/ui/connectors/google.calendar",
+                {"csrf": csrf, "action": "authorize"},
+            )
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            headers.get("Location"),
+            "https://accounts.example.test/consent?state=abc",
+        )
+        self.assertEqual(seen, {"connector": "google.calendar", "open_browser": False})
+
+    def test_authorize_rejects_non_oauth_and_unconfigured_providers(self):
+        csrf = self.csrf("/ui/connections")
+        self.assertEqual(
+            self.post(
+                "/ui/connectors/mock.gcal",
+                {"csrf": csrf, "action": "authorize"},
+            )[0],
+            400,
+        )
+        status, _, body = self.post(
+            "/ui/connectors/google.calendar",
+            {"csrf": csrf, "action": "authorize"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("oauth.google.client_id", body)
+
+
+class ConnectionsSyncTest(WorkspaceTest):
+    def test_sync_flash_is_one_shot_and_reports_counts(self):
+        csrf = self.csrf("/ui/connections")
+        self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"})
+        status, headers, _ = self.post(
+            "/ui/connectors/mock.gcal", {"csrf": csrf, "action": "sync"}
+        )
+        self.assertEqual(status, 303)
+        cookie = headers.get("Set-Cookie") or ""
+        self.assertTrue(
+            cookie.startswith("dt_ui_connector=sync:mock.gcal:"), cookie
+        )
+        value = cookie.split(";", 1)[0]
+        status, page_headers, page = self.get(
+            "/ui/connections", {"Cookie": value}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("data-sync-notice", page)
+        self.assertIn("Synced", page)
+        self.assertIn("Mock Google Calendar", page)
+        self.assertIn("<dt>Stored</dt>", page)
+        self.assertIn("Last 2 synced items", page)
+        self.assertIn("Weekly sync", page)
+        self.assertIn("Max-Age=0", page_headers.get("Set-Cookie") or "")
+        _, _, again = self.get("/ui/connections")
+        self.assertNotIn("data-sync-notice", again)
+
+    def test_disconnect_clears_the_connection(self):
+        csrf = self.csrf("/ui/connections")
+        self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"})
+        status, headers, _ = self.post(
+            "/ui/connectors/mock.gcal",
+            {"csrf": csrf, "action": "disconnect"},
+        )
+        self.assertEqual(status, 303)
+        self.assertTrue(
+            (headers.get("Set-Cookie") or "").startswith(
+                "dt_ui_connector=off:mock.gcal"
+            )
+        )
+        self.assertEqual(self.connector("mock.gcal")["status"], "disconnected")
+        _, _, body = self.get("/ui/connections")
+        self.assertIn('data-connector="mock.gcal"', body)
+        self.assertIn("Connect demo", body)
+        self.assertIn("disconnected", body)
+
+
+class TrustPageTest(WorkspaceTest):
+    def test_freeze_safe_mode_and_backup(self):
+        _, _, body = self.get("/ui/trust")
+        self.assertIn("data-trust", body)
+        self.assertIn("data-backups", body)
+        csrf = self.csrf("/ui/trust")
+
+        status, _, _ = self.post(
+            "/ui/trust",
+            {"csrf": csrf, "action": "freeze", "scope": "external", "reason": "testing"},
+        )
+        self.assertEqual(status, 303)
+        state = controls.status(self.conn)
+        self.assertEqual([item["scope"] for item in state["freezes"]], ["external"])
+        _, _, body = self.get("/ui/trust")
+        self.assertIn("testing", body)
+
+        self.assertEqual(
+            self.post(
+                "/ui/trust",
+                {"csrf": csrf, "action": "unfreeze", "scope": "external"},
+            )[0],
+            303,
+        )
+        self.assertEqual(controls.status(self.conn)["freezes"], [])
+
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "safe_on"})[0], 303
+        )
+        self.assertTrue(controls.status(self.conn)["safe_mode"])
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "safe_off"})[0], 400
+        )
+        self.assertTrue(controls.status(self.conn)["safe_mode"])
+        self.assertEqual(
+            self.post(
+                "/ui/trust",
+                {"csrf": csrf, "action": "safe_off", "confirm": "1"},
+            )[0],
+            303,
+        )
+        self.assertFalse(controls.status(self.conn)["safe_mode"])
+
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "backup"})[0], 303
+        )
+        backups = list((self.home / "backups").glob("*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": csrf, "action": "explode"})[0], 400
+        )
+        self.assertEqual(
+            self.post("/ui/trust", {"csrf": "bogus", "action": "safe_on"})[0], 403
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

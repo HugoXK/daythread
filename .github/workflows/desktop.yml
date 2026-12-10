@@ -1,0 +1,76 @@
+name: desktop
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "desktop-tauri/**"
+      - "scripts/build_sidecar.py"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libfuse2
+      - name: Install
+        run: python -m pip install -e ".[crypto,sidecar]"
+      - name: Build sidecar
+        run: python scripts/build_sidecar.py
+      - name: Rust unit tests
+        run: cargo test --quiet --manifest-path desktop-tauri/src-tauri/Cargo.toml
+      - name: Bundle
+        run: cd desktop-tauri && npx --yes @tauri-apps/cli@2.13.0 build
+      - name: Sidecar smoke
+        run: |
+          binary=$(ls desktop-tauri/src-tauri/binaries/dt-*)
+          "$binary" --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: daythread-linux
+          path: desktop-tauri/src-tauri/target/release/bundle/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[crypto,sidecar]"
+      - name: Build sidecar
+        run: python scripts/build_sidecar.py
+      - name: Bundle
+        run: cd desktop-tauri; npx --yes @tauri-apps/cli@2.13.0 build
+      - name: Sidecar smoke
+        run: |
+          $binary = Get-ChildItem desktop-tauri/src-tauri/binaries/dt-*
+          & $binary[0].FullName --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: daythread-windows
+          path: desktop-tauri/src-tauri/target/release/bundle/
+          if-no-files-found: error
+
+  desktop-ok:
+    name: desktop-ok
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - run: echo "desktop bundles built"

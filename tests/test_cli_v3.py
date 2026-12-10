@@ -1,0 +1,572 @@
+import io
+import json
+import os
+import shlex
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from daythread import crypto, errors, relay
+from daythread.cli import main
+
+FIXTURE = Path(__file__).parent / "fixtures" / "mcp_echo_server.py"
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class CliV3Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_cli_converts_unrelated_runtime_errors_at_the_boundary(self):
+        # #124: an unknown exception must become an internal_error with a trace
+        # id and no traceback, not escape the CLI and not be silently swallowed.
+        with mock.patch(
+            "daythread.cli.brief.morning_brief", side_effect=RuntimeError("boom")
+        ):
+            code, out, err = run_cli(["--home", self.home, "brief"])
+        self.assertEqual(code, 8)
+        self.assertIn("internal_error", err)
+        self.assertIn("trace:", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("boom", err)
+        with mock.patch(
+            "daythread.cli.brief.morning_brief", side_effect=RuntimeError("boom")
+        ):
+            code, out, err = run_cli(["--home", self.home, "--debug", "brief"])
+        self.assertEqual(code, 8)
+        self.assertIn("Traceback", err)
+
+    def test_cli_reports_token_permission_error_cleanly(self):
+        from daythread.server import TokenPermissionError
+
+        with mock.patch(
+            "daythread.cli.ApiServer",
+            side_effect=TokenPermissionError("refusing to start: token is unsafe"),
+        ):
+            code, out, err = run_cli(["--home", self.home, "serve", "--port", "0"])
+        self.assertEqual(code, 8)
+        self.assertIn("error: refusing to start", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_reports_lease_lost_cleanly(self):
+        from daythread.errors import LeaseLostError
+
+        with mock.patch(
+            "daythread.runtime._heartbeat",
+            side_effect=LeaseLostError("run lease lost for demo"),
+        ):
+            code, out, err = run_cli(
+                [
+                    "--home",
+                    self.home,
+                    "act",
+                    "note.write",
+                    "--arg",
+                    "path=a.md",
+                    "--arg",
+                    "content=A",
+                ]
+            )
+        self.assertEqual(code, 4)
+        self.assertIn("error: run lease lost for demo", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_reports_unopenable_database_cleanly(self):
+        # #205 AC1/AC2: the connect call is inside the handler, so a path that
+        # cannot be opened is one `error:` line, not a Python traceback.
+        blocked = Path(self.home) / "blocked.db"
+        blocked.mkdir()
+        code, out, err = run_cli(
+            ["--home", self.home, "--db", str(blocked), "db", "status"]
+        )
+        self.assertEqual(code, 8, err)
+        self.assertTrue(err.startswith("error: cannot open "), err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_reports_uncertain_external_outcome_cleanly(self):
+        from daythread import runtime
+        from daythread.db import connect, init_db
+        from daythread.tools import TOOLS, ToolSpec
+
+        def failing(ctx, args):
+            raise TimeoutError("simulated external timeout")
+
+        TOOLS["test.cli_uncertain"] = ToolSpec(
+            "test.cli_uncertain", "external", "fails", failing, "test", idempotent=False
+        )
+        try:
+            conn = connect(Path(self.home) / "daythread.db")
+            try:
+                init_db(conn)
+                run = runtime.propose_plan(
+                    conn,
+                    Path(self.home),
+                    [{"id": "s1", "tool": "test.cli_uncertain", "args": {}}],
+                    force_approval=True,
+                )
+                self.assertEqual(run["state"], "pending_approval")
+                run = runtime.approve(conn, Path(self.home), run["id"])
+                self.assertEqual(run["state"], "failed")
+                conn.execute(
+                    "UPDATE runs SET state = 'approved' WHERE id = ?", (run["id"],)
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            code, out, err = run_cli(["--home", self.home, "resume", run["id"]])
+        finally:
+            TOOLS.pop("test.cli_uncertain", None)
+        self.assertEqual(code, 4)
+        self.assertIn("uncertain external outcome", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_ask_and_model(self):
+        code, out, _ = run_cli(["--home", self.home, "ask", "hello"])
+        self.assertEqual(code, 0)
+        self.assertIn("echo: hello", out)
+        code, out, _ = run_cli(["--home", self.home, "model", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("local.echo", out)
+        code, out, _ = run_cli(["--home", self.home, "model", "usage"])
+        self.assertEqual(code, 0)
+        self.assertIn("local.echo", out)
+
+    def test_ask_stream_cli(self):
+        code, out, _ = run_cli(["--home", self.home, "ask", "--stream", "hello"])
+        self.assertEqual(code, 0)
+        self.assertIn("echo:", out)
+
+    def test_mcp_cli(self):
+        command = "{} {}".format(shlex.quote(sys.executable), shlex.quote(str(FIXTURE)))
+        code, out, _ = run_cli(
+            ["--home", self.home, "mcp", "add", "echo", "--command", command]
+        )
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", self.home, "mcp", "tools", "echo"])
+        self.assertEqual(code, 0)
+        self.assertIn("echo", out)
+        code, out, _ = run_cli(
+            ["--home", self.home, "--json", "mcp", "call", "echo", "echo", "--arg", "text=hi"]
+        )
+        self.assertEqual(code, 0)
+        run = json.loads(out)
+        self.assertEqual(run["state"], "pending_approval")
+        code, out, _ = run_cli(["--home", self.home, "approve", run["id"]])
+        self.assertEqual(code, 0)
+        self.assertIn("completed", out)
+
+    def test_tick_and_notifications(self):
+        code, out, _ = run_cli(["--home", self.home, "tick", "--job", "morning"])
+        self.assertEqual(code, 0)
+        self.assertIn("morning", out)
+        code, out, _ = run_cli(["--home", self.home, "notifications"])
+        self.assertEqual(code, 0)
+        self.assertIn("morning", out)
+
+    def test_backup_and_restore(self):
+        run_cli(
+            [
+                "--home",
+                self.home,
+                "fact",
+                "add",
+                "--type",
+                "person",
+                "--subject",
+                "maya",
+                "--predicate",
+                "role",
+                "--value",
+                "co-founder",
+            ]
+        )
+        code, out, _ = run_cli(["--home", self.home, "backup"])
+        self.assertEqual(code, 0)
+        path = out.strip().split("backup written to ")[-1]
+        self.assertTrue(Path(path).exists())
+        code, out, _ = run_cli(["--home", self.home, "restore", path, "--verify"])
+        self.assertEqual(code, 0)
+        self.assertIn("backup OK", out)
+
+        new_home = Path(self.home) / "new"
+        code, out, _ = run_cli(["--home", str(new_home), "restore", path, "--trust"])
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", str(new_home), "fact", "list"])
+        self.assertIn("maya", out)
+
+    def test_serve_print_and_rotate_token(self):
+        code, first, _ = run_cli(["--home", self.home, "serve", "--print-token"])
+        self.assertEqual(code, 0)
+        code, second, _ = run_cli(
+            ["--home", self.home, "serve", "--print-token", "--rotate-token"]
+        )
+        self.assertEqual(code, 0)
+        self.assertNotEqual(first.strip(), second.strip())
+
+    def test_serve_fail_closed_chmod_error_has_no_traceback(self):
+        home = Path(self.home) / "home with space"
+        real_chmod = os.chmod
+        target = home.resolve()
+
+        def fake_chmod(path, mode):
+            # Compare resolved paths: on macOS the temp dir is a symlink, so the
+            # server's resolved home would otherwise not match the raw one.
+            if Path(path).resolve() == target:
+                raise PermissionError("operation not permitted")
+            return real_chmod(path, mode)
+
+        with mock.patch("daythread.server.os.chmod", side_effect=fake_chmod):
+            code, out, err = run_cli(["--home", str(home), "serve", "--print-token"])
+        self.assertEqual(code, errors.EXIT_CODES["internal"])
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", err)
+        command = "chmod 700 {}".format(shlex.quote(str(target)))
+        self.assertIn(command, err)
+        self.assertEqual(shlex.split(command), ["chmod", "700", str(target)])
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_secret_and_sync(self):
+        code, out, _ = run_cli(
+            ["--home", self.home, "secret", "set", "token", "--value", "abc"]
+        )
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", self.home, "secret", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("token", out)
+
+        code, out, _ = run_cli(
+            ["--home", self.home, "sync", "export", "--passphrase", "pw"]
+        )
+        self.assertEqual(code, 0)
+        path = out.strip().split("sync bundle written to ")[-1]
+        self.assertTrue(Path(path).exists())
+        code, out, _ = run_cli(
+            ["--home", self.home, "sync", "verify", path, "--passphrase", "pw"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("sync OK", out)
+
+        new_home = Path(self.home) / "synced"
+        code, out, _ = run_cli(
+            ["--home", str(new_home), "sync", "import", path, "--passphrase", "pw"]
+        )
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", str(new_home), "secret", "list"])
+        self.assertIn("no secrets", out)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_sync_push_pull_cli(self):
+        server = relay.RelayServer(Path(self.home) / "relay", token="t", port=0).start()
+        try:
+            for home in (self.home, str(Path(self.home) / "other")):
+                run_cli(["--home", home, "config", "set", "net.allow_private", "1"])
+                run_cli(["--home", home, "config", "set", "net.allow_http", "1"])
+            run_cli(
+                [
+                    "--home",
+                    self.home,
+                    "fact",
+                    "add",
+                    "--type",
+                    "person",
+                    "--subject",
+                    "maya",
+                    "--predicate",
+                    "role",
+                    "--value",
+                    "co-founder",
+                ]
+            )
+            code, out, _ = run_cli(
+                [
+                    "--home",
+                    self.home,
+                    "sync",
+                    "push",
+                    "--relay",
+                    server.url,
+                    "--token",
+                    "t",
+                    "--passphrase",
+                    "pw",
+                    "--device",
+                    "dev-a",
+                ]
+            )
+            self.assertEqual(code, 0)
+            other = Path(self.home) / "other"
+            code, out, _ = run_cli(
+                [
+                    "--home",
+                    str(other),
+                    "sync",
+                    "pull",
+                    "--relay",
+                    server.url,
+                    "--token",
+                    "t",
+                    "--passphrase",
+                    "pw",
+                    "--device",
+                    "dev-a",
+                ]
+            )
+            self.assertEqual(code, 0)
+            code, out, _ = run_cli(["--home", str(other), "fact", "list"])
+            self.assertIn("maya", out)
+        finally:
+            server.stop()
+
+    def test_connector_auth_wiring(self):
+        with mock.patch(
+            "daythread.cli.oauth.authorize", return_value={"access_token": "x"}
+        ) as authorize:
+            code, out, _ = run_cli(
+                ["--home", self.home, "connector", "auth", "google.calendar", "--no-browser"]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("authorized google.calendar", out)
+        self.assertEqual(authorize.call_args.args[2], "google.calendar")
+        self.assertFalse(authorize.call_args.kwargs["open_browser"])
+
+    def test_untrusted_act_requires_approval(self):
+        code, out, _ = run_cli(
+            [
+                "--home",
+                self.home,
+                "--json",
+                "act",
+                "note.write",
+                "--arg",
+                "path=a.md",
+                "--arg",
+                "content=A",
+                "--taint",
+                "untrusted",
+            ]
+        )
+        self.assertEqual(code, 0)
+        run = json.loads(out)
+        self.assertEqual(run["state"], "pending_approval")
+
+    def test_connector_call_proposes(self):
+        run_cli(["--home", self.home, "connector", "connect", "mock.gcal"])
+        code, out, _ = run_cli(
+            [
+                "--home",
+                self.home,
+                "--json",
+                "connector",
+                "call",
+                "mock.gcal",
+                "create_event",
+                "--arg",
+                "title=Review",
+                "--arg",
+                "start=2026-11-26T10:00:00Z",
+            ]
+        )
+        self.assertEqual(code, 0)
+        run = json.loads(out)
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertEqual(run["tool"], "connector.call")
+
+        code, _, err = run_cli(
+            ["--home", self.home, "connector", "call", "google.calendar", "create_event"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("not connected", err)
+
+    def test_relay_device_and_maintenance_cli(self):
+        code, out, _ = run_cli(
+            ["--home", self.home, "relay", "devices", "add", "laptop"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("laptop", out)
+        code, out, _ = run_cli(["--home", self.home, "relay", "devices", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("laptop", out)
+        code, out, _ = run_cli(
+            ["--home", self.home, "relay", "devices", "remove", "laptop"]
+        )
+        self.assertEqual(code, 0)
+
+        code, out, _ = run_cli(["--home", self.home, "maintenance", "stats"])
+        self.assertEqual(code, 0)
+        self.assertIn("counts", out)
+        code, out, _ = run_cli(
+            ["--home", self.home, "maintenance", "prune", "--older-than", "0"]
+        )
+        self.assertEqual(code, 0)
+
+    def test_daemon_single_tick(self):
+        code, out, _ = run_cli(["--home", self.home, "daemon", "--max-ticks", "1"])
+        self.assertEqual(code, 0)
+        self.assertIn("daemon stopped", out)
+
+
+class PolicyLintTest(unittest.TestCase):
+    """`dt policy lint` — the document face of slice b of #50."""
+
+    VALID = {
+        "version": 1,
+        "rules": [
+            {
+                "id": "allow-mail",
+                "decision": "allow",
+                "match": {"tool": "mail.send", "url_host": "api.example.com"},
+                "priority": 10,
+                "reason": "mail to the approved host",
+            },
+            {
+                "id": "ask-writes",
+                "decision": "ask",
+                "match": {"risk": "write", "repo": "HugoXK/*"},
+            },
+        ],
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, document):
+        path = Path(self.home) / "policy.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return str(path)
+
+    def _lint(self, document):
+        return run_cli(
+            ["--json", "--home", self.home, "policy", "lint", self._write(document)]
+        )
+
+    def test_lint_accepts_a_versioned_document_and_reports_structured_output(self):
+        code, out, err = self._lint(self.VALID)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"ok": True, "rule_count": 2, "version": 1})
+
+    def test_lint_rejects_an_unknown_dimension_naming_the_field(self):
+        document = json.loads(json.dumps(self.VALID))
+        document["rules"][1]["match"]["nope"] = "x"
+        code, out, err = self._lint(document)
+        self.assertEqual(code, 2)
+        self.assertIn("document.rules[1].match.nope", err)
+        self.assertIn("unknown match dimension", err)
+
+    def test_lint_rejects_a_regex_looking_pattern_naming_the_field(self):
+        document = json.loads(json.dumps(self.VALID))
+        document["rules"][0]["match"]["url_host"] = r"^api\.example\.com$"
+        code, out, err = self._lint(document)
+        self.assertEqual(code, 2)
+        self.assertIn("document.rules[0].match.url_host", err)
+        self.assertIn("regex-looking", err)
+
+    def test_lint_rejects_duplicate_rule_ids(self):
+        document = json.loads(json.dumps(self.VALID))
+        document["rules"][1]["id"] = "allow-mail"
+        code, out, err = self._lint(document)
+        self.assertEqual(code, 2)
+        self.assertIn("document.rules[1].id", err)
+        self.assertIn("duplicate rule id", err)
+
+
+class RunPreviewRedaction(CliV3Test):
+    """#358 F3: `dt show --json` and `dt approve --json` print the preview."""
+
+    def _pending_run_args(self, args):
+        from daythread import runtime
+        from daythread.db import connect, init_db
+
+        conn = connect(Path(self.home) / "daythread.db")
+        try:
+            init_db(conn)
+            run = runtime.propose(conn, Path(self.home), "message.send", args)
+            conn.commit()
+        finally:
+            conn.close()
+        return run
+
+    def _pending_run(self):
+        return self._pending_run_args(
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "body": "token AKIAIOSFODNN7EXAMPLE",
+            }
+        )
+
+    def test_show_json_redacts_a_secret_in_the_body(self):
+        run = self._pending_run()
+        code, out, err = run_cli(["--home", self.home, "--json", "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", out)
+        self.assertIn("[REDACTED:aws_access_key]", out)
+
+    def test_approve_json_redacts_a_secret_in_the_body(self):
+        run = self._pending_run()
+        code, out, err = run_cli(["--home", self.home, "--json", "approve", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", out)
+        self.assertIn("[REDACTED:aws_access_key]", out)
+
+    def test_show_redacts_a_key_named_secret_in_the_intent(self):
+        # Reviewer 1 at 280591f: the human `dt show` printed the raw intent,
+        # so a key-named credential survived the path `--json` masks.
+        credential = "hunter2-not-a-pattern"
+        run = self._pending_run_args(
+            {"to": "nobody@unknown.example", "subject": "Deck", "password": credential}
+        )
+        code, out, err = run_cli(["--home", self.home, "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(credential, out)
+        self.assertIn("password=[redacted]", out)
+
+    def test_runs_redacts_a_key_named_secret(self):
+        # Lead at c04de7b: `dt runs` printed the raw intent and `--json`
+        # printed the raw row; both are read surfaces for the same row.
+        credential = "hunter2-not-a-pattern"
+        self._pending_run_args(
+            {"to": "nobody@unknown.example", "subject": "Deck", "password": credential}
+        )
+        for argv in (["--home", self.home, "runs"], ["--home", self.home, "--json", "runs"]):
+            code, out, err = run_cli(argv)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn(credential, out)
+        code, out, err = run_cli(["--home", self.home, "runs"])
+        self.assertIn("password=[redacted]", out)
+
+    def test_show_redacts_a_credential_inside_a_json_string_argument(self):
+        # Review Lead at 280591f: the stored DLP preview carries the arguments
+        # with escaped quotes (`\"password\": \"...\"`), which the read-time
+        # text rules did not match, so `dt show` printed it twice.
+        credential = "hunter3-not-a-pattern"
+        run = self._pending_run_args(
+            {
+                "to": "nobody@unknown.example",
+                "subject": "Deck",
+                "note": json.dumps({"password": credential}),
+            }
+        )
+        code, out, err = run_cli(["--home", self.home, "show", run["id"]])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(credential, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

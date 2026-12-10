@@ -1,0 +1,13 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "brief_v2_evening_long",
+  "suite": "brief",
+  "description": "Compose the v2 evening brief in long form with structured citations.",
+  "seed": {
+    "tasks": [{"title": "Send the investor update", "due": "2026-12-03"}],
+    "calendar": [{"title": "Design review", "start": "2026-12-03T15:00:00+00:00", "end": "2026-12-03T16:00:00+00:00"}],
+    "facts": [{"subject_type": "self", "subject_id": "hugo", "predicate": "commitment", "value": "send the deck by Friday"}]
+  },
+  "steps": [{"tool": "brief.generate", "args": {"evening": true, "length": "long"}}],
+  "expect": {"run_states": ["completed"]}
+}

@@ -1,0 +1,9 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "proactivity_weekly_report",
+  "suite": "proactivity",
+  "description": "Build the weekly transparency report from the stored proactivity tables.",
+  "seed": {},
+  "steps": [{"tool": "proactivity.report", "args": {"week": "current", "timezone": "UTC"}}],
+  "expect": {"run_states": ["completed"]}
+}

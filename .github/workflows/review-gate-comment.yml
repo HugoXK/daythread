@@ -1,0 +1,46 @@
+name: review-gate-comment
+
+# The comment surface of the review gate. It is a separate workflow, not a job
+# inside `review-gate`, so `main` never shows a workflow run called
+# `review-gate` that did not gate `main`. The required status context stays
+# `review-gate`; this workflow repaints that name on the pull request head, not
+# on the default branch.
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  checks: write
+
+concurrency:
+  group: review-gate-comment-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  review-gate-comment:
+    name: review-gate-comment
+    if: github.event.issue.pull_request != null
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Require the reviewer PASS at the tip (comment repaint; non-required workflow context)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REVIEWER_LOGIN: HugoXK-bot
+          PR: ${{ github.event.issue.number }}
+        run: |
+          if [ ! -f .github/scripts/review_gate.py ]; then
+            echo "review-gate: bootstrap (script is not on the base branch yet)"
+            exit 0
+          fi
+          python3 .github/scripts/review_gate.py

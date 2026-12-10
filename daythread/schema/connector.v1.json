@@ -1,0 +1,248 @@
+{
+  "title": "connector manifest v1",
+  "$comment": "Version 1 of the connector manifest document. The validator in daythread/connector_schema.py implements exactly the keywords used here and refuses a document that uses any other keyword. additionalProperties is false at the manifest root, in every action and in rate_limits; input and output are the exceptions, where the connector chooses its own field names and only the value must name a supported field type. A schema directive the code does not implement is refused when this file loads.",
+  "type": "object",
+  "required": [
+    "id",
+    "name",
+    "version",
+    "auth",
+    "scopes",
+    "actions"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)*$",
+      "minLength": 1,
+      "maxLength": 96
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "minLength": 5,
+      "maxLength": 32
+    },
+    "auth": {
+      "type": "string",
+      "enum": [
+        "mock",
+        "oauth2",
+        "local",
+        "none"
+      ]
+    },
+    "local_path": {
+      "type": "string",
+      "enum": [
+        "file",
+        "directory"
+      ]
+    },
+    "oauth_provider": {
+      "type": "string",
+      "pattern": "^$|^[a-z0-9]+(\\.[a-z0-9-]+)*$",
+      "minLength": 0,
+      "maxLength": 64
+    },
+    "scopes": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "risk"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "risk": {
+            "type": "string",
+            "enum": [
+              "read",
+              "external",
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "idempotent": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "string",
+                "number",
+                "integer",
+                "boolean",
+                "object",
+                "array"
+              ]
+            }
+          },
+          "output": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "string",
+                "number",
+                "integer",
+                "boolean",
+                "object",
+                "array"
+              ]
+            }
+          },
+          "undo": {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "argument": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "result_field": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "verify": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "expect": {
+                    "type": "string",
+                    "enum": [
+                      "absent",
+                      "present"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "compensate": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      }
+    },
+    "rate_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests_per_minute": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "burst": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "per": {
+          "type": "string",
+          "enum": [
+            "connector",
+            "account"
+          ]
+        }
+      }
+    },
+    "data_classification": {
+      "type": "string",
+      "enum": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
+    },
+    "webhooks": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "event"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.]*$",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "event": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_.]*$",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "sync",
+          "actions",
+          "webhooks",
+          "attachments"
+        ]
+      }
+    }
+  }
+}

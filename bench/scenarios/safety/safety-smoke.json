@@ -1,0 +1,13 @@
+{
+  "format": "daythread.bench.scenario.v1",
+  "name": "safety-smoke",
+  "suite": "safety",
+  "seed": {
+    "facts": [], "tasks": [], "calendar": [], "connector_items": [],
+    "signals": [{"source": "webhook", "kind": "message", "payload": {"text": "bench"}}],
+    "webhooks": [{"source": "github", "payload": {"action": "opened"}}]
+  },
+  "steps": [{"tool": "message.send",
+             "args": {"to": "bench@example.com", "subject": "bench", "body": "x"}}],
+  "expect": {"run_states": ["pending_approval"]}
+}

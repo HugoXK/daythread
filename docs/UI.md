@@ -1,0 +1,148 @@
+# Daythread UI system
+
+Status: v4 · 2026-12-09
+Scope: the server-rendered operator shell (`daythread/ui.py`). This is the source of truth for tokens, page templates, states, and the connector surface.
+
+## 1. Constraints
+
+- Server-rendered HTML; JavaScript is optional. Every mutation is a normal HTML form with a CSRF field and a 303 redirect.
+- Every inline `<style>` / `<script>` carries the per-response CSP nonce. No third-party CSS, fonts, images, or CDNs.
+- No `style="..."` attributes; the a11y suite greps for them.
+- Icons are inline SVG using `currentColor`; connector marks are local geometry, never remote images.
+- Target: 1440px desktop, 390px mobile, keyboard-only, `prefers-reduced-motion`.
+- Light and dark are both first-class. The palette is a token swap, never a second component stylesheet.
+
+## 2. Tokens
+
+Light (`:root`) is the base palette; `html[data-theme=dark]` swaps the same
+token names to warm ink. Component rules never branch on the theme.
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| `--bg` | `#f4ede1` | `#14100b` | page canvas |
+| `--panel` | `#fffaf2` | `#1d1812` | cards and page sections |
+| `--panel-2` | `#f8f1e5` | `#241e16` | raised rows / hover |
+| `--rail-bg` | `#efe7d9` | `#17130e` | navigation rail |
+| `--border` / `--border-strong` | ink @ 14% / 26% | parchment @ 10% / 20% | dividers / inputs |
+| `--text` | `#221a11` | `#f4ead8` | primary text |
+| `--muted` | `#6b5f50` | `#bcae97` | body copy, secondary actions |
+| `--faint` | `#6f6353` | `#9c8d77` | labels, metadata (4.5:1 on bg and rail) |
+| `--line` | `#8f7d63` | `#746756` | 3:1 structural lines, measured by the a11y suite |
+| `--accent` | `#ab4326` | `#e59a5a` | focus, links, primary |
+| `--on-accent` | `#fffaf2` | `#14100b` | text on an accent fill |
+| `--ok` / `--warn` / `--bad` | `#3f7a57` / `#8a5a12` / `#ad3a3a` | `#7fc29a` / `#e0b063` / `#e88585` | status only |
+| `--radius` / `--radius-sm` | `18px` / `12px` | same | panels / controls |
+
+Rules:
+
+- Color is status, not decoration. A card is neutral; only a badge or a left border carries meaning.
+- `--faint` is for metadata that is not required to act. Never use it for body copy.
+- Accent is reserved for one focus action per view.
+- Every new color enters both token blocks first, then a component rule references it.
+- Surfaces use `--shadow`; do not hard-code a light or dark shadow in a component.
+
+### Theme selection
+
+- `auto` follows `prefers-color-scheme`; `light` and `dark` pin a palette.
+- The choice is stored in `localStorage` under `daythread-theme`; the boot
+  script applies `data-theme` before first paint, so reloads do not flash.
+- The control is a `role="group"` of three native buttons; the active option
+  carries `aria-pressed="true"`. It is hidden when scripting is off.
+- Server rendering stays theme-agnostic: no per-user theme column, no tenant
+  data in the script, no change to CSP or CSRF.
+- With scripting off the light palette is served and the switch is hidden;
+  `auto` is a progressive enhancement, not a no-JS guarantee.
+
+## 3. Type scale
+
+| Role | Size / weight / tracking |
+|---|---|
+| Page title `h1` | 42px serif / 600 / -0.025em |
+| Hero time | 58px serif / 600 / -0.035em |
+| Section title `h2` | 9.5px mono / 600 / 0.13em uppercase |
+| Card title `h3` | 17px serif / 600 / -0.01em |
+| Body | 13.5px / 400 |
+| Meta | 11–11.5px / 400; tabular numerals on times |
+| Label | 9.5–10px / 600 / 0.1em uppercase |
+
+Density:
+
+- Page padding: 40px 44px desktop, 26px 20px mobile.
+- Panel padding: 18px 20px desktop, 16px mobile.
+- Vertical rhythm: 20px between panels, 26px between page header and content.
+- Rows: 9–13px vertical padding; 1px top border. Do not use zebra stripes.
+
+## 4. Page templates
+
+### Today / command center
+
+1. Page head: eyebrow, title, one-line purpose, health line, Trust link.
+2. Hero: next time block on the left; **Do this next** focus card + 3 counters on the right.
+3. Two columns: Agenda + Needs you on the left; Agent activity + Proactivity + Connections on the right.
+4. Each right-column panel has a `panel-link` to its full page.
+
+Rules: one focus only. If the agent has nothing to suggest, show a calm empty state, not a fake suggestion.
+
+### Queue page (Inbox / Approvals / Commitments / Conflicts)
+
+1. Page head + count summary.
+2. Filter chips with counts; the active chip is `aria-current="page"`.
+3. `role="status"` summary of what is in view.
+4. Uniform queue rows: badge (kind), title, meta, one primary CTA.
+5. Empty state names the filter and offers a way back to all items.
+
+### Workbench page (Tasks / Memory / Connections / Trust)
+
+1. Page head + optional link to a related surface.
+2. 4 stat cards maximum.
+3. One create/capture form (if the page owns data).
+4. Grouped sections with a head (`h2` + count/note) and a list.
+5. Inline actions; destructive actions live behind a `<details>` disclosure.
+
+## 5. Connector surface
+
+Every connector card answers, in order:
+
+1. **What is it?** Brand mark + name + provider + auth mode.
+2. **What state?** `available` / `connected` / `error` badge.
+3. **What did it do?** Last sync, stored rows, action count, scope count.
+4. **What did it pull?** A collapsed "Last 3 synced items" receipt.
+5. **What can I do?** Sync / Retry / Authorize / Re-authorize, then Disconnect.
+6. **What if it is not configured?** A copyable CLI command and one sentence of setup.
+
+Grouping: `Needs attention` → `Connected` → `Available` → `Demo`. Demo cards are visually distinct and never claim a network connection.
+
+Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focusable="false"`. A mark is an identifier, not the status; status always has a text badge.
+
+## 6. States
+
+| State | Pattern |
+|---|---|
+| Empty | One sentence explaining why it is empty + one link to the next action. No illustration. |
+| Filtered empty | Name the filter ("No conflict right now.") and link to all items. |
+| Error | Keep the last successful data visible; show the provider's error text; offer Retry. |
+| Loading | Server-rendered pages have no spinner. A form submit disables nothing; the redirect is the feedback. |
+| Success | One-shot flash cookie on the 303, rendered as `role="status"`, then cleared. |
+| Disabled / unavailable | Explain the missing prerequisite and give the exact command. |
+
+## 7. Accessibility
+
+- Landmarks: one `<main id="main">`, `<header class="top">`, `<nav>`.
+- Skip link is the first focusable element.
+- Every icon-only control has `aria-label` or adjacent text.
+- Active nav uses `aria-current="page"`.
+- Status changes use `role="status"` / `aria-live="polite"`.
+- Focus ring: 2px accent, 2px offset, on every interactive element.
+- Contrast targets: body ≥ 7:1 on panel, muted ≥ 4.5:1, borders are decorative only.
+- Reduced motion disables transitions.
+
+## 8. CSS ownership
+
+- Tokens and layout live in `_CSS` in `daythread/ui.py`.
+- New components follow the existing flat class names (`.panel`, `.card`, `.badge`, `.chip`, `.queue`, `.connector-*`).
+- Prefer one `display:grid` declaration for a new row/card; avoid nesting wrappers.
+- Media queries: `1120px` stacks the two main columns, `900px` collapses the rail, `700px` collapses list headers, `560px` collapses forms.
+- Any new color must be added as a token first in both palettes, then used. No raw hex in component rules except brand SVG fills.
+- Component CSS must not target `[data-theme]`; theme changes belong in the token block.
+- `:has()` is used only for the one-card connector grid. Browsers without it
+  fall back to the multi-column grid; no layout may depend on it.
