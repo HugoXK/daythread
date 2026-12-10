@@ -472,6 +472,43 @@ class RecipeBlocksRunTest(unittest.TestCase):
         self.assertEqual(code, 7)
         self.assertIn("one", output)
 
+    def test_the_documented_not_found_recipe_exits_three(self):
+        """#474/#457: the prose claims exit 3, and the block's `|| true` hides it."""
+        bash = self._bash()
+        path = ROOT / "docs" / "RECIPES.md"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(
+            "exits `3`",
+            text,
+            "docs/RECIPES.md must name the not_found exit status as 3",
+        )
+        documented = [
+            row
+            for row in text.splitlines()
+            if "dt sync conflicts resolve deadbeefcafe" in row
+        ]
+        self.assertEqual(
+            len(documented), 1, "recipe 4 should keep exactly one not-found command"
+        )
+        command = documented[0].replace("|| true", "").strip()
+        self.assertTrue(command.startswith("dt sync conflicts resolve "), command)
+        body = "\n".join(
+            [
+                "dt init",
+                "dt demo > /dev/null",
+                "set +e",
+                command,
+                "status=$?",
+                "set -e",
+                'echo "not_found_status=$status"',
+                'test "$status" -eq 3',
+            ]
+        )
+        code, output = self._run(bash, body)
+        self.assertEqual(code, 0, output[-2000:])
+        self.assertIn("code: not_found", output)
+        self.assertIn("not_found_status=3", output)
+
     def test_a_not_run_block_is_skipped_and_its_reason_is_readable(self):
         reason = not_run_reason(
             "# not run: needs two devices\n\ndt sync conflicts resolve <id>\n"

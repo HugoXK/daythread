@@ -7,9 +7,13 @@ resolves it, and the commands live in [`docs/RECIPES.md`](RECIPES.md).
 
 Start with the shape of a failure. It is one `error:` line, a stable `code`, the
 category and whether a retry can help, a `next:` sentence, and a `trace:` id —
-see [the errors section of `docs/CLI.md`](CLI.md#errors). Exit codes are
-uniform: `0` on success, `1` on a handled error, non-zero from the OS for fatal
-failures, so `if ! dt …; then` is the right test and the text is the detail.
+see [the errors section of `docs/CLI.md`](CLI.md#errors). The exit status names
+the family, not merely the fact of failure: `0` success, `1` a handled failure
+with no more specific family, and `2`–`8` from the taxonomy — `2` usage, `3` not
+found, `4` conflict, `5` policy or auth, `6` budget, `7` external, `8` internal.
+[The exit-code table in `docs/CLI.md`](CLI.md#exit-codes) owns that list, so
+`if ! dt …; then` tells you *that* it failed, and `$?` or the `code:` line tells
+you which branch to take.
 
 Two rules before any of the entries below:
 
@@ -26,6 +30,10 @@ error: sync conflict not found: deadbeefcafe
 code: not_found (usage, retryable=false)
 next: Check the identifier or path; `dt --help` lists the objects that exist.
 ```
+
+The command exits `3` — the `not_found` family, not the generic handled-failure
+`1` — so a wrapper that lumps every non-zero status together will retry a typo
+or report a missing id as an outage.
 
 Every id-taking command resolves against **this** `DAYTHREAD_HOME`. The
 commonest cause is a shell pointed at a different data directory than the one
@@ -77,7 +85,7 @@ next: Re-read the sync conflict and retry with the entity's current version; a s
 then, the resolve is refused and **writes nothing** — no half-applied side. Re-read
 `dt sync conflicts --all --json`, take the new `local_version`, and pass it.
 Recipe 4 walks the read side; the error path there (`sync conflict not found`,
-exit `1`) is the same fence, one step earlier.
+exit `3`) is the same fence, one step earlier.
 
 ## `sync_conflict_locked` — the value is sensitive
 

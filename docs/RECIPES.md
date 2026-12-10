@@ -112,7 +112,8 @@ alongside `conflicts` and `erased`. `dt sync conflicts --all --json` returns an
 array — `[]` on a home with nothing to reconcile, which is the common case.
 
 The last line is the error path on purpose: resolving an id that does not exist
-exits `1` and prints
+exits `3` — `not_found` is its own family, not the generic handled-failure `1` —
+and prints
 
 ```
 error: sync conflict not found: deadbeefcafe
@@ -120,7 +121,8 @@ code: not_found (usage, retryable=false)
 ```
 
 The `|| true` is there so the block keeps going under `bash -e`; do not copy it
-into a script that needs to notice the failure.
+into a script that needs to notice the failure — branch on the `3` (or on the
+`code:` line) instead.
 
 The write half cannot run on a fresh home, because it needs a conflict row that
 only two divergent devices can produce:
