@@ -276,7 +276,7 @@ class AdmissionLifetimeTest(unittest.TestCase):
 
 
 class CommittedPolicyTest(unittest.TestCase):
-    """AC3: the retired seat is gone from the committed policy, in the same PR."""
+    """AC3: every name the committed policy admits carries its own lifetime."""
 
     def setUp(self):
         self.policy = review_gate.load_policy()
@@ -291,11 +291,28 @@ class CommittedPolicyTest(unittest.TestCase):
                 self.assertEqual(sorted(entry), ["name", "until"])
                 datetime.date.fromisoformat(entry["until"])
 
-    def test_the_retired_seat_is_unattributed(self):
-        # Daythread Dev 4 has no Bot and no bots-created.json entry; the live
-        # seats (Dev 2, Dev 3, Lead) were admitted in the same policy change.
+    def test_the_two_new_lanes_are_admitted(self):
+        # Dev 4 and Dev 5 have no Bot and no bots-created.json entry; this
+        # policy is what admits them, and it admits them for exactly one
+        # thing: being named as a pull request tip author. Review weight stays
+        # in `reviewers`/`seatLogins` and clearance stays in `securityPosters`.
+        for name, email in (
+            ("Daythread Dev 4", "dev-4@daythread.invalid"),
+            ("Daythread Dev 5", "dev-5@daythread.invalid"),
+        ):
+            with self.subTest(seat=name):
+                result = review_gate.attribute(
+                    name, email, self.policy, today=datetime.date(2026, 12, 1),
+                )
+                self.assertEqual(result["state"], "admitted", result.get("reason"))
+                self.assertEqual(result["seat"], name)
+
+    def test_a_name_in_no_table_is_unattributed(self):
+        # The negative case is kept with a name no policy ever admitted: the
+        # `until` bound retires a seat, but an unknown name must still read as
+        # unknown rather than as expired.
         result = review_gate.attribute(
-            "Daythread Dev 4", "dev-4@daythread.invalid", self.policy,
+            "Daythread Dev 6", "dev-6@daythread.invalid", self.policy,
             today=datetime.date(2026, 12, 1),
         )
         self.assertEqual(result["state"], "unattributed")

@@ -48,6 +48,14 @@
     {
       "name": "Daythread Lead",
       "until": "2027-03-31"
+    },
+    {
+      "name": "Daythread Dev 4",
+      "until": "2027-03-31"
+    },
+    {
+      "name": "Daythread Dev 5",
+      "until": "2027-03-31"
     }
   ],
   "t0DocsAutoPass": true
