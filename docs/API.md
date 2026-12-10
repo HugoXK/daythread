@@ -58,6 +58,10 @@ written.
 | POST | `/v1/runs/{id}/reject\|undo\|resume\|cancel` | run actions |
 | POST | `/v1/runs/{id}/compensate` | compensate a failed run's succeeded steps in reverse order; `{"allow_external": true}` approves an external compensation, `{"allow_recipe": true}` approves a local recipe the gate refused (recorded as `compensation.approved`) |
 | POST | `/v1/runs/{id}/recover` | take over a run whose lease expired; returns `{recovered, run}` |
+| POST | `/v1/runs/{id}/wake` | resume a run a durable wait suspended, before `wake_at`; returns `{woke, late_by_seconds, run}`, `409 conflict` when the run is not `waiting` |
+| GET | `/v1/human_tasks?status=pending&limit=N` | durable questions a run is waiting on, plus the `pending` count |
+| GET | `/v1/human_tasks/{id}` | one task: `prompt`, `schema`, `assignee`, `status`, `expires_at`, and `response` once answered |
+| POST | `/v1/human_tasks/{id}/answer` | `{"response": {...}}` validated against the task schema; the request answers as `user`, so a task assigned elsewhere is refused (`403 policy_denied`, use `dt human answer --as`); returns `{task, run, woken}`; `400 validation_error`, `409 conflict` on a second answer |
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |
 | GET/POST | `/v1/proactivity/report` | weekly transparency report (`week`, `timezone`, `deliver`) |

@@ -11,6 +11,7 @@ from . import audit_sink, connector_governor, connectors, obs
 FINAL_RUN_STATES = (
     "completed",
     "failed",
+    "timed_out",
     "rejected",
     "denied",
     "undone",

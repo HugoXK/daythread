@@ -2557,6 +2557,47 @@ def _migrate_v42(conn: sqlite3.Connection) -> None:
     _add_column(conn, "connectors", "last_refresh_at", "TEXT")
 
 
+def _migrate_v43(conn: sqlite3.Connection) -> None:
+    # #60: a run that waits must survive a restart, so the timer state lives on
+    # the run row (``wake_at`` is UTC, ``waiting_on`` is JSON text that names the
+    # step and, for a human task, its id).  ``human_tasks`` keeps the question,
+    # the response schema and the answer; the answer is untrusted input until it
+    # validates, so it is stored as JSON text and only its hash reaches the
+    # ledger.  No row is backfilled: nothing was waiting before this build.
+    _add_column(conn, "runs", "wake_at", "TEXT")
+    _add_column(conn, "runs", "waiting_on", "TEXT")
+    _add_column(conn, "runs", "wait_reason", "TEXT")
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS human_tasks (
+            id            TEXT PRIMARY KEY,
+            run_id        TEXT NOT NULL,
+            step_id       TEXT NOT NULL,
+            prompt        TEXT NOT NULL,
+            schema_json   TEXT NOT NULL DEFAULT '{}',
+            assignee      TEXT NOT NULL DEFAULT 'user',
+            status        TEXT NOT NULL,
+            response_json TEXT,
+            expires_at    TEXT,
+            created_at    TEXT NOT NULL,
+            decided_at    TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_human_tasks_status_expires
+            ON human_tasks(status, expires_at);
+        CREATE INDEX IF NOT EXISTS idx_human_tasks_run
+            ON human_tasks(run_id);
+        -- No extra (state, wake_at) index here on purpose: the v12
+        -- idx_runs_state_lease(state, lease_until) prefix already serves the
+        -- waiting-run scans, and a second state-first index makes SQLite pick
+        -- it for runtime.stale_runs' `state='running' ... ORDER BY updated_at`
+        -- plan, which tests/test_lease_fencing.py pins to the lease index.
+        -- Waiting runs are a small set by design (one row per suspended run);
+        -- measured at 1k rows: due scan 0.8ms, list 5ms without the index.
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2664,6 +2705,17 @@ MIGRATIONS: Tuple[Migration, ...] = (
         42,
         "OAuth token version and last refresh",
         _migrate_v42,
+        destructive=True,
+    ),
+    # v43 adds columns and one table, but the version bump still blocks a v42
+    # binary.  A revert is only safe on a restored copy (#60).  It is 43 rather
+    # than 42 because #435 landed the OAuth columns at 42 first; the engine only
+    # applies versions above ``user_version``, so a shared number would silently
+    # skip one of the two migrations on any store that took the other.
+    Migration(
+        43,
+        "durable waits and human tasks",
+        _migrate_v43,
         destructive=True,
     ),
 )

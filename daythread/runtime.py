@@ -38,6 +38,7 @@ from . import (
     policy_store,
     recordings,
     sandbox,
+    timers,
 )
 from . import (
     taint as taint_store,
@@ -83,6 +84,7 @@ FINAL_STATES = (
     "undo_failed",
     "compensated",
     "compensation_failed",
+    "timed_out",
 )
 # A claim that races another writer is retried a bounded number of times with
 # exponential backoff; after that the caller gets a typed conflict, never a
@@ -1658,6 +1660,9 @@ def get_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
     }
     run["budget"] = json_load(run.get("budget") or "{}")
     run["checkpoint"] = json_load(run.get("checkpoint") or "{}")
+    # #60: `waiting_on` is JSON text on the row; every reader (CLI, API, UI)
+    # gets the decoded object instead of having to know the storage format.
+    run["waiting_on"] = json_load(run["waiting_on"]) if run.get("waiting_on") else {}
     run["steps"] = get_steps(conn, run_id)
     try:
         run["approvals"] = approvals.for_run(conn, run_id)
@@ -2178,6 +2183,11 @@ def execute_run(
     try:
         parallel = _max_parallel(conn)
         pending_steps = [step for step in steps if step["id"] not in completed]
+        # #60: a durable wait is an ordering barrier — the steps after it must
+        # not start while the run is suspended — so a plan that carries one runs
+        # sequentially even when the parallel scheduler is enabled.
+        if any(step["tool"] in timers.WAIT_TOOLS for step in pending_steps):
+            parallel = 1
         if parallel > 1 and db_file and len(pending_steps) > 1:
             failure = _execute_parallel(
                 conn,
@@ -2216,6 +2226,44 @@ def execute_run(
                         "dependency not satisfied for {}".format(step["id"]),
                         fencing_token=fencing_token,
                     )
+                if step["tool"] in timers.WAIT_TOOLS:
+                    # A wait step consumes no launch budget and runs no tool: it
+                    # either fires now (a due timestamp, an answered task) or the
+                    # run suspends here and resumes from this same checkpoint.
+                    try:
+                        paused = timers.on_step(
+                            conn,
+                            run,
+                            step,
+                            clock=clock,
+                            fencing_token=fencing_token,
+                        )
+                    except ValidationError as exc:
+                        # A wait step can refuse to continue (a human task that
+                        # already expired, a question that cannot be asked
+                        # again). The tool path below turns such a refusal into
+                        # ``_fail_run``; without the same treatment here the
+                        # exception escapes ``execute_run`` with the claim still
+                        # held, and every later ``dt resume`` re-leases the run
+                        # only to fail the same way.
+                        return _fail_run(
+                            conn,
+                            run_id,
+                            str(exc),
+                            fencing_token=fencing_token,
+                            home=home,
+                        )
+                    except BaseException:
+                        _release_lease(conn, run_id, fencing_token)
+                        raise
+                    if paused is not None:
+                        return paused
+                    completed.add(step["id"])
+                    checkpoint["completed"] = sorted(completed)
+                    _update_checkpoint(
+                        conn, run_id, checkpoint, fencing_token=fencing_token
+                    )
+                    continue
                 if launches >= int(budget["max_steps"]):
                     return _fail_run(
                         conn,
