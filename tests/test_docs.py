@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import re
 import shlex
@@ -8,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import errors
+from daythread import cli, errors
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -564,6 +566,86 @@ class RecipeDocShapeTest(unittest.TestCase):
                     )
             cited += 1 if codes else 0
         self.assertGreaterEqual(cited, 8, "at least eight entries should name a code")
+
+
+class TroubleshootingRemediationTest(unittest.TestCase):
+    """The quoted `next:` lines have to be the strings the product emits.
+
+    A reader in the middle of a failure copies that line. When the doc's copy
+    drifts from `errors.py` — a renamed subcommand, a dropped clause — the copy
+    is worse than no doc at all, because it looks authoritative and fails. This
+    pins every quoted block to `CatalogEntry.remediation` exactly.
+    """
+
+    def _blocks(self):
+        text = (ROOT / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+        return re.findall(r"```[a-z]*\n(.*?)```", text, re.S)
+
+    def test_every_quoted_next_line_matches_the_taxonomy(self):
+        checked = 0
+        for block in self._blocks():
+            code = re.search(r"^code: ([a-z_]+) ", block, re.MULTILINE)
+            if code is None:
+                continue
+            entry = errors.CATALOG[code.group(1)]
+            quoted = re.search(r"^next: (.+)$", block, re.MULTILINE)
+            if quoted is None:
+                continue
+            with self.subTest(code=entry.code):
+                self.assertEqual(quoted.group(1).strip(), entry.remediation.strip())
+            checked += 1
+        self.assertGreaterEqual(checked, 8, "the quoted-block guard found no blocks")
+
+
+class DocumentedCommandParsesTest(unittest.TestCase):
+    """Every backticked `dt …` in the two new pages must name a real command.
+
+    The defect this catches is a documented invocation whose subcommand does
+    not exist (`dt db backup`, `dt net allow <host>`): argparse answers an
+    `invalid choice` on stderr. A synopsis that stops for a required operand is
+    expected — the page cannot supply a live run id — so only rejections that
+    name an unknown command, an unknown flag, or an invalid choice count.
+    """
+
+    #: Documented as not shipped yet, so naming it is deliberate, not a defect.
+    UNSHIPPED = {"dt run replay"}
+
+    def _commands(self, name):
+        text = (ROOT / "docs" / name).read_text(encoding="utf-8")
+        seen = []
+        for match in re.finditer(r"`(dt [^`\n]+)`", text):
+            command = match.group(1).strip()
+            if command not in seen:
+                seen.append(command)
+        return seen
+
+    def _rejection(self, command):
+        """Parse one documented line; return its stderr, or "" when it parses."""
+        argv = shlex.split(re.sub(r"<[^<>]*>", "ARG", command))
+        if argv and argv[0] == "dt":
+            argv = argv[1:]
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            stderr
+        ):
+            try:
+                cli.build_parser().parse_args(argv)
+            except SystemExit:
+                return stderr.getvalue()
+        return ""
+
+    def test_every_documented_command_names_a_real_subcommand(self):
+        offenders = []
+        for name in ("RECIPES.md", "TROUBLESHOOTING.md"):
+            for command in self._commands(name):
+                if command in self.UNSHIPPED:
+                    continue
+                rejected = self._rejection(command)
+                if "invalid choice" in rejected or "unrecognized arguments" in rejected:
+                    offenders.append(
+                        "{}: {}".format(name, rejected.strip().splitlines()[-1])
+                    )
+        self.assertEqual(offenders, [], "\n".join(offenders))
 
 
 if __name__ == "__main__":

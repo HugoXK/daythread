@@ -109,7 +109,7 @@ row that is still open), and `sync_conflict_tombstoned` means you asked for
 
 ```
 code: ledger_corrupt (internal, retryable=false)
-next: Restore the ledger from `dt db backup`; a corrupted step cannot be replayed.
+next: Restore with `dt backup --out <dir>`, then replace the current ledger with `dt restore <file> --replace`; a corrupted step cannot be replayed.
 ```
 
 `dt ledger <id> --verify` recomputes the hash chain; it exits non-zero and stops
@@ -141,7 +141,7 @@ surface (`dt run replay`) is not shipped yet.
 
 ```
 code: egress_denied (policy, retryable=false)
-next: Add the host to the network policy with `dt net allow <host>` if it is intended.
+next: Add the host to the network policy with `dt net allowlist add <host>` if it is intended.
 ```
 
 The core is offline; a connector or a tool that reaches a host does it through
@@ -150,7 +150,7 @@ the allow-list, and an unlisted host is refused before a socket is opened. The
 `dt net allowlist add <host>` is a deliberate, audited edit — check the host is
 the one you expect (a redirect can name a different host than the URL you typed)
 and do not widen to a wildcard. The `next:` line above is the taxonomy's own
-wording; the shipped subcommand is `dt net allowlist add`, not `dt net allow`.
+wording, copied verbatim from `daythread/errors.py`.
 
 ## `breaker_open` — an upstream failed enough times to be tripped
 
