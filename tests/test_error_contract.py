@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -21,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import crypto, errors, mcp_server, scheduler, server, ui, webhook
+from daythread import cli, crypto, errors, mcp_server, scheduler, server, ui, webhook
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
@@ -128,6 +129,34 @@ class TaxonomyTest(unittest.TestCase):
         )
         overridden = errors.error_for_code("invalid_host", status=422).problem()
         self.assertEqual((overridden["status"], overridden["code"]), (422, "invalid_host"))
+
+
+class RemediationCommandTest(unittest.TestCase):
+    """#490: every command printed in a remediation must exist in the parser."""
+
+    COMMAND = re.compile(r"`(dt [^`]+)`")
+
+    def test_every_remediation_command_parses(self):
+        parser = cli.build_parser()
+        failures = []
+        for code, entry in sorted(CATALOG.items()):
+            for quoted in self.COMMAND.findall(entry.remediation):
+                argv = shlex.split(quoted)[1:]
+                # ``dt --help`` / ``dt --json`` name no verb to resolve.
+                if not [token for token in argv if not token.startswith("-")]:
+                    continue
+                try:
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        parser.parse_args(argv)
+                except SystemExit as exc:
+                    failures.append(
+                        "{}: {} (exit {})".format(code, quoted, exc.code)
+                    )
+        self.assertEqual(
+            failures,
+            [],
+            "remediation commands that do not parse: {}".format(failures),
+        )
 
 
 class ProblemDocumentTest(unittest.TestCase):

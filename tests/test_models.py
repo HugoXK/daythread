@@ -224,5 +224,131 @@ class SafeModeEgressTest(unittest.TestCase):
         self.assertEqual(provider.calls, 0)
 
 
+class CountingLocalProvider:
+    """A local provider that counts calls, so a cache hit is observable."""
+
+    name = "test.count"
+    local = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, model, messages, temperature, max_tokens):
+        self.calls += 1
+        return models.ModelResponse("answer-{}".format(self.calls), self.name, model)
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class CachePartitionTest(unittest.TestCase):
+    """The response cache is partitioned by sensitivity (#95)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        set_setting(self.conn, "model.provider", "test.count")
+        self.provider = CountingLocalProvider()
+        self.gateway = models.ModelGateway(
+            self.conn, {"test.count": self.provider}, home=Path(self.tmp.name)
+        )
+        self.messages = [{"role": "user", "content": "the same words"}]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _rows(self):
+        return [
+            dict(row)
+            for row in self.conn.execute(
+                "SELECT * FROM model_cache ORDER BY sensitivity"
+            ).fetchall()
+        ]
+
+    def _expire(self):
+        self.conn.execute(
+            "UPDATE model_cache SET expires_at = ?", ("2000-01-01T00:00:00+00:00",)
+        )
+        self.conn.commit()
+
+    def test_entries_are_partitioned_and_never_cross(self):
+        self.gateway.chat(self.messages, sensitivity="normal")
+        self.gateway.chat(self.messages, sensitivity="pii")
+        self.assertEqual(self.provider.calls, 2)  # no cross-partition hit
+        self.assertEqual(
+            sorted(row["sensitivity"] for row in self._rows()), ["normal", "pii"]
+        )
+        self.assertTrue(self.gateway.chat(self.messages, sensitivity="pii").cached)
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_secret_and_health_are_not_cached_by_default(self):
+        for partition in ("secret", "health"):
+            self.gateway.chat(self.messages, sensitivity=partition)
+            self.assertFalse(
+                self.gateway.chat(self.messages, sensitivity=partition).cached
+            )
+        self.assertEqual(self.provider.calls, 4)
+        self.assertEqual(self._rows(), [])
+
+    def test_sensitive_caching_is_an_explicit_opt_in(self):
+        set_setting(self.conn, "model.cache_allow_sensitive", "1")
+        self.gateway.chat(self.messages, sensitivity="secret")
+        self.assertTrue(self.gateway.chat(self.messages, sensitivity="secret").cached)
+        self.assertEqual([row["sensitivity"] for row in self._rows()], ["secret"])
+
+    def test_an_unknown_partition_is_refused(self):
+        with self.assertRaises(ValidationError) as caught:
+            self.gateway.chat(self.messages, sensitivity="public")
+        self.assertIn("public", str(caught.exception))
+        self.assertEqual(self.provider.calls, 0)
+        with self.assertRaises(ValidationError):
+            self.gateway.clear_cache(partition="public")
+
+    def test_a_row_stored_under_the_wrong_partition_is_a_miss(self):
+        self.gateway.chat(self.messages, sensitivity="normal")
+        self.conn.execute(
+            "UPDATE model_cache SET sensitivity = 'pii'"
+        )
+        self.conn.commit()
+        self.assertFalse(self.gateway.chat(self.messages, sensitivity="normal").cached)
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_an_expired_row_is_a_miss_and_cleared_as_cold(self):
+        self.gateway.chat(self.messages, sensitivity="normal")
+        self._expire()
+        stats = self.gateway.cache_stats()
+        self.assertEqual((stats["expired"], stats["live"]), (1, 0))
+        self.assertFalse(self.gateway.chat(self.messages, sensitivity="normal").cached)
+        self.assertEqual(self.provider.calls, 2)
+        self._expire()
+        self.assertEqual(self.gateway.clear_cache(expired_only=True), 1)
+        self.assertEqual(self._rows(), [])
+
+    def test_ttl_zero_writes_nothing(self):
+        set_setting(self.conn, "model.cache_ttl_hours", "0")
+        self.gateway.chat(self.messages, sensitivity="normal")
+        self.gateway.chat(self.messages, sensitivity="normal")
+        self.assertEqual(self.provider.calls, 2)
+        self.assertEqual(self._rows(), [])
+
+    def test_stats_and_clear_report_each_partition(self):
+        self.gateway.chat(self.messages, sensitivity="normal")
+        self.gateway.chat(self.messages, sensitivity="pii")
+        stats = self.gateway.cache_stats()
+        self.assertEqual(
+            (stats["live"], stats["expired"], stats["partitions"]),
+            (2, 0, {"normal": 1, "pii": 1}),
+        )
+        self.assertEqual(self.gateway.clear_cache(partition="pii"), 1)
+        self.assertEqual([row["sensitivity"] for row in self._rows()], ["normal"])
+        self.assertEqual(self.gateway.clear_cache(), 1)
+        self.assertEqual(self._rows(), [])
+        actions = [
+            row["action"]
+            for row in self.conn.execute("SELECT action FROM audit ORDER BY seq")
+        ]
+        self.assertIn("model.cache_cleared", actions)
+
+
 if __name__ == "__main__":
     unittest.main()

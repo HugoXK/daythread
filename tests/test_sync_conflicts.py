@@ -749,6 +749,95 @@ class SyncConflictResolveTest(unittest.TestCase):
         self.assert_no_row(conn_c, fact_id)
 
 
+    # -- version arithmetic after a conflict -------------------------------
+    def ahead_rival(self):
+        """A stays at v1; B edits to v4 without pushing v2-v4 to A."""
+        fact = memory.add_fact(
+            self.conn_a, "person", "maya", "role", "co-founder"
+        )
+        self.push(self.conn_a, self.home_a)
+        self.pull(self.conn_b, self.home_b)
+        for value in ("b-v2", "b-v3", "b-v4"):
+            memory.edit_fact(self.conn_b, fact["id"], value=value)
+        op = dict(
+            self.conn_b.execute(
+                "SELECT * FROM sync_ops WHERE entity_id = ? AND version = 4",
+                (fact["id"],),
+            ).fetchone()
+        )
+        with self.conn_a:
+            counts = syncops.apply_ops(
+                self.conn_a, [op], str(op["device_id"])
+            )
+        self.assertEqual(counts["conflicts"], 1)
+        conflict = self.open_conflict(self.conn_a)
+        self.assertEqual(conflict["remote_version"], 4)
+        return fact["id"], conflict
+
+    def last_op(self, fact_id):
+        return self.conn_a.execute(
+            "SELECT * FROM sync_ops WHERE entity_id = ? ORDER BY version DESC "
+            "LIMIT 1",
+            (fact_id,),
+        ).fetchone()
+
+    def test_keep_local_converges_when_the_rivals_version_is_ahead(self):
+        fact_id, conflict = self.ahead_rival()
+        syncops.resolve_conflict(
+            self.conn_a,
+            conflict["id"],
+            "keep_local",
+            expected_local_version=conflict["local_version"],
+        )
+        op = self.last_op(fact_id)
+        # The op bases on the rival 4 and mints above it; a base of 1 made the
+        # peer read version 5 as a stale branch and record a second conflict.
+        self.assertEqual((op["version"], op["base_version"]), (5, 4))
+        self.assertEqual(syncops.status(self.conn_a)["conflicts"], 0)
+        self.push(self.conn_a, self.home_a)
+        counts = self.pull(self.conn_b, self.home_b)
+        self.assertEqual(counts["conflicts"], 0)
+        self.assertEqual(
+            memory.get_fact(self.conn_b, fact_id)["object"], "co-founder"
+        )
+        self.assertEqual(
+            syncops.latest_version(self.conn_a, "facts", fact_id),
+            syncops.latest_version(self.conn_b, "facts", fact_id),
+        )
+        self.assertEqual(
+            syncops.latest_version(self.conn_b, "facts", fact_id), 5
+        )
+
+    def test_a_plain_edit_after_a_conflict_is_applied_by_the_peer(self):
+        # The same arithmetic applies without a resolution: a local write may
+        # not reuse a version this database saw in the rival branch.
+        fact_id, _ = self.ahead_rival()
+        memory.edit_fact(self.conn_a, fact_id, value="a-after-conflict")
+        op = self.last_op(fact_id)
+        self.assertEqual((op["version"], op["base_version"]), (5, 4))
+        self.push(self.conn_a, self.home_a)
+        counts = self.pull(self.conn_b, self.home_b)
+        self.assertEqual(counts["conflicts"], 0)
+        self.assertEqual(
+            memory.get_fact(self.conn_b, fact_id)["object"], "a-after-conflict"
+        )
+
+    def test_a_peer_ahead_of_the_rival_version_is_not_overwritten(self):
+        fact_id, conflict = self.ahead_rival()
+        memory.edit_fact(self.conn_b, fact_id, value="b-v5")
+        syncops.resolve_conflict(
+            self.conn_a,
+            conflict["id"],
+            "keep_local",
+            expected_local_version=conflict["local_version"],
+        )
+        self.push(self.conn_a, self.home_a)
+        counts = self.pull(self.conn_b, self.home_b)
+        # B is at 5 and A's decision is also version 5: a real collision, not
+        # convergence, so B records a conflict and keeps its bytes.
+        self.assertEqual(counts["conflicts"], 1)
+        self.assertEqual(memory.get_fact(self.conn_b, fact_id)["object"], "b-v5")
+
 @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
 class SyncConflictUiTest(unittest.TestCase):
     """`/ui/conflicts` carries the sync plane's rows and can resolve them (#82)."""

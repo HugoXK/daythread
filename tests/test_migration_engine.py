@@ -60,7 +60,7 @@ class RegistryTest(unittest.TestCase):
         # taint sources; v34 adds the local embedding store; v35 adds the webhook
         # dead-letter queue and renewal state; v36 adds the per-second control
         # counters; v37 adds the connector quotas and usage windows.
-        self.assertEqual(migrations.LATEST_VERSION, 39)
+        self.assertEqual(migrations.LATEST_VERSION, 41)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:
@@ -405,6 +405,42 @@ class MigrationCliTest(unittest.TestCase):
         code, out, _ = run_cli(["--home", str(self.home), "db", "verify"])
         self.assertEqual(code, 0)
         self.assertIn("verdict:     ok", out)
+
+    def test_bounded_target_refuses_without_a_snapshot_and_writes_nothing(self):
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "1",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, _, err = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "2"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("v2", err)
+        self.assertIn("snapshot", err)
+        code, out, _ = run_cli(["--home", str(self.home), "db", "status", "--json"])
+        self.assertEqual(json.loads(out)["current"], 1)
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "2",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli(["--home", str(self.home), "db", "status", "--json"])
+        self.assertEqual(json.loads(out)["current"], 2)
+
+    def test_bounded_target_with_a_destructive_step_snapshots_and_proceeds(self):
+        code, _, _ = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "4",
+             "--no-snapshot"]
+        )
+        self.assertEqual(code, 0)
+        code, _, err = run_cli(
+            ["--home", str(self.home), "db", "migrate", "--target", "5"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(list(
+            (self.home / "backups").glob("pre-migrate-v4-to-v5-*.db")
+        ))
 
     def test_verify_fails_on_tampered_checksum(self):
         run_cli(["--home", str(self.home), "db", "migrate"])

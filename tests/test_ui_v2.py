@@ -156,6 +156,21 @@ class Palette(UiV2Test):
         self.assertEqual(ui.fuzzy_match("msgsnd", items)[0]["kind"], "run")
         self.assertEqual(ui.fuzzy_match("zzzz", items), [])
 
+    def test_theme_toggle_offers_light_and_dark(self):
+        _, _, body = self.get("/ui")
+        self.assertIn('class="theme-switch" role="group" aria-label="Theme"', body)
+        for option in ("auto", "light", "dark"):
+            self.assertIn('data-theme-option="{}"'.format(option), body)
+        self.assertIn('aria-pressed="true"', body)
+        self.assertIn("daythread-theme", body)
+        self.assertIn("(prefers-color-scheme: dark)", body)
+        self.assertNotIn("onclick=", body)
+        # Both palettes ship in the same stylesheet; dark is a token swap.
+        self.assertIn("html[data-theme=dark]", ui._CSS)
+        self.assertIn("--bg:#f4ede1", ui._CSS)
+        self.assertIn("--bg:#14100b", ui._CSS)
+        self.assertIn("--on-accent:", ui._CSS)
+
     def test_page_embeds_palette_data_and_cmdk(self):
         self.fact("maya", "send the deck")
         _, _, body = self.get("/ui")
@@ -270,8 +285,9 @@ class Security(UiV2Test):
         self.conn.commit()
         _, _, today = self.get("/ui")
         _, _, approvals = self.get("/ui/approvals")
-        self.assertEqual(today.count("<script"), 2)
-        self.assertEqual(approvals.count("<script"), 2)
+        # JSON payload + app script + the theme boot script.
+        self.assertEqual(today.count("<script"), 3)
+        self.assertEqual(approvals.count("<script"), 3)
         self.fact("xss", "<script>alert(1)</script>")
         _, _, today = self.get("/ui")
         self.assertIn("\\u003c", today)

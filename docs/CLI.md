@@ -15,12 +15,49 @@
 | `dt dlp scan --text\|--file\|-` | offline secret/PII scanning, hashes only |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--kind morning\|evening] [--length short\|standard\|long] [--deliver]` | structured, cited brief |
-| `dt ask <text> [--stream]` | model gateway (local echo by default) |
+| `dt ask <text> [--stream] [--sensitivity P]` | model gateway (local echo by default) |
 | `dt model list\|usage` | model config and usage |
+| `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
+| `dt model local list\|status [--json]` | local Ollama models and runtime health (see below) |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 | `dt profile run <scenario> [--json]` | wall/CPU/RSS/allocations + query-plan gate (see [`docs/PERFORMANCE.md`](PERFORMANCE.md)) |
 | `dt redteam [--fast] [--out report.json]` | offline red-team corpus (see below) |
+
+## Model response cache
+
+`dt ask` caches a provider answer so an identical prompt is not paid for twice.
+A cache hit is one prompt's answer handed to another request, so the cache is
+partitioned by the sensitivity of the prompt: `normal`, `pii`, `health`, and
+`secret`. The partition is part of the cache key and of every read, so:
+
+- a `normal` entry is never served to a `pii`/`health`/`secret` prompt (and the
+  reverse), even when the prompt text is identical;
+- a row stored under one partition but read under another is a miss, not a hit;
+- `secret` and `health` are **not written at all** unless
+  `model.cache_allow_sensitive=1` (default `0`). The fallback is "no cache",
+  never "cache it in `normal`";
+- an unknown partition name is refused (`2`, usage). It does not default to
+  `normal` — that would put the most sensitive prompt in the partition that is
+  shared first.
+
+TTL is `model.cache_ttl_hours` (default `24`); `0` disables writes, and an
+expired row is a miss. Entries are encrypted at rest with the local master key
+and are unreadable without it, like the rest of the store.
+
+```sh
+dt model cache stats                 # live and expired rows per partition
+dt model cache stats --json
+dt model cache clear                 # drop every entry
+dt model cache clear --partition pii # drop one partition
+dt model cache clear --expired-only  # drop only cold rows
+```
+
+**Risk tier:** T1 (local data deletion; no network, no outbound effect).
+**Undo recipe:** clearing is safe to undo — the cache is a pure optimization,
+so a cleared entry is re-fetched on the next identical prompt; nothing
+canonical is deleted. A full clear is audited as `model.cache_cleared` with the
+removed count, and the partition is recorded when one was named.
 
 ## Deprecation policy
 
@@ -45,6 +82,37 @@ it cannot name a command the parser does not define. CI regenerates it and fails
 on `git diff --exit-code`, and `tests/test_man_page.py` compares the committed
 page with a fresh render. The page lists every command and global option;
 `dt <command> --help` remains the per-command detail page.
+## Local model runtime (Ollama)
+
+`dt model local list` asks the configured Ollama runtime for its models
+(`GET {base_url}/api/tags`) and prints the names sorted ascending. An empty
+answer is not success: it prints `error: no local models at …; start the
+runtime with 'ollama serve' and pull a model` to stderr and exits 1.
+`dt model local status` reports `base_url`, `reachable`, `version`, `model`,
+and `degraded`; it exits 0 when the runtime answers and 1 when it does not,
+with the same `ollama serve` line instead of a traceback. Both commands accept
+`--json` (the global flag also works: `dt --json model local status`).
+
+The runtime is configured by six settings, writable with `dt config set`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `model.local.base_url` | `http://127.0.0.1:11434` | runtime origin; scheme `http`/`https`, no credentials, no path |
+| `model.local.kind` | `ollama` | adapter kind; only `ollama` is accepted and any other value is refused by name |
+| `model.local.model` | empty | model to request; empty resolves the first `/api/tags` name on every call |
+| `model.local.timeout_seconds` | `10` | per-request timeout; must be greater than 0 |
+| `model.local.keep_alive` | `5m` | Ollama `keep_alive` sent in the chat body (`5m`, `1h`, `-1`) |
+| `model.local.allow_remote` | `0` | permit a non-loopback base URL (also requires a `net.allow_hosts` entry) |
+
+Select it with `dt config set model.provider local.ollama` (and
+`dt config set model.model ""` so the local model is resolved from discovery).
+Every request to the runtime, including discovery and health, goes through one
+transport, `net.fetch_loopback`: a non-loopback host needs both
+`model.local.allow_remote=1` and a matching `net.allow_hosts` entry, HTTP 3xx
+is refused rather than followed, the body is capped at 1 MiB, and
+`model.egress=local_only` refuses a remote runtime regardless of those two
+settings. A stopped runtime is never started automatically; the only advice is
+`ollama serve`.
 
 ## Doctor report
 
@@ -140,7 +208,13 @@ gap, or a database that is newer than the binary.
 
 - Each migration runs in its own `BEGIN IMMEDIATE` transaction; a failure rolls
   back that migration only and leaves the previous version intact and resumable.
-- `--target N` is forward-only and bounded by the build's latest version.
+- `--target N` is forward-only and bounded by the build's latest version. On a
+  database that already holds a schema and has pending work, a bounded target
+  also requires a pre-migration snapshot: if the batch holds no destructive
+  migration the engine would take none, so `--target` refuses before writing
+  and names the target. Take a backup, or pass `--no-snapshot` explicitly to
+  accept the risk; a batch that does hold a destructive migration snapshots as
+  usual and proceeds.
 - `--dry-run` prints the plan without creating or migrating the database.
 - A batch containing a destructive migration snapshots the database to
   `$HOME/backups/pre-migrate-v<from>-to-v<to>-<utc>-<pid>.db`, created
@@ -374,7 +448,7 @@ final: approval re-runs the gate and refuses. See
 | `dt fact resolve <cluster> (--keep ID\|--merge VALUE\|--time-range)` | confirmed resolution |
 | `dt fact extract <text> [--apply]` | deterministic extraction |
 | `dt fact history <id>` | audit and history |
-| `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import |
+| `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import (`--dry-run` covers both formats) |
 | `dt entity list [--type]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
 | `dt entity merge <from> <to> [--reason] [--consent] [--dry-run]` | join two entities; `secret`/`health` facts need `--consent` and a reason |
 | `dt entity split <merge_id> [--dry-run]` | reverse one merge, driven by its move log |
@@ -1234,7 +1308,8 @@ oversize message instead of failing the whole folder.
 `.rst`, `.org`, `.adoc`) under one absolute directory, eight levels deep. A PDF
 contributes its name, relative path, byte size, and mtime only; the content is
 not extracted. Symlinks, hidden paths, and special files are skipped, one pass
-stores at most 500 documents, and a text file over 512 KiB is skipped.
+stores at most 500 documents, and a text file over 512 KiB is skipped and
+drops out of the mirror (it is not silently kept at its last indexed body).
 
 ```bash
 dt config set connector.local.files.path "/absolute/path/notes"
@@ -1245,7 +1320,7 @@ dt connector call local.files list_documents
 
 The connector is a state mirror: a note that changed is refreshed, and a note
 that was removed from the directory drops its stored item. Only a pass that
-walked the whole directory (under the 5000-entry/500-document bounds) deletes:
+walked the whole directory (under the 5000-file/500-document bounds) deletes:
 a truncated pass leaves the existing rows alone. `connector.max_items`
 (default 100) still limits how many notes one sync stores, so raise it when the
 directory is larger than the window. An empty or temporarily unmounted
@@ -1355,6 +1430,27 @@ raises the re-authorize error. `5xx`/`429`/timeout/connection reset instead
 retry three times with bounded exponential backoff and jitter, leave the token
 and connector alone, and end with `after N attempt(s)`.
 
+### OAuth scope minimization
+
+`dt connector auth <id>` requests only the scopes the connector's enabled
+actions need. Enablement is the `connector.<id>.actions` setting, a comma
+separated list of action names; leaving it unset enables every declared action,
+and an empty value enables none, so a read-only installation never asks for
+write consent.
+
+- `dt connector auth <id> --scopes` prints one scope per line and a
+  `<n> scope(s)` count, then exits without opening a browser or making a
+  request.
+- The authorization prompt names the count and the full set before the URL.
+- Every scope is checked against a per-provider allowlist; an unknown string is
+  refused with the scope and provider named, before any URL is built.
+- When an enabled action needs a scope the stored grant lacks, the connector
+  call fails with a re-authorize error naming the missing scopes. An expiring
+  token is never refreshed into a wider grant.
+- GitHub joins scopes with commas and Google/Microsoft with spaces; both parse.
+  A Microsoft `*.ReadWrite` grant satisfies its `*.Read` requirement, so an
+  existing wider grant is not sent back through consent.
+
 ### Connector sync state (Feishu/Lark tasks)
 
 `feishu.tasks` keeps its place between passes in three state keys, shown by
@@ -1410,7 +1506,7 @@ dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
 dt notifications [--limit N] | scheduler list
 dt notifications send <id> [--adapter auto|macos|linux|command] [--command PATH] [--preview] [--json]
-dt notifications flush [--limit N] [--adapter ...] [--command PATH] [--preview] [--json]
+dt notifications [--limit N] flush [--adapter ...] [--command PATH] [--preview] [--json]
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
 dt webhook sub add <source> [--provider generic|microsoft|google|feishu] [--secret S] [--events E] [--expires D] [--renew-mode manual|auto]
 dt webhook sub ls [--active] [--expiring-days N] | show|rotate|pause|resume|rm <source>

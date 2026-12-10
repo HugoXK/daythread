@@ -152,6 +152,62 @@ class OAuthTest(unittest.TestCase):
         self.assertIsNone(store.load("google.gmail"))
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_refresh_without_scope_keeps_the_stored_grant(self):
+        store = oauth.TokenStore(self.conn, self.home)
+        store.save(
+            "google.gmail",
+            {
+                "access_token": "a",
+                "refresh_token": "r",
+                "scope": "https://mail.google.com/ gmail.send",
+            },
+        )
+        # The refresh response need not echo `scope`; dropping it would leave
+        # the stored grant shorter than the provider still honours.
+        refreshed = store.save(
+            "google.gmail",
+            {"access_token": "a2", "refresh_token": "r2", "expires_in": 3600},
+            kind="refresh",
+        )
+        self.assertEqual(
+            refreshed["scope"], "https://mail.google.com/ gmail.send"
+        )
+        self.assertEqual(
+            store.load("google.gmail")["scope"],
+            "https://mail.google.com/ gmail.send",
+        )
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_refresh_with_a_narrower_scope_is_not_widened(self):
+        store = oauth.TokenStore(self.conn, self.home)
+        store.save(
+            "google.gmail",
+            {"access_token": "a", "refresh_token": "r", "scope": "gmail.send gmail.modify"},
+        )
+        refreshed = store.save(
+            "google.gmail",
+            {"access_token": "a2", "scope": "gmail.readonly"},
+            kind="refresh",
+        )
+        # A provider that narrows the grant wins: the old record must not be
+        # resurrected over an answer the provider did give.
+        self.assertEqual(refreshed["scope"], "gmail.readonly")
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_new_grant_does_not_inherit_a_previous_scope(self):
+        store = oauth.TokenStore(self.conn, self.home)
+        store.save(
+            "google.gmail",
+            {"access_token": "a", "refresh_token": "r", "scope": "gmail.send"},
+        )
+        granted = store.save(
+            "google.gmail", {"access_token": "b", "refresh_token": "r2"}
+        )
+        # Only a refresh carries a grant forward; a fresh grant is a new
+        # consent and says exactly what it was given.
+        self.assertNotIn("scope", granted)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_full_authorize_flow(self):
         set_setting(self.conn, "oauth.google.client_id", "client")
         set_setting(self.conn, "oauth.google.auth_url", "https://example.invalid/auth")
@@ -533,6 +589,137 @@ class OAuthRevocationTest(unittest.TestCase):
         with self.assertRaises(connectors.ValidationError):
             connectors.revoke(self.conn, self.home, "nope")
 
+
+class RecordingOpener:
+    """An opener that records the request it was asked to make."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, request):
+        self.calls.append(request)
+        raise AssertionError("unexpected HTTP request: {}".format(request.full_url))
+
+
+class OAuthScopeTest(unittest.TestCase):
+    """#436: the requested set is the enabled actions' union and nothing more."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_scopes_equal_enabled_actions(self):
+        set_setting(
+            self.conn,
+            "connector.google.calendar.actions",
+            "list_events,create_event",
+        )
+        spec = connectors.get_connector("google.calendar")
+        scopes = oauth.requested_scopes(
+            spec, oauth.enabled_actions(self.conn, spec)
+        )
+        table = oauth.CONNECTOR_ACTION_SCOPES["google.calendar"]
+        expected = set(oauth.IDENTITY_SCOPES["google"])
+        expected.update(table["list_events"])
+        expected.update(table["create_event"])
+        self.assertEqual(scopes, sorted(expected))
+
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        config = oauth.get_oauth_config(self.conn, "google", scopes, self.home)
+        url = oauth.build_authorization_url(
+            config, "http://127.0.0.1:1/callback", "state", "challenge"
+        )
+        params = parse_qs(urlparse(url).query)
+        self.assertEqual(params["scope"], [" ".join(sorted(expected))])
+        # A write action is absent unless it was enabled.
+        set_setting(self.conn, "connector.google.calendar.actions", "list_events")
+        only_read = oauth.requested_scopes(
+            spec, oauth.enabled_actions(self.conn, spec)
+        )
+        self.assertEqual(
+            only_read, sorted(set(oauth.IDENTITY_SCOPES["google"]) | set(table["list_events"]))
+        )
+        # A read-only install asks for the readonly scope, never the write one.
+        self.assertIn(
+            "https://www.googleapis.com/auth/calendar.readonly", only_read
+        )
+        self.assertNotIn("https://www.googleapis.com/auth/calendar", only_read)
+
+        gmail = connectors.get_connector("google.gmail")
+        set_setting(self.conn, "connector.google.gmail.actions", "list_messages")
+        gmail_read = oauth.requested_scopes(
+            gmail, oauth.enabled_actions(self.conn, gmail)
+        )
+        self.assertIn("https://www.googleapis.com/auth/gmail.readonly", gmail_read)
+        self.assertNotIn("https://www.googleapis.com/auth/gmail.modify", gmail_read)
+        self.assertNotIn("https://www.googleapis.com/auth/gmail.send", gmail_read)
+
+    def test_no_actions_requests_identity_only(self):
+        set_setting(self.conn, "connector.google.calendar.actions", "")
+        spec = connectors.get_connector("google.calendar")
+        scopes = oauth.requested_scopes(
+            spec, oauth.enabled_actions(self.conn, spec)
+        )
+        self.assertEqual(scopes, sorted(oauth.IDENTITY_SCOPES["google"]))
+
+        # Feishu has no identity scope, so an empty enablement requests nothing.
+        set_setting(self.conn, "connector.feishu.tasks.actions", "")
+        feishu = connectors.get_connector("feishu.tasks")
+        self.assertEqual(
+            oauth.requested_scopes(
+                feishu, oauth.enabled_actions(self.conn, feishu)
+            ),
+            [],
+        )
+
+    def test_unknown_scope_rejected(self):
+        with self.assertRaises(oauth.ValidationError) as caught:
+            oauth.validate_scopes("google", ["admin:everything"])
+        self.assertIn("admin:everything", str(caught.exception))
+        self.assertIn("google", str(caught.exception))
+
+        opener = RecordingOpener()
+        with self.assertRaises(oauth.ValidationError):
+            oauth.authorize(
+                self.conn,
+                self.home,
+                "google.calendar",
+                open_browser=False,
+                timeout=5,
+                scopes=["admin:everything"],
+                opener=opener,
+            )
+        self.assertEqual(opener.calls, [])
+
+    def test_missing_scope_forces_reauth(self):
+        spec = connectors.get_connector("google.gmail")
+        set_setting(
+            self.conn, "connector.google.gmail.actions", "list_messages,send"
+        )
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        oauth.TokenStore(self.conn, self.home).save(
+            "google.gmail",
+            {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "expires_at": past,
+                "scope": "https://www.googleapis.com/auth/gmail.modify",
+            },
+        )
+        opener = RecordingOpener()
+        with self.assertRaises(oauth.ReauthorizeRequired) as caught:
+            connectors._get_token(self.conn, spec, self.home, opener=opener)
+        self.assertIn("gmail.send", str(caught.exception))
+        self.assertIn("re-authorize", str(caught.exception))
+        self.assertEqual(caught.exception.missing_scopes, ["https://www.googleapis.com/auth/gmail.send"])
+        # The expired token is not refreshed into a wider grant.
+        self.assertEqual(opener.calls, [])
 
 if __name__ == "__main__":
     unittest.main()

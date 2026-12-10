@@ -373,6 +373,7 @@ manifest:
 - **预算**：每用户/每任务 token 预算，超限暂停。
 - **版本**：prompt/skill 版本化，可回滚；A/B 实验。
 - **隐私**：按数据等级路由（健康/邮件可配置不出本地）。
+- **本地运行时（#317）**：`local.ollama` 适配器复用 OpenAI 兼容的 `/chat/completions` 形状，但所有请求——对话、`/api/tags` 发现、`/api/version` 健康——只经 `net.fetch_loopback` 这一个入口发出。该函数要求目标是规范化后的 loopback 字面量（`127.0.0.1`、`::1`、`localhost`、`::ffff:127.0.0.1`）；非 loopback 主机必须同时满足 `model.local.allow_remote=1` 与 `net.allow_hosts` 匹配，且 `model.egress=local_only` 无论如何都拒绝远程运行时。3xx 不跟随、响应体 1 MiB 上限、超时在这里统一施加，因此 `local_only` 无法被绕过：`_enforce_egress` 只在 provider 声明 `local=True` 时放行，而该 provider 的每条出站请求都已被同一函数钉在 loopback（或显式允许的主机）上。
 - **护栏**：输入/输出过滤、PII 检测、注入检测。
 
 ### 4.8 Sync & Multi-device

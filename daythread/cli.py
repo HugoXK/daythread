@@ -874,6 +874,11 @@ def build_parser() -> argparse.ArgumentParser:
     connector_auth.add_argument("id")
     connector_auth.add_argument("--no-browser", action="store_true")
     connector_auth.add_argument("--timeout", type=float, default=300.0)
+    connector_auth.add_argument(
+        "--scopes",
+        action="store_true",
+        help="print the exact scope set that would be requested, then exit",
+    )
     connector_connect = connector_sub.add_parser("connect", help="connect a connector")
     connector_connect.add_argument("id")
     connector_connect.add_argument("--token-ref", default=None)
@@ -1028,12 +1033,37 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--task", default="chat")
     ask.add_argument("--no-cache", action="store_true")
     ask.add_argument("--stream", action="store_true")
+    ask.add_argument(
+        "--sensitivity",
+        default="normal",
+        help="sensitivity partition the prompt belongs to (default: normal)",
+    )
 
     model = sub.add_parser("model", help="model gateway configuration and usage")
     model_sub = model.add_subparsers(dest="model_cmd", required=True)
     model_sub.add_parser("list", help="show model config")
     model_usage = model_sub.add_parser("usage", help="show recent model usage")
     model_usage.add_argument("--limit", type=int, default=20)
+    model_cache = model_sub.add_parser("cache", help="inspect or clear the response cache")
+    cache_sub = model_cache.add_subparsers(dest="cache_cmd", required=True)
+    cache_sub.add_parser("stats", help="live and expired entries per partition")
+    cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
+    cache_clear.add_argument("--partition", default=None, help="only this partition")
+    cache_clear.add_argument("--expired-only", action="store_true")
+    model_local = model_sub.add_parser("local", help="local Ollama runtime (discovery and health)")
+    model_local_sub = model_local.add_subparsers(dest="model_local_cmd", required=True)
+    model_local_list = model_local_sub.add_parser(
+        "list", help="list models served by the local runtime"
+    )
+    model_local_list.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    model_local_status = model_local_sub.add_parser(
+        "status", help="check the local runtime, its version and its model"
+    )
+    model_local_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
 
     mcp_p = sub.add_parser("mcp", help="manage MCP stdio servers")
     mcp_sub = mcp_p.add_subparsers(dest="mcp_cmd", required=True)
@@ -1135,6 +1165,10 @@ def build_parser() -> argparse.ArgumentParser:
         "run", help="measure wall time, CPU, RSS, allocations, and query plans"
     )
     profile_run.add_argument("scenario")
+    profile_run.add_argument(
+        "--repeat", type=int, default=3,
+        help="profile the scenario N times and report the median (default 3)",
+    )
     profile_run.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
@@ -1661,13 +1695,14 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 task=args.task,
                 use_cache=not args.no_cache,
                 home=home,
+                sensitivity=args.sensitivity,
             )
             if args.as_json:
                 _print_json(response.to_dict())
             else:
                 print(response.text)
     elif cmd == "model":
-        _model(args, conn)
+        _model(args, conn, home)
     elif cmd == "mcp":
         _mcp(args, conn, home)
     elif cmd == "tick":
@@ -2296,11 +2331,15 @@ def _fact(args: argparse.Namespace, conn) -> None:
             if not path.is_file():
                 raise ValidationError("JSON import needs a file: {}".format(target))
             data = json.loads(path.read_text(encoding="utf-8"))
-            count = memory.import_json(conn, data)
+            count = memory.import_json(conn, data, dry_run=args.dry_run)
             if args.as_json:
-                _print_json({"imported": count})
+                _print_json({"imported": count, "dry_run": bool(args.dry_run)})
             else:
-                print("imported {} fact(s)".format(count))
+                print(
+                    "{} {} fact(s)".format(
+                        "would import" if args.dry_run else "imported", count
+                    )
+                )
 
 
 def _task(args: argparse.Namespace, conn, home: Path) -> None:
@@ -3218,7 +3257,24 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         result = connectors.connect(conn, args.id, token_ref=args.token_ref)
         _print_json(result) if args.as_json else print("connected {}".format(result["id"]))
     elif args.connector_cmd == "auth":
+        spec = connectors.get_connector(args.id)
+        if spec.auth != "oauth2" or not spec.oauth_provider:
+            raise ValidationError(
+                "connector {} does not use OAuth".format(args.id)
+            )
+        requested = oauth.requested_scopes(spec, oauth.enabled_actions(conn, spec))
+        if args.scopes:
+            for scope in requested:
+                print(scope)
+            print("{} scope(s)".format(len(requested)))
+            return
+
         def on_url(url: str) -> None:
+            print(
+                "Requesting {} scope(s) for {}:\n{}".format(
+                    len(requested), args.id, ", ".join(requested)
+                )
+            )
             print("Open this URL to authorize {}:\n{}".format(args.id, url))
 
         oauth.authorize(
@@ -3228,8 +3284,9 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
             open_browser=not args.no_browser,
             timeout=args.timeout,
             on_url=on_url,
+            scopes=requested,
         )
-        print("authorized {}".format(args.id))
+        print("authorized {} ({} scope(s))".format(args.id, len(requested)))
     elif args.connector_cmd == "token":
         _connector_token(args, conn, home)
     elif args.connector_cmd == "revoke":
@@ -3388,8 +3445,45 @@ def _skill(args: argparse.Namespace, conn, home: Path) -> None:
         print("uninstalled {}".format(args.id))
 
 
-def _model(args: argparse.Namespace, conn) -> None:
-    if args.model_cmd == "list":
+def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
+    if args.model_cmd == "cache":
+        gateway = models.ModelGateway(conn, home=home)
+        if args.cache_cmd == "stats":
+            stats = gateway.cache_stats()
+            if args.as_json:
+                _print_json(stats)
+                return
+            if not stats["enabled"]:
+                print("cache:        disabled (encryption unavailable or no home)")
+            else:
+                print("live:         {}".format(stats["live"]))
+                print("expired:      {}".format(stats["expired"]))
+                for name, count in stats["partitions"].items():
+                    print("  {:<8}   {}".format(name, count))
+            return
+        removed = gateway.clear_cache(
+            partition=args.partition, expired_only=args.expired_only
+        )
+        if args.as_json:
+            _print_json(
+                {
+                    "removed": removed,
+                    "partition": args.partition or "all",
+                    "expired_only": bool(args.expired_only),
+                }
+            )
+            return
+        print(
+            "cleared {} entr{} ({}{})".format(
+                removed,
+                "y" if removed == 1 else "ies",
+                args.partition or "all partitions",
+                ", expired only" if args.expired_only else "",
+            )
+        )
+    elif args.model_cmd == "local":
+        _model_local(args, conn)
+    elif args.model_cmd == "list":
         data = models.list_models(conn)
         if args.as_json:
             _print_json(data)
@@ -3426,6 +3520,42 @@ def _model(args: argparse.Namespace, conn) -> None:
                         item["ok"],
                     )
                 )
+
+
+def _model_local(args: argparse.Namespace, conn) -> None:
+    """`dt model local list|status`: discovery and health of the local runtime."""
+    provider = models.local_provider(conn)
+    if args.model_local_cmd == "list":
+        names = provider.list_local_models()
+        if args.as_json:
+            _print_json({"base_url": provider.base_url, "models": names})
+        else:
+            for name in names:
+                print(name)
+        if not names:
+            print(
+                "error: no local models at {}; start the runtime with `ollama serve` "
+                "and pull a model".format(provider.base_url),
+                file=sys.stderr,
+            )
+            args.exit_code = 1
+        return
+    health = provider.local_health()
+    if args.as_json:
+        _print_json(health)
+    else:
+        print("base_url:   {}".format(health["base_url"]))
+        print("reachable:  {}".format("yes" if health["reachable"] else "no"))
+        print("version:    {}".format(health["version"] or "-"))
+        print("model:      {}".format(health["model"] or "-"))
+        print("degraded:   {}".format("yes" if health["degraded"] else "no"))
+    if not health["reachable"]:
+        print(
+            "error: local runtime at {} is unreachable; start it with "
+            "`ollama serve`".format(health["base_url"]),
+            file=sys.stderr,
+        )
+        args.exit_code = 1
 
 
 def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
@@ -3822,6 +3952,7 @@ def _db(args: argparse.Namespace, conn) -> None:
             plan,
             accept_drift=args.db_accept_drift,
             snapshot=False if args.db_no_snapshot else None,
+            bounded=args.target is not None,
         )
         payload = migrations.status(conn)
         payload["from"] = plan.current
@@ -4335,17 +4466,58 @@ def _bench(args: argparse.Namespace) -> None:
 
 
 def _profile(args: argparse.Namespace) -> None:
-    result = perf.run_profile(args.scenario)
+    result = perf.run_profile_repeated(args.scenario, repeat=args.repeat)
+    verdict = None
+    missing = None
+    baseline = perf.load_perf_baseline()
+    if baseline is None:
+        decision = bench.baseline_missing_decision()
+        result["baseline"] = {"missing": True, "decision": decision}
+        missing = decision
+    else:
+        verdict = perf.evaluate_profile(result, baseline)
+        result["baseline"] = verdict
+        if verdict.get("missing_entry"):
+            decision = bench.baseline_missing_decision()
+            verdict["decision"] = decision
+            missing = decision
+            if not decision["exit_code"]:
+                # A feature branch is not gated, so the decision is "warn and
+                # continue" — then continue: drop the entry from the blocking set
+                # instead of announcing the warning and failing on it anyway.
+                verdict["blocking"] = [
+                    item for item in verdict["blocking"]
+                    if item != "missing_entry"
+                ]
+                verdict["pass"] = not verdict["blocking"]
+                verdict["missing_entry_warned"] = True
     if args.as_json:
         _print_json(result)
     else:
         print("profile {}".format(result["scenario"]))
-        for key in ("wall_ms", "cpu_ms", "rss_mb", "alloc_peak_mb"):
+        for key in ("p95_ms", "wall_ms", "cpu_ms", "rss_mb", "alloc_peak_mb"):
             value = result.get(key)
             print("  {:<14} {}".format(key, "unsupported" if value is None else value))
+        print("  {:<14} {}".format("repeat", result["repeat"]))
         for item in result["query_plans"]:
             print("  {:<20} {}  {}".format(
                 item["name"], "ok" if item["ok"] else "MISS", item["detail"]))
+        if verdict is not None:
+            for item in verdict["checks"]:
+                print("  baseline {:<12} {}  {} -> {}".format(
+                    item["metric"], item["verdict"], item["baseline"],
+                    item["observed"]))
+    if missing is not None:
+        if missing["exit_code"]:
+            raise BenchError(missing["message"])
+        print("warning: {}".format(missing["message"]), file=sys.stderr)
+    if verdict is not None and verdict["blocking"]:
+        raise BenchError(
+            "profile baseline breach: {}".format(", ".join(verdict["blocking"]))
+        )
+    if verdict is not None and verdict["warnings"]:
+        print("baseline warning: relative delta above the band in {}".format(
+            ", ".join(verdict["warnings"])), file=sys.stderr)
     failed = [name for name, ok in result["checks"].items() if ok is False]
     if failed:
         raise BenchError("profile failed: {}".format(", ".join(failed) or result["error"]))

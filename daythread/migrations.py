@@ -739,6 +739,7 @@ def apply(
     accept_drift: bool = False,
     snapshot: Optional[bool] = None,
     snapshot_dir: Optional[Path] = None,
+    bounded: bool = False,
 ) -> int:
     entries = registry()
     if plan_.drift:
@@ -763,12 +764,25 @@ def apply(
             )
     if not plan_.pending:
         return ApplyResult(current_version(conn))
-    _ensure_registry_table(conn)
     want_snapshot = snapshot
     if want_snapshot is None:
         want_snapshot = plan_.current > 0 and any(
             item.destructive for item in plan_.pending
         )
+    # #119: a bounded target can stop at a non-head version, and the current
+    # batch may hold no destructive migration, so the engine would take no
+    # snapshot. That is exactly the shape that strands a database with no way
+    # back, so refuse before a single byte is written unless the operator
+    # accepted the risk with `--no-snapshot` or the batch already takes one.
+    if bounded and plan_.current > 0 and not want_snapshot and snapshot is not False:
+        raise MigrationError(
+            "refusing bounded target v{}: this batch takes no pre-migration "
+            "snapshot and a partial database would have no way back; take a "
+            "backup first, or re-run with --no-snapshot to accept the risk".format(
+                plan_.target
+            )
+        )
+    _ensure_registry_table(conn)
     snapshot_path = _snapshot(conn, plan_, snapshot_dir) if want_snapshot else None
     foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
     previous_isolation = conn.isolation_level
@@ -2271,6 +2285,46 @@ def _migrate_v39(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v40(conn: sqlite3.Connection) -> None:
+    # #95: the response cache is partitioned by sensitivity.  The partition is
+    # hashed into the cache key, so a row written before this version carries a
+    # key this code can never produce for the same prompt: those rows are
+    # unreachable, not ``normal`` rows.  Nothing serves them; they sit until
+    # ``expires_at`` passes and maintenance prunes them, and the
+    # ``NOT NULL DEFAULT 'normal'`` column grants no read on its own.
+    _add_column(
+        conn, "model_cache", "sensitivity", "TEXT NOT NULL DEFAULT 'normal'"
+    )
+    _exec_script(
+        conn,
+        """
+        CREATE INDEX IF NOT EXISTS idx_model_cache_partition
+            ON model_cache(sensitivity, expires_at);
+        """,
+    )
+
+
+def _migrate_v41(conn: sqlite3.Connection) -> None:
+    # #105: the API event stream needs ids a reconnect can replay from, so the
+    # log is persisted rather than kept in memory.  The payload is JSON text of
+    # ids and scalars only (``daythread/events.py`` enforces that); retention is
+    # a bounded row count and window, trimmed by the writer.  No existing table
+    # changes, and no row is backfilled: the stream starts at the next event.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS event_log (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            type         TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_log_created
+            ON event_log(created_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2355,6 +2409,22 @@ MIGRATIONS: Tuple[Migration, ...] = (
     # v39 adds columns, but the version bump still blocks a v38 binary (#104).
     # It takes 39 because v38 is the approval scope/session migration (#359).
     Migration(39, "notification delivery attempts and ack", _migrate_v39, destructive=True),
+    # v40 adds a column, but the version bump still blocks a v39 binary.  A
+    # revert is only safe on a restored copy (#95).
+    Migration(
+        40,
+        "model cache sensitivity partition",
+        _migrate_v40,
+        destructive=True,
+    ),
+    # v41 adds a table, but the version bump still blocks a v40 binary.  A
+    # revert is only safe on a restored copy (#105).
+    Migration(
+        41,
+        "local event log for the API event stream",
+        _migrate_v41,
+        destructive=True,
+    ),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version
