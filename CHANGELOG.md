@@ -83,7 +83,11 @@
   the profile document in `durations_ms` (`null` = the child did not collect
   them, `[]` = the scenario has no steps; both block and say which), and a
   zero threshold or baseline value is refused as a recording error rather than
-  read as "no change".
+  read as "no change". The recorded baseline can be refreshed in place with
+  `dt profile run <scenario> --update-baseline` (one scenario, refused on a
+  dirty tree, a busy host or a provenance mismatch), and `.github/workflows/
+  perf-gate.yml` now profiles three scenarios on every pull request and refuses
+  a pull request that edits an already-recorded `perf.json`.
 - A data migration can now be a resumable backfill (#119). Mark it
   `kind="backfill"` and call `migrations.backfill(conn, version, name, total,
   unit)`: each unit and its marker commit together, so an interrupted
