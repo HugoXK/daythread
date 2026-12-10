@@ -1298,8 +1298,8 @@ Duplicate rule ids are refused too (`document.rules[1].id: duplicate rule id ...
 Lint writes no policy state: no policy file, setting, table or run, but it still
 opens the database like every command, so a fresh `--home` gets the empty
 database every command creates, and a document that lints clean is **not
-active** — activation is `dt policy import`. Exit codes: `0` valid, `1` invalid
-(or unreadable).
+active** — activation is `dt policy import`. Exit codes: `0` valid, `2` invalid
+or unreadable (`code: validation_error`).
 
 ### Explaining a decision
 

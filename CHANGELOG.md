@@ -1013,6 +1013,9 @@
   actually returns (#526): `durations_ms` is the sample list of the last run
   only (the runs are pooled for `p95_ms`, not for that field), and `runs`
   keeps each run's metrics with no samples in it.
+- `docs/CLI.md` no longer tells readers that `dt policy lint` exits `1` for an
+  invalid or unreadable document: it names `2` with `code: validation_error`,
+  as measured and as the page's exit-code table already said (#487).
 
 ## 0.24.0 — brand and UI redesign
 
