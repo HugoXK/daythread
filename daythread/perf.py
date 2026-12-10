@@ -491,6 +491,36 @@ def describe_breaches(scenario: str, verdict: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def update_refusals(profile: Dict[str, Any]) -> List[str]:
+    """Why this profile must not become the recorded baseline, if it must not.
+
+    The recorder writes the gate's own input, so a profile the gate would reject
+    cannot reach the file. Two ways that happens today: a metric with no
+    measurement (`p95_ms` from a scenario with no sampled steps, `rss_mb` on a
+    host where RSS is unsupported) is written as ``null``, and
+    `_validate_perf_baseline` then refuses the whole file; and a profile whose
+    own ``checks`` say the scenario or the query plan failed would be recorded
+    as the reference the next run is measured against.
+    """
+    refusals = []
+    for name, ok in sorted((profile.get("checks") or {}).items()):
+        if ok is False:
+            refusals.append("check {} failed".format(name))
+    for metric in PERF_METRICS:
+        value = profile.get(metric)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            refusals.append(
+                "{} is {}: a baseline needs a measured number".format(
+                    metric, "unsupported on this host" if value is None else repr(value)
+                )
+            )
+        elif value <= 0:
+            refusals.append(
+                "{} is {}: a baseline needs a positive number".format(metric, value)
+            )
+    return refusals
+
+
 def update_perf_baseline(
     profile: Dict[str, Any],
     root: Optional[Path] = None,
@@ -498,6 +528,13 @@ def update_perf_baseline(
     load_reader=None,
 ) -> Dict[str, Any]:
     """Record one scenario's metrics; every other entry is left byte-identical."""
+    # Refuse before anything else: an unusable profile is a bug in the caller,
+    # not a machine-state problem, and no write may happen on that path.
+    refusals = update_refusals(profile)
+    if refusals:
+        raise bench.BenchBaselineError(
+            "baseline update refused: {}".format("; ".join(refusals))
+        )
     repo_root = _repo_root(root)
     bench.require_update_allowed(explicit, repo_root, load_reader)
     path = _perf_baseline_path(root)
