@@ -384,13 +384,60 @@ def _check_title(run: Dict[str, Any]) -> str:
     return ""
 
 
+# What counts as green. Everything else -- `skipped`, `neutral`, an unknown
+# word from a newer API -- is not green, so a name this script does not
+# recognise fails closed instead of passing.
+GREEN_STATES = frozenset({"success", "pass"})
+# A context that is queued or running has no completion timestamp, and it is the
+# current state of that name: it must be able to displace an older success.
+PENDING_STATES = frozenset({
+    "queued", "in_progress", "waiting", "pending", "expected", "requested",
+})
+
+
+def state_rank(state: str) -> int:
+    """Worse states rank higher: a tie is settled towards the worse reading."""
+    if state in GREEN_STATES:
+        return 0
+    if state in PENDING_STATES:
+        return 1
+    return 2
+
+
+def replaces(new: Dict[str, Any], held: Dict[str, Any]) -> bool:
+    """Whether `new` should take the place of `held` for the same name.
+
+    Newest wins when both readings are dated. When one is undated -- a queued
+    check run has neither `started_at` nor `completed_at` -- time cannot decide,
+    so the worse reading wins: a queued run displaces an older success, an older
+    success never displaces a run that is still going, and two readings in the
+    same second are settled by severity rather than by the order the API
+    happened to return them in. Nothing here reads the list order.
+    """
+    new_rank, held_rank = state_rank(new["state"]), state_rank(held["state"])
+    new_at = parse_instant_field(new.get("at"))
+    held_at = parse_instant_field(held.get("at"))
+    if new_at is not None and held_at is not None:
+        if new_at != held_at:
+            return new_at > held_at
+        return new_rank > held_rank
+    if new_at is None and held_at is None:
+        return new_rank > held_rank
+    if new_at is None:
+        # Undated and newer-looking: it may be the current run, so it wins only
+        # when it is not better than what is already held.
+        return new_rank >= held_rank
+    # Dated against an undated reading: only a strictly worse state displaces it,
+    # because the undated one may be the run that is happening now.
+    return new_rank > held_rank
+
+
 def context_states(client: Client, repo: str, sha: str) -> Dict[str, Dict[str, Any]]:
-    """Newest state per context, from commit statuses and check runs alike.
+    """The current state per context, from commit statuses and check runs alike.
 
     The API returns statuses newest-first and check runs in their own order, and
-    this repository produces duplicate check-run names, so a name is only
-    replaced when the incoming reading is strictly newer. A tie keeps the
-    reading already held: order alone never decides.
+    this repository produces duplicate names, so a reading is only accepted when
+    `replaces()` says it is newer or worse. List order never decides.
     """
     states: Dict[str, Dict[str, Any]] = {}
 
@@ -398,14 +445,12 @@ def context_states(client: Client, repo: str, sha: str) -> Dict[str, Dict[str, A
                source: str) -> None:
         if not name:
             return
+        reading = {"state": state, "at": at, "description": description,
+                   "source": source}
         held = states.get(name)
-        if held is not None:
-            held_at = parse_instant_field(held.get("at"))
-            new_at = parse_instant_field(at)
-            if new_at is None or (held_at is not None and new_at <= held_at):
-                return
-        states[name] = {"state": state, "at": at, "description": description,
-                        "source": source}
+        if held is not None and not replaces(reading, held):
+            return
+        states[name] = reading
 
     for status in safe_get(
         client, "/repos/{}/commits/{}/statuses?per_page=100".format(repo, sha), []
@@ -489,8 +534,7 @@ def collect(
         states = context_states(client, repo, sha)
         others = [name for name in required if name != FENCE_CONTEXT]
         pending = [
-            name for name in others
-            if states.get(name, {}).get("state") not in ("success", "pass")
+            name for name in others if states.get(name, {}).get("state") not in GREEN_STATES
         ]
         stamps = [parse_instant_field(states.get(name, {}).get("at")) for name in others]
         stamps = [stamp for stamp in stamps if stamp is not None]
@@ -534,10 +578,6 @@ def collect(
 def sign(db: Client, repo: str, candidate: Dict[str, Any], now: datetime) -> Optional[str]:
     """Re-evaluate everything, then post the status and one audit comment."""
     number = candidate["pr"]
-    fresh = safe_get(db, "/repos/{}/pulls/{}".format(repo, number), {})
-    head = str((fresh.get("head") or {}).get("sha") or "")
-    if head != candidate["head_sha"]:
-        return "skip:head-moved"
     # Conditions 1 and 4 are read again here: a context can turn red between the
     # report and the write, and the report is not the authority.
     again = next(
@@ -545,7 +585,13 @@ def sign(db: Client, repo: str, candidate: Dict[str, Any], now: datetime) -> Opt
     )
     if again is None:
         return "skip:pr-gone"
-    again["sha_unchanged"] = True
+    # The head is read last, after the state read, so condition 5 is decided from
+    # the freshest head there is and not from the one `collect()` saw.
+    fresh = safe_get(db, "/repos/{}/pulls/{}".format(repo, number), {})
+    head = str((fresh.get("head") or {}).get("sha") or "")
+    again["sha_unchanged"] = head == candidate["head_sha"]
+    if not again["sha_unchanged"]:
+        return "skip:head-moved"
     decision = decide(again, now)
     if decision["action"] != "sign":
         return "skip:re-evaluated-" + decision["reason"]

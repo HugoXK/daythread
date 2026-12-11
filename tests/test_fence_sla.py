@@ -344,6 +344,54 @@ class ContextStatesTest(unittest.TestCase):
         )
         self.assertEqual(states["review-gate-runner"]["state"], "failure")
 
+    def test_a_queued_run_without_timestamps_displaces_an_older_success(self):
+        # A queued check run has neither started_at nor completed_at, so time
+        # cannot order it: it is still the current state of that name and must
+        # not leave an older success standing, whichever list is read first.
+        success = {"context": "ci-ok", "state": "success",
+                   "updated_at": "2026-12-11T11:00:00Z"}
+        queued = {"name": "ci-ok", "status": "queued", "conclusion": None,
+                  "started_at": None, "completed_at": None}
+        # The queued run is the current state whichever order it arrives in:
+        # across the two sources, and inside the check-run list either way.
+        self.assertEqual(self._states([success], [queued])["ci-ok"]["state"], "queued")
+        self.assertEqual(self._states([], [queued, success])["ci-ok"]["state"], "queued")
+        self.assertEqual(self._states([], [success, queued])["ci-ok"]["state"], "queued")
+
+    def test_a_same_second_success_and_failure_fails_closed(self):
+        moment = "2026-12-11T11:00:00Z"
+        for pair in (
+            [{"context": "ci-ok", "state": "success", "updated_at": moment},
+             {"context": "ci-ok", "state": "failure", "updated_at": moment}],
+            [{"context": "ci-ok", "state": "failure", "updated_at": moment},
+             {"context": "ci-ok", "state": "success", "updated_at": moment}],
+        ):
+            states = self._states(pair, [])
+            self.assertEqual(states["ci-ok"]["state"], "failure")
+
+    def test_an_undated_failure_displaces_a_dated_success(self):
+        states = self._states(
+            [{"context": "ci-ok", "state": "success",
+              "updated_at": "2026-12-11T11:00:00Z"}],
+            [{"name": "ci-ok", "status": "completed", "conclusion": "failure",
+              "completed_at": None}],
+        )
+        self.assertEqual(states["ci-ok"]["state"], "failure")
+
+    def test_an_skipped_context_is_not_green(self):
+        states = self._states(
+            [{"context": "ci-ok", "state": "pending",
+              "updated_at": "2026-12-11T11:00:00Z"}],
+            [{"name": "ci-ok", "status": "completed", "conclusion": "skipped",
+              "completed_at": "2026-12-11T11:10:00Z"}],
+        )
+        self.assertNotIn(states["ci-ok"]["state"], fence_sla.GREEN_STATES)
+
+    def test_the_ranking_orders_green_below_pending_below_bad(self):
+        self.assertLess(fence_sla.state_rank("success"), fence_sla.state_rank("queued"))
+        self.assertLess(fence_sla.state_rank("queued"), fence_sla.state_rank("failure"))
+        self.assertEqual(fence_sla.state_rank("success"), fence_sla.state_rank("pass"))
+
     def test_an_unreadable_context_is_not_green(self):
         client = FakeClient({})
         candidate = {
@@ -490,6 +538,36 @@ class JsonTest(unittest.TestCase):
         document = json.loads(out.getvalue())
         self.assertEqual(document["candidates"][0]["action"], "wait")
         self.assertIn("Fence-missing: r#535", err.getvalue())
+
+
+class SignTest(unittest.TestCase):
+    """`sign()` decides on its own reads, not on the report it was handed."""
+
+    def test_a_head_move_after_the_state_read_aborts_the_write(self):
+        client = FakeClient({"/repos/o/r/pulls/7": {"head": {"sha": OTHER}}})
+        with mock.patch.object(fence_sla, "collect", return_value=[candidate(pr=7)]):
+            outcome = fence_sla.sign(client, "o/r", candidate(pr=7), NOW)
+        self.assertEqual(outcome, "skip:head-moved")
+        self.assertEqual(client.writes, [])
+
+    def test_a_still_decision_writes_one_status_and_one_comment(self):
+        client = FakeClient({"/repos/o/r/pulls/7": {"head": {"sha": SHA}}})
+        with mock.patch.object(fence_sla, "collect", return_value=[candidate(pr=7)]):
+            outcome = fence_sla.sign(client, "o/r", candidate(pr=7), NOW)
+        self.assertIsNone(outcome)
+        self.assertEqual(len(client.writes), 2)
+        self.assertIn("/statuses/" + SHA, client.writes[0][0])
+        self.assertEqual(client.writes[0][1]["context"],
+                         fence_sla.FENCE_CONTEXT)
+        self.assertIn("Fence-auto:", client.writes[1][1]["body"])
+
+    def test_a_re_evaluated_wait_writes_nothing(self):
+        stale = candidate(pr=7, other_green=False, pending=["ci-ok"])
+        client = FakeClient({"/repos/o/r/pulls/7": {"head": {"sha": SHA}}})
+        with mock.patch.object(fence_sla, "collect", return_value=[stale]):
+            outcome = fence_sla.sign(client, "o/r", candidate(pr=7), NOW)
+        self.assertEqual(outcome, "skip:re-evaluated-other-contexts")
+        self.assertEqual(client.writes, [])
 
 
 if __name__ == "__main__":  # pragma: no cover
