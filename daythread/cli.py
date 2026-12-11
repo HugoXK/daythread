@@ -3494,7 +3494,7 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
                 result["id"],
                 result["items"],
                 result["inserted"],
-                " (page cap reached; the rest is listed on the next sync)"
+                " ({})".format(connectors.cap_notice(result))
                 if result.get("cap_hit")
                 else "",
             )

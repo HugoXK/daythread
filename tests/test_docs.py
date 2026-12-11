@@ -291,6 +291,21 @@ class ConnectorSyncDocsTest(unittest.TestCase):
     def test_connector_section_defines_cap_hit(self):
         self.assertIn("cap_hit", self._connector_section())
 
+    def test_connector_section_defines_the_cap_reason_and_its_remedy(self):
+        section = self._connector_section()
+        for token in ("cap_reason", "cap_resumes", "cap_limit", "connector.max_items"):
+            self.assertIn(token, section)
+
+    def test_connector_section_names_every_cap_reason_and_its_own_bound(self):
+        # A reason that is documented without its bound lets a consumer offer a
+        # remedy that cannot work: GitHub's page constant is not the window.
+        section = self._connector_section()
+        for reason in ("page", "window", "scan_budget", "document_cap", "pages",
+                       "provider"):
+            self.assertIn("`{}`".format(reason), section)
+        for bound in ("GITHUB_MAX_PAGES", "5000", "500", "connector.max_items"):
+            self.assertIn(bound, section)
+
     def test_connector_section_says_reset_clears_the_whole_sync_state(self):
         self.assertIn("clears the whole stored sync state", self._connector_section())
 

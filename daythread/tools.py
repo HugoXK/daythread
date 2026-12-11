@@ -574,7 +574,7 @@ def connector_sync(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     result = connectors.sync(ctx.conn, connector_id, home=ctx.home)
     summary = "synced {} ({} new item(s))".format(connector_id, result["inserted"])
     if result.get("cap_hit"):
-        summary += " — page cap reached, more on the next sync"
+        summary += " — " + connectors.cap_notice(result)
     return ToolResult(summary=summary, data=result)
 
 

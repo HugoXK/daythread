@@ -3768,7 +3768,9 @@ def connections_page(
         if kind == "sync":
             extra = ""
             if notice.get("cap_hit"):
-                extra = " More rows are queued; sync again to drain them."
+                from . import connectors
+
+                extra = " " + connectors.cap_notice(notice)
             notice_html = (
                 '<p class="conn-notice" role="status" data-sync-notice>'
                 "Synced <strong>{name}</strong>: {inserted} new of {items} "

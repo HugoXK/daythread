@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from daythread import connector_governor as governor
-from daythread import connectors, maintenance, obs
+from daythread import connectors, maintenance, obs, tools
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import EgressDenied, ProviderError, ValidationError
@@ -767,6 +767,103 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("file:n149.md", ids)
         self.assertEqual(len(ids), 100)
 
+    def _notes(self, count, root=None):
+        root = root or (Path(self.tmp.name) / "notes")
+        root.mkdir(exist_ok=True)
+        for index in range(count):
+            (root / "n{:03d}.md".format(index)).write_text(
+                "# note {}\n\nbody {}".format(index, index), encoding="utf-8"
+            )
+        return root
+
+    def _stored_ids(self):
+        rows = self.conn.execute(
+            "SELECT external_id FROM connector_items WHERE connector = 'local.files'"
+        ).fetchall()
+        return {row[0] for row in rows}
+
+    def test_a_window_cut_names_the_bound_and_the_remedy(self):
+        root = self._notes(150)
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        for _ in range(3):
+            result = connectors.sync(self.conn, "local.files")
+            self.assertTrue(result["cap_hit"])
+            self.assertEqual(result["cap_reason"], "window")
+            self.assertFalse(result["cap_resumes"])
+            self.assertNotIn("file:n149.md", self._stored_ids())
+        self.assertEqual(len(self._stored_ids()), 100)
+        notice = connectors.cap_notice(result)
+        self.assertIn("connector.max_items", notice)
+        self.assertNotIn("next sync", notice)
+        self.assertNotIn("drain", notice)
+        summary = tools.connector_sync(
+            tools.ToolContext(
+                conn=self.conn, home=Path(self.tmp.name), run_id="run-window"
+            ),
+            {"connector": "local.files"},
+        ).summary
+        self.assertIn("connector.max_items", summary)
+        self.assertNotIn("next sync", summary)
+        self.assertNotIn("drain", summary)
+        code, out, err = run_cli(
+            [
+                "--home", self.tmp.name,
+                "--db", str(Path(self.tmp.name) / "db.sqlite"),
+                "connector", "sync", "local.files",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("connector.max_items", out)
+        self.assertNotIn("next sync", out)
+        self.assertNotIn("drain", out)
+        set_setting(self.conn, "connector.max_items", "150")
+        wide = connectors.sync(self.conn, "local.files")
+        self.assertFalse(wide["cap_hit"])
+        self.assertIsNone(wide["cap_reason"])
+        self.assertEqual(len(self._stored_ids()), 150)
+
+    def test_a_resumable_cut_keeps_the_drain_wording(self):
+        # A feishu task page persists a token and a floor, and a task window cut
+        # resumes from the floor: both drain on their own, so "the next sync
+        # continues" is true there and stays.
+        self.assertEqual(
+            connectors.cap_notice({"cap_reason": "page", "cap_resumes": True}),
+            "page cap reached, more on the next sync",
+        )
+        self.assertIn(
+            "the next sync continues the drain",
+            connectors.cap_notice(
+                {"cap_reason": "window", "cap_resumes": True, "cap_limit": 100}
+            ),
+        )
+
+    def test_a_scan_budget_cut_names_the_bound_and_not_a_next_sync(self):
+        root = self._notes(6)
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        with mock.patch.object(connectors, "FILES_MAX_SCANNED", 5):
+            result = connectors.sync(self.conn, "local.files")
+        self.assertTrue(result["cap_hit"])
+        self.assertEqual(result["cap_reason"], "scan_budget")
+        self.assertFalse(result["cap_resumes"])
+        notice = connectors.cap_notice(result)
+        self.assertIn("5-entry scan budget", notice)
+        self.assertNotIn("next sync", notice)
+        self.assertNotIn("drain", notice)
+
+    def test_a_document_cap_cut_names_the_bound(self):
+        root = self._notes(connectors.FILES_MAX_DOCUMENTS + 1)
+        set_setting(self.conn, "connector.local.files.path", str(root))
+        connectors.connect(self.conn, "local.files")
+        result = connectors.sync(self.conn, "local.files")
+        self.assertTrue(result["cap_hit"])
+        self.assertEqual(result["cap_reason"], "document_cap")
+        self.assertFalse(result["cap_resumes"])
+        notice = connectors.cap_notice(result)
+        self.assertIn("500-document cap", notice)
+        self.assertNotIn("next sync", notice)
+
     def test_local_files_exact_document_cap_is_complete(self):
         root = Path(self.tmp.name) / "notes"
         root.mkdir()
@@ -1505,6 +1602,9 @@ END:VCALENDAR
         self.assertEqual(len(items), 50)
         self.assertFalse(items.complete)
         self.assertEqual(len(opener.requests), 1)
+        # A refused next link is no ceiling of ours, so it declares no number.
+        self.assertEqual(items.cap_reason, "provider")
+        self.assertIsNone(items.cap_limit)
 
     def test_github_page_cap_leaves_the_pass_incomplete(self):
         pages = [
@@ -1527,6 +1627,43 @@ END:VCALENDAR
         self.assertTrue(items.capped)
         self.assertEqual(items.pages, connectors.GITHUB_MAX_PAGES)
         self.assertEqual(len(opener.requests), connectors.GITHUB_MAX_PAGES)
+        # The walk knows which of its own bounds stopped it; the item window is
+        # not it, so the listing carries the page constant and its number.
+        self.assertEqual(items.cap_reason, "pages")
+        self.assertEqual(items.cap_limit, connectors.GITHUB_MAX_PAGES)
+
+    def test_a_github_page_cap_names_github_max_pages_not_the_item_window(self):
+        # With the window above the listing length only the page constant can
+        # explain the short pass, so the notice must not offer to raise
+        # connector.max_items: the next sync starts at page one again.
+        self._connect_github()
+        set_setting(self.conn, "connector.max_items", "200")
+        pages = []
+        for number in range(connectors.GITHUB_MAX_PAGES):
+            threads = [
+                github_thread(str(1000 + number * 50 + index))
+                for index in range(50)
+            ]
+            link = '<https://api.github.com/notifications?page={}>; rel="next"'.format(
+                number + 2
+            )
+            pages.append((threads, {"link": link}))
+        with mock.patch.object(
+            connectors, "_get_token", return_value={"access_token": "secret"}
+        ):
+            result = connectors.sync(
+                self.conn, "github.notifications", opener=PagedGitHubEndpoint(pages)
+            )
+        self.assertEqual(result["inserted"], 150)
+        self.assertTrue(result["cap_hit"])
+        self.assertEqual(result["cap_reason"], "pages")
+        self.assertEqual(result["cap_limit"], connectors.GITHUB_MAX_PAGES)
+        self.assertFalse(result["cap_resumes"])
+        notice = connectors.cap_notice(result)
+        self.assertIn("GITHUB_MAX_PAGES", notice)
+        self.assertIn("raising connector.max_items cannot reach", notice)
+        self.assertNotIn("raise it to index", notice)
+        self.assertNotIn("next sync continues", notice)
 
     def test_github_last_full_page_with_prev_only_is_complete(self):
         first = [github_thread(str(index)) for index in range(50)]
