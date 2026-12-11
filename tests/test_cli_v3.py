@@ -469,6 +469,34 @@ class PolicyLintTest(unittest.TestCase):
         self.assertIn("document.rules[1].match.nope", err)
         self.assertIn("unknown match dimension", err)
 
+    def test_lint_activates_nothing_and_writes_no_policy_state(self):
+        # docs/CLI.md: "Lint writes no policy state: no policy file, setting,
+        # table or run, but it still opens the database like every command".
+        from daythread import policy, policy_store
+        from daythread.db import connect
+
+        path = Path(self.home) / "candidate.json"
+        path.write_text(json.dumps(self.VALID), encoding="utf-8")
+        code, _, err = run_cli(
+            ["--json", "--home", self.home, "policy", "lint", str(path)]
+        )
+        self.assertEqual(code, 0, err)
+
+        database = Path(self.home) / "daythread.db"
+        self.assertTrue(database.exists(), "lint must still open the database")
+        conn = connect(database)
+        try:
+            self.assertEqual(policy.load_policy(conn), dict(policy.DEFAULTS))
+            self.assertIsNone(policy_store.active_version(conn))
+        finally:
+            conn.close()
+        # Nothing beyond the input, the database and the backup directory every
+        # command creates: no policy file, and no new table or run beside it.
+        self.assertEqual(
+            sorted(p.name for p in Path(self.home).iterdir()),
+            ["backups", "candidate.json", "daythread.db"],
+        )
+
     def test_lint_rejects_a_regex_looking_pattern_naming_the_field(self):
         document = json.loads(json.dumps(self.VALID))
         document["rules"][0]["match"]["url_host"] = r"^api\.example\.com$"
@@ -476,6 +504,36 @@ class PolicyLintTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("document.rules[0].match.url_host", err)
         self.assertIn("regex-looking", err)
+
+    def test_lint_refuses_a_missing_document_with_the_documented_exit(self):
+        # docs/CLI.md: "Exit codes: 0 valid, 2 invalid or unreadable
+        # (`code: validation_error`)". The invalid half is covered above; this is
+        # the unreadable half, which no test exercised when the doc changed.
+        code, _, err = run_cli(
+            ["--json", "--home", self.home, "policy", "lint",
+             str(Path(self.home) / "absent.json")]
+        )
+        self.assertEqual(code, 2)
+        document = json.loads(err.splitlines()[0])
+        self.assertEqual(document["code"], "validation_error")
+        self.assertIn("cannot read policy document", document["detail"])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root can read a 0o000 file")
+    def test_lint_refuses_an_unreadable_document_with_the_documented_exit(self):
+        path = Path(self.home) / "policy.json"
+        path.write_text(json.dumps(self.VALID), encoding="utf-8")
+        path.chmod(0o000)
+        try:
+            code, _, err = run_cli(
+                ["--json", "--home", self.home, "policy", "lint", str(path)]
+            )
+        finally:
+            path.chmod(0o600)
+        self.assertEqual(code, 2)
+        document = json.loads(err.splitlines()[0])
+        self.assertEqual(document["code"], "validation_error")
+        self.assertIn("cannot read policy document", document["detail"])
 
     def test_lint_rejects_duplicate_rule_ids(self):
         document = json.loads(json.dumps(self.VALID))
