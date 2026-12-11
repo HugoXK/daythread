@@ -185,10 +185,41 @@ class ParseRequestTest(unittest.TestCase):
         self.assertEqual(parsed["at"], created)
         self.assertEqual(parsed["declared_offset_m"], -80)
 
-    def test_a_request_without_a_parsable_time_is_not_a_request(self):
-        self.assertIsNone(fence_sla.parse_request([
-            self._comment("Fence-request: {}".format(SHA))
-        ]))
+    def test_a_request_without_a_parsable_time_is_still_a_request(self):
+        parsed = fence_sla.parse_request([
+            self._comment("Fence-request: {} at garbage".format(SHA))
+        ])
+        self.assertIsNotNone(parsed)
+        self.assertIsNone(parsed["declared_offset_m"])
+        report = fence_sla.decide(candidate(request=parsed), NOW)
+        self.assertEqual(report["action"], "wait")
+        self.assertEqual(report["reason"], "request-malformed")
+
+    def test_a_malformed_newer_request_does_not_fall_back_to_an_older_one(self):
+        # The reviewer's counterexample: an older valid request must not stay in
+        # force after the requester posts a newer, unreadable replacement.
+        old = NOW - timedelta(minutes=31)
+        parsed = fence_sla.parse_request([
+            self._comment(self._body(old), created_at=old),
+            self._comment("Fence-request: {} at garbage".format(SHA)),
+        ])
+        self.assertIsNone(parsed["declared_offset_m"])
+        report = fence_sla.decide(candidate(request=parsed), NOW)
+        self.assertEqual(report["action"], "wait")
+        self.assertEqual(report["reason"], "request-malformed")
+        self.assertFalse(report["conditions"]["3"])
+
+    def test_the_same_two_comments_in_the_other_order_agree(self):
+        old = NOW - timedelta(minutes=31)
+        parsed = fence_sla.parse_request([
+            self._comment("Fence-request: {} at garbage".format(SHA)),
+            self._comment(self._body(old), created_at=old),
+        ])
+        self.assertIsNone(parsed["declared_offset_m"])
+        self.assertEqual(
+            fence_sla.decide(candidate(request=parsed), NOW)["reason"],
+            "request-malformed",
+        )
 
     def test_a_request_without_a_server_timestamp_is_not_a_request(self):
         comment = {"body": self._body(NOW), "user": {"login": "HugoXK"}}

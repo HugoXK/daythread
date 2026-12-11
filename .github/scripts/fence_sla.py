@@ -119,28 +119,36 @@ def parse_request(comments: Iterable[Dict[str, Any]]) -> Optional[Dict[str, Any]
     """Newest ``Fence-request`` line, aged from the comment's own ``created_at``.
 
     The declared ``at`` is kept for the mismatch check but is never the age
-    source: a commenter controls the body, not the server timestamp. A malformed
-    declaration still counts as a request (so it cannot fall back to an older,
-    valid one and sign under the requester's nose) and is flagged instead.
+    source: a commenter controls the body, not the server timestamp. A comment
+    whose line starts with ``Fence-request:`` but cannot be parsed is still the
+    newest request -- it is returned with ``declared_offset_m`` of ``None`` and
+    refuses to start a clock -- so a malformed replacement can never fall back
+    to the older request it was meant to supersede.
     """
     newest: Optional[Dict[str, Any]] = None
     for comment in comments or []:
         created = parse_instant_field(comment.get("created_at"))
         if created is None:
             continue
+        requested = False
         declared = None
         match = None
         for line in strip_code(str(comment.get("body") or "")):
-            match = REQUEST_RE.match(line.strip())
-            if match:
-                declared = parse_instant(match.group(2))
-        if match is None:
+            stripped = line.strip()
+            if stripped.startswith("Fence-request:"):
+                # A line that claims to be a request is one even when it is
+                # unreadable: the newest claim has to win, or a typo would leave
+                # an older request the requester meant to replace in force.
+                requested = True
+                match = REQUEST_RE.match(stripped)
+                declared = parse_instant(match.group(2)) if match else None
+        if not requested:
             continue
         offset = None
-        if declared is not None:
+        if declared is not None and match is not None:
             offset = int((declared - created).total_seconds() // 60)
         found = {
-            "sha": match.group(1),
+            "sha": match.group(1) if match else "",
             "at": created,
             "declared": declared,
             "declared_offset_m": offset,
@@ -210,6 +218,12 @@ def decide(candidate: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         action, reason = "skip:auto-signed", "auto-signed"
     elif request is None:
         action, reason = "wait", "no-request"
+    elif problem in ("request-malformed", "request-backdated", "request-future",
+                     "request-unauthorised"):
+        # A request that cannot start a clock is reported as such even when it
+        # also names another sha: it is the newest claim, and the alarm has to
+        # name it rather than point at an older, valid-looking request.
+        action, reason = "wait", problem
     elif request.get("sha") != head:
         action, reason = "skip:request-sha", "request-sha"
     elif problem is not None:
