@@ -21,7 +21,8 @@ snapshot has no entry for a context, from whether a workflow job exists.
 `review-gate` is **not** required: it is an advisory check the gate script posts, so
 branch protection does not block on it, and it can be `BLOCKED` before a reviewer has
 voted. The PASS judgement lives in that check, not in the `review-gate-runner` job
-that publishes it: a BLOCKED evaluation prints `review-gate: BLOCKED` and still
+that publishes it: a non-passing evaluation publishes a check-run titled
+`review-gate: BLOCKED` and prints `review-gate: <sha7> failure — <summary>`, then
 exits 0, so the job's success says only that the gate ran and repainted its check at
 the head. It is still fatal in practice — `check-verdict.sh:177-182` reads
 `gh pr checks` (the latest run per context) and refuses `MERGE OK` on any red line,
