@@ -1,9 +1,19 @@
-"""Structural guards for `.github/workflows/ci.yml` (#314).
+"""Structural guards for `.github/workflows/ci.yml` (#314, #538).
 
 One head used to accumulate several identical `ci` runs, and draining that
 queue by cancelling runs left `ci-ok` red on a head whose code was green. The
 chosen mechanism here is a `concurrency` group keyed on the pull-request
 number (path B of #314) plus a `push` trigger restricted to `main` and tags.
+
+#538 separated the two event classes that used to share one trigger list.
+`edited` stays: a body fixed after a red `security-review` must be repairable
+at the same head, which is how `#532` was saved (run `48606150959` at
+`ae510e5d`). `labeled` is gone: a verdict, risk, size or area flip changes no
+byte of the head, and it started a full four-version matrix on that unchanged
+head. `#531` accumulated three `ci` runs on one unchanged head; one never
+started, because the concurrency group superseded it pending, and the other two
+ran the full matrix. The cost is named in `docs/REVIEW.md`: a label
+applied after the matrix ran does not re-run `security-review` by itself.
 
 Every assertion is made on values parsed by :func:`tests.test_workflows.parse_workflow`,
 never on a substring of the file: a test that greps for `concurrency` would pass
@@ -12,8 +22,9 @@ on a commented-out line. YAML shapes the parser does not understand raise
 
 Boundary: this is a structural guard on one workflow file. It cannot tell
 whether GitHub honours `concurrency` for a given event; it can only pin what
-the file declares, and the negative control at the bottom proves the guard
-rejects the shape this card exists to remove.
+the file declares. The negative controls at the bottom prove the guard rejects
+both shapes this card exists to keep apart: a labelled trigger (a matrix on
+unchanged bytes) and a dropped `edited` (no same-head repair path).
 """
 
 import copy
@@ -24,10 +35,12 @@ from tests.test_workflows import parse_workflow
 
 CI = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
 
-# Path B of #314: the trigger set is kept (a late `risk:T3` label and a body
-# fixed after a red run must both re-run `security-review`), and the duplicate
-# runs are removed by grouping instead.
-PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "edited", "labeled"]
+# #538: `edited` is load-bearing (the same-head repair path) and `labeled` is
+# the defect (a full matrix on bytes nobody changed). The guard checks both
+# directions, because dropping the two together is the over-correction that
+# removes the repair path while removing the waste.
+PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "edited"]
+LABEL_EVENTS = ["labeled", "unlabeled"]
 PUSH_BRANCHES = ["main"]
 PUSH_TAGS = ["*"]
 GROUP_KEY = "github.event.pull_request.number"
@@ -57,34 +70,52 @@ CI_OK_NEEDS = [
     "required-checks",
 ]
 
-# The shape this card removes: both `push:` and `pull_request:` unfiltered, and
-# no `concurrency` at all. It is parsed by the same parser as the real file, so
-# the negative control fails for the reason the guard states, not for a YAML
-# error.
-OLD_TRIGGER_YAML = """name: ci
-
-on:
-  push:
-  pull_request:
-    types: [opened, synchronize, reopened, edited, labeled]
-"""
-
-# Path A of #314 — narrowing the trigger set — is not the decision taken here.
-# The guard must still refuse it if someone swaps the mechanism without saying
-# so, because a dropped `labeled` event silently stops re-running
-# `security-review` for a late `risk:T3` label.
-NARROWED_TRIGGER_YAML = """name: ci
+# The shape #538 removes: `labeled` in the trigger list, i.e. a full matrix on
+# a head whose bytes nobody changed. #531 accumulated three `ci` runs on one
+# unchanged head; the concurrency group superseded one while it was still
+# pending, so only two ran the full matrix. Parsed by the same parser as the
+# real file, so the negative control fails for the rule it names, not for a
+# YAML error.
+LABEL_TRIGGER_YAML = """name: ci
 
 on:
   push:
     branches: [main]
     tags: ["*"]
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, labeled]
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
+"""
+
+# The over-correction #538 refuses: dropping `edited` together with `labeled`
+# takes away the only cheap repair for a body-level gate failure at an
+# unchanged head (#532, run 48606150959 at ae510e5d). The two event classes
+# must stay apart, so this shape is a failure rather than a valid variant.
+NO_EDIT_TRIGGER_YAML = """name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+"""
+
+# #314's shape, kept as a control: `push:` bare (unfiltered) and no
+# `concurrency` at all, so every event queued another full run on one head.
+UNFILTERED_PUSH_YAML = """name: ci
+
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
 """
 
 
@@ -161,10 +192,26 @@ def assert_trigger_policy(workflow):
     pull = on.get("pull_request")
     assert isinstance(pull, dict), "on.pull_request must be a mapping".format()
     types = pull.get("types")
+    assert isinstance(types, list), "on.pull_request.types must be a list".format()
+    for event in LABEL_EVENTS:
+        assert event not in types, (
+            "on.pull_request.types lists {!r}: a label flip cannot change a byte "
+            "of the head, so it must not start a matrix on it (#531 "
+            "accumulated three `ci` runs on one unchanged head; one never "
+            "started, because the concurrency group superseded it pending, "
+            "and the other two ran the full matrix). #538 removed it on "
+            "purpose.".format(event)
+        )
+    assert "edited" in types, (
+        "on.pull_request.types is {!r} without `edited`: a body fixed after a "
+        "red `security-review` must be repairable at the same head (#532, run "
+        "48606150959 at ae510e5d). Dropping it together with `labeled` is the "
+        "fix #538 refuses.".format(types)
+    )
     assert types == PULL_REQUEST_TYPES, (
-        "on.pull_request.types is {!r}, expected {!r} (path A was not chosen; "
-        "a dropped `labeled` stops re-running security-review for a late "
-        "risk:T3 label)".format(types, PULL_REQUEST_TYPES)
+        "on.pull_request.types is {!r}, expected {!r}".format(
+            types, PULL_REQUEST_TYPES
+        )
     )
 
     push = on.get("push")
@@ -220,6 +267,45 @@ class CiTriggerTest(unittest.TestCase):
     def test_pull_request_types_match_decision(self):
         self.assertEqual(_on(self.workflow)["pull_request"]["types"], PULL_REQUEST_TYPES)
 
+    def test_a_label_flip_starts_no_ci_run(self):
+        """B1 (#538): a label-only event is not a `ci` trigger at all.
+
+        `labeled` used to be one (#531: three `ci` runs, two matrices — the
+        concurrency group superseded the third while it was still pending).
+        The check is on the parsed list, so `unlabeled` counts too: removing
+        `review:approved` alone fired nothing before, and that asymmetry is not
+        worth keeping.
+        """
+        types = _on(self.workflow)["pull_request"]["types"]
+        for event in LABEL_EVENTS:
+            self.assertNotIn(event, types)
+
+    def test_a_body_edit_still_reruns_security_review(self):
+        """B2 (#538): a body fix at an unchanged head must still repair the gate.
+
+        `edited` is the event, and the jobs that consume the body are
+        `security-review` plus the `ci-ok` aggregate. A trigger list without
+        `edited` leaves a red checklist unrepairable without a new commit,
+        which is the over-correction this test exists to refuse.
+        """
+        types = _on(self.workflow)["pull_request"]["types"]
+        self.assertIn("edited", types)
+        self.assertIn("security-review", self.workflow["jobs"])
+        self.assertIn("ci-ok", self.workflow["jobs"])
+
+    def test_a_queued_duplicate_is_superseded_not_cancelled(self):
+        """B3 (#538): the per-PR group supersedes a pending duplicate, and only it.
+
+        Keeping the pull-request key is the point: a same-PR duplicate joins the
+        live group, so GitHub cancels the older *pending* run and never the
+        in-flight one (`cancel-in-progress: false`). Keying the group per head
+        sha instead would put two pushes in two groups and run the stale head's
+        matrix to completion; `cancel-in-progress: true` would poison `ci-ok`.
+        """
+        concurrency = self.workflow["concurrency"]
+        assert_group_operands(concurrency["group"])
+        self.assertEqual(concurrency["cancel-in-progress"], "false")
+
     def test_concurrency_group_is_pr_keyed(self):
         # Same order rule as the guard, read off the live file: presence of both
         # names is not enough (`ci-${{ github.run_id || … }}` has both and is a
@@ -249,16 +335,26 @@ class GuardTest(unittest.TestCase):
         assert_trigger_policy(load_workflow())
 
     def test_guard_detects_old_trigger_set(self):
-        old = parse_workflow(OLD_TRIGGER_YAML)
+        old = parse_workflow(UNFILTERED_PUSH_YAML)
         with self.assertRaises(AssertionError) as caught:
             assert_trigger_policy(old)
         self.assertIn("on.push", str(caught.exception))
 
-    def test_guard_detects_a_narrowed_trigger_set(self):
-        narrowed = parse_workflow(NARROWED_TRIGGER_YAML)
+    def test_guard_detects_a_label_triggered_matrix(self):
+        """#538: the removed shape must be refused by name, not by a repr."""
+        labelled = parse_workflow(LABEL_TRIGGER_YAML)
         with self.assertRaises(AssertionError) as caught:
-            assert_trigger_policy(narrowed)
+            assert_trigger_policy(labelled)
         self.assertIn("labeled", str(caught.exception))
+        self.assertIn("matrix on it", str(caught.exception))
+
+    def test_guard_refuses_a_dropped_body_edit(self):
+        """#538: `edited` may not be dropped with `labeled`; the classes split."""
+        no_edit = parse_workflow(NO_EDIT_TRIGGER_YAML)
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(no_edit)
+        self.assertIn("edited", str(caught.exception))
+        self.assertIn("48606150959", str(caught.exception))
 
     def test_guard_detects_cancel_in_progress(self):
         workflow = load_workflow()
