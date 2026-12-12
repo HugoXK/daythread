@@ -189,6 +189,41 @@ def _baseline(overrides=None):
     return base
 
 
+# #539: two hosts may record the shipped baseline, so the test whitelists them
+# instead of pinning the one laptop the entry happened to be recorded on.
+_GRADED_HOSTS = ("darwin-x86_64", "linux-x86_64")
+
+_DARWIN_HOST = {"python": "3.9.13", "platform": "darwin-x86_64",
+                "cpu_count": 10, "cpu_model": "i386"}
+
+
+def _shipped_document(environment=None):
+    """A whole baseline document, not just the clause under test (#539 AC2)."""
+    return _baseline({
+        "environment": dict(environment or _DARWIN_HOST),
+        "thresholds": {"p95_ms": 0.10, "rss_mb": 0.15,
+                       "rss_absolute_mb": 200},
+        "recorded_on": "developer laptop (darwin-x86_64); canonical recording "
+                       "is the CI image, see docs/PERFORMANCE.md",
+        "scenarios": {"memory-smoke": {"p95_ms": 465.6, "rss_mb": 31.87}},
+    })
+
+
+def _shipped_problems(document):
+    """The shipped-baseline clauses, shared by the positives and the negatives."""
+    problems = []
+    ceiling = document["thresholds"].get("rss_absolute_mb")
+    if not isinstance(ceiling, (int, float)):
+        problems.append("thresholds.rss_absolute_mb: expected a number")
+    if "recorded_on" not in document:
+        problems.append("recorded_on: missing")
+    platform = document["environment"]["platform"]
+    if platform not in _GRADED_HOSTS:
+        problems.append(
+            "environment.platform: {!r} is not a graded host".format(platform))
+    return problems
+
+
 class PerfBaselineTest(unittest.TestCase):
     """#126: the regression half — repeat, verdict, recorded baseline, meta-tests."""
 
@@ -305,7 +340,38 @@ class PerfBaselineTest(unittest.TestCase):
             document["thresholds"].get("rss_absolute_mb"), (int, float)
         )
         self.assertIn("recorded_on", document)
-        self.assertEqual(document["environment"]["platform"], "darwin-x86_64")
+        self.assertIn(document["environment"]["platform"], _GRADED_HOSTS,
+                      "the shipped baseline was recorded on an ungraded host")
+        self.assertEqual(_shipped_problems(document), [])
+
+    def test_either_graded_host_passes_the_same_checks(self):
+        """#539 AC2: the documented runner re-record cannot turn make ci red."""
+        for environment in (_DARWIN_HOST, self._OTHER_HOST):
+            with self.subTest(platform=environment["platform"]):
+                document = _shipped_document(environment)
+                perf._validate_perf_baseline(document, "test")
+                self.assertEqual(_shipped_problems(document), [])
+
+    def test_an_ungraded_platform_fails_the_whitelist(self):
+        """#539 AC3(a): deleting the platform comparison must go red."""
+        document = _shipped_document({"python": "3.12.0", "platform": "acme-os",
+                                      "cpu_count": 8, "cpu_model": "acme"})
+        problems = _shipped_problems(document)
+        self.assertTrue(problems)
+        self.assertIn("'acme-os' is not a graded host", problems[0])
+
+    def test_a_document_without_recorded_on_fails(self):
+        """#539 AC3(b): the presence clause at :307 stays live."""
+        document = _shipped_document()
+        document.pop("recorded_on")
+        self.assertIn("recorded_on: missing", _shipped_problems(document))
+
+    def test_a_string_rss_ceiling_fails(self):
+        """#539 AC3(c): the numeric clause at :304-306 stays live."""
+        document = _shipped_document()
+        document["thresholds"]["rss_absolute_mb"] = "200"
+        self.assertIn("thresholds.rss_absolute_mb: expected a number",
+                      _shipped_problems(document))
 
     def test_a_missing_entry_follows_the_branch_decision(self):
         warning = {"missing": True, "branch": "feature/x", "release": False,
