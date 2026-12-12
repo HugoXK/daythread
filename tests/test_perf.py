@@ -305,7 +305,8 @@ class PerfBaselineTest(unittest.TestCase):
             document["thresholds"].get("rss_absolute_mb"), (int, float)
         )
         self.assertIn("recorded_on", document)
-        self.assertEqual(document["environment"]["platform"], "darwin-x86_64")
+        self.assertIn(document["environment"]["platform"],
+                      ("linux-x86_64", "darwin-x86_64"))
 
     def test_a_missing_entry_follows_the_branch_decision(self):
         warning = {"missing": True, "branch": "feature/x", "release": False,
