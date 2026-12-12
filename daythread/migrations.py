@@ -2633,6 +2633,37 @@ def _migrate_v43(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v44(conn: sqlite3.Connection) -> None:
+    # #320: device identity starts with the key material and the trust store.
+    # The private seed lives only in the encrypted vault, so the row keeps the
+    # public key and a 16-hex-character fingerprint of it; ``status`` records
+    # trust and ``key_version`` leaves room for rotation, but nothing verifies
+    # a signature yet.  No row is backfilled: no device existed before this
+    # build, and a missing row is the honest "no identity" state.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS devices (
+            device_id   TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,
+            platform    TEXT NOT NULL
+                        CHECK (platform IN ('linux', 'darwin', 'windows', 'unknown')),
+            public_key  TEXT NOT NULL UNIQUE,
+            fingerprint TEXT NOT NULL,
+            status      TEXT NOT NULL
+                        CHECK (status IN ('pending', 'trusted', 'revoked')),
+            key_version INTEGER NOT NULL DEFAULT 1,
+            key_storage TEXT NOT NULL
+                        CHECK (key_storage IN ('vault', 'keychain', 'fallback')),
+            paired_at   TEXT,
+            last_seen   TEXT,
+            revoked_at  TEXT,
+            created_at  TEXT NOT NULL
+        );
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2751,6 +2782,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         43,
         "durable waits and human tasks",
         _migrate_v43,
+        destructive=True,
+    ),
+    # v44 adds one table and backfills nothing, but the version bump still
+    # blocks a v43 binary, so a revert is only safe on a restored copy (#320).
+    Migration(
+        44,
+        "device identity key material and trust store",
+        _migrate_v44,
         destructive=True,
     ),
 )

@@ -848,6 +848,52 @@ Migration v42 (destructive, with a pre-migration snapshot) adds the wait columns
 the `human_tasks` table and its indexes; a store below v42 needs
 `dt db migrate` before these commands can read a run.
 
+## Device identity
+
+```bash
+dt device init --name laptop [--platform linux|darwin|windows|unknown]
+dt device list [--json]
+dt device show <device_id> [--json]
+dt device trust <device_id>      # pending -> trusted
+dt device revoke <device_id>     # trusted -> revoked (one-way)
+dt device forget <device_id>     # destroy the private key, then the row
+```
+
+Migration v44 (destructive, with a pre-migration snapshot) adds one `devices`
+row per identity: `device_id`, `name`, `platform`, the base64 32-byte Ed25519
+`public_key`, `fingerprint` (the first 16 hex characters of its SHA-256),
+`status` (`pending|trusted|revoked`), `key_version`, `key_storage`, `paired_at`,
+`last_seen`, `revoked_at` and `created_at`. `dt device init` is idempotent: a
+second run returns the same row, the same key and the same fingerprint, and
+writes no second `device.identity_created` audit row — an identity is never
+rotated by init. A second run on a row whose vault entry is gone is refused by
+id, exactly like `dt device show`. Without the optional `cryptography` extra the
+command fails closed with `crypto_unavailable` (501) before it writes a row, a
+vault entry or `master.key`.
+
+Only two transitions exist, and each one is audited with
+`{device_id, fingerprint, key_version}`: `pending -> trusted` sets `paired_at`,
+and `trusted -> revoked` sets `revoked_at`. `revoked -> trusted`,
+`trusted -> trusted` and any transition on an unknown id fail and leave the row
+byte-identical. Read a device with `dt device show`; a row whose public key is
+malformed, or whose vault entry is missing (a `forget` that crashed between its
+two deletes), is refused by id and never silently regenerated — `dt device
+forget` is the repair.
+
+`dt device forget` deletes the vault entry first and the row second; if the
+vault delete fails, the row and the audit chain are untouched and the command
+exits non-zero. The seed is unrecoverable afterwards: there is no export, no
+reprint and no backup command. The limit is written rather than hidden —
+deleting the vault entry does not scrub SQLite free pages, the WAL, or copies
+already taken, so whoever holds an old database copy **and** `master.key` can
+still decrypt that seed.
+
+Nothing in this slice enforces anything: `dt sync push|pull` still authenticate
+with the relay bearer token and bundles carry no signature, so a `revoked` row
+has **no mechanical effect yet**. It keeps the public key and fingerprint for
+the signing slice to read. `dt sync devices --relay URL` keeps listing remote
+bundles exactly as before (#320).
+
 ## Merkle checkpoints and inclusion proofs
 
 The linear chain stays the source of truth. On top of it the ledger keeps

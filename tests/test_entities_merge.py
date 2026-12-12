@@ -378,7 +378,7 @@ class DryRunTest(MergeTestBase):
 
 class MigrationTest(MergeTestBase):
     def test_v29_is_registered_and_applies_to_a_v28_database(self):
-        self.assertEqual(migrations.LATEST_VERSION, 43)
+        self.assertEqual(migrations.LATEST_VERSION, 44)
         self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_moves)")}
         self.assertEqual(columns, {"merge_id", "kind", "row_id", "from_entity", "to_entity"})
@@ -394,8 +394,9 @@ class MigrationTest(MergeTestBase):
         # and renewal state), v36 (control counters), v37 (connector quotas),
         # v38 (approval scope columns), v39 (notification delivery attempts),
         # v40 (model cache sensitivity partition), v41 (local event log),
-        # v42 (connector token version and last refresh) and v43 (durable waits
-        # and human tasks) come after this branch's own entry; the wind-back has
+        # v42 (connector token version and last refresh), v43 (durable waits and
+        # human tasks) and v44 (devices) come after this branch's own entry; the
+        # wind-back has
         # to remove them too, or the drift guard sees schema_migrations ahead of
         # meta.
         self.conn.execute("DROP TABLE approvals")
@@ -410,9 +411,10 @@ class MigrationTest(MergeTestBase):
         self.conn.execute("DROP TABLE connector_limits")
         self.conn.execute("DROP TABLE connector_usage")
         self.conn.execute("DROP TABLE human_tasks")
+        self.conn.execute("DROP TABLE devices")
         self.conn.execute(
             "DELETE FROM schema_migrations WHERE version "
-            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43)"
+            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44)"
         )
         self.conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
         self.conn.commit()

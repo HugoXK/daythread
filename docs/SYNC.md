@@ -278,6 +278,31 @@ exists and is written, but nothing compacts on it yet. This is stated in the PR
 body as a limitation, not faked with a timer: a timed compaction would drop ops
 a slow device still needs.
 
+## Device identity (key material and trust store)
+
+Each database carries one identity: a `devices` row (migration v44) with the
+Ed25519 public key, a 16-hex-character fingerprint of it, `key_version` and a
+trust status (`pending`, `trusted`, `revoked`), plus the private seed in the
+encrypted vault under `device:<device_id>:private`. The seed is the storage of
+record: only `master.key` unlocks it, the row keeps the public half alone, and
+`dt device list|show` never print it.
+
+The identity is device-local and not part of the synced tables. Two devices
+paired in the later slice will hold each other's rows, but nothing in this head
+exchanges them.
+
+**No signature is enforced yet.** `dt sync push|pull` still authenticate with
+the relay bearer token and a bundle carries no signature, so `revoked` is a
+record — it keeps the public key and fingerprint so the signing slice can name
+the device it refuses, and `docs/CLI.md` says plainly that it blocks nothing
+today. Bundle signatures, revocation propagation, rotation, pairing and the
+recovery code stay in `#79`'s remaining slices.
+
+Losing the seed means creating a new identity: `dt device forget` deletes the
+vault entry first and the row second, and there is no export or reprint. The
+vault keeps ciphertext under `master.key`; deleting an entry does not scrub
+SQLite free pages, the WAL, or copies already taken.
+
 ## Known limitations
 
 - **One bundle per device on the relay.** The relay stores a single
