@@ -155,6 +155,22 @@ def _has_secret(conn: sqlite3.Connection, device_id: str) -> bool:
     return row is not None
 
 
+def _require_secret(conn: sqlite3.Connection, device_id: str) -> None:
+    """Refuse a row whose private seed is no longer in the vault.
+
+    Both readers of the row use this, so the crash window between ``forget``'s
+    two deletes is reported the same way by ``dt device show`` and by a second
+    ``dt device init``.
+    """
+    if not _has_secret(conn, device_id):
+        raise ValidationError(
+            "device {} has no private key in the vault; run "
+            "`dt device forget {}` and create the identity again".format(
+                device_id, device_id
+            )
+        )
+
+
 def _audit(conn: sqlite3.Connection, action: str, row: sqlite3.Row, actor: str) -> None:
     # The detail is limited to what a later verifier needs to name the device;
     # the seed and the public key stay out of the audit chain.
@@ -186,7 +202,8 @@ def create_device(
 
     ``seed`` is for a caller that already holds the raw private seed (a test,
     or a later import); the default generates one.  Duplicates are refused
-    before the vault is touched, so a refused write leaves no orphan secret.
+    before the vault is touched, and a failure after the vault write deletes
+    that entry again, so a refused write leaves no orphan secret.
     """
     clean_name = _clean_name(name)
     chosen_platform = _clean_platform(platform)
@@ -217,32 +234,43 @@ def create_device(
             "a device with this public key already exists ({})".format(clash["device_id"])
         )
 
-    SecretVault(conn, home).set(
-        secret_name(target), base64.b64encode(seed_bytes).decode("ascii")
-    )
+    vault = SecretVault(conn, home)
+    vault.set(secret_name(target), base64.b64encode(seed_bytes).decode("ascii"))
     now = utc_now()
-    conn.execute(
-        """
-        INSERT INTO devices(
-            device_id, name, platform, public_key, fingerprint, status,
-            key_version, key_storage, paired_at, last_seen, revoked_at, created_at
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
-        """,
-        (
-            target,
-            clean_name,
-            chosen_platform,
-            encoded_public_key,
-            fingerprint(public_key),
-            PENDING,
-            KEY_VERSION,
-            DEFAULT_KEY_STORAGE,
-            now,
-        ),
-    )
-    row = _row(conn, target)
-    _audit(conn, "device.identity_created", row, actor)
-    conn.commit()
+    try:
+        conn.execute(
+            """
+            INSERT INTO devices(
+                device_id, name, platform, public_key, fingerprint, status,
+                key_version, key_storage, paired_at, last_seen, revoked_at, created_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+            """,
+            (
+                target,
+                clean_name,
+                chosen_platform,
+                encoded_public_key,
+                fingerprint(public_key),
+                PENDING,
+                KEY_VERSION,
+                DEFAULT_KEY_STORAGE,
+                now,
+            ),
+        )
+        row = _row(conn, target)
+        _audit(conn, "device.identity_created", row, actor)
+        conn.commit()
+    except Exception:
+        # ``SecretVault.set`` commits its own transaction, so the failed INSERT
+        # cannot take the seed back with it.  Delete the entry we just wrote so
+        # no orphan secret outlives a refused create; if the cleanup itself
+        # fails, the original error is still the one worth raising.
+        conn.rollback()
+        try:
+            vault.delete(secret_name(target))
+        except Exception:
+            pass
+        raise
     return describe(row)
 
 
@@ -263,6 +291,10 @@ def init_identity(
         "SELECT * FROM devices WHERE device_id = ?", (device_id,)
     ).fetchone()
     if row is not None:
+        # A row survives a crashed ``forget``; report it the same way
+        # ``get_device`` does instead of calling the half-deleted identity
+        # healthy.  ``forget`` is the repair, so init never regenerates.
+        _require_secret(conn, device_id)
         return describe(row)
     return create_device(
         conn, home, name=name, platform=platform, device_id=device_id, actor=actor
@@ -284,13 +316,7 @@ def get_device(conn: sqlite3.Connection, device_id: str) -> Dict[str, Any]:
     """
     row = _row(conn, device_id)
     _decode_public_key(row)
-    if not _has_secret(conn, device_id):
-        raise ValidationError(
-            "device {} has no private key in the vault; run "
-            "`dt device forget {}` and create the identity again".format(
-                device_id, device_id
-            )
-        )
+    _require_secret(conn, device_id)
     return describe(row)
 
 

@@ -866,9 +866,10 @@ row per identity: `device_id`, `name`, `platform`, the base64 32-byte Ed25519
 `last_seen`, `revoked_at` and `created_at`. `dt device init` is idempotent: a
 second run returns the same row, the same key and the same fingerprint, and
 writes no second `device.identity_created` audit row — an identity is never
-rotated by init. Without the optional `cryptography` extra the command fails
-closed with `crypto_unavailable` (501) before it writes a row, a vault entry or
-`master.key`.
+rotated by init. A second run on a row whose vault entry is gone is refused by
+id, exactly like `dt device show`. Without the optional `cryptography` extra the
+command fails closed with `crypto_unavailable` (501) before it writes a row, a
+vault entry or `master.key`.
 
 Only two transitions exist, and each one is audited with
 `{device_id, fingerprint, key_version}`: `pending -> trusted` sets `paired_at`,

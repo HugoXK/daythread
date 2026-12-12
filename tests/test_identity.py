@@ -11,6 +11,7 @@ import base64
 import hashlib
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -345,6 +346,51 @@ class IdentityTest(unittest.TestCase):
         identity.forget_device(self.conn, self.home, device["device_id"])
         self.assertEqual(self._count("SELECT COUNT(*) FROM devices"), 0)
         self.assertEqual(len(self._audits("device.forgotten")), 1)
+
+    def test_a_row_without_its_vault_secret_is_refused_by_init_too(self):
+        device = identity.init_identity(self.conn, self.home, name="laptop")
+        public_key = self._row(device["device_id"])["public_key"]
+        SecretVault(self.conn, self.home).delete(self._secret_name(device["device_id"]))
+        with self.assertRaises(DaythreadError) as caught:
+            identity.init_identity(self.conn, self.home, name="laptop")
+        self.assertIn(device["device_id"], str(caught.exception))
+        self.assertIn("forget", str(caught.exception))
+        # The refusal is a read: the row is byte-identical and no second row
+        # or audit entry was written.
+        self.assertEqual(self._row(device["device_id"])["public_key"], public_key)
+        self.assertEqual(self._count("SELECT COUNT(*) FROM devices"), 1)
+        self.assertEqual(len(self._audits("device.identity_created")), 1)
+        code, _, err = run_cli(
+            ["--home", str(self.home), "device", "init", "--name", "laptop"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn(device["device_id"], err)
+        self.assertEqual(self._count("SELECT COUNT(*) FROM devices"), 1)
+        # `forget` is still the repair for the row init just refused.
+        identity.forget_device(self.conn, self.home, device["device_id"])
+        self.assertEqual(self._count("SELECT COUNT(*) FROM devices"), 0)
+
+    def test_a_failed_row_insert_leaves_no_orphan_secret(self):
+        self.conn.execute(
+            "CREATE TRIGGER refuse_device_row BEFORE INSERT ON devices "
+            "BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+        self.conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            identity.create_device(
+                self.conn, self.home, name="laptop", device_id="dev-orphan"
+            )
+        self.assertEqual(self._count("SELECT COUNT(*) FROM devices"), 0)
+        self.assertEqual(
+            self._count(
+                "SELECT COUNT(*) FROM secrets WHERE name = ?",
+                (self._secret_name("dev-orphan"),),
+            ),
+            0,
+        )
+        # The compensating delete is what makes that true; the create still
+        # fails loudly rather than returning a half-written device.
+        self.assertEqual(self._audits("device.identity_created"), [])
 
     def test_a_corrupt_public_key_is_refused_not_regenerated(self):
         device = identity.init_identity(self.conn, self.home, name="laptop")
