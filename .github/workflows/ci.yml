@@ -180,9 +180,33 @@ jobs:
             --files-file "$RUNNER_TEMP/files.txt" \
             --labels "$PR_LABELS"
 
+  required-checks:
+    name: required-checks
+    runs-on: ubuntu-22.04
+    steps:
+      # #540: the doc is read from the pull-request tree, the snapshot from the
+      # base branch, so one pull request cannot weaken the list and regenerate
+      # the snapshot that proves it. Same base-checkout pattern as review-gate.yml.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Required-context doc matches the base snapshot
+        run: |
+          snapshot=base/.github/agent/required-checks.snapshot.json
+          if [ ! -f "$snapshot" ]; then
+            # Bootstrap: the base branch predates the snapshot (the pull request
+            # adding it). Review of that pair is the only guard, once.
+            snapshot=.github/agent/required-checks.snapshot.json
+          fi
+          python3 scripts/check_required_checks.py --snapshot "$snapshot"
+
   ci-ok:
     name: ci-ok
-    needs: [test, typecheck, docker-sandbox, bwrap-sandbox, sidecar, security-review]
+    needs: [test, typecheck, docker-sandbox, bwrap-sandbox, sidecar, security-review, required-checks]
     runs-on: ubuntu-22.04
     steps:
       - run: echo "all ci checks passed"

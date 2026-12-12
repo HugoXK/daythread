@@ -225,8 +225,10 @@ from the bot account.
 
 ## Branch protection
 
-Required contexts: `ci-ok`, `review-gate`. Enforce admins, no direct pushes, no
-force pushes, no deletions, conversation resolution required.
+Required contexts: `ci-ok`, `review-gate-runner`, `chief-merge-authorization`
+(the table in `.github/agent/required-checks.md` is the authoritative list, and
+`ci` job `required-checks` fails when the two drift). Enforce admins, no direct
+pushes, no force pushes, no deletions, conversation resolution required.
 
 ## Security review checklist (risk:T3 and security-path changes)
 

@@ -1,11 +1,63 @@
 # Required checks
 
-`main` requires a pull request and these contexts:
+`main` requires a pull request and exactly these contexts. GitHub enforces the
+list, not this file: branch protection supplies the first two rows, and ruleset
+`28843013` (`chief-merge-fence-20261206`) supplies the third.
 
-| Context | Workflow | What it proves |
-|---|---|---|
-| `ci-ok` | `ci.yml` | lint, tests, coverage gate and bench smoke passed at the tip |
-| `review-gate` | `review-gate.yml` | `HugoXK-bot` posted a PASS at the pull request head SHA |
+| Context | Kind | Producer | What it proves |
+|---|---|---|---|
+| `ci-ok` | job | `ci.yml` → `ci-ok` | lint, tests, coverage gate and bench smoke passed at the tip |
+| `review-gate-runner` | job | `review-gate.yml` → `review-gate-runner` | `HugoXK-bot` posted a PASS bound to the pull request head SHA |
+| `chief-merge-authorization` | manual | ruleset `28843013`; no producer in this repository | Chief authorized the merge from the Chief lane, by hand |
+
+`chief-merge-authorization` is **enforced but manual**: nothing in this tree emits
+it, so `commits/<sha>/status` shows `total_count: 0` while the context is pending,
+and without this row a blocked merge reads as a broken check. `#535` at `635f41c5`
+was `mergeable: true`, `mergeable_state: blocked` with every in-repo check green,
+for exactly this reason. If a producer is ever added, change the kind from `manual`
+to `job`; the check derives `job`/`manual` from whether a workflow job exists.
+
+`review-gate` is **not** required: it is an advisory check the gate script posts, and
+it can be `BLOCKED` before a reviewer has voted. It is listed below, never in the table.
+
+## Advisory checks
+
+- `review-gate` (`review-gate.yml` step) — the verdict comment and check the gate posts; informational, not required.
+
+## Settings
+
+The values GitHub currently enforces; the first four are branch protection, the last two are ruleset `28843013`.
+
+```text
+enforce_admins: true
+strict: false
+required_approving_review_count: 1
+dismiss_stale_reviews: false
+ruleset_enforcement: active
+ruleset_strict_required_status_checks_policy: false
+```
+
+With `strict: false` a green check-run at an older head still satisfies the
+context, so "green" is not "green at this head". `review-gate-runner` can carry
+`cancelled` check-runs beside successes while the list reads green; see `#533`.
+Documents-only (T0) pull requests are never auto-merged: the policy's "auto-pass"
+is a review object the gate posts, not a skipped review.
+
+## Snapshot
+
+`scripts/check_required_checks.py` runs as `ci.yml` job `required-checks`, which
+`ci-ok` needs, so a divergence reddens the existing gate with no settings write. It
+reads this file and `docs/REVIEW.md` from the pull-request tree and the snapshot
+from the **base** branch (the `review-gate.yml` pattern), so one pull request cannot
+weaken the doc and regenerate the snapshot together. It fails on a missing row, an
+extra row, a wrong kind, a wrong settings line, a differing `docs/REVIEW.md` list,
+or an inactive or absent ruleset. To refresh, run these against `main`, paste the
+result into the JSON and update `captured_at`:
+
+```sh
+gh api repos/HugoXK/daythread/branches/main/protection
+gh api repos/HugoXK/daythread/rulesets/28843013
+```
 
 The review gate reads the policy from the **base** branch. A pull request cannot
 weaken its own gate. The reviewer is separate from the author; `HugoXK-bot` may
@@ -37,7 +89,3 @@ accepted: a fabricated name added with a future `until` is admitted until that
 date, and the only in-repo check on such an addition is human review of the
 policy diff — the expiry makes that review periodic instead of one-off. A seat
 that has retired leaves the table in the same pull request.
-
-Branch protection: require these contexts, `enforce_admins: true`, no direct
-pushes, no force pushes, no deletions, conversation resolution required.
-Documents-only (T0) pull requests may be auto-passed by policy.
