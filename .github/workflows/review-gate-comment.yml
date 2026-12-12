@@ -2,8 +2,9 @@ name: review-gate-comment
 
 # The comment surface of the review gate. It is a separate workflow, not a job
 # inside `review-gate`, so `main` never shows a workflow run called
-# `review-gate` that did not gate `main`. The required status context stays
-# `review-gate`; this workflow repaints that name on the pull request head, not
+# `review-gate` that did not gate `main`. The required status context is the
+# job `review-gate-runner`; this workflow repaints the script's advisory
+# `review-gate` check on the pull request head, not
 # on the default branch.
 
 on:

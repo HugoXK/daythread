@@ -43,6 +43,8 @@ JOBS = [
     "bwrap-sandbox",
     "sidecar",
     "security-review",
+    # #540: the required-context doc check runs as its own job inside ci.
+    "required-checks",
     "ci-ok",
 ]
 CI_OK_NEEDS = [
@@ -52,6 +54,7 @@ CI_OK_NEEDS = [
     "bwrap-sandbox",
     "sidecar",
     "security-review",
+    "required-checks",
 ]
 
 # The shape this card removes: both `push:` and `pull_request:` unfiltered, and

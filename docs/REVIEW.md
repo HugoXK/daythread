@@ -181,10 +181,11 @@ remedy is a second review-only login in `seatLogins`, not a second verdict from 
 Which control asserts which half is not the same for all three, and a reader must not infer more
 than each one checks. The seat count is read by the team merge check (`t3Seats` / `seatLogins`). The
 clearance line is not: it is parsed by the in-repo gate — `review_gate.py` reads `securityPosters`
-from the base policy and reports a missing or foreign line as the required `review-gate` check —
-and the merge check only refuses the `security-block` label. The owner row is likewise not parsed by
-the merge check: it is a required commit status at the merge sha that the team merge helper reads, so
-a missing row fails there rather than in `check-verdict.sh`. Of the policy keys, `review_gate.py`
+from the base policy and reports a missing or foreign line under the `review-gate` check-run that
+script publishes, while the required context is the workflow job `review-gate-runner` — and the
+merge check only refuses the `security-block` label. The owner row is likewise not parsed by the
+merge check: it is a required commit status at the merge sha that the team merge helper reads, so a
+missing row fails there rather than in `check-verdict.sh`. Of the policy keys, `review_gate.py`
 reads `version`, `requiredPass`, `securityPosters`, `authors` and `t0DocsAutoPass`; it ignores
 `t3Seats` and `seatLogins`, which only the team merge check reads.
 
@@ -225,8 +226,10 @@ from the bot account.
 
 ## Branch protection
 
-Required contexts: `ci-ok`, `review-gate`. Enforce admins, no direct pushes, no
-force pushes, no deletions, conversation resolution required.
+Required contexts: `ci-ok`, `review-gate-runner`, `chief-merge-authorization`
+(the table in `.github/agent/required-checks.md` is the authoritative list, and
+`ci` job `required-checks` fails when the two drift). Enforce admins, no direct
+pushes, no force pushes, no deletions, conversation resolution required.
 
 ## Security review checklist (risk:T3 and security-path changes)
 

@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-12-12",
+  "captured_main": "81f8ef6e1753321a62663b32602bfecc8a6bd40b",
+  "captured_in": "https://github.com/HugoXK/daythread/pull/541#issuecomment-7644412233",
+  "commands": [
+    "gh api repos/HugoXK/daythread/branches/main/protection",
+    "gh api repos/HugoXK/daythread/rulesets/28843013"
+  ],
+  "protection": {
+    "contexts": [
+      "ci-ok",
+      "review-gate-runner"
+    ],
+    "checks": [
+      {
+        "context": "ci-ok",
+        "app_id": 15368
+      },
+      {
+        "context": "review-gate-runner",
+        "app_id": 15368
+      }
+    ],
+    "strict": false,
+    "enforce_admins": true,
+    "required_conversation_resolution": true
+  },
+  "pull_request_reviews": {
+    "required_approving_review_count": 1,
+    "dismiss_stale_reviews": false,
+    "require_code_owner_reviews": false
+  },
+  "ruleset": {
+    "id": 28843013,
+    "name": "chief-merge-fence-20261206",
+    "target": "branch",
+    "enforcement": "active",
+    "required_status_checks": [
+      "chief-merge-authorization"
+    ],
+    "strict_required_status_checks_policy": false
+  }
+}
