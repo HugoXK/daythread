@@ -32,17 +32,24 @@ REQUIRED = re.compile(r"required contexts", re.IGNORECASE)
 SPAN = re.compile(r"`([^`]+)`")
 
 
+def text(value):
+    """A snapshot value as the doc must spell it; `?` means the snapshot is incomplete."""
+    return "?" if value is None else str(value).lower()
+
+
 def expected_settings(snapshot):
     p = snapshot.get("protection") or {}
     v = snapshot.get("pull_request_reviews") or {}
     r = snapshot.get("ruleset") or {}
     return {
-        "enforce_admins": str(p.get("enforce_admins")).lower(),
-        "strict": str(p.get("strict")).lower(),
-        "required_approving_review_count": str(v.get("required_approving_review_count", "?")),
-        "dismiss_stale_reviews": str(v.get("dismiss_stale_reviews")).lower(),
-        "ruleset_enforcement": str(r.get("enforcement", "?")),
-        "ruleset_strict_required_status_checks_policy": str(r.get("strict_required_status_checks_policy")).lower(),
+        "enforce_admins": text(p.get("enforce_admins")),
+        "strict": text(p.get("strict")),
+        "required_approving_review_count": text(v.get("required_approving_review_count")),
+        "dismiss_stale_reviews": text(v.get("dismiss_stale_reviews")),
+        "require_code_owner_reviews": text(v.get("require_code_owner_reviews")),
+        "required_conversation_resolution": text(p.get("required_conversation_resolution")),
+        "ruleset_enforcement": text(r.get("enforcement")),
+        "ruleset_strict_required_status_checks_policy": text(r.get("strict_required_status_checks_policy")),
     }
 
 
@@ -93,8 +100,9 @@ def produced_contexts(workflows):
 
 def diagnose(doc, review, snapshot, workflows):
     problems = []
-    if not snapshot.get("captured_at") or not snapshot.get("commands"):
-        problems.append("snapshot must record `captured_at` and the `gh api` commands that produce it")
+    for key in ("captured_at", "captured_main", "captured_in", "commands"):
+        if not snapshot.get(key):
+            problems.append(f"snapshot must record `{key}`: a capture a reader cannot check is not evidence")
     protection, ruleset = snapshot.get("protection") or {}, snapshot.get("ruleset") or {}
     contexts, checks = protection.get("contexts"), ruleset.get("required_status_checks")
     required = []
@@ -107,7 +115,7 @@ def diagnose(doc, review, snapshot, workflows):
             "required check cannot be enforced, so the table cannot list it as required"
         )
     else:
-        required = list(contexts) + list(checks)
+        required = list(dict.fromkeys(list(contexts) + list(checks)))
 
     rows = table_rows(doc)
     if not rows:
@@ -118,15 +126,28 @@ def diagnose(doc, review, snapshot, workflows):
     for context in sorted(set(listed) - set(required)):
         problems.append(f"table row `{context}` is not required on main (required: {', '.join(sorted(required))})")
     produced = produced_contexts(workflows)
+    # Protection's own `checks` list says which contexts the Actions app produces
+    # (app_id 15368); a ruleset-only context has no app and is minted by hand.
+    anchored = {
+        check.get("context"): check.get("app_id")
+        for check in protection.get("checks") or []
+        if isinstance(check, dict)
+    }
     for context, kind, number in rows:
-        actual = "job" if context in produced else "manual"
+        app_id = anchored.get(context)
+        actual = "job" if app_id == 15368 or (app_id is None and context in produced) else "manual"
         if kind not in ("job", "manual"):
             problems.append(f"table row `{context}` (line {number}) has kind {kind!r}; expected `job` or `manual`")
         elif kind != actual:
-            reason = "a workflow job in .github/workflows produces it" if actual == "job" else (
-                "no workflow job in .github/workflows produces it; the ruleset fence is minted by hand"
-            )
+            if actual == "job":
+                reason = "a workflow job in .github/workflows produces it"
+            elif app_id is None:
+                reason = "no workflow job in .github/workflows produces it; the ruleset fence is minted by hand"
+            else:
+                reason = f"protection attributes it to app_id {app_id}, not the Actions app 15368"
             problems.append(f"table row `{context}` (line {number}) says kind {kind!r}, but {reason}")
+        if actual == "job" and context in anchored and context not in produced:
+            problems.append(f"protection lists `{context}` as an Actions context but no workflow job produces it")
     settings, expected = settings_block(doc), expected_settings(snapshot)
     for key in sorted(expected):
         if key not in settings:
@@ -166,9 +187,10 @@ def main(argv=None):
         return 1
     contexts = (snapshot.get("protection") or {}).get("contexts") or []
     checks = (snapshot.get("ruleset") or {}).get("required_status_checks") or []
+    count = len(set(contexts) | set(checks))
     print(
         "required-checks: .github/agent/required-checks.md and docs/REVIEW.md agree "
-        f"with the {snapshot.get('captured_at')} snapshot ({len(contexts) + len(checks)} contexts)"
+        f"with the {snapshot.get('captured_at')} snapshot ({count} contexts)"
     )
     return 0
 

@@ -15,7 +15,8 @@ it, so `commits/<sha>/status` shows `total_count: 0` while the context is pendin
 and without this row a blocked merge reads as a broken check. `#535` at `635f41c5`
 was `mergeable: true`, `mergeable_state: blocked` with every in-repo check green,
 for exactly this reason. If a producer is ever added, change the kind from `manual`
-to `job`; the check derives `job`/`manual` from whether a workflow job exists.
+to `job`; the check derives it from `protection.checks[].app_id` and, where the
+snapshot has no entry for a context, from whether a workflow job exists.
 
 `review-gate` is **not** required: it is an advisory check the gate script posts, and
 it can be `BLOCKED` before a reviewer has voted. It is listed below, never in the table.
@@ -26,13 +27,15 @@ it can be `BLOCKED` before a reviewer has voted. It is listed below, never in th
 
 ## Settings
 
-The values GitHub currently enforces; the first four are branch protection, the last two are ruleset `28843013`.
+The values GitHub currently enforces; all but the last two are branch protection, the last two are ruleset `28843013`.
 
 ```text
 enforce_admins: true
 strict: false
 required_approving_review_count: 1
 dismiss_stale_reviews: false
+require_code_owner_reviews: false
+required_conversation_resolution: true
 ruleset_enforcement: active
 ruleset_strict_required_status_checks_policy: false
 ```
@@ -47,12 +50,20 @@ is a review object the gate posts, not a skipped review.
 
 `scripts/check_required_checks.py` runs as `ci.yml` job `required-checks`, which
 `ci-ok` needs, so a divergence reddens the existing gate with no settings write. It
-reads this file and `docs/REVIEW.md` from the pull-request tree and the snapshot
+fails on a missing row, an extra row, a wrong kind, a wrong settings line, a
+differing `docs/REVIEW.md` list, or an inactive or absent ruleset.
+
+The `contexts`, `checks` and settings are a **capture, not a computation**: `main`
+at `81f8ef6e`, verbatim protection output in issue comment
+[`7644412233`](https://github.com/HugoXK/daythread/issues/540#issuecomment-7644412233),
+recorded in the JSON as `captured_main` and `captured_in`, with
+`protection.checks[].app_id` (15368 = the Actions app) anchoring a `job` row. The
+doc and `docs/REVIEW.md` come from the pull-request tree while the snapshot comes
 from the **base** branch (the `review-gate.yml` pattern), so one pull request cannot
-weaken the doc and regenerate the snapshot together. It fails on a missing row, an
-extra row, a wrong kind, a wrong settings line, a differing `docs/REVIEW.md` list,
-or an inactive or absent ruleset. To refresh, run these against `main`, paste the
-result into the JSON and update `captured_at`:
+weaken the doc and regenerate the snapshot together; the comparison code also
+travels in the pull request, so a diff that weakens it is a workflow change a
+reviewer must read. To refresh, run both commands against `main` and update
+`captured_at`, `captured_main`, `captured_in`:
 
 ```sh
 gh api repos/HugoXK/daythread/branches/main/protection

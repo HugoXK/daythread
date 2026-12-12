@@ -14,9 +14,11 @@ spec.loader.exec_module(checker)
 
 SNAPSHOT = {
     "captured_at": "2026-01-01",
+    "captured_main": "0" * 40,
+    "captured_in": "https://github.com/HugoXK/daythread/issues/1#issuecomment-1",
     "commands": ["gh api a", "gh api b"],
-    "protection": {"contexts": ["ci-ok", "review-gate-runner"], "strict": False, "enforce_admins": True},
-    "pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": False},
+    "protection": {"contexts": ["ci-ok", "review-gate-runner"], "strict": False, "enforce_admins": True, "required_conversation_resolution": True},
+    "pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": False, "require_code_owner_reviews": False},
     "ruleset": {"id": 1, "enforcement": "active", "required_status_checks": ["chief-merge-authorization"], "strict_required_status_checks_policy": False},
 }
 
@@ -34,6 +36,7 @@ DOC = (
     "| `chief-merge-authorization` | manual | ruleset | chief |\n\n"
     "## Settings\n\n```text\nenforce_admins: true\nstrict: false\n"
     "required_approving_review_count: 1\ndismiss_stale_reviews: false\n"
+    "require_code_owner_reviews: false\nrequired_conversation_resolution: true\n"
     "ruleset_enforcement: active\nruleset_strict_required_status_checks_policy: false\n```\n"
 )
 REVIEW = "Required contexts: `ci-ok`, `review-gate-runner`, `chief-merge-authorization`.\n"
@@ -80,6 +83,20 @@ class CheckRequiredChecksTest(unittest.TestCase):
                 found = problems(doc=doc)
                 self.assertTrue(any(expected in problem for problem in found), (name, found))
 
+    def test_protection_checks_anchor_the_kind(self):
+        # `app_id` 15368 is the Actions app; anything else (or no app) is hand-minted.
+        anchored = json.loads(json.dumps(SNAPSHOT))
+        anchored["protection"]["checks"] = [
+            {"context": "ci-ok", "app_id": 15368},
+            {"context": "review-gate-runner", "app_id": 15368},
+            {"context": "chief-merge-authorization", "app_id": 999},
+        ]
+        self.assertEqual(problems(snapshot=anchored), [])
+        wrong = json.loads(json.dumps(anchored))
+        wrong["protection"]["checks"][0]["app_id"] = 999
+        found = problems(snapshot=wrong)
+        self.assertTrue(any("`ci-ok`" in problem and "says kind 'job'" in problem for problem in found), found)
+
     def test_review_doc_drift_fails(self):
         found = problems(review="Required contexts: `ci-ok`, `review-gate`.\n")
         self.assertTrue(any("docs/REVIEW.md lists" in problem for problem in found), found)
@@ -88,11 +105,11 @@ class CheckRequiredChecksTest(unittest.TestCase):
         inactive = json.loads(json.dumps(SNAPSHOT))
         inactive["ruleset"]["enforcement"] = "disabled"
         no_metadata = json.loads(json.dumps(SNAPSHOT))
-        del no_metadata["captured_at"]
-        del no_metadata["commands"]
+        for key in ("captured_at", "captured_main", "captured_in", "commands"):
+            del no_metadata[key]
         cases = {
             "inactive ruleset": (inactive, "not 'active'"),
-            "no capture metadata": (no_metadata, "captured_at"),
+            "no capture metadata": (no_metadata, "captured_main"),
         }
         for name, (snapshot, expected) in cases.items():
             with self.subTest(name):
