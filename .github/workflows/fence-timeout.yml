@@ -1,0 +1,51 @@
+name: fence-timeout
+
+# The merge fence's producer (#401). Every scheduled tick applies; a manual
+# dispatch defaults to `dry_run: true` so a human can look before it writes.
+# The 30/60-minute constants live in `.github/scripts/fence_sla.py` only.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Evaluate only; post no status and no comment.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: fence-timeout
+  cancel-in-progress: false
+
+jobs:
+  fence:
+    name: fence-timeout
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+
+      - name: Sign qualified heads, and alarm on a fence missing past the SLA
+        # A scheduled tick applies; a dispatch applies only when it said so.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLY: ${{ github.event_name == 'schedule' || inputs.dry_run == false }}
+        run: |
+          set -eu
+          args="--repo ${GITHUB_REPOSITORY} --check"
+          if [ "${APPLY}" = "true" ]; then
+            args="${args} --apply"
+          fi
+          python3 .github/scripts/fence_sla.py ${args}
