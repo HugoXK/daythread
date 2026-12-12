@@ -204,15 +204,20 @@ running both put two full ten-job runs on one head.
 
 `labeled` is not a trigger (#538). Adding or removing a label — a verdict, a
 risk, a size, an area — changes no byte of the head, so it must not start a
-matrix on it; `#531` measured three matrices on one unchanged head that way, and
-`#533` records the cost. The trade-off is deliberate and has a price: a label
+matrix on it. `#531` accumulated three `ci` runs on one unchanged head: one
+never started, because the per-pull-request concurrency group superseded it
+while it was still pending, and the other two ran the full matrix; `#533`
+records the cost. The trade-off is deliberate and has a price: a label
 applied after the matrix ran (a late `risk:T3`, say) does not re-run
 `security-review` by itself, so the check standing at that sha is stale with
 respect to the new label. Treat it as stale — request the repair through an
 event that still triggers `ci` (a body edit re-runs the whole matrix at the same
 head, security-review and `ci-ok` included; that is how `#532` was saved) or a
 new push, and do not merge a `risk:T3` PR on a `security-review` that started
-before the label existed.
+before the label existed. What a label flip *does* still repaint is
+`review-gate.yml`, which keeps `labeled` and `unlabeled` in its trigger list
+(`review-gate.yml:5`): `review-gate-runner` and the advisory `review-gate`
+check are recomputed in seconds, and no matrix starts.
 
 The workflow declares a `concurrency` group keyed on the pull-request number, so
 a second event for the same PR supersedes the run still **pending**. `push` runs

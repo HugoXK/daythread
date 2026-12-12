@@ -10,7 +10,9 @@ number (path B of #314) plus a `push` trigger restricted to `main` and tags.
 at the same head, which is how `#532` was saved (run `48606150959` at
 `ae510e5d`). `labeled` is gone: a verdict, risk, size or area flip changes no
 byte of the head, and it started a full four-version matrix on that unchanged
-head (`#531` carried three). The cost is named in `docs/REVIEW.md`: a label
+head. `#531` accumulated three `ci` runs on one unchanged head; one never
+started, because the concurrency group superseded it pending, and the other two
+ran the full matrix. The cost is named in `docs/REVIEW.md`: a label
 applied after the matrix ran does not re-run `security-review` by itself.
 
 Every assertion is made on values parsed by :func:`tests.test_workflows.parse_workflow`,
@@ -66,9 +68,11 @@ CI_OK_NEEDS = [
 ]
 
 # The shape #538 removes: `labeled` in the trigger list, i.e. a full matrix on
-# a head whose bytes nobody changed. #531 accumulated three such matrices on
-# one unchanged head. Parsed by the same parser as the real file, so the
-# negative control fails for the rule it names, not for a YAML error.
+# a head whose bytes nobody changed. #531 accumulated three `ci` runs on one
+# unchanged head; the concurrency group superseded one while it was still
+# pending, so only two ran the full matrix. Parsed by the same parser as the
+# real file, so the negative control fails for the rule it names, not for a
+# YAML error.
 LABEL_TRIGGER_YAML = """name: ci
 
 on:
@@ -189,8 +193,10 @@ def assert_trigger_policy(workflow):
     for event in LABEL_EVENTS:
         assert event not in types, (
             "on.pull_request.types lists {!r}: a label flip cannot change a byte "
-            "of the head, so it must not start a matrix on it (#531 carried "
-            "three matrices on one unchanged head). #538 removed it on "
+            "of the head, so it must not start a matrix on it (#531 "
+            "accumulated three `ci` runs on one unchanged head; one never "
+            "started, because the concurrency group superseded it pending, "
+            "and the other two ran the full matrix). #538 removed it on "
             "purpose.".format(event)
         )
     assert "edited" in types, (
@@ -261,7 +267,8 @@ class CiTriggerTest(unittest.TestCase):
     def test_a_label_flip_starts_no_ci_run(self):
         """B1 (#538): a label-only event is not a `ci` trigger at all.
 
-        `labeled` used to be one (#531: three matrices on one unchanged head).
+        `labeled` used to be one (#531: three `ci` runs, two matrices — the
+        concurrency group superseded the third while it was still pending).
         The check is on the parsed list, so `unlabeled` counts too: removing
         `review:approved` alone fired nothing before, and that asymmetry is not
         worth keeping.
