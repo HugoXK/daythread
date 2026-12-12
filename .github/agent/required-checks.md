@@ -7,7 +7,7 @@ list, not this file: branch protection supplies the first two rows, and ruleset
 | Context | Kind | Producer | What it proves |
 |---|---|---|---|
 | `ci-ok` | job | `ci.yml` → `ci-ok` | lint, tests, coverage gate and bench smoke passed at the tip |
-| `review-gate-runner` | job | `review-gate.yml` → `review-gate-runner` | `HugoXK-bot` posted a PASS bound to the pull request head SHA |
+| `review-gate-runner` | job | `review-gate.yml` → `review-gate-runner` | the gate ran and published its own `review-gate` check at the pull request head |
 | `chief-merge-authorization` | manual | ruleset `28843013`; no producer in this repository | Chief authorized the merge from the Chief lane, by hand |
 
 `chief-merge-authorization` is **enforced but manual**: nothing in this tree emits
@@ -18,8 +18,15 @@ for exactly this reason. If a producer is ever added, change the kind from `manu
 to `job`; the check derives it from `protection.checks[].app_id` and, where the
 snapshot has no entry for a context, from whether a workflow job exists.
 
-`review-gate` is **not** required: it is an advisory check the gate script posts, and
-it can be `BLOCKED` before a reviewer has voted. It is listed below, never in the table.
+`review-gate` is **not** required: it is an advisory check the gate script posts, so
+branch protection does not block on it, and it can be `BLOCKED` before a reviewer has
+voted. The PASS judgement lives in that check, not in the `review-gate-runner` job
+that publishes it: a BLOCKED evaluation prints `review-gate: BLOCKED` and still
+exits 0, so the job's success says only that the gate ran and repainted its check at
+the head. It is still fatal in practice — `check-verdict.sh:177-182` reads
+`gh pr checks` (the latest run per context) and refuses `MERGE OK` on any red line,
+and the ruleset's `chief-merge-authorization` gates the merge itself. Advisory to
+protection is not advisory to the merge. It is listed below, never in the table.
 
 ## Advisory checks
 
@@ -55,7 +62,7 @@ differing `docs/REVIEW.md` list, or an inactive or absent ruleset.
 
 The `contexts`, `checks` and settings are a **capture, not a computation**: `main`
 at `81f8ef6e`, verbatim protection output in issue comment
-[`7644412233`](https://github.com/HugoXK/daythread/issues/540#issuecomment-7644412233),
+[`7644412233`](https://github.com/HugoXK/daythread/pull/541#issuecomment-7644412233),
 recorded in the JSON as `captured_main` and `captured_in`, with
 `protection.checks[].app_id` (15368 = the Actions app) anchoring a `job` row. The
 doc and `docs/REVIEW.md` come from the pull-request tree while the snapshot comes

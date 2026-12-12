@@ -1,7 +1,7 @@
 {
   "captured_at": "2026-12-12",
   "captured_main": "81f8ef6e1753321a62663b32602bfecc8a6bd40b",
-  "captured_in": "https://github.com/HugoXK/daythread/issues/540#issuecomment-7644412233",
+  "captured_in": "https://github.com/HugoXK/daythread/pull/541#issuecomment-7644412233",
   "commands": [
     "gh api repos/HugoXK/daythread/branches/main/protection",
     "gh api repos/HugoXK/daythread/rulesets/28843013"
