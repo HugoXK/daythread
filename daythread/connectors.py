@@ -1410,12 +1410,17 @@ class _GitHubListing(list):
 
     def __init__(
         self, items: List[Dict[str, Any]], complete: bool, capped: bool,
-        pages: int = 1,
+        pages: int = 1, cap_reason: Optional[str] = None,
+        cap_limit: Optional[int] = None,
     ) -> None:
         super(_GitHubListing, self).__init__(items)
         self.complete = complete
         self.capped = capped
         self.pages = pages
+        # Only this adapter knows which of its own bounds stopped the walk; the
+        # caller would otherwise name the ``connector.max_items`` window.
+        self.cap_reason = cap_reason
+        self.cap_limit = cap_limit
 
 
 GITHUB_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
@@ -1496,6 +1501,8 @@ def _sync_github_notifications(
         GITHUB_PAGE_SIZE
     )
     complete = False
+    cap_reason: Optional[str] = None
+    cap_limit: Optional[int] = None
     while next_url is not None:
         payload, headers = _http_json(
             next_url,
@@ -1520,6 +1527,15 @@ def _sync_github_notifications(
         # header names only prev/first is the provider's last page. Missing
         # header information proves nothing, so the pass stays incomplete.
         complete = bool(headers) and not _github_advertises_next(link)
+        if not complete:
+            if candidate:
+                # The page constant, not ``connector.max_items``, is what keeps
+                # the tail unindexed: the next sync starts at page one again.
+                cap_reason, cap_limit = "pages", GITHUB_MAX_PAGES
+            elif _github_advertises_next(link):
+                # The provider named a next page this connector refuses to
+                # follow (a foreign host), so no ceiling of ours describes it.
+                cap_reason = "provider"
         break
     items: List[Dict[str, Any]] = []
     for thread in threads:
@@ -1561,7 +1577,8 @@ def _sync_github_notifications(
             }
         )
     return _GitHubListing(
-        items, complete=complete, capped=not complete, pages=pages
+        items, complete=complete, capped=not complete, pages=pages,
+        cap_reason=cap_reason, cap_limit=cap_limit,
     )
 
 
@@ -2194,11 +2211,18 @@ class _FilesListing(list):
     """
 
     def __init__(
-        self, items: List[Dict[str, Any]], complete: bool, capped: bool
+        self,
+        items: List[Dict[str, Any]],
+        complete: bool,
+        capped: bool,
+        cap_reason: Optional[str] = None,
     ) -> None:
         super(_FilesListing, self).__init__(items)
         self.complete = complete
         self.capped = capped
+        # Which bound stopped the walk: only the adapter can tell the scan
+        # budget from the document cap, so the reason travels with the listing.
+        self.cap_reason = cap_reason
 
 
 def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
@@ -2355,8 +2379,16 @@ def _sync_local_files(
             item_capped = index + 1 < len(walked)
             break
     capped = scan_capped or item_capped
+    reason = None
+    if scan_capped:
+        reason = "scan_budget"
+    elif item_capped:
+        reason = "document_cap"
     return _FilesListing(
-        items, complete=not capped and not unreadable, capped=capped
+        items,
+        complete=not capped and not unreadable,
+        capped=capped,
+        cap_reason=reason,
     )
 
 
@@ -4262,6 +4294,37 @@ def sync(
         # The provider window or the engine slice may hide rows that this pass
         # did not store; say so instead of leaving the mirror looking complete.
         cap_hit = True
+    # Why the pass stopped short, in the vocabulary the consumers render: the
+    # engine window (a later sync re-slices the same listing from the top), a
+    # provider page that resumes, the scan budget, or the document cap. The
+    # adapter declares the bound it hit when it knows; the rest is the window.
+    cap_reason: Optional[str] = None
+    cap_resumes = False
+    cap_limit: Optional[int] = None
+    if cap_hit:
+        declared = getattr(listing, "cap_reason", None)
+        if isinstance(listing, _TaskListing):
+            # Feishu tasks persist a page token and a floor, so the next sync
+            # continues the drain whether a page or the window cut this one;
+            # the page case keeps the wording it always had.
+            cap_reason = "page" if capped else "window"
+            cap_resumes = True
+            cap_limit = limit if cap_reason == "window" else None
+        elif declared:
+            cap_reason = str(declared)
+            # An adapter that declares a reason may also declare its own limit;
+            # the constants below are only the fallback for the ones that do not.
+            declared_limit = getattr(listing, "cap_limit", None)
+            if declared_limit is not None:
+                cap_limit = int(declared_limit)
+            else:
+                cap_limit = {
+                    "scan_budget": FILES_MAX_SCANNED,
+                    "document_cap": FILES_MAX_DOCUMENTS,
+                }.get(cap_reason)
+        else:
+            cap_reason = "window"
+            cap_limit = limit
     # Cursor and rows commit together: a watermark that moved past a row whose
     # insert failed would skip that task forever.
     save_state(conn, connector_id, state)
@@ -4281,6 +4344,9 @@ def sync(
             "updated": updated,
             "removed": removed,
             "cap_hit": cap_hit,
+            "cap_reason": cap_reason,
+            "cap_resumes": cap_resumes,
+            "cap_limit": cap_limit,
         },
     )
     return {
@@ -4290,7 +4356,62 @@ def sync(
         "updated": updated,
         "removed": removed,
         "cap_hit": cap_hit,
+        "cap_reason": cap_reason,
+        "cap_resumes": cap_resumes,
+        "cap_limit": cap_limit,
     }
+
+
+def cap_notice(result: Dict[str, Any]) -> str:
+    """One sentence naming the bound that stopped a sync and its remedy.
+
+    The three consumers (tool summary, ``dt connector sync``, the UI flash) all
+    render this, so a window cut can never be described as a page a later sync
+    would resume: for ``local.files`` the walk restarts from the top, and the
+    only way to index the tail is to raise the window. An adapter that knows its
+    own bound (the scan budget, the document cap, GitHub's page constant)
+    declares it on the listing, and that bound is the one named here.
+    """
+    reason = str(result.get("cap_reason") or "")
+    limit = result.get("cap_limit")
+    if reason == "page":
+        return "page cap reached, more on the next sync"
+    if reason == "scan_budget":
+        return (
+            "the {}-entry scan budget stopped the walk; narrow the directory so "
+            "the rest is indexed".format(limit)
+        )
+    if reason == "document_cap":
+        return (
+            "the {}-document cap stopped the pass; split the directory so the "
+            "rest is indexed".format(limit)
+        )
+    if reason == "window" and result.get("cap_resumes"):
+        # A listing that persists a resume point drains on its own; raising the
+        # window would only make the pass larger, not reach the tail.
+        return (
+            "the connector.max_items window ({}) cut this pass; the next sync "
+            "continues the drain".format(limit)
+        )
+    if reason == "window":
+        return (
+            "the connector.max_items window ({}) cut the listing; raise it to "
+            "index the rest".format(limit)
+        )
+    if reason == "pages":
+        # GitHub's unread walk restarts at page one every sync, so the window
+        # cannot reach the tail: the page constant is the bound that stopped it.
+        return (
+            "the {}-page cap (GITHUB_MAX_PAGES) stopped the pass; the next sync "
+            "starts at page one, so raising connector.max_items cannot reach the "
+            "rest".format(limit)
+        )
+    if reason == "provider":
+        return (
+            "the provider advertised a next page this connector may not follow; "
+            "the rest of the queue stays unindexed"
+        )
+    return "the pass was capped"
 
 
 def list_items(conn: sqlite3.Connection, connector_id: str, kind: Optional[str] = None) -> List[Dict[str, Any]]:

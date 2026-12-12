@@ -460,6 +460,28 @@ class ConnectionsSyncTest(WorkspaceTest):
         _, _, again = self.get("/ui/connections")
         self.assertNotIn("data-sync-notice", again)
 
+    def test_a_window_cut_flash_names_the_bound_instead_of_a_next_sync(self):
+        notes = self.home / "notes"
+        notes.mkdir()
+        for index in range(150):
+            (notes / "n{:03d}.md".format(index)).write_text(
+                "# note {}\n\nbody {}".format(index, index), encoding="utf-8"
+            )
+        set_setting(self.conn, "connector.local.files.path", str(notes))
+        csrf = self.csrf("/ui/connections")
+        self.post("/ui/connectors/local.files", {"csrf": csrf, "action": "connect"})
+        status, headers, _ = self.post(
+            "/ui/connectors/local.files", {"csrf": csrf, "action": "sync"}
+        )
+        self.assertEqual(status, 303)
+        value = (headers.get("Set-Cookie") or "").split(";", 1)[0]
+        status, _, page = self.get("/ui/connections", {"Cookie": value})
+        self.assertEqual(status, 200)
+        self.assertIn("data-sync-notice", page)
+        self.assertIn("connector.max_items", page)
+        self.assertNotIn("next sync", page)
+        self.assertNotIn("drain", page)
+
     def test_disconnect_clears_the_connection(self):
         csrf = self.csrf("/ui/connections")
         self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"})

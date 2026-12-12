@@ -1584,9 +1584,43 @@ raises `ConnectorLockTimeout` instead of attempting a second exchange.
   them.
 
 The sync result's `cap_hit` (also the parenthetical in `dt connector sync`) means
-rows really were left for the next sync; a pass that stored nothing promises no
-more. A malformed page, or a page with no next-page token, leaves the watermark,
-the page and the floor untouched.
+rows were left unindexed; whether a later sync continues them depends on the
+bound that stopped the pass, which `cap_resumes` below says. A pass that stored
+nothing promises no more. A malformed page, or a page with no next-page token,
+leaves the watermark, the page and the floor untouched.
+
+`cap_reason` says which bound stopped the pass, because the bound decides
+whether a later sync continues it:
+
+- `page` - a provider page with a resume point (the task watermark and floor
+  above). `cap_resumes` is true: the next sync drains the rest by itself.
+- `window` - the `connector.max_items` window (default 100) sliced the listing.
+  Whether a later sync continues it is `cap_resumes`: true when the adapter
+  persists a cursor the next pass resumes from (the task floor above), false
+  when there is none. `local.files` keeps no cursor, so a window cut there is
+  final for that listing: the next sync re-walks the tree from the top, stores
+  the same first 100 notes and never reaches the tail. The remedy is to raise
+  `connector.max_items` (a setting, not a sync action); once the window covers
+  the listing, one sync stores the rest.
+- `scan_budget` - `local.files` stopped walking at the 5000-entry scan budget.
+  `cap_resumes` is false; narrow the directory.
+- `document_cap` - `local.files` stopped at its 500-document cap. `cap_resumes`
+  is false; split the directory.
+- `pages` - `github.notifications` stopped at its `GITHUB_MAX_PAGES` page
+  constant (3 pages of 50 threads). `cap_resumes` is false: the next sync
+  starts again at page one, so raising `connector.max_items` cannot reach the
+  tail. `cap_limit` is the page count.
+- `provider` - the provider advertised a next page the connector may not follow
+  (a next link on a foreign host). `cap_resumes` is false and `cap_limit` is
+  null: no ceiling of ours is the reason the tail is unindexed.
+
+`cap_limit` carries the number that stopped the pass (`connector.max_items` for
+`window`, 5000 for `scan_budget`, 500 for `document_cap`, `GITHUB_MAX_PAGES` for
+`pages`), except for `page`, where the provider's own paging decides and the
+number is null. All three rendered messages - the
+tool summary, the `dt connector sync` line and the UI flash - word the cap from
+these fields, so a window cut never claims that the next sync will fetch the
+rest. `cap_hit` stays for compatibility.
 
 Retention (`dt maintenance prune`) never deletes a stored task whose
 `provider_ts` equals the watermark's stamp: that row is what the next pass

@@ -139,6 +139,10 @@ SECURITY_HEADERS = {
 _DECISION_COOKIE = "dt_ui_decision"
 _CONNECTOR_COOKIE = "dt_ui_connector"
 _CONNECTOR_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+#: The cap reasons the flash cookie may carry, from ``connectors.cap_notice``.
+_CAP_REASONS = frozenset(
+    {"window", "page", "pages", "provider", "scan_budget", "document_cap", "-"}
+)
 
 
 def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
@@ -150,20 +154,31 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
     """
     parts = str(raw or "").split(":")
     if (
-        len(parts) == 5
+        len(parts) in (5, 8)
         and parts[0] == "sync"
         and _CONNECTOR_ID.match(parts[1])
         and parts[2].isdigit()
         and parts[3].isdigit()
         and parts[4] in ("0", "1")
     ):
-        return {
+        notice = {
             "kind": "sync",
             "id": parts[1],
             "inserted": int(parts[2]),
             "items": int(parts[3]),
             "cap_hit": parts[4] == "1",
         }
+        if len(parts) == 8:
+            # The reason travels through the redirect: the page must word the
+            # cap by the bound that stopped the pass, and only the sync knows it.
+            if parts[5] not in ("0", "1") or not parts[6].isdigit():
+                return None
+            if parts[7] not in _CAP_REASONS:
+                return None
+            notice["cap_resumes"] = parts[5] == "1"
+            notice["cap_limit"] = int(parts[6]) or None
+            notice["cap_reason"] = None if parts[7] == "-" else parts[7]
+        return notice
     if len(parts) == 2 and parts[0] == "off" and _CONNECTOR_ID.match(parts[1]):
         return {"kind": "disconnect", "id": parts[1]}
     return None
@@ -2132,7 +2147,7 @@ def _make_handler(
                 elif action == "sync":
                     result = connectors.sync(conn, connector_id, home=home)
                     flash_cookie = (
-                        "{}={}:{}:{}:{}:{}; Path=/ui; Max-Age=30; "
+                        "{}={}:{}:{}:{}:{}:{}:{}:{}; Path=/ui; Max-Age=30; "
                         "HttpOnly; SameSite=Strict".format(
                             _CONNECTOR_COOKIE,
                             "sync",
@@ -2140,6 +2155,9 @@ def _make_handler(
                             int(result.get("inserted") or 0),
                             int(result.get("items") or 0),
                             1 if result.get("cap_hit") else 0,
+                            1 if result.get("cap_resumes") else 0,
+                            int(result.get("cap_limit") or 0),
+                            str(result.get("cap_reason") or "-"),
                         )
                     )
                 elif action == "disconnect":
