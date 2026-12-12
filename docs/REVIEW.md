@@ -197,10 +197,22 @@ executes no PR code.
 
 ### What starts a `ci` run, and what a superseded run looks like
 
-`ci.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`,
-`labeled`) and on `push` to `main` or a tag. A push to a pull-request branch does
+`ci.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`,
+`edited`) and on `push` to `main` or a tag. A push to a pull-request branch does
 not start its own run: that commit is covered by the `pull_request` event, and
 running both put two full ten-job runs on one head.
+
+`labeled` is not a trigger (#538). Adding or removing a label — a verdict, a
+risk, a size, an area — changes no byte of the head, so it must not start a
+matrix on it; `#531` measured three matrices on one unchanged head that way, and
+`#533` records the cost. The trade-off is deliberate and has a price: a label
+applied after the matrix ran (a late `risk:T3`, say) does not re-run
+`security-review` by itself, so the check standing at that sha is stale with
+respect to the new label. Treat it as stale — request the repair through an
+event that still triggers `ci` (a body edit re-runs the whole matrix at the same
+head, security-review and `ci-ok` included; that is how `#532` was saved) or a
+new push, and do not merge a `risk:T3` PR on a `security-review` that started
+before the label existed.
 
 The workflow declares a `concurrency` group keyed on the pull-request number, so
 a second event for the same PR supersedes the run still **pending**. `push` runs

@@ -8,15 +8,24 @@ on:
     branches: [main]
     tags: ["*"]
   pull_request:
-    # edited/labeled: a body fixed after a red run, or a late risk:T3
-    # label, must re-run the security-review job.
-    types: [opened, synchronize, reopened, edited, labeled]
+    # `edited` only (#538). A body fixed after a red `security-review` must be
+    # repairable at the same head without a new commit -- that is how #532 was
+    # saved (run 48606150959 at ae510e5d, with `ci-ok` republished green).
+    #
+    # `labeled` is gone on purpose: a verdict, risk, size or area flip changes
+    # no byte of the head, and each one started a full 10-job matrix on that
+    # unchanged head (#531 carried three; #533 measured the cost). The price is
+    # stated in docs/REVIEW.md -- a label applied after the matrix ran does not
+    # re-run `security-review` by itself, so a late `risk:T3` is a repair to
+    # request, not a matrix to start by accident.
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
   # One in-flight run per pull request: a newer event supersedes the *pending*
   # run instead of queueing a second full matrix on the same head. A superseded
   # pending run never starts, so it creates no check-run and `gh pr checks`
-  # never reports it.
+  # never reports it. Because `labeled` is not a trigger (#538), a label flip
+  # cannot join this group at all: it can neither queue nor cancel a run.
   #
   # `cancel-in-progress` is false on purpose: cancelling mid-flight poisons
   # `ci-ok`, the `needs:`-only aggregate, which has no cancellation handling and
