@@ -59,8 +59,8 @@ dt doctor --json
 ```
 
 The brief is the product's front door: what needs you now, what is scheduled,
-which runs are waiting. `dt brief --json` returns the same thing as an
-envelope, and `dt --json brief` sets the flag once for every subcommand.
+which runs are waiting. `dt --json brief` returns the same thing as an
+envelope: the flag goes before the subcommand and applies to every subcommand.
 
 ## 5. Where next
 
@@ -73,8 +73,15 @@ envelope, and `dt --json brief` sets the flag once for every subcommand.
 | the HTTP surface | [API](API.md) |
 
 The data directory holds `daythread.db` (SQLite, WAL) plus the vault and
-exports once used: back it up with `dt backup create`, restore with `dt restore`,
-never by copying the database from under a running process. Nothing here
-touches the network — connectors, webhooks, MCP servers and remote models are
-opt-in, and `dt safe-mode` refuses them ([Policy](POLICY.md),
+exports once used: back it up with `dt backup --out DIR`, restore from the file
+it writes with `dt restore FILE --verify`, never by copying the database from
+under a running process:
+
+```sh docs:run
+dt backup --out quickstart-backup
+dt restore quickstart-backup/daythread-*.json --verify
+```
+
+Nothing here touches the network — connectors, webhooks, MCP servers and
+remote models are opt-in, and `dt safe-mode` refuses them ([Policy](POLICY.md),
 [Connector SDK](CONNECTOR-SDK.md)).
