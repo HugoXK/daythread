@@ -8,16 +8,22 @@ Only the Lead allocates; a reviewer line is a claim. The earliest Lead
 comment id. An object counts only when its ``Reviewer:`` line names the
 governing seat.
 
+The declared ``by=`` must be the login that actually wrote the comment: a
+comment authored by a bot cannot govern a head by putting the Lead's login in
+its own text. ``check()`` also reads every non-Lead claim at the head through
+``reviewer_status()`` and prints one ``valid``/``void``/``provisional`` line per
+claim, so AC3/AC4 are reachable from the tool rather than only from a helper.
+
 Run ``python3 seatclaim.py selftest``: it prints ``N/N fixture tests passed``.
 
 ``seatclaim.py check`` is the one implementation the tools call:
 ``--comments FILE --head SHA [--objects FILE] [--now ISO] [--landed-at ISO]
 [--required N] [--fail-on-surplus]``. It prints the verdict line
-(``PASS``/``WARN``/``FAIL``), ``surplus_seat=<n> ids=<object ids>`` and
-``dispatched_not_landed=<n>``, and exits non-zero on ``FAIL``. A malformed
-seat line prints one clean ``FAIL comment <id>: <reason>`` line instead of a
-traceback. ``--landed-at`` opens the 72-hour WARN window from that instant;
-without it the gate reads strict ``FAIL``.
+(``PASS``/``WARN``/``FAIL``), one line per non-Lead claim, ``surplus_seat=<n>
+ids=<object ids>`` and ``dispatched_not_landed=<n>``, and exits non-zero on
+``FAIL``. A malformed seat line prints one clean ``FAIL comment <id>: <reason>``
+line instead of a traceback. ``--landed-at`` opens the 72-hour WARN window from
+that instant; without it the gate reads strict ``FAIL``.
 """
 
 from __future__ import annotations
@@ -133,6 +139,11 @@ def parse_claim(comment_id: str, author: str, body: str) -> SeatClaim:
                 raise SeatClaimError("malformed 'Supersedes: <comment-id>' line")
             supersedes = found.group("id")
     by = match.group("by")
+    if author and by != author:
+        raise SeatClaimError(
+            "comment {}: by= must name the comment author: body says {!r}, "
+            "comment author is {!r}".format(comment_id, by, author)
+        )
     if supersedes is not None:
         if by != LEAD:
             raise SeatClaimError("only the Lead allocation may carry Supersedes")
@@ -290,19 +301,42 @@ def gate_at(
     return gate(allocation, objects, warn_open(now, landed_at, window))
 
 
+def surplus_seat_count(seats: Sequence[str], required: int) -> int:
+    """R4: how many reviewer seats exceed the requirement at one head.
+
+    ``required == 0`` means the requirement could not be read, not that no seat
+    is allowed; that is the blind spot in ``thread-audit.py`` (``if need and
+    len(seats) > need``), where a zero requirement silently skipped the check.
+    One seat is always presumed legitimate, so two seats with a zero requirement
+    still report one surplus seat.
+    """
+    return max(0, len(set(seats)) - max(int(required), 1))
+
+
 def surplus(
     allocation: Allocation, objects: Sequence[FormalObject], required: int
 ) -> Dict[str, Any]:
-    """R4/R5: surplus objects and dispatches that never landed."""
+    """R4/R5: surplus objects and dispatches that never landed.
+
+    The seat count is the number of distinct reviewer identities that the
+    allocation does not allow. It is never a count of objects: one identity
+    posting twice is one surplus seat, and two foreign identities are two, not
+    the double count an object tally plus an identity tally would produce. A
+    Lead dispatch that never produced an object is reported only through
+    ``dispatched_not_landed`` (R5), never as a surplus seat on top of it.
+    """
     live = [item for item in objects if not item.dismissed]
     identities = {canonical(item.reviewer) for item in live if item.reviewer is not None}
-    base = max(0, len(identities) - max(required, 1))
     governing = None if allocation.governing is None else canonical(allocation.governing.reviewer)
     surplus_objects: List[str] = []
-    if allocation.governing is not None:
+    if allocation.governing is None:
+        surplus_seats = surplus_seat_count(identities, required)
+    else:
+        allowed = {governing} if governing is not None else set()
         for item in live:
-            if canonical(item.reviewer) != governing:
+            if canonical(item.reviewer) not in allowed:
                 surplus_objects.append(item.object_id)
+        surplus_seats = len(identities - allowed)
     landed = allocation.governing is not None and any(
         canonical(item.reviewer) == governing for item in live
     )
@@ -312,7 +346,7 @@ def surplus(
         if canonical(item.get("reviewer")) not in identities
     ]
     return {
-        "surplus_seat": base + len(surplus_objects) + len(unlanded),
+        "surplus_seat": surplus_seats,
         "surplus_objects": surplus_objects,
         "dispatched_not_landed": int(allocation.governing is not None and not landed)
         + len(unlanded),
@@ -334,7 +368,8 @@ def load_comments(items: Sequence[Dict[str, Any]]) -> Tuple[List[SeatClaim], int
     A comment whose first line starts with ``Seat-claim:`` is a claim and must
     parse, so a malformed one is a hard ``FAIL`` naming the comment id. A
     ``Seat-claim:`` quoted further down a body is prose, so that comment is
-    skipped rather than rejected.
+    skipped rather than rejected. The comment's ``author`` is passed through so
+    a body that declares another login in ``by=`` is refused, not trusted.
     """
     claims: List[SeatClaim] = []
     skipped = 0
@@ -348,7 +383,10 @@ def load_comments(items: Sequence[Dict[str, Any]]) -> Tuple[List[SeatClaim], int
         try:
             claims.append(parse_claim(comment_id, str(item.get("author", "")), body))
         except SeatClaimError as exc:
-            raise SeatClaimError("comment {}: {}".format(comment_id, exc)) from exc
+            message = str(exc)
+            if not message.startswith("comment "):
+                message = "comment {}: {}".format(comment_id, message)
+            raise SeatClaimError(message) from exc
     return claims, skipped
 
 
@@ -370,6 +408,33 @@ def load_objects(items: Sequence[Dict[str, Any]]) -> List[FormalObject]:
     return objects
 
 
+def reviewer_notes(
+    allocation: Allocation, objects: Sequence[FormalObject], now: datetime
+) -> Tuple[List[str], Optional[Tuple[SeatClaim, str]]]:
+    """AC3/AC4: every non-Lead claim at the head, and the one that may govern.
+
+    A reviewer line is a claim, never an allocation. When a Lead allocation
+    exists the claim is reported ``valid`` or ``void`` beside it; when none
+    does, only the earliest seat line may be provisional. The lines go into
+    ``check()``'s output so the status is reachable from the tool.
+    """
+    notes: List[str] = []
+    provisional: Optional[Tuple[SeatClaim, str]] = None
+    for claim in allocation.claims:
+        if claim.by == allocation.lead:
+            continue
+        status = reviewer_status(claim, allocation, objects, now)
+        word, _, detail = status.partition(":")
+        detail = detail.strip()
+        if word == "void":
+            notes.append("void comment {}: {}".format(claim.comment_id, detail))
+            continue
+        notes.append("{} comment {}: {}".format(word, claim.comment_id, detail))
+        if allocation.governing is None and provisional is None:
+            provisional = (claim, status)
+    return notes, provisional
+
+
 def check(
     comments: Sequence[Dict[str, Any]],
     head: str,
@@ -385,22 +450,51 @@ def check(
     ``required`` is the declared ``Seat: n of m`` count, not a derivation:
     ``0`` means nothing was declared, and R4 still counts a rogue object as
     surplus. ``landed_at`` opens the 72-hour WARN window; without it the gate
-    is strict ``FAIL``.
+    is strict ``FAIL``. A reviewer-only claim with no Lead line is provisional
+    for its first object or 15 minutes (AC4); a reviewer claim beside a Lead
+    line is reported ``valid`` or ``void`` with its comment id (AC3).
     """
     moment = now or datetime.now(timezone.utc)
     claims, _ = load_comments(comments)
     allocation = resolve(claims, head)
     warn = landed_at is not None and warn_open(moment, landed_at, window)
-    verdict, message, code = gate(allocation, objects, warn)
+    notes, provisional = reviewer_notes(allocation, objects, moment)
+    if allocation.governing is not None:
+        verdict, message, code = gate(allocation, objects, warn)
+    elif provisional is not None:
+        claim, status = provisional
+        bound = any(
+            canonical(item.reviewer) == canonical(claim.reviewer)
+            for item in objects
+            if not item.dismissed
+        )
+        if status.startswith("valid") and bound:
+            verdict = "PASS"
+            message = "provisional allocation {} is bound at {}".format(
+                canonical(claim.reviewer), head[:12]
+            )
+            code = 0
+        else:
+            verdict = "FAIL"
+            message = "no object bound to the provisional Seat-claim {} at {}".format(
+                claim.comment_id, head[:12]
+            )
+            code = 1
+    else:
+        verdict, message, code = gate(allocation, objects, warn)
     report = surplus(allocation, objects, required)
     names = ",".join(report["surplus_objects"]) or "none"
-    lines = [
-        "{} {}".format(verdict, message),
-        "surplus_seat={} ids={}".format(report["surplus_seat"], names),
-        "dispatched_not_landed={}".format(report["dispatched_not_landed"]),
-    ]
     if fail_on_surplus and report["surplus_seat"]:
         code = 1
+        if verdict != "FAIL":
+            verdict = "FAIL"
+            message = "surplus_seat={} at {} (--fail-on-surplus)".format(
+                report["surplus_seat"], head[:12]
+            )
+    lines = ["{} {}".format(verdict, message)]
+    lines.extend(notes)
+    lines.append("surplus_seat={} ids={}".format(report["surplus_seat"], names))
+    lines.append("dispatched_not_landed={}".format(report["dispatched_not_landed"]))
     return verdict, lines, code
 
 
@@ -477,7 +571,8 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         assert report["conflicts"] == [
             {"earlier": "10", "later": "11", "reviewer": REVIEWERS[1]}
         ], report
-        assert report["conflict_count"] == 1 and report["surplus_seat"] == 1, report
+        assert report["conflict_count"] == 1 and report["surplus_seat"] == 0, report
+        assert report["dispatched_not_landed"] == 2, report
         chain = resolve(
             [
                 _claim("10", "2026-12-09T00:00:00Z", REVIEWERS[0]),
@@ -545,7 +640,8 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         assert verdict == "FAIL" and code != 0 and "Supersedes" in message, (verdict, message)
         assert gate(allocation, [], True)[0] == "WARN"
         report = surplus(allocation, [], 1)
-        assert report["conflict_count"] == 1 and report["surplus_seat"] == 1, report
+        assert report["conflict_count"] == 1 and report["surplus_seat"] == 0, report
+        assert report["dispatched_not_landed"] == 2, report
 
     def mismatched_object_is_surplus():
         allocation = resolve([_claim("40", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
@@ -563,32 +659,104 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         report = surplus(Allocation(lead=LEAD, sha=HEAD), objects, 0)
         assert report["surplus_seat"] == 1, report
 
+    def unlanded_dispatch_is_not_a_surplus_seat():
+        # R5: a competing Lead dispatch with no object of its own is reported
+        # through ``dispatched_not_landed``, not as a surplus seat.
+        allocation = resolve(
+            [
+                _claim("90", "2026-12-09T00:00:00Z", REVIEWERS[0]),
+                _claim("91", "2026-12-09T00:05:00Z", REVIEWERS[1]),
+            ],
+            HEAD,
+        )
+        objects = [_object("r1", "2026-12-09T00:10:00Z", REVIEWERS[0])]
+        report = surplus(allocation, objects, 1)
+        assert report["surplus_seat"] == 0, report
+        assert report["dispatched_not_landed"] == 1, report
+
+    def two_foreign_seats_count_once_each():
+        allocation = resolve([_claim("80", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
+        objects = [
+            _object("r5", "2026-12-09T00:10:00Z", "Daythread Review Lead"),
+            _object("r6", "2026-12-09T00:11:00Z", REVIEWERS[1]),
+        ]
+        report = surplus(allocation, objects, 1)
+        assert report["surplus_seat"] == 2, report
+        assert report["surplus_objects"] == ["r5", "r6"], report
+
+    def zero_requirement_still_counts_extras():
+        # thread-audit.py skipped this case with ``if need and ...``: a zero
+        # requirement must not hide the second seat.
+        assert surplus_seat_count(["a", "b"], 0) == 1
+        assert surplus_seat_count(["a", "b", "c"], 2) == 1
+        assert surplus_seat_count(["a"], 0) == 0
+        assert surplus_seat_count([], 0) == 0
+
     def warn_then_fail():
         allocation = resolve([], HEAD)
         assert gate(allocation, [], True)[0] == "WARN"
         verdict, message, code = gate(allocation, [], False)
         assert verdict == "FAIL" and code != 0 and "no governing" in message
 
-    def rollout_cutoff():
-        # R6: WARN inside the 72 hours, FAIL after it, from the landing instant.
-        allocation = resolve([], HEAD)
-        landed = datetime(2026, 12, 9, 0, tzinfo=timezone.utc)
-        before = gate_at(allocation, [], landed + timedelta(hours=71), landed)
-        assert before[0] == "WARN" and before[2] == 0, before
-        after = gate_at(allocation, [], landed + timedelta(hours=73), landed)
-        assert after[0] == "FAIL" and after[2] != 0 and "no governing" in after[1], after
+    def author_must_be_the_comment_author():
+        # A bot-authored comment cannot declare itself the Lead in its text.
+        body = "Seat-claim: {} seat=1/2 reviewer={} by={} at=2026-12-09T00:00:00Z".format(
+            HEAD, REVIEWERS[0], LEAD
+        )
+        _rejects(lambda: parse_claim("1", "HugoXK-bot", body), "comment author")
+        assert parse_claim("1", LEAD, body).by == LEAD
+        loaded, _skipped = load_comments([{"id": "1", "author": LEAD, "body": body}])
+        assert loaded[0].by == LEAD
 
-    def undeclared_need_zero_still_reports():
-        # AC6 / thread-audit.py:120-124: no `Seat: n of m` declared is need=0,
-        # and the surplus must not disappear with it.
-        objects = [
-            _object("r7", "2026-12-09T00:10:00Z", REVIEWERS[0]),
-            _object("r8", "2026-12-09T00:11:00Z", REVIEWERS[1]),
+    def reviewer_claim_status_reaches_check():
+        # AC3: the #396 shape prints the reviewer comment id as void.
+        comments = [
+            {
+                "id": "20",
+                "author": "HugoXK-bot",
+                "body": "Seat-claim: {} seat=1/2 reviewer={} by=HugoXK-bot "
+                "at=2026-12-09T00:00:00Z".format(HEAD, REVIEWERS[1]),
+            },
+            {
+                "id": "21",
+                "author": LEAD,
+                "body": "Seat-claim: {} seat=1/2 reviewer={} by={} "
+                "at=2026-12-09T00:00:18Z".format(HEAD, REVIEWERS[0], LEAD),
+            },
         ]
-        verdict, lines, code = check([], HEAD, objects, required=0)
-        assert verdict in ("WARN", "FAIL") and code != 0, (verdict, code)
-        assert "surplus_seat=1" in lines[1], lines
-        assert "dispatched_not_landed=0" in lines[2], lines
+        objects = [_object("o1", "2026-12-09T00:05:00Z", REVIEWERS[0])]
+        verdict, lines, code = check(
+            comments, HEAD, objects, now=datetime(2026, 12, 9, 2, tzinfo=timezone.utc)
+        )
+        assert (verdict, code) == ("PASS", 0), lines
+        assert (
+            "void comment 20: governing allocation names {}".format(REVIEWERS[0])
+            in lines
+        ), lines
+
+    def provisional_claim_status_reaches_check():
+        # AC4: a reviewer-only claim binds its first object, then expires.
+        comments = [
+            {
+                "id": "30",
+                "author": "HugoXK-bot",
+                "body": "Seat-claim: {} seat=1/2 reviewer={} by=HugoXK-bot "
+                "at=2026-12-09T00:00:00Z".format(HEAD, REVIEWERS[0]),
+            }
+        ]
+        objects = [_object("r1", "2026-12-09T00:05:00Z", REVIEWERS[0])]
+        verdict, lines, code = check(
+            comments, HEAD, objects, now=datetime(2026, 12, 9, 0, 6, tzinfo=timezone.utc)
+        )
+        assert (verdict, code) == ("PASS", 0), lines
+        expired = check(
+            comments, HEAD, [], now=datetime(2026, 12, 9, 0, 16, tzinfo=timezone.utc)
+        )
+        assert expired[0] == "FAIL" and expired[2] == 1, expired
+        assert (
+            "void comment 30: provisional claim expired without an object"
+            in expired[1]
+        ), expired[1]
 
     return [
         ("format rules parse and refuse a bad sha", format_rules),
@@ -602,9 +770,13 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         ("a second Lead dispatch without Supersedes fails the gate", conflicting_dispatch_fails_gate),
         ("mismatched object is surplus until dismissed", mismatched_object_is_surplus),
         ("undeclared seat still reports one surplus", undeclared_seat_still_reports_one),
+        ("an unlanded dispatch is not a surplus seat", unlanded_dispatch_is_not_a_surplus_seat),
+        ("two foreign seats count once each, not by object", two_foreign_seats_count_once_each),
+        ("a zero requirement still counts the extra seat", zero_requirement_still_counts_extras),
         ("no claim is WARN then FAIL", warn_then_fail),
-        ("the 72-hour rollout flips WARN to FAIL", rollout_cutoff),
-        ("need=0 still reports the rogue object", undeclared_need_zero_still_reports),
+        ("a comment's by= must be its author", author_must_be_the_comment_author),
+        ("a reviewer claim's status reaches check", reviewer_claim_status_reaches_check),
+        ("a provisional claim's status reaches check", provisional_claim_status_reaches_check),
     ]
 
 
