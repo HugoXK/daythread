@@ -1,0 +1,610 @@
+"""Scenario runner over the shipped chaos injectors (#546, #112 slice 5).
+
+The four injectors in this package are the only faults this runner stages --
+``crash``, ``delivery``, ``network`` and ``clock``. A scenario JSON names one of
+them (``fault``) and one seam it exposes (``point``); the runner maps that pair
+onto the shipped context managers instead of adding a fifth injector.
+
+Every run gets a fresh temp home with a real SQLite file (never ``:memory:``), so
+a killed run leaves rows an operator can reopen. The repository tree is measured
+before and after the run rather than assumed untouched.
+
+Exit codes are part of the contract:
+
+====  ====================================================================
+0     the scenario passed: ``expect: pass`` and every invariant held
+1     the run crashed or timed out; the temp home is kept and its absolute
+      path is in the printed record
+2     usage or schema error (unknown fault or point, missing field, or
+      ``DAYTHREAD_CHAOS`` unset); nothing was executed
+3     the fault is not injectable on this platform (recorded ``unsupported``)
+4     an invariant was violated, or ``expect: fail`` did not fail
+====  ====================================================================
+
+``DAYTHREAD_CHAOS`` is the opt-in the CLI checks. Unset, the runner refuses to
+start: a scenario that injects nothing must not look like a green run.
+"""
+
+import argparse
+import contextlib
+import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from daythread import net, runtime
+from daythread.db import connect, init_db
+from daythread.errors import EgressDenied
+from tests.chaos import clock, crash, delivery, network
+
+ENV_FLAG = "DAYTHREAD_CHAOS"
+REQUIRED_FIELDS = ("name", "fault", "point", "invariant", "expect")
+OPTIONAL_FIELDS = ("quarantine",)
+EXPECTED_VALUES = ("pass", "fail")
+URL = "https://connector.example/v1/items"
+
+NOTE_STEPS = [
+    {"id": "s1", "tool": "note.write", "args": {"path": "one.md", "content": "one"}},
+    {"id": "s2", "tool": "note.write", "args": {"path": "two.md", "content": "two"}},
+    {"id": "s3", "tool": "note.write", "args": {"path": "three.md", "content": "three"}},
+]
+SEND_STEPS = [
+    {
+        "id": "s1",
+        "tool": "message.send",
+        "args": {"to": "ada@example.test", "subject": "report", "body": "one"},
+    }
+]
+
+
+class ScenarioError(Exception):
+    """A scenario is unusable; the message names the file and the field."""
+
+
+class FaultUnsupported(Exception):
+    """The selected injector cannot stage this fault on this platform."""
+
+
+class ScenarioTimeout(Exception):
+    """The scenario body outlived ``--timeout``."""
+
+
+def unsupported_point(message):
+    """Build a point opener that declines to inject on this platform."""
+
+    @contextlib.contextmanager
+    def opener():
+        raise FaultUnsupported(message)
+        yield  # pragma: no cover - unreachable, keeps the generator shape
+
+    return opener
+
+
+# --- bodies -----------------------------------------------------------------
+
+
+def _body_crash(ctx, handle):
+    run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
+    ctx.run_id = run["id"]
+    runtime.approve(ctx.conn, ctx.home, run["id"])
+
+
+def _body_delivery(ctx, handle):
+    run = runtime.propose_plan(ctx.conn, ctx.home, SEND_STEPS, force_approval=True)
+    ctx.run_id = run["id"]
+    try:
+        runtime.approve(ctx.conn, ctx.home, run["id"])
+    finally:
+        for record in delivery.sent_records(ctx.home):
+            ctx.effect("delivery", str(record.get("to")))
+
+
+def _body_network(ctx, handle):
+    with network.no_real_network() as dials:
+        with network.vetted_addresses(network.PUBLIC_IP):
+            try:
+                net.fetch(URL)
+            except EgressDenied as exc:
+                ctx.state["egress_reason"] = exc.reason
+            else:
+                raise AssertionError("a refused SYN produced a response")
+    ctx.state["dials"] = list(dials.calls)
+
+
+def _body_egress_clock(ctx, handle):
+    response = clock.ChunkedResponse([b"a", b"b"], clock=handle, advance=2.0)
+    with network.vetted_addresses(network.PUBLIC_IP):
+        with network.connection_fault("ok", response=response):
+            try:
+                net.fetch(URL, timeout=1.0)
+            except EgressDenied as exc:
+                ctx.state["egress_reason"] = exc.reason
+            else:
+                raise AssertionError("the frozen clock did not expire the read")
+
+
+def _body_runtime_clock(ctx, handle):
+    if runtime.utc_now() != handle.utc_now():
+        raise AssertionError("runtime.utc_now is not pinned to the injected clock")
+    run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
+    ctx.run_id = run["id"]
+    runtime.approve(ctx.conn, ctx.home, run["id"])
+
+
+class Point:
+    """One ``(fault, point)`` pair: the injector to open and the body to run."""
+
+    def __init__(self, fault, opener, body):
+        self.fault = fault
+        self.opener = opener
+        self.body = body
+
+
+POINTS = {
+    "crash_before_step": Point(
+        "crash", lambda: crash.crash_before_step("s2"), _body_crash
+    ),
+    "crash_at_tool_call": Point(
+        "crash", lambda: crash.crash_at_tool_call("note.write", call=2), _body_crash
+    ),
+    "kill_before_delivery": Point(
+        "delivery", lambda: delivery.kill_before_delivery("message.send"), _body_delivery
+    ),
+    "kill_after_delivery": Point(
+        "delivery", lambda: delivery.kill_after_delivery("message.send"), _body_delivery
+    ),
+    "connection_fault": Point(
+        "network", lambda: network.connection_fault("refused"), _body_network
+    ),
+    "frozen_egress_clock": Point(
+        "clock", lambda: clock.frozen_egress_clock(0.0), _body_egress_clock
+    ),
+    "frozen_runtime_clock": Point(
+        "clock", lambda: clock.frozen_runtime_clock(), _body_runtime_clock
+    ),
+}
+FAULTS = sorted({point.fault for point in POINTS.values()})
+
+
+# --- scenario loading and validation ----------------------------------------
+
+
+def validate(spec, source="<scenario>"):
+    """Return the normalized scenario, or raise :class:`ScenarioError`."""
+    if not isinstance(spec, dict):
+        raise ScenarioError("{}: scenario must be a JSON object".format(source))
+    for field in REQUIRED_FIELDS:
+        value = spec.get(field)
+        if value is None or value == "" or value == [] or value == {}:
+            raise ScenarioError("{}: missing required field {!r}".format(source, field))
+    for key in spec:
+        if key not in REQUIRED_FIELDS + OPTIONAL_FIELDS:
+            raise ScenarioError(
+                "{}: unknown field {!r}; allowed: {}".format(
+                    source, key, ", ".join(REQUIRED_FIELDS + OPTIONAL_FIELDS)
+                )
+            )
+    fault = spec["fault"]
+    if not isinstance(fault, str) or fault not in FAULTS:
+        raise ScenarioError(
+            "{}: unknown fault {!r}; accepted: {}".format(
+                source, fault, ", ".join(FAULTS)
+            )
+        )
+    point = spec["point"]
+    if not isinstance(point, str) or point not in POINTS:
+        raise ScenarioError(
+            "{}: unknown point {!r}; this build exposes: {}".format(
+                source, point, ", ".join(sorted(POINTS))
+            )
+        )
+    if POINTS[point].fault != fault:
+        raise ScenarioError(
+            "{}: point {!r} is not exposed by fault {!r}; accepted for {}: {}".format(
+                source,
+                point,
+                fault,
+                fault,
+                ", ".join(sorted(p for p, item in POINTS.items() if item.fault == fault)),
+            )
+        )
+    declared = spec["invariant"]
+    if isinstance(declared, str):
+        declared = [declared]
+    if not isinstance(declared, list) or not all(
+        isinstance(name, str) and name for name in declared
+    ):
+        raise ScenarioError(
+            "{}: field 'invariant' must be a name or a list of names".format(source)
+        )
+    for name in declared:
+        if name not in INVARIANTS:
+            raise ScenarioError(
+                "{}: unknown invariant {!r}; accepted: {}".format(
+                    source, name, ", ".join(sorted(INVARIANTS))
+                )
+            )
+    expect = spec["expect"]
+    if expect not in EXPECTED_VALUES:
+        raise ScenarioError(
+            "{}: unknown expect {!r}; accepted: {}".format(
+                source, expect, ", ".join(EXPECTED_VALUES)
+            )
+        )
+    quarantine = spec.get("quarantine", False)
+    if not isinstance(quarantine, bool):
+        raise ScenarioError(
+            "{}: field 'quarantine' must be true or false".format(source)
+        )
+    return {
+        "name": spec["name"],
+        "fault": fault,
+        "point": point,
+        "invariants": declared,
+        "expect": expect,
+        "quarantine": quarantine,
+        "source": source,
+    }
+
+
+def load_scenario(path):
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ScenarioError("{}: scenario file not found".format(path))
+    except OSError as exc:
+        raise ScenarioError("{}: cannot read scenario: {}".format(path, exc))
+    try:
+        spec = json.loads(text)
+    except ValueError as exc:
+        raise ScenarioError("{}: invalid JSON: {}".format(path, exc))
+    return validate(spec, path)
+
+
+# --- the run ----------------------------------------------------------------
+
+
+class Context:
+    """What a scenario body may touch, and what the invariants read back."""
+
+    def __init__(self, home, conn, spec, repo_root, repo_before):
+        self.home = home
+        self.conn = conn
+        self.spec = spec
+        self.repo_root = repo_root
+        self.repo_before = repo_before
+        self.run_id = None
+        self.expected = None
+        self.final = []
+        self.effects = []
+        self.state = {}
+
+    def observe(self):
+        """Snapshot the committed ledger; the first call wins."""
+        if self.expected is None:
+            self.expected = _ledger(self.conn, self.run_id)
+
+    def effect(self, kind, key):
+        self.effects.append((kind, str(key)))
+
+
+def _ledger(conn, run_id):
+    if not run_id:
+        return []
+    try:
+        run = runtime.get_run(conn, run_id)
+    except KeyError:
+        return []
+    return [
+        (event["kind"], (event.get("payload") or {}).get("step_id"))
+        for event in run["steps"]
+    ]
+
+
+def _check_ledger_preserved(ctx):
+    position = 0
+    for event in ctx.expected or []:
+        while position < len(ctx.final) and ctx.final[position] != event:
+            position += 1
+        if position == len(ctx.final):
+            return "the reopened store lost committed ledger rows; first missing {!r}".format(
+                event
+            )
+        position += 1
+    return None
+
+
+def _check_no_duplicate_effect(ctx):
+    counts = {}
+    for pair in ctx.effects:
+        counts[pair] = counts.get(pair, 0) + 1
+    duplicated = sorted(pair for pair, count in counts.items() if count > 1)
+    if duplicated:
+        return "the same side effect was recorded more than once: {}".format(duplicated)
+    return None
+
+
+def _check_no_real_network(ctx):
+    dials = ctx.state.get("dials")
+    if dials is None:
+        return "the path issued no dial recorder; the tripwire was not checked"
+    if dials:
+        return "the path reached the real network: {}".format(dials)
+    return None
+
+
+def _check_home_isolated(ctx):
+    home = ctx.home.resolve()
+    root = ctx.repo_root.resolve()
+    if home == root or root in home.parents:
+        return "the temp home {} is inside the repository tree".format(home)
+    if not (home / "db.sqlite").is_file():
+        return "no SQLite file in the temp home"
+    after = repository_snapshot(ctx.repo_root)
+    if after != ctx.repo_before:
+        added = sorted(set(after) - set(ctx.repo_before))
+        dropped = sorted(set(ctx.repo_before) - set(after))
+        changed = sorted(
+            key
+            for key in set(after) & set(ctx.repo_before)
+            if after[key] != ctx.repo_before[key]
+        )
+        return "the repository tree changed: added={} dropped={} modified={}".format(
+            added[:5], dropped[:5], changed[:5]
+        )
+    return None
+
+
+INVARIANTS = {
+    "ledger_preserved": _check_ledger_preserved,
+    "no_duplicate_effect": _check_no_duplicate_effect,
+    "no_real_network": _check_no_real_network,
+    "home_isolated": _check_home_isolated,
+}
+ALWAYS_CHECKED = ("home_isolated",)
+
+SKIP_PARTS = {"__pycache__", ".git", ".gate", ".venv", "node_modules"}
+
+
+def repository_snapshot(root):
+    """Sizes and mtimes of the code trees, so a run can prove it touched none."""
+    root = Path(root)
+    snapshot = {}
+    for top in ("daythread", "tests", "bench"):
+        base = root / top
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if not path.is_file() or path.suffix == ".pyc":
+                continue
+            parts = path.relative_to(root).parts
+            if any(part in SKIP_PARTS for part in parts):
+                continue
+            stat = path.stat()
+            snapshot[path.relative_to(root).as_posix()] = (
+                stat.st_size,
+                stat.st_mtime_ns,
+            )
+    return snapshot
+
+
+def default_repo_root():
+    return Path(__file__).resolve().parents[2]
+
+
+@contextlib.contextmanager
+def _time_limit(seconds):
+    if not seconds or not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def fire(signum, frame):
+        raise ScenarioTimeout("the scenario exceeded {}s".format(seconds))
+
+    previous = signal.signal(signal.SIGALRM, fire)
+    signal.setitimer(signal.ITIMER_REAL, float(seconds))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+class Outcome:
+    """The record the runner prints; one object per attempted scenario."""
+
+    def __init__(
+        self,
+        spec,
+        result,
+        reason,
+        detail,
+        exit_code,
+        home,
+        home_kept,
+        db_path,
+        db_is_file,
+        duration,
+    ):
+        self.spec = spec
+        self.result = result
+        self.reason = reason
+        self.detail = detail
+        self.exit_code = exit_code
+        self.home = home
+        self.home_kept = home_kept
+        self.db_path = db_path
+        self.db_is_file = db_is_file
+        self.duration = duration
+        self.invariant = ""
+
+    def record(self):
+        return {
+            "scenario": self.spec["name"],
+            "fault": self.spec["fault"],
+            "point": self.spec["point"],
+            "expect": self.spec["expect"],
+            "result": self.result,
+            "reason": self.reason,
+            "invariant": self.invariant,
+            "detail": self.detail,
+            "exit": self.exit_code,
+            "home": str(self.home),
+            "home_kept": self.home_kept,
+            "db": str(self.db_path),
+            "db_is_file": self.db_is_file,
+            "duration_s": round(self.duration, 3),
+        }
+
+
+def run_scenario(
+    spec,
+    *,
+    work=None,
+    inject=True,
+    timeout=None,
+    repo_root=None,
+    keep_home=False,
+    home=None
+):
+    """Run one scenario.
+
+    ``work`` and ``inject=False`` are the seam the meta-tests use to drive the
+    retention and invariant code with a deliberately broken stub; a JSON
+    scenario always runs its registered injector and body.
+    """
+    started = time.monotonic()
+    spec = validate(spec) if "invariants" not in spec else spec
+    root = Path(repo_root or default_repo_root()).resolve()
+    point = POINTS[spec["point"]]
+    before = repository_snapshot(root)
+    created = home is None
+    home = Path(home or tempfile.mkdtemp(prefix="daythread-chaos-")).resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    db_path = home / "db.sqlite"
+    conn = connect(db_path)
+    init_db(conn)
+    ctx = Context(home, conn, spec, root, before)
+    body = work or point.body
+    status, detail = "pass", ""
+    violations = []
+    sqlite_rows = 0
+    try:
+        with _time_limit(timeout):
+            if inject:
+                with point.opener() as handle:
+                    body(ctx, handle)
+            else:
+                body(ctx, None)
+    except FaultUnsupported as exc:
+        status, detail = "unsupported", str(exc)
+    except (crash.ProcessKilled, delivery.DeliveryKilled) as exc:
+        status, detail = "crashed", str(exc)
+    except ScenarioTimeout as exc:
+        status, detail = "timeout", str(exc)
+    except KeyboardInterrupt:
+        raise
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a body failure is a failed run
+        status, detail = "error", "{}: {}".format(type(exc).__name__, exc)
+    finally:
+        ctx.observe()
+        ctx.conn.close()
+        reopened = connect(db_path)
+        try:
+            ctx.final = _ledger(reopened, ctx.run_id)
+            sqlite_rows = reopened.execute(
+                "SELECT count(*) FROM sqlite_master"
+            ).fetchone()[0]
+        finally:
+            reopened.close()
+
+    db_is_file = db_path.is_file() and sqlite_rows > 0
+    if status == "unsupported":
+        result, reason, exit_code = "unsupported", "unsupported", 3
+    elif status in ("crashed", "timeout"):
+        result, reason, exit_code = "fail", status, 1
+    elif status == "error":
+        result, reason, exit_code = "fail", "error", 1
+    else:
+        checked = list(spec["invariants"]) + [
+            name for name in ALWAYS_CHECKED if name not in spec["invariants"]
+        ]
+        violations = []
+        for name in checked:
+            violation = INVARIANTS[name](ctx)
+            if violation:
+                violations.append((name, violation))
+        if violations:
+            result, reason, exit_code = "fail", "invariant_violated", 4
+            detail = "; ".join("{}: {}".format(name, text) for name, text in violations)
+        elif spec["expect"] == "fail":
+            result, reason, exit_code = "fail", "expected_failure_absent", 4
+            detail = "the scenario declared expect=fail but the run completed"
+        else:
+            result, reason, exit_code = "pass", "ok", 0
+
+    home_kept = exit_code != 0 or keep_home
+    if created and not home_kept:
+        shutil.rmtree(home, ignore_errors=True)
+    outcome = Outcome(
+        spec,
+        result,
+        reason,
+        detail,
+        exit_code,
+        home,
+        home_kept,
+        db_path,
+        db_is_file,
+        time.monotonic() - started,
+    )
+    if result == "fail" and reason == "invariant_violated":
+        outcome.invariant = violations[0][0]
+    outcome.violations = [name for name, _ in violations]
+    return outcome
+
+
+def _enabled():
+    value = os.environ.get(ENV_FLAG, "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="python3 -m tests.chaos.harness",
+        description="Run one chaos scenario and print its record as JSON.",
+    )
+    parser.add_argument("scenario", help="path to a scenario JSON file")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="seconds the scenario body may run before the home is kept",
+    )
+    parser.add_argument("--repo-root", default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if not _enabled():
+        sys.stderr.write(
+            "{} is unset: the chaos hooks would be no-ops, so the runner refuses "
+            "to start; set {}=1 to inject\n".format(ENV_FLAG, ENV_FLAG)
+        )
+        return 2
+    try:
+        spec = load_scenario(args.scenario)
+    except ScenarioError as exc:
+        sys.stderr.write("harness: {}\n".format(exc))
+        return 2
+    outcome = run_scenario(spec, timeout=args.timeout, repo_root=args.repo_root)
+    print(json.dumps(outcome.record(), sort_keys=True))
+    return outcome.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

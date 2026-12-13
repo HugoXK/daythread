@@ -1,0 +1,9 @@
+{
+  "expect": "pass",
+  "fault": "clock",
+  "invariant": [
+    "home_isolated"
+  ],
+  "name": "clock-frozen-runtime",
+  "point": "frozen_runtime_clock"
+}

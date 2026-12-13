@@ -1,0 +1,9 @@
+{
+  "expect": "fail",
+  "fault": "delivery",
+  "invariant": [
+    "no_duplicate_effect"
+  ],
+  "name": "duplicate-delivery",
+  "point": "kill_after_delivery"
+}
