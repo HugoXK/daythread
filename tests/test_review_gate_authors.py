@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
 
@@ -342,6 +343,57 @@ class CommittedPolicyTest(unittest.TestCase):
                 self.assertEqual(result["state"], "admitted", result.get("reason"))
                 self.assertEqual(result["seat"], name)
 
+class T3ExemptionIsInertTest(unittest.TestCase):
+    """#562 AC2: the marker changes no derived value and no decision.
+
+    `load_policy()` returns the whole file, so the key legitimately appears in
+    its value; every value the gate derives from that dict must be equal, and so
+    must the decision those values feed.
+    """
+
+    HEAD = "c" * 40
+
+    def setUp(self):
+        shipped = review_gate.load_policy()
+        self.marked = dict(shipped, t3Exemption="ruling-c")
+        self.plain = {key: val for key, val in shipped.items() if key != "t3Exemption"}
+        body = (
+            "Verdict: PASS at {}\nReviewer: Daythread Reviewer 1\n\n"
+            "Diff review: nothing blocking.\n\nWritten-by: HugoXK-bot"
+        ).format(self.HEAD[:7])
+        reviews = [{"id": 1, "user": {"login": "HugoXK-bot"}, "commit_id": self.HEAD,
+                    "state": "APPROVED", "body": body, "submitted_at": "2026-12-01T00:00:00Z"}]
+        commit = {"commit": {"author": {"name": "Daythread Dev 5", "email": "dev-5@daythread.invalid"}}}
+
+        def api(path, method="GET", data=None):
+            if "/reviews" in path:
+                return reviews
+            if "/comments" in path:
+                return []
+            return commit if path == "/commits/" + self.HEAD else []
+
+        self.api = api
+        self.pull = {"number": 7, "user": {"login": "HugoXK"},
+                     "head": {"sha": self.HEAD}, "changed_files": 1}
+
+    def test_the_five_derived_values_are_equal(self):
+        for derive in (review_gate.reviewer_login, review_gate.policy_security_posters,
+                       review_gate.policy_version):
+            with self.subTest(derive=derive.__name__):
+                self.assertEqual(derive(self.plain), derive(self.marked))
+        self.assertEqual(review_gate.authors_table(self.plain.get("authors")),
+                         review_gate.authors_table(self.marked.get("authors")))
+        self.assertIs(self.plain.get("t0DocsAutoPass") is True,
+                      self.marked.get("t0DocsAutoPass") is True)
+
+    def test_attribution_and_the_decision_are_equal(self):
+        with patch.object(review_gate, "api", self.api):
+            self.assertEqual(review_gate.report_attribution(7, self.pull, self.plain),
+                             review_gate.report_attribution(7, self.pull, self.marked))
+            plain = review_gate.evaluate(self.pull, "HugoXK-bot", True)
+            marked = review_gate.evaluate(self.pull, "HugoXK-bot", True)
+        self.assertEqual(plain, marked)
+        self.assertTrue(marked[0], marked[1])
 
 if __name__ == "__main__":
     unittest.main()

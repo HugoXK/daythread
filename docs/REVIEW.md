@@ -160,13 +160,17 @@ A `risk:T3` pull request is held to a seat floor by the team merge check, which 
 `seatLogins` from the base branch. The floor is two distinct PASS logins. This repository carries a
 written deviation from it: `t3Seats` is `1` because `seatLogins` admits exactly one login
 (`HugoXK-bot`), and the deviation, its ruling and the condition for returning to two are recorded in
-the policy's `note`. A policy that asks for more seats than `seatLogins` admits is refused by the
-merge check, not satisfied by counting one login twice, so `2` against one login is a gate that
-never opens; the deviation is what makes it a gate that opens exactly once. A `risk:T3` merge under
-the deviation rests on three things: one seated object at the merge head, a
-`Security: <sha> — CLEAR` line at that same sha, and the PLAYBOOK 11.16 owner row delegated in
-writing by Chief for that sha. The count rises to `2` only in the same write that adds a distinct
-login per seat, never earlier, and the deviation note is what a reader re-checks when that happens.
+the policy's `note`. Prose is not the only record: `t3Exemption` sits beside `t3Seats`, and its only
+enumerated value is `ruling-c`, so "one seat by ruling" is a diff a machine can see rather than a
+sentence a reader has to trust; that marker is removed in the same write that adds the second
+review-only login. The reader is `teams/bin/check-verdict.sh`, and it behaves as follows: an explicit
+positive integer `t3Seats` is used as-is, an absent key falls back to the floor of two and says so,
+and a policy whose `need` exceeds the logins it admits (`need > nadm`) is refused rather than
+satisfied by counting one login twice. The count rises to `2` only in the same write that adds a
+distinct login per seat, never earlier, and the deviation note is what a reader re-checks when that
+happens. A `risk:T3` merge under the deviation rests on three things: one seated object at the merge
+head, a `Security: <sha> — CLEAR` line at that same sha, and the PLAYBOOK 11.16 owner row delegated
+in writing by Chief for that sha.
 
 A seat is one APPROVED review whose body binds `Verdict: PASS at <head sha>` and names an admitted
 login on its `Written-by:` or `Reviewer:` line; a review that names no admitted login is not a
