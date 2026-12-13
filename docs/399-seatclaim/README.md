@@ -41,7 +41,7 @@ the only object on the head and pass.
 ## Verification
 
 `seatclaim.py` is the single implementation. Its `selftest` prints
-`18/18 fixture tests passed`, and `tests/test_seat_claim.py` (72 tests) pins one
+`18/18 fixture tests passed`, and `tests/test_seat_claim.py` (68 tests) pins one
 named rejection per refusal (`empty comment`, first-line, quoted claim, short
 or uppercase SHA, missing `at=`, malformed line, `1 <= n <= m <= 2`,
 impossible or non-`Z` instant, malformed/non-Lead/self `Supersedes`, and a
