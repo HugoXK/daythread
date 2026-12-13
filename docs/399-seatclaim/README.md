@@ -38,18 +38,50 @@ the only object on the head and pass.
 
 ## Verification
 
-The parser lands as `seatclaim.py` in this directory (follow-up PR); its
-`selftest` prints `9/9 fixture tests passed`, and the fixtures cover the
-`#394`/`#395`/`#396` shapes, the provisional window, the undeclared-seat
-surplus and the WARN-to-FAIL cutoff. The rule text is in
+`seatclaim.py` is the single implementation. Its `selftest` prints
+`14/14 fixture tests passed`, and `tests/test_seat_claim.py` pins one named
+rejection per refusal (`empty comment`, first-line, quoted claim, short or
+uppercase SHA, missing `at=`, malformed line, `1 <= n <= m <= 2`, impossible
+or non-`Z` instant, malformed/non-Lead/self `Supersedes`), the `#394`/`#395`/
+`#396` shapes, the 15-minute provisional window, the AC4 object-binding
+window, the AC5/AC6 surplus counts, and the AC7 rollout (WARN inside 72
+hours, FAIL after it, and a short SHA surfacing as one clean `FAIL comment
+<id>: <reason>` line rather than a traceback). The rule text is in
 `PLAYBOOK-appendix-I.md`.
+
+The gate entry point is the same file:
+
+```sh
+python3 seatclaim.py check --comments comments.json --head <40-hex> \
+  [--objects objects.json] [--now <instant>] [--landed-at <instant>] \
+  [--required N] [--fail-on-surplus]
+```
+
+It prints one verdict line (`PASS`/`WARN`/`FAIL`), `surplus_seat=<n>
+ids=<object ids>` and `dispatched_not_landed=<n>`, and exits non-zero on
+`FAIL`. `--required` is the declared `Seat: n of m` (default `0`), and
+`--fail-on-surplus` is what `thread-audit` uses for its non-zero exit.
+`--landed-at` opens the 72-hour WARN window from that instant; without it the
+gate reads strict `FAIL`. `comments.json` is an array of `{id, author, body}`;
+`objects.json` is an array of `{id, at, reviewer | body, dismissed?}`.
 
 ## Wiring (follow-up)
 
-The live `govern` subcommand and the two one-hunk patches (`check-verdict`
-WARN-then-FAIL after the cutoff; `thread-audit`'s `surplus_seat`) are a
-separate change. Until that lands this artifact is inert for any PR without a
-`Seat-claim` line.
+The two tools call `seatclaim.py check` instead of re-implementing the rule,
+so the wiring is one call each, not a second parser:
+
+- `check-verdict`, with no governing line at the head: pass its own landing
+  instant as `--landed-at`; `WARN` keeps `MERGE OK` during the 72 hours and
+  `FAIL` (non-zero) refuses it after the cutoff, naming the sha.
+- `thread-audit`: pass `--required <declared seats or 0>` and
+  `--fail-on-surplus`, then print the `surplus_seat=` line; `need=0` still
+  counts a rogue object because `--required` only sets the floor, never the
+  whole check.
+
+Those two edits live in `teams/bin/`, outside this repository, and are not
+part of this change; until they land this artifact is inert for any PR
+without a `Seat-claim` line. The `govern` subcommand follows the same
+`check` call.
 
 ## Risk and undo
 
