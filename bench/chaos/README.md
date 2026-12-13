@@ -13,14 +13,35 @@ A scenario is an object with these keys (no others):
 | `name` | record name; must be non-empty |
 | `fault` | one shipped injector: `crash`, `delivery`, `network`, `clock` |
 | `point` | one seam that injector exposes (the runner lists them on a bad value) |
-| `invariant` | one invariant name or a list; `home_isolated` always runs too |
+| `invariant` | one invariant name or a list; checked on every attempt that executes; `home_isolated` always runs too |
 | `expect` | `pass` (the run completes) or `fail` (the fault kills the run) |
 | `quarantine` | optional bool; accepted but not enforced in this slice |
 
 Available invariants: `ledger_preserved`, `no_duplicate_effect`,
 `no_real_network`, `home_isolated`.
 
+A declared invariant is checked on completed, crashed and timed-out attempts,
+against the store the attempt left behind. `home_isolated` is always added, so
+a crash cannot skip the one check that matters most for a kept temp home. A
+check that raises is reported as a violation instead of ending the run.
+
+`ledger_preserved` compares the reopened store against a snapshot taken before
+the fault, so its result says whether the run lost committed rows, not whether
+it still agrees with itself. A scenario body that can be killed must call
+`ctx.observe()` after `propose_plan` and before `approve`; the shipped bodies
+do, and the printed record exposes `observed_rows` and `final_rows` so a
+vacuous snapshot is visible.
+
 Exit codes: `0` pass, `1` crash or timeout (temp home kept), `2` bad input or
 `DAYTHREAD_CHAOS` unset, `3` unsupported on this platform, `4` invariant
 violated or `expect: fail` did not fail (temp home kept). The runner prints one
-JSON record per attempt; `home` is the absolute temp-home path it kept.
+JSON record per attempt; `home` is the absolute temp-home path it kept,
+`invariants_checked` lists what actually ran, and `ledger_rows` counts the
+committed rows in the reopened store (a kept home with zero rows is reported as
+such instead of passing for a database that merely has a schema).
+
+The delivery fault is staged by `crash-after-delivery`: the effect lands in the
+outbox, the process dies before the step result is recorded. The runtime then
+refuses to re-run that step (`UncertainOutcomeError`, an uncertain external
+outcome for a non-idempotent step), so no shipped scenario can produce a second
+send; `no_duplicate_effect` is pinned by the meta-test instead of a scenario.

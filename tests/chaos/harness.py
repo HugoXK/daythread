@@ -14,7 +14,9 @@ Exit codes are part of the contract:
 ====  ====================================================================
 0     the scenario passed: ``expect: pass`` and every invariant held
 1     the run crashed or timed out; the temp home is kept and its absolute
-      path is in the printed record
+      path is in the printed record. The scenario's declared invariants
+      are still checked against the reopened store, and a violation
+      reports exit 4
 2     usage or schema error (unknown fault or point, missing field, or
       ``DAYTHREAD_CHAOS`` unset); nothing was executed
 3     the fault is not injectable on this platform (recorded ``unsupported``)
@@ -23,6 +25,11 @@ Exit codes are part of the contract:
 
 ``DAYTHREAD_CHAOS`` is the opt-in the CLI checks. Unset, the runner refuses to
 start: a scenario that injects nothing must not look like a green run.
+
+``ledger_preserved`` needs a snapshot taken before the fault, so a body that
+can be killed calls ``ctx.observe()`` after ``propose_plan`` and before
+``approve``; ``observed_rows``/``final_rows`` in the record make a vacuous
+snapshot visible.
 """
 
 import argparse
@@ -90,12 +97,14 @@ def unsupported_point(message):
 def _body_crash(ctx, handle):
     run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
     ctx.run_id = run["id"]
+    ctx.observe()
     runtime.approve(ctx.conn, ctx.home, run["id"])
 
 
 def _body_delivery(ctx, handle):
     run = runtime.propose_plan(ctx.conn, ctx.home, SEND_STEPS, force_approval=True)
     ctx.run_id = run["id"]
+    ctx.observe()
     try:
         runtime.approve(ctx.conn, ctx.home, run["id"])
     finally:
@@ -132,6 +141,7 @@ def _body_runtime_clock(ctx, handle):
         raise AssertionError("runtime.utc_now is not pinned to the injected clock")
     run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
     ctx.run_id = run["id"]
+    ctx.observe()
     runtime.approve(ctx.conn, ctx.home, run["id"])
 
 
@@ -442,6 +452,11 @@ class Outcome:
         self.db_is_file = db_is_file
         self.duration = duration
         self.invariant = ""
+        self.invariants_checked = []
+        self.observed_rows = 0
+        self.final_rows = 0
+        self.effect_count = 0
+        self.ledger_rows = 0
 
     def record(self):
         return {
@@ -452,6 +467,11 @@ class Outcome:
             "result": self.result,
             "reason": self.reason,
             "invariant": self.invariant,
+            "invariants_checked": self.invariants_checked,
+            "observed_rows": self.observed_rows,
+            "final_rows": self.final_rows,
+            "effect_count": self.effect_count,
+            "ledger_rows": self.ledger_rows,
             "detail": self.detail,
             "exit": self.exit_code,
             "home": str(self.home),
@@ -494,6 +514,7 @@ def run_scenario(
     status, detail = "pass", ""
     violations = []
     sqlite_rows = 0
+    ledger_rows = 0
     try:
         with _time_limit(timeout):
             if inject:
@@ -522,28 +543,43 @@ def run_scenario(
             sqlite_rows = reopened.execute(
                 "SELECT count(*) FROM sqlite_master"
             ).fetchone()[0]
+            ledger_rows = reopened.execute(
+                "SELECT count(*) FROM run_steps"
+            ).fetchone()[0]
         finally:
             reopened.close()
 
     db_is_file = db_path.is_file() and sqlite_rows > 0
+    # A killed or timed-out run still holds the store the fault left behind, so
+    # its declared invariants run too. Skipping them here is how a crash would
+    # silently "pass" the invariant that only its own scenario declares.
+    checked = list(spec["invariants"]) + [
+        name for name in ALWAYS_CHECKED if name not in spec["invariants"]
+    ]
     if status == "unsupported":
         result, reason, exit_code = "unsupported", "unsupported", 3
-    elif status in ("crashed", "timeout"):
-        result, reason, exit_code = "fail", status, 1
-    elif status == "error":
-        result, reason, exit_code = "fail", "error", 1
+        checked = []
     else:
-        checked = list(spec["invariants"]) + [
-            name for name in ALWAYS_CHECKED if name not in spec["invariants"]
-        ]
         violations = []
         for name in checked:
-            violation = INVARIANTS[name](ctx)
+            try:
+                violation = INVARIANTS[name](ctx)
+            except Exception as exc:  # noqa: BLE001 - a broken check is a failure
+                violation = "the check itself raised {}: {}".format(
+                    type(exc).__name__, exc
+                )
             if violation:
                 violations.append((name, violation))
         if violations:
             result, reason, exit_code = "fail", "invariant_violated", 4
-            detail = "; ".join("{}: {}".format(name, text) for name, text in violations)
+            failed = "; ".join(
+                "{}: {}".format(name, text) for name, text in violations
+            )
+            detail = "{}: {}; {}".format(status, detail, failed) if detail else failed
+        elif status in ("crashed", "timeout"):
+            result, reason, exit_code = "fail", status, 1
+        elif status == "error":
+            result, reason, exit_code = "fail", "error", 1
         elif spec["expect"] == "fail":
             result, reason, exit_code = "fail", "expected_failure_absent", 4
             detail = "the scenario declared expect=fail but the run completed"
@@ -567,6 +603,11 @@ def run_scenario(
     )
     if result == "fail" and reason == "invariant_violated":
         outcome.invariant = violations[0][0]
+    outcome.invariants_checked = list(checked)
+    outcome.observed_rows = len(ctx.expected or [])
+    outcome.final_rows = len(ctx.final)
+    outcome.effect_count = len(ctx.effects)
+    outcome.ledger_rows = ledger_rows
     outcome.violations = [name for name, _ in violations]
     return outcome
 

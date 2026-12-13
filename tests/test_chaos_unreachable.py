@@ -1,13 +1,17 @@
 """Measurement for #546 AC6: no injection entry is reachable from CLI or API.
 
-Names match when one of their ``-_.``-separated tokens is ``chaos``, ``fault``,
-``inject`` or ``hook``. The match is deliberately token-based rather than a
-substring search: ``webhook`` is an existing, legitimate subcommand and API
-path, so a naive substring search would make this assertion unsatisfiable on
-main and the test would have to be weakened instead of made correct.
+Names match when one of their ``-_.``-separated tokens starts with ``chaos``,
+``fault``, ``inject`` or ``hook``. The match is token-based rather than a raw
+substring search because ``webhook`` is an existing, legitimate subcommand and
+API path: a substring search would make this assertion unsatisfiable on main,
+and the test would have to be weakened instead of made correct. The two exact
+``webhook`` tokens are allowlisted by name, while prefixes such as ``hooks`` or
+``injector`` still match, so an injection entry cannot hide behind a longer
+token.
 
 The negative fixtures below prove the check bites: a parser with a registered
-``chaos`` subcommand and a path list with ``/v1/chaos`` must be reported.
+``chaos`` subcommand and a path list with ``/v1/chaos`` must be reported, and
+``hooks``/``injector`` must be caught while ``webhook`` is not.
 """
 
 import argparse
@@ -24,6 +28,7 @@ from tests.chaos import clock, crash, delivery, network
 REPO = Path(__file__).resolve().parents[1]
 CORE = REPO / "daythread"
 WORDS = {"chaos", "fault", "inject", "hook"}
+ALLOWLIST = {"webhook", "webhooks"}
 CHAOS_MODULES = (
     "tests.chaos.crash",
     "tests.chaos.delivery",
@@ -38,7 +43,15 @@ def tokens(name):
 
 
 def matching_names(names):
-    return sorted(name for name in names if tokens(name) & WORDS)
+    matched = []
+    for name in names:
+        for token in tokens(name):
+            if token in ALLOWLIST:
+                continue
+            if any(token.startswith(word) for word in WORDS):
+                matched.append(name)
+                break
+    return sorted(matched)
 
 
 def parser_names(parser):
@@ -74,6 +87,17 @@ class CliSurfaceTest(unittest.TestCase):
         names, options = parser_names(parser)
         self.assertEqual(matching_names(names), ["chaos"])
         self.assertEqual(matching_names(options), [])
+
+
+class MatchingRuleTest(unittest.TestCase):
+    def test_prefixes_are_caught_and_the_webhook_tokens_are_not(self):
+        caught = ["hooks", "injector", "chaosy", "/v1/chaosrunner"]
+        allowed = ["webhook", "webhooks", "/v1/webhooks/events", "clock"]
+        self.assertEqual(matching_names(caught), sorted(caught))
+        self.assertEqual(matching_names(allowed), [])
+
+    def test_a_webhook_option_is_not_mistaken_for_a_hook(self):
+        self.assertEqual(matching_names(["--webhook-url", "--hook"]), ["--hook"])
 
 
 class ApiSurfaceTest(unittest.TestCase):

@@ -2,8 +2,8 @@
   "expect": "fail",
   "fault": "delivery",
   "invariant": [
-    "no_duplicate_effect"
+    "ledger_preserved"
   ],
-  "name": "duplicate-delivery",
+  "name": "crash-after-delivery",
   "point": "kill_after_delivery"
 }

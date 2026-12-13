@@ -146,6 +146,65 @@ class MetaTest(unittest.TestCase):
         self.assertTrue(Path(caught.home).is_dir())
         self.assertTrue(Path(caught.db_path).is_file())
 
+    def test_a_crash_that_lost_a_committed_row_is_caught(self):
+        """The invariant must run on the killed path, not only on ``pass``."""
+
+        def lose_then_die(ctx, handle):
+            run = runtime.propose_plan(
+                ctx.conn, ctx.home, harness.NOTE_STEPS, force_approval=True
+            )
+            ctx.run_id = run["id"]
+            ctx.observe()
+            ctx.conn.execute("DELETE FROM run_steps WHERE run_id = ?", (ctx.run_id,))
+            ctx.conn.commit()
+            raise harness.crash.ProcessKilled("killed after losing a committed row")
+
+        caught = harness.run_scenario(
+            _stub_spec("ledger_preserved"), work=lose_then_die, inject=False
+        )
+        self.assertEqual(caught.exit_code, 4, caught.record())
+        self.assertEqual(caught.reason, "invariant_violated")
+        self.assertEqual(caught.invariant, "ledger_preserved")
+        self.assertIn("lost committed ledger rows", caught.detail)
+        self.assertIn("crashed:", caught.detail)
+        self.assertTrue(caught.home_kept)
+
+
+class KilledRunTest(unittest.TestCase):
+    def test_a_crashed_run_still_checks_the_always_checked_invariant(self):
+        forced = {"home_isolated": lambda ctx: "forced for this test"}
+        with mock.patch.dict(harness.INVARIANTS, forced):
+            outcome = harness.run_scenario(_scenario("crash-between-steps"))
+        record = outcome.record()
+        self.assertEqual(record["result"], "fail")
+        self.assertEqual(record["exit"], 4, record)
+        self.assertEqual(record["reason"], "invariant_violated")
+        self.assertEqual(record["invariant"], "home_isolated")
+        self.assertIn("home_isolated", record["detail"])
+        self.assertIn("crashed:", record["detail"])
+        self.assertIn("home_isolated", record["invariants_checked"])
+        self.assertIn("ledger_preserved", record["invariants_checked"])
+
+    def test_a_crash_snapshots_the_ledger_before_the_fault(self):
+        outcome = harness.run_scenario(_scenario("crash-between-steps"))
+        record = outcome.record()
+        self.assertEqual(record["reason"], "crashed")
+        self.assertEqual(record["exit"], 1)
+        self.assertGreater(record["observed_rows"], 0, record)
+        self.assertLess(record["observed_rows"], record["final_rows"], record)
+        self.assertIn("ledger_preserved", record["invariants_checked"])
+        self.assertIn("home_isolated", record["invariants_checked"])
+        self.assertTrue(record["home_kept"])
+
+    def test_the_delivery_scenario_crashes_after_one_effect(self):
+        outcome = harness.run_scenario(_scenario("crash-after-delivery"))
+        record = outcome.record()
+        self.assertEqual(record["reason"], "crashed")
+        self.assertEqual(record["exit"], 1)
+        self.assertTrue(record["home_kept"])
+        self.assertEqual(record["effect_count"], 1, record)
+        self.assertIn("ledger_preserved", record["invariants_checked"])
+
 
 class ValidationTest(unittest.TestCase):
     def test_a_scenario_without_an_invariant_is_rejected(self):
@@ -236,6 +295,7 @@ class RetentionTest(unittest.TestCase):
             self.assertNotIn(harness.default_repo_root().resolve(), home.parents)
             self.assertEqual(Path(record["db"]).parent, home)
             self.assertTrue(Path(record["db"]).is_file())
+            self.assertGreater(record["ledger_rows"], 0, record)
 
             connection = sqlite3.connect(str(record["db"]))
             try:
