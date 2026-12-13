@@ -26,15 +26,17 @@ against the store the attempt left behind. `home_isolated` is always added, so
 a crash cannot skip the one check that matters most for a kept temp home. A
 check that raises is reported as a violation instead of ending the run.
 
-`ledger_preserved` compares the reopened store against a snapshot taken before
-the fault, so its result says whether the run lost committed rows, not whether
-it still agrees with itself. A scenario body that can be killed must call
-`ctx.observe()` after `propose_plan` and before `approve`; the shipped bodies
-do. The record's `observed_by` names who took that snapshot (`body` or
-`runner`): the runner's own snapshot happens after the fault, so a body that
-never observes is reported as a violation (exit 4) rather than passing against
-the runner's copy of the store, and `observed_rows`/`final_rows` show what was
-compared.
+`ledger_preserved` compares the reopened store against the rows committed as of
+the fault point: the body's `ctx.observe()` after `propose_plan` opens the
+window, the runner extends that snapshot at every commit boundary afterwards,
+and the window ends at the last commit before the fault. So the rows `approve`
+commits are in scope, and a result says whether the run lost committed rows,
+not whether it still agrees with itself. A commit that would shrink the
+snapshot does not replace it, so the loss stays visible. The record's
+`observed_by` names who opened the window (`body` or `runner`): the runner's
+own snapshot happens after the fault, so a body that never observes is reported
+as a violation (exit 4) rather than passing against the runner's copy of the
+store, and `observed_rows`/`final_rows` show what was compared.
 
 Exit codes: `0` pass, `1` crash or timeout (temp home kept), `2` bad input or
 `DAYTHREAD_CHAOS` unset, `3` unsupported on this platform, `4` invariant
@@ -46,7 +48,8 @@ committed rows in the reopened store (a kept home with zero rows is reported as
 such instead of passing for a database that merely has a schema).
 
 The delivery fault is staged by `crash-after-delivery`: the effect lands in the
-outbox, the process dies before the step result is recorded. The runtime then
-refuses to re-run that step (`UncertainOutcomeError`, an uncertain external
-outcome for a non-idempotent step), so no shipped scenario can produce a second
-send; `no_duplicate_effect` is pinned by the meta-test instead of a scenario.
+outbox, the process dies before the step result is recorded. On the kept home,
+`resume_run` refuses the step with a `ValueError` carrying the uncertain-outcome
+message (the in-run guard for the same condition is `UncertainOutcomeError`), so
+no shipped scenario can produce a second send; `no_duplicate_effect` is pinned
+by the meta-test instead of a scenario.

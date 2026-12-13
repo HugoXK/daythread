@@ -27,11 +27,15 @@ Exit codes are part of the contract:
 ``DAYTHREAD_CHAOS`` is the opt-in the CLI checks. Unset, the runner refuses to
 start: a scenario that injects nothing must not look like a green run.
 
-``ledger_preserved`` needs a snapshot taken before the fault, so a body that
-can be killed calls ``ctx.observe()`` after ``propose_plan`` and before
-``approve``. The record's ``observed_by`` names who took the snapshot: a body
-snapshot is ``body``, while the runner's post-fault backstop is ``runner`` and
-is rejected by the invariant, so a missing body snapshot cannot pass vacuously.
+``ledger_preserved`` needs a snapshot that ends at the fault point, so a body
+that can be killed calls ``ctx.observe()`` after ``propose_plan`` and before
+``approve``. That call opens the window; the runner then extends the snapshot
+at every commit boundary, because ``approve`` commits the step rows afterwards
+and a snapshot left at ``observe()`` would never compare them. The window is
+therefore [the body's ``observe()``, the last commit before the fault]. The
+record's ``observed_by`` names who took the snapshot: a body snapshot is
+``body``, while the runner's post-fault backstop is ``runner`` and is rejected
+by the invariant, so a missing body snapshot cannot pass vacuously.
 """
 
 import argparse
@@ -316,6 +320,7 @@ class Context:
         self.run_id = None
         self.expected = None
         self.observed_by = None
+        self.tracking = False
         self.final = []
         self.effects = []
         self.state = {}
@@ -327,16 +332,57 @@ class Context:
         calls this with ``by="runner"``, after the fault; that call is a
         backstop for the record, never a substitute for the body's own
         pre-fault snapshot.
+
+        The body's call also opens the comparison window: the runner extends
+        the snapshot at every later commit, so rows committed by ``approve``
+        after this point are compared too. A commit that would shrink the
+        snapshot does not replace it, so a loss stays visible.
         """
         if self.expected is None:
             self.expected = _ledger(self.conn, self.run_id)
             self.observed_by = by
+            self.tracking = True
 
     def effect(self, kind, key):
         self.effects.append((kind, str(key)))
 
 
+class LedgerWatch:
+    """Extend the body's ledger snapshot at every commit, never shrinking it.
+
+    ``ctx.observe()`` sees only the rows committed when the body calls it, and
+    ``approve`` commits the step rows afterwards; taking the snapshot at the
+    fault itself is too late, because a product can commit the loss before it
+    dies. Wrapping the connection puts the snapshot at the last commit before
+    the fault: each commit that contains the rows already snapshotted replaces
+    the snapshot, while a commit that does not is left alone so the missing
+    rows stay visible to ``ledger_preserved``.
+    """
+
+    def __init__(self, conn, ctx):
+        self._conn = conn
+        self._ctx = ctx
+
+    def commit(self):
+        self._conn.commit()
+        ctx = self._ctx
+        if not ctx.tracking or not ctx.run_id:
+            return
+        seen = _ledger(self._conn, ctx.run_id)
+        if _first_missing(ctx.expected or [], seen) is None:
+            ctx.expected = seen
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 def _ledger(conn, run_id):
+    """The run's committed ledger rows: ``(seq, kind, step_id, hash)``.
+
+    The chain hash is part of the row so a row rewritten in place counts as a
+    loss, not as preserved; ``seq`` keeps the record's verdict readable.
+    """
+
     if not run_id:
         return []
     try:
@@ -344,9 +390,27 @@ def _ledger(conn, run_id):
     except KeyError:
         return []
     return [
-        (event["kind"], (event.get("payload") or {}).get("step_id"))
+        (
+            event.get("seq"),
+            event["kind"],
+            (event.get("payload") or {}).get("step_id"),
+            event.get("hash"),
+        )
         for event in run["steps"]
     ]
+
+
+def _first_missing(prefix, rows):
+    """Return the first row of ``prefix`` that is absent, in order, from ``rows``."""
+
+    position = 0
+    for row in prefix:
+        while position < len(rows) and rows[position] != row:
+            position += 1
+        if position == len(rows):
+            return row
+        position += 1
+    return None
 
 
 def _check_ledger_preserved(ctx):
@@ -365,16 +429,13 @@ def _check_ledger_preserved(ctx):
             "no committed rows were snapshotted before the fault; "
             "ledger_preserved cannot be evaluated"
         )
-    position = 0
-    for event in ctx.expected or []:
-        while position < len(ctx.final) and ctx.final[position] != event:
-            position += 1
-        if position == len(ctx.final):
-            return "the reopened store lost committed ledger rows; first missing {!r}".format(
-                event
-            )
-        position += 1
-    return None
+    missing = _first_missing(ctx.expected, ctx.final)
+    if missing is None:
+        return None
+    return (
+        "the reopened store lost committed ledger rows; first missing "
+        "seq {!r} ({!r} {!r})".format(missing[0], missing[1], missing[2])
+    )
 
 
 def _check_no_duplicate_effect(ctx):
@@ -561,6 +622,9 @@ def run_scenario(
     conn = connect(db_path)
     init_db(conn)
     ctx = Context(home, conn, spec, root, before)
+    # The body and the product share this connection, so every commit they
+    # make passes through the watcher and extends the ledger snapshot.
+    ctx.conn = LedgerWatch(conn, ctx)
     body = work or point.body
     status, detail = "pass", ""
     violations = []

@@ -35,6 +35,39 @@ def _scenario(name):
     return harness.load_scenario(SCENARIOS / (name + ".json"))
 
 
+def _approve_then_die(drop):
+    """A body shaped like the shipped crash scenarios, killed before step s2.
+
+    ``drop`` commits ``DELETE FROM run_steps WHERE seq >= 3`` from inside the
+    product at the fault point, after the body's own snapshot and before the
+    kill; the control run does exactly the same without the delete.
+    """
+
+    def body(ctx, handle):
+        run = runtime.propose_plan(
+            ctx.conn, ctx.home, harness.NOTE_STEPS, force_approval=True
+        )
+        ctx.run_id = run["id"]
+        ctx.observe()
+        original = runtime._execute_step
+
+        def execute(conn, home, run, step, *args, **kwargs):
+            if step.get("id") == "s2":
+                if drop:
+                    conn.execute(
+                        "DELETE FROM run_steps WHERE run_id = ? AND seq >= 3",
+                        (ctx.run_id,),
+                    )
+                    conn.commit()
+                raise harness.crash.ProcessKilled("killed before s2")
+            return original(conn, home, run, step, *args, **kwargs)
+
+        with mock.patch.object(runtime, "_execute_step", execute):
+            runtime.approve(ctx.conn, ctx.home, run["id"])
+
+    return body
+
+
 def _stub_spec(invariant, **overrides):
     spec = {
         "name": "stub",
@@ -171,6 +204,61 @@ class MetaTest(unittest.TestCase):
         self.assertIn("crashed:", caught.detail)
         self.assertTrue(caught.home_kept)
 
+    def test_a_loss_committed_between_the_snapshot_and_the_fault_is_caught(self):
+        """The window must reach the last commit before the fault, not stop at observe()."""
+
+        caught = harness.run_scenario(
+            _stub_spec("ledger_preserved", expect="fail", expect_reason="crashed"),
+            work=_approve_then_die(drop=True),
+            inject=False,
+        )
+        record = caught.record()
+        self.assertEqual(record["exit"], 4, record)
+        self.assertEqual(record["reason"], "invariant_violated")
+        self.assertEqual(record["invariant"], "ledger_preserved")
+        self.assertIn("lost committed ledger rows", record["detail"])
+        # approve's step rows are in scope: seven rows were committed when the
+        # product dropped the ledger to three, so the comparison must see seven.
+        self.assertEqual(record["observed_rows"], 7, record)
+        self.assertEqual(record["final_rows"], 3, record)
+
+    def test_the_same_run_without_the_loss_stays_green(self):
+        """The control must differ from the loss, not produce the same record."""
+
+        control = harness.run_scenario(
+            _stub_spec("ledger_preserved", expect="fail", expect_reason="crashed"),
+            work=_approve_then_die(drop=False),
+            inject=False,
+        )
+        record = control.record()
+        self.assertEqual(record["exit"], 1, record)
+        self.assertEqual(record["reason"], "crashed")
+        self.assertEqual(record["invariant"], "")
+        self.assertEqual(record["observed_rows"], record["final_rows"], record)
+
+    def test_a_committed_row_rewritten_in_place_counts_as_a_loss(self):
+        """Preserved means the same row, not only the same (kind, step_id)."""
+
+        def rewrite_then_finish(ctx, handle):
+            run = runtime.propose_plan(
+                ctx.conn, ctx.home, harness.NOTE_STEPS, force_approval=True
+            )
+            ctx.run_id = run["id"]
+            ctx.observe()
+            ctx.conn.execute(
+                "UPDATE run_steps SET hash = 'rewritten' WHERE run_id = ? AND seq = 0",
+                (ctx.run_id,),
+            )
+            ctx.conn.commit()
+
+        caught = harness.run_scenario(
+            _stub_spec("ledger_preserved"), work=rewrite_then_finish, inject=False
+        )
+        record = caught.record()
+        self.assertEqual(record["exit"], 4, record)
+        self.assertEqual(record["invariant"], "ledger_preserved")
+        self.assertIn("lost committed ledger rows", record["detail"])
+
     def test_a_run_that_never_snapshots_cannot_pass_ledger_preserved(self):
         """A completed run must not compare the store against itself."""
 
@@ -277,7 +365,9 @@ class KilledRunTest(unittest.TestCase):
         self.assertEqual(record["exit"], 1)
         self.assertEqual(record["observed_by"], "body", record)
         self.assertGreater(record["observed_rows"], 0, record)
-        self.assertLess(record["observed_rows"], record["final_rows"], record)
+        # The snapshot is extended at every commit, so it reaches the rows
+        # approve committed and ends at the last commit before the fault.
+        self.assertEqual(record["observed_rows"], record["final_rows"], record)
         self.assertIn("ledger_preserved", record["invariants_checked"])
         self.assertIn("home_isolated", record["invariants_checked"])
         self.assertTrue(record["home_kept"])
