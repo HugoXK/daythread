@@ -38,10 +38,14 @@ Facts are typed, timestamped, and every write is audited:
 dt fact add --type project --subject daythread \
   --predicate stage --value "first run" --source quickstart
 dt fact list
+id=$(dt --json fact list | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["id"])')
+dt fact show "$id"
 ```
 
-`dt fact list` prints the row with a short id for `dt fact show`; `--type` is
-one of `self`, `person`, `project`, `org`, `routine`, `goal` (schema in
+`dt fact list` prints each row with the short id (the first eight characters of
+the fact id); `dt fact show` takes the full id, so the block reads it from
+`dt --json fact list` before showing the fact. `--type` is one of `self`,
+`person`, `project`, `org`, `routine`, `goal` (schema in
 [Entities](ENTITIES.md)).
 
 ## 4. Read a brief, check the install
