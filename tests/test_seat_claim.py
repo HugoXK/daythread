@@ -852,5 +852,166 @@ class FailOnSurplusOutputTest(unittest.TestCase):
         self.assertEqual((verdict, code), ("FAIL", 1), lines)
         self.assertTrue(lines[0].startswith("FAIL surplus_seat=1"), lines)
 
+class UnknownAuthorTest(unittest.TestCase):
+    """A claim whose author cannot be verified is refused, never trusted."""
+
+    def body(self):
+        return "Seat-claim: {} seat=1/2 reviewer={} by={} at=2026-12-12T06:00:00Z".format(
+            HEAD, R1, LEAD
+        )
+
+    def test_parse_claim_refuses_an_unknown_author(self):
+        for author in ("", "   "):
+            with self.assertRaises(seatclaim.SeatClaimError) as caught:
+                seatclaim.parse_claim("1", author, self.body())
+            self.assertIn("author is unknown", str(caught.exception))
+
+    def test_load_comments_refuses_a_comment_without_an_author(self):
+        with self.assertRaises(seatclaim.SeatClaimError) as caught:
+            seatclaim.load_comments([{"id": "2", "body": self.body()}])
+        self.assertIn("comment 2", str(caught.exception))
+        self.assertIn("author is missing", str(caught.exception))
+
+    def test_check_does_not_treat_it_as_a_lead_allocation(self):
+        with self.assertRaises(seatclaim.SeatClaimError):
+            seatclaim.check([{"id": "2", "body": self.body()}], HEAD)
+
+    def test_the_cli_prints_one_named_fail_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "comments.json"
+            path.write_text(
+                json.dumps([{"id": "2", "body": self.body()}]), encoding="utf-8"
+            )
+            done = subprocess.run(
+                [sys.executable, str(SCRIPT), "check", "--comments", str(path), "--head", HEAD],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(done.returncode, 1, done)
+        self.assertEqual(done.stdout, "")
+        self.assertIn("FAIL comment 2: the author is missing", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+
+class UnattributableObjectTest(unittest.TestCase):
+    """An object with no ``Reviewer:`` line cannot bind a seat."""
+
+    def lead_comment(self):
+        return {
+            "id": "100",
+            "author": LEAD,
+            "body": "Seat-claim: {} seat=1/2 reviewer={} by={} "
+            "at=2026-12-12T06:00:00Z".format(HEAD, R1, LEAD),
+        }
+
+    def test_load_objects_refuses_it(self):
+        with self.assertRaises(seatclaim.SeatClaimError) as caught:
+            seatclaim.load_objects([{"id": "o2", "at": "2026-12-12T06:06:00Z", "body": "hi"}])
+        self.assertIn("object o2", str(caught.exception))
+        self.assertIn("no Reviewer: line", str(caught.exception))
+
+    def test_it_fails_the_surplus_gate_when_passed_directly(self):
+        objects = [
+            obj("o1", "2026-12-12T06:05:00Z", R1),
+            obj("o2", "2026-12-12T06:06:00Z", None),
+        ]
+        verdict, lines, code = seatclaim.check(
+            [self.lead_comment()], HEAD, objects, required=1, fail_on_surplus=True
+        )
+        self.assertEqual((verdict, code), ("FAIL", 1), lines)
+        self.assertIn("ids=o2", lines[0])
+
+    def test_the_cli_never_sees_one_because_the_loader_refuses_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = Path(tmp) / "comments.json"
+            cpath.write_text(json.dumps([self.lead_comment()]), encoding="utf-8")
+            opath = Path(tmp) / "objects.json"
+            opath.write_text(
+                json.dumps(
+                    [
+                        {"id": "o1", "at": "2026-12-12T06:05:00Z", "reviewer": R1},
+                        {"id": "o2", "at": "2026-12-12T06:06:00Z", "body": "hi"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "check",
+                    "--comments",
+                    str(cpath),
+                    "--head",
+                    HEAD,
+                    "--objects",
+                    str(opath),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(done.returncode, 1, done)
+        self.assertIn("FAIL object o2: no Reviewer: line", done.stderr)
+
+
+class MalformedFeedTest(unittest.TestCase):
+    """A feed entry that cannot be read is one named FAIL, never a traceback."""
+
+    HEAD40 = "a" * 40
+
+    def claim(self, **over):
+        body = (
+            "Seat-claim: {} seat=1/2 reviewer={} by={} at=2026-12-12T06:00:00Z".format(
+                self.HEAD40, R1, LEAD
+            )
+        )
+        item = {"id": "1", "author": LEAD, "body": body}
+        item.update(over)
+        return {k: v for k, v in item.items() if v is not None}
+
+    def run_cli(self, comments, objects=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = Path(tmp) / "c.json"
+            cpath.write_text(json.dumps(comments), encoding="utf-8")
+            argv = [sys.executable, str(SCRIPT), "check", "--comments", str(cpath)]
+            argv += ["--head", self.HEAD40]
+            if objects is not None:
+                opath = Path(tmp) / "o.json"
+                opath.write_text(json.dumps(objects), encoding="utf-8")
+                argv += ["--objects", str(opath)]
+            return subprocess.run(argv, capture_output=True, text=True, check=False)
+
+    def test_a_comment_without_an_id_is_named(self):
+        done = self.run_cli([self.claim(id=None)])
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done)
+        self.assertEqual(
+            done.stderr.strip(),
+            "FAIL comment id must be a non-negative integer, got None",
+        )
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_an_object_without_at_is_named(self):
+        done = self.run_cli([self.claim()], [{"id": "o1", "reviewer": R1}])
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done)
+        self.assertEqual(done.stderr.strip(), "FAIL object o1: 'at' is required")
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_an_object_without_an_id_is_named(self):
+        done = self.run_cli([self.claim()], [{"at": "2026-12-12T06:05:00Z", "reviewer": R1}])
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done)
+        self.assertEqual(done.stderr.strip(), "FAIL an object entry has no id")
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_the_loaders_raise_the_same_reasons(self):
+        with self.assertRaises(seatclaim.SeatClaimError) as commented:
+            seatclaim.load_comments([self.claim(id="")])
+        self.assertIn("comment id must be", str(commented.exception))
+        with self.assertRaises(seatclaim.SeatClaimError) as no_at:
+            seatclaim.load_objects([{"id": "o1", "reviewer": R1}])
+        self.assertIn("'at' is required", str(no_at.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

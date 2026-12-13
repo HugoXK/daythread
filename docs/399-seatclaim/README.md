@@ -66,8 +66,17 @@ ids=<object ids>` and `dispatched_not_landed=<n>`, and exits non-zero on
 `--fail-on-surplus` is what `thread-audit` uses for its non-zero exit (it
 prints `FAIL`, not `PASS`, when the surplus fails the gate). `--landed-at`
 opens the 72-hour WARN window from that instant; without it the gate reads
-strict `FAIL`. `comments.json` is an array of `{id, author, body}`;
-`objects.json` is an array of `{id, at, reviewer | body, dismissed?}`.
+strict `FAIL`. `comments.json` is an array of `{id, author, body}`; an item with no `author`
+(or a blank one) is refused with `FAIL comment <id>: the author is missing`,
+because `by=` cannot be verified without it. `objects.json` is an array of
+`{id, at, reviewer | body, dismissed?}`; an item whose `Reviewer:` line names
+no seat is refused with `FAIL object <id>: no Reviewer: line`, and if such an
+object reaches the gate by another route, `--fail-on-surplus` still fails on
+the listed `ids=` even when `surplus_seat` is zero. A comment whose `id` is not
+a non-negative integer is refused with `FAIL comment id must be a non-negative
+integer`; an object with no `id` or no `at` is refused with `FAIL an object
+entry has no id` / `FAIL object <id>: 'at' is required`. Every one of these is
+one `FAIL` line on stderr with exit 1 — no traceback.
 
 ## Wiring (out of scope by the split ruling)
 
