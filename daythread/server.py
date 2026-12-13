@@ -33,6 +33,7 @@ from . import (
     connectors,
     consent,
     controls,
+    dlp,
     events,
     human,
     memory,
@@ -56,6 +57,11 @@ from .db import connect, get_setting, init_db, is_initialized, utc_now
 from .errors import DaythreadError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
+# `POST /v1/dlp/scan` is a preflight, not a bulk import: the cap keeps one
+# request from pinning a worker on a pathological document. It is refused with a
+# validation error naming the limit rather than truncated, because a scan of the
+# first N characters would report "clean" for the part it never read.
+DLP_TEXT_LIMIT = 65_536
 
 
 class _Tagged(NamedTuple):
@@ -1581,6 +1587,8 @@ def _make_handler(
                 return 200, result
             if method == "GET" and path == "/v1/models":
                 return 200, models.list_models(conn)
+            if method == "POST" and path == "/v1/dlp/scan":
+                return 200, _dlp_scan(body)
             if method == "POST" and path == "/v1/ask":
                 response = models.ask(
                     conn,
@@ -2884,6 +2892,36 @@ def _paged_result(
     return _Tagged(200, page, headers)
 
 
+def _dlp_scan(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Scan request text and answer findings only: kinds, spans and digests.
+
+    The match itself never crosses this boundary. `dlp.scan` already keeps it out
+    of the finding dicts, and this function adds nothing back: a caller that wants
+    the redacted payload computes it locally from the spans. A detector failure
+    propagates as an error (fail closed) instead of answering a clean scan.
+    """
+    unknown = sorted(set(body) - {"text"})
+    if unknown:
+        # A caller that sends `mode` here must not walk away believing the scan
+        # applied a policy: block/ask/redact live in the runtime gate and the
+        # `dlp.mode` setting, so the key is refused, not ignored.
+        raise ValidationError(
+            "unsupported field(s): {}; the scan body is {{\"text\": \"...\"}}".format(
+                ", ".join(unknown)
+            )
+        )
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise ValidationError("text must be a string")
+    if len(text) > DLP_TEXT_LIMIT:
+        raise ValidationError(
+            "text is {} characters; the DLP scan takes at most {}".format(
+                len(text), DLP_TEXT_LIMIT
+            )
+        )
+    return dlp.scan(text)
+
+
 def _openapi() -> Dict[str, Any]:
     document = {
         "openapi": "3.1.0",
@@ -2892,7 +2930,69 @@ def _openapi() -> Dict[str, Any]:
         "components": {
             "securitySchemes": {
                 "bearer": {"type": "http", "scheme": "bearer"}
-            }
+            },
+            "schemas": {
+                "DlpScan": {
+                    "type": "object",
+                    "description": (
+                        "A DLP preflight answer. Each finding names its kind, its "
+                        "severity, the exact half-open character span, and a 16-hex "
+                        "SHA-256 of the match; the matched text is never part of "
+                        "the answer, so the response is safe to log."
+                    ),
+                    "required": ["count", "findings"],
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "findings": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": [
+                                    "kind",
+                                    "severity",
+                                    "span",
+                                    "sha256",
+                                    "detector",
+                                ],
+                                "additionalProperties": False,
+                                "properties": {
+                                    "kind": {
+                                        "type": "string",
+                                        "description": (
+                                            "aws_access_key, github_token, "
+                                            "private_key, jwt, slack_token, "
+                                            "url_credentials, high_entropy_string, "
+                                            "phone, email or card_number."
+                                        ),
+                                    },
+                                    "severity": {
+                                        "type": "string",
+                                        "enum": ["secret", "pii"],
+                                    },
+                                    "span": {
+                                        "type": "array",
+                                        "items": {"type": "integer"},
+                                        "minItems": 2,
+                                        "maxItems": 2,
+                                        "description": (
+                                            "Half-open [start, end) character "
+                                            "offsets into the scanned text."
+                                        ),
+                                    },
+                                    "sha256": {
+                                        "type": "string",
+                                        "description": (
+                                            "First 16 hex characters of the match "
+                                            "digest; the match itself is not sent."
+                                        ),
+                                    },
+                                    "detector": {"type": "string"},
+                                },
+                            },
+                        },
+                    },
+                }
+            },
         },
         "security": [{"bearer": []}],
         "paths": {
@@ -3170,6 +3270,63 @@ def _openapi() -> Dict[str, Any]:
             },
             "/v1/tick": {"post": {"summary": "Run a scheduler job"}},
             "/v1/models": {"get": {"summary": "Model gateway config and usage"}},
+            "/v1/dlp/scan": {
+                "post": {
+                    "summary": "DLP preflight: scan text for secrets and PII",
+                    "description": (
+                        "The same deterministic detectors as `dt dlp scan`, on the "
+                        "local API: API keys, tokens, private keys, JWTs, URLs with "
+                        "userinfo, high-entropy strings, plus phone, email and "
+                        "Luhn-valid card numbers. The body is `{\"text\": \"...\"}` "
+                        "and the text may be at most "
+                        + str(DLP_TEXT_LIMIT)
+                        + " characters; a longer body answers 400 naming the limit "
+                        "instead of being truncated, because a partial scan would "
+                        "report clean for the part it never read. The answer "
+                        "carries kinds, spans and match digests only - never the "
+                        "matched text - so callers redact from the spans and the "
+                        "response is safe to log. A detector failure is an error, "
+                        "not a clean scan."
+                    ),
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["text"],
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "text": {
+                                            "type": "string",
+                                            "maxLength": DLP_TEXT_LIMIT,
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Findings as kinds, spans and digests",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/DlpScan"
+                                    }
+                                }
+                            },
+                        },
+                        "400": {
+                            "description": (
+                                "`text` is missing, is not a string, or is longer "
+                                "than the scan cap"
+                            )
+                        },
+                        "401": {"description": "Missing or wrong bearer token"},
+                    },
+                }
+            },
             "/v1/ask": {"post": {"summary": "Ask the configured model"}},
             "/v1/metrics": {"get": {"summary": "Metrics snapshot"}},
             "/metrics": {"get": {"summary": "Prometheus metrics"}},

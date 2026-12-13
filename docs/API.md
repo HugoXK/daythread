@@ -74,6 +74,7 @@ written.
 | GET | `/v1/notifications` | scheduler notifications |
 | POST | `/v1/tick` | run a scheduler job |
 | GET | `/v1/models` | model config/usage |
+| POST | `/v1/dlp/scan` | DLP preflight for `{"text": "..."}` (at most 65536 characters): findings carry `kind`, `severity`, `span` and a match digest, never the matched text (see below) |
 | POST | `/v1/ask` | model call (`text`, `task`, `use_cache`) |
 | GET | `/v1/metrics` | JSON metrics |
 | GET | `/metrics` | Prometheus text |
@@ -121,6 +122,42 @@ anything to a third party - authenticity and remote trust are out of scope.
 Unknown runs return `404`,
 unfinished runs `400`, and error bodies carry no home path or traceback.
 `X-Request-Id` is echoed.
+
+### DLP preflight (`/v1/dlp/scan`)
+
+The local API exposes the same deterministic detectors as `dt dlp scan`: API
+keys, GitHub tokens, PEM private keys, JWTs, Slack tokens, URLs with userinfo,
+and high-entropy strings (severity `secret`), plus E.164 phone numbers, email
+addresses and Luhn-valid card numbers (severity `pii`). It is a preflight for a
+payload that is about to leave the machine, so it sits behind the same bearer
+token and the same loopback Host allowlist as every other `/v1` route.
+
+The body is `{"text": "..."}`. `text` must be a string and at most 65536
+characters; a longer body answers `400 validation_error` naming the limit
+rather than being truncated, because a scan of the first N characters would
+report clean for the part it never read. The answer is
+`{"count": N, "findings": [...]}`, where each finding is exactly:
+
+```json
+{"kind": "github_token", "severity": "secret", "span": [12, 52],
+ "sha256": "1f0c...", "detector": "github_token_prefix"}
+```
+
+`span` is a half-open character range, so a caller redacts locally with the same
+offsets `dt dlp scan --redact` uses; `sha256` is the first 16 hex characters of
+the match digest. **The matched text is never in the response**, at any depth,
+so the answer is safe to log — that is the card's rule, not a nicety, and
+`tests/test_api_dlp.py` asserts the planted secret appears nowhere in the raw
+body. An already-redacted payload (`[REDACTED:kind]` markers) scans clean, so a
+preview can be re-scanned without re-finding its own markers.
+
+This route reports; it does not decide. Block/ask/redact decisions stay with the
+runtime gate and the `dlp.mode` setting, which a caller cannot change through
+the scan body: an unknown field (for example `mode`) is refused with
+`400 validation_error` rather than ignored, so nobody leaves believing a scan
+applied a policy it never applied. A detector failure fails the request instead of answering a
+clean scan. The route stores no payload and writes no audit row of its own; the
+shared per-token rate counter is the only row it touches, as on every route.
 
 ### Event stream (`/v1/events`)
 
