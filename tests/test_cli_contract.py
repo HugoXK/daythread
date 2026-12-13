@@ -43,6 +43,11 @@ DOCUMENTED_JSON_ARGV = [
     ["audit", "sink", "--flush"],
     ["config", "show"],
     ["policy", "lint", "policy.json"],
+    # #123: documented in docs/CLI.md:51, :1685 and :794; the leaf flag was
+    # missing, so the documented form was an argparse error at this head.
+    ["model", "cache", "stats"],
+    ["show", "1"],
+    ["ledger", "1"],
 ]
 
 

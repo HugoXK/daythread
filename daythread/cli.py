@@ -1133,7 +1133,9 @@ def build_parser() -> argparse.ArgumentParser:
     model_usage.add_argument("--limit", type=int, default=20)
     model_cache = model_sub.add_parser("cache", help="inspect or clear the response cache")
     cache_sub = model_cache.add_subparsers(dest="cache_cmd", required=True)
-    cache_sub.add_parser("stats", help="live and expired entries per partition")
+    model_cache_stats = cache_sub.add_parser(
+        "stats", help="live and expired entries per partition"
+    )
     cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
     cache_clear.add_argument("--partition", default=None, help="only this partition")
     cache_clear.add_argument("--expired-only", action="store_true")
@@ -1475,6 +1477,9 @@ def build_parser() -> argparse.ArgumentParser:
         audit_sink,
         config_show,
         pol_lint,
+        model_cache_stats,
+        show,
+        ledger,
     ):
         _json_option(json_leaf)
 
