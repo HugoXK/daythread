@@ -277,10 +277,11 @@ def surplus(
     """R4/R5: surplus objects and dispatches that never landed.
 
     The seat count is the number of distinct reviewer identities that the
-    allocation does not allow, plus Lead dispatches that never landed. It is
-    never a count of objects: one identity posting twice is one surplus seat,
-    and two foreign identities are two, not the double count an object tally
-    plus an identity tally would produce.
+    allocation does not allow. It is never a count of objects: one identity
+    posting twice is one surplus seat, and two foreign identities are two, not
+    the double count an object tally plus an identity tally would produce. A
+    Lead dispatch that never produced an object is reported only through
+    ``dispatched_not_landed`` (R5), never as a surplus seat on top of it.
     """
     live = [item for item in objects if not item.dismissed]
     identities = {canonical(item.reviewer) for item in live if item.reviewer is not None}
@@ -303,7 +304,7 @@ def surplus(
         if canonical(item.get("reviewer")) not in identities
     ]
     return {
-        "surplus_seat": surplus_seats + len(unlanded),
+        "surplus_seat": surplus_seats,
         "surplus_objects": surplus_objects,
         "dispatched_not_landed": int(allocation.governing is not None and not landed)
         + len(unlanded),
@@ -392,7 +393,8 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         assert report["conflicts"] == [
             {"earlier": "10", "later": "11", "reviewer": REVIEWERS[1]}
         ], report
-        assert report["conflict_count"] == 1 and report["surplus_seat"] == 1, report
+        assert report["conflict_count"] == 1 and report["surplus_seat"] == 0, report
+        assert report["dispatched_not_landed"] == 2, report
         chain = resolve(
             [
                 _claim("10", "2026-12-09T00:00:00Z", REVIEWERS[0]),
@@ -460,7 +462,8 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         assert verdict == "FAIL" and code != 0 and "Supersedes" in message, (verdict, message)
         assert gate(allocation, [], True)[0] == "WARN"
         report = surplus(allocation, [], 1)
-        assert report["conflict_count"] == 1 and report["surplus_seat"] == 1, report
+        assert report["conflict_count"] == 1 and report["surplus_seat"] == 0, report
+        assert report["dispatched_not_landed"] == 2, report
 
     def mismatched_object_is_surplus():
         allocation = resolve([_claim("40", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
@@ -477,6 +480,21 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         ]
         report = surplus(Allocation(lead=LEAD, sha=HEAD), objects, 0)
         assert report["surplus_seat"] == 1, report
+
+    def unlanded_dispatch_is_not_a_surplus_seat():
+        # R5: a competing Lead dispatch with no object of its own is reported
+        # through ``dispatched_not_landed``, not as a surplus seat.
+        allocation = resolve(
+            [
+                _claim("90", "2026-12-09T00:00:00Z", REVIEWERS[0]),
+                _claim("91", "2026-12-09T00:05:00Z", REVIEWERS[1]),
+            ],
+            HEAD,
+        )
+        objects = [_object("r1", "2026-12-09T00:10:00Z", REVIEWERS[0])]
+        report = surplus(allocation, objects, 1)
+        assert report["surplus_seat"] == 0, report
+        assert report["dispatched_not_landed"] == 1, report
 
     def two_foreign_seats_count_once_each():
         allocation = resolve([_claim("80", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
@@ -514,6 +532,7 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         ("a second Lead dispatch without Supersedes fails the gate", conflicting_dispatch_fails_gate),
         ("mismatched object is surplus until dismissed", mismatched_object_is_surplus),
         ("undeclared seat still reports one surplus", undeclared_seat_still_reports_one),
+        ("an unlanded dispatch is not a surplus seat", unlanded_dispatch_is_not_a_surplus_seat),
         ("two foreign seats count once each, not by object", two_foreign_seats_count_once_each),
         ("a zero requirement still counts the extra seat", zero_requirement_still_counts_extras),
         ("no claim is WARN then FAIL", warn_then_fail),

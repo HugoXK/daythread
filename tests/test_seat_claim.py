@@ -241,6 +241,22 @@ class SurplusTest(unittest.TestCase):
         self.assertEqual(report["surplus_seat"], 2)
         self.assertEqual(report["surplus_objects"], ["r5", "r6"])
 
+    def test_unlanded_dispatch_is_not_a_surplus_seat(self):
+        # R5: a competing Lead dispatch that produced no object of its own is
+        # reported through dispatched_not_landed only, never as a surplus seat.
+        allocation = seatclaim.resolve(
+            [claim("90"), claim("91", at="2026-12-12T06:05:00Z", reviewer="Daythread Reviewer 2")],
+            HEAD,
+        )
+        report = seatclaim.surplus(
+            allocation,
+            [obj("r1", "2026-12-12T06:10:00Z", "Daythread Reviewer 1")],
+            1,
+        )
+        self.assertEqual(report["surplus_seat"], 0)
+        self.assertEqual(report["dispatched_not_landed"], 1)
+        self.assertEqual(report["conflict_count"], 1)
+
     def test_zero_requirement_still_reports_the_extra_seat(self):
         # thread-audit.py skipped this with ``if need and len(seats) > need``.
         self.assertEqual(seatclaim.surplus_seat_count(["a", "b"], 0), 1)
