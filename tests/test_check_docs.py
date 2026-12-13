@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import os
 import shutil
 import tempfile
 import unittest
@@ -96,6 +97,16 @@ class ExampleRunnerTest(TempTree):
 
     def test_unmarked_block_is_never_executed(self):
         self.assertEqual(self.run_docs("```sh\nexit 9\n```\n"), [])
+
+    def test_example_does_not_inherit_the_callers_environment(self):
+        os.environ["DAYTHREAD_DOCS_PROBE"] = "leaked"
+        self.addCleanup(os.environ.pop, "DAYTHREAD_DOCS_PROBE", None)
+        text = (
+            "```sh docs:run\n"
+            'test -z "${DAYTHREAD_DOCS_PROBE:-}" || { echo inherited; exit 4; }\n'
+            "```\n"
+        )
+        self.assertEqual(self.run_docs(text), [])
 
     def test_non_shell_fence_is_refused_before_running(self):
         problems = self.run_docs("```python docs:run\nprint(1)\n```\n")

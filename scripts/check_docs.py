@@ -131,18 +131,21 @@ def run_blocks(
             encoding="utf-8",
         )
         cli.chmod(0o755)
-        env = dict(os.environ)
-        env.update(
-            {
-                "HOME": str(workdir / "home"),
-                "DAYTHREAD_HOME": str(workdir / "home"),
-                "PATH": "{}{}{}".format(shim, os.pathsep, env.get("PATH", "")),
-                "PYTHONPATH": "{}{}{}".format(
-                    root, os.pathsep, env.get("PYTHONPATH", "")
-                ),
-                "TMPDIR": str(workdir / "tmp"),
-            }
-        )
+        # Built from scratch: the caller's environment carries tokens, agent
+        # sockets and proxy settings that a documented command has no business
+        # reading, and an example is not worth a credential leak.
+        env = {
+            "HOME": str(workdir / "home"),
+            "DAYTHREAD_HOME": str(workdir / "home"),
+            "PATH": "{}{}{}".format(
+                shim, os.pathsep, os.environ.get("PATH", os.defpath)
+            ),
+            "PYTHONPATH": str(root),
+            "TMPDIR": str(workdir / "tmp"),
+        }
+        for key in ("LANG", "LC_ALL", "TZ"):
+            if key in os.environ:
+                env[key] = os.environ[key]
         for key in ("HOME", "TMPDIR"):
             Path(env[key]).mkdir(parents=True, exist_ok=True)
         for path in authored:
