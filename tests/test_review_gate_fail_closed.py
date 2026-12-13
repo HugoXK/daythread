@@ -1,6 +1,6 @@
 """#218: an exception is a result, and it must publish it.
 
-The required `review-gate` context resolves from the latest completed run on the
+The `review-gate` check-run resolves from the latest completed run on the
 head sha, so a run that dies without publishing leaves the previous `success`
 standing: the job goes red, the required check stays green, nothing was
 verified. These tests read the recorded POST body, not stdout.

@@ -31,8 +31,9 @@ explicit REQUEST_CHANGES still blocks; an explicit PASS still counts. Code, CI,
 schema and vertical changes never qualify.
 
 This script is read-only with respect to the pull request; it executes no pull
-request code. It creates the required `review-gate` check run on the head SHA so
-the gate also works for commit comments, which do not trigger a workflow.
+request code. It creates the advisory `review-gate` check run on the head SHA so
+the gate also works for commit comments, which do not trigger a workflow; the
+required context is the workflow job `review-gate-runner`, which runs it.
 
 The policy's `authors` list names the identities a pull request tip may be
 authored by. Membership alone cannot admit a commit: a display name is freely
@@ -1000,10 +1001,10 @@ def _post_check(
     """
     if not head:
         return False
-    # The required `review-gate` context must describe a pull request head, not
-    # `main`: a comment-triggered run resolves to the default branch, and a
-    # merged fast-forward pull request can share its sha. Refuse to repaint the
-    # required name there; the comment job carries `review-gate-comment`.
+    # The `review-gate` check must describe a pull request head, not `main`: a
+    # comment-triggered run resolves to the default branch, and a merged
+    # fast-forward pull request can share its sha. Refuse to repaint the name
+    # there; the comment job carries `review-gate-comment`.
     if head == default_branch_sha():
         print(f"review-gate: {head[:7]} is the default branch; not publishing {CHECK_NAME}")
         return False

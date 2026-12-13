@@ -181,10 +181,11 @@ remedy is a second review-only login in `seatLogins`, not a second verdict from 
 Which control asserts which half is not the same for all three, and a reader must not infer more
 than each one checks. The seat count is read by the team merge check (`t3Seats` / `seatLogins`). The
 clearance line is not: it is parsed by the in-repo gate — `review_gate.py` reads `securityPosters`
-from the base policy and reports a missing or foreign line as the required `review-gate` check —
-and the merge check only refuses the `security-block` label. The owner row is likewise not parsed by
-the merge check: it is a required commit status at the merge sha that the team merge helper reads, so
-a missing row fails there rather than in `check-verdict.sh`. Of the policy keys, `review_gate.py`
+from the base policy and reports a missing or foreign line under the `review-gate` check-run that
+script publishes, while the required context is the workflow job `review-gate-runner` — and the
+merge check only refuses the `security-block` label. The owner row is likewise not parsed by the
+merge check: it is a required commit status at the merge sha that the team merge helper reads, so a
+missing row fails there rather than in `check-verdict.sh`. Of the policy keys, `review_gate.py`
 reads `version`, `requiredPass`, `securityPosters`, `authors` and `t0DocsAutoPass`; it ignores
 `t3Seats` and `seatLogins`, which only the team merge check reads.
 
@@ -197,10 +198,27 @@ executes no PR code.
 
 ### What starts a `ci` run, and what a superseded run looks like
 
-`ci.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`,
-`labeled`) and on `push` to `main` or a tag. A push to a pull-request branch does
+`ci.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`,
+`edited`) and on `push` to `main` or a tag. A push to a pull-request branch does
 not start its own run: that commit is covered by the `pull_request` event, and
 running both put two full ten-job runs on one head.
+
+`labeled` is not a trigger (#538). Adding or removing a label — a verdict, a
+risk, a size, an area — changes no byte of the head, so it must not start a
+matrix on it. `#531` accumulated three `ci` runs on one unchanged head: one
+never started, because the per-pull-request concurrency group superseded it
+while it was still pending, and the other two ran the full matrix; `#533`
+records the cost. The trade-off is deliberate and has a price: a label
+applied after the matrix ran (a late `risk:T3`, say) does not re-run
+`security-review` by itself, so the check standing at that sha is stale with
+respect to the new label. Treat it as stale — request the repair through an
+event that still triggers `ci` (a body edit re-runs the whole matrix at the same
+head, security-review and `ci-ok` included; that is how `#532` was saved) or a
+new push, and do not merge a `risk:T3` PR on a `security-review` that started
+before the label existed. What a label flip *does* still repaint is
+`review-gate.yml`, which keeps `labeled` and `unlabeled` in its trigger list
+(`review-gate.yml:5`): `review-gate-runner` and the advisory `review-gate`
+check are recomputed in seconds, and no matrix starts.
 
 The workflow declares a `concurrency` group keyed on the pull-request number, so
 a second event for the same PR supersedes the run still **pending**. `push` runs
@@ -225,8 +243,10 @@ from the bot account.
 
 ## Branch protection
 
-Required contexts: `ci-ok`, `review-gate`. Enforce admins, no direct pushes, no
-force pushes, no deletions, conversation resolution required.
+Required contexts: `ci-ok`, `review-gate-runner`, `chief-merge-authorization`
+(the table in `.github/agent/required-checks.md` is the authoritative list, and
+`ci` job `required-checks` fails when the two drift). Enforce admins, no direct
+pushes, no force pushes, no deletions, conversation resolution required.
 
 ## Security review checklist (risk:T3 and security-path changes)
 
