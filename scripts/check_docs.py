@@ -4,8 +4,12 @@ examples execute.
 
 Relative links in ``README.md``, ``CONTRIBUTING.md``, ``SECURITY.md`` and
 ``docs/**/*.md`` must name a file that exists (fragments and external schemes
-are skipped); ``docs/link-allowlist.txt`` holds ``<source>:<target>`` pairs
-expected to close later. A fence tagged ``docs:run`` runs under
+are skipped); inline ``[text](target)`` and reference-style ``[text][label]``
+links both count, and a broken reference names the definition's line. A
+reference whose label has no definition is a problem; an unused
+``[label]: target`` definition is not a link and is not checked.
+``docs/link-allowlist.txt`` holds ``<source>:<target>`` pairs expected to close
+later. A fence tagged ``docs:run`` runs under
 ``bash -eu -o pipefail`` in a throwaway ``DAYTHREAD_HOME`` with a ``dt`` shim,
 so documented commands are the ones tested. Stdlib only; names ``file:line``.
 """
@@ -20,12 +24,19 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ("README.md", "CONTRIBUTING.md", "SECURITY.md")
 ALLOWLIST = Path("docs/link-allowlist.txt")
 LINK = re.compile(r"\[[^\]]*\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
+# Reference-style links: `[text][label]`, `[label][]` (collapsed) and a bare
+# `[label]` (shortcut) resolve through a definition line `[label]: target`.
+# A definition no usage names is not a link, so it is never checked.
+REF_DEF = re.compile(r"^ {0,3}\[([^\]]+)\]:\s*(<[^>]*>|\S+)")
+REF_USE = re.compile(r"!?\[([^\]]*)\]\[([^\]]*)\]")
+REF_SHORT = re.compile(r"(?<!!)\[([^\[\]]+)\](?![\[(])")
+CODE_SPAN = re.compile(r"(`+)(.+?)\1", re.DOTALL)
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 MARKER = "docs:run"
 SHELLS = ([], ["sh"], ["bash"], ["shell"])
@@ -54,6 +65,68 @@ def link_target(raw: str) -> str:
     return target.split("#", 1)[0].split("?", 1)[0].strip()
 
 
+def label_of(text: str) -> str:
+    """A reference label as Markdown matches it: casefolded, whitespace collapsed."""
+    return " ".join(text.split()).casefold()
+
+
+def reference_definitions(lines: Iterable[str]) -> dict:
+    """Map each label to the ``(line, raw target)`` of its first definition."""
+    definitions: dict = {}
+    for number, line in enumerate(lines, start=1):
+        match = REF_DEF.match(line)
+        if match:
+            definitions.setdefault(
+                label_of(match.group(1)), (number, match.group(2))
+            )
+    return definitions
+
+
+def scannable_lines(text: str) -> List[str]:
+    """The lines a reader sees as prose, with code fenced or spanned away.
+
+    Markdown inside a fence or an inline code span is not a link, and an
+    undefined label is now a problem, so text that only looks like a
+    reference must not fail the check. Line positions are preserved.
+    """
+    lines = text.splitlines()
+    hidden = set()
+    for start, _info, body in fenced_blocks(text):
+        hidden.update(range(start, start + len(body) + 2))
+    visible = [
+        "" if number in hidden else line
+        for number, line in enumerate(lines, start=1)
+    ]
+    masked = CODE_SPAN.sub(
+        lambda match: "".join(
+            "\n" if char == "\n" else " " for char in match.group(0)
+        ),
+        "\n".join(visible),
+    )
+    return masked.splitlines()
+
+
+def target_problem(
+    root: Path, path: Path, relative: str, number: int, raw: str, allowed: set
+) -> Optional[str]:
+    """One problem line when a relative target does not exist, else ``None``."""
+    target = link_target(raw)
+    if not target or SCHEME.match(target):
+        return None
+    if "{}:{}".format(relative, raw.strip()) in allowed:
+        return None
+    resolved = (
+        root / target.lstrip("/")
+        if target.startswith("/")
+        else path.parent / target
+    )
+    if resolved.exists():
+        return None
+    return "{}:{}: link target does not exist: {}".format(
+        relative, number, raw.strip()
+    )
+
+
 def check_links(root: Path, files: Iterable[Path] | None = None) -> List[str]:
     allowed = allowlisted(root)
     problems: List[str] = []
@@ -64,25 +137,48 @@ def check_links(root: Path, files: Iterable[Path] | None = None) -> List[str]:
         except OSError as exc:
             problems.append("{}: cannot read: {}".format(relative, exc))
             continue
-        for number, line in enumerate(text.splitlines(), start=1):
+        lines = text.splitlines()
+        scan = scannable_lines(text)
+        definitions = reference_definitions(scan)
+        used = set()
+        for number, line in enumerate(scan, start=1):
+            prose = lines[number - 1] if number <= len(lines) else line
             for match in LINK.finditer(line):
-                raw = match.group(1)
-                target = link_target(raw)
-                if not target or SCHEME.match(target):
-                    continue
-                if "{}:{}".format(relative, raw.strip()) in allowed:
-                    continue
-                resolved = (
-                    root / target.lstrip("/")
-                    if target.startswith("/")
-                    else path.parent / target
+                problem = target_problem(
+                    root, path, relative, number, match.group(1), allowed
                 )
-                if not resolved.exists():
-                    problems.append(
-                        "{}:{}: link target does not exist: {}".format(
-                            relative, number, raw.strip()
-                        )
+                if problem:
+                    problems.append(problem)
+            if REF_DEF.match(line):
+                # A definition line names a target; it does not use a label.
+                continue
+            for match in REF_USE.finditer(line):
+                label = label_of(match.group(2) or match.group(1))
+                if label in definitions:
+                    used.add(label)
+                    continue
+                # `[text][label]` and `[text][]` are explicit references, so a
+                # label with no definition is a broken link, not a skip.
+                shown = prose[match.start() : match.end()].strip()
+                problems.append(
+                    "{}:{}: reference link has no definition: {}".format(
+                        relative, number, shown
                     )
+                )
+            # Remove inline links and reference usages before looking for the
+            # shortcut form, so `[text](url)` and `[text][label]` are each read
+            # once and a label inside them is not mistaken for a bare `[label]`.
+            rest = REF_USE.sub(lambda match: " " * len(match.group(0)), line)
+            rest = LINK.sub(lambda match: " " * len(match.group(0)), rest)
+            for match in REF_SHORT.finditer(rest):
+                label = label_of(match.group(1))
+                if label in definitions:
+                    used.add(label)
+        for label in sorted(used, key=lambda item: definitions[item][0]):
+            number, raw = definitions[label]
+            problem = target_problem(root, path, relative, number, raw, allowed)
+            if problem:
+                problems.append(problem)
     return problems
 
 

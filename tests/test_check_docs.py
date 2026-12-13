@@ -56,6 +56,53 @@ class LinkCheckTest(TempTree):
         )
         self.assertEqual(check_docs.check_links(self.root), [])
 
+    def test_reference_style_links_resolve_through_their_definition(self):
+        self.write("docs/OTHER.md", "x\n")
+        self.write("docs/SPACED NAME.md", "x\n")
+        self.write(
+            "docs/GUIDE.md",
+            "see [other][o], [collapsed][] and [spaced]\n\n"
+            "[o]: OTHER.md\n"
+            "[collapsed]: OTHER.md#sect\n"
+            "[spaced]: <SPACED NAME.md>\n",
+        )
+        self.assertEqual(check_docs.check_links(self.root), [])
+
+    def test_broken_reference_target_names_the_definition_line(self):
+        self.write("docs/GUIDE.md", "see [gone][g]\n\n[g]: MISSING.md\n")
+        problems = check_docs.check_links(self.root)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("docs/GUIDE.md:3", problems[0])
+        self.assertIn("MISSING.md", problems[0])
+
+    def test_reference_without_a_definition_names_file_and_line(self):
+        self.write("docs/GUIDE.md", "# Guide\n\nSee [the page][missing].\n")
+        problems = check_docs.check_links(self.root)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("docs/GUIDE.md:3", problems[0])
+        self.assertIn("missing", problems[0])
+
+    def test_reference_syntax_in_a_fence_or_code_span_is_not_a_link(self):
+        self.write(
+            "docs/GUIDE.md",
+            "Literal text stays literal:\n"
+            "\n"
+            "```\n"
+            "[x][undefined]\n"
+            "```\n"
+            "\n"
+            "`[y][undefined]`\n",
+        )
+        self.assertEqual(check_docs.check_links(self.root), [])
+
+    def test_unused_reference_definition_is_not_a_link(self):
+        self.write("docs/GUIDE.md", "no links here\n\n[unused]: MISSING.md\n")
+        self.assertEqual(check_docs.check_links(self.root), [])
+
+    def test_external_reference_definition_is_skipped(self):
+        self.write("docs/GUIDE.md", "see [site][s]\n\n[s]: https://example.com/x\n")
+        self.assertEqual(check_docs.check_links(self.root), [])
+
     def test_allowlist_entry_suppresses_one_expected_gap(self):
         self.write("docs/GUIDE.md", "[soon](FUTURE.md)\n")
         self.write("docs/link-allowlist.txt", "# note\n\ndocs/GUIDE.md:FUTURE.md\n")
