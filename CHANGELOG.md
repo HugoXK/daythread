@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The docs are checked as a reader uses them (#128). `scripts/check_docs.py`
+  resolves every relative Markdown link across `README.md`, `CONTRIBUTING.md`,
+  `SECURITY.md` and `docs/**/*.md` (allowlist for a gap that is expected to
+  close) and executes every fence tagged `docs:run` under `bash -eu -o pipefail`
+  in a throwaway `DAYTHREAD_HOME`, so documented commands cannot rot silently.
+  It runs in `make ci` and in the `test` job on 3.12. New `docs/quickstart.md`
+  goes offline from install to `dt init`, one fact, `dt demo`/`dt brief` and
+  `dt doctor --json`. Risk T1 (docs and a build script; no runtime path).
 - A database can now carry a device identity (#320). `dt device init --name
   laptop` writes one `devices` row — a raw Ed25519 public key, its 16-hex
   SHA-256 fingerprint, `key_version` and `status=pending` — and stores the

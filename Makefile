@@ -1,4 +1,4 @@
-.PHONY: test typecheck ci lint coverage release attest icons app tauri tauri-bundle sidecar bench load docker demo install clean
+.PHONY: docs-check test typecheck ci lint coverage release attest icons app tauri tauri-bundle sidecar bench load docker demo install clean
 
 test:
 	python3 -m unittest discover -s tests -v
@@ -6,11 +6,14 @@ test:
 typecheck:
 	python3 scripts/type_gate.py
 
-ci: lint test
+ci: lint test docs-check
 	python3 -m compileall -q daythread tests
 
 lint:
 	python3 -m ruff check daythread tests scripts
+
+docs-check:
+	python3 scripts/check_docs.py
 
 coverage:
 	rm -f .coverage .coverage.*

@@ -71,6 +71,9 @@ jobs:
         run: |
           python scripts/gen_man.py --out docs/man
           git diff --exit-code -- docs/man
+      - name: Documentation links and executable examples
+        if: matrix.python-version == '3.12'
+        run: python scripts/check_docs.py
       - name: Coverage
         run: |
           rm -f .coverage .coverage.*
