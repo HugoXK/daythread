@@ -7,11 +7,29 @@ Only the Lead allocates; a reviewer line is a claim. The earliest Lead
 ``Seat-claim:`` at a full SHA governs unless a later Lead line supersedes it by
 comment id. An object counts only when its ``Reviewer:`` line names the
 governing seat.
+
+The declared ``by=`` must be the login that actually wrote the comment: a
+comment authored by a bot cannot govern a head by putting the Lead's login in
+its own text. ``check()`` also reads every non-Lead claim at the head through
+``reviewer_status()`` and prints one ``valid``/``void``/``provisional`` line per
+claim, so AC3/AC4 are reachable from the tool rather than only from a helper.
+
 Run ``python3 seatclaim.py selftest``: it prints ``N/N fixture tests passed``.
+
+``seatclaim.py check`` is the one implementation the tools call:
+``--comments FILE --head SHA [--objects FILE] [--now ISO] [--landed-at ISO]
+[--required N] [--fail-on-surplus]``. It prints the verdict line
+(``PASS``/``WARN``/``FAIL``), one line per non-Lead claim, ``surplus_seat=<n>
+ids=<object ids>`` and ``dispatched_not_landed=<n>``, and exits non-zero on
+``FAIL``. A malformed seat line prints one clean ``FAIL comment <id>: <reason>``
+line instead of a traceback. ``--landed-at`` opens the 72-hour WARN window from
+that instant; without it the gate reads strict ``FAIL``.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
 import sys
 from dataclasses import dataclass, field
@@ -21,6 +39,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 LEAD = "HugoXK"
 REVIEWERS = ("Daythread Reviewer 1", "Daythread Reviewer 2")
 PROVISIONAL_WINDOW = timedelta(minutes=15)
+WARN_WINDOW = timedelta(hours=72)
 UTCNOW = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CLAIM = re.compile(
@@ -120,6 +139,11 @@ def parse_claim(comment_id: str, author: str, body: str) -> SeatClaim:
                 raise SeatClaimError("malformed 'Supersedes: <comment-id>' line")
             supersedes = found.group("id")
     by = match.group("by")
+    if author and by != author:
+        raise SeatClaimError(
+            "comment {}: by= must name the comment author: body says {!r}, "
+            "comment author is {!r}".format(comment_id, by, author)
+        )
     if supersedes is not None:
         if by != LEAD:
             raise SeatClaimError("only the Lead allocation may carry Supersedes")
@@ -259,6 +283,24 @@ def gate(
     return "PASS", "governing allocation {} is bound at {}".format(identity, short), 0
 
 
+def warn_open(
+    now: datetime, landed_at: datetime, window: timedelta = WARN_WINDOW
+) -> bool:
+    """R6: the gate reads WARN until ``window`` after the rule lands."""
+    return now < landed_at + window
+
+
+def gate_at(
+    allocation: Allocation,
+    objects: Sequence[FormalObject],
+    now: datetime,
+    landed_at: datetime,
+    window: timedelta = WARN_WINDOW,
+) -> Tuple[str, str, int]:
+    """R6: the same gate, with WARN/FAIL decided by the rollout clock."""
+    return gate(allocation, objects, warn_open(now, landed_at, window))
+
+
 def surplus_seat_count(seats: Sequence[str], required: int) -> int:
     """R4: how many reviewer seats exceed the requirement at one head.
 
@@ -318,6 +360,142 @@ def surplus(
         "conflicts": list(allocation.conflicts),
         "superseded": list(allocation.superseded),
     }
+
+
+def load_comments(items: Sequence[Dict[str, Any]]) -> Tuple[List[SeatClaim], int]:
+    """Parse the comments that claim to be seat lines; skip every other one.
+
+    A comment whose first line starts with ``Seat-claim:`` is a claim and must
+    parse, so a malformed one is a hard ``FAIL`` naming the comment id. A
+    ``Seat-claim:`` quoted further down a body is prose, so that comment is
+    skipped rather than rejected. The comment's ``author`` is passed through so
+    a body that declares another login in ``by=`` is refused, not trusted.
+    """
+    claims: List[SeatClaim] = []
+    skipped = 0
+    for item in items:
+        body = item.get("body") or ""
+        first = body.splitlines()[0] if body.splitlines() else ""
+        if not first.strip().startswith("Seat-claim:"):
+            skipped += 1
+            continue
+        comment_id = str(item.get("id", ""))
+        try:
+            claims.append(parse_claim(comment_id, str(item.get("author", "")), body))
+        except SeatClaimError as exc:
+            message = str(exc)
+            if not message.startswith("comment "):
+                message = "comment {}: {}".format(comment_id, message)
+            raise SeatClaimError(message) from exc
+    return claims, skipped
+
+
+def load_objects(items: Sequence[Dict[str, Any]]) -> List[FormalObject]:
+    """Build objects the way a live comment does: its ``Reviewer:`` line."""
+    objects: List[FormalObject] = []
+    for item in items:
+        reviewer = item.get("reviewer")
+        if reviewer is None and item.get("body"):
+            reviewer = object_identity(item["body"])
+        objects.append(
+            FormalObject(
+                object_id=str(item.get("id", "")),
+                reviewer=canonical(reviewer),
+                at=parse_instant(item["at"]),
+                dismissed=bool(item.get("dismissed", False)),
+            )
+        )
+    return objects
+
+
+def reviewer_notes(
+    allocation: Allocation, objects: Sequence[FormalObject], now: datetime
+) -> Tuple[List[str], Optional[Tuple[SeatClaim, str]]]:
+    """AC3/AC4: every non-Lead claim at the head, and the one that may govern.
+
+    A reviewer line is a claim, never an allocation. When a Lead allocation
+    exists the claim is reported ``valid`` or ``void`` beside it; when none
+    does, only the earliest seat line may be provisional. The lines go into
+    ``check()``'s output so the status is reachable from the tool.
+    """
+    notes: List[str] = []
+    provisional: Optional[Tuple[SeatClaim, str]] = None
+    for claim in allocation.claims:
+        if claim.by == allocation.lead:
+            continue
+        status = reviewer_status(claim, allocation, objects, now)
+        word, _, detail = status.partition(":")
+        detail = detail.strip()
+        if word == "void":
+            notes.append("void comment {}: {}".format(claim.comment_id, detail))
+            continue
+        notes.append("{} comment {}: {}".format(word, claim.comment_id, detail))
+        if allocation.governing is None and provisional is None:
+            provisional = (claim, status)
+    return notes, provisional
+
+
+def check(
+    comments: Sequence[Dict[str, Any]],
+    head: str,
+    objects: Sequence[FormalObject] = (),
+    now: Optional[datetime] = None,
+    landed_at: Optional[datetime] = None,
+    required: int = 0,
+    fail_on_surplus: bool = False,
+    window: timedelta = WARN_WINDOW,
+) -> Tuple[str, List[str], int]:
+    """Resolve one head and return the lines and exit code the tools print.
+
+    ``required`` is the declared ``Seat: n of m`` count, not a derivation:
+    ``0`` means nothing was declared, and R4 still counts a rogue object as
+    surplus. ``landed_at`` opens the 72-hour WARN window; without it the gate
+    is strict ``FAIL``. A reviewer-only claim with no Lead line is provisional
+    for its first object or 15 minutes (AC4); a reviewer claim beside a Lead
+    line is reported ``valid`` or ``void`` with its comment id (AC3).
+    """
+    moment = now or datetime.now(timezone.utc)
+    claims, _ = load_comments(comments)
+    allocation = resolve(claims, head)
+    warn = landed_at is not None and warn_open(moment, landed_at, window)
+    notes, provisional = reviewer_notes(allocation, objects, moment)
+    if allocation.governing is not None:
+        verdict, message, code = gate(allocation, objects, warn)
+    elif provisional is not None:
+        claim, status = provisional
+        bound = any(
+            canonical(item.reviewer) == canonical(claim.reviewer)
+            for item in objects
+            if not item.dismissed
+        )
+        if status.startswith("valid") and bound:
+            verdict = "PASS"
+            message = "provisional allocation {} is bound at {}".format(
+                canonical(claim.reviewer), head[:12]
+            )
+            code = 0
+        else:
+            verdict = "FAIL"
+            message = "no object bound to the provisional Seat-claim {} at {}".format(
+                claim.comment_id, head[:12]
+            )
+            code = 1
+    else:
+        verdict, message, code = gate(allocation, objects, warn)
+    report = surplus(allocation, objects, required)
+    names = ",".join(report["surplus_objects"]) or "none"
+    if fail_on_surplus and report["surplus_seat"]:
+        code = 1
+        if verdict != "FAIL":
+            verdict = "FAIL"
+            message = "surplus_seat={} at {} (--fail-on-surplus)".format(
+                report["surplus_seat"], head[:12]
+            )
+    lines = ["{} {}".format(verdict, message)]
+    lines.extend(notes)
+    lines.append("surplus_seat={} ids={}".format(report["surplus_seat"], names))
+    lines.append("dispatched_not_landed={}".format(report["dispatched_not_landed"]))
+    return verdict, lines, code
 
 
 HEAD = "a" * 40
@@ -520,6 +698,66 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         verdict, message, code = gate(allocation, [], False)
         assert verdict == "FAIL" and code != 0 and "no governing" in message
 
+    def author_must_be_the_comment_author():
+        # A bot-authored comment cannot declare itself the Lead in its text.
+        body = "Seat-claim: {} seat=1/2 reviewer={} by={} at=2026-12-09T00:00:00Z".format(
+            HEAD, REVIEWERS[0], LEAD
+        )
+        _rejects(lambda: parse_claim("1", "HugoXK-bot", body), "comment author")
+        assert parse_claim("1", LEAD, body).by == LEAD
+        loaded, _skipped = load_comments([{"id": "1", "author": LEAD, "body": body}])
+        assert loaded[0].by == LEAD
+
+    def reviewer_claim_status_reaches_check():
+        # AC3: the #396 shape prints the reviewer comment id as void.
+        comments = [
+            {
+                "id": "20",
+                "author": "HugoXK-bot",
+                "body": "Seat-claim: {} seat=1/2 reviewer={} by=HugoXK-bot "
+                "at=2026-12-09T00:00:00Z".format(HEAD, REVIEWERS[1]),
+            },
+            {
+                "id": "21",
+                "author": LEAD,
+                "body": "Seat-claim: {} seat=1/2 reviewer={} by={} "
+                "at=2026-12-09T00:00:18Z".format(HEAD, REVIEWERS[0], LEAD),
+            },
+        ]
+        objects = [_object("o1", "2026-12-09T00:05:00Z", REVIEWERS[0])]
+        verdict, lines, code = check(
+            comments, HEAD, objects, now=datetime(2026, 12, 9, 2, tzinfo=timezone.utc)
+        )
+        assert (verdict, code) == ("PASS", 0), lines
+        assert (
+            "void comment 20: governing allocation names {}".format(REVIEWERS[0])
+            in lines
+        ), lines
+
+    def provisional_claim_status_reaches_check():
+        # AC4: a reviewer-only claim binds its first object, then expires.
+        comments = [
+            {
+                "id": "30",
+                "author": "HugoXK-bot",
+                "body": "Seat-claim: {} seat=1/2 reviewer={} by=HugoXK-bot "
+                "at=2026-12-09T00:00:00Z".format(HEAD, REVIEWERS[0]),
+            }
+        ]
+        objects = [_object("r1", "2026-12-09T00:05:00Z", REVIEWERS[0])]
+        verdict, lines, code = check(
+            comments, HEAD, objects, now=datetime(2026, 12, 9, 0, 6, tzinfo=timezone.utc)
+        )
+        assert (verdict, code) == ("PASS", 0), lines
+        expired = check(
+            comments, HEAD, [], now=datetime(2026, 12, 9, 0, 16, tzinfo=timezone.utc)
+        )
+        assert expired[0] == "FAIL" and expired[2] == 1, expired
+        assert (
+            "void comment 30: provisional claim expired without an object"
+            in expired[1]
+        ), expired[1]
+
     return [
         ("format rules parse and refuse a bad sha", format_rules),
         ("Seat-claim inside the body refused", body_line),
@@ -536,6 +774,9 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         ("two foreign seats count once each, not by object", two_foreign_seats_count_once_each),
         ("a zero requirement still counts the extra seat", zero_requirement_still_counts_extras),
         ("no claim is WARN then FAIL", warn_then_fail),
+        ("a comment's by= must be its author", author_must_be_the_comment_author),
+        ("a reviewer claim's status reaches check", reviewer_claim_status_reaches_check),
+        ("a provisional claim's status reaches check", provisional_claim_status_reaches_check),
     ]
 
 
@@ -552,8 +793,58 @@ def selftest() -> int:
     return 0 if failures == 0 else 1
 
 
+def _load_json(path: str) -> List[Dict[str, Any]]:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, list):
+        raise SeatClaimError("{} must be a JSON array".format(path))
+    return data
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="seatclaim.py")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("selftest")
+    check_parser = sub.add_parser("check")
+    check_parser.add_argument("--comments", required=True)
+    check_parser.add_argument("--head", required=True)
+    check_parser.add_argument("--objects")
+    check_parser.add_argument("--now")
+    check_parser.add_argument("--landed-at", dest="landed_at")
+    check_parser.add_argument("--required", type=int, default=0)
+    check_parser.add_argument("--fail-on-surplus", action="store_true")
+    args = parser.parse_args(list(argv))
+    if args.command == "selftest":
+        return selftest()
+    try:
+        if not SHA.match(args.head):
+            raise SeatClaimError(
+                "--head must be the full 40-hex commit id, got {!r}".format(args.head)
+            )
+        now = parse_instant(args.now) if args.now else None
+        landed_at = parse_instant(args.landed_at) if args.landed_at else None
+        comments = _load_json(args.comments)
+        objects = load_objects(_load_json(args.objects)) if args.objects else []
+        _verdict, lines, code = check(
+            comments,
+            args.head,
+            objects,
+            now,
+            landed_at,
+            args.required,
+            args.fail_on_surplus,
+        )
+    except OSError as exc:
+        print("FAIL {}".format(exc), file=sys.stderr)
+        return 1
+    except SeatClaimError as exc:
+        # One clean line, never a traceback: this is the gate's output.
+        print("FAIL {}".format(exc), file=sys.stderr)
+        return 1
+    for line in lines:
+        print(line)
+    return code
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] != ["selftest"]:
-        print("usage: seatclaim.py selftest", file=sys.stderr)
-        sys.exit(2)
-    sys.exit(selftest())
+    sys.exit(main(sys.argv[1:]))
