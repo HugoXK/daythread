@@ -168,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     _deprecate(legacy_migrate, "dt migrate", "dt db migrate", "0.30")
     i18n_p = sub.add_parser("i18n", help="inspect the message catalogs")
     i18n_sub = i18n_p.add_subparsers(dest="i18n_cmd", required=True)
-    i18n_sub.add_parser(
+    i18n_check = i18n_sub.add_parser(
         "check", help="fail on missing, unused or mismatched catalog keys"
     )
     db_p = sub.add_parser("db", help="inspect and apply schema migrations")
@@ -583,7 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     task = sub.add_parser("task", help="manage local tasks")
     task_sub = task.add_subparsers(dest="task_cmd", required=True)
-    task_sub.add_parser("list", help="list tasks")
+    task_list = task_sub.add_parser("list", help="list tasks")
     task_done = task_sub.add_parser("done", help="mark a task done")
     task_done.add_argument("id")
     task_create = task_sub.add_parser("create", help="create a task")
@@ -639,10 +639,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="default: this machine's platform",
     )
     device_list = device_sub.add_parser("list", help="list known devices, sorted by id")
-    device_list.add_argument("--json", action="store_true", dest="as_json", help="machine-readable output")
+    device_list.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
     device_show = device_sub.add_parser("show", help="show one device")
     device_show.add_argument("device_id")
-    device_show.add_argument("--json", action="store_true", dest="as_json", help="machine-readable output")
+    device_show.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
     device_trust = device_sub.add_parser("trust", help="mark a pending device trusted")
     device_trust.add_argument("device_id")
     device_revoke = device_sub.add_parser("revoke", help="mark a trusted device revoked (one-way)")
@@ -944,7 +956,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     connector = sub.add_parser("connector", help="manage connectors")
     connector_sub = connector.add_subparsers(dest="connector_cmd", required=True)
-    connector_sub.add_parser("list", help="list connectors")
+    connector_list = connector_sub.add_parser("list", help="list connectors")
     connector_auth = connector_sub.add_parser("auth", help="authorize an OAuth connector")
     connector_auth.add_argument("id")
     connector_auth.add_argument("--no-browser", action="store_true")
@@ -1121,7 +1133,9 @@ def build_parser() -> argparse.ArgumentParser:
     model_usage.add_argument("--limit", type=int, default=20)
     model_cache = model_sub.add_parser("cache", help="inspect or clear the response cache")
     cache_sub = model_cache.add_subparsers(dest="cache_cmd", required=True)
-    cache_sub.add_parser("stats", help="live and expired entries per partition")
+    model_cache_stats = cache_sub.add_parser(
+        "stats", help="live and expired entries per partition"
+    )
     cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
     cache_clear.add_argument("--partition", default=None, help="only this partition")
     cache_clear.add_argument("--expired-only", action="store_true")
@@ -1360,7 +1374,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="required to resolve a pii/health/secret row",
     )
     sync_conflicts_resolve.add_argument(
-        "--json", action="store_true", dest="as_json"
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
 
     webhook_p = sub.add_parser("webhook", help="signed webhook ingestion")
@@ -1447,6 +1461,27 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--rotate-token", action="store_true")
     serve.add_argument("--certfile", default=None)
     serve.add_argument("--keyfile", default=None)
+
+    # #123 S1: these leaves are documented as `dt <cmd> --json` in docs/CLI.md
+    # but only accepted the global flag, so the documented form was an argparse
+    # error. Each one now carries its own copy of the flag.
+    for json_leaf in (
+        i18n_check,
+        fact_list,
+        entity_list,
+        task_list,
+        human_list,
+        human_show,
+        connector_list,
+        notifications,
+        audit_sink,
+        config_show,
+        pol_lint,
+        model_cache_stats,
+        show,
+        ledger,
+    ):
+        _json_option(json_leaf)
 
     return parser
 
@@ -5793,6 +5828,23 @@ def _print_facts(facts: List[Dict[str, Any]]) -> None:
             )
         )
 
+
+
+def _json_option(parser: argparse.ArgumentParser) -> None:
+    """Accept `--json` after this leaf subcommand, not only before it.
+
+    The flag is global (`cli.py:155`), which covers `dt --json <cmd>`. A leaf
+    that offers machine output mirrors it here with `default=argparse.SUPPRESS`
+    so the global value survives when the flag is given once, in either
+    position (#123, slice S1).
+    """
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
 
 def _print_json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
