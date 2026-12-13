@@ -317,6 +317,13 @@ def _ledger(conn, run_id):
 
 
 def _check_ledger_preserved(ctx):
+    if not ctx.expected:
+        # Comparing the reopened store with itself proves nothing, so a missing
+        # or empty pre-fault snapshot is reported instead of passing vacuously.
+        return (
+            "no committed rows were snapshotted before the fault; "
+            "ledger_preserved cannot be evaluated"
+        )
     position = 0
     for event in ctx.expected or []:
         while position < len(ctx.final) and ctx.final[position] != event:

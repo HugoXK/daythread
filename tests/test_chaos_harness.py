@@ -169,6 +169,26 @@ class MetaTest(unittest.TestCase):
         self.assertIn("crashed:", caught.detail)
         self.assertTrue(caught.home_kept)
 
+    def test_a_run_that_never_snapshots_cannot_pass_ledger_preserved(self):
+        """A completed run must not compare the store against itself."""
+
+        def delete_without_observe(ctx, handle):
+            run = runtime.propose_plan(
+                ctx.conn, ctx.home, harness.NOTE_STEPS, force_approval=True
+            )
+            ctx.run_id = run["id"]
+            ctx.conn.execute("DELETE FROM run_steps WHERE run_id = ?", (ctx.run_id,))
+            ctx.conn.commit()
+
+        caught = harness.run_scenario(
+            _stub_spec("ledger_preserved"), work=delete_without_observe, inject=False
+        )
+        self.assertEqual(caught.exit_code, 4, caught.record())
+        self.assertEqual(caught.reason, "invariant_violated")
+        self.assertEqual(caught.invariant, "ledger_preserved")
+        self.assertIn("snapshotted", caught.detail)
+        self.assertTrue(caught.home_kept)
+
 
 class KilledRunTest(unittest.TestCase):
     def test_a_crashed_run_still_checks_the_always_checked_invariant(self):
@@ -317,7 +337,7 @@ class RetentionTest(unittest.TestCase):
             time.sleep(2.0)
 
         outcome = harness.run_scenario(
-            _stub_spec("ledger_preserved"), work=slow, inject=False, timeout=0.1
+            _stub_spec("home_isolated"), work=slow, inject=False, timeout=0.1
         )
         self.assertEqual(outcome.reason, "timeout")
         self.assertNotEqual(outcome.exit_code, 0)

@@ -30,7 +30,9 @@ the fault, so its result says whether the run lost committed rows, not whether
 it still agrees with itself. A scenario body that can be killed must call
 `ctx.observe()` after `propose_plan` and before `approve`; the shipped bodies
 do, and the printed record exposes `observed_rows` and `final_rows` so a
-vacuous snapshot is visible.
+vacuous snapshot is visible. A run that declares the invariant without taking
+a non-empty snapshot is reported as a violation (exit 4) rather than passing
+against itself.
 
 Exit codes: `0` pass, `1` crash or timeout (temp home kept), `2` bad input or
 `DAYTHREAD_CHAOS` unset, `3` unsupported on this platform, `4` invariant
