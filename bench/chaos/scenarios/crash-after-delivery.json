@@ -1,5 +1,6 @@
 {
   "expect": "fail",
+  "expect_reason": "crashed",
   "fault": "delivery",
   "invariant": [
     "ledger_preserved"

@@ -20,7 +20,8 @@ Exit codes are part of the contract:
 2     usage or schema error (unknown fault or point, missing field, or
       ``DAYTHREAD_CHAOS`` unset); nothing was executed
 3     the fault is not injectable on this platform (recorded ``unsupported``)
-4     an invariant was violated, or ``expect: fail`` did not fail
+4     an invariant was violated, ``expect: fail`` did not fail, or the run
+      failed for a reason other than the ``expect_reason`` it declared
 ====  ====================================================================
 
 ``DAYTHREAD_CHAOS`` is the opt-in the CLI checks. Unset, the runner refuses to
@@ -28,8 +29,9 @@ start: a scenario that injects nothing must not look like a green run.
 
 ``ledger_preserved`` needs a snapshot taken before the fault, so a body that
 can be killed calls ``ctx.observe()`` after ``propose_plan`` and before
-``approve``; ``observed_rows``/``final_rows`` in the record make a vacuous
-snapshot visible.
+``approve``. The record's ``observed_by`` names who took the snapshot: a body
+snapshot is ``body``, while the runner's post-fault backstop is ``runner`` and
+is rejected by the invariant, so a missing body snapshot cannot pass vacuously.
 """
 
 import argparse
@@ -50,8 +52,9 @@ from tests.chaos import clock, crash, delivery, network
 
 ENV_FLAG = "DAYTHREAD_CHAOS"
 REQUIRED_FIELDS = ("name", "fault", "point", "invariant", "expect")
-OPTIONAL_FIELDS = ("quarantine",)
+OPTIONAL_FIELDS = ("quarantine", "expect_reason")
 EXPECTED_VALUES = ("pass", "fail")
+FAIL_REASONS = ("crashed", "timeout")
 URL = "https://connector.example/v1/items"
 
 NOTE_STEPS = [
@@ -245,6 +248,27 @@ def validate(spec, source="<scenario>"):
                 source, expect, ", ".join(EXPECTED_VALUES)
             )
         )
+    expect_reason = spec.get("expect_reason")
+    if expect == "fail":
+        # Without a declared reason, any failure -- including a typo in the
+        # body, reported as reason=error -- would satisfy expect: fail.
+        if expect_reason is None:
+            raise ScenarioError(
+                "{}: expect: fail needs 'expect_reason' so a body error cannot "
+                "pass as the expected fault; accepted: {}".format(
+                    source, ", ".join(FAIL_REASONS)
+                )
+            )
+        if not isinstance(expect_reason, str) or expect_reason not in FAIL_REASONS:
+            raise ScenarioError(
+                "{}: unknown expect_reason {!r}; accepted: {}".format(
+                    source, expect_reason, ", ".join(FAIL_REASONS)
+                )
+            )
+    elif expect_reason is not None:
+        raise ScenarioError(
+            "{}: field 'expect_reason' only applies to expect: fail".format(source)
+        )
     quarantine = spec.get("quarantine", False)
     if not isinstance(quarantine, bool):
         raise ScenarioError(
@@ -256,6 +280,7 @@ def validate(spec, source="<scenario>"):
         "point": point,
         "invariants": declared,
         "expect": expect,
+        "expect_reason": expect_reason,
         "quarantine": quarantine,
         "source": source,
     }
@@ -290,14 +315,22 @@ class Context:
         self.repo_before = repo_before
         self.run_id = None
         self.expected = None
+        self.observed_by = None
         self.final = []
         self.effects = []
         self.state = {}
 
-    def observe(self):
-        """Snapshot the committed ledger; the first call wins."""
+    def observe(self, by="body"):
+        """Snapshot the committed ledger; the first call wins.
+
+        ``by`` records who took the snapshot. The runner's ``finally`` block
+        calls this with ``by="runner"``, after the fault; that call is a
+        backstop for the record, never a substitute for the body's own
+        pre-fault snapshot.
+        """
         if self.expected is None:
             self.expected = _ledger(self.conn, self.run_id)
+            self.observed_by = by
 
     def effect(self, kind, key):
         self.effects.append((kind, str(key)))
@@ -317,6 +350,14 @@ def _ledger(conn, run_id):
 
 
 def _check_ledger_preserved(ctx):
+    if ctx.observed_by == "runner":
+        # The runner's own snapshot runs after the fault, so comparing the
+        # reopened store with it is the vacuous check this invariant exists to
+        # refuse -- no matter how many rows it happens to hold.
+        return (
+            "the ledger was snapshotted by the runner after the fault, not by "
+            "the body before it; ledger_preserved cannot be evaluated"
+        )
     if not ctx.expected:
         # Comparing the reopened store with itself proves nothing, so a missing
         # or empty pre-fault snapshot is reported instead of passing vacuously.
@@ -461,6 +502,7 @@ class Outcome:
         self.invariant = ""
         self.invariants_checked = []
         self.observed_rows = 0
+        self.observed_by = None
         self.final_rows = 0
         self.effect_count = 0
         self.ledger_rows = 0
@@ -471,11 +513,13 @@ class Outcome:
             "fault": self.spec["fault"],
             "point": self.spec["point"],
             "expect": self.spec["expect"],
+            "expect_reason": self.spec.get("expect_reason"),
             "result": self.result,
             "reason": self.reason,
             "invariant": self.invariant,
             "invariants_checked": self.invariants_checked,
             "observed_rows": self.observed_rows,
+            "observed_by": self.observed_by,
             "final_rows": self.final_rows,
             "effect_count": self.effect_count,
             "ledger_rows": self.ledger_rows,
@@ -542,7 +586,10 @@ def run_scenario(
     except Exception as exc:  # noqa: BLE001 - a body failure is a failed run
         status, detail = "error", "{}: {}".format(type(exc).__name__, exc)
     finally:
-        ctx.observe()
+        # A backstop snapshot so a killed run still has a ledger to report.
+        # It is marked, because a snapshot taken here is after the fault and
+        # cannot satisfy ledger_preserved.
+        ctx.observe(by="runner")
         ctx.conn.close()
         reopened = connect(db_path)
         try:
@@ -593,6 +640,19 @@ def run_scenario(
         else:
             result, reason, exit_code = "pass", "ok", 0
 
+    if (
+        spec.get("expect") == "fail"
+        and result == "fail"
+        and reason
+        not in (spec.get("expect_reason"), "invariant_violated", "expected_failure_absent")
+    ):
+        # A declared expect: fail names the failure it wants; a body error is a
+        # broken scenario, not the fault the file describes.
+        detail = "the scenario expected reason={!r} but the run failed with reason={!r}{}".format(
+            spec.get("expect_reason"), reason, ": " + detail if detail else ""
+        )
+        result, reason, exit_code = "fail", "unexpected_failure", 4
+
     home_kept = exit_code != 0 or keep_home
     if created and not home_kept:
         shutil.rmtree(home, ignore_errors=True)
@@ -612,6 +672,7 @@ def run_scenario(
         outcome.invariant = violations[0][0]
     outcome.invariants_checked = list(checked)
     outcome.observed_rows = len(ctx.expected or [])
+    outcome.observed_by = ctx.observed_by
     outcome.final_rows = len(ctx.final)
     outcome.effect_count = len(ctx.effects)
     outcome.ledger_rows = ledger_rows

@@ -35,14 +35,16 @@ def _scenario(name):
     return harness.load_scenario(SCENARIOS / (name + ".json"))
 
 
-def _stub_spec(invariant):
-    return {
+def _stub_spec(invariant, **overrides):
+    spec = {
         "name": "stub",
         "fault": "network",
         "point": "connection_fault",
         "invariant": [invariant],
         "expect": "pass",
     }
+    spec.update(overrides)
+    return spec
 
 
 class ScenarioSetTest(unittest.TestCase):
@@ -189,6 +191,69 @@ class MetaTest(unittest.TestCase):
         self.assertIn("snapshotted", caught.detail)
         self.assertTrue(caught.home_kept)
 
+    def test_a_runner_taken_snapshot_cannot_pass_ledger_preserved(self):
+        """The runner's post-fault backstop is not a pre-fault snapshot."""
+
+        def commit_then_die_without_observing(ctx, handle):
+            run = runtime.propose_plan(
+                ctx.conn, ctx.home, harness.NOTE_STEPS, force_approval=True
+            )
+            ctx.run_id = run["id"]
+            raise harness.crash.ProcessKilled("killed without taking a snapshot")
+
+        caught = harness.run_scenario(
+            _stub_spec("ledger_preserved"),
+            work=commit_then_die_without_observing,
+            inject=False,
+        )
+        record = caught.record()
+        self.assertEqual(record["exit"], 4, record)
+        self.assertEqual(record["reason"], "invariant_violated")
+        self.assertEqual(record["invariant"], "ledger_preserved")
+        # The runner snapshotted rows, so this cannot be the empty-ledger
+        # branch: the provenance is what marks the snapshot unusable.
+        self.assertEqual(record["observed_by"], "runner", record)
+        self.assertGreater(record["observed_rows"], 0, record)
+        self.assertEqual(record["observed_rows"], record["final_rows"], record)
+        self.assertIn("runner", record["detail"])
+        self.assertTrue(record["home_kept"])
+
+    def test_an_observer_with_no_committed_rows_is_reported(self):
+        """The body branch still refuses an empty pre-fault ledger."""
+
+        def observe_before_any_commit(ctx, handle):
+            ctx.observe()
+
+        caught = harness.run_scenario(
+            _stub_spec("ledger_preserved"),
+            work=observe_before_any_commit,
+            inject=False,
+        )
+        record = caught.record()
+        self.assertEqual(record["exit"], 4, record)
+        self.assertEqual(record["invariant"], "ledger_preserved")
+        self.assertEqual(record["observed_by"], "body", record)
+        self.assertIn("no committed rows", record["detail"])
+
+    def test_a_body_error_does_not_satisfy_expect_fail(self):
+        """A typo in a scenario body is not the fault the file declares."""
+
+        def typo(ctx, handle):
+            raise TypeError("no such attribute")
+
+        caught = harness.run_scenario(
+            _stub_spec(
+                "no_duplicate_effect", expect="fail", expect_reason="crashed"
+            ),
+            work=typo,
+            inject=False,
+        )
+        record = caught.record()
+        self.assertEqual(record["exit"], 4, record)
+        self.assertEqual(record["reason"], "unexpected_failure")
+        self.assertIn("crashed", record["detail"])
+        self.assertIn("no such attribute", record["detail"])
+
 
 class KilledRunTest(unittest.TestCase):
     def test_a_crashed_run_still_checks_the_always_checked_invariant(self):
@@ -210,6 +275,7 @@ class KilledRunTest(unittest.TestCase):
         record = outcome.record()
         self.assertEqual(record["reason"], "crashed")
         self.assertEqual(record["exit"], 1)
+        self.assertEqual(record["observed_by"], "body", record)
         self.assertGreater(record["observed_rows"], 0, record)
         self.assertLess(record["observed_rows"], record["final_rows"], record)
         self.assertIn("ledger_preserved", record["invariants_checked"])
@@ -221,12 +287,36 @@ class KilledRunTest(unittest.TestCase):
         record = outcome.record()
         self.assertEqual(record["reason"], "crashed")
         self.assertEqual(record["exit"], 1)
+        self.assertEqual(record["expect_reason"], "crashed", record)
         self.assertTrue(record["home_kept"])
         self.assertEqual(record["effect_count"], 1, record)
         self.assertIn("ledger_preserved", record["invariants_checked"])
 
 
 class ValidationTest(unittest.TestCase):
+    def test_expect_fail_requires_a_declared_reason(self):
+        spec = _load("crash-after-delivery")
+        spec.pop("expect_reason")
+        with self.assertRaises(harness.ScenarioError) as caught:
+            harness.validate(spec, "bench/chaos/scenarios/broken.json")
+        message = str(caught.exception)
+        self.assertIn("needs 'expect_reason'", message)
+        self.assertIn("crashed", message)
+
+    def test_expect_reason_is_refused_without_expect_fail(self):
+        spec = _load("network-refused")
+        spec["expect_reason"] = "crashed"
+        with self.assertRaises(harness.ScenarioError) as caught:
+            harness.validate(spec, "bench/chaos/scenarios/broken.json")
+        self.assertIn("only applies to expect: fail", str(caught.exception))
+
+    def test_an_unknown_expect_reason_is_refused(self):
+        spec = _load("crash-after-delivery")
+        spec["expect_reason"] = "typo"
+        with self.assertRaises(harness.ScenarioError) as caught:
+            harness.validate(spec, "bench/chaos/scenarios/broken.json")
+        self.assertIn("'typo'", str(caught.exception))
+
     def test_a_scenario_without_an_invariant_is_rejected(self):
         spec = _load("crash-between-steps")
         spec.pop("invariant")
