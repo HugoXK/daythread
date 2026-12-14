@@ -137,7 +137,7 @@ class JsonAfterLeafTest(unittest.TestCase):
 
 
 class ExitCodeContractTest(unittest.TestCase):
-    """One real command per exit code, and the documented table pinned to the catalogue.
+    """The 0-8 table pinned to the catalogue, and every code driven at least once.
 
     The table in ``docs/CLI.md`` and ``errors.EXIT_CODES`` are two hand-written
     surfaces that describe the same numbers; a code added to one and not the
@@ -150,13 +150,19 @@ class ExitCodeContractTest(unittest.TestCase):
         self.home = str(Path(self.tmp.name) / "home")
 
     def documented_table(self):
+        """Exit code -> (meaning, example) from the table's four-cell rows.
+
+        The example cell is what names ``dt ...``; parsing only the meaning
+        column once left the command guard vacuous, because no meaning cell
+        contains a command (#565 review).
+        """
         text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
         section = text.split("## Exit codes", 1)[1].split("\n## ", 1)[0]
         rows = {}
         for line in section.splitlines():
-            match = re.match(r"^\| `(\d+)` \| ([^|]+)\|", line)
-            if match:
-                rows[int(match.group(1))] = match.group(2).strip()
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) == 3 and re.fullmatch(r"`\d+`", cells[0]):
+                rows[int(cells[0].strip("`"))] = (cells[1], cells[2])
         return rows
 
     def run_cli(self, argv, dispatch=None):
@@ -180,7 +186,7 @@ class ExitCodeContractTest(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertIn(entry.exit_code, rows)
 
-    def test_one_command_per_exit_code(self):
+    def test_one_catalogue_code_per_exit_code_two_of_them_through_the_parser(self):
         # 0: a command that writes nothing does succeed.
         self.assertEqual(self.run_cli(["--home", self.home, "init"])[0], 0)
         # 1: a verdict is the command's answer, not an error family.
@@ -202,16 +208,35 @@ class ExitCodeContractTest(unittest.TestCase):
                 self.assertEqual(got, expected, code_name)
                 self.assertEqual(out, "")
 
-    def test_the_table_names_a_command_for_the_codes_it_can_drive(self):
-        # Rows that carry an example must name a real subcommand of the parser.
+    def test_the_example_column_names_a_live_command(self):
+        # Rows whose example column carries a `dt ...` command must name a real
+        # leaf of the parser, so the table cannot cite a command that moved.
         rows = self.documented_table()
         leaves = {" ".join(path) for path, _ in _leaves()}
-        for number, meaning in rows.items():
-            match = re.search(r"`dt ([a-z][a-z0-9-]*(?: [a-z][a-z0-9-]*)*)", meaning)
+        examples = []
+        for number, (_, example) in rows.items():
+            match = re.search(r"`dt ([^`]+)`", example)
             if not match:
                 continue
-            with self.subTest(exit_code=number, argv=match.group(1)):
-                self.assertIn(match.group(1), leaves, "the table documents a command that moved")
+            words = [
+                word
+                for word in match.group(1).split()
+                if not word.startswith("-") and re.match(r"^[a-z][a-z0-9-]*$", word)
+            ]
+            with self.subTest(exit_code=number, row=match.group(1)):
+                self.assertTrue(words, "an example names `dt` and no command")
+                self.assertIn(
+                    " ".join(words),
+                    leaves,
+                    "the table documents a command that moved",
+                )
+            examples.append(" ".join(words))
+        # The guard above is only worth its name while the table keeps naming
+        # commands; if a rewrite moves them into prose, say so instead of going
+        # quiet (#565 review finding 1).
+        self.assertGreaterEqual(
+            len(examples), 2, "the table stopped naming commands; the guard is vacuous"
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover
