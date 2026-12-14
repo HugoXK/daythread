@@ -3,6 +3,7 @@
 import io
 import random
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr
@@ -125,30 +126,56 @@ class ParallelRuntimeTest(unittest.TestCase):
         self.assertEqual(used["steps"], 4.0)
 
     def test_independent_steps_overlap(self):
-        steps = [
-            {"id": "s1", "tool": "test.sleep", "args": {"seconds": 0.2}},
-            {"id": "s2", "tool": "test.sleep", "args": {"seconds": 0.2}},
-        ]
-        set_setting(self.conn, "runtime.max_parallel", "1")
-        started = time.monotonic()
-        serial = self.run_plan(steps)
-        serial_elapsed = time.monotonic() - started
+        # #554: any wall-clock ratio measures the host as much as the runtime.
+        # A fixed 0.35 s bound failed at 0.371 s on a loaded runner, and even
+        # the serial-versus-parallel ratio can flip when one of the two runs
+        # alone gets hit by a scheduler stall.  Assert the interleaving itself
+        # and keep the clock out of the pass/fail decision: both steps meet at
+        # a barrier that releases only when both are inside the tool, so the
+        # assertion fails whenever the scheduler runs them one after another,
+        # however loaded the machine is.  The barrier timeout is a liveness
+        # bound, not a timing threshold: it is reached only on the failing
+        # path, where the peer never arrives.
         set_setting(self.conn, "runtime.max_parallel", "2")
-        started = time.monotonic()
-        run = self.run_plan(steps)
-        elapsed = time.monotonic() - started
-        self.assertEqual(serial["state"], "completed")
-        self.assertEqual(run["state"], "completed")
-        # Both runs pay the same interpreter and database overhead and the
-        # same two 0.2 s steps, so overlap shows up as a ratio rather than as
-        # a wall-clock budget: a fixed one (0.35 s here) measured the host's
-        # load as much as the runtime's parallelism and failed at 0.371 s on a
-        # busy machine.
-        self.assertLess(elapsed, serial_elapsed, "independent steps did not overlap")
+        rendezvous = threading.Barrier(2, timeout=10)
+        intervals = []
+        lock = threading.Lock()
+
+        def meeting(ctx, args):
+            entered = time.monotonic()
+            try:
+                rendezvous.wait()
+            except threading.BrokenBarrierError:
+                raise RuntimeError(
+                    "the peer step never started: independent steps did not "
+                    "overlap"
+                )
+            left = time.monotonic()
+            with lock:
+                intervals.append((args.get("id"), entered, left))
+            return ToolResult("met", data={"id": args.get("id")})
+
+        TOOLS["test.meet"] = ToolSpec("test.meet", "read", "meets", meeting, "test")
+        run = self.run_plan(
+            [
+                {"id": "s1", "tool": "test.meet", "args": {"id": "s1"}},
+                {"id": "s2", "tool": "test.meet", "args": {"id": "s2"}},
+            ]
+        )
+        self.assertEqual(
+            run["state"],
+            "completed",
+            "the run did not complete: {}".format(run.get("error")),
+        )
+        self.assertEqual(len(intervals), 2, "a step never reached the barrier")
+        first, second = sorted(intervals, key=lambda item: item[1])
+        # The direct record the ratio was standing in for: the later step was
+        # already running while the earlier one was still inside its tool.
         self.assertLess(
-            elapsed,
-            serial_elapsed * 0.8,
-            "independent steps overlapped by less than 20%",
+            second[1],
+            first[2],
+            "step {} started after step {} had finished; the two intervals did "
+            "not overlap".format(second[0], first[0]),
         )
 
     def test_ids_that_sort_before_their_parent_still_complete(self):
