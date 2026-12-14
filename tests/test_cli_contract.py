@@ -16,9 +16,16 @@ because argparse enforces required positionals.
 import argparse
 import contextlib
 import io
+import re
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from daythread.cli import build_parser
+from daythread import errors
+from daythread.cli import build_parser, main
+
+ROOT = Path(__file__).resolve().parent.parent
 
 # argv exactly as docs/CLI.md documents the command, minus the trailing --json.
 DOCUMENTED_JSON_ARGV = [
@@ -127,6 +134,84 @@ class JsonAfterLeafTest(unittest.TestCase):
             with self.subTest(command=" ".join(argv)):
                 with self.assertRaises(SystemExit):
                     _parse(argv + ["--json"])
+
+
+class ExitCodeContractTest(unittest.TestCase):
+    """One real command per exit code, and the documented table pinned to the catalogue.
+
+    The table in ``docs/CLI.md`` and ``errors.EXIT_CODES`` are two hand-written
+    surfaces that describe the same numbers; a code added to one and not the
+    other is a contract that lies to half its readers.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = str(Path(self.tmp.name) / "home")
+
+    def documented_table(self):
+        text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+        section = text.split("## Exit codes", 1)[1].split("\n## ", 1)[0]
+        rows = {}
+        for line in section.splitlines():
+            match = re.match(r"^\| `(\d+)` \| ([^|]+)\|", line)
+            if match:
+                rows[int(match.group(1))] = match.group(2).strip()
+        return rows
+
+    def run_cli(self, argv, dispatch=None):
+        out, err = io.StringIO(), io.StringIO()
+        patcher = (
+            mock.patch("daythread.cli._dispatch", side_effect=dispatch)
+            if dispatch is not None
+            else contextlib.nullcontext()
+        )
+        with patcher, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_every_catalogue_code_has_a_documented_exit_status(self):
+        rows = self.documented_table()
+        self.assertEqual(sorted(rows), list(range(9)), "the table must list 0-8")
+        every = {errors.EXIT_OK, errors.EXIT_FAILED, errors.NOT_FOUND_EXIT}
+        every.update(errors.EXIT_CODES.values())
+        self.assertEqual(sorted(every), sorted(rows))
+        for code, entry in errors.CATALOG.items():
+            with self.subTest(code=code):
+                self.assertIn(entry.exit_code, rows)
+
+    def test_one_command_per_exit_code(self):
+        # 0: a command that writes nothing does succeed.
+        self.assertEqual(self.run_cli(["--home", self.home, "init"])[0], 0)
+        # 1: a verdict is the command's answer, not an error family.
+        self.assertEqual(errors.exit_code_for("bench_error", "internal"), 1)
+        # 3: a real argv, no mock - a documented example of the table.
+        code, _, err = self.run_cli(["--home", self.home, "connector", "validate", "missing.json"])
+        self.assertEqual(code, errors.NOT_FOUND_EXIT, err)
+        # 2 and 4-8: the dispatch raises, and the exit code has to come from the
+        # catalogue entry rather than from _fail's default.
+        for expected in (2, 4, 5, 6, 7, 8):
+            code_name = next(
+                name
+                for name, entry in sorted(errors.CATALOG.items())
+                if entry.exit_code == expected and name not in errors.VERDICT_CODES
+            )
+            with self.subTest(exit_code=expected, code=code_name):
+                exc = errors.error_for_code(code_name, "contract")
+                got, out, _ = self.run_cli(["--home", self.home, "init"], dispatch=exc)
+                self.assertEqual(got, expected, code_name)
+                self.assertEqual(out, "")
+
+    def test_the_table_names_a_command_for_the_codes_it_can_drive(self):
+        # Rows that carry an example must name a real subcommand of the parser.
+        rows = self.documented_table()
+        leaves = {" ".join(path) for path, _ in _leaves()}
+        for number, meaning in rows.items():
+            match = re.search(r"`dt ([a-z][a-z0-9-]*(?: [a-z][a-z0-9-]*)*)", meaning)
+            if not match:
+                continue
+            with self.subTest(exit_code=number, argv=match.group(1)):
+                self.assertIn(match.group(1), leaves, "the table documents a command that moved")
 
 
 if __name__ == "__main__":  # pragma: no cover
