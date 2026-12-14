@@ -925,8 +925,13 @@ class SecurityPaginationTest(unittest.TestCase):
                 "body": (
                     "Verdict: PASS at {}\n"
                     "Reviewer: Daythread Reviewer 1\n"
-                    "Written-by: HugoXK-bot"
-                ).format(HEAD[:7]),
+                    "Written-by: HugoXK-bot\n"
+                    # `#560`: a `risk:T3` object must carry its own claim and
+                    # its own Security citation; this class still measures only
+                    # the Security read's page walk.
+                    "Seat-claim: {}\n"
+                    "Security: {} — CLEAR"
+                ).format(HEAD[:7], HEAD, HEAD),
             }
         ]
         fake = FakeApi(issue_comments=comments, reviews=reviews)

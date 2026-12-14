@@ -113,7 +113,14 @@ class ReviewGateTest(unittest.TestCase):
             "body": body,
             "submitted_at": "2026-01-01T00:00:00Z",
         }
-        fake = FakeApi(reviews=[review])
+        # `#560`: a shaped object is a PASS only when the same login claimed the
+        # seat at this head, so every fixture that expects a PASS carries one.
+        claim = {
+            "user": {"login": "HugoXK-bot"},
+            "body": "Seat-claim: {}".format(HEAD),
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+        fake = FakeApi(reviews=[review], issue_comments=[claim])
         with patch.object(review_gate, "api", fake):
             return review_gate.evaluate(pull(), "HugoXK-bot", False)
 

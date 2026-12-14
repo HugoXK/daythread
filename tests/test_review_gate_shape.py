@@ -32,12 +32,14 @@ class FakeApi:
         raise AssertionError("unexpected API path: {}".format(path))
 
 
-def pull(author="HugoXK"):
+def pull(author="HugoXK", labels=None):
     return {
         "number": 7,
         "user": {"login": author},
         "head": {"sha": HEAD},
         "changed_files": 1,
+        # `#560`: the risk label decides whether the object must cite Security.
+        "labels": [{"name": name} for name in (labels or [])],
     }
 
 
@@ -51,9 +53,24 @@ def review(body, state="APPROVED", commit_id=HEAD):
     }
 
 
-def evaluate(reviews, files=None):
-    with patch.object(review_gate, "api", FakeApi(reviews=reviews, files=files or [])):
-        return review_gate.evaluate(pull(), "HugoXK-bot", False)
+CLAIM = {
+    "user": {"login": "HugoXK-bot"},
+    "body": "Seat-claim: {}".format(HEAD),
+    "created_at": "2026-01-01T00:00:00Z",
+}
+
+
+def evaluate(reviews, files=None, issue_comments=None, labels=None, posters=None):
+    # `#560`: a shaped object is a PASS only when the same login claimed the
+    # seat at this head; the fixtures that are about a *different* rule carry
+    # the claim so the rule under test is the one that decides.
+    comments = issue_comments if issue_comments is not None else [CLAIM]
+    with patch.object(
+        review_gate,
+        "api",
+        FakeApi(reviews=reviews, issue_comments=comments, files=files or []),
+    ):
+        return review_gate.evaluate(pull(labels=labels), "HugoXK-bot", False, posters)
 
 
 class ReviewObjectShapeTest(unittest.TestCase):
@@ -268,3 +285,104 @@ class ReviewObjectShapeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeatClaimAndSecurityTest(unittest.TestCase):
+    """`#560`: a shaped object is not a claimed seat, and a risk label needs Security.
+
+    The incident object is `6320743795` at `#557`: an `APPROVED` review from the
+    reviewer login at the head, first line `Verdict: PASS at <sha>`, carrying
+    `Reviewer:` and `Written-by:` and nothing else. It satisfied every rule the
+    gate had, and it greened twice (`49130490014`, `49131233620`). The fixtures
+    below replay it and then show each half of the new rule.
+    """
+
+    @staticmethod
+    def object_557(extra=""):
+        return (
+            "Verdict: PASS at {}\n"
+            "Reviewer: HugoXK-bot\n"
+            "Written-by: HugoXK-bot (Daythread Reviewer 1)\n"
+            "{}"
+        ).format(HEAD[:7], extra)
+
+    def claim(self, head=HEAD, who="HugoXK-bot"):
+        return {
+            "user": {"login": who},
+            "body": "Seat-claim: {}".format(head),
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+
+    def test_the_557_object_is_refused_when_no_seat_claimed_it(self):
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[])
+        self.assertFalse(ok, detail)
+        self.assertIn("Seat-claim", detail)
+        self.assertIn(HEAD[:7], detail)
+
+    def test_a_claim_at_another_head_does_not_carry_to_this_one(self):
+        ok, detail = evaluate(
+            [review(self.object_557())], issue_comments=[self.claim(head=OTHER)]
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("Seat-claim", detail)
+
+    def test_a_claim_from_another_login_does_not_count(self):
+        ok, detail = evaluate(
+            [review(self.object_557())], issue_comments=[self.claim(who="someone-else")]
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("Seat-claim", detail)
+
+    def test_the_reviewers_own_claim_at_this_head_passes(self):
+        ok, detail = evaluate([review(self.object_557())])
+        self.assertTrue(ok, detail)
+        self.assertIn("approving review", detail)
+
+    def test_a_claim_inside_the_object_passes(self):
+        body = self.object_557("Seat-claim: {}\n".format(HEAD))
+        ok, detail = evaluate([review(body)], issue_comments=[])
+        self.assertTrue(ok, detail)
+
+    def test_a_risk_t2_object_without_a_security_line_is_refused(self):
+        ok, detail = evaluate([review(self.object_557())], labels=["risk:T2"])
+        self.assertFalse(ok, detail)
+        self.assertIn("Security:", detail)
+        self.assertIn(HEAD, detail)
+
+    def test_a_risk_t2_object_citing_a_clear_at_its_head_passes(self):
+        body = self.object_557("Security: {} — CLEAR\n".format(HEAD))
+        ok, detail = evaluate([review(body)], labels=["risk:T2"])
+        self.assertTrue(ok, detail)
+
+    def test_a_risk_t2_object_citing_a_block_is_refused(self):
+        body = self.object_557("Security: {} — BLOCK\n".format(HEAD))
+        ok, detail = evaluate([review(body)], labels=["risk:T2"])
+        self.assertFalse(ok, detail)
+        self.assertIn("BLOCK", detail)
+
+    def test_a_security_line_for_another_head_does_not_satisfy_the_tip(self):
+        # A `risk:T3` tip needs the sibling citation *and* the object's own
+        # citation; the object here cites another head, so it is not this tip.
+        body = self.object_557("Security: {} — CLEAR\n".format(OTHER))
+        comments = [
+            self.claim(),
+            {
+                "user": {"login": "HugoXK"},
+                "body": "Security: {} — CLEAR".format(HEAD),
+                "created_at": "2026-01-02T00:00:00Z",
+            },
+        ]
+        ok, detail = evaluate(
+            [review(body)], issue_comments=comments, labels=["risk:T3"], posters=["HugoXK"]
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("Security:", detail)
+        self.assertIn(HEAD, detail)
+
+    def test_an_unlabelled_object_needs_no_security_line(self):
+        # The label decides: an unlabelled pull request is judged exactly as it
+        # was before `#560`, so this is the no-regression row.
+        ok, detail = evaluate([review(self.object_557())], labels=["priority:P2"])
+        self.assertTrue(ok, detail)
+
+

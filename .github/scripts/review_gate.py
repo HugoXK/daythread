@@ -387,6 +387,19 @@ SHAPE_WRITTEN_BY_RE = re.compile(
 SHAPE_FIRST_LINE = (
     "FAIL first line must be 'Verdict: <PASS|REQUEST_CHANGES> at <sha>'"
 )
+# `#560`: a shaped object is not a claimed seat. Two seats share one reviewer
+# login, so the object alone cannot say which seat wrote it; the login has to
+# have claimed the seat at this head first, as a comment naming the tip.
+SEAT_CLAIM_RE = re.compile(
+    r"^[ \t]*Seat-claim[ \t]*:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE
+)
+SEAT_CLAIM_SHA_RE = re.compile(r"\b([0-9a-fA-F]{7,40})\b")
+# `#560`: a `risk:T2`/`risk:T3` object must cite Security's decision at its own
+# head. This is the object-side citation; `pull_security_line()` stays the
+# authority for a T3 tip, so the two are read, not merged.
+OBJECT_SECURITY_RE = re.compile(
+    r"^Security[ \t]*:[ \t]*([0-9a-fA-F]{40})[ \t]*[—–-][ \t]*(CLEAR|BLOCK)[ \t]*$"
+)
 
 
 def review_object_shape(body: str, head: str) -> tuple[bool, str]:
@@ -811,7 +824,102 @@ def pull_numbers(payload: dict[str, Any]) -> list[int]:
     return [int(pull["number"]) for pull in open_pulls]
 
 
-def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, str]:
+def seat_claim_at_head(body: str, head: str) -> bool:
+    """Does this body claim the seat for ``head``? (`#560`)
+
+    A `Seat-claim:` line binds only through a SHA token written inside that line
+    which is a prefix of the tip: a claim naming another head, or naming no head
+    at all, does not carry over to this one. Fenced and `>`-quoted lines are
+    stripped first, so a quotation of a claim never counts as one.
+    """
+    lowered = head.lower()
+    for line in strip_noise(body or "").splitlines():
+        match = SEAT_CLAIM_RE.match(line)
+        if not match:
+            continue
+        for token in SEAT_CLAIM_SHA_RE.findall(match.group(1)):
+            if lowered.startswith(token.lower()):
+                return True
+    return False
+
+
+def seat_claimed(
+    comments: list[dict[str, Any]], reviewer: str, head: str
+) -> tuple[bool, str]:
+    """Is there a `Seat-claim:` at ``head`` from the reviewer login? (`#560`)"""
+    for comment in comments or []:
+        login = str((comment.get("user") or {}).get("login") or "")
+        if login != reviewer:
+            continue
+        if seat_claim_at_head(str(comment.get("body") or ""), head):
+            return True, "claimed"
+    return False, (
+        f"FAIL no 'Seat-claim: … at {head[:7]}' comment from {reviewer} — a verdict "
+        "object alone cannot say which seat wrote it"
+    )
+
+
+def object_security(body: str, head: str) -> tuple[str | None, str]:
+    """The object's own `Security: <40-hex sha> — CLEAR|BLOCK` line at ``head``.
+
+    Every such line in the body is read at the top level only: an indented line
+    renders as a code block on GitHub and is void, exactly like a fenced one.
+    A line bound to another SHA is not this tip's evidence, and two lines that
+    disagree refuse rather than let the later one win.
+    """
+    decisions: list[str] = []
+    for line in strip_noise(body or "").splitlines():
+        match = OBJECT_SECURITY_RE.match(line)
+        if not match:
+            continue
+        if match.group(1).lower() != head.lower():
+            continue
+        decisions.append(match.group(2).upper())
+    if not decisions:
+        return None, (
+            f"FAIL no 'Security: {head} — CLEAR|BLOCK' line inside the object — a "
+            "risk-labelled tip must cite Security's decision at its own head"
+        )
+    if len(set(decisions)) > 1:
+        return None, (
+            "FAIL the object cites both Security CLEAR and Security BLOCK at the "
+            "tip — a contradicted citation is not a clearance"
+        )
+    if decisions[0] == "BLOCK":
+        return "BLOCK", (
+            f"FAIL Security BLOCK at {head} — the Security seat refused this tip"
+        )
+    return "CLEAR", "ok"
+
+
+def pass_evidence(
+    body: str, head: str, claimed: tuple[bool, str], labelled: bool
+) -> tuple[bool, str]:
+    """Can this object be read as a PASS? (`#560`)
+
+    The claim is read first because it is the cheaper refusal and the one the
+    incident lacked; the Security citation is read second, and only on a
+    `risk:T2`/`risk:T3` pull request, so an unlabelled body is judged exactly as
+    it was before.
+    """
+    ok, reason = claimed
+    if not ok and seat_claim_at_head(body, head):
+        # The reviewer's own object may carry the claim instead of a sibling
+        # comment: both are the same login writing the same line at the same
+        # head, and the object form keeps the evidence in one place.
+        ok = True
+    if not ok:
+        return False, reason
+    if labelled:
+        decision, detail = object_security(body, head)
+        if decision != "CLEAR":
+            return False, detail
+    return True, "ok"
+
+
+def newest_verdict(
+    pull: dict[str, Any], reviewer: str, *, risk: str = ""
+) -> tuple[bool | None, str]:
     number = int(pull["number"])
     head = str(pull["head"]["sha"])
     author = str(pull.get("user", {}).get("login", ""))
@@ -823,6 +931,12 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
 
     verdicts: list[tuple[str, str, str]] = []
     shape_failures: list[str] = []
+
+    # `#560`: the seat claim and the object are both read from this head, so the
+    # comment walk happens before the review walk rather than beside it.
+    comments = api(f"/issues/{number}/comments?per_page=100")
+    claimed = seat_claimed(comments, reviewer, head)
+    labelled = risk in ("risk:T2", "risk:T3")
 
     reviews = api(f"/pulls/{number}/reviews?per_page=100")
     for review in reviews:
@@ -841,6 +955,10 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             shaped, reason = review_object_shape(body, head)
             if not shaped:
                 shape_failures.append(reason)
+                continue
+            allowed, refusal = pass_evidence(body, head, claimed, labelled)
+            if not allowed:
+                shape_failures.append(refusal)
                 continue
             verdicts.append((stamp, "PASS", "approving review"))
         elif state == "CHANGES_REQUESTED":
@@ -879,9 +997,12 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             if not shaped:
                 shape_failures.append(reason)
                 continue
+            allowed, refusal = pass_evidence(body, head, claimed, labelled)
+            if not allowed:
+                shape_failures.append(refusal)
+                continue
             verdicts.append((stamp, verdict, "review comment"))
 
-    comments = api(f"/issues/{number}/comments?per_page=100")
     for comment in comments:
         if str(comment.get("user", {}).get("login", "")) != reviewer:
             continue
@@ -936,6 +1057,10 @@ def evaluate(
     labels = {
         str(label.get("name", "")) for label in (pull.get("labels") or [])
     }
+    # `#560`: the object-side Security citation is required on a risk-labelled
+    # tip. The label decides which pull requests that is; the citation is read
+    # inside the object, so it cannot be inherited from a sibling comment.
+    risk = "risk:T3" if "risk:T3" in labels else "risk:T2" if "risk:T2" in labels else ""
     if "state:hold" in labels:
         # A hold outranks any verdict, and it must be visible: the required
         # `review-gate` context goes red rather than the lane silently skipping
@@ -959,7 +1084,7 @@ def evaluate(
                 f"Security BLOCK at {head} — the Security seat refused this tip"
             )
         security_note = security_detail
-    verdict, detail = newest_verdict(pull, reviewer)
+    verdict, detail = newest_verdict(pull, reviewer, risk=risk)
     if verdict is not None:
         if verdict and security_note:
             return True, f"{detail} [{security_note}]"
