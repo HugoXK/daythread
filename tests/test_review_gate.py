@@ -530,6 +530,14 @@ GROUP_OPERANDS = (
     "github.event.issue.number",
     "github.run_id",
 )
+# #588: label-only transitions must re-run the gate, but they must not cancel a
+# same-head run (that is the #579/#580 cancelled required context). Cross-head
+# cancellation stays on for every other event.
+CANCEL_IN_PROGRESS = (
+    "${{ !(github.event_name == 'pull_request' && "
+    "(github.event.action == 'labeled' || "
+    "github.event.action == 'unlabeled')) }}"
+)
 
 
 def load_review_gate_workflow():
@@ -537,7 +545,15 @@ def load_review_gate_workflow():
 
 
 def assert_review_gate_trigger_policy(workflow):
-    """#581: label flips start no review-gate run; cross-head cancellation stays."""
+    """#588: label flips re-run the gate without cancelling a same-head run.
+
+    Cross-head cancellation stays on (#581 AC2): the concurrency group stays
+    PR-scoped and `cancel-in-progress` stays true for pushes/reviews. It is
+    disabled only for the pull_request `labeled`/`unlabeled` actions, so a
+    same-head label flip queues behind a running gate instead of cancelling its
+    `review-gate-runner` required context (#579, #580). The gate reads live
+    labels (`state:hold`) at run time; a label-only transition changes no head.
+    """
     on = workflow.get("on")
     assert isinstance(on, dict), "on: must be a mapping, got {!r}".format(on)
     pull = on.get("pull_request")
@@ -545,14 +561,15 @@ def assert_review_gate_trigger_policy(workflow):
     types = pull.get("types")
     assert isinstance(types, list), "on.pull_request.types must be a list"
     for event in LABEL_TRIGGERS:
-        assert event not in types, (
-            "on.pull_request.types lists {!r}: a label flip starts a review-gate "
-            "run and cancels the same-head run (#579, #580); #581 removes it".format(
-                event
-            )
+        assert event in types, (
+            "on.pull_request.types is missing {!r}: a label-only transition on an "
+            "unchanged head must re-run the gate without waiting for the schedule "
+            "(#588 AC1)".format(event)
         )
-    assert types == PR_TYPES, (
-        "on.pull_request.types is {!r}, expected {!r}".format(types, PR_TYPES)
+    assert types == PR_TYPES + LABEL_TRIGGERS, (
+        "on.pull_request.types is {!r}, expected {!r}".format(
+            types, PR_TYPES + LABEL_TRIGGERS
+        )
     )
     reviews = on.get("pull_request_review")
     assert isinstance(reviews, dict), "on.pull_request_review must be a mapping"
@@ -585,27 +602,40 @@ def assert_review_gate_trigger_policy(workflow):
             operands, GROUP_OPERANDS
         )
     )
-    assert concurrency.get("cancel-in-progress") in (True, "true"), (
-        "concurrency.cancel-in-progress is {!r}, expected true so a newer head "
-        "cancels the older pending run (#581 AC2)".format(
-            concurrency.get("cancel-in-progress")
+    cancel = concurrency.get("cancel-in-progress")
+    assert cancel == CANCEL_IN_PROGRESS, (
+        "concurrency.cancel-in-progress is {!r}, expected the label-scoped "
+        "expression {!r}: true for cross-head cancellation (#581 AC2), false "
+        "for pull_request labeled/unlabeled so a same-head label flip cannot "
+        "cancel the same-head review-gate-runner (#588 AC1)".format(
+            cancel, CANCEL_IN_PROGRESS
         )
     )
 
 
 class ReviewGateWorkflowTriggerTest(unittest.TestCase):
-    """#581: label churn no longer triggers or cancels the review gate."""
+    """#588: label flips re-run the gate; same-head runs are never cancelled."""
 
-    def test_label_transitions_start_no_review_gate_run(self):
+    def test_workflow_matches_the_label_trigger_policy(self):
         assert_review_gate_trigger_policy(load_review_gate_workflow())
 
-    def test_guard_refuses_a_label_triggered_review_gate(self):
+    def test_guard_refuses_missing_label_trigger(self):
         workflow = copy.deepcopy(load_review_gate_workflow())
-        workflow["on"]["pull_request"]["types"].append("labeled")
+        workflow["on"]["pull_request"]["types"].remove("labeled")
         with self.assertRaises(AssertionError) as caught:
             assert_review_gate_trigger_policy(workflow)
         self.assertIn("labeled", str(caught.exception))
-        self.assertIn("#581", str(caught.exception))
+        self.assertIn("#588", str(caught.exception))
+
+    def test_guard_refuses_same_head_cancel_on_label_flip(self):
+        """Negative control: unconditional cancel turns the guard red."""
+        workflow = copy.deepcopy(load_review_gate_workflow())
+        workflow["concurrency"]["cancel-in-progress"] = True
+        with self.assertRaises(AssertionError) as caught:
+            assert_review_gate_trigger_policy(workflow)
+        message = str(caught.exception)
+        self.assertIn("cancel-in-progress", message)
+        self.assertIn("#588", message)
 
     def test_guard_refuses_lost_cross_head_cancellation(self):
         workflow = copy.deepcopy(load_review_gate_workflow())
@@ -622,6 +652,21 @@ class ReviewGateWorkflowTriggerTest(unittest.TestCase):
         with self.assertRaises(AssertionError) as caught:
             assert_review_gate_trigger_policy(workflow)
         self.assertIn("concurrency.group", str(caught.exception))
+
+    def test_docs_describe_the_live_trigger_and_concurrency_shape(self):
+        text = (
+            Path(__file__).resolve().parents[1] / "docs" / "REVIEW.md"
+        ).read_text(encoding="utf-8")
+        section = text.split("## What triggers the gate", 1)[1].split(
+            "## Requesting review", 1
+        )[0]
+        flat = " ".join(section.split())
+        self.assertIn("labeled", flat)
+        self.assertIn("unlabeled", flat)
+        self.assertIn("cancel-in-progress", flat)
+        self.assertIn("same-head", flat)
+        self.assertNotIn("in seconds", flat)
+        self.assertNotIn("every 10 minutes", flat)
 
 
 if __name__ == "__main__":
