@@ -35,6 +35,7 @@ from . import (
     runtime,
     scheduler,
     syncops,
+    ui_charts,
     webhook,
 )
 from . import connectors as connectors_module
@@ -475,20 +476,16 @@ def _task_when(due: Any) -> str:
     text = str(due or "").strip()
     if not text:
         return "Anytime"
-    parsed = _parse_moment(text)
-    if parsed is not None:
-        day = parsed.date()
-    else:
-        try:
-            day = datetime.fromisoformat(text[:10]).date()
-        except ValueError:
-            return text[:16]
+    try:
+        day = date.fromisoformat(text[:10])
+    except ValueError:
+        return text[:16]
     today = datetime.now().astimezone().date()
     if day < today:
         return "Overdue"
     if day == today:
         return "Today"
-    return _brief_time(day.isoformat())
+    return day.strftime("%b %d")
 
 
 def _ago(value: Any) -> str:
@@ -665,7 +662,9 @@ def _brief_items(data: Dict[str, Any]) -> List[Dict[str, str]]:
     return items
 
 
-def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, str]]:
+def _next_actions(
+    items: Sequence[Dict[str, Any]], data: Dict[str, Any], has_tasks: bool, limit: int = 3
+) -> List[Dict[str, str]]:
     """The shortest honest route to a clear desk, not a generic suggestion.
 
     The queue already knows which approval, commitment or overdue task is
@@ -674,7 +673,7 @@ def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, 
     """
     actions: List[Dict[str, str]] = []
     seen = set()
-    for item in inbox.collect(conn):
+    for item in items:
         label = str(item.get("title") or "Untitled")
         if label in seen:
             continue
@@ -698,10 +697,11 @@ def _next_actions(conn, data: Dict[str, Any], limit: int = 3) -> List[Dict[str, 
             if len(actions) >= limit:
                 break
     if not actions:
-        actions = [
-            {"label": "Plan the week", "href": "/ui/proactivity", "kind": "signal"},
-            {"label": "Inspect the latest ledger", "href": "/ui/runs", "kind": "run"},
-        ]
+        actions.append({
+            "label": "Review open tasks" if has_tasks else "Add a task",
+            "href": "/ui/tasks" if has_tasks else "/ui/tasks#new-task",
+            "kind": "tasks",
+        })
     return actions[:limit]
 
 
@@ -711,8 +711,12 @@ def today_view(conn) -> Dict[str, Any]:
     report = proactivity.weekly_report(
         conn, week="current", home=None, deliver=False, persist=False
     )
-    events = data.get("calendar") or []
-    tasks = data.get("tasks") or []
+    # The brief uses UTC days. Align the visible agenda with the local clock.
+    events = [dict(row) for row in conn.execute(
+        "SELECT * FROM calendar_events WHERE date(start, 'localtime') = ?",
+        (datetime.now().astimezone().date().isoformat(),),
+    )]
+    tasks = tasks_module.list_tasks(conn, limit=6)
     recent_runs = runtime.list_runs(conn, limit=6)
     recent_facts = memory.recent_facts(conn, limit=6)
     connector_items = connectors_module.list_connectors(conn)
@@ -754,7 +758,7 @@ def today_view(conn) -> Dict[str, Any]:
         ],
         "conflicts": conflicts,
         "items": _brief_items(data),
-        "actions": _next_actions(conn, data),
+        "actions": _next_actions(inbox_items, data, bool(task_counts["open"])),
         "approvals": data.get("pending_approvals") or [],
         "health": health_line(conn),
         "consents": consent.list_consents(conn, include_inactive=False),
@@ -767,7 +771,7 @@ def today_view(conn) -> Dict[str, Any]:
 
 
 _CSS = """
-:root{--bg:#f4ede1;--bg-deep:#ece3d4;--panel:#fffaf2;--panel-2:#f8f1e5;--panel-3:#f0e7d8;--line:#8f7d63;--border:rgba(61,43,26,.14);--border-strong:rgba(61,43,26,.26);--text:#221a11;--muted:#6b5f50;--faint:#6f6353;--accent:#ab4326;--accent-strong:#8a2f14;--accent-soft:rgba(171,67,38,.12);--ok:#3f7a57;--warn:#8a5a12;--bad:#ad3a3a;--radius:18px;--radius-sm:12px;--shadow:inset 0 1px 0 rgba(255,255,255,.7),0 22px 50px -38px rgba(74,48,22,.5);--serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;--mono:"SF Mono",ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;--rail-bg:#efe7d9;--rail-sheen:rgba(255,255,255,.36);--scroll-thumb:#c4b6a1;--surface-bright:#fffdf8;--surface-hover:#fffdf8;--hover:rgba(61,43,26,.05);--hover-soft:rgba(61,43,26,.03);--hover-strong:rgba(61,43,26,.38);--nav-active:var(--panel);--nav-line:rgba(61,43,26,.06);--nav-shadow:0 1px 2px rgba(61,43,26,.10);--input-bg:#fffdf8;--check-line:#c2b39b;--agenda-dot:#c9bba6;--track:#e7dccb;--code-text:#4a3826;--code-bg:rgba(61,43,26,.055);--diff-bg:#f6efe2;--diff-text:#3a2b1c;--muted-bg:rgba(255,250,242,.5);--brand-bg:#221a11;--brand-fg:#f4ede1;--brand-shadow:0 8px 18px -12px rgba(34,26,17,.8);--glow-warm:rgba(180,73,42,.09);--glow-cool:rgba(63,122,87,.07);--selection:rgba(180,73,42,.18);--focus-1:#fffdf8;--focus-2:#f8f1e5;--focus-hover:#fbf4e8;--focus-shadow:0 18px 40px -32px rgba(74,48,22,.55);--focus-shadow-hover:0 22px 44px -30px rgba(74,48,22,.6);--row-shadow:0 10px 24px -24px rgba(74,48,22,.5);--dialog-shadow:0 40px 100px -40px rgba(61,43,26,.5);--on-accent:#fffaf2;--accent-glow:rgba(180,73,42,.9);--accent-ring:rgba(180,73,42,.14);--accent-border:rgba(180,73,42,.4);--danger-border:rgba(173,58,58,.34);--ok-soft:rgba(63,122,87,.10);--ok-line:rgba(63,122,87,.28);--ok-ring:rgba(63,122,87,.14);--warn-soft:rgba(138,90,18,.11);--warn-line:rgba(138,90,18,.28);--bad-soft:rgba(173,58,58,.10);--bad-line:rgba(173,58,58,.28)}
+:root{--bg:#f6f7f3;--bg-deep:#ece3d4;--panel:#fffffc;--panel-2:#eff4ef;--panel-3:#e8eee9;--line:#8f7d63;--border:rgba(61,43,26,.14);--border-strong:rgba(61,43,26,.26);--text:#182f30;--muted:#506461;--faint:#596966;--accent:#17635c;--accent-strong:#104a45;--accent-soft:rgba(23,99,92,.1);--ok:#3f7a57;--warn:#8a5a12;--bad:#ad3a3a;--radius:18px;--radius-sm:12px;--shadow:inset 0 1px 0 rgba(255,255,255,.7),0 22px 50px -38px rgba(74,48,22,.5);--serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;--mono:"SF Mono",ui-monospace,Menlo,Consolas,"Liberation Mono",monospace;--rail-bg:#eaf0eb;--rail-sheen:rgba(255,255,255,.36);--scroll-thumb:#c4b6a1;--surface-bright:#fffdf8;--surface-hover:#fffdf8;--hover:rgba(61,43,26,.05);--hover-soft:rgba(61,43,26,.03);--hover-strong:rgba(61,43,26,.38);--nav-active:var(--panel);--nav-line:rgba(61,43,26,.06);--nav-shadow:0 1px 2px rgba(61,43,26,.10);--input-bg:#fffdf8;--check-line:#829792;--agenda-dot:#c9bba6;--track:#e7dccb;--code-text:#4a3826;--code-bg:rgba(61,43,26,.055);--diff-bg:#f6efe2;--diff-text:#3a2b1c;--muted-bg:rgba(255,250,242,.5);--brand-bg:#182f30;--brand-fg:#f6f7f3;--brand-shadow:0 8px 18px -12px rgba(34,26,17,.8);--glow-warm:rgba(23,99,92,.09);--glow-cool:rgba(63,122,87,.07);--selection:rgba(23,99,92,.18);--focus-1:#fffdf8;--focus-2:#eff4ef;--focus-hover:#e6f0ec;--focus-shadow:0 18px 40px -32px rgba(74,48,22,.55);--focus-shadow-hover:0 22px 44px -30px rgba(74,48,22,.6);--row-shadow:0 10px 24px -24px rgba(74,48,22,.5);--dialog-shadow:0 40px 100px -40px rgba(61,43,26,.5);--on-accent:#fffffc;--accent-glow:rgba(23,99,92,.9);--accent-ring:rgba(23,99,92,.14);--accent-border:rgba(23,99,92,.4);--danger-border:rgba(173,58,58,.34);--ok-soft:rgba(63,122,87,.10);--ok-line:rgba(63,122,87,.28);--ok-ring:rgba(63,122,87,.14);--warn-soft:rgba(138,90,18,.11);--warn-line:rgba(138,90,18,.28);--bad-soft:rgba(173,58,58,.10);--bad-line:rgba(173,58,58,.28)}
 *{box-sizing:border-box}
 html{color-scheme:dark;scrollbar-color:#3a3d47 transparent;scrollbar-width:thin}
 body{margin:0;font:14px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;background:radial-gradient(1100px 520px at 58% -12%,rgba(124,136,255,.07),transparent 62%),var(--bg);color:var(--text);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
@@ -1195,7 +1199,7 @@ button.mini.is-done{color:var(--ok);border-color:var(--ok-line)}
 .inline-field input{padding:5px 8px;font-size:12px;text-transform:none;letter-spacing:normal;font-weight:400}
 .review-reason{margin:6px 0 0;font-size:12px;line-height:1.5;color:var(--bad);overflow-wrap:anywhere}
 /* ============================================================
-   v4 "atelier": warm paper by day, warm ink by night.
+   Workspace theme and typography.
    Light is the base; [data-theme="dark"] swaps the token set.
    ============================================================ */
 html{color-scheme:light;scrollbar-color:var(--scroll-thumb) transparent}
@@ -1244,7 +1248,7 @@ h3{font-family:var(--serif);font-size:17px;letter-spacing:-.01em;font-weight:600
 .cols{gap:22px;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}
 .col{gap:22px}
 
-/* Hero: an editorial opening, not a dashboard tile. */
+/* Brief typography */
 .hero,.hero.hero-v3{grid-template-columns:minmax(0,1.55fr) minmax(280px,1fr);gap:24px 44px;padding:0 0 0;margin:0 0 30px;background:transparent;border:0;border-top:1px solid var(--border-strong);border-radius:0;box-shadow:none;overflow:visible}
 .hero::before{display:none}
 .hero::after{display:none}
@@ -1379,30 +1383,30 @@ html.js .theme-switch{display:flex}
   .hero .hero-side,.hero.hero-v3 .hero-side{padding-top:0}
 }
 
-/* Night: warm ink, parchment text, amber accent. Tokens only. */
+/* Night: deep teal and amber. Tokens only. */
 html[data-theme=dark]{
-  --bg:#14100b;--bg-deep:#0e0b07;--panel:#1d1812;--panel-2:#241e16;--panel-3:#191410;
-  --line:#746756;--border:rgba(244,233,214,.10);--border-strong:rgba(244,233,214,.20);
-  --text:#f4ead8;--muted:#bcae97;--faint:#9c8d77;
+  --bg:#101c1e;--bg-deep:#0e0b07;--panel:#19282a;--panel-2:#213537;--panel-3:#142123;
+  --line:#78908c;--border:rgba(244,233,214,.10);--border-strong:rgba(244,233,214,.20);
+  --text:#f4ead8;--muted:#bdcdca;--faint:#a1b5b2;
   --accent:#e59a5a;--accent-strong:#f2b27a;--accent-soft:rgba(229,154,90,.14);
   --ok:#7fc29a;--warn:#e0b063;--bad:#e88585;
   --shadow:inset 0 1px 0 rgba(255,255,255,.035),0 30px 70px -50px #000;
-  --rail-bg:#17130e;--rail-sheen:rgba(255,255,255,.02);--scroll-thumb:#4a3f32;
-  --surface-bright:#221c15;--surface-hover:#241e16;
+  --rail-bg:#142123;--rail-sheen:rgba(255,255,255,.02);--scroll-thumb:#708986;
+  --surface-bright:#221c15;--surface-hover:#213537;
   --hover:rgba(244,233,214,.045);--hover-soft:rgba(244,233,214,.025);--hover-strong:rgba(244,233,214,.24);
   --nav-active:rgba(244,233,214,.07);--nav-line:rgba(244,233,214,.10);--nav-shadow:0 1px 2px rgba(0,0,0,.35);
-  --input-bg:#191410;--check-line:#4a3f32;--agenda-dot:#5a4c3b;--track:#2a231a;
+  --input-bg:#142123;--check-line:#708986;--agenda-dot:#5a4c3b;--track:#2a231a;
   --code-text:#e9d6b8;--code-bg:rgba(244,233,214,.07);
-  --diff-bg:#191410;--diff-text:#e6d4b6;
+  --diff-bg:#142123;--diff-text:#e6d4b6;
   --muted-bg:rgba(244,233,214,.025);
-  --brand-bg:#f4ead8;--brand-fg:#14100b;--brand-shadow:0 8px 18px -12px #000;
+  --brand-bg:#f4ead8;--brand-fg:#101c1e;--brand-shadow:0 8px 18px -12px #000;
   --glow-warm:rgba(229,154,90,.10);--glow-cool:rgba(127,194,154,.05);
   --selection:rgba(229,154,90,.20);
-  --focus-1:#241e16;--focus-2:#1d1812;--focus-hover:#211b14;
+  --focus-1:#213537;--focus-2:#19282a;--focus-hover:#2b4544;
   --focus-shadow:0 18px 40px -32px #000;--focus-shadow-hover:0 22px 44px -30px #000;
   --row-shadow:0 10px 24px -24px #000;
   --dialog-shadow:0 40px 100px -40px #000;
-  --on-accent:#14100b;--accent-glow:rgba(0,0,0,.55);--accent-ring:rgba(229,154,90,.34);--accent-border:rgba(229,154,90,.42);
+  --on-accent:#101c1e;--accent-glow:rgba(0,0,0,.55);--accent-ring:rgba(229,154,90,.34);--accent-border:rgba(229,154,90,.42);
   --danger-border:rgba(232,133,133,.34);
   --ok-soft:rgba(127,194,154,.10);--ok-line:rgba(127,194,154,.28);--ok-ring:rgba(127,194,154,.14);
   --warn-soft:rgba(224,176,99,.10);--warn-line:rgba(224,176,99,.28);
@@ -1461,6 +1465,131 @@ html[data-theme=dark]{
  .agenda-row{grid-template-columns:48px 14px minmax(0,1fr);gap:0 7px}
  .agenda-time{font-size:11px}
 }
+/* Shared workspace */
+:root{--sea:#19796d;--gold:#d49735;--coral:#cd5848;--stone:#91a7b1;--blue:#5479ba;--now:#bc4f29}
+html[data-theme=dark]{--sea:#68ceba;--gold:#f7bf66;--coral:#f1947f;--now:#ffa36f}
+.theme-changing *{transition:none !important}
+body{background:var(--bg);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+h1,.page-head h1{font:650 34px/1.16 system-ui;letter-spacing:-.045em}
+.page-head{margin-bottom:24px}
+.page-head .eyebrow,.eyebrow,.nav-label{font:600 11px/1.5 system-ui;letter-spacing:.09em;text-transform:uppercase}
+.page-head .eyebrow{margin-bottom:7px;color:var(--muted)}
+.page-head .muted{font-size:14px;line-height:1.55}
+.panel,.stat,.connector-card,li.row{border-radius:12px;box-shadow:none}
+.panel .panel-head h2,.panel>h2{margin:0;white-space:normal;font:600 17px/1.4 system-ui;text-transform:none;letter-spacing:-.025em;color:var(--text)}
+.panel-head h2 a{color:inherit;text-decoration:none}
+.panel-head h2 a:hover{text-decoration:underline}
+.panel-head h2 .icon,.review-title .icon{color:var(--accent);margin-right:9px}
+.panel-head .muted,.panel-link,.head-link,.queue-meta,.agent-time,.agenda-meta,.budget-note{font:13px/1.45 system-ui;letter-spacing:0}
+.panel-link,.head-link{color:var(--accent);font-weight:550}
+button.task-check{min-height:24px}
+.theme-opt{min-width:34px}
+.skip:focus{z-index:30}
+[id]{scroll-margin-top:18px}
+.review-title{font:600 14px system-ui;margin:18px 0 8px}
+li.row[data-run]{padding:22px;margin:14px 0;background:var(--panel);border:1px solid var(--border)}
+li.row[data-run].sel{border-color:var(--accent);box-shadow:inset 4px 0 var(--accent)}
+li.row[data-run] h3{font:600 20px system-ui}
+li.row[data-run] button{border-radius:8px;min-height:40px}
+li.row[data-run] button[value=approve]{background:var(--accent);color:var(--on-accent)}
+@media(min-width:901px){
+ body{grid-template-columns:222px minmax(0,1fr)}
+ main{max-width:1300px;padding:32px clamp(26px,3.6vw,60px) 70px}
+ header.top{width:222px;padding:26px 14px 16px;background:#112f31;color:#f3faf7;--text:#f3faf7;--muted:#d0e0dc;--faint:#a0bcb8;--accent:#9ce5d2;--nav-active:#245153;--hover:#1e4042;--border:#36595a;--ok:#7ad6ad}
+ .brand,.brand:hover{color:#fff;font:600 20px system-ui;letter-spacing:-.04em}
+ .brand-mark{background:#a5e9cd;color:#17393a;border-radius:10px}
+ header.top nav a{font-size:14px;min-height:37px;border-radius:7px}
+ header.top nav a .nav-icon{width:18px;height:18px}
+ .nav-label{padding-top:18px;font-size:10px}
+ .theme-switch .theme-opt{color:var(--muted)}
+}
+/* Daily workspace */
+.day-tools,.day-tools button,.hours,.legend,.legend span,.setup-list a{display:flex;align-items:center;gap:10px}
+.day-tools{margin-bottom:24px;border-bottom:1px solid var(--border);padding-bottom:18px}
+.day-tools>span{margin-right:auto;font:600 18px system-ui;letter-spacing:-.03em}
+.day-tools button,.day-tools>a{font:550 13px/20px system-ui;padding:9px 15px;border-radius:8px;text-decoration:none;box-shadow:none}
+.day-tools button{display:none;background:var(--panel);color:var(--muted);border:1px solid var(--border)}
+.js .day-tools button{display:flex}
+.day-tools>a{background:var(--accent);color:var(--on-accent);white-space:nowrap}
+.day-tools>a:hover{background:var(--accent-strong)}
+.day-tools button:hover{border-color:var(--accent)}
+.today-head{margin:0 0 22px}
+.today-head .day-copy h1{font:500 clamp(36px,3.6vw,48px)/1.1 var(--serif);letter-spacing:-.045em;margin:6px 0}
+.day-copy p.eyebrow{color:var(--accent)}
+.hero.hero-v3{padding:0;gap:0;background:var(--panel);border:1px solid var(--border);border-radius:14px;overflow:hidden;margin-bottom:20px;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);align-items:center}
+.hero.hero-v3 .hero-main,.hero.hero-v3 .hero-side{padding:22px 26px;min-width:0;gap:0}
+.hero.hero-v3 .hero-main .eyebrow,.hero.hero-v3 .hero-side>.eyebrow{margin:0 0 9px;color:var(--muted)}
+.hero.hero-v3 .hero-time{font:600 27px/1 system-ui;margin:0 0 8px;gap:12px;flex-wrap:wrap}
+.hero.hero-v3 .hero-time span{font:550 12px system-ui;letter-spacing:0}
+.hero.hero-v3 .hero-title{font:600 21px/1.3 system-ui;letter-spacing:-.025em;overflow-wrap:anywhere;text-transform:none}
+.hero.hero-v3 .hero-meta{font-size:13px}
+.hero.hero-v3 .focus-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;background:var(--panel-2);padding:15px 18px;border:0;border-left:3px solid var(--sea);border-radius:6px;box-shadow:none}
+.hero.hero-v3 .focus-card:hover{background:var(--accent-soft)}
+.focus-kicker{font:600 11px system-ui;letter-spacing:.05em}
+.focus-label{font:600 16px/1.4 system-ui}
+.focus-go{grid-column:2;grid-row:1/3;align-self:center;margin:0;font:600 13px system-ui;color:var(--accent)}
+.hero.hero-v3 .hero-foot{margin:0;border-bottom:0}
+.hero.hero-v3 .hero-stat:nth-child(n){justify-content:center;align-items:center;gap:9px;padding:13px 6px}
+.hero.hero-v3 .hero-stat strong{font:600 19px system-ui}
+.hero.hero-v3 .hero-stat span{font:500 13px system-ui;letter-spacing:0;text-transform:none;color:var(--muted)}
+.hero.hero-v3 .hero-stat:hover{background:var(--panel-2)}
+.cols{gap:20px;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}
+.col{gap:20px}
+.agenda-row:target{background:var(--accent-soft);outline:2px solid var(--accent);border-radius:7px}
+.setup-list{display:flex;flex-wrap:wrap;gap:10px}
+.setup-list a{padding:9px 12px;background:var(--panel-2);border-radius:7px;text-decoration:none;font-weight:550}
+.setup-list a:hover{background:var(--accent-soft)}
+.report-period{margin:0 0 8px;font-size:13px;color:var(--muted)}
+#close-search{position:absolute;right:8px;top:7px;width:34px;padding:0;font-size:20px}
+#palette-q{padding-right:52px}
+#palette-results li[data-href]{cursor:pointer;overflow-wrap:anywhere}
+#palette-results li[data-href]:hover{background:var(--hover)}
+#capture{margin:0 0 18px}
+.queue-item,.inbox-queue .queue-item{background:var(--panel);box-shadow:none;border-radius:8px}
+a.queue-item:hover{background:var(--panel-2)}
+.queue-item .queue-cta,.focus-kicker,.badge,.task-meta,.mini-stat span{font:550 12px/1.4 system-ui;letter-spacing:0}
+.queue-item .queue-cta{color:var(--accent)}
+.queue-title,.agenda-title,.task-title,.agent-title{font:550 15px/1.45 system-ui}
+.queue-item .queue-main{min-width:0}
+.agenda-row.is-next .agenda-dot{background:var(--sea)}
+.hero.hero-v3 .hero-main .hero-title{color:var(--text)}
+/* Local clock and categorical charts */
+.dayline{grid-column:1/-1;min-width:0;padding:0 24px 16px;color:var(--muted)}
+.dayline svg{display:block;width:100%;color:var(--line)}
+.hours{justify-content:space-between;font:12px var(--mono);margin-bottom:5px}
+.dayline rect{fill:var(--sea)}
+.dayline a:hover rect,.dayline a:focus rect{fill:var(--now);stroke:var(--text);stroke-width:3}
+.legend{flex-wrap:wrap;gap:6px 18px;font:13px/1.45 system-ui;color:var(--muted);margin-top:8px}
+.legend span{gap:7px}
+.legend b{color:var(--text);font-weight:600}
+.key{width:9px;height:9px;border-radius:3px;background:currentColor;flex:none}
+.key.live{color:var(--now);width:3px}
+.breakdown{margin:0 0 20px;font:600 14px system-ui;color:var(--text)}
+.strip{background:var(--panel);border:1px solid var(--border);padding:18px 22px;border-radius:12px;display:flex;flex-direction:column-reverse;gap:14px}
+.strip svg{height:9px;width:100%;border-radius:5px;fill:currentColor}
+.ring{display:flex;align-items:center;gap:20px}
+.ring svg{width:86px;flex:none}
+.ring circle{stroke:currentColor;stroke-width:11;fill:none}
+.ring text{font:600 25px system-ui;fill:var(--text)}
+.col-side .ring .legend{display:grid}
+.sea{color:var(--sea)}.gold{color:var(--gold)}.coral{color:var(--coral)}.stone{color:var(--stone)}.blue{color:var(--blue)}
+@media(max-width:1100px){.cols{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:900px){[id]{scroll-margin-top:125px}}
+@media(max-width:700px){
+ .day-tools{gap:7px;margin-bottom:16px;padding-bottom:14px}
+ .day-tools button,.day-tools>a{font-size:13px;padding:8px 11px}
+ .day-tools kbd{display:none}
+ .hero.hero-v3{grid-template-columns:minmax(0,1fr)}
+ .hero.hero-v3 .hero-main,.hero.hero-v3 .hero-side{padding:18px}
+ .hero.hero-v3 .hero-side{padding-top:0}
+ .dayline{padding:0 16px 15px}
+ .hero.hero-v3 .hero-foot{grid-template-columns:repeat(2,minmax(0,1fr));border-top:0}
+ .hero.hero-v3 .hero-stat:nth-child(n){border-top:1px solid var(--border);padding:10px 4px}
+ .hero.hero-v3 .hero-stat:nth-child(odd){border-left:0}
+ .panel{padding:18px}
+ .ring{gap:12px}
+ .ring svg{width:70px}
+}
 @media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
 """
 
@@ -1485,6 +1614,13 @@ _THEME_JS = """
     }
   }
   function apply(mode, persist) {
+    // Switch foregrounds and surfaces in the same frame.
+    if (document.body) {
+      root.classList.add("theme-changing");
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () { root.classList.remove("theme-changing"); });
+      });
+    }
     sync(mode);
     if (persist) {
       try { localStorage.setItem(key, mode); } catch (err) {}
@@ -1725,12 +1861,17 @@ _TODAY_JS = """
     return i === query.length;
   }
   function render(query) {
+    input.removeAttribute('aria-activedescendant');
     list.innerHTML = '';
     var rows = data.palette.filter(function (item) {
       return matches(query, item.kind + ' ' + item.label);
     });
+    if (!rows.length) { list.textContent = 'No matches'; }
     rows.slice(0, 8).forEach(function (item, index) {
       var li = document.createElement('li');
+      li.id = 'choice-' + index;
+      li.setAttribute('role', 'option');
+      if (!index) { input.setAttribute('aria-activedescendant', li.id); }
       li.textContent = item.kind + ' · ' + item.label;
       li.setAttribute('aria-selected', index === 0 ? 'true' : 'false');
       li.dataset.href = item.href;
@@ -1744,13 +1885,49 @@ _TODAY_JS = """
     render('');
     input.focus();
   }
+  var trigger = document.getElementById('find-day');
+  trigger.addEventListener('click', open);
+  var capture = document.getElementById('capture');
+  var entry = document.getElementById('new-entry');
+  entry.setAttribute('aria-controls', 'capture');
+  entry.setAttribute('aria-expanded', 'false');
+  document.querySelectorAll('a[href="/ui/tasks#new-task"]').forEach(function (link) {
+    link.addEventListener('click', function (event) {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) { return; }
+      event.preventDefault();
+      capture.hidden = link === entry && !capture.hidden;
+      entry.setAttribute('aria-expanded', String(!capture.hidden));
+      if (!capture.hidden) { document.getElementById('task-title').focus(); }
+    });
+  });
+  document.getElementById('close-search').addEventListener('click', function () {
+    dialog.close();
+  });
+  if (!/Mac/.test(navigator.platform)) { trigger.querySelector('kbd').textContent = 'Ctrl K'; }
+  dialog.addEventListener('click', function (event) {
+    if (event.target === dialog) { dialog.close(); }
+  });
+  list.addEventListener('click', function (event) {
+    var row = event.target.closest('li[data-href]');
+    if (row) { window.location.href = row.dataset.href; }
+  });
   document.addEventListener('keydown', function (event) {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault();
       open();
       return;
     }
-    if (!dialog.open) { return; }
+    if (!dialog.open || event.target !== input || event.isComposing) { return; }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      var rows = Array.from(list.querySelectorAll('li[data-href]'));
+      if (!rows.length) { return; }
+      var current = rows.findIndex(function (row) { return row.getAttribute('aria-selected') === 'true'; });
+      var next = (current + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+      rows.forEach(function (row, i) { row.setAttribute('aria-selected', String(i === next)); });
+      input.setAttribute('aria-activedescendant', rows[next].id);
+      rows[next].scrollIntoView({block: 'nearest'});
+    }
     if (event.key === 'Escape') { dialog.close(); }
     if (event.key === 'Enter') {
       var selected = list.querySelector('li[aria-selected="true"]');
@@ -1830,6 +2007,22 @@ def _controls_banner(conn) -> str:
     )
 
 
+def _outcomes(runs: Sequence[Dict[str, Any]]) -> str:
+    groups = {"ok": 0, "warn": 0, "bad": 0, "": 0}
+    for run in runs:
+        groups[_state_class(str(run.get("state")))] += 1
+    return ui_charts.breakdown(
+        "Recent runs",
+        [(label, groups[key], tone) for key, label, tone in (
+            ("ok", "Completed / undone", "sea"),
+            ("warn", "In progress / pending", "gold"),
+            ("bad", "Stopped / failed", "coral"),
+            ("", "Other", "stone"),
+        ) if groups[key]],
+        ring=True,
+    )
+
+
 def today_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
@@ -1856,12 +2049,10 @@ def today_page(
         waiting_parts.append(_count(inbox_counts["conflict"], "conflict"))
     if inbox_counts.get("commitment"):
         waiting_parts.append(_count(inbox_counts["commitment"], "commitment"))
-    if inbox_counts.get("task"):
-        waiting_parts.append(
-            "{} overdue task{}".format(
-                inbox_counts["task"], "" if inbox_counts["task"] == 1 else "s"
-            )
-        )
+    for badge, label in (("overdue", "overdue"), ("today", "due today")):
+        count = sum(item["kind"] == "task" and item["badge"] == badge for item in inbox_items)
+        if count:
+            waiting_parts.append(f'{_count(count, "task")} {label}')
     waiting = _sentence(waiting_parts)
     waiting_total = len(inbox_items)
     summary = (
@@ -1869,7 +2060,7 @@ def today_page(
         if waiting
         else "Nothing is waiting on you."
     )
-    if task_counts["open"]:
+    if task_counts["open"] and not waiting:
         summary += " {} open task{}.".format(
             task_counts["open"], "" if task_counts["open"] == 1 else "s"
         )
@@ -1899,11 +2090,12 @@ def today_page(
         hero_meta = '<p class="hero-meta">{}</p>'.format(esc(next_event["meta"]))
         hero_class = "hero"
     else:
-        hero_time = '<p class="hero-time">Clear<span>no events left today</span></p>'
-        hero_title = '<h2 class="hero-title">Nothing else on the calendar.</h2>'
+        hero_time = ""
+        hero_title = '<h2 class="hero-title">No upcoming events</h2>'
         hero_meta = (
-            '<p class="hero-meta">Protect the open block for focused work, '
-            "or clear one review item.</p>"
+            '<p class="hero-meta">Your schedule is clear for the rest of today.</p>'
+            if agenda else
+            '<p class="hero-meta"><a href="/ui/connections">Manage calendar sources →</a></p>'
         )
         hero_class = "hero hero-clear"
 
@@ -1911,8 +2103,8 @@ def today_page(
         '<section class="{cls} hero-v3" aria-labelledby="next-up">'
         '<div class="hero-main"><p class="eyebrow" id="next-up">Next up</p>'
         "{when}{title}{meta}</div>"
-        '<div class="hero-side"><p class="eyebrow">Do this next</p>{focus}</div>'
-        '<div class="hero-foot">'
+        '<div class="hero-side"><p class="eyebrow">Next action</p>{focus}</div>'
+        '{line}<div class="hero-foot">'
         '<a class="hero-stat" href="#schedule"><strong>{events}</strong>'
         "<span>{events_label}</span></a>"
         '<a class="hero-stat" href="#queue"><strong>{needs}</strong>'
@@ -1928,6 +2120,7 @@ def today_page(
         title=hero_title,
         meta=hero_meta,
         focus=focus_card,
+        line=ui_charts.dayline(agenda, datetime.now().astimezone()),
         events=len(agenda),
         events_label="event" if len(agenda) == 1 else "events",
         needs=waiting_total,
@@ -1939,19 +2132,20 @@ def today_page(
     )
 
     agenda_rows = []
-    for row in agenda:
+    for index, row in enumerate(agenda):
         is_next = bool(
             next_event
             and row["when"] == next_event["when"]
             and row["title"] == next_event["title"]
         )
         agenda_rows.append(
-            '<li class="agenda-row{next}">'
+            '<li id="event-{index}" tabindex="-1" class="agenda-row{next}">'
             '<span class="agenda-time">{when}</span>'
             '<span class="agenda-rail" aria-hidden="true">'
             '<span class="agenda-dot"></span></span>'
             '<span class="agenda-body"><span class="agenda-title">{title}</span>'
             '<span class="agenda-meta">{meta}</span></span></li>'.format(
+                index=index,
                 next=" is-next" if is_next else "",
                 when=esc(row["when"]),
                 title=esc(row["title"]),
@@ -1960,7 +2154,7 @@ def today_page(
         )
 
     task_rows = []
-    for task in tasks[:6]:
+    for task in tasks:
         task_rows.append(_task_row(task, csrf, "/ui"))
 
     queue_rows = []
@@ -2050,34 +2244,28 @@ def today_page(
         and not inbox_items
         and not recent_facts
         and not recent_runs
+        and not connected
     ):
         onboarding = (
             '<section class="panel setup" aria-labelledby="setup">'
             '<div class="panel-head"><h2 id="setup">Start here</h2>'
-            '<span class="muted">three small steps</span></div>'
-            '<ol class="setup-list">'
-            "<li><span class=\"setup-step\">1</span><div><strong>Connect a calendar</strong>"
-            "<p>Authorize a provider, then run <code>dt connector sync</code> so "
-            "events and tasks appear here.</p></div></li>"
-            "<li><span class=\"setup-step\">2</span><div><strong>Teach it one fact</strong>"
-            "<p>Add a person, project, or preference with <code>dt fact add</code>. "
-            "Memory shows its source and confidence.</p></div></li>"
-            "<li><span class=\"setup-step\">3</span><div><strong>Propose an action</strong>"
-            "<p>Run <code>dt act</code> or <code>dt plan</code>. Anything external "
-            "stops at the approval gate.</p></div></li>"
+            '</div><ol class="setup-list">'
+            '<li><a href="/ui/tasks#new-task">' + _icon("tasks") + 'Add a task</a></li>'
+            '<li><a href="/ui/connections">' + _icon("connections") + 'Connect a source</a></li>'
+            '<li><a href="/ui/trust">' + _icon("trust") + 'Review permissions</a></li>'
             "</ol></section>"
         )
 
     parts = [
-        '<header class="page-head today-head"><div>'
-        '<p class="eyebrow">{eyebrow}</p>'
+        '<div class="day-tools"><span>{today}</span>'
+        '<button type="button" id="find-day" aria-haspopup="dialog">Search <kbd>⌘ K</kbd></button>'
+        '<a id="new-entry" href="/ui/tasks#new-task">＋ New task</a></div>'.format(
+            today=esc(i18n.translate("common.today", locale)),
+        ),
+        '<header class="page-head today-head">'
+        '<div class="day-copy"><p class="eyebrow">{eyebrow}</p>'
         "<h1>{greeting}</h1>"
         '<p class="muted">{summary}</p>'
-        '<p class="health-line">health: <span class="health">{health}</span></p>'
-        "</div><div class=\"head-meta\">"
-        '<span class="badge ok">{brief}</span>'
-        '<a class="head-link" href="/ui/inbox">{inbox} <span aria-hidden="true">→</span></a>'
-        '<a class="head-link" href="/ui/runs">{activity} <span aria-hidden="true">→</span></a>'
         "</div></header>".format(
             eyebrow=esc(i18n.translate(
                 "today.eyebrow", locale,
@@ -2086,19 +2274,17 @@ def today_page(
             )),
             greeting=esc(_greeting(locale=locale)),
             summary=esc(summary),
-            health=esc(view["health"]),
-            brief=esc(i18n.translate("today.brief_badge", locale)),
-            inbox=esc(i18n.translate("common.inbox", locale)),
-            activity=esc(i18n.translate("common.activity", locale)),
         ),
         _controls_banner(conn),
-        _embed_banner(embed_token),
+        _embed_banner(embed_token) if embed_token is not None else "",
+        '<div id="capture" hidden>' + _task_form(csrf, "/ui") + "</div>",
         hero,
         '<div class="cols"><div class="col col-main">',
+        onboarding,
         '<section class="panel" data-brief aria-labelledby="schedule">'
         '<div class="panel-head"><h2 id="schedule">'
         + _icon("calendar")
-        + esc(i18n.translate("common.today", locale))
+        + esc(i18n.translate("today.brief_badge", locale))
         + "</h2>"
         '<span class="muted">{}</span></div>'
         '<ul class="agenda">{}</ul>'
@@ -2113,27 +2299,17 @@ def today_page(
                 '<div class="task-block"><div class="panel-head">'
                 '<h2 id="tasks">'
                 + _icon("tasks")
-                + "Open tasks</h2>"
+                + '<a href="/ui/tasks">Open tasks</a></h2>'
                 '<span class="muted">{}</span></div>'
                 '<ul class="task-list">{}</ul></div>'.format(
                     _count(len(tasks), "task"), "".join(task_rows)
                 )
                 if tasks
-                else '<p class="muted" id="tasks">No open tasks.</p>'
+                else '<a class="panel-link" id="tasks" href="/ui/tasks">See all tasks →</a>'
             ),
         ),
-        onboarding,
-        '<section class="panel" aria-labelledby="queue">'
-        '<div class="panel-head"><h2 id="queue">Needs you</h2>'
-        '<a class="panel-link" href="/ui/inbox">Inbox · {}</a></div>'
-        '<ul class="queue">{}</ul></section>'.format(
-            len(inbox_items),
-            "".join(queue_rows)
-            or '<li class="empty">Nothing waiting. The agent will pause anything '
-            "that needs you.</li>",
-        ),
         '<section class="panel" aria-labelledby="memory">'
-        '<div class="panel-head"><h2 id="memory">Memory</h2>'
+        '<div class="panel-head"><h2 id="memory">' + _icon("memory") + 'Memory</h2>'
         '<a class="panel-link" href="/ui/facts">All facts</a></div>'
         '<ul class="memory-list">{}</ul></section>'.format(
             "".join(memory_rows)
@@ -2141,10 +2317,22 @@ def today_page(
             "teaches one fact the agent can cite.</li>"
         ),
         '</div><div class="col col-side">',
+        '<section class="panel" aria-labelledby="queue">'
+        '<div class="panel-head"><h2 id="queue">' + _icon("inbox") + 'Needs you</h2>'
+        '<a class="panel-link" href="/ui/inbox">{} · {}</a></div>'
+        '<ul class="queue">{}</ul></section>'.format(
+            esc(i18n.translate("common.inbox", locale)),
+            len(inbox_items),
+            "".join(queue_rows)
+            or '<li class="empty">Nothing waiting. The agent will pause anything '
+            "that needs you.</li>",
+        ),
         '<section class="panel" aria-labelledby="agent">'
-        '<div class="panel-head"><h2 id="agent">Agent activity</h2>'
-        '<a class="panel-link" href="/ui/runs">All runs</a></div>'
-        '<ul class="agent-list">{}</ul></section>'.format(
+        '<div class="panel-head"><h2 id="agent">' + _icon("runs") + 'Agent activity</h2>'
+        '<a class="panel-link" href="/ui/runs">{} →</a></div>'
+        '{}<ul class="agent-list">{}</ul></section>'.format(
+            esc(i18n.translate("common.activity", locale)),
+            _outcomes(recent_runs),
             "".join(agent_rows)
             or '<li class="empty">No runs yet. Activity appears here with the '
             "intent and outcome.</li>"
@@ -2152,7 +2340,7 @@ def today_page(
         '<section class="panel" aria-labelledby="proactivity">'
         '<div class="panel-head"><h2 id="proactivity">Proactivity</h2>'
         '<a class="panel-link" href="/ui/proactivity">Report</a></div>'
-        '<div class="mini-stats">'
+        '<p class="report-period">This week</p><div class="mini-stats">'
         '<div class="mini-stat"><strong>{}</strong><span>interrupts</span></div>'
         '<div class="mini-stat"><strong>{}</strong><span>deferred</span></div>'
         '<div class="mini-stat"><strong>{}</strong><span>false positives</span></div>'
@@ -2186,11 +2374,15 @@ def today_page(
             '<a href="/ui/connections">Connect a calendar or inbox</a>.</li>',
         ),
         "</div></div>",
-        '<p class="muted">Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>K</kbd> '
-        "to open the command palette.</p>",
+        '<p class="health-line">health: <span class="health">{}</span></p>'.format(
+            esc(view["health"])
+        ),
+        _embed_banner(None) if embed_token is None else "",
         '<dialog id="palette" aria-label="Command palette">'
+        '<button id="close-search" type="button" aria-label="Close search">×</button>'
         '<input id="palette-q" type="search" placeholder="Search runs, facts, connectors" '
-        'autocomplete="off"><ul id="palette-results"></ul></dialog>',
+        'aria-label="Search" role="combobox" aria-expanded="true" aria-controls="palette-results" '
+        'autocomplete="off"><ul id="palette-results" role="listbox"></ul></dialog>',
     ]
     if embed_token is not None:
         # #105: the page can only open an authenticated stream when it holds a
@@ -2684,18 +2876,32 @@ def _task_bucket(task: Dict[str, Any], today: date) -> str:
     text = str(task.get("due") or "").strip()
     if not text:
         return "someday"
-    parsed = _parse_moment(text)
-    day = parsed.date() if parsed is not None else None
-    if day is None:
-        try:
-            day = date.fromisoformat(text[:10])
-        except ValueError:
-            return "someday"
+    try:
+        day = date.fromisoformat(text[:10])
+    except ValueError:
+        return "someday"
     if day < today:
         return "overdue"
     if day == today:
         return "today"
     return "upcoming"
+
+
+def _task_form(csrf: str, next_url: str) -> str:
+    return (
+        '<section class="panel task-create-panel" aria-labelledby="new-task">'
+        '<div class="panel-head"><h2 id="new-task">New task</h2>'
+        '<span class="muted">stored locally</span></div>'
+        '<form class="task-create" method="post" action="/ui/tasks">'
+        "{csrf}{next_field}"
+        '<label class="field"><span>Task</span>'
+        '<input id="task-title" type="text" name="title" required maxlength="500" '
+        'placeholder="What needs doing?" autocomplete="off"></label>'
+        '<label class="field field-due"><span>Due</span>'
+        '<input type="date" name="due"></label>'
+        '<button class="primary" type="submit">Add task</button>'
+        "</form></section>"
+    ).format(csrf=_csrf_field(csrf), next_field=_next_field(next_url))
 
 
 def tasks_page(
@@ -2714,21 +2920,6 @@ def tasks_page(
     }
     for task in open_tasks:
         buckets[_task_bucket(task, today)].append(task)
-
-    create = (
-        '<section class="panel task-create-panel" aria-labelledby="new-task">'
-        '<div class="panel-head"><h2 id="new-task">New task</h2>'
-        '<span class="muted">stored locally</span></div>'
-        '<form class="task-create" method="post" action="/ui/tasks">'
-        "{csrf}{next_field}"
-        '<label class="field"><span>Task</span>'
-        '<input type="text" name="title" required maxlength="500" '
-        'placeholder="What needs doing?" autocomplete="off"></label>'
-        '<label class="field field-due"><span>Due</span>'
-        '<input type="date" name="due"></label>'
-        '<button class="primary" type="submit">Add task</button>'
-        "</form></section>"
-    ).format(csrf=_csrf_field(csrf), next_field=_next_field("/ui/tasks"))
 
     sections = []
     labels = (
@@ -2782,27 +2973,19 @@ def tasks_page(
     body = [
         '<header class="page-head"><div><p class="eyebrow">Follow-through</p>'
         "<h1>Tasks</h1>"
-        '<p class="muted">The promises you made to yourself, separate from what '
-        "the agent ran. Overdue first, then today, then the rest.</p></div>"
-        '<div class="head-meta"><a class="head-link" href="/ui/inbox">'
+        '<p class="muted">{} open · {} due today</p></div>'.format(counts["open"], counts["today"])
+        + '<div class="head-meta"><a class="head-link" href="/ui/inbox">'
         'Inbox <span aria-hidden="true">→</span></a></div></header>',
         _controls_banner(conn),
         _embed_banner(embed_token),
-        '<div class="stats stats-4">'
-        '<div class="stat"><span class="stat-label">Open</span>'
-        '<span class="stat-value">{open}</span></div>'
-        '<div class="stat"><span class="stat-label">Overdue</span>'
-        '<span class="stat-value">{overdue}</span></div>'
-        '<div class="stat"><span class="stat-label">Due today</span>'
-        '<span class="stat-value">{today}</span></div>'
-        '<div class="stat"><span class="stat-label">Completed</span>'
-        '<span class="stat-value">{done}</span></div></div>'.format(
-            open=counts["open"],
-            overdue=counts["overdue"],
-            today=counts["today"],
-            done=counts["done"],
+        ui_charts.breakdown(
+            "Task progress",
+            [("Completed", counts["done"], "sea"),
+             ("Due today", counts["today"], "gold"),
+             ("Overdue", counts["overdue"], "coral"),
+             ("Other open", counts["open"] - counts["today"] - counts["overdue"], "stone")],
         ),
-        create,
+        _task_form(csrf, "/ui/tasks"),
         empty,
         "".join(sections)
         or '<p class="muted">Nothing open. Add a task above.</p>',
@@ -2913,11 +3096,19 @@ def inbox_page(
     body = [
         '<header class="page-head"><div><p class="eyebrow">Decisions</p>'
         "<h1>Inbox</h1>"
-        '<p class="muted">Every approval, conflict, commitment and overdue task '
+        '<p class="muted">Every approval, conflict, commitment and task due by today '
         "in one queue. Each item keeps its own rules; tasks can be completed "
         "here, everything else opens its own page.</p></div></header>",
         _controls_banner(conn),
         _embed_banner(embed_token),
+        ui_charts.breakdown(
+            "Inbox",
+            [(label, counts.get(key, 0), tone) for key, label, tone in (
+                ("approval", "Approvals", "gold"), ("conflict", "Conflicts", "coral"),
+                ("commitment", "Commitments", "sea"), ("task", "Tasks", "stone"),
+                ("human_task", "Human tasks", "blue"),
+            ) if counts.get(key)],
+        ),
         '<p class="queue-summary" role="status" aria-live="polite">'
         "{}</p>".format(esc(view_line)),
         '<nav class="chips" aria-label="Filter inbox">{}</nav>'.format(
@@ -3071,7 +3262,7 @@ def facts_page(
             '<section class="panel memory-group" '
             'aria-labelledby="memory-{anchor}">'
             '<div class="panel-head"><h2 id="memory-{anchor}">'
-            "{subject_type} · {subject_id}</h2>"
+            "{icon}{subject_type} · {subject_id}</h2>"
             '<span class="muted">{count}</span></div>'
             '<ul class="memory-facts">{rows}</ul></section>'.format(
                 anchor=esc(
@@ -3079,6 +3270,7 @@ def facts_page(
                         (subject_type + "/" + subject_id).encode("utf-8")
                     ).hexdigest()[:12]
                 ),
+                icon=_icon("memory"),
                 subject_type=esc(subject_type),
                 subject_id=esc(subject_id),
                 count=_count(len(group), "fact"),
@@ -3799,19 +3991,10 @@ def connections_page(
         _controls_banner(conn),
         _embed_banner(embed_token),
         notice_html,
-        '<div class="stats stats-4">'
-        '<div class="stat"><span class="stat-label">Connected</span>'
-        '<span class="stat-value">{connected}</span></div>'
-        '<div class="stat"><span class="stat-label">Ready to add</span>'
-        '<span class="stat-value">{available}</span></div>'
-        '<div class="stat"><span class="stat-label">Errors</span>'
-        '<span class="stat-value">{broken}</span></div>'
-        '<div class="stat"><span class="stat-label">Registry</span>'
-        '<span class="stat-value">{total}</span></div></div>'.format(
-            connected=len(connected),
-            available=len(available),
-            broken=len(broken),
-            total=len(items),
+        ui_charts.breakdown(
+            _count(len(items), "connector"),
+            [("Connected", len(connected), "sea"), ("Ready to add", len(available), "stone"),
+             ("Errors", len(broken), "coral"), ("Demo", len(demo), "gold")],
         ),
         "".join(sections)
         or '<p class="empty">No connectors registered.</p>',
@@ -4609,6 +4792,7 @@ def approvals_page(
             "<time>{created}</time></p>"
             "<h3>{intent}</h3>"
             "{finding_note}"
+            '<h4 class="review-title">{icon}Proposed changes</h4>'
             '<pre class="diff" data-diff>{diff}</pre>'
             '<form method="post" action="/ui/approvals/{run_id}">'
             '<input type="hidden" name="csrf" value="{csrf}">'
@@ -4623,6 +4807,7 @@ def approvals_page(
                 rcls=esc(_risk_class(run.get("risk"))),
                 created=esc(_short_time(run.get("created_at", ""))),
                 intent=esc(run.get("intent", run.get("tool", "run"))),
+                icon=_icon("approvals"),
                 finding_note=finding_note,
                 diff=esc(diff),
                 csrf=esc(csrf),
@@ -4648,7 +4833,7 @@ def approvals_page(
         '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
         "<h1>Approvals</h1>"
         '<p class="muted">Move with <kbd>j</kbd>/<kbd>k</kbd>, approve with <kbd>a</kbd>, '
-        "reject with <kbd>r</kbd>. The forms below work without JavaScript.</p>"
+        "reject with <kbd>r</kbd>.</p>"
         "</div></header>",
         _embed_banner(embed_token),
         decision,
@@ -5027,6 +5212,7 @@ def runs_page(conn, page_nonce: str, state: str = "") -> str:
         "Open a run to inspect its steps, hashes, and ledger plus anchor "
         "verification.</p>"
         "</div></header>",
+        _outcomes(history),
         '<div class="chips" data-run-summary>{}</div>'.format(summary),
         '<p class="muted run-window" data-run-window>{}</p>'.format(window_note),
         '<form class="filters" method="get" action="/ui/runs">'

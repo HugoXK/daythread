@@ -76,6 +76,15 @@ class WorkspaceTest(unittest.TestCase):
 
 
 class TasksPageTest(WorkspaceTest):
+    def test_task_from_today_returns_to_the_agenda(self):
+        status, headers, _ = self.post(
+            "/ui/tasks",
+            {"csrf": self.csrf("/ui"), "title": "Book a room", "next": "/ui"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/ui")
+        self.assertIn("Book a room", self.get("/ui")[2])
+
     def test_create_complete_and_reopen_over_http(self):
         csrf = self.csrf("/ui/tasks")
         status, headers, _ = self.post(

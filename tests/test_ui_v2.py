@@ -178,6 +178,39 @@ class TodayHero(UiV2Test):
         self.assertIn("No connected sources yet.", body)
         self.assertNotIn("No sources yet.", body)
 
+    def test_agenda_uses_the_local_day_and_links_to_the_row(self):
+        now = datetime.now().astimezone()
+        for index, delta in enumerate((0, 1)):
+            start = (now + timedelta(days=delta)).replace(hour=0, minute=10)
+            self.conn.execute(
+                "INSERT INTO calendar_events(id, title, start, created_at) VALUES(?,?,?,?)",
+                (str(index), "Event " + str(index), start.isoformat(), now.isoformat()),
+            )
+        self.conn.commit()
+        page = ui.today_page(self.conn, "csrf", "nonce")
+        self.assertIn('href="#event-0"', page)
+        self.assertIn('id="event-0"', page)
+        self.assertIn("Event 0", page)
+        self.assertNotIn("Event 1", page)
+
+    def test_inline_capture_and_due_today_summary(self):
+        self._task()
+        self.conn.execute("UPDATE tasks SET due = ?", (datetime.now().date().isoformat(),))
+        self.conn.commit()
+        page = ui.today_page(self.conn, "csrf", "nonce")
+        self.assertIn("1 task due today", page)
+        self.assertNotIn("1 overdue task", page)
+        form = page.split('id="capture"', 1)[1].split("</form>", 1)[0]
+        self.assertIn('name="next" value="/ui"', form)
+        self.assertIn('name="csrf" value="csrf"', form)
+
+    def test_empty_day_has_a_direct_task_action(self):
+        _, _, body = self.get("/ui")
+        self.assertIn('data-action href="/ui/tasks#new-task"', body)
+        self.assertNotIn("Plan the week", body)
+        self.assertIn('id="find-day" aria-haspopup="dialog"', body)
+        self.assertIn('aria-controls="palette-results"', body)
+
     def test_agent_title_carries_the_full_intent(self):
         intent = "send the quarterly deck to every regional lead"
         run = self.pending(intent=intent)
@@ -221,8 +254,8 @@ class Palette(UiV2Test):
         self.assertNotIn("onclick=", body)
         # Both palettes ship in the same stylesheet; dark is a token swap.
         self.assertIn("html[data-theme=dark]", ui._CSS)
-        self.assertIn("--bg:#f4ede1", ui._CSS)
-        self.assertIn("--bg:#14100b", ui._CSS)
+        self.assertIn("--bg:#f6f7f3", ui._CSS)
+        self.assertIn("--bg:#101c1e", ui._CSS)
         self.assertIn("--on-accent:", ui._CSS)
 
     def test_page_embeds_palette_data_and_cmdk(self):
