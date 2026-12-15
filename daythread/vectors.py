@@ -6,8 +6,9 @@ vector: every trigram of the normalised text is hashed into one signed bucket
 with ``blake2b``, the vector is L2-normalised, and it is stored as a little
 endian float32 blob.  That is not a semantic model, but it is deterministic
 across processes and machines, which is what a cache and a resumable reindex
-need; V3 layers cosine retrieval on top, and the optional ``sqlite-vec`` path
-replaces the ANN search, not this encoding.
+need; V3 adds cosine retrieval on top (hybrid search reads the stored
+vectors through ``memory._semantic_candidates``), and the optional
+``sqlite-vec`` path replaces the ANN search, not this encoding.
 
 Nothing in this module opens a socket.  Embeddings are derived from facts that
 may be ``secret``, so the store keeps the fact's sensitivity partition and the

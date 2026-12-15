@@ -1,7 +1,7 @@
 """Local embeddings: determinism, a partition-aware cache, erasure, and the v34 store (#68 V1).
 
-Nothing here changes retrieval: V1 stores vectors that nothing reads yet, so a
-green suite on this file is the whole acceptance bar for the slice.
+Since V3 search reads these vectors as an optional semantic source, this file
+pins the encoder and store contract, not retrieval itself.
 """
 
 import math

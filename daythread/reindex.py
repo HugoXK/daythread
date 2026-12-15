@@ -22,8 +22,10 @@ selection and its turn is counted as ``skipped``; a fact that is soft-deleted
 is never embedded.  A model whose stored vectors have another dimension is
 refused before the first write: two widths cannot be compared by cosine.
 
-This slice deliberately changes no query result.  V3 is where cosine retrieval
-is layered on top; a reindex must not make search rank differently.
+V3 reads this store as search's optional semantic source, so a reindex can
+change a query result.  A reader ignores a stored vector whose content hash no
+longer matches the fact (an edit or reclassification since the embed), so stale
+vectors cannot be ranked; the next run refreshes them.
 """
 
 from __future__ import annotations

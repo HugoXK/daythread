@@ -49,8 +49,12 @@ SEARCH_RECENT_LIMIT = 20
 SUBJECT_CAP_DEFAULT = 2
 SUBJECT_CAP_BOUNDS = (1.0, 10.0)
 SEARCH_SUBJECT_CAP_SETTING = "memory.search_subject_cap"
-SEARCH_SOURCE_WEIGHTS = {"lexical": 1.0, "filter": 0.9, "recent": 0.3}
-SEARCH_SOURCES = ("lexical", "filter", "recent")
+SEARCH_SOURCE_WEIGHTS = {"lexical": 1.0, "filter": 0.9, "semantic": 0.8, "recent": 0.3}
+SEARCH_SOURCES = ("lexical", "filter", "semantic", "recent")
+# The fallback embedding is a hashed n-gram vector: unrelated text scores near
+# zero and a paraphrase scores several tenths, so this floor keeps noise out of
+# the candidate list while still admitting a match the lexical path missed.
+SEARCH_SEMANTIC_MIN_SCORE = 0.2
 SEARCH_WEIGHTS = {
     "rrf": 0.55,
     "confidence": 0.15,
@@ -1913,6 +1917,116 @@ def _at_or_before(entry: Dict[str, Any], after_key: Tuple) -> bool:
     return key[1:] <= after_key[1:]
 
 
+def _semantic_candidates(
+    conn: sqlite3.Connection,
+    terms: List[str],
+    where: str,
+    params: Sequence[Any],
+    limit: int,
+    facts: Dict[str, Dict[str, Any]],
+    skipped: set,
+) -> List[str]:
+    """Rank indexed facts by cosine to the query, when an index exists (#68 V3).
+
+    The index is optional: without an ``embedding_meta`` row the source is
+    simply absent, not degraded, because a store that has never been reindexed
+    is the normal state and search must keep answering lexically.  Vectors are
+    decoded defensively: a row whose blob does not match its dimension is
+    corrupt, so it is skipped and counted rather than failing the read.
+    Sensitivity, archive and filter restrictions are the same ``where`` clause
+    the other sources use, applied before any vector is read.  Candidate ids
+    are fetched as facts through that same clause again, so a fact that became
+    secret, archived or filtered between the two reads cannot be returned; a
+    vector whose stored content hash no longer describes the current fact is
+    stale (an edit or reclassification since it was embedded) and is skipped
+    too.  The store's populated model is read: a default-model meta row with no
+    rows must not hide a populated custom index, ties prefer the default and
+    then the alphabetically first model.
+    """
+    from . import vectors
+
+    if not terms:
+        return []
+    meta_rows = conn.execute(
+        "SELECT embedding_meta.model AS model, embedding_meta.dim AS dim,"
+        " (SELECT COUNT(*) FROM fact_embeddings"
+        "   WHERE fact_embeddings.model = embedding_meta.model) AS indexed"
+        " FROM embedding_meta ORDER BY model ASC"
+    ).fetchall()
+    if not meta_rows:
+        return []
+    chosen = max(
+        meta_rows,
+        key=lambda row: (int(row["indexed"]), row["model"] == vectors.DEFAULT_MODEL),
+    )
+    model = chosen["model"]
+    try:
+        query_dim = int(chosen["dim"])
+        query_vector = vectors.embed(" ".join(terms), model=model, dim=query_dim)
+    except (TypeError, ValueError):
+        return []
+    rows = conn.execute(
+        "SELECT fact_embeddings.fact_id AS fact_id, fact_embeddings.dim AS dim,"
+        " fact_embeddings.vector AS vector,"
+        " fact_embeddings.content_hash AS content_hash FROM fact_embeddings"
+        " JOIN facts ON facts.id = fact_embeddings.fact_id"
+        " WHERE fact_embeddings.model = ? AND " + where,
+        [model] + list(params),
+    ).fetchall()
+    hashes: Dict[str, str] = {}
+    dims: Dict[str, int] = {}
+    scored: List[Tuple[float, str]] = []
+    for item in rows:
+        fact_id = item["fact_id"]
+        try:
+            row_dim = int(item["dim"])
+            score = vectors.cosine(query_vector, item["vector"], dim=row_dim)
+        except (TypeError, ValueError):
+            skipped.add(fact_id)
+            continue
+        hashes[fact_id] = item["content_hash"]
+        dims[fact_id] = row_dim
+        if score >= SEARCH_SEMANTIC_MIN_SCORE:
+            scored.append((score, fact_id))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
+    ids = [fact_id for _, fact_id in scored[:limit]]
+    if not ids:
+        return []
+    # Keep the same restrictions on the row that is returned, not only on the
+    # id that was scored: one read for the ids, one for the facts they name.
+    fetched: Dict[str, Dict[str, Any]] = {}
+    _fetch_fact_rows(
+        conn,
+        "SELECT * FROM facts WHERE id IN ({}) AND ".format(
+            ", ".join("?" for _ in ids)
+        ) + where,
+        list(ids) + list(params),
+        fetched,
+        skipped,
+    )
+    ranked: List[str] = []
+    for fact_id in ids:
+        fact = fetched.get(fact_id)
+        if fact is None:
+            continue
+        try:
+            expected = vectors.content_hash(
+                vectors.fact_text(fact),
+                model=model,
+                dim=dims.get(fact_id, query_dim),
+                sensitivity=fact.get("sensitivity") or "normal",
+            )
+        except (TypeError, ValueError):
+            skipped.add(fact_id)
+            continue
+        if expected != hashes.get(fact_id):
+            skipped.add(fact_id)
+            continue
+        facts[fact_id] = fact
+        ranked.append(fact_id)
+    return ranked
+
+
 def _fetch_fact_rows(
     conn: sqlite3.Connection,
     sql: str,
@@ -2006,6 +2120,12 @@ def _gather_candidates(
                 degraded = True
                 reason = "fts_no_match"
             # No FTS hit and no substring anywhere is a normal empty result.
+
+    semantic_ids = _semantic_candidates(
+        conn, terms, where, params, limit, facts, skipped
+    )
+    if semantic_ids:
+        lists["semantic"] = semantic_ids
 
     filtered = any(parsed["filters"].get(field) for field in ("subject", "predicate", "tag"))
     if filtered:
@@ -2155,7 +2275,7 @@ def hybrid_search(
     explain: bool = False,
     after: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
-    """Rank facts from lexical, structured and recency sources, and explain every row."""
+    """Rank facts from lexical, structured, semantic and recency sources, and explain every row."""
     started = perf_counter()
     owned_transaction = not conn.in_transaction
     parsed = parse_search_query(query)
