@@ -479,13 +479,7 @@ class GuardTest(unittest.TestCase):
         operands = group_operands(live)
         self.assertEqual(set(operands), {GROUP_KEY, RUN_ID_KEY})
         base_end = len(GROUP_PREFIX) + live[len(GROUP_PREFIX) :].index("}}") + 2
-        mutated = (
-            GROUP_PREFIX
-            + "${{ "
-            + " || ".join(reversed(operands))
-            + " }}"
-            + live[base_end:]
-        )
+        mutated = GROUP_PREFIX + "${{ " + " || ".join(reversed(operands)) + " }}" + live[base_end:]
         self.assertNotEqual(mutated, live)
         self.assertIn(GROUP_KEY, mutated)
         self.assertIn(RUN_ID_KEY, mutated)
@@ -529,9 +523,7 @@ class GuardTest(unittest.TestCase):
     def test_guard_detects_ci_ok_blind_to_a_failed_need(self):
         """#533: `always()` alone is not enough; failure/cancelled must fail."""
         workflow = copy.deepcopy(load_workflow())
-        workflow["jobs"]["ci-ok"]["steps"] = [
-            {"run": 'echo "all ci checks passed"'}
-        ]
+        workflow["jobs"]["ci-ok"]["steps"] = [{"run": 'echo "all ci checks passed"'}]
         with self.assertRaises(AssertionError) as caught:
             assert_repair_scope(workflow)
         self.assertIn("failure", str(caught.exception))
