@@ -202,6 +202,101 @@ overridable with `connectors.default_rpm`, `connectors.default_daily` and
 `connectors.default_burst` settings. Corrupt counter rows are reset to zero with
 a warning rather than trusted.
 
+## Adapter protocol
+
+`daythread/connector_adapter.py` is the host-facing protocol a first-party or
+third-party connector implements. It is synchronous and in-process (standard
+library only, no async runtime). An adapter owns the provider request shape and
+the mapping of provider answers; the host owns transport, egress policy, quota,
+credentials and audit. Adapter code never opens a socket, never imports
+`urllib` and never reads a token by itself.
+
+The base class `ConnectorAdapter` exposes five entry points:
+
+| Entry point | Contract |
+|---|---|
+| `manifest()` | Returns the connector's schema-v1 manifest dictionary. Its canonical digest must equal `connector_schema.validate(connectors.manifest(id))` and the adapter must not rewrite the manifest shape. |
+| `sync(ctx, cursor)` | Runs one full sync pass and returns a `SyncResult` (a `list` of connector items carrying `complete`, `capped`, `pages`, `cap_reason`, `cap_limit`, `cursor` and `next_cursor`). `cursor` is the opaque `dict` the host persisted from the previous pass; the result's `cursor` is the final cursor the host saves next. Provider pagination is internal to the adapter: a provider continuation cursor is followed until the provider reports the end, and `next_cursor` is `None` once no page remains. A malformed provider cursor is a mapped `provider_error`, never a silent truncation. |
+| `action(ctx, name, args)` | Runs one action declared by the manifest. An undeclared action (or an action with no handler) raises `validation_error` before any provider call; invalid arguments are refused with `validation_error`. |
+| `verify_webhook(ctx, headers, body)` | Verifies a signed delivery with the injected clock and `ctx.webhook_secret`. A valid delivery returns the documented event `{connector, event, delivery_id, verified: true, payload}`; a tampered body or signature raises `InvalidWebhookSignature` (catalogue code `invalid_signature`) and emits no event. |
+| `health(ctx)` | Returns a structured status instead of raising: `{ok, connector, status, checked_at, error?}` where a provider failure is `{ok: false, status: "unhealthy", error: {code, retryable, message}}` (no traceback, no secret). |
+
+`action_names()` is the adapter's honest list of implemented actions; the
+conformance harness compares it two-way against `manifest().actions` so drift in
+either direction fails closed.
+
+The host injects `ConnectorContext`:
+
+- `connector_id` — the registry id of the connector;
+- `http` — the host-owned HTTP client callable. It has the same keyword
+  arguments as `connectors._http_json` (`method`, `body`, `extra_headers`,
+  `want_headers`) and closes over the credential, retries, quota accounting and
+  provider-error mapping, so the adapter never handles a raw token or opener;
+- `clock` — callable returning the current time (injectable like
+  `ConnectorGovernor(conn, clock=...)`), so adapter work is deterministic in
+  tests and in the harness;
+- `conn`, `home`, `webhook_secret` — optional host storage (in-memory in the
+  harness), home path and webhook secret for the entry points that need them.
+
+The built-in `github.notifications` is routed through the protocol end to end:
+its manifest, sync items, action result (`list_notifications`) and pass flags
+are byte-identical to the pre-protocol behaviour, and `connectors.sync` /
+`connectors.call_action` dispatch through the registered adapter (so swapping in
+a stub adapter is enough to observe the call). The other 16 built-ins keep their
+current dispatch until slice D. Adapter lookup happens at dispatch time and an
+adapter that cannot be loaded is refused before any provider request.
+
+## Conformance harness and `dt connector test`
+
+`daythread/connector_conformance.py` is the offline harness behind
+`dt connector test <id> [--json]`. It validates the registered manifest through
+`connector_schema.validate`, compares its digest to the registry manifest, and
+runs the adapter against an internal HTTP stub, a fixed clock and an in-memory
+SQLite database initialised with the real schema. It opens no socket, creates
+no home and writes nothing under the user's home; `--json` prints one
+machine-readable report (`{ok, id, schema, digest, cases:[{name, ok, reason?,
+...}]}`).
+
+```bash
+dt connector test github.notifications
+dt connector test github.notifications --json
+dt --json connector test github.notifications
+```
+
+Exit `0` only when every case passes; otherwise exit `1` and name each failed
+case with its reason (a case that cannot run is a failure, never skipped). The
+current cases are:
+
+- `manifest` — schema validation, canonical digest and byte-equality of the
+  adapter manifest with the registry manifest;
+- `actions` — every manifest action is handled and the adapter declares no
+  action the manifest omits (the failing action is named);
+- `action_unknown` — an undeclared action is refused with `validation_error`
+  and the HTTP stub records zero calls;
+- `input_validation` — non-object arguments are refused with
+  `validation_error`;
+- `sync_pagination` — a two-page stub is walked, the second request carries the
+  provider `next_cursor` value, all items are returned, `pages` is 2 and the
+  final cursor is reported (`next_cursor` is `null`);
+- `cursor_malformed` — a provider Link cursor that cannot be parsed surfaces as
+  a mapped `provider_error` instead of truncating the feed;
+- `provider_error` — a 5xx stub surfaces `provider_error`, `retryable: true`,
+  and neither the stub credential nor a traceback in the error detail;
+- `quota` — with the connector quota seeded to `rpm=1`, the second governed
+  sync is refused with `egress_denied` before the HTTP stub is called (exactly
+  one stub call recorded);
+- `health` — a failing stub returns the structured unhealthy status above and
+  does not raise;
+- `webhook_valid` and `webhook_tampered` — a valid stub signature returns the
+  documented event; a tampered body and a tampered signature are both refused
+  with `invalid_signature` and emit no event.
+
+`dt connector test` stays before the home/database/network boundary, like
+`dt connector validate`: it requires no connected connector row and no home.
+Future third-party adapters will supply their own provider fixtures when the
+cassette harness (slice C) lands; until then an id with no adapter or no
+conformance fixture fails closed with `adapter_load`.
+
 ## Tests
 
 `tests/test_connector_schema.py` covers the valid document and its digest, every
@@ -219,6 +314,14 @@ over-admit, a denial that leaves no half-spent slot, the two-day trim (direct an
 through `dt maintenance prune`), the HTTP-date `Retry-After` form, input
 validation, the seed-raises refusal, and both CLI commands.
 
-Out of scope for this slice: the adapter protocol, conformance and cassette
-harnesses, the example third-party connector's code, `connector_versions`, and
-any change to `connectors.py` behaviour. Those stay in `#83`.
+`tests/test_connector_adapter.py` covers the protocol and the harness: the CLI
+in both output modes and both `--json` positions, unknown ids, no socket and no
+home writes, every harness case's details, the manifest/action mutation
+failures, manifest digest drift, sync/action parity through the adapter, host
+dispatch through a swapped stub adapter, cursor persistence, quota refusal
+before the stub, webhook clock/refusal, and unchanged `dt connector validate`
+output.
+
+Out of scope for slice B: the cassette recording/replay harness, the example
+third-party connector's code, install-from-path and `connector_versions`, and
+the migration of the other 16 built-ins. Those stay in `#83` slices C and D.

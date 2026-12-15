@@ -27,6 +27,7 @@ from . import (
     budgets,
     completion,
     compliance,
+    connector_conformance,
     connector_governor,
     connector_schema,
     connectors,
@@ -1029,6 +1030,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
+    connector_test = connector_sub.add_parser(
+        "test", help="run the offline adapter conformance harness for a connector"
+    )
+    connector_test.add_argument("id", help="registered connector id")
+    connector_test.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
     connector_limits = connector_sub.add_parser(
         "limits", help="show the quota seeded for a connector's actions"
     )
@@ -1534,6 +1543,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         # migrate) the database and bind the network context first, none of
         # which a schema check may touch.
         return _connector_validate(args)
+    if args.cmd == "connector" and args.connector_cmd == "test":
+        # #83 slice B: the conformance harness is offline and read-only, so like
+        # validate it stays before the home/database/network boundary.
+        return _connector_test(args)
     if args.cmd == "completion":
         # #123: a completion only prints words derived from the parser. Like
         # `connector validate`, it must not create a home or open the database.
@@ -3565,6 +3578,44 @@ def _connector_validate(args: argparse.Namespace) -> int:
             )
         )
     return 0
+
+
+def _connector_test(args: argparse.Namespace) -> int:
+    """`dt connector test <id>`: offline adapter conformance, exit 0 only if all pass."""
+    report = connector_conformance.run(args.id)
+    failed = connector_conformance.failed_cases(report)
+    if args.as_json:
+        _print_json(report)
+        if failed:
+            print(
+                "error: {} conformance case(s) failed for {}".format(
+                    len(failed), args.id
+                ),
+                file=sys.stderr,
+            )
+        return 0 if report["ok"] else 1
+    for case in report["cases"]:
+        if case["ok"]:
+            print("ok    {}".format(case["name"]))
+        else:
+            print("FAIL  {}: {}".format(case["name"], case.get("reason", "failed")))
+    if report["ok"]:
+        print(
+            "{}: ok {} ({} cases, digest {})".format(
+                args.id,
+                connector_conformance.connector_schema.SCHEMA_VERSION,
+                len(report["cases"]),
+                report.get("digest"),
+            )
+        )
+        return 0
+    print(
+        "{}: failed {} of {} case(s)".format(
+            args.id, len(failed), len(report["cases"])
+        ),
+        file=sys.stderr,
+    )
+    return 1
 
 
 def _connector_token(args: argparse.Namespace, conn, home: Path) -> None:

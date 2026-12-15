@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import connector_governor, controls, net, obs, syncops
+from . import connector_adapter, connector_governor, controls, net, obs, syncops
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import EgressDenied, ProviderError, ValidationError
 
@@ -77,6 +77,48 @@ def _governed(
         yield
     finally:
         _GOVERNOR_LEASE.reset(token)
+
+
+def _adapter_context(
+    connector_id: str,
+    moment: datetime,
+    token: Optional[Dict[str, Any]],
+    opener: Optional[Callable[[urllib.request.Request], Any]],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+    home: Optional[Any] = None,
+) -> connector_adapter.ConnectorContext:
+    """Build the host-injected context for one adapter call (#83 slice B).
+
+    The adapter never sees a raw opener or token: ``ctx.http`` closes over
+    ``_http_json`` so transport, retries, quota accounting and error mapping
+    stay host-owned while the adapter owns the provider request shape.
+    """
+    def http(
+        url: str,
+        *,
+        method: str = "GET",
+        body: Optional[Dict[str, Any]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        want_headers: bool = False,
+    ) -> Any:
+        return _http_json(
+            url,
+            token,
+            opener,
+            method=method,
+            body=body,
+            extra_headers=extra_headers,
+            want_headers=want_headers,
+        )
+
+    return connector_adapter.ConnectorContext(
+        connector_id=connector_id,
+        http=http,
+        clock=lambda: moment,
+        conn=conn,
+        home=home,
+    )
 
 
 def _spend_governed_slot() -> Optional[Dict[str, Any]]:
@@ -1480,106 +1522,17 @@ def _sync_github_notifications(
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
     state: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Read the unread GitHub notification queue, following bounded Link pages.
+    """Read the unread GitHub notification queue through the adapter protocol.
 
-    This is the read half of the GitHub connector: it asks only for unread
-    notification threads and never calls a write endpoint or follows a
-    notification's ``subject.url``. GitHub answers with an array, not the
-    mapping ``_http_json`` may return, hence ``_json_list``.
-
-    The queue is a state mirror, so the listing is marked ``complete`` only
-    when the pass saw a short page or a provider-confirmed end: the caller
-    upserts every thread and, on a complete pass, deletes the rows GitHub no
-    longer lists. A full page with a next link is followed up to
-    ``GITHUB_MAX_PAGES``; hitting the cap leaves ``complete`` false so a busy
-    inbox's rows survive. A next link on a foreign host is refused and also
-    leaves the pass incomplete, because more threads exist that were not read.
+    The provider request walk and item mapping live in
+    :class:`connector_adapter.GitHubNotificationsAdapter`; this wrapper keeps
+    the pre-slice-B call signature so every existing test and caller still
+    exercises the exact same path.  See that adapter for the bounded Link
+    pagination rules and the ``complete``/``capped`` flags on the result.
     """
-    threads: List[Any] = []
-    pages = 0
-    next_url: Optional[str] = GITHUB_API + "/notifications?all=false&per_page={}".format(
-        GITHUB_PAGE_SIZE
-    )
-    complete = False
-    cap_reason: Optional[str] = None
-    cap_limit: Optional[int] = None
-    while next_url is not None:
-        payload, headers = _http_json(
-            next_url,
-            token,
-            opener,
-            extra_headers=GITHUB_HEADERS,
-            want_headers=True,
-        )
-        page = _json_list(payload)
-        threads.extend(page)
-        pages += 1
-        link = headers.get("link", "")
-        candidate = _github_next_url(link)
-        if len(page) < GITHUB_PAGE_SIZE:
-            complete = True
-            break
-        if candidate and pages < GITHUB_MAX_PAGES:
-            next_url = candidate
-            continue
-        # A full page that advertises a next page we may not follow (foreign
-        # host or page cap) means more threads remain. A full page whose Link
-        # header names only prev/first is the provider's last page. Missing
-        # header information proves nothing, so the pass stays incomplete.
-        complete = bool(headers) and not _github_advertises_next(link)
-        if not complete:
-            if candidate:
-                # The page constant, not ``connector.max_items``, is what keeps
-                # the tail unindexed: the next sync starts at page one again.
-                cap_reason, cap_limit = "pages", GITHUB_MAX_PAGES
-            elif _github_advertises_next(link):
-                # The provider named a next page this connector refuses to
-                # follow (a foreign host), so no ceiling of ours describes it.
-                cap_reason = "provider"
-        break
-    items: List[Dict[str, Any]] = []
-    for thread in threads:
-        if not isinstance(thread, dict) or thread.get("id") is None:
-            continue
-        # `all=false` should already exclude read threads; keep the contract
-        # explicit so a paging/state race cannot store one as unread.
-        if thread.get("unread") is False:
-            continue
-        subject = thread.get("subject") if isinstance(thread.get("subject"), dict) else {}
-        repository = (
-            thread.get("repository")
-            if isinstance(thread.get("repository"), dict)
-            else {}
-        )
-        repo = _github_repo_name(repository.get("full_name"))
-        reason = str(thread.get("reason") or "").strip()
-        subject_type = str(subject.get("type") or "").strip()
-        body = _github_web_url(subject.get("url")) or str(
-            repository.get("html_url") or ""
-        )
-        items.append(
-            {
-                "kind": "message",
-                "external_id": "notification:{}".format(thread.get("id")),
-                "payload": {
-                    "sender": repo or "GitHub",
-                    "subject": str(subject.get("title") or "").strip()
-                    or "GitHub notification",
-                    "snippet": " · ".join(
-                        part for part in (reason, subject_type) if part
-                    )
-                    or "notification",
-                    "body": body,
-                    "ts": thread.get("updated_at") or now.isoformat(),
-                    "unread": True,
-                    "subject_type": subject_type,
-                },
-            }
-        )
-    return _GitHubListing(
-        items, complete=complete, capped=not complete, pages=pages,
-        cap_reason=cap_reason, cap_limit=cap_limit,
-    )
+    adapter = connector_adapter.get_adapter("github.notifications")
+    ctx = _adapter_context("github.notifications", now, token, opener)
+    return adapter.sync(ctx, dict(state or {}))
 
 
 def _action_github_list_notifications(conn, home, token, args, opener=None):
@@ -1589,8 +1542,16 @@ def _action_github_list_notifications(conn, home, token, args, opener=None):
     so the call failed while the manifest promised it. A read action answers
     from the connector's own mirror: the sync is what talks to GitHub.
     """
-    items = list_items(conn, "github.notifications", kind="message")
-    return {"items": items, "count": len(items)}
+    adapter = connector_adapter.get_adapter("github.notifications")
+    ctx = _adapter_context(
+        "github.notifications",
+        datetime.now(timezone.utc),
+        token,
+        opener,
+        conn=conn,
+        home=home,
+    )
+    return adapter.action(ctx, "list_notifications", args)
 
 
 # Shared by every zero-OAuth local adapter (RSS/Atom, iCalendar): one bound on
@@ -3805,7 +3766,22 @@ def call_action(
         conn, connector_id, action, connector_governor.INTERACTIVE
     ):
         token = _get_token(conn, spec, home, opener, connector_id)
-        result = handler(conn, home, token, arguments, opener)
+        adapter = connector_adapter.get_adapter(connector_id)
+        if adapter is not None:
+            result = adapter.action(
+                _adapter_context(
+                    connector_id,
+                    datetime.now(timezone.utc),
+                    token,
+                    opener,
+                    conn=conn,
+                    home=home,
+                ),
+                action,
+                arguments,
+            )
+        else:
+            result = handler(conn, home, token, arguments, opener)
     undo = None
     irreversible = False
     irreversible_reason = ""
@@ -4050,7 +4026,18 @@ def sync(
             conn, connector_id, connector_governor.SYNC_ACTION,
             connector_governor.BACKGROUND,
         ):
-            listing = spec.sync(moment, token, opener, state)
+            adapter = connector_adapter.get_adapter(connector_id)
+            if adapter is not None:
+                listing = adapter.sync(
+                    _adapter_context(
+                        connector_id, moment, token, opener, conn=conn, home=home
+                    ),
+                    dict(state),
+                )
+                if isinstance(listing, connector_adapter.SyncResult):
+                    state = dict(listing.cursor or {})
+            else:
+                listing = spec.sync(moment, token, opener, state)
     except EgressDenied:
         # A refused budget is not a provider failure: the connector is healthy
         # and the next window will work, so it must not set the error banner or

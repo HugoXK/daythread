@@ -1445,6 +1445,7 @@ dt connector token status [<id>] [--json]
 dt connector call <id> <action> --arg k=v
 dt connector items <id>
 dt connector validate <path> [--json]
+dt connector test <id> [--json]
 dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 ```
 
@@ -1457,6 +1458,15 @@ level, an unimplemented schema directive, a manifest over 256 KiB, a byte-order
 mark and a non-object root are all refused; validation opens no database and no
 socket. Every manifest the built-in registry generates validates against the
 same schema. See `docs/CONNECTOR-SDK.md`.
+
+`dt connector test <id> [--json]` runs the offline adapter conformance harness
+for a registered connector: it validates the registered manifest, compares its
+digest to the registry manifest, and exercises the adapter with an injected HTTP
+stub, fixed clock and in-memory database. It opens no socket, creates no home
+and needs no connected row (`--json` also works before `connector`). Exit `0`
+only when every case passes; otherwise exit `1` and each failed case is named
+with its reason. See `docs/CONNECTOR-SDK.md` for the cases and the adapter
+protocol.
 
 ### Local connectors (no OAuth)
 
