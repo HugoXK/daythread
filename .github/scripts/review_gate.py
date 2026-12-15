@@ -981,6 +981,30 @@ def claim_evidence(
     )
 
 
+def comment_edit_refusal(
+    comment: dict[str, Any], what: str, head: str
+) -> str:
+    """Refuse a PASS comment whose body changed after it was posted. (`#560`)
+
+    A pull request comment and a commit comment both carry `updated_at`, and
+    both stay editable. The verdict stamp is `created_at`, so a body edited
+    afterwards can add the `Security:` citation (or anything else) without
+    moving the stamp the gate reads — the same defect as an embedded claim, on
+    the one source whose edit time the API exposes. Only the PASS side is
+    guarded: an edited block still blocks, because a block that disappears from
+    the read is outranked by any PASS at the head (`#400`).
+    """
+    created = str(comment.get("created_at") or "")
+    updated = str(comment.get("updated_at") or created)
+    if not updated or updated == created:
+        return ""
+    return (
+        f"FAIL this {what} was edited at {updated} after it was posted ({created or 'unstamped'}) "
+        f"at {head[:7]} — a comment body stays editable and only its creation stamp is read, "
+        "so an edited PASS is not evidence; post the verdict in a new comment"
+    )
+
+
 def object_security(body: str, head: str) -> tuple[str | None, str]:
     """The object's own `Security: <40-hex sha> — CLEAR|BLOCK` line at ``head``.
 
@@ -1153,6 +1177,10 @@ def newest_verdict(
             continue
         stamp = str(comment.get("created_at") or "")
         if verdict == "PASS":
+            edited = comment_edit_refusal(comment, "pull request comment", head)
+            if edited:
+                shape_failures.append(edited)
+                continue
             allowed, refusal = pass_evidence(
                 body, head, claims, stamp, reviewer=reviewer, labelled=labelled
             )
@@ -1177,6 +1205,10 @@ def newest_verdict(
             continue
         stamp = str(comment.get("created_at") or "")
         if verdict == "PASS":
+            edited = comment_edit_refusal(comment, "commit comment", head)
+            if edited:
+                shape_failures.append(edited)
+                continue
             allowed, refusal = pass_evidence(
                 body, head, claims, stamp, reviewer=reviewer, labelled=labelled
             )

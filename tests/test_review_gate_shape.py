@@ -499,6 +499,62 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertIn("pull request comment", detail)
 
+    # -- Finding 6: an edited comment is not the object that was posted ------
+
+    def test_an_edited_pull_request_comment_pass_is_refused(self):
+        # The second retrofit, on the source whose edit time the API exposes: a
+        # comment PASS carries `created_at` as its stamp and stays editable, so
+        # a PASS posted with no citation can be rewritten into a cited one
+        # afterwards without moving the stamp the gate orders. The body read now
+        # is not the body that was posted, so it is not evidence.
+        body = "Verdict: PASS at {}\nSecurity: {} — CLEAR".format(HEAD, HEAD)
+        pass_comment = self.comment(body)
+        pass_comment["updated_at"] = "2026-01-01T00:00:30Z"
+        ok, detail = evaluate(
+            [],
+            issue_comments=[self.claim(stamp="2025-12-31T00:00:00Z"), pass_comment],
+            labels=["risk:T2"],
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("edited", detail)
+        self.assertIn("new comment", detail)
+
+    def test_an_edited_commit_comment_pass_is_refused(self):
+        # Same guard on the other comment source: the commit-comment walk shares
+        # the shape rule, so it has to share the edit refusal or the retrofit
+        # simply moves one endpoint over.
+        body = "Verdict: PASS at {}\nSecurity: {} — CLEAR".format(HEAD, HEAD)
+        pass_comment = self.comment(body)
+        pass_comment["updated_at"] = "2026-01-01T00:00:30Z"
+        with patch.object(
+            review_gate,
+            "api",
+            FakeApi(
+                reviews=[],
+                issue_comments=[self.claim(stamp="2025-12-31T00:00:00Z")],
+                commit_comments=[pass_comment],
+            ),
+        ):
+            ok, detail = review_gate.evaluate(pull(labels=["risk:T2"]), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+        self.assertIn("edited", detail)
+        self.assertIn("new comment", detail)
+
+    def test_an_unedited_comment_pass_still_passes(self):
+        # The fix is a stamp check, not a ban: a comment that was never edited
+        # (`updated_at` equal to `created_at`, as GitHub reports it) is a PASS
+        # exactly as before.
+        body = "Verdict: PASS at {}\nSecurity: {} — CLEAR".format(HEAD, HEAD)
+        pass_comment = self.comment(body)
+        pass_comment["updated_at"] = pass_comment["created_at"]
+        ok, detail = evaluate(
+            [],
+            issue_comments=[self.claim(stamp="2025-12-31T00:00:00Z"), pass_comment],
+            labels=["risk:T2"],
+        )
+        self.assertTrue(ok, detail)
+        self.assertIn("pull request comment", detail)
+
     # -- Finding 2: a claim written later cannot seat an object ---------------
 
     def test_a_claim_stamped_after_the_object_does_not_seat_it(self):
