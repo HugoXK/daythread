@@ -139,7 +139,14 @@ def parse_claim(comment_id: str, author: str, body: str) -> SeatClaim:
                 raise SeatClaimError("malformed 'Supersedes: <comment-id>' line")
             supersedes = found.group("id")
     by = match.group("by")
-    if author and by != author:
+    if not author.strip():
+        # ``by=`` is a claim about who posted the line, so an unknown author
+        # cannot verify it: fail closed rather than trust the body.
+        raise SeatClaimError(
+            "comment {}: the author is unknown, so by={!r} cannot be "
+            "verified".format(comment_id, by)
+        )
+    if by != author:
         raise SeatClaimError(
             "comment {}: by= must name the comment author: body says {!r}, "
             "comment author is {!r}".format(comment_id, by, author)
@@ -379,9 +386,21 @@ def load_comments(items: Sequence[Dict[str, Any]]) -> Tuple[List[SeatClaim], int
         if not first.strip().startswith("Seat-claim:"):
             skipped += 1
             continue
-        comment_id = str(item.get("id", ""))
+        comment_id = str(item.get("id", "")).strip()
+        if not comment_id.isdigit():
+            # ``comment_id`` is sorted and compared as a number, so a feed item
+            # without a numeric id must be named here, not crash the sort.
+            raise SeatClaimError(
+                "comment id must be a non-negative integer, got {!r}".format(item.get("id"))
+            )
+        author = item.get("author")
+        if not isinstance(author, str) or not author.strip():
+            raise SeatClaimError(
+                "comment {}: the author is missing, so by= cannot be "
+                "verified".format(comment_id)
+            )
         try:
-            claims.append(parse_claim(comment_id, str(item.get("author", "")), body))
+            claims.append(parse_claim(comment_id, author, body))
         except SeatClaimError as exc:
             message = str(exc)
             if not message.startswith("comment "):
@@ -394,9 +413,22 @@ def load_objects(items: Sequence[Dict[str, Any]]) -> List[FormalObject]:
     """Build objects the way a live comment does: its ``Reviewer:`` line."""
     objects: List[FormalObject] = []
     for item in items:
+        object_id = str(item.get("id", "")).strip()
+        if not object_id:
+            raise SeatClaimError("an object entry has no id")
+        if "at" not in item:
+            raise SeatClaimError("object {}: 'at' is required".format(object_id))
         reviewer = item.get("reviewer")
         if reviewer is None and item.get("body"):
             reviewer = object_identity(item["body"])
+        if not reviewer:
+            # R4 counts a formal object only when its ``Reviewer:`` line
+            # resolves to a seat; an object nobody can attribute cannot bind
+            # one, so it is a named refusal and never a silent free pass.
+            raise SeatClaimError(
+                "object {}: no Reviewer: line, so it cannot bind a "
+                "seat".format(object_id)
+            )
         objects.append(
             FormalObject(
                 object_id=str(item.get("id", "")),
@@ -484,12 +516,12 @@ def check(
         verdict, message, code = gate(allocation, objects, warn)
     report = surplus(allocation, objects, required)
     names = ",".join(report["surplus_objects"]) or "none"
-    if fail_on_surplus and report["surplus_seat"]:
+    if fail_on_surplus and (report["surplus_seat"] or report["surplus_objects"]):
         code = 1
         if verdict != "FAIL":
             verdict = "FAIL"
-            message = "surplus_seat={} at {} (--fail-on-surplus)".format(
-                report["surplus_seat"], head[:12]
+            message = "surplus_seat={} ids={} at {} (--fail-on-surplus)".format(
+                report["surplus_seat"], names, head[:12]
             )
     lines = ["{} {}".format(verdict, message)]
     lines.extend(notes)
@@ -777,6 +809,8 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         ("a comment's by= must be its author", author_must_be_the_comment_author),
         ("a reviewer claim's status reaches check", reviewer_claim_status_reaches_check),
         ("a provisional claim's status reaches check", provisional_claim_status_reaches_check),
+        ("a comment with no author is refused, not trusted", unknown_author_is_refused),
+        ("an object with no Reviewer: line fails the surplus gate", an_unattributable_object_is_refused),
     ]
 
 
@@ -791,6 +825,51 @@ def selftest() -> int:
             print("FAIL {}{}".format(name, ": {}".format(exc) if str(exc) else ""))
     print("{}/{} fixture tests passed".format(len(cases) - failures, len(cases)))
     return 0 if failures == 0 else 1
+
+
+def unknown_author_is_refused() -> None:
+    body = "Seat-claim: {} seat=1/2 reviewer={} by={} at=2026-12-09T00:00:00Z".format(
+        HEAD, REVIEWERS[0], LEAD
+    )
+    for author in ("", "   "):
+        try:
+            parse_claim("1", author, body)
+        except SeatClaimError as exc:
+            assert "author is unknown" in str(exc), exc
+        else:
+            raise AssertionError("an empty author parsed: {!r}".format(author))
+    try:
+        load_comments([{"id": "2", "body": body}])
+    except SeatClaimError as exc:
+        assert "author is missing" in str(exc), exc
+    else:
+        raise AssertionError("a comment without an author loaded")
+
+
+def an_unattributable_object_is_refused() -> None:
+    try:
+        load_objects([{"id": "o1", "at": "2026-12-09T00:05:00Z", "body": "hello"}])
+    except SeatClaimError as exc:
+        assert "no Reviewer: line" in str(exc), exc
+    else:
+        raise AssertionError("an object with no Reviewer: line loaded")
+    comments = [
+        {
+            "id": "10",
+            "author": LEAD,
+            "body": (
+                "Seat-claim: {} seat=1/2 reviewer={} by={} "
+                "at=2026-12-09T00:00:00Z".format(HEAD, REVIEWERS[0], LEAD)
+            ),
+        }
+    ]
+    objects = [
+        _object("o1", "2026-12-09T00:05:00Z", REVIEWERS[0]),
+        _object("o2", "2026-12-09T00:06:00Z", None),
+    ]
+    verdict, lines, code = check(comments, HEAD, objects, fail_on_surplus=True)
+    assert verdict == "FAIL" and code == 1, (verdict, lines, code)
+    assert "o2" in lines[0], lines
 
 
 def _load_json(path: str) -> List[Dict[str, Any]]:
