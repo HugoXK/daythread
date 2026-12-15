@@ -40,7 +40,7 @@ def pull(author="HugoXK", changed_files=1):
     }
 
 
-def seat_claim(head=HEAD, who="HugoXK-bot", created_at="2026-01-01T00:00:00Z"):
+def seat_claim(head=HEAD, who="HugoXK-bot", created_at="2025-12-31T23:59:59Z"):
     """`#560` finding 1: a comment-source PASS carries the seat line too."""
     return {
         "user": {"login": who},

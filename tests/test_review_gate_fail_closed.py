@@ -98,8 +98,14 @@ def run_gate(fake, payload=None):
 
 class ExceptionPublishesFailureTest(unittest.TestCase):
     def test_an_api_failure_publishes_failure_for_the_tip(self):
-        fake = FakeApi(raises={"/reviews": RuntimeError("GitHub API 500")})
-        code, output = run_gate(fake)
+        # `#560` finding 3: the review read fails closed with a named gap and a
+        # ruling, so an escaped exception is pinned here through the T3 Security
+        # read, which is still a bare call inside `evaluate`.
+        fake = FakeApi(labels=["risk:T3"])
+        with mock.patch.object(
+            review_gate, "pull_security_line", side_effect=RuntimeError("GitHub API 500")
+        ):
+            code, output = run_gate(fake)
         self.assertEqual(code, 1, output)
         self.assertEqual(len(fake.posts), 1, output)
         posted = fake.posts[0]
@@ -114,13 +120,30 @@ class ExceptionPublishesFailureTest(unittest.TestCase):
     def test_a_non_runtime_error_inside_evaluate_also_publishes(self):
         # `evaluate` can raise KeyError/TypeError/ValueError; the old catch only
         # named RuntimeError, so these died without a check run.
-        fake = FakeApi(raises={"/reviews": KeyError("head")})
-        code, output = run_gate(fake)
+        fake = FakeApi(labels=["risk:T3"])
+        with mock.patch.object(
+            review_gate, "pull_security_line", side_effect=KeyError("head")
+        ):
+            code, output = run_gate(fake)
         self.assertEqual(code, 1, output)
         self.assertEqual(len(fake.posts), 1, output)
         summary = fake.posts[0]["output"]["summary"]
         self.assertIn("gate could not evaluate", summary)
         self.assertIn("KeyError", summary)
+
+    def test_an_unreadable_review_page_is_a_ruling_not_a_pass(self):
+        # A page read that raises is a gap: the gate publishes `failure` naming
+        # the page instead of reporting whatever it managed to read. The job
+        # stays green exactly as it does for any other substantive refusal — the
+        # required `review-gate` context is what blocks the merge.
+        fake = FakeApi(raises={"/reviews": RuntimeError("GitHub API 500")})
+        code, output = run_gate(fake)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(fake.posts), 1, output)
+        self.assertEqual(fake.posts[0]["conclusion"], "failure")
+        summary = fake.posts[0]["output"]["summary"]
+        self.assertIn("review objects unreadable at page 1", summary)
+        self.assertIn("GitHub API 500", summary)
 
     def test_the_failure_uses_the_payload_sha_when_the_pull_call_raised(self):
         fake = FakeApi(pull_ok=False)
@@ -141,14 +164,17 @@ class OnlyNarrowTest(unittest.TestCase):
     def test_a_previous_success_is_narrowed_to_failure(self):
         # The idempotence shortcut must not preserve an earlier green on the error path.
         fake = FakeApi(
-            raises={"/reviews": RuntimeError("GitHub API 500")},
+            labels=["risk:T3"],
             latest={
                 "status": "completed",
                 "conclusion": "success",
                 "output": {"summary": "HugoXK-bot PASS at aaaaaaa"},
             },
         )
-        code, output = run_gate(fake)
+        with mock.patch.object(
+            review_gate, "pull_security_line", side_effect=RuntimeError("GitHub API 500")
+        ):
+            code, output = run_gate(fake)
         self.assertEqual(code, 1, output)
         self.assertEqual(len(fake.posts), 1, output)
         self.assertEqual(fake.posts[0]["conclusion"], "failure")
@@ -163,9 +189,11 @@ class TwoFailurePathsStayDistinctTest(unittest.TestCase):
         return fake.posts[0]["output"]["summary"]
 
     def test_the_error_summary_does_not_read_like_a_missing_security_line(self):
-        summary = self._summary(
-            FakeApi(raises={"/reviews": RuntimeError("boom")}), code=1
-        )
+        fake = FakeApi(labels=["risk:T3"])
+        with mock.patch.object(
+            review_gate, "pull_security_line", side_effect=RuntimeError("boom")
+        ):
+            summary = self._summary(fake, code=1)
         self.assertIn("gate could not evaluate", summary)
         self.assertNotIn("no Security: line", summary)
 

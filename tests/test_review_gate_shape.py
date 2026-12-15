@@ -27,21 +27,29 @@ class FakeApi:
         files=None,
         issue_comment_pages=None,
         commit_comment_pages=None,
+        review_pages=None,
+        review_error_page=None,
     ):
         self.reviews = reviews or []
         self.issue_comments = issue_comments or []
         self.issue_comment_pages = issue_comment_pages
         self.commit_comments = commit_comments or []
         self.commit_comment_pages = commit_comment_pages
+        self.review_pages = review_pages
+        self.review_error_page = review_error_page
         self.files = files or []
 
     def __call__(self, path, method="GET", data=None):
         if "/files" in path:
             return self.files
-        if "/pulls/" in path and "/reviews" in path:
-            return self.reviews
         match = re.search(r"[?&]page=(\d+)", path)
         page = int(match.group(1)) if match else 1
+        if "/pulls/" in path and "/reviews" in path:
+            if self.review_pages is None:
+                return self.reviews
+            if self.review_error_page == page:
+                raise RuntimeError("GitHub API 502 reviews page {}".format(page))
+            return _comment_page(self.review_pages, page)
         if "/issues/" in path and "/comments" in path:
             if self.issue_comment_pages is not None:
                 return _comment_page(self.issue_comment_pages, page)
@@ -64,21 +72,37 @@ def pull(author="HugoXK", labels=None):
     }
 
 
-def review(body, state="APPROVED", commit_id=HEAD):
+def review(body, state="APPROVED", commit_id=HEAD, submitted_at="2026-01-01T00:00:00Z"):
     return {
         "user": {"login": "HugoXK-bot"},
         "commit_id": commit_id,
         "state": state,
         "body": body,
-        "submitted_at": "2026-01-01T00:00:00Z",
+        "submitted_at": submitted_at,
     }
 
 
+# `#560` finding 4: the claim must strictly precede the object, so the shared
+# fixture is one second earlier than every object stamp below.
 CLAIM = {
     "user": {"login": "HugoXK-bot"},
     "body": "Seat-claim: {}".format(HEAD),
-    "created_at": "2026-01-01T00:00:00Z",
+    "created_at": "2025-12-31T23:59:59Z",
 }
+
+
+PASS_BODY = (
+    "Verdict: PASS at {head}\n"
+    "Reviewer: Daythread Reviewer 1\n"
+    "Written-by: HugoXK-bot\n"
+    "Security: {head} — CLEAR"
+).format(head=HEAD)
+
+BLOCK_BODY = (
+    "Verdict: REQUEST_CHANGES at {head}\n"
+    "Reviewer: Daythread Reviewer 1\n"
+    "Written-by: HugoXK-bot"
+).format(head=HEAD)
 
 
 def evaluate(reviews, files=None, issue_comments=None, labels=None, posters=None):
@@ -316,6 +340,14 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
     `Reviewer:` and `Written-by:` and nothing else. It satisfied every rule the
     gate had, and it greened twice (`49130490014`, `49131233620`). The fixtures
     below replay it and then show each half of the new rule.
+
+    One defect class runs through the block below: the gate read evidence that a
+    reader cannot see or that could change after it was written. A claim inside
+    the verdict body is editable with the body (finding A); a claim comment is
+    editable after it was posted (finding 2b); a made-up claim written in the
+    same second cannot be ordered against the verdict (finding 4); and a line
+    hidden in an HTML comment renders as nothing (finding 5). Every negative
+    here is a mutation row: it goes red when its fix is reverted.
     """
 
     @staticmethod
@@ -327,7 +359,7 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
             "{}"
         ).format(HEAD[:7], extra)
 
-    def claim(self, head=HEAD, who="HugoXK-bot", stamp="2026-01-01T00:00:00Z"):
+    def claim(self, head=HEAD, who="HugoXK-bot", stamp="2025-12-31T23:59:59Z"):
         return {
             "user": {"login": who},
             "body": "Seat-claim: {}".format(head),
@@ -359,10 +391,28 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertIn("approving review", detail)
 
-    def test_a_claim_inside_the_object_passes(self):
+    def test_a_claim_inside_the_object_does_not_seat_it(self):
+        # `#560` finding A: this row used to assert the opposite, which is why
+        # "118 tests OK" said nothing about whether the retrofit was closed. A
+        # verdict body stays editable after `submitted_at` and carries no edit
+        # time, so an embedded claim cannot be ordered against the object it
+        # seats. The claim has to be its own comment.
         body = self.object_557("Seat-claim: {}\n".format(HEAD))
         ok, detail = evaluate([review(body)], issue_comments=[])
-        self.assertTrue(ok, detail)
+        self.assertFalse(ok, detail)
+        self.assertIn("embeds", detail)
+
+    def test_an_embedded_claim_added_to_a_submitted_object_does_not_seat_it(self):
+        # The incident shape inside one object: submit the claim-less PASS,
+        # then edit the body to add the claim. `submitted_at` does not move, so
+        # only "an embedded claim is not evidence" refuses it.
+        body = self.object_557()
+        ok, detail = evaluate([review(body)], issue_comments=[])
+        self.assertFalse(ok, detail)
+        edited = body + "Seat-claim: {}\n".format(HEAD)
+        ok, detail = evaluate([review(edited)], issue_comments=[])
+        self.assertFalse(ok, detail)
+        self.assertIn("embeds", detail)
 
     def test_a_risk_t2_object_without_a_security_line_is_refused(self):
         ok, detail = evaluate([review(self.object_557())], labels=["risk:T2"])
@@ -469,6 +519,45 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
         )
         self.assertTrue(ok, detail)
 
+    def test_a_claim_in_the_same_second_as_the_object_does_not_seat_it(self):
+        # `#560` finding 4: `<=` seated a claim written in the same second even
+        # though it was written after; one second is the smallest order the API
+        # spells, so equality cannot be read as "before".
+        ok, detail = evaluate(
+            [review(self.object_557())],
+            issue_comments=[self.claim(stamp="2026-01-01T00:00:00Z")],
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("same second", detail)
+
+    def test_a_claim_one_second_before_the_object_seats_it(self):
+        ok, detail = evaluate(
+            [review(self.object_557())],
+            issue_comments=[self.claim(stamp="2025-12-31T23:59:59Z")],
+        )
+        self.assertTrue(ok, detail)
+
+    def test_a_claim_comment_edited_after_the_object_does_not_seat_it(self):
+        # `#560` finding 2b: a claim comment is editable too. `created_at` says
+        # it preceded the object, `updated_at` says the text was rewritten
+        # after it, so the text read now is not the text that preceded the
+        # verdict. The failure has to name the edit, or the next reader sees
+        # "no claim" and re-posts forever.
+        claim = self.claim(stamp="2025-12-31T23:59:59Z")
+        claim["updated_at"] = "2026-01-01T00:00:05Z"
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[claim])
+        self.assertFalse(ok, detail)
+        self.assertIn("edited", detail)
+        self.assertIn("new claim comment", detail)
+
+    def test_a_claim_edited_before_the_object_still_seats_it(self):
+        # The edit itself is not the defect: the claim, as edited, still
+        # precedes the verdict. Refusing this would refuse an honest correction.
+        claim = self.claim(stamp="2025-12-31T00:00:00Z")
+        claim["updated_at"] = "2025-12-31T12:00:00Z"
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[claim])
+        self.assertTrue(ok, detail)
+
     # -- Finding 3: one markdown rule for both lines --------------------------
 
     def test_an_indented_claim_does_not_count(self):
@@ -487,6 +576,37 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
         self.assertFalse(ok, detail)
         self.assertIn("Security:", detail)
 
+    # -- Finding 5: an HTML comment renders as nothing, so it is not evidence --
+
+    def test_a_claim_hidden_in_an_html_comment_does_not_seat_the_object(self):
+        # Stamped an hour early, so only the HTML comment refuses it: a one-line
+        # `<!-- Seat-claim: … -->` would already fail the column-0 rule and this
+        # row would pass for the wrong reason.
+        hidden = self.comment(
+            "<!--\nSeat-claim: {}\n-->".format(HEAD),
+            stamp="2025-12-31T23:00:00Z",
+        )
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[hidden])
+        self.assertFalse(ok, detail)
+        self.assertIn("Seat-claim", detail)
+
+    def test_a_security_line_hidden_in_an_html_comment_is_not_cited(self):
+        # Multi-line: without the strip the middle line starts at column 0 and
+        # the `Security:` matcher accepts it, so the row is red only on the fix.
+        body = self.object_557("<!--\nSecurity: {} — CLEAR\n-->\n".format(HEAD))
+        ok, detail = evaluate([review(body)], labels=["risk:T2"])
+        self.assertFalse(ok, detail)
+        self.assertIn("Security:", detail)
+
+    def test_an_html_comment_beside_a_visible_claim_still_seats(self):
+        # Stripping the span must not swallow the line after it.
+        claim = self.comment(
+            "<!-- triage note -->\nSeat-claim: {}".format(HEAD),
+            stamp="2025-12-31T23:59:59Z",
+        )
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[claim])
+        self.assertTrue(ok, detail)
+
     def test_the_claim_sentence_form_in_the_record_is_read(self):
         # AC1 quotes `Seat-claim: I am the single reviewer for daythread#552 at
         # d5838a28`, so the sha sits after words: the token, not adjacency to
@@ -494,7 +614,8 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
         claim = self.comment(
             "Seat-claim: I am the single reviewer for daythread#552 at {}".format(
                 HEAD[:7]
-            )
+            ),
+            stamp="2025-12-31T23:59:59Z",
         )
         ok, detail = evaluate([review(self.object_557())], issue_comments=[claim])
         self.assertTrue(ok, detail)
@@ -506,7 +627,7 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
             self.comment("Reviewed by hand, no verdict {}".format(index), stamp="2025-12-30T00:00:00Z")
             for index in range(review_gate.COMMENTS_PER_PAGE)
         ]
-        pages = [filler, [self.claim(stamp="2026-01-01T00:00:00Z")]]
+        pages = [filler, [self.claim(stamp="2025-12-31T23:59:59Z")]]
         with patch.object(
             review_gate,
             "api",
@@ -516,3 +637,108 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
         self.assertTrue(ok, detail)
 
 
+
+
+class ReviewPaginationTest(unittest.TestCase):
+    """`#560` finding 3: review objects are walked page by page, fail closed.
+
+    A one-page read was fail-open in the direction that matters: a newer
+    `REQUEST_CHANGES` past page one lost to an older `APPROVED` on it, so the
+    gate reported the PASS it happened to see first.
+    """
+
+    @staticmethod
+    def _pass(stamp="2026-01-01T00:00:00Z"):
+        return review(PASS_BODY, submitted_at=stamp)
+
+    @staticmethod
+    def _block(stamp="2026-01-02T00:00:00Z"):
+        return review(BLOCK_BODY, state="CHANGES_REQUESTED", submitted_at=stamp)
+
+    def test_a_newer_block_on_the_second_review_page_blocks(self):
+        # Page one is a genuine PASS: it carries the earlier claim and its own
+        # citation, so a one-page read would green this tip.
+        pages = [[self._pass() for _ in range(review_gate.COMMENTS_PER_PAGE)],
+                 [self._block()]]
+        with patch.object(
+            review_gate,
+            "api",
+            FakeApi(review_pages=pages, issue_comments=[CLAIM]),
+        ):
+            ok, detail = review_gate.evaluate(pull(labels=["risk:T2"]), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+        self.assertIn("REQUEST_CHANGES", detail)
+
+    def test_a_newer_pass_on_the_second_review_page_is_read_too(self):
+        pages = [[self._block("2026-01-01T00:00:00Z")
+                  for _ in range(review_gate.COMMENTS_PER_PAGE)],
+                 [self._pass("2026-01-02T00:00:00Z")]]
+        with patch.object(
+            review_gate,
+            "api",
+            FakeApi(review_pages=pages, issue_comments=[CLAIM]),
+        ):
+            ok, detail = review_gate.evaluate(pull(labels=["risk:T2"]), "HugoXK-bot", False)
+        self.assertTrue(ok, detail)
+
+    def test_an_unreadable_second_review_page_fails_closed(self):
+        # The walk stops on a short page, so a failure on page two is a gap,
+        # not a licence to report the page-one PASS.
+        pages = [[self._pass() for _ in range(review_gate.COMMENTS_PER_PAGE)]]
+        with patch.object(
+            review_gate,
+            "api",
+            FakeApi(
+                review_pages=pages,
+                review_error_page=2,
+                issue_comments=[CLAIM],
+            ),
+        ):
+            ok, detail = review_gate.evaluate(pull(labels=["risk:T2"]), "HugoXK-bot", False)
+        self.assertFalse(ok, detail)
+        self.assertIn("review objects unreadable at page 2", detail)
+
+
+class SameSecondTieTest(unittest.TestCase):
+    """`#560` finding 4: one second carrying both verdicts cannot be ordered.
+
+    The sort is stable and sources are appended reviews -> PR comments ->
+    commit comments, so on an equal stamp the last source won by construction,
+    not by evidence. Both source combinations refuse now.
+    """
+
+    STAMP = "2026-01-01T00:00:00Z"
+
+    def test_a_review_pass_and_a_comment_block_in_one_second_refuse(self):
+        comments = [
+            CLAIM,
+            {
+                "user": {"login": "HugoXK-bot"},
+                "body": "Verdict: REQUEST_CHANGES at {}".format(HEAD),
+                "created_at": self.STAMP,
+            },
+        ]
+        ok, detail = evaluate(
+            [review(PASS_BODY, submitted_at=self.STAMP)],
+            issue_comments=comments,
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("same second", detail)
+        self.assertIn("REQUEST_CHANGES", detail)
+        self.assertIn("PASS", detail)
+
+    def test_a_review_block_and_a_comment_pass_in_one_second_refuse(self):
+        comments = [
+            CLAIM,
+            {
+                "user": {"login": "HugoXK-bot"},
+                "body": "Verdict: PASS at {}".format(HEAD),
+                "created_at": self.STAMP,
+            },
+        ]
+        ok, detail = evaluate(
+            [review(BLOCK_BODY, state="CHANGES_REQUESTED", submitted_at=self.STAMP)],
+            issue_comments=comments,
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("same second", detail)

@@ -85,6 +85,11 @@ SHA_AFTER_VERDICT_RE = re.compile(
     re.IGNORECASE,
 )
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+# `#560` finding 5: an HTML comment renders as nothing, so a `Seat-claim:` or
+# `Security:` line inside one is invisible to every reader of the page. Parsing
+# it would make the gate accept evidence no reviewer can see. An unterminated
+# opener swallows the rest of the body, exactly as the renderer does.
+HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 
 DOC_FILES = {
     "README.md",
@@ -352,10 +357,15 @@ def pull_attribution(
 
 
 def strip_noise(body: str) -> str:
-    """Drop fenced code blocks and `>`-quoted lines before parsing verdicts."""
+    """Drop HTML comments, fenced code blocks and `>`-quoted lines.
+
+    `#560` finding 5: an HTML comment is invisible on the rendered page, so it
+    is not evidence; the span is replaced with a newline so a line that carried
+    one still ends rather than joining its neighbours into a new line.
+    """
     kept = []
     fence = None
-    for line in (body or "").splitlines():
+    for line in HTML_COMMENT_RE.sub("\n", body or "").splitlines():
         match = FENCE_RE.match(line)
         if fence is None:
             if match:
@@ -848,14 +858,17 @@ def seat_claim_at_head(body: str, head: str) -> bool:
     return False
 
 
-def read_comment_pages(path: str, what: str) -> tuple[list[dict[str, Any]], str]:
-    """Every page of a comment list, or the gap that stopped the walk. (`#560`)
+def read_pages(path: str, what: str) -> tuple[list[dict[str, Any]], str]:
+    """Every page of a paged list, or the gap that stopped the walk. (`#560`)
 
     The claim and the verdict may be written on any page, so a one-page read
     would refuse a lane whose claim exists (Review Lead's read of the first
-    tip). The walk stops on a short page; a truncated or unreadable walk returns
-    the gap and the caller fails closed, because a thread only partly read
-    cannot say which seat claimed the head.
+    tip). `#560` finding 3: review objects are read the same way — a newer
+    `REQUEST_CHANGES` beyond page one used to lose to an older `APPROVED`, which
+    is fail-open in the one direction that matters. The walk stops on a short
+    page; a truncated or unreadable walk returns the gap and the caller fails
+    closed, because a list only partly read cannot say which seat claimed the
+    head or what the last verdict was.
     """
     items: list[dict[str, Any]] = []
     page = 1
@@ -870,7 +883,7 @@ def read_comment_pages(path: str, what: str) -> tuple[list[dict[str, Any]], str]
         except Exception as error:  # noqa: BLE001 - a read failure fails closed
             return items, f"{what} unreadable at page {page} ({error})"
         if not isinstance(batch, list):
-            return items, f"{what} unreadable at page {page} (not a comment list)"
+            return items, f"{what} unreadable at page {page} (not a list)"
         items.extend(batch)
         if len(batch) < COMMENTS_PER_PAGE:
             return items, ""
@@ -879,53 +892,92 @@ def read_comment_pages(path: str, what: str) -> tuple[list[dict[str, Any]], str]
 
 def seat_claims(
     comments: list[dict[str, Any]], reviewer: str, head: str
-) -> list[tuple[str, str]]:
-    """Every `Seat-claim:` at ``head`` from the reviewer login, with its stamp.
+) -> list[dict[str, str]]:
+    """Every `Seat-claim:` at ``head`` from the reviewer login, with its stamps.
 
     `#560` finding 2: the stamp is part of the evidence, not decoration. A claim
     written after the object would seat whatever object happens to sit at the
     head, so the caller keeps only claims that precede the object it reads.
+    `#560` finding 2b: `updated_at` is kept too. A comment body is editable, so
+    a claim whose text changed after the verdict it seats is not the text that
+    preceded the verdict, and the caller must refuse it rather than read it.
     """
-    found: list[tuple[str, str]] = []
+    found: list[dict[str, str]] = []
     for comment in comments or []:
         login = str((comment.get("user") or {}).get("login") or "")
         if login != reviewer:
             continue
         body = str(comment.get("body") or "")
         if seat_claim_at_head(body, head):
-            found.append((str(comment.get("created_at") or ""), body))
+            created = str(comment.get("created_at") or "")
+            found.append(
+                {
+                    "created_at": created,
+                    "updated_at": str(comment.get("updated_at") or created),
+                    "body": body,
+                }
+            )
     return found
 
 
 def claim_evidence(
     body: str,
     head: str,
-    claims: list[tuple[str, str]],
+    claims: list[dict[str, str]],
     stamp: str,
     reviewer: str,
 ) -> tuple[bool, str]:
-    """Did this seat claim ``head`` no later than this object's ``stamp``?
+    """Did a separate claim comment for ``head`` precede this object?
 
-    The object may carry the claim inside itself — same login, same head, one
-    place — or follow a claim comment. A claim stamped after the object does not
-    count: a claim written later would seat an object retroactively, which is
-    the retrofit this rule exists to refuse.
+    `#560` finding A: the claim has to be its own comment. A verdict body is
+    editable after `submitted_at` and carries no edit time in the payload, so an
+    embedded `Seat-claim:` line cannot be ordered against the verdict it seats —
+    accepting one lets a claim-less PASS be seated by editing it afterwards.
+
+    `#560` finding 2b: a claim comment is editable too. `updated_at` at or after
+    the verdict means the text read now may not be the text written before it,
+    so the claim is void and the failure names the edit and asks for a new claim.
+
+    `#560` finding 4: the order is strict. A claim written in the same second as
+    the object cannot be shown to precede it, so it does not seat it.
     """
-    if seat_claim_at_head(body, head):
+    embedded = seat_claim_at_head(body, head)
+    edited: list[dict[str, str]] = []
+    later: list[str] = []
+    for claim in claims:
+        created = claim.get("created_at") or ""
+        if not created or created >= stamp:
+            later.append(created)
+            continue
+        updated = claim.get("updated_at") or created
+        if updated >= stamp:
+            edited.append(claim)
+            continue
         return True, "ok"
-    for claim_stamp, _ in claims:
-        if claim_stamp <= stamp:
-            return True, "ok"
-    if not claims:
+    if edited:
         return False, (
-            f"FAIL no 'Seat-claim: … at {head[:7]}' comment from {reviewer} — a verdict "
-            "object alone cannot say which seat wrote it"
+            f"FAIL the 'Seat-claim: … at {head[:7]}' comment from {reviewer} was "
+            f"edited at {edited[0]['updated_at']}, at or after this object "
+            f"({stamp or 'unstamped'}) — an edited claim is not the text that "
+            "preceded the verdict; a new claim comment is needed"
         )
-    earliest = min(item[0] for item in claims)
+    if later:
+        return False, (
+            f"FAIL no 'Seat-claim: … at {head[:7]}' precedes this object (object "
+            f"{stamp or 'unstamped'}, earliest claim {min(later) or 'unstamped'}) — a "
+            "claim written later cannot seat it retroactively, and one written in "
+            "the same second cannot be shown to come first"
+        )
+    if embedded:
+        return False, (
+            f"FAIL this object embeds its own 'Seat-claim: … at {head[:7]}' line — a "
+            "verdict body stays editable after it is submitted, so a claim inside it "
+            "cannot be ordered against it; the claim must be a separate comment "
+            "stamped before the verdict"
+        )
     return False, (
-        f"FAIL no 'Seat-claim: … at {head[:7]}' precedes this object (object "
-        f"{stamp or 'unstamped'}, earliest claim {earliest or 'unstamped'}) — a "
-        "claim written later cannot seat it retroactively"
+        f"FAIL no 'Seat-claim: … at {head[:7]}' comment from {reviewer} — a verdict "
+        "object alone cannot say which seat wrote it"
     )
 
 
@@ -1008,7 +1060,7 @@ def newest_verdict(
     # claim is read from every page: a claim after the hundredth comment is
     # evidence like any other, and a partial read fails closed instead of
     # refusing a lane whose claim exists.
-    comments, gap = read_comment_pages(
+    comments, gap = read_pages(
         f"/issues/{number}/comments", "pull request comments"
     )
     if gap:
@@ -1016,7 +1068,11 @@ def newest_verdict(
     claims = seat_claims(comments, reviewer, head)
     labelled = risk in ("risk:T2", "risk:T3")
 
-    reviews = api(f"/pulls/{number}/reviews?per_page=100")
+    # `#560` finding 3: review objects are paged too. Reading page one only let
+    # a newer `REQUEST_CHANGES` past page one lose to an older `APPROVED` on it.
+    reviews, gap = read_pages(f"/pulls/{number}/reviews", "review objects")
+    if gap:
+        return False, f"FAIL {gap} — the verdict list cannot be read from a partial walk"
     for review in reviews:
         if str(review.get("user", {}).get("login", "")) != reviewer:
             continue
@@ -1105,7 +1161,7 @@ def newest_verdict(
                 continue
         verdicts.append((stamp, verdict, "pull request comment"))
 
-    commit_comments, gap = read_comment_pages(
+    commit_comments, gap = read_pages(
         f"/commits/{head}/comments", "commit comments"
     )
     if gap:
@@ -1138,7 +1194,19 @@ def newest_verdict(
             )
         return None, f"no verdict from {reviewer} at {head[:7]}"
 
+    # `#560` finding 4: a block and a PASS stamped in the same second cannot be
+    # ordered, and append order is not evidence. Refuse instead of letting the
+    # source list decide which one governs.
     verdicts.sort(key=lambda item: item[0])
+    newest = verdicts[-1][0]
+    deciding = [item for item in verdicts if item[0] == newest]
+    if len({item[1] for item in deciding}) > 1:
+        rows = "; ".join(f"{state} ({source}, {stamp})" for stamp, state, source in deciding)
+        return False, (
+            f"FAIL {reviewer} posted both PASS and REQUEST_CHANGES in the same second "
+            f"at {head[:7]} ({rows}) — the two objects cannot be ordered, so neither "
+            "governs; one verdict per head, in different seconds"
+        )
     stamp, verdict, source = verdicts[-1]
     if verdict == "PASS":
         return True, f"{reviewer} PASS at {head[:7]} ({source}, {stamp})"

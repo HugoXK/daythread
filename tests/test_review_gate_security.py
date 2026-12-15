@@ -83,7 +83,7 @@ def verdict_comment(head=HEAD, who="HugoXK-bot", created_at="2026-01-01T00:00:00
     )
 
 
-def seat_claim(who="HugoXK-bot", head=HEAD, created_at="2026-01-01T00:00:00Z"):
+def seat_claim(who="HugoXK-bot", head=HEAD, created_at="2025-12-31T23:59:59Z"):
     """`#560` finding 1: a comment-source PASS carries the seat line too.
 
     These fixtures post the verdict as a comment, so the same login claims the
@@ -948,15 +948,18 @@ class SecurityPaginationTest(unittest.TestCase):
                     "Verdict: PASS at {}\n"
                     "Reviewer: Daythread Reviewer 1\n"
                     "Written-by: HugoXK-bot\n"
-                    # `#560`: a `risk:T3` object must carry its own claim and
-                    # its own Security citation; this class still measures only
-                    # the Security read's page walk.
-                    "Seat-claim: {}\n"
+                    # `#560`: a `risk:T3` object must cite Security at its own
+                    # head, and the seat claim is a separate comment — an object
+                    # may not seat itself (finding A).
                     "Security: {} — CLEAR"
-                ).format(HEAD[:7], HEAD, HEAD),
+                ).format(HEAD[:7], HEAD),
             }
         ]
-        fake = FakeApi(issue_comments=comments, reviews=reviews)
+        # The claim is its own comment, stamped before the object it seats.
+        fake = FakeApi(
+            issue_comments=[seat_claim(created_at="2026-01-01T12:00:00Z")] + list(comments),
+            reviews=reviews,
+        )
         with patch.object(review_gate, "api", fake):
             return review_gate.evaluate(
                 pull(labels=["risk:T3"]), "HugoXK-bot", False, ALLOWLIST
