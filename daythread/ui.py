@@ -14,7 +14,7 @@ import hmac
 import html as html_module
 import json
 import secrets
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -352,6 +352,20 @@ def _connector_mark(connector_id: str, compact: bool = False) -> str:
 
 
 
+def _raw_moment(value: Any) -> Optional[datetime]:
+    """Parse a stored timestamp without moving it to the local zone."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _parse_moment(value: Any) -> Optional[datetime]:
     text = str(value or "").strip()
     if not text:
@@ -428,6 +442,9 @@ def _next_event(events: Iterable[Dict[str, Any]]) -> Optional[Dict[str, str]]:
     now = datetime.now().astimezone()
     best = None
     for event in events:
+        if _all_day_event(event):
+            # An all-day row has no clock time; "next event" is a countdown.
+            continue
         start = _parse_moment(event.get("start"))
         if start is None:
             continue
@@ -452,6 +469,52 @@ def _next_event(events: Iterable[Dict[str, Any]]) -> Optional[Dict[str, str]]:
     }
 
 
+def _all_day_event(event: Dict[str, Any]) -> bool:
+    """Whether a calendar row is an all-day occurrence (#576 review).
+
+    The sync stores all-day in two shapes: Google's ``date`` verbatim as
+    ``YYYY-MM-DD``, and an ICS occurrence as midnight UTC with a whole-day
+    span.  Both mean a calendar day, not an instant, so neither may be shifted
+    through the local offset.
+    """
+    start = str(event.get("start") or "").strip()
+    if len(start) == 10:
+        return True
+    moment = _raw_moment(start)
+    if moment is None or moment.utcoffset() != timedelta(0):
+        return False
+    if (moment.hour, moment.minute, moment.second, moment.microsecond) != (0, 0, 0, 0):
+        return False
+    last = _raw_moment(event.get("end"))
+    if last is None:
+        return False
+    span = (last - moment).total_seconds()
+    return span > 0 and span % 86400 == 0
+
+
+def _event_day(event: Dict[str, Any]) -> Optional[date]:
+    """The local calendar day an event belongs to.
+
+    A date-only or midnight-UTC all-day row keeps its written date; every
+    other row is an instant and belongs to its local date.  Reading
+    ``date(start, 'localtime')`` for all rows moved every all-day event for an
+    operator west of Greenwich, and slicing the text moved every evening
+    instant east of it.
+    """
+    start = str(event.get("start") or "").strip()
+    if len(start) == 10:
+        try:
+            return date.fromisoformat(start)
+        except ValueError:
+            return None
+    moment = _raw_moment(start)
+    if moment is None:
+        return None
+    if _all_day_event(event):
+        return moment.astimezone(timezone.utc).date()
+    return moment.astimezone().date()
+
+
 def _agenda(events: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows = []
     for event in events:
@@ -461,29 +524,31 @@ def _agenda(events: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         length = _duration(event.get("start"), event.get("end"))
         if length:
             meta.append(length)
+        all_day = _all_day_event(event)
+        when = "All day" if all_day else (_clock_label(start) if start else "—")
         rows.append(
             {
                 "sort": start.timestamp() if start else float("inf"),
-                "when": _clock_label(start) if start else "—",
+                "when": when,
                 "title": str(event.get("title") or "Untitled event"),
                 "meta": " · ".join(meta),
+                "all_day": all_day,
             }
         )
     return sorted(rows, key=lambda row: row["sort"])
 
 
-def _task_when(due: Any) -> str:
+def _task_when(due: Any, today: Optional[date] = None) -> str:
     text = str(due or "").strip()
     if not text:
         return "Anytime"
-    try:
-        day = date.fromisoformat(text[:10])
-    except ValueError:
+    day = tasks_module.due_date(text)
+    if day is None:
         return text[:16]
-    today = datetime.now().astimezone().date()
-    if day < today:
+    moment = today or datetime.now().astimezone().date()
+    if day < moment:
         return "Overdue"
-    if day == today:
+    if day == moment:
         return "Today"
     return day.strftime("%b %d")
 
@@ -711,11 +776,18 @@ def today_view(conn) -> Dict[str, Any]:
     report = proactivity.weekly_report(
         conn, week="current", home=None, deliver=False, persist=False
     )
-    # The brief uses UTC days. Align the visible agenda with the local clock.
-    events = [dict(row) for row in conn.execute(
-        "SELECT * FROM calendar_events WHERE date(start, 'localtime') = ?",
-        (datetime.now().astimezone().date().isoformat(),),
+    # The brief uses UTC days. The agenda's day is the local one, and the
+    # all-day shapes stay on the date they were written (#576 review).
+    today = datetime.now().astimezone().date()
+    candidates = [dict(row) for row in conn.execute(
+        "SELECT * FROM calendar_events"
+        " WHERE length(start) = 10"
+        "    OR start LIKE '%T00:00:00+00:00'"
+        "    OR start LIKE '%T00:00:00Z'"
+        "    OR date(start, 'localtime') = ?",
+        (today.isoformat(),),
     )]
+    events = [row for row in candidates if _event_day(row) == today]
     tasks = tasks_module.list_tasks(conn, limit=6)
     recent_runs = runtime.list_runs(conn, limit=6)
     recent_facts = memory.recent_facts(conn, limit=6)
@@ -2845,7 +2917,11 @@ def _task_row(
             csrf=_csrf_field(csrf),
             next_field=_next_field(next_url),
             title=esc(title),
-            due_date=esc(due[:10]),
+            due_date=esc(
+                day.isoformat()
+                if (day := tasks_module.due_date(due)) is not None
+                else ""
+            ),
         )
     return (
         '<li class="task-row{finished}" data-task="{id}">'
@@ -2876,9 +2952,8 @@ def _task_bucket(task: Dict[str, Any], today: date) -> str:
     text = str(task.get("due") or "").strip()
     if not text:
         return "someday"
-    try:
-        day = date.fromisoformat(text[:10])
-    except ValueError:
+    day = tasks_module.due_date(text)
+    if day is None:
         return "someday"
     if day < today:
         return "overdue"

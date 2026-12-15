@@ -5,15 +5,16 @@ import json
 import os
 import re
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import ledger, memory, runtime, scheduler, ui, webhook
+from daythread import inbox, ledger, memory, runtime, scheduler, tasks, ui, webhook
 from daythread.db import canonical, connect, init_db, set_setting
 from daythread.server import ApiServer
 
@@ -972,6 +973,104 @@ class FactWhy(UiV2Test):
         self.conn.commit()
         self.assertEqual(self.get("/ui/facts/{}".format(fact["id"]))[0], 404)
         self.assertEqual(self.get("/ui/facts")[0], 404)
+
+
+class LocalDayTest(unittest.TestCase):
+    """The local calendar day rules for due values and all-day agenda rows."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self._tz = os.environ.get("TZ")
+
+    def tearDown(self):
+        if self._tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def set_tz(name):
+        os.environ["TZ"] = name
+        time.tzset()
+
+    def test_near_midnight_utc_due_uses_the_local_day(self):
+        self.set_tz("Asia/Shanghai")
+        due = "2026-12-15T23:30:00+00:00"
+        today = date(2026, 12, 15)
+        self.assertEqual(tasks.due_date(due), date(2026, 12, 16))
+        self.assertEqual(ui._task_when(due, today), "Dec 16")
+        self.assertEqual(ui._task_bucket({"due": due}, today), "upcoming")
+        self.assertEqual(inbox._due_day(due), date(2026, 12, 16))
+        self.assertEqual(ui._task_when("2026-12-15", today), "Today")
+        self.assertEqual(ui._task_bucket({"due": "2026-12-15"}, today), "today")
+        tasks.create_task(self.conn, title="late", due=due)
+        counts = tasks.summary(self.conn, today=today)
+        self.assertEqual(counts["today"], 0)
+        self.assertEqual(counts["upcoming"], 1)
+        self.assertEqual(counts["overdue"], 0)
+
+    def test_all_day_agenda_keeps_the_written_day_west_of_utc(self):
+        self.set_tz("America/New_York")
+        now = datetime.now().astimezone()
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        rows = [
+            (
+                "g",
+                "GOOGLE-ALLDAY-TODAY",
+                today.isoformat(),
+                tomorrow.isoformat(),
+            ),
+            (
+                "i",
+                "ICS-ALLDAY-TODAY",
+                today.isoformat() + "T00:00:00+00:00",
+                tomorrow.isoformat() + "T00:00:00+00:00",
+            ),
+            (
+                "t",
+                "TOMORROW-DATE-ONLY",
+                tomorrow.isoformat(),
+                (tomorrow + timedelta(days=1)).isoformat(),
+            ),
+            (
+                "m",
+                "LOCAL-EARLY-TODAY",
+                now.replace(hour=0, minute=10, second=0, microsecond=0)
+                .astimezone(timezone.utc)
+                .isoformat(),
+                None,
+            ),
+            (
+                "u",
+                "TIMED-MIDNIGHT-UTC-TODAY-LOCAL",
+                tomorrow.isoformat() + "T00:00:00+00:00",
+                tomorrow.isoformat() + "T01:00:00+00:00",
+            ),
+        ]
+        for identifier, title, start, end in rows:
+            self.conn.execute(
+                "INSERT INTO calendar_events(id, title, start, end, created_at)"
+                " VALUES(?,?,?,?,?)",
+                (identifier, title, start, end, now.isoformat()),
+            )
+        self.conn.commit()
+        rows = {row["title"]: row for row in ui.today_view(self.conn)["agenda"]}
+        self.assertIn("GOOGLE-ALLDAY-TODAY", rows)
+        self.assertIn("ICS-ALLDAY-TODAY", rows)
+        self.assertIn("LOCAL-EARLY-TODAY", rows)
+        self.assertIn("TIMED-MIDNIGHT-UTC-TODAY-LOCAL", rows)
+        self.assertNotIn("TOMORROW-DATE-ONLY", rows)
+        self.assertEqual(rows["GOOGLE-ALLDAY-TODAY"]["when"], "All day")
+        self.assertEqual(rows["ICS-ALLDAY-TODAY"]["when"], "All day")
+        self.assertEqual(rows["TIMED-MIDNIGHT-UTC-TODAY-LOCAL"]["when"], "19:00")
 
 
 if __name__ == "__main__":
