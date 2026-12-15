@@ -23,16 +23,17 @@ on:
     types: [opened, synchronize, reopened, edited]
 
 concurrency:
-  # One in-flight run per pull request and event class. Head events
-  # (`opened`/`synchronize`/`reopened`) share `ci-<pr>-head`: a newer head
-  # supersedes the *pending* run instead of queueing a second matrix on the same
-  # head. An `edited` body repair joins `ci-<pr>-repair` instead (#533), so a
-  # repair can never supersede a pending matrix on the same pull request (that
-  # would let the new head turn green with its tests never run), and the repair
-  # itself runs only the repair jobs below. A superseded pending run never
-  # starts, so it creates no check-run and `gh pr checks` never reports it.
-  # Because `labeled` is not a trigger (#538), a label flip cannot join either
-  # group at all: it can neither queue nor cancel a run.
+  # One in-flight run per pull request: a newer event supersedes the *pending*
+  # run instead of queueing a second full matrix on the same head. A superseded
+  # pending run never starts, so it creates no check-run and `gh pr checks`
+  # never reports it. Because `labeled` is not a trigger (#538), a label flip
+  # cannot join this group at all: it can neither queue nor cancel a run.
+  #
+  # #533: an `edited` repair stays in this same group (no event-class suffix), so
+  # it queues behind an in-flight head matrix and cannot publish `ci-ok` before
+  # it; heavy jobs skip, so the queued run is repair-only, not a second matrix.
+  # Splitting repairs into their own group let a repair finish green while the
+  # head's `ci-ok` was still pending (review on #583).
   #
   # `cancel-in-progress` is false on purpose: cancelling mid-flight poisons
   # `ci-ok`, the `needs:`-only aggregate, which has no cancellation handling and
@@ -40,9 +41,8 @@ concurrency:
   # drain a queue by cancelling runs.
   #
   # `push` falls back to `run_id`, i.e. a group of its own, because dropping a
-  # pending run on `main` would silently skip a merge commit's CI; the action
-  # suffix is `head` on push because `github.event.action` is empty there.
-  group: ci-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' && 'repair' || 'head' }}
+  # pending run on `main` would silently skip a merge commit's CI.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
 
 # Explicit least privilege (#236): the repo default is read today, but CI must
@@ -245,4 +245,22 @@ jobs:
       - name: No needed job failed or was cancelled
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+      - name: Head matrix legs must be green before a repair reports ci-ok
+        # #583: a repair skips the heavy legs, so read the head's latest
+        # check-runs: each heavy leg must be `completed`/`success` (missing or
+        # pending fails); `skipped` rows from this repair run are ignored.
+        if: github.event_name == 'pull_request' && github.event.action == 'edited'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+            --jq '.check_runs[] | [.name, .status, (.conclusion // ""), (.started_at // "")] | @tsv' \
+            > "$RUNNER_TEMP/head-checks.tsv"
+          for leg in 'test (3.9)' 'test (3.10)' 'test (3.11)' 'test (3.12)' typecheck docker-sandbox bwrap-sandbox sidecar; do
+            row="$(awk -F '\t' -v leg="$leg" '$1 == leg && $3 != "skipped" && $4 >= t { t=$4; s=$2; c=$3 } END { if (t) print s " " c; else print "missing" }' "$RUNNER_TEMP/head-checks.tsv")"
+            if [ "$row" != "completed success" ]; then
+              echo "head matrix leg '$leg' is not proven green: $row" >&2
+              exit 1
+            fi
+          done
       - run: echo "all ci checks passed"

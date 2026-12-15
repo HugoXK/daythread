@@ -216,9 +216,10 @@ records the cost. The trade-off is deliberate and has a price: a label
 applied after the matrix ran (a late `risk:T3`, say) does not re-run
 `security-review` by itself, so the check standing at that sha is stale with
 respect to the new label. Treat it as stale — request the repair through an
-event that still triggers `ci` (a body edit re-runs the whole matrix at the same
-head, security-review and `ci-ok` included; that is how `#532` was saved) or a
-new push, and do not merge a `risk:T3` PR on a `security-review` that started
+event that still triggers `ci` (a body edit runs only the repair jobs,
+`security-review` and `ci-ok`, at the same head without a matrix; that is how
+`#532` was saved) or a new push, and do not merge a `risk:T3` PR on a
+`security-review` that started
 before the label existed. What a label flip *does* still repaint is
 `review-gate.yml`, which keeps `labeled` and `unlabeled` in its trigger list
 (`review-gate.yml:5`): `review-gate-runner` and the advisory `review-gate`

@@ -22,20 +22,20 @@ on a commented-out line. YAML shapes the parser does not understand raise
 
 #533: `edited` stays as the repair path, but an edit run no longer starts the
 4-version matrix: heavy jobs skip on `pull_request.edited`, only `security-review`,
-`required-checks` and `ci-ok` run, and the concurrency group's event-class suffix
-keeps a repair from superseding a pending head matrix on the same pull request.
+`required-checks` and `ci-ok` run, the repair stays in the per-PR concurrency
+group (queued behind an in-flight head run), and `ci-ok` reads the head's latest
+check-runs so a pending or failed matrix fails the repair.
 
-Boundary: this is a structural guard on one workflow file. It cannot tell
-whether GitHub honours `concurrency` for a given event; it can only pin what
-the file declares. The negative controls at the bottom prove the guard rejects
-both shapes this card exists to keep apart: a labelled trigger (a matrix on
-unchanged bytes) and a dropped `edited` (no same-head repair path), plus the
-#533 regressions: a heavy job that runs on `edited`, a merged repair group, and
-a `ci-ok` that cannot see a failed or cancelled need.
+Boundary: structural guard on the workflow plus an executable check of the
+`ci-ok` head-matrix step against fixture check-runs. The negative controls prove
+the guard rejects a labelled trigger, a dropped `edited`, an unskipped heavy job,
+a blind `ci-ok`, and a repair without the head-matrix check.
 """
 
 import copy
-import re
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -82,7 +82,7 @@ CI_OK_NEEDS = [
 HEAVY_JOBS = ["test", "typecheck", "docker-sandbox", "bwrap-sandbox", "sidecar"]
 REPAIR_JOBS = ["security-review", "required-checks"]
 EDIT_SKIP_IF = "github.event_name != 'pull_request' || github.event.action != 'edited'"
-EVENT_CLASS_SUFFIX = "${{ github.event.action == 'edited' && 'repair' || 'head' }}"
+EDIT_REPAIR_IF = "github.event_name == 'pull_request' && github.event.action == 'edited'"
 
 # The shape #538 removes: `labeled` in the trigger list, i.e. a full matrix on
 # a head whose bytes nobody changed. #531 accumulated three `ci` runs on one
@@ -141,47 +141,38 @@ def load_workflow():
 
 
 def group_operands(group):
-    """The head-key `||` operands plus the #533 event-class suffix check.
+    """The two `||` operands of `concurrency.group`, whitespace-normalised.
 
-    #533 splits repairs into their own group so an `edited` run cannot
-    supersede a pending head matrix on the same pull request.
+    `${{ a || b }}` and `${{a||b}}` are the same GitHub expression, so the guard
+    compares operands instead of the spacing around them (#346 AC2).
     """
     assert isinstance(group, str) and group.startswith(GROUP_PREFIX), (
         "concurrency.group is {!r}, expected a {!r} prefix so every run of this "
         "workflow stays in the `ci` namespace".format(group, GROUP_PREFIX)
     )
     expression = group[len(GROUP_PREFIX) :].strip()
-    match = re.match(r"^\$\{\{\s*(.*?)\s*\}\}(.*)$", expression)
-    assert match, (
-        "concurrency.group is {!r}, expected `ci-${{{{ <key> || <fallback> }}}}"
-        "-{}`".format(group, EVENT_CLASS_SUFFIX)
+    assert expression.startswith("${{") and expression.endswith("}}"), (
+        "concurrency.group is {!r}, expected `ci-${{ <key> || <fallback> }}`".format(
+            group
+        )
     )
-    operands = tuple(part.strip() for part in match.group(1).split("||"))
+    operands = tuple(part.strip() for part in expression[3:-2].split("||"))
     assert len(operands) == 2, (
         "concurrency.group is {!r}, expected one `||` with two operands, got "
         "{!r}".format(group, operands)
-    )
-    suffix = re.sub(r"\s+", " ", match.group(2).strip())
-    expected = "-" + re.sub(r"\s+", " ", EVENT_CLASS_SUFFIX)
-    assert suffix == expected, (
-        "concurrency.group is {!r}: its event-class suffix is {!r}, expected "
-        "{!r} so an `edited` repair runs in its own group and cannot supersede a "
-        "pending head matrix on the same pull request (#533)".format(
-            group, suffix, expected
-        )
     )
     return operands
 
 
 def assert_group_operands(group):
-    """Require the PR-keyed head group with the #533 event-class suffix.
+    """Require `ci-${{ github.event.pull_request.number || github.run_id }}`.
 
-    Operand *order* is the rule, not the presence of the two names (#346 F1):
-    `github.run_id` on the left makes the group per-run (#314), and a ref-keyed
-    fallback lets two quick merges to `main` share a group, so a merge commit
-    silently gets no CI (#336). The suffix keeps `edited` repairs out of the
-    head group (#533), or a repair could replace a pending matrix and let the
-    new head turn green without its tests ever running.
+    Operand *order* is the rule, not the presence of the two names (#346 F1).
+    With `github.run_id` on the left the pull-request half is never reached —
+    `github.run_id` is non-empty on every event — so the group is per-run and
+    duplicate runs on one head come back (#314). With a ref-keyed fallback
+    instead, two quick merges to `main` share one group, the newer supersedes
+    the older *pending* run, and a merge commit silently gets no CI (#336).
     """
     operands = group_operands(group)
     assert operands == (GROUP_KEY, RUN_ID_KEY), (
@@ -197,7 +188,7 @@ def assert_group_operands(group):
 
 
 def assert_repair_scope(workflow):
-    """#533: `edited` runs the repair jobs only; a red or cancelled need fails ci-ok."""
+    """#533/#583: repair scope, aggregate failure handling, head-matrix proof."""
     jobs = workflow.get("jobs")
     assert isinstance(jobs, dict), "jobs: must be a mapping, got {!r}".format(jobs)
     for name in HEAVY_JOBS:
@@ -221,17 +212,23 @@ def assert_repair_scope(workflow):
         "jobs.ci-ok.if is {!r}, expected 'always()' (#533)".format(ci_ok.get("if"))
     )
     steps = ci_ok.get("steps")
-    guards = [
-        step for step in (steps if isinstance(steps, list) else [])
-        if isinstance(step, dict)
-        and "needs.*.result" in str(step.get("if", ""))
-        and "failure" in str(step.get("if", ""))
-        and "cancelled" in str(step.get("if", ""))
-    ]
+    step_list = steps if isinstance(steps, list) else []
+    guards = [s for s in step_list if isinstance(s, dict)
+              and "needs.*.result" in str(s.get("if", ""))
+              and "failure" in str(s.get("if", ""))
+              and "cancelled" in str(s.get("if", ""))]
     assert guards, "jobs.ci-ok has no step failing on failure/cancelled needs (#533)"
     assert "exit 1" in str(guards[0].get("run", "")), (
         "jobs.ci-ok failure guard must exit non-zero, got {!r}".format(guards[0].get("run"))
     )
+    head = [s for s in step_list if isinstance(s, dict)
+            and str(s.get("if", "")) == EDIT_REPAIR_IF
+            and "check-runs" in str(s.get("run", ""))]
+    assert head, "jobs.ci-ok has no edited-only step reading the head's check-runs (#583)"
+    assert "exit 1" in str(head[0].get("run", "")), (
+        "jobs.ci-ok head-matrix guard must exit non-zero, got {!r}".format(head[0].get("run"))
+    )
+    return head[0]
 
 
 def _on(workflow):
@@ -399,12 +396,6 @@ class CiTriggerTest(unittest.TestCase):
             self.assertNotIn("if", self.workflow["jobs"][name], name)
         self.assertEqual(self.workflow["jobs"]["ci-ok"].get("if"), "always()")
 
-    def test_repair_group_is_separate_from_head_group(self):
-        """#533: an `edited` repair cannot supersede a pending head matrix."""
-        group = self.workflow["concurrency"]["group"]
-        self.assertIn(EVENT_CLASS_SUFFIX, group)
-        assert_group_operands(group)
-
 
 class GuardTest(unittest.TestCase):
     def test_the_file_passes_the_guard(self):
@@ -478,8 +469,7 @@ class GuardTest(unittest.TestCase):
         # spacing in the live file (AC2 edits that spacing on purpose).
         operands = group_operands(live)
         self.assertEqual(set(operands), {GROUP_KEY, RUN_ID_KEY})
-        base_end = len(GROUP_PREFIX) + live[len(GROUP_PREFIX) :].index("}}") + 2
-        mutated = GROUP_PREFIX + "${{ " + " || ".join(reversed(operands)) + " }}" + live[base_end:]
+        mutated = GROUP_PREFIX + "${{ " + " || ".join(reversed(operands)) + " }}"
         self.assertNotEqual(mutated, live)
         self.assertIn(GROUP_KEY, mutated)
         self.assertIn(RUN_ID_KEY, mutated)
@@ -501,49 +491,78 @@ class GuardTest(unittest.TestCase):
             assert_trigger_policy(workflow)
         self.assertIn("concurrency", str(caught.exception))
 
-    def test_guard_detects_a_matrix_job_running_on_edited(self):
-        """#533: removing the edit skip puts the full matrix back on `edited`."""
-        workflow = copy.deepcopy(load_workflow())
-        workflow["jobs"]["test"].pop("if")
-        with self.assertRaises(AssertionError) as caught:
-            assert_repair_scope(workflow)
-        self.assertIn("jobs.test.if", str(caught.exception))
-        self.assertIn("edited", str(caught.exception))
+    def test_guard_rejects_repair_scope_mutations(self):
+        """#533/#583: unskipped heavy job, blind ci-ok or missing head check fails."""
+        def unskipped(w):
+            w["jobs"]["test"].pop("if")
 
-    def test_guard_detects_a_repair_merged_into_the_head_group(self):
-        """#533: without the event-class suffix a repair supersedes a matrix."""
-        workflow = copy.deepcopy(load_workflow())
-        live = workflow["concurrency"]["group"]
-        base_end = len(GROUP_PREFIX) + live[len(GROUP_PREFIX) :].index("}}") + 2
-        workflow["concurrency"]["group"] = live[:base_end]
-        with self.assertRaises(AssertionError) as caught:
-            assert_trigger_policy(workflow)
-        self.assertIn("event-class", str(caught.exception))
+        def blind_ci_ok(w):
+            w["jobs"]["ci-ok"]["steps"] = [{"run": 'echo "all ci checks passed"'}]
 
-    def test_guard_detects_ci_ok_blind_to_a_failed_need(self):
-        """#533: `always()` alone is not enough; failure/cancelled must fail."""
-        workflow = copy.deepcopy(load_workflow())
-        workflow["jobs"]["ci-ok"]["steps"] = [{"run": 'echo "all ci checks passed"'}]
-        with self.assertRaises(AssertionError) as caught:
-            assert_repair_scope(workflow)
-        self.assertIn("failure", str(caught.exception))
-        self.assertIn("cancelled", str(caught.exception))
+        def no_always(w):
+            w["jobs"]["ci-ok"].pop("if")
 
-    def test_guard_detects_ci_ok_skipped_after_a_failed_need(self):
-        """#533: without `always()` ci-ok is skipped instead of failing red."""
-        workflow = copy.deepcopy(load_workflow())
-        workflow["jobs"]["ci-ok"].pop("if")
-        with self.assertRaises(AssertionError) as caught:
-            assert_repair_scope(workflow)
-        self.assertIn("always()", str(caught.exception))
+        def skip_security(w):
+            w["jobs"]["security-review"]["if"] = "github.event.action != 'edited'"
 
-    def test_guard_detects_a_repair_job_that_does_not_run_on_edited(self):
-        """#533: skipping security-review on `edited` removes the repair path."""
-        workflow = copy.deepcopy(load_workflow())
-        workflow["jobs"]["security-review"]["if"] = "github.event.action != 'edited'"
-        with self.assertRaises(AssertionError) as caught:
-            assert_repair_scope(workflow)
-        self.assertIn("security-review", str(caught.exception))
+        def drop_head_check(w):
+            w["jobs"]["ci-ok"]["steps"] = [
+                s for s in w["jobs"]["ci-ok"]["steps"]
+                if "check-runs" not in str(s.get("run", ""))
+            ]
+
+        for mutate, needle in [
+            (unskipped, "jobs.test.if"),
+            (blind_ci_ok, "failure"),
+            (no_always, "always()"),
+            (skip_security, "security-review"),
+            (drop_head_check, "check-runs"),
+        ]:
+            with self.subTest(mutate.__name__):
+                workflow = copy.deepcopy(load_workflow())
+                mutate(workflow)
+                with self.assertRaises(AssertionError) as caught:
+                    assert_repair_scope(workflow)
+                self.assertIn(needle, str(caught.exception))
+
+    def test_ci_ok_repair_reads_the_head_matrix(self):
+        """#583: pending, failed or missing head legs fail a repair's ci-ok."""
+        legs = ["test ({})".format(v) for v in ("3.9", "3.10", "3.11", "3.12")] + HEAVY_JOBS[1:]
+        green = ["{}\tcompleted\tsuccess\t2026-12-15T14:20:{:02d}Z".format(leg, i)
+                 for i, leg in enumerate(legs)]
+
+        def flip(prefix, result):
+            return [row.replace("completed\tsuccess", result) if row.startswith(prefix) else row
+                    for row in green]
+
+        cases = [
+            ("green", green + ["typecheck\tcompleted\tskipped\t2026-12-15T14:21:00Z"], 0, ""),
+            ("pending", flip("test (3.10)", "in_progress\t"), 1, "test (3.10)"),
+            ("failed", flip("sidecar", "completed\tfailure"), 1, "sidecar"),
+            ("missing", [row for row in green if not row.startswith("typecheck")], 1, "typecheck"),
+        ]
+        for name, rows, want, needle in cases:
+            with self.subTest(name):
+                result = self._run_head_matrix_guard(rows)
+                self.assertEqual(result.returncode, want, result.stderr)
+                if needle:
+                    self.assertIn(needle, result.stderr)
+
+    def _run_head_matrix_guard(self, rows):
+        step = next(s for s in load_workflow()["jobs"]["ci-ok"]["steps"]
+                    if "check-runs" in str(s.get("run", "")))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checks = root / "checks.tsv"
+            checks.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            gh = root / "gh"
+            gh.write_text('#!/bin/sh\ncat "$FAKE_CHECKS"\n', encoding="utf-8")
+            gh.chmod(0o755)
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                       FAKE_CHECKS=str(checks), RUNNER_TEMP=str(root),
+                       GITHUB_REPOSITORY="HugoXK/daythread", GITHUB_SHA="deadbeef")
+            return subprocess.run(["bash", "-c", step["run"]], env=env,
+                                  capture_output=True, text=True)
 
 
 if __name__ == "__main__":
