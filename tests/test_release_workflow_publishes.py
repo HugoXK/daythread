@@ -575,6 +575,18 @@ class VerifyStepTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL", result.stderr)
 
+    def test_a_second_wheel_build_is_compared_before_upload(self):
+        run = run_of(step_named(BUILD, "Reproducible wheel check"))
+        self.assertIn('repro="$RUNNER_TEMP/repro-dist"', run)
+        self.assertIn("python3 -m pip wheel . -w \"$repro\"", run)
+        self.assertIn(
+            'python3 scripts/verify_release.py --repro-compare dist "$repro"', run
+        )
+        names = step_names(BUILD)
+        upload_index, _ = step_using(BUILD, "actions/upload-artifact")
+        self.assertLess(names.index(VERIFY), names.index("Reproducible wheel check"))
+        self.assertLess(names.index("Reproducible wheel check"), upload_index)
+
 
 class ThreeStateTest(unittest.TestCase):
     """Missing publishes, published-with-SHA256SUMS is a no-op, the rest refuse."""
