@@ -2238,6 +2238,7 @@ def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
     """
     found: List[Path] = []
     scanned = 0
+    capped = False
     unreadable = False
 
     def _onerror(_exc: OSError) -> None:
@@ -2261,6 +2262,10 @@ def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
             dirs[:] = []
         for name in sorted(names):
             if scanned >= FILES_MAX_SCANNED:
+                # #518: the budget stopped the walk only if this entry (or any
+                # later one, or a subdirectory) was left unread. Reaching the
+                # bound exactly on the last entry is a complete listing.
+                capped = True
                 break
             scanned += 1
             if name.startswith("."):
@@ -2276,9 +2281,13 @@ def _files_walk(root: Path) -> Tuple[List[Path], bool, bool]:
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
                 continue
             found.append(path)
-        if scanned >= FILES_MAX_SCANNED:
+        if capped:
             break
-    return found, scanned >= FILES_MAX_SCANNED, unreadable
+        if scanned >= FILES_MAX_SCANNED and dirs:
+            # Entries remain under a subdirectory that was never descended.
+            capped = True
+            break
+    return found, capped, unreadable
 
 
 def _files_title(path: Path, text: str) -> str:

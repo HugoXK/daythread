@@ -852,6 +852,43 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("next sync", notice)
         self.assertNotIn("drain", notice)
 
+    def test_local_files_exact_scan_budget_is_complete(self):
+        # #518: the scan bound is spent when the walk *stops*, not when the
+        # count reaches it. A tree whose last entry lands exactly on
+        # FILES_MAX_SCANNED was read whole, so the mirror may delete rows.
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        for index in range(5):
+            (root / "n{:04d}.md".format(index)).write_text("# note", encoding="utf-8")
+        with mock.patch.object(connectors, "FILES_MAX_SCANNED", 5):
+            exact = connectors._sync_local_files(now, state={"path": str(root)})
+            self.assertEqual(len(exact), 5)
+            self.assertTrue(exact.complete)
+            self.assertFalse(exact.capped)
+            self.assertIsNone(exact.cap_reason)
+
+            (root / "n9999.md").write_text("# one more", encoding="utf-8")
+            over = connectors._sync_local_files(now, state={"path": str(root)})
+            self.assertEqual(len(over), 5)
+            self.assertFalse(over.complete)
+            self.assertTrue(over.capped)
+
+    def test_local_files_exact_scan_budget_in_a_subdirectory_is_complete(self):
+        # The bound is spent by the last *scanned* entry; a subdirectory that is
+        # never descended is still a truncation, exactly one entry over.
+        root = Path(self.tmp.name) / "notes"
+        (root / "sub").mkdir(parents=True)
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        for index in range(4):
+            (root / "n{:04d}.md".format(index)).write_text("# note", encoding="utf-8")
+        (root / "sub" / "deep.md").write_text("# deep", encoding="utf-8")
+        with mock.patch.object(connectors, "FILES_MAX_SCANNED", 5):
+            exact = connectors._sync_local_files(now, state={"path": str(root)})
+            self.assertEqual(len(exact), 5)
+            self.assertTrue(exact.complete)
+            self.assertFalse(exact.capped)
+
     def test_a_document_cap_cut_names_the_bound(self):
         root = self._notes(connectors.FILES_MAX_DOCUMENTS + 1)
         set_setting(self.conn, "connector.local.files.path", str(root))
