@@ -16,7 +16,7 @@ A scenario is an object with these keys (no others):
 | `invariant` | one invariant name or a list; checked on every attempt that executes; `home_isolated` always runs too |
 | `expect` | `pass` (the run completes) or `fail` (the fault kills the run) |
 | `expect_reason` | required with `expect: fail`: `crashed` or `timeout`; any other failure (a body error, say) is reported as `unexpected_failure` |
-| `quarantine` | optional bool; accepted but not enforced in this slice |
+| `quarantine` | optional object `{owner, expires[, reason]}`; both `owner` and an ISO `YYYY-MM-DD` `expires` are required, and an expired entry fails the run |
 
 Available invariants: `ledger_preserved`, `no_duplicate_effect`,
 `no_real_network`, `home_isolated`, `clock_jump_sane`, `disk_full_named`,
@@ -26,8 +26,30 @@ Available invariants: `ledger_preserved`, `no_duplicate_effect`,
 Slice C faults come from `tests/chaos/env.py`: a clock jump during a write
 (forward/backward), a full disk or torn write, a dropped network retry, an
 expired run lease, and a 5xx relay. A forward clock jump that dates a committed
-row in the future must carry an explicit `marker` on the outcome
+row in the future must carry an explicit `marker` in the report row
 (`clock-jump_sane` refuses an unmarked future row).
+
+## Suites and the recovery report
+
+```sh
+DAYTHREAD_CHAOS=1 python3 -m tests.chaos.harness --suite pr-subset
+DAYTHREAD_CHAOS=1 python3 -m tests.chaos.harness --suite nightly
+python3 -m tests.chaos.harness --verify-report bench/recovery-report-pr-subset.json
+```
+
+`pr-subset` runs one scenario per fault family (under 2 minutes) and writes
+`bench/recovery-report-pr-subset.json`; `nightly` runs every checked-in
+scenario (under 20 minutes) and writes `bench/recovery-report-nightly.json`.
+Rows sit next to `bench/baselines/` and carry `scenario, fault, invariant,
+result, recovery_ms`; `recovery_ms` is measured around the recovery window
+(for example `resume_run` after a torn write or expired lease), not estimated.
+`--report <path>` overrides the output path, and `--verify-report <path>` reads
+a report back, refusing a missing file, missing field, negative or non-numeric
+`recovery_ms`, or an unknown fault (exit 2). A missing report is never a pass.
+
+A quarantined scenario is recorded with `result: quarantined` and is not run.
+An expired quarantine is recorded as `fail`, names the expiry in `detail`, and
+makes the suite exit 4. A report write failure makes the suite exit 5.
 
 A declared invariant is checked on completed, crashed and timed-out attempts,
 against the store the attempt left behind. `home_isolated` is always added, so
@@ -49,11 +71,15 @@ store, and `observed_rows`/`final_rows` show what was compared.
 Exit codes: `0` pass, `1` crash or timeout (temp home kept), `2` bad input or
 `DAYTHREAD_CHAOS` unset, `3` unsupported on this platform, `4` invariant
 violated, `expect: fail` did not fail, or the failure reason differed from
-`expect_reason` (temp home kept). The runner prints one JSON record per
-attempt; `home` is the absolute temp-home path it kept,
-`invariants_checked` lists what actually ran, and `ledger_rows` counts the
-committed rows in the reopened store (a kept home with zero rows is reported as
-such instead of passing for a database that merely has a schema).
+`expect_reason` (temp home kept), `5` a recovery report could not be written or
+read back. The runner prints one JSON record per attempt; `home` is the
+absolute temp-home path it kept, `invariants_checked` lists what actually ran,
+and `ledger_rows` counts the committed rows in the reopened store (a kept home
+with zero rows is reported as such instead of passing for a database that
+merely has a schema). A suite run prints one summary JSON object
+(`mode`, `report`, `rows`, `exit`) and exits with the aggregate code. A
+scenario whose declared `expect: fail` reason occurred and whose invariants
+held is a gate pass in the report.
 
 The delivery fault is staged by `crash-after-delivery`: the effect lands in the
 outbox, the process dies before the step result is recorded. On the kept home,
