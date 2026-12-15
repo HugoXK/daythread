@@ -1,0 +1,436 @@
+"""Host-facing connector adapter protocol (#83, slice B).
+
+A connector adapter is the in-process seam between one connector's provider
+logic and the Daythread host.  The adapter owns *what* to ask the provider and
+how to map its answers; the host owns *how* the request travels: transport,
+egress policy, quota, tokens and audit.  Adapter code therefore never opens a
+socket, never imports ``urllib`` and never reads a credential by itself.
+
+The protocol is synchronous and has five entry points:
+
+``manifest()``
+    The connector's schema-v1 manifest dictionary, identical to the one the
+    registry publishes (and therefore the same canonical digest).
+``sync(ctx, cursor)``
+    Fetch one full sync pass with the injected :class:`ConnectorContext` and
+    the persisted cursor (an opaque ``dict``).  Returns a :class:`SyncResult`:
+    a list of connector items carrying the pass flags and the *final* cursor.
+    Provider pagination happens inside the adapter; a provider continuation
+    cursor is followed until the provider reports the end, and a malformed
+    cursor is a mapped :class:`ProviderError`, never a silent truncation.
+``action(ctx, name, args)``
+    Run one declared manifest action.  An action the manifest does not declare
+    is refused with ``ValidationError`` before anything reaches the provider;
+    invalid arguments are refused the same way.
+``verify_webhook(ctx, headers, body)``
+    Verify a signed delivery with the injected clock and webhook secret.  A
+    valid delivery returns the documented event dictionary; a tampered body or
+    signature raises :class:`InvalidWebhookSignature` (``invalid_signature``)
+    and emits no event.
+``health(ctx)``
+    Report a structured status dictionary and never crash on a provider
+    failure: ``{ok, connector, status, checked_at, error?}``.
+
+``action_names()`` is the adapter's honest declaration of which actions it
+implements; the conformance harness compares it two-way against ``manifest()``
+so drift in either direction fails closed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional
+
+from .errors import DaythreadError, ProviderError, ValidationError
+
+#: A valid webhook delivery may be at most this many seconds from the clock.
+WEBHOOK_MAX_AGE = 300
+SIGNATURE_HEADER = "X-Daythread-Signature"
+TIMESTAMP_HEADER = "X-Daythread-Timestamp"
+WEBHOOK_SIGNATURE_PREFIX = "sha256="
+
+
+class InvalidWebhookSignature(ValidationError):
+    """A webhook delivery whose signature or freshness does not verify.
+
+    It maps to the existing ``invalid_signature`` catalog entry so a caller can
+    branch on the code, while still being a ``ValidationError`` for the
+    command boundary.
+    """
+
+    code = "invalid_signature"
+
+
+@dataclass
+class ConnectorContext:
+    """Everything the host injects into one adapter call.
+
+    ``http`` is the host-owned transport seam: it accepts a URL plus the same
+    keyword arguments as ``connectors._http_json`` (``method``, ``body``,
+    ``extra_headers``, ``want_headers``) and returns parsed JSON (or a
+    ``(payload, headers)`` pair when ``want_headers`` is true).  It already
+    carries the credential, retries, quota accounting and error mapping, so
+    the adapter never handles a token or a raw socket.  ``clock`` is callable
+    and injected so tests and the conformance harness stay deterministic.
+    """
+
+    connector_id: str
+    http: Callable[..., Any]
+    clock: Callable[[], datetime]
+    conn: Any = None
+    home: Any = None
+    webhook_secret: Optional[str] = None
+
+    def now(self) -> datetime:
+        moment = self.clock()
+        if moment.tzinfo is None:
+            return moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc)
+
+
+class SyncResult(list):
+    """A full sync pass: the items plus what the host needs to persist.
+
+    It is a ``list`` of connector items so the existing host dispatch can keep
+    slicing and counting it unchanged.  ``complete``/``capped``/``cap_reason``/
+    ``cap_limit`` mirror the flags built-in syncs already return; ``cursor`` is
+    the final cursor the host persists for the next sync and ``next_cursor`` is
+    the provider continuation cursor the protocol reports (``None`` once the
+    provider has no more pages).
+    """
+
+    def __init__(
+        self,
+        items: List[Dict[str, Any]],
+        *,
+        complete: bool = True,
+        capped: bool = False,
+        pages: int = 1,
+        cap_reason: Optional[str] = None,
+        cap_limit: Optional[int] = None,
+        cursor: Optional[Dict[str, Any]] = None,
+        next_cursor: Optional[str] = None,
+    ) -> None:
+        super().__init__(items)
+        self.complete = complete
+        self.capped = capped
+        self.pages = pages
+        self.cap_reason = cap_reason
+        self.cap_limit = cap_limit
+        self.cursor = dict(cursor) if isinstance(cursor, dict) else {}
+        self.next_cursor = next_cursor
+
+
+class ConnectorAdapter:
+    """Base class for a first-party or third-party connector adapter."""
+
+    connector_id = ""
+
+    def manifest(self) -> Dict[str, Any]:  # pragma: no cover - interface method
+        raise NotImplementedError
+
+    def action_names(self) -> List[str]:
+        """The actions this adapter implements; defaults to its manifest."""
+        manifest = self.manifest()
+        actions = manifest.get("actions") if isinstance(manifest, dict) else None
+        return [
+            str(item.get("name"))
+            for item in (actions or [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+
+    def sync(self, ctx: ConnectorContext, cursor: Dict[str, Any]) -> SyncResult:
+        raise NotImplementedError  # pragma: no cover - interface method
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        raise NotImplementedError  # pragma: no cover - interface method
+
+    def verify_webhook(
+        self, ctx: ConnectorContext, headers: Any, body: bytes
+    ) -> Dict[str, Any]:
+        raise NotImplementedError  # pragma: no cover - interface method
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        raise NotImplementedError  # pragma: no cover - interface method
+
+
+def _header(headers: Any, name: str) -> Optional[str]:
+    """Read one header from a mapping or a request-like object, case-insensitively."""
+    if headers is None:
+        return None
+    try:
+        value = headers.get(name)
+        if value is not None:
+            return str(value)
+    except AttributeError:
+        pass
+    lowered = name.lower()
+    try:
+        for key, value in headers.items():
+            if str(key).lower() == lowered:
+                return str(value)
+    except (AttributeError, TypeError):
+        return None
+    return None
+
+
+class GitHubNotificationsAdapter(ConnectorAdapter):
+    """The ``github.notifications`` built-in routed through the protocol.
+
+    The provider logic and item mapping are the ones the connector shipped
+    before slice B; only the transport is now the injected ``ctx.http`` seam
+    and the pass returns a :class:`SyncResult`.  All wire parsing stays here,
+    so the adapter never imports ``urllib`` and the host keeps tokens, quota
+    and error mapping.
+    """
+
+    connector_id = "github.notifications"
+    ACTIONS = ("list_notifications",)
+
+    def manifest(self) -> Dict[str, Any]:
+        return {
+            "id": "github.notifications",
+            "name": "GitHub Notifications",
+            "version": "1.0.0",
+            "auth": "oauth2",
+            "scopes": ["notifications"],
+            "actions": [{"name": "list_notifications", "risk": "read"}],
+            "description": "Read unread GitHub notification threads (read-only).",
+            "oauth_provider": "github",
+            "local_path": "file",
+        }
+
+    def action_names(self) -> List[str]:
+        return list(self.ACTIONS)
+
+    def sync(
+        self, ctx: ConnectorContext, cursor: Dict[str, Any]
+    ) -> SyncResult:
+        from . import connectors as host
+
+        now = ctx.now()
+        threads: List[Any] = []
+        pages = 0
+        next_url: Optional[str] = (
+            host.GITHUB_API
+            + "/notifications?all=false&per_page={}".format(host.GITHUB_PAGE_SIZE)
+        )
+        complete = False
+        cap_reason: Optional[str] = None
+        cap_limit: Optional[int] = None
+        while next_url is not None:
+            payload, headers = ctx.http(
+                next_url,
+                extra_headers=host.GITHUB_HEADERS,
+                want_headers=True,
+            )
+            page = host._json_list(payload)
+            threads.extend(page)
+            pages += 1
+            link = headers.get("link", "")
+            candidate = host._github_next_url(link)
+            if len(page) < host.GITHUB_PAGE_SIZE:
+                complete = True
+                break
+            if candidate and pages < host.GITHUB_MAX_PAGES:
+                next_url = candidate
+                continue
+            if host._github_advertises_next(link) and not host.GITHUB_NEXT_LINK_RE.search(
+                link or ""
+            ):
+                # The provider claimed a next page without a parseable cursor.
+                # Dropping it would look like the end of the feed, so surface
+                # the malformed cursor as the mapped provider error instead.
+                raise ProviderError(
+                    "provider returned a malformed pagination cursor in Link header"
+                )
+            # A full page that advertises a next page we may not follow (foreign
+            # host or page cap) means more threads remain. A full page whose
+            # Link header names only prev/first is the provider's last page.
+            # Missing header information proves nothing, so the pass stays
+            # incomplete.
+            complete = bool(headers) and not host._github_advertises_next(link)
+            if not complete:
+                if candidate:
+                    cap_reason, cap_limit = "pages", host.GITHUB_MAX_PAGES
+                elif host._github_advertises_next(link):
+                    cap_reason = "provider"
+            break
+        items: List[Dict[str, Any]] = []
+        for thread in threads:
+            if not isinstance(thread, dict) or thread.get("id") is None:
+                continue
+            if thread.get("unread") is False:
+                continue
+            subject = (
+                thread.get("subject") if isinstance(thread.get("subject"), dict) else {}
+            )
+            repository = (
+                thread.get("repository")
+                if isinstance(thread.get("repository"), dict)
+                else {}
+            )
+            repo = host._github_repo_name(repository.get("full_name"))
+            reason = str(thread.get("reason") or "").strip()
+            subject_type = str(subject.get("type") or "").strip()
+            body = host._github_web_url(subject.get("url")) or str(
+                repository.get("html_url") or ""
+            )
+            items.append(
+                {
+                    "kind": "message",
+                    "external_id": "notification:{}".format(thread.get("id")),
+                    "payload": {
+                        "sender": repo or "GitHub",
+                        "subject": str(subject.get("title") or "").strip()
+                        or "GitHub notification",
+                        "snippet": " · ".join(
+                            part for part in (reason, subject_type) if part
+                        )
+                        or "notification",
+                        "body": body,
+                        "ts": thread.get("updated_at") or now.isoformat(),
+                        "unread": True,
+                        "subject_type": subject_type,
+                    },
+                }
+            )
+        return SyncResult(
+            items,
+            complete=complete,
+            capped=not complete,
+            pages=pages,
+            cap_reason=cap_reason,
+            cap_limit=cap_limit,
+            cursor={},
+            next_cursor=None,
+        )
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        if name not in self.ACTIONS:
+            raise ValidationError("unknown action {} for {}".format(name, self.connector_id))
+        if not isinstance(args, dict):
+            raise ValidationError("arguments must be an object")
+        if ctx.conn is None:
+            raise ValidationError("connector storage is unavailable for {}".format(name))
+        items = host.list_items(ctx.conn, self.connector_id, kind="message")
+        return {"items": items, "count": len(items)}
+
+    def verify_webhook(
+        self, ctx: ConnectorContext, headers: Any, body: bytes
+    ) -> Dict[str, Any]:
+        secret = ctx.webhook_secret
+        if not secret:
+            raise InvalidWebhookSignature("webhook secret is not configured")
+        if not isinstance(body, (bytes, bytearray)):
+            raise ValidationError("webhook body must be bytes")
+        raw = bytes(body)
+        timestamp = _header(headers, TIMESTAMP_HEADER)
+        signature = _header(headers, SIGNATURE_HEADER)
+        if not timestamp or not signature:
+            raise InvalidWebhookSignature("webhook signature headers are missing")
+        # Header values are attacker-controlled. Keep parsing strictly ASCII:
+        # int() accepts non-ASCII decimal digits, and compare_digest raises on
+        # non-ASCII strings; both must map to invalid_signature, never leak a
+        # raw TypeError/UnicodeEncodeError to the caller.
+        if not timestamp.isascii() or not timestamp.isdigit():
+            raise InvalidWebhookSignature("webhook timestamp is malformed")
+        try:
+            moment = int(timestamp)
+        except (TypeError, ValueError):
+            raise InvalidWebhookSignature("webhook timestamp is malformed") from None
+        if abs(int(ctx.now().timestamp()) - moment) > WEBHOOK_MAX_AGE:
+            raise InvalidWebhookSignature("webhook timestamp is outside the allowed window")
+        digest = hmac.new(
+            str(secret).encode("utf-8"),
+            timestamp.encode("ascii") + b"." + raw,
+            hashlib.sha256,
+        ).hexdigest()
+        expected = (WEBHOOK_SIGNATURE_PREFIX + digest).encode("ascii")
+        try:
+            actual = signature.encode("utf-8")
+        except (AttributeError, TypeError, UnicodeError):
+            raise InvalidWebhookSignature("webhook signature does not verify") from None
+        if not hmac.compare_digest(actual, expected):
+            raise InvalidWebhookSignature("webhook signature does not verify")
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ValidationError("webhook payload is not valid JSON") from None
+        if not isinstance(payload, dict):
+            raise ValidationError("webhook payload must be a JSON object")
+        event_name = _header(headers, "X-Daythread-Event") or str(
+            payload.get("event") or "notification"
+        )
+        delivery_id = _header(headers, "X-Daythread-Delivery") or payload.get(
+            "delivery_id"
+        )
+        return {
+            "connector": self.connector_id,
+            "event": event_name,
+            "delivery_id": str(delivery_id) if delivery_id is not None else None,
+            "verified": True,
+            "payload": payload,
+        }
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        from . import connectors as host
+
+        checked_at = ctx.now().isoformat()
+        try:
+            ctx.http(
+                host.GITHUB_API + "/notifications?all=false&per_page=1",
+                extra_headers=host.GITHUB_HEADERS,
+            )
+        except DaythreadError as exc:
+            return {
+                "ok": False,
+                "connector": self.connector_id,
+                "status": "unhealthy",
+                "checked_at": checked_at,
+                "error": {
+                    "code": exc.code,
+                    "retryable": bool(exc.retryable),
+                    "message": str(exc),
+                },
+            }
+        return {
+            "ok": True,
+            "connector": self.connector_id,
+            "status": "healthy",
+            "checked_at": checked_at,
+        }
+
+
+_ADAPTERS: Dict[str, ConnectorAdapter] = {}
+
+
+def register_adapter(adapter: ConnectorAdapter) -> ConnectorAdapter:
+    """Register (or replace) the adapter serving ``adapter.connector_id``."""
+    if not isinstance(adapter, ConnectorAdapter):
+        raise ValidationError("adapter must implement ConnectorAdapter")
+    if not isinstance(adapter.connector_id, str) or not adapter.connector_id:
+        raise ValidationError("adapter must declare a connector_id")
+    _ADAPTERS[adapter.connector_id] = adapter
+    return adapter
+
+
+def get_adapter(connector_id: str) -> Optional[ConnectorAdapter]:
+    return _ADAPTERS.get(connector_id)
+
+
+def adapter_ids() -> List[str]:
+    return sorted(_ADAPTERS)
+
+
+register_adapter(GitHubNotificationsAdapter())

@@ -63,6 +63,7 @@ DOCUMENTED_JSON_ARGV = [
     ["budget", "set", "--run", "max_tokens=1000"],
     ["connector", "token", "status"],
     ["connector", "validate", "connector.json"],
+    ["connector", "test", "github.notifications"],
     ["consent", "revoke", "1"],
     ["db", "migrate"],
     ["dlp", "scan", "--file", "notes.txt"],
