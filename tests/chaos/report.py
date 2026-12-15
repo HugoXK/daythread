@@ -2,12 +2,13 @@
 
 The report is one row per scenario with the five fields the issue names --
 ``scenario, fault, invariant, result, recovery_ms`` -- and the reader refuses
-anything it cannot account for: a missing report, a missing field, a negative
-or non-numeric ``recovery_ms`` and an unknown fault are errors, never a skipped
-line.
+anything it cannot account for: a missing report, a missing field, a negative,
+non-numeric or non-finite ``recovery_ms``, an empty row list, an unknown mode
+and an unknown fault are errors, never a skipped line.
 """
 
 import json
+import math
 import os
 import tempfile
 from datetime import date, datetime, timezone
@@ -124,6 +125,10 @@ def validate_row(row, faults):
         raise ReportError("report row for {!r} has non-numeric recovery_ms {!r}".format(
             row["scenario"], recovery
         ))
+    if not math.isfinite(recovery):
+        raise ReportError("report row for {!r} has non-finite recovery_ms {!r}".format(
+            row["scenario"], recovery
+        ))
     if recovery < 0:
         raise ReportError("report row for {!r} has negative recovery_ms {!r}".format(
             row["scenario"], recovery
@@ -134,15 +139,34 @@ def validate_row(row, faults):
 def validate_rows(rows, faults):
     if not isinstance(rows, list):
         raise ReportError("report 'rows' must be a list")
+    if not rows:
+        raise ReportError("report 'rows' must not be empty")
     for row in rows:
         validate_row(row, faults)
     return rows
 
 
+def validate_report(document, faults, label="recovery report"):
+    if not isinstance(document, dict):
+        raise ReportError("{} is not a JSON object".format(label))
+    if document.get("format") != REPORT_FORMAT:
+        raise ReportError("{} has an unexpected format".format(label))
+    mode = document.get("mode")
+    if mode not in REPORT_PATH_NAMES:
+        raise ReportError(
+            "{} has missing or unknown mode {!r}; accepted: {}".format(
+                label, mode, ", ".join(sorted(REPORT_PATH_NAMES))
+            )
+        )
+    validate_rows(document.get("rows"), faults)
+    return document
+
+
 def write_report(path, mode, rows, faults):
     """Write the report atomically, then read it back; a missing report fails."""
     path = Path(path)
-    report = {"format": REPORT_FORMAT, "mode": mode, "rows": validate_rows(rows, faults)}
+    report = {"format": REPORT_FORMAT, "mode": mode, "rows": rows}
+    validate_report(report, faults, label="recovery report {}".format(path))
     handle = None
     tmp_name = None
     try:
@@ -173,9 +197,7 @@ def write_report(path, mode, rows, faults):
         read_back = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ReportError("recovery report {} could not be read back: {}".format(path, exc))
-    if read_back.get("format") != REPORT_FORMAT:
-        raise ReportError("recovery report {} has an unexpected format".format(path))
-    validate_rows(read_back.get("rows"), faults)
+    validate_report(read_back, faults, label="recovery report {}".format(path))
     return path
 
 
@@ -192,7 +214,5 @@ def load_report(path, faults):
         report = json.loads(text)
     except ValueError as exc:
         raise ReportError("recovery report {} is not valid JSON: {}".format(path, exc))
-    if not isinstance(report, dict) or report.get("format") != REPORT_FORMAT:
-        raise ReportError("recovery report {} has an unexpected format".format(path))
-    validate_rows(report.get("rows"), faults)
+    validate_report(report, faults, label="recovery report {}".format(path))
     return report

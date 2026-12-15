@@ -44,8 +44,10 @@ Rows sit next to `bench/baselines/` and carry `scenario, fault, invariant,
 result, recovery_ms`; `recovery_ms` is measured around the recovery window
 (for example `resume_run` after a torn write or expired lease), not estimated.
 `--report <path>` overrides the output path, and `--verify-report <path>` reads
-a report back, refusing a missing file, missing field, negative or non-numeric
-`recovery_ms`, or an unknown fault (exit 2). A missing report is never a pass.
+a report back, refusing a missing file, a missing or unknown `mode`, an empty
+`rows` list, a missing field, a negative, non-numeric or non-finite
+`recovery_ms`, or an unknown fault (exit 2). An empty scenario directory is a
+bad input (exit 2), not an empty green report; a missing report is never a pass.
 
 A quarantined scenario is recorded with `result: quarantined` and is not run.
 An expired quarantine is recorded as `fail`, names the expiry in `detail`, and

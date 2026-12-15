@@ -1184,6 +1184,8 @@ def run_suite(
         scenario_dir or (default_repo_root() / "bench" / "chaos" / "scenarios")
     )
     specs = [load_scenario(path) for path in sorted(directory.glob("*.json"))]
+    if not specs:
+        raise ScenarioError("no scenario files found in {}".format(directory))
     if mode == "pr-subset":
         by_name = {spec["name"]: spec for spec in specs}
         missing = [name for name in report.PR_SUBSET if name not in by_name]

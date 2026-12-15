@@ -22,6 +22,18 @@ REPO = Path(__file__).resolve().parents[1]
 SCENARIOS = REPO / "bench" / "chaos" / "scenarios"
 
 
+def _valid_row(**overrides):
+    row = {
+        "scenario": "s",
+        "fault": "disk",
+        "invariant": "disk_full_named",
+        "result": "pass",
+        "recovery_ms": 1.5,
+    }
+    row.update(overrides)
+    return row
+
+
 def _run_cli(argv, env="1"):
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.dict(os.environ, {harness.ENV_FLAG: env}):
@@ -187,6 +199,76 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("not found", err)
 
+    def test_an_empty_report_and_empty_nightly_suite_are_not_green(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = root / "empty.json"
+            empty.write_text(
+                json.dumps(
+                    {
+                        "format": report.REPORT_FORMAT,
+                        "mode": "nightly",
+                        "rows": [],
+                    }
+                )
+            )
+            with self.assertRaises(report.ReportError) as caught:
+                report.load_report(empty, harness.FAULTS)
+            self.assertIn("empty", str(caught.exception))
+            code, _out, err = _run_cli(["--verify-report", str(empty)])
+            self.assertEqual(code, 2)
+            self.assertIn("empty", err)
+
+            written = root / "written.json"
+            with self.assertRaises(report.ReportError):
+                report.write_report(written, "nightly", [], harness.FAULTS)
+            self.assertFalse(written.exists())
+
+            scenarios = root / "no-scenarios"
+            scenarios.mkdir()
+            out = root / "nightly.json"
+            with self.assertRaises(harness.ScenarioError) as caught:
+                harness.run_suite("nightly", scenario_dir=scenarios, report_path=out)
+            self.assertIn("no scenario", str(caught.exception))
+            self.assertFalse(out.exists())
+
+    def test_malformed_mode_and_non_finite_recovery_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "report.json"
+            for mode in (None, "", "nonsense"):
+                document = {
+                    "format": report.REPORT_FORMAT,
+                    "rows": [_valid_row()],
+                }
+                if mode is not None:
+                    document["mode"] = mode
+                path.write_text(json.dumps(document))
+                with self.subTest(mode=mode):
+                    with self.assertRaises(report.ReportError) as caught:
+                        report.load_report(path, harness.FAULTS)
+                    self.assertIn("mode", str(caught.exception))
+                    code, _out, err = _run_cli(["--verify-report", str(path)])
+                    self.assertEqual(code, 2)
+                    self.assertIn("mode", err)
+            for value in (float("nan"), float("inf"), float("-inf")):
+                path.write_text(
+                    json.dumps(
+                        {
+                            "format": report.REPORT_FORMAT,
+                            "mode": "nightly",
+                            "rows": [_valid_row(recovery_ms=value)],
+                        }
+                    )
+                )
+                with self.subTest(recovery_ms=value):
+                    with self.assertRaises(report.ReportError) as caught:
+                        report.load_report(path, harness.FAULTS)
+                    self.assertIn("recovery_ms", str(caught.exception))
+                    code, _out, err = _run_cli(["--verify-report", str(path)])
+                    self.assertEqual(code, 2)
+                    self.assertIn("recovery_ms", err)
+
     def test_report_write_failure_fails_the_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             blocker = Path(tmp) / "blocker"
@@ -195,7 +277,7 @@ class ReportTest(unittest.TestCase):
                 report.write_report(
                     blocker / "report.json",
                     "nightly",
-                    [],
+                    [_valid_row()],
                     harness.FAULTS,
                 )
             code, _out, err = _run_cli(
