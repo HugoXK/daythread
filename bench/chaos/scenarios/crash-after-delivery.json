@@ -1,0 +1,10 @@
+{
+  "expect": "fail",
+  "expect_reason": "crashed",
+  "fault": "delivery",
+  "invariant": [
+    "ledger_preserved"
+  ],
+  "name": "crash-after-delivery",
+  "point": "kill_after_delivery"
+}

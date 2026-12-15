@@ -1,0 +1,9 @@
+{
+  "expect": "pass",
+  "fault": "network",
+  "invariant": [
+    "no_real_network"
+  ],
+  "name": "network-refused",
+  "point": "connection_fault"
+}

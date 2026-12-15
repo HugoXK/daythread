@@ -1,0 +1,9 @@
+{
+  "expect": "pass",
+  "fault": "clock",
+  "invariant": [
+    "home_isolated"
+  ],
+  "name": "clock-frozen-egress",
+  "point": "frozen_egress_clock"
+}

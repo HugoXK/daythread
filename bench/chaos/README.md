@@ -1,0 +1,55 @@
+# Chaos scenarios
+
+One JSON file per scenario, run by `tests/chaos/harness.py`:
+
+```sh
+DAYTHREAD_CHAOS=1 python3 -m tests.chaos.harness bench/chaos/scenarios/network-refused.json
+```
+
+A scenario is an object with these keys (no others):
+
+| key | meaning |
+| --- | --- |
+| `name` | record name; must be non-empty |
+| `fault` | one shipped injector: `crash`, `delivery`, `network`, `clock` |
+| `point` | one seam that injector exposes (the runner lists them on a bad value) |
+| `invariant` | one invariant name or a list; checked on every attempt that executes; `home_isolated` always runs too |
+| `expect` | `pass` (the run completes) or `fail` (the fault kills the run) |
+| `expect_reason` | required with `expect: fail`: `crashed` or `timeout`; any other failure (a body error, say) is reported as `unexpected_failure` |
+| `quarantine` | optional bool; accepted but not enforced in this slice |
+
+Available invariants: `ledger_preserved`, `no_duplicate_effect`,
+`no_real_network`, `home_isolated`.
+
+A declared invariant is checked on completed, crashed and timed-out attempts,
+against the store the attempt left behind. `home_isolated` is always added, so
+a crash cannot skip the one check that matters most for a kept temp home. A
+check that raises is reported as a violation instead of ending the run.
+
+`ledger_preserved` compares the reopened store against the rows committed as of
+the fault point: the body's `ctx.observe()` after `propose_plan` opens the
+window, the runner extends that snapshot at every commit boundary afterwards,
+and the window ends at the last commit before the fault. So the rows `approve`
+commits are in scope, and a result says whether the run lost committed rows,
+not whether it still agrees with itself. A commit that would shrink the
+snapshot does not replace it, so the loss stays visible. The record's
+`observed_by` names who opened the window (`body` or `runner`): the runner's
+own snapshot happens after the fault, so a body that never observes is reported
+as a violation (exit 4) rather than passing against the runner's copy of the
+store, and `observed_rows`/`final_rows` show what was compared.
+
+Exit codes: `0` pass, `1` crash or timeout (temp home kept), `2` bad input or
+`DAYTHREAD_CHAOS` unset, `3` unsupported on this platform, `4` invariant
+violated, `expect: fail` did not fail, or the failure reason differed from
+`expect_reason` (temp home kept). The runner prints one JSON record per
+attempt; `home` is the absolute temp-home path it kept,
+`invariants_checked` lists what actually ran, and `ledger_rows` counts the
+committed rows in the reopened store (a kept home with zero rows is reported as
+such instead of passing for a database that merely has a schema).
+
+The delivery fault is staged by `crash-after-delivery`: the effect lands in the
+outbox, the process dies before the step result is recorded. On the kept home,
+`resume_run` refuses the step with a `ValueError` carrying the uncertain-outcome
+message (the in-run guard for the same condition is `UncertainOutcomeError`), so
+no shipped scenario can produce a second send; `no_duplicate_effect` is pinned
+by the meta-test instead of a scenario.
