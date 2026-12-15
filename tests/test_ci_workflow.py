@@ -20,16 +20,12 @@ never on a substring of the file: a test that greps for `concurrency` would pass
 on a commented-out line. YAML shapes the parser does not understand raise
 `unsupported YAML line: ...` from the parser itself instead of being skipped.
 
-#533: `edited` stays as the repair path, but an edit run no longer starts the
-4-version matrix: heavy jobs skip on `pull_request.edited`, only `security-review`,
-`required-checks` and `ci-ok` run, the repair stays in the per-PR concurrency
-group (queued behind an in-flight head run), and `ci-ok` reads the head's latest
-check-runs so a pending or failed matrix fails the repair.
-
-Boundary: structural guard on the workflow plus an executable check of the
-`ci-ok` head-matrix step against fixture check-runs. The negative controls prove
-the guard rejects a labelled trigger, a dropped `edited`, an unskipped heavy job,
-a blind `ci-ok`, and a repair without the head-matrix check.
+Boundary: this is a structural guard on one workflow file. It cannot tell
+whether GitHub honours `concurrency` for a given event; it can only pin what
+the file declares. The negative controls at the bottom prove the guard rejects
+both shapes this card exists to keep apart: a labelled trigger (a matrix on
+unchanged bytes) and a dropped `edited` (no same-head repair path); an
+executable check runs the `ci-ok` head-matrix step against fixture check-runs.
 """
 
 import copy
@@ -225,8 +221,14 @@ def assert_repair_scope(workflow):
             and str(s.get("if", "")) == EDIT_REPAIR_IF
             and "check-runs" in str(s.get("run", ""))]
     assert head, "jobs.ci-ok has no edited-only step reading the head's check-runs (#583)"
-    assert "exit 1" in str(head[0].get("run", "")), (
-        "jobs.ci-ok head-matrix guard must exit non-zero, got {!r}".format(head[0].get("run"))
+    script = str(head[0].get("run", ""))
+    assert "exit 1" in script, (
+        "jobs.ci-ok head-matrix guard must exit non-zero, got {!r}".format(script)
+    )
+    refs = [k for k, v in (head[0].get("env") or {}).items()
+            if str(v) == "${{ github.event.pull_request.head.sha }}"]
+    assert refs and "commits/${}/check-runs".format(refs[0]) in script and "$GITHUB_SHA" not in script, (
+        "jobs.ci-ok head-matrix guard must query the PR head, not GITHUB_SHA (#583)"
     )
     return head[0]
 
@@ -388,14 +390,6 @@ class CiTriggerTest(unittest.TestCase):
     def test_ci_ok_needs_unchanged(self):
         self.assertEqual(self.workflow["jobs"]["ci-ok"]["needs"], CI_OK_NEEDS)
 
-    def test_a_body_edit_skips_the_heavy_matrix_jobs(self):
-        """#533: `edited` runs only the repair jobs, not the 4-version matrix."""
-        for name in HEAVY_JOBS:
-            self.assertEqual(self.workflow["jobs"][name].get("if"), EDIT_SKIP_IF, name)
-        for name in REPAIR_JOBS:
-            self.assertNotIn("if", self.workflow["jobs"][name], name)
-        self.assertEqual(self.workflow["jobs"]["ci-ok"].get("if"), "always()")
-
 
 class GuardTest(unittest.TestCase):
     def test_the_file_passes_the_guard(self):
@@ -507,9 +501,12 @@ class GuardTest(unittest.TestCase):
 
         def drop_head_check(w):
             w["jobs"]["ci-ok"]["steps"] = [
-                s for s in w["jobs"]["ci-ok"]["steps"]
-                if "check-runs" not in str(s.get("run", ""))
+                s for s in w["jobs"]["ci-ok"]["steps"] if "check-runs" not in str(s.get("run", ""))
             ]
+
+        def wrong_ref(w):
+            s = next(s for s in w["jobs"]["ci-ok"]["steps"] if "check-runs" in str(s.get("run", "")))
+            s["env"]["PR_HEAD_SHA"] = "${{ github.sha }}"
 
         for mutate, needle in [
             (unskipped, "jobs.test.if"),
@@ -517,6 +514,7 @@ class GuardTest(unittest.TestCase):
             (no_always, "always()"),
             (skip_security, "security-review"),
             (drop_head_check, "check-runs"),
+            (wrong_ref, "PR head"),
         ]:
             with self.subTest(mutate.__name__):
                 workflow = copy.deepcopy(load_workflow())
@@ -526,10 +524,13 @@ class GuardTest(unittest.TestCase):
                 self.assertIn(needle, str(caught.exception))
 
     def test_ci_ok_repair_reads_the_head_matrix(self):
-        """#583: pending, failed or missing head legs fail a repair's ci-ok."""
+        """#583: repair ci-ok queries the PR head SHA and needs every head leg green."""
+        head = "95d27d0034f5cf1ca295d79a75765ad2192bd8b0"
+        merge = "e854497d3f10dd59ceb620ceb40dec5c60a4d485"
         legs = ["test ({})".format(v) for v in ("3.9", "3.10", "3.11", "3.12")] + HEAVY_JOBS[1:]
         green = ["{}\tcompleted\tsuccess\t2026-12-15T14:20:{:02d}Z".format(leg, i)
                  for i, leg in enumerate(legs)]
+        skipped = ["{}\tcompleted\tskipped\t2026-12-15T14:05:00Z".format(leg) for leg in legs]
 
         def flip(prefix, result):
             return [row.replace("completed\tsuccess", result) if row.startswith(prefix) else row
@@ -537,32 +538,38 @@ class GuardTest(unittest.TestCase):
 
         cases = [
             ("green", green + ["typecheck\tcompleted\tskipped\t2026-12-15T14:21:00Z"], 0, ""),
+            ("repair-skipped-first", skipped + green, 0, ""),
             ("pending", flip("test (3.10)", "in_progress\t"), 1, "test (3.10)"),
             ("failed", flip("sidecar", "completed\tfailure"), 1, "sidecar"),
             ("missing", [row for row in green if not row.startswith("typecheck")], 1, "typecheck"),
         ]
         for name, rows, want, needle in cases:
             with self.subTest(name):
-                result = self._run_head_matrix_guard(rows)
+                result, calls = self._run_head_matrix_guard(rows, head, merge)
                 self.assertEqual(result.returncode, want, result.stderr)
+                self.assertIn("commits/{}/check-runs".format(head), calls)
+                self.assertNotIn(merge, calls)
                 if needle:
                     self.assertIn(needle, result.stderr)
 
-    def _run_head_matrix_guard(self, rows):
+    def _run_head_matrix_guard(self, rows, head, merge):
         step = next(s for s in load_workflow()["jobs"]["ci-ok"]["steps"]
                     if "check-runs" in str(s.get("run", "")))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checks = root / "checks.tsv"
             checks.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            calls = root / "calls"
             gh = root / "gh"
-            gh.write_text('#!/bin/sh\ncat "$FAKE_CHECKS"\n', encoding="utf-8")
+            gh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_CALLS"\ncat "$FAKE_CHECKS"\n',
+                          encoding="utf-8")
             gh.chmod(0o755)
             env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
-                       FAKE_CHECKS=str(checks), RUNNER_TEMP=str(root),
-                       GITHUB_REPOSITORY="HugoXK/daythread", GITHUB_SHA="deadbeef")
-            return subprocess.run(["bash", "-c", step["run"]], env=env,
-                                  capture_output=True, text=True)
+                       FAKE_CHECKS=str(checks), FAKE_CALLS=str(calls), RUNNER_TEMP=str(root),
+                       GITHUB_REPOSITORY="HugoXK/daythread", PR_HEAD_SHA=head, GITHUB_SHA=merge)
+            result = subprocess.run(["bash", "-c", step["run"]], env=env,
+                                    capture_output=True, text=True)
+            return result, calls.read_text(encoding="utf-8") if calls.exists() else ""
 
 
 if __name__ == "__main__":

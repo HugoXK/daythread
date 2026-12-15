@@ -246,14 +246,15 @@ jobs:
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
       - name: Head matrix legs must be green before a repair reports ci-ok
-        # #583: a repair skips the heavy legs, so read the head's latest
-        # check-runs: each heavy leg must be `completed`/`success` (missing or
-        # pending fails); `skipped` rows from this repair run are ignored.
+        # #583: on `pull_request` GITHUB_SHA is the merge commit, not the PR
+        # head; read check-runs at the head, where each heavy leg must be
+        # `completed`/`success` (missing/pending fails; repair `skipped` ignored).
         if: github.event_name == 'pull_request' && github.event.action == 'edited'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$PR_HEAD_SHA/check-runs?per_page=100" \
             --jq '.check_runs[] | [.name, .status, (.conclusion // ""), (.started_at // "")] | @tsv' \
             > "$RUNNER_TEMP/head-checks.tsv"
           for leg in 'test (3.9)' 'test (3.10)' 'test (3.11)' 'test (3.12)' typecheck docker-sandbox bwrap-sandbox sidecar; do
