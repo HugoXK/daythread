@@ -41,8 +41,10 @@
 - The DLP preflight is on the local API (#54). `POST /v1/dlp/scan` takes
   `{"text": "..."}` (at most 65536 characters) and answers the same findings as
   `dt dlp scan`: `kind`, `severity`, a half-open character `span` and a 16-hex
-  match digest, with the matched text never present in the response — so the
-  answer is safe to log, and a caller redacts from the spans. A body over the
+  match digest, with the matched text never present in the response. The 16-hex
+  digest is a stable pseudonym of the matched text, not a redaction: safe to
+  compare, but it must be treated as identifying and is not safe to log or
+  publish. A caller redacts from the spans. A body over the
   cap answers `400 validation_error` naming the limit instead of being
   truncated, because a scan of the first N characters would report clean for
   the part it never read. The route reports and does not decide: block/ask/

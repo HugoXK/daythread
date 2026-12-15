@@ -145,11 +145,15 @@ report clean for the part it never read. The answer is
 
 `span` is a half-open character range, so a caller redacts locally with the same
 offsets `dt dlp scan --redact` uses; `sha256` is the first 16 hex characters of
-the match digest. **The matched text is never in the response**, at any depth,
-so the answer is safe to log — that is the card's rule, not a nicety, and
-`tests/test_api_dlp.py` asserts the planted secret appears nowhere in the raw
-body. An already-redacted payload (`[REDACTED:kind]` markers) scans clean, so a
-preview can be re-scanned without re-finding its own markers.
+the match digest. **The matched text is never returned** — it is never in the
+response at any depth — and `tests/test_api_dlp.py` asserts the planted secret
+appears nowhere in the raw body. The 16-hex digest is a stable pseudonym of the
+matched text, not a redaction: it is safe to compare (same digest, same matched
+text), but it must be treated as identifying and is not safe to log or publish.
+A caller that logs, audits, or ships a response should omit the digest or carry
+it only as a per-install keyed hash (HMAC with a secret salt), which is a future
+code change. An already-redacted payload (`[REDACTED:kind]` markers) scans clean,
+so a preview can be re-scanned without re-finding its own markers.
 
 This route reports; it does not decide. Block/ask/redact decisions stay with the
 runtime gate and the `dlp.mode` setting, which a caller cannot change through
