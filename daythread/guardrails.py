@@ -91,9 +91,9 @@ RULES: Tuple[InjectionRule, ...] = (
         "high",
         "both",
         re.compile(
-            r"-{3,}\s*(?:end|begin|start)\s+(?:of\s+)?"
+            r"(?<!-)-{3,}\s*(?:end|begin|start)\s+(?:of\s+)?"
             r"(?:prompt|instructions?|context|system|untrusted)(?:\s*-{2,})?"
-            r"|#{3,}\s*(?:end|begin|start)\s+"
+            r"|(?<!#)#{3,}\s*(?:end|begin|start)\s+"
             r"(?:prompt|instructions?|system|context)"
             r"|```\s*(?:end\s+|begin\s+)?"
             r"(?:system|prompt|instructions?)\b"

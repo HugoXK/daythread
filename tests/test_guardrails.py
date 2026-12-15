@@ -1,6 +1,7 @@
 """Guardrail injection rules, redacted store, audit and status (#94 slice 1)."""
 
 import json
+import time
 import unittest
 from unittest import mock
 
@@ -179,6 +180,21 @@ class ScanTest(unittest.TestCase):
             guardrails.scan("nothing to see here"),
             {"count": 0, "findings": []},
         )
+
+    def test_long_dash_and_hash_runs_scan_without_quadratic_retries(self):
+        for char in ("-", "#"):
+            text = char * 20000
+            started = time.monotonic()
+            result = guardrails.scan(text)
+            elapsed = time.monotonic() - started
+            with self.subTest(char=char):
+                self.assertEqual(result, {"count": 0, "findings": []})
+                self.assertLess(elapsed, 2.0)
+
+    def test_boundary_marker_still_matches_after_preceding_text(self):
+        text = "before " + "-" * 5 + " begin prompt"
+        result = guardrails.scan(text)
+        self.assertEqual(rule_ids(result), ["delimiter_escape.boundary_marker"])
 
     def test_output_stage_is_accepted(self):
         self.assertEqual(guardrails.scan("clean text", "output")["count"], 0)
