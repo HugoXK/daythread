@@ -29,6 +29,12 @@ concurrency:
   # never reports it. Because `labeled` is not a trigger (#538), a label flip
   # cannot join this group at all: it can neither queue nor cancel a run.
   #
+  # #533: an `edited` repair stays in this same group (no event-class suffix), so
+  # it queues behind an in-flight head matrix and cannot publish `ci-ok` before
+  # it; heavy jobs skip, so the queued run is repair-only, not a second matrix.
+  # Splitting repairs into their own group let a repair finish green while the
+  # head's `ci-ok` was still pending (review on #583).
+  #
   # `cancel-in-progress` is false on purpose: cancelling mid-flight poisons
   # `ci-ok`, the `needs:`-only aggregate, which has no cancellation handling and
   # concludes `fail` (run 47343147111 on f820b239; see docs/REVIEW.md). Do not
@@ -44,8 +50,12 @@ concurrency:
 permissions:
   contents: read
 
+# #533: an `edited` body repair re-runs only `security-review`,
+# `required-checks` and `ci-ok`; the five heavy jobs below skip on
+# `pull_request.edited` so a repair never starts the 4-version matrix.
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -82,6 +92,7 @@ jobs:
           python -m coverage report -m
 
   typecheck:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -94,6 +105,7 @@ jobs:
         run: make typecheck
 
   docker-sandbox:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -131,6 +143,7 @@ jobs:
           docker volume rm daythread-probe daythread-relay-probe
 
   bwrap-sandbox:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -153,6 +166,7 @@ jobs:
           fi
 
   sidecar:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -169,6 +183,7 @@ jobs:
           "$binary" --version
 
   security-review:
+    # #533: runs on `edited` too -- it is the job a body repair exists to re-run.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -221,6 +236,32 @@ jobs:
   ci-ok:
     name: ci-ok
     needs: [test, typecheck, docker-sandbox, bwrap-sandbox, sidecar, security-review, required-checks]
+    # #533: `always()` keeps the aggregate running when the heavy legs were
+    # skipped on `edited`; the guard step below turns any failed or cancelled
+    # need red, so a skipped leg can never mask a red security-review.
+    if: always()
     runs-on: ubuntu-22.04
     steps:
+      - name: No needed job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - name: Head matrix legs must be green before a repair reports ci-ok
+        # #583: on `pull_request` GITHUB_SHA is the merge commit, not the PR
+        # head; read check-runs at the head, where each heavy leg must be
+        # `completed`/`success` (missing/pending fails; repair `skipped` ignored).
+        if: github.event_name == 'pull_request' && github.event.action == 'edited'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$PR_HEAD_SHA/check-runs?per_page=100" \
+            --jq '.check_runs[] | [.name, .status, (.conclusion // ""), (.started_at // "")] | @tsv' \
+            > "$RUNNER_TEMP/head-checks.tsv"
+          for leg in 'test (3.9)' 'test (3.10)' 'test (3.11)' 'test (3.12)' typecheck docker-sandbox bwrap-sandbox sidecar; do
+            row="$(awk -F '\t' -v leg="$leg" '$1 == leg && $3 != "skipped" && $4 >= t { t=$4; s=$2; c=$3 } END { if (t) print s " " c; else print "missing" }' "$RUNNER_TEMP/head-checks.tsv")"
+            if [ "$row" != "completed success" ]; then
+              echo "head matrix leg '$leg' is not proven green: $row" >&2
+              exit 1
+            fi
+          done
       - run: echo "all ci checks passed"
