@@ -75,6 +75,7 @@ def _stub_spec(invariant, **overrides):
         "point": "connection_fault",
         "invariant": [invariant],
         "expect": "pass",
+        "asserts": ["counter:webhooks.ingested"],
     }
     spec.update(overrides)
     return spec

@@ -88,5 +88,49 @@ class DuplicateDeliveryTest(unittest.TestCase):
         self.assertEqual(record["effect_count"], 1)
 
 
+class ExpectNamesAConcreteMeasurementTest(unittest.TestCase):
+    """A scenario that asserts only its exit code is refused when it loads."""
+
+    def _base(self):
+        return {
+            "name": "exit-only",
+            "fault": "crash",
+            "point": "crash_before_step_s1",
+            "invariant": ["ledger_preserved"],
+            "expect": "fail",
+            "expect_reason": "crashed",
+        }
+
+    def test_a_scenario_without_any_counter_or_row_set_is_refused(self):
+        with self.assertRaises(harness.ScenarioError) as caught:
+            harness.validate(self._base(), "bench/chaos/scenarios/exit-only.json")
+        message = str(caught.exception)
+        self.assertIn("asserts", message)
+        self.assertIn("counter:<name>", message)
+        self.assertIn("rows:<table>", message)
+
+    def test_an_empty_assert_list_is_refused(self):
+        spec = self._base()
+        spec["asserts"] = []
+        with self.assertRaises(harness.ScenarioError) as caught:
+            harness.validate(spec, "bench/chaos/scenarios/exit-only.json")
+        self.assertIn("asserts", str(caught.exception))
+
+    def test_an_assert_that_names_no_counter_or_row_set_is_refused(self):
+        spec = self._base()
+        spec["asserts"] = ["exit:0"]
+        with self.assertRaises(harness.ScenarioError) as caught:
+            harness.validate(spec, "bench/chaos/scenarios/exit-only.json")
+        self.assertIn("exit:0", str(caught.exception))
+
+    def test_every_checked_in_scenario_names_a_counter_or_row_set(self):
+        for path in sorted(SCENARIOS.glob("*.json")):
+            with self.subTest(scenario=path.stem):
+                spec = _scenario(path.stem)
+                self.assertTrue(spec["asserts"])
+                for entry in spec["asserts"]:
+                    self.assertRegex(entry, r"^(counter|rows):\S+$")
+
+
 if __name__ == "__main__":
     unittest.main()

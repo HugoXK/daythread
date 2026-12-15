@@ -1,4 +1,7 @@
 {
+  "asserts": [
+    "counter:webhooks.ingested"
+  ],
   "expect": "pass",
   "fault": "delivery",
   "invariant": [

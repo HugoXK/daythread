@@ -1,4 +1,7 @@
 {
+  "asserts": [
+    "rows:run_steps"
+  ],
   "expect": "pass",
   "fault": "clock",
   "invariant": [

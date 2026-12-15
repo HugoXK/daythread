@@ -56,7 +56,7 @@ from daythread.errors import EgressDenied
 from tests.chaos import clock, crash, delivery, network
 
 ENV_FLAG = "DAYTHREAD_CHAOS"
-REQUIRED_FIELDS = ("name", "fault", "point", "invariant", "expect")
+REQUIRED_FIELDS = ("name", "fault", "point", "invariant", "expect", "asserts")
 OPTIONAL_FIELDS = ("quarantine", "expect_reason")
 EXPECTED_VALUES = ("pass", "fail")
 FAIL_REASONS = ("crashed", "timeout")
@@ -308,6 +308,8 @@ def validate(spec, source="<scenario>"):
     if not isinstance(spec, dict):
         raise ScenarioError("{}: scenario must be a JSON object".format(source))
     for field in REQUIRED_FIELDS:
+        if field == "asserts":
+            continue
         value = spec.get(field)
         if value is None or value == "" or value == [] or value == {}:
             raise ScenarioError("{}: missing required field {!r}".format(source, field))
@@ -358,6 +360,26 @@ def validate(spec, source="<scenario>"):
                     source, name, ", ".join(sorted(INVARIANTS))
                 )
             )
+    asserts = spec.get("asserts")
+    if not isinstance(asserts, list) or not asserts:
+        raise ScenarioError(
+            "{}: field 'asserts' must name at least one concrete counter or row "
+            "set ('counter:<name>' or 'rows:<table>'); a scenario asserting only "
+            "its exit code is refused".format(source)
+        )
+    for entry in asserts:
+        kind, separator, name = entry.partition(":") if isinstance(entry, str) else ("", "", "")
+        if (
+            not separator
+            or kind not in ("counter", "rows")
+            or not name
+            or any(character.isspace() for character in name)
+        ):
+            raise ScenarioError(
+                "{}: bad assert {!r}; use 'counter:<name>' or 'rows:<table>'".format(
+                    source, entry
+                )
+            )
     expect = spec["expect"]
     if expect not in EXPECTED_VALUES:
         raise ScenarioError(
@@ -396,6 +418,7 @@ def validate(spec, source="<scenario>"):
         "fault": fault,
         "point": point,
         "invariants": declared,
+        "asserts": list(asserts),
         "expect": expect,
         "expect_reason": expect_reason,
         "quarantine": quarantine,
