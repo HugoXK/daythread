@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Fact search now reads the local embedding index (#68, V3). When
+  `dt memory reindex` has filled `fact_embeddings`, `memory.hybrid_search`
+  adds a `semantic` candidate list: the query terms are embedded with the same
+  hashed n-gram encoder and stored facts are ranked by cosine, keeping scores
+  of at least 0.2, then fused into the existing RRF at weight 0.8 alongside
+  lexical, filter and recent. A fact the lexical path misses can therefore
+  surface, and `--explain` names `semantic` as the matching source. Sensitivity,
+  archive and `subject:`/`predicate:`/`tag:` filters are applied before any
+  vector is read, so a secret fact cannot enter the list, and the fact rows are
+  fetched under the same filters so a reclassification during ranking cannot
+  return it either. The source is optional: with no `embedding_meta` row search
+  behaves exactly as before; the populated model's index is read (ties prefer
+  the default); a vector that cannot be decoded, or whose content hash no longer
+  matches the fact after an edit or reclassification, is skipped and counted in
+  `skipped_corrupt`. Still no sqlite-vec path and no recall bench (V4).
+  Risk T2 (retrieval ranking).
 - The docs are checked as a reader uses them (#128). `scripts/check_docs.py`
   resolves every relative Markdown link across `README.md`, `CONTRIBUTING.md`,
   `SECURITY.md` and `docs/**/*.md` (allowlist for a gap that is expected to

@@ -36,9 +36,9 @@
 # `source_name`, so the collision no longer exists and the debt is retired.
 daythread/policy.py:192:override  # owner=HugoXK issue=#66
 daythread/policy.py:211:call-arg  # owner=HugoXK issue=#66
-daythread/memory.py:376:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:815:var-annotated  # owner=HugoXK issue=#66
-daythread/memory.py:1561:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1561:return-value  # owner=HugoXK issue=#66
-daythread/memory.py:1615:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1615:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:380:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:819:var-annotated  # owner=HugoXK issue=#66
+daythread/memory.py:1565:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1565:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:1619:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1619:return-value  # owner=HugoXK issue=#66

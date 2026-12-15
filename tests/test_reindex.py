@@ -2,8 +2,9 @@
 
 The acceptance bar for this slice is AC3: the reindex is idempotent, it resumes
 at the last committed batch after an interruption, and it runs with no network
-at all.  Nothing here changes retrieval -- V1 stores vectors that nothing reads
-yet, and V2 must not start ranking them (cosine/RRF is V3).
+at all.  V3 now reads these vectors as search's semantic source, so a reindex
+can change retrieval: the ranking test below asserts that source appears rather
+than that results are unchanged.
 
 Run with: ``python3 -m unittest tests.test_reindex -v``
 """
@@ -232,13 +233,23 @@ class ReindexTest(unittest.TestCase):
                 "{} imports a network module".format(name),
             )
 
-    def test_retrieval_is_unchanged(self):
-        before = memory.hybrid_search(self.conn, "co-founder", limit=5)["results"]
+    def test_reindex_adds_the_semantic_source(self):
+        # The fixture has one lexical candidate, so RRF normalization keeps its
+        # score at 1.0 either way; what must change is the source list.
+        before = memory.hybrid_search(self.conn, "co-founder", limit=5, explain=True)
         reindex.reindex(self.conn)
-        after = memory.hybrid_search(self.conn, "co-founder", limit=5)["results"]
+        after = memory.hybrid_search(self.conn, "co-founder", limit=5, explain=True)
+        self.assertNotIn(
+            "semantic",
+            [source["source"] for source in before["candidates"][0]["sources"]],
+        )
+        self.assertIn(
+            "semantic",
+            [source["source"] for source in after["candidates"][0]["sources"]],
+        )
         self.assertEqual(
-            [(row["id"], row["score"]) for row in before],
-            [(row["id"], row["score"]) for row in after],
+            [row["id"] for row in before["results"]],
+            [row["id"] for row in after["results"]],
         )
 
 

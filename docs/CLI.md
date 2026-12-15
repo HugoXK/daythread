@@ -508,8 +508,10 @@ unchanged facts reports `unchanged` without rewriting them. A run refuses to
 switch model mid-flight (finish it or pass `--restart`) and refuses to mix two
 dimensions under one model; a stored vector that cannot be decoded is discarded
 and re-embedded, and a fact erased while the run is selecting is skipped and
-counted. The command reads the local database only and opens no socket. Vectors
-are not read by search yet, so a reindex changes no query result.
+counted. The command reads the local database only and opens no socket. Search
+reads the index as its optional semantic source (see "Fact search ranking"
+above), so a reindex can change a query result: it adds semantic hits, while a
+fact whose stored vector is stale, missing or unreadable simply gets none.
 
 Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
 
@@ -543,9 +545,20 @@ written inside the quotes stays a term rather than a filter) and `subject:`,
 `predicate:`, `tag:` filters; filters restrict every candidate list, and a
 repeated field is an AND. Candidates come from FTS5, from the structured filter
 list, and — only when they are already candidates — from recent facts, which
-break near-ties without inventing matches. The lists are fused with weighted
-reciprocal rank fusion (`k=60`, source weights lexical 1.0, filter 0.9, recent
-0.3), then each fact scores
+break near-ties without inventing matches. When `dt memory reindex` has filled
+the local index, a fourth list ranks stored facts by cosine similarity to the
+query terms (the same hashed n-gram encoder, cosine floor 0.2); a fact the
+lexical path misses can still match, and `--explain` names `semantic` as its
+source. The source is optional: a store with no `embedding_meta` row searches
+exactly as before; a vector that cannot be decoded, or whose stored content
+hash no longer matches the fact (it was edited or reclassified after embedding),
+is skipped and counted in `skipped_corrupt`. The semantic list reads the
+populated index: the model with the most stored vectors, ties going to the
+default model and then alphabetically. A fact that became secret, archived or
+filtered while a query is ranking is fetched through the same `where` clause, so
+it cannot be returned. The
+lists are fused with weighted reciprocal rank fusion (`k=60`, source weights
+lexical 1.0, filter 0.9, semantic 0.8, recent 0.3), then each fact scores
 `0.55*rrf + 0.15*confidence + 0.15*recency + 0.10*access + 0.05*provenance`
 with every component bounded to `0..1` (recency and last-access use the
 `memory.half_life_days` exponential; access is half last-access freshness and
@@ -560,7 +573,8 @@ score and the include/exclude reason for every candidate, and
 
 Sensitivity is filtered at the storage boundary before ranking, never after, so
 `secret`/`health` rows are absent from candidates, results and explain output
-unless `--include-sensitive` is passed. When the `facts_fts` table is missing
+unless `--include-sensitive` is passed — the semantic list reads the same
+restriction before it decodes any vector. When the `facts_fts` table is missing
 the LIKE path runs instead and the payload is marked `degraded` with
 `fts_unavailable`; when FTS5 answers nothing while a substring exists the LIKE
 path answers and the payload is marked `degraded` with `fts_no_match`. A query
