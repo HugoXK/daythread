@@ -747,6 +747,24 @@ class PairingTest(unittest.TestCase):
             self._list(a2_home)[self.b["device_id"]]["status"], "revoked"
         )
 
+    def test_a_code_for_an_already_trusted_new_device_is_refused(self):
+        self._trust(self.a_home, self.a["device_id"])
+        first = self._request_code(self.b_home)
+        second = self._request_code(self.b_home)
+        approved = self._approve_token(self.a_home, first["code"])
+        code, _out, err = self._accept(self.b_home, approved["token"])
+        self.assertEqual(code, 0, err)
+        before = self._list(self.a_home)
+
+        code, _out, err = self._approve(self.a_home, second["code"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("already trusted", err)
+        self.assertEqual(self._list(self.a_home), before)
+        self.assertEqual(
+            [row["id"] for row in self._pairings(self.a_home)],
+            [first["request_id"]],
+        )
+
     # -- AC4 -------------------------------------------------------------
     def test_interrupted_approve_leaves_no_partial_trust_and_retry_works(self):
         self._trust(self.a_home, self.a["device_id"])
