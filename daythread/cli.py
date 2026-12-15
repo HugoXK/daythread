@@ -492,6 +492,25 @@ def build_parser() -> argparse.ArgumentParser:
     fact_history = fact_sub.add_parser("history", help="show fact history")
     fact_history.add_argument("id")
 
+    fact_asof = fact_sub.add_parser(
+        "as-of", help="show the belief state at a timestamp (valid or recorded time)"
+    )
+    fact_asof.add_argument("timestamp")
+    timeline_group = fact_asof.add_mutually_exclusive_group()
+    timeline_group.add_argument(
+        "--valid", dest="timeline", action="store_const", const="valid",
+        help="facts whose valid_from <= timestamp < valid_to (default)",
+    )
+    timeline_group.add_argument(
+        "--recorded", dest="timeline", action="store_const", const="recorded",
+        help="facts as recorded at timestamp, replayed from fact history",
+    )
+    fact_asof.set_defaults(timeline="valid")
+    fact_asof.add_argument("--include-sensitive", action="store_true")
+    fact_asof.add_argument("--include-deleted", action="store_true")
+    fact_asof.add_argument("--include-superseded", action="store_true")
+    fact_asof.add_argument("--include-archived", action="store_true")
+
     fact_pin = fact_sub.add_parser("pin", help="pin a fact against decay and archiving")
     fact_pin.add_argument("id")
 
@@ -1195,6 +1214,14 @@ def build_parser() -> argparse.ArgumentParser:
     exp.add_argument("--format", choices=("md", "json"), default="md")
     exp.add_argument("--out", default=None, help="write to a file instead of stdout")
     exp.add_argument("--include-sensitive", action="store_true")
+    exp.add_argument(
+        "--as-of", default=None,
+        help="consistent snapshot at this ISO-8601 timestamp (secrets redacted)",
+    )
+    exp.add_argument(
+        "--timeline", choices=("valid", "recorded"), default="valid",
+        help="timeline for --as-of (default: valid)",
+    )
 
     ui_p = sub.add_parser("ui", help="open the local dashboard")
     ui_p.add_argument("--port", type=int, default=8765)
@@ -2387,7 +2414,33 @@ def _fact(args: argparse.Namespace, conn) -> None:
             _print_json(entries)
         else:
             for entry in entries:
-                print("{}  {}".format(entry["ts"], entry["action"]))
+                print(
+                    "{}  {}  {}".format(
+                        entry.get("recorded_at") or entry["ts"], entry["ts"], entry["action"]
+                    )
+                )
+    elif args.fact_cmd == "as-of":
+        facts = memory.as_of(
+            conn,
+            args.timestamp,
+            timeline=args.timeline,
+            include_sensitive=args.include_sensitive,
+            include_deleted=args.include_deleted,
+            include_superseded=args.include_superseded,
+            include_archived=args.include_archived,
+        )
+        if args.as_json:
+            _print_json(facts)
+        else:
+            _print_facts(facts)
+            incomplete = [fact["id"] for fact in facts if fact.get("history_incomplete")]
+            if incomplete:
+                print(
+                    "warning: history incomplete for {} fact(s); current row used: {}".format(
+                        len(incomplete), ", ".join(item[:8] for item in incomplete)
+                    ),
+                    file=sys.stderr,
+                )
     elif args.fact_cmd == "pin":
         fact = memory.pin_fact(conn, args.id, pinned=True)
         _print_json(fact) if args.as_json else print(
@@ -4128,15 +4181,25 @@ def _tick_result(result: Dict[str, Any], as_json: bool) -> None:
 
 
 def _export(args: argparse.Namespace, conn) -> None:
+    as_of = getattr(args, "as_of", None)
+    timeline = getattr(args, "timeline", "valid")
     if args.format == "json":
         text = json.dumps(
-            export.export_json(conn, include_sensitive=args.include_sensitive),
+            export.export_json(
+                conn,
+                include_sensitive=args.include_sensitive,
+                as_of=as_of,
+                timeline=timeline,
+            ),
             ensure_ascii=False,
             indent=2,
         )
     else:
         text = export.export_markdown(
-            conn, include_sensitive=args.include_sensitive
+            conn,
+            include_sensitive=args.include_sensitive,
+            as_of=as_of,
+            timeline=timeline,
         )
     if args.out:
         path = Path(args.out).expanduser()

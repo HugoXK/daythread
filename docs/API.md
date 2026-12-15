@@ -40,7 +40,8 @@ written.
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/events` | authenticated server-sent event stream (see below) |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
-| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `cursor`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`); `q` runs hybrid ranking, `q`+`explain=1` returns the `daythread.fact_search.v1` payload |
+| GET/POST | `/v1/facts` | list/add (`limit`, `offset`, `cursor`, `include_sensitive`, `include_archived`; add accepts `importance`, `pinned`, `decay_exempt`, `valid_from`); `q` runs hybrid ranking, `q`+`explain=1` returns the `daythread.fact_search.v1` payload. `as_of=TIMESTAMP&timeline=valid\|recorded` returns the bitemporal view (not combinable with `q`/`cursor`); `include_deleted=1` shows tombstones |
+| GET | `/v1/export` | JSON export (`include_sensitive`, `include_recordings`); `as_of=TIMESTAMP&timeline=valid\|recorded` returns a consistent, secret-redacted snapshot and audits `memory.exported_as_of` |
 | GET/DELETE | `/v1/facts/{id}` | get (returns `ETag`)/tombstone (`If-Match` required) |
 | GET | `/v1/facts/{id}/score?half_life=N` | deterministic, content-free score breakdown |
 | POST | `/v1/facts/{id}/pin\|unpin\|archive\|restore\|importance` | lifecycle actions (`If-Match` required) |

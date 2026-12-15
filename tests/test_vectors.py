@@ -287,10 +287,18 @@ class MigrationV34Test(unittest.TestCase):
 
     def test_v34_creates_tables_without_backfilling(self):
         migrations.migrate(self.conn, target=33, snapshot=False)
-        memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
-        memory.add_fact(self.conn, "person", "sam", "role", "engineer")
+        # Insert pre-v48 rows directly: current memory.add_fact already writes
+        # recorded_at, which v48 introduces.
+        for fact_id, subject, value in (("f1", "maya", "co-founder"), ("f2", "sam", "engineer")):
+            self.conn.execute(
+                "INSERT INTO facts(id, subject_type, subject_id, predicate, object, "
+                "confidence, provenance, created_by, updated_at) "
+                "VALUES (?, 'person', ?, 'role', ?, 0.8, '[]', 'user', ?)",
+                (fact_id, subject, value, "2026-01-01T00:00:00+00:00"),
+            )
+        self.conn.commit()
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
-        self.assertEqual(migrations.LATEST_VERSION, 47)
+        self.assertEqual(migrations.LATEST_VERSION, 48)
         self.assertEqual(vectors.count(self.conn), 0)
         tables = {
             row["name"]

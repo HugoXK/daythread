@@ -34,11 +34,15 @@
 # `source` name for both a body dict and a path segment, which is what mypy
 # reported as assignment/arg-type. The new routes use `webhook_source` and
 # `source_name`, so the collision no longer exists and the debt is retired.
+#
+# 2026-12-16 (#70): bitemporal facts added lines above five of the six
+# memory.py errors, shifting 819->827, 1565->1573, 1619->1627.  The sixth
+# (380:arg-type) is gone: `assert supersedes is not None` narrows the optional
+# used by the supersede history branch.  Same owner, one entry retired.
 daythread/policy.py:192:override  # owner=HugoXK issue=#66
 daythread/policy.py:211:call-arg  # owner=HugoXK issue=#66
-daythread/memory.py:380:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:819:var-annotated  # owner=HugoXK issue=#66
-daythread/memory.py:1565:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1565:return-value  # owner=HugoXK issue=#66
-daythread/memory.py:1619:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1619:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:827:var-annotated  # owner=HugoXK issue=#66
+daythread/memory.py:1573:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1573:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:1627:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1627:return-value  # owner=HugoXK issue=#66

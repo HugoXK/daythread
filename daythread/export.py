@@ -4,25 +4,51 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
+from . import memory, obs
 from .db import json_load, row_to_dict
+
+
+def _at_or_before(value: Any, target) -> bool:
+    parsed = memory._parse_ts(value)
+    return parsed is not None and parsed <= target
 
 
 def export_json(
     conn: sqlite3.Connection,
     include_sensitive: bool = False,
     include_recordings: bool = False,
+    as_of: Optional[str] = None,
+    timeline: str = "valid",
 ) -> Dict[str, Any]:
+    target = memory.parse_as_of(as_of) if as_of is not None else None
     facts = []
-    where = "" if include_sensitive else " WHERE sensitivity NOT IN ('secret', 'health')"
-    for row in conn.execute(
-        "SELECT * FROM facts{} ORDER BY updated_at DESC".format(where)
-    ).fetchall():
-        item = row_to_dict(row)
-        item["object"] = json_load(item["object"])
-        item["provenance"] = json_load(item["provenance"])
-        facts.append(item)
+    if target is not None:
+        # Time-travel exports produce one consistent snapshot and always
+        # redact secret/health content, even when include_sensitive is asked.
+        facts = memory.as_of(
+            conn,
+            target.isoformat(),
+            timeline=timeline,
+            include_sensitive=include_sensitive,
+        )
+        for item in facts:
+            if item.get("sensitivity") in ("secret", "health"):
+                item["object"] = "[redacted: sensitivity={}]".format(
+                    item.get("sensitivity")
+                )
+                item["tags"] = []
+                item["metadata"] = {}
+    else:
+        where = "" if include_sensitive else " WHERE sensitivity NOT IN ('secret', 'health')"
+        for row in conn.execute(
+            "SELECT * FROM facts{} ORDER BY updated_at DESC".format(where)
+        ).fetchall():
+            item = row_to_dict(row)
+            item["object"] = json_load(item["object"])
+            item["provenance"] = json_load(item["provenance"])
+            facts.append(item)
     tasks = [row_to_dict(row) for row in conn.execute("SELECT * FROM tasks").fetchall()]
     events = [
         row_to_dict(row)
@@ -33,6 +59,10 @@ def export_json(
         item = row_to_dict(row)
         item["args"] = json_load(item["args"])
         runs.append(item)
+    if target is not None:
+        tasks = [row for row in tasks if _at_or_before(row.get("created_at"), target)]
+        events = [row for row in events if _at_or_before(row.get("created_at"), target)]
+        runs = [row for row in runs if _at_or_before(row.get("created_at"), target)]
     document = {
         "schema_version": "1",
         "facts": facts,
@@ -40,6 +70,31 @@ def export_json(
         "calendar_events": events,
         "runs": runs,
     }
+    if target is not None:
+        document["as_of"] = target.isoformat()
+        document["timeline"] = timeline
+        document["redacted"] = True
+        document["history_incomplete"] = sorted(
+            item["id"] for item in facts if item.get("history_incomplete")
+        )
+        row = conn.execute(
+            "SELECT value FROM metrics WHERE name = ?",
+            ("memory.time_travel_exports",),
+        ).fetchone()
+        exports = (float(row["value"]) if row is not None else 0.0) + 1.0
+        obs.set_metrics(conn, {"memory.time_travel_exports": exports})
+        obs.audit(
+            conn,
+            "memory.exported_as_of",
+            actor="user",
+            target=None,
+            detail={
+                "as_of": target.isoformat(),
+                "timeline": timeline,
+                "facts": len(facts),
+                "redacted": True,
+            },
+        )
     if include_recordings:
         # Replay evidence travels only on an explicit request: a recording
         # describes what an external adapter returned to one device, so it is
@@ -71,10 +126,25 @@ def export_json(
 
 
 def export_markdown(
-    conn: sqlite3.Connection, include_sensitive: bool = False
+    conn: sqlite3.Connection,
+    include_sensitive: bool = False,
+    as_of: Optional[str] = None,
+    timeline: str = "valid",
 ) -> str:
-    data = export_json(conn, include_sensitive=include_sensitive)
+    data = export_json(
+        conn,
+        include_sensitive=include_sensitive,
+        as_of=as_of,
+        timeline=timeline,
+    )
     lines: List[str] = ["# Daythread memory export", ""]
+    if data.get("as_of"):
+        lines.append(
+            "As of {} ({} time); secret and health values are redacted.".format(
+                data["as_of"], data.get("timeline", timeline)
+            )
+        )
+        lines.append("")
 
     lines.append("## Facts")
     lines.append("")
