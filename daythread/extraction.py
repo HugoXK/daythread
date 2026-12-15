@@ -15,12 +15,14 @@ The model is not trusted to write facts.  It proposes a candidate::
 :func:`validate_candidate` refuses an unknown predicate, a value that does not
 fit the predicate, an out-of-range confidence and any span that is not exactly
 present at the claimed offsets in the source text.  :func:`enqueue` stores only
-validated candidates, as ``pending`` rows.  :func:`accept` re-validates the
-stored payload, then writes the fact, the quote from the source text as
-evidence (M05) and the candidate status in one transaction; :func:`reject`
-writes only the status and an audit row.  A candidate that is not accepted is
-never a fact, and nothing here calls a model itself: the LLM producer, the
-auto-accept policy and the extraction bench are later slices of #72.
+validated candidates, as ``pending`` rows; when the operator has explicitly set
+``extraction.auto_accept``, a high-confidence ``preference`` or ``note`` skips
+the review queue through the same validation and accept transaction.  The
+default is off.  :func:`accept` re-validates the stored payload, then writes the
+fact, the quote from the source text as evidence (M05) and the candidate status
+in one transaction; :func:`reject` writes only the status and an audit row.  A
+candidate that is not accepted is never a fact, and nothing here calls a model
+itself: the LLM producer and the extraction bench are later slices of #72.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from uuid import uuid4
 
 from . import evidence as evidence_graph
 from . import memory
-from .db import canonical, utc_now
+from .db import canonical, get_setting, utc_now
 from .errors import NotFoundError, ValidationError
 from .obs import audit
 
@@ -45,6 +47,13 @@ from .obs import audit
 PREDICATES: Tuple[str, ...] = ("role", "preference", "deadline", "note")
 STATUSES: Tuple[str, ...] = ("pending", "accepted", "rejected")
 DEFAULT_LIST_LIMIT = 50
+#: Auto-accept is opt-in and deliberately narrow: only predicates whose wrong
+#: value is cheap to correct may skip review, and only at high confidence.
+#: The setting is a conventional boolean; any other value keeps it off.
+AUTO_ACCEPT_SETTING = "extraction.auto_accept"
+AUTO_ACCEPT_PREDICATES: Tuple[str, ...] = ("preference", "note")
+AUTO_ACCEPT_MIN_CONFIDENCE = 0.9
+AUTO_ACCEPT_REVIEWER = "extraction.policy"
 
 _FIELDS = (
     "subject_type",
@@ -236,6 +245,11 @@ def list_candidates(
     return [_row(row) for row in conn.execute(sql, params)]
 
 
+def _auto_accept_enabled(conn: sqlite3.Connection) -> bool:
+    value = get_setting(conn, AUTO_ACCEPT_SETTING, "0") or "0"
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 def enqueue(
     conn: sqlite3.Connection,
     text: str,
@@ -245,11 +259,15 @@ def enqueue(
     source_event_id: Optional[str] = None,
     commit: bool = True,
 ) -> Dict[str, Any]:
-    """Validate one candidate and store it as ``pending``, or raise.
+    """Validate one candidate and store it, or raise.
 
     Nothing is written for an invalid candidate.  ``text`` is the exact source
     the span is checked against; only the resolved span is stored, not the
-    whole text.
+    whole text.  The row starts ``pending``.  When the operator has enabled
+    ``extraction.auto_accept`` (off by default), a ``preference`` or ``note``
+    at ``AUTO_ACCEPT_MIN_CONFIDENCE`` or above is accepted in the same
+    transaction through the normal accept path; a failure leaves no candidate
+    or fact behind when ``commit`` is true.
     """
     normalized = validate_candidate(candidate, text)
     if model is not None and (not isinstance(model, str) or not model):
@@ -258,24 +276,42 @@ def enqueue(
         not isinstance(source_event_id, str) or not source_event_id
     ):
         raise ValidationError("source_event_id must be a non-empty string or null")
-    candidate_id = uuid4().hex
-    conn.execute(
-        """
-        INSERT INTO extraction_candidates(
-            id, source_event_id, payload_json, status, confidence,
-            evidence_span, model, created_at
-        ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)
-        """,
-        (
-            candidate_id,
-            source_event_id,
-            canonical(normalized),
-            normalized["confidence"],
-            canonical(normalized["evidence_span"]),
-            model,
-            utc_now(),
-        ),
+    auto_accept = (
+        _auto_accept_enabled(conn)
+        and normalized["predicate"] in AUTO_ACCEPT_PREDICATES
+        and normalized["confidence"] >= AUTO_ACCEPT_MIN_CONFIDENCE
     )
+    candidate_id = uuid4().hex
+    try:
+        conn.execute(
+            """
+            INSERT INTO extraction_candidates(
+                id, source_event_id, payload_json, status, confidence,
+                evidence_span, model, created_at
+            ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)
+            """,
+            (
+                candidate_id,
+                source_event_id,
+                canonical(normalized),
+                normalized["confidence"],
+                canonical(normalized["evidence_span"]),
+                model,
+                utc_now(),
+            ),
+        )
+        if auto_accept:
+            _accept(
+                conn,
+                candidate_id,
+                reviewed_by=AUTO_ACCEPT_REVIEWER,
+                commit=False,
+                auto=True,
+            )
+    except Exception:
+        if commit:
+            conn.rollback()
+        raise
     if commit:
         conn.commit()
     return get_candidate(conn, candidate_id)
@@ -287,19 +323,15 @@ def _reviewer(reviewed_by: Any) -> str:
     return reviewed_by
 
 
-def accept(
+def _accept(
     conn: sqlite3.Connection,
     candidate_id: str,
     *,
-    reviewed_by: str = "user",
-    commit: bool = True,
+    reviewed_by: str,
+    commit: bool,
+    auto: bool,
 ) -> Dict[str, Any]:
-    """Accept a pending candidate and return the fact it wrote.
-
-    The fact, the document evidence row with the accepted quote, the
-    fact/evidence link and the candidate status are one transaction: a failure
-    anywhere leaves the candidate pending and writes no fact.
-    """
+    """Accept a pending candidate; ``auto`` records the policy as the reviewer."""
     reviewer = _reviewer(reviewed_by)
     row = get_candidate(conn, candidate_id)
     if row["status"] != "pending":
@@ -318,6 +350,13 @@ def accept(
         raise ValidationError(
             "candidate {} does not match its stored confidence".format(candidate_id)
         )
+    metadata = {
+        "candidate_id": candidate_id,
+        "evidence_span": span,
+        "model": row["model"],
+    }
+    if auto:
+        metadata["auto_accepted"] = True
     try:
         fact = memory.add_fact(
             conn,
@@ -328,11 +367,7 @@ def accept(
             confidence=payload["confidence"],
             source="extraction",
             created_by=reviewer,
-            metadata={
-                "candidate_id": candidate_id,
-                "evidence_span": span,
-                "model": row["model"],
-            },
+            metadata=metadata,
             commit=False,
         )
         quote = evidence_graph.add_evidence(
@@ -367,17 +402,20 @@ def accept(
             raise ValidationError(
                 "candidate {} is no longer pending".format(candidate_id)
             )
+        detail = {
+            "fact_id": fact["id"],
+            "subject_id": payload["subject_id"],
+            "predicate": payload["predicate"],
+            "model": row["model"],
+        }
+        if auto:
+            detail["auto"] = True
         audit(
             conn,
             "extraction.accepted",
             actor=reviewer,
             target=candidate_id,
-            detail={
-                "fact_id": fact["id"],
-                "subject_id": payload["subject_id"],
-                "predicate": payload["predicate"],
-                "model": row["model"],
-            },
+            detail=detail,
             commit=False,
         )
     except Exception:
@@ -387,6 +425,28 @@ def accept(
     if commit:
         conn.commit()
     return fact
+
+
+def accept(
+    conn: sqlite3.Connection,
+    candidate_id: str,
+    *,
+    reviewed_by: str = "user",
+    commit: bool = True,
+) -> Dict[str, Any]:
+    """Accept a pending candidate and return the fact it wrote.
+
+    The fact, the document evidence row with the accepted quote, the
+    fact/evidence link and the candidate status are one transaction: a failure
+    anywhere leaves the candidate pending and writes no fact.
+    """
+    return _accept(
+        conn,
+        candidate_id,
+        reviewed_by=reviewed_by,
+        commit=commit,
+        auto=False,
+    )
 
 
 def reject(

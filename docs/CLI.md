@@ -511,8 +511,14 @@ records only the rejection and an `extraction.rejected` audit row. A candidate
 whose predicate is outside the allowlist (`role`, `preference`, `deadline`,
 `note`), whose confidence is outside `0..1`, or whose `evidence_span` does not
 occur exactly in its source text is refused before it is queued — nothing is
-written. Candidates enter through `daythread.extraction.enqueue`; the model
-that proposes them is the next #72 slice.
+written. Candidates enter through `daythread.extraction.enqueue`. Auto-accept is
+off by default: `dt config set extraction.auto_accept 1` lets `enqueue` accept
+`preference` and `note` candidates at confidence 0.9 or above through the same
+validation, fact and evidence path; every other candidate, and any other value
+of the setting, stays pending. An auto-accepted candidate is audited as
+`extraction.accepted` with actor `extraction.policy` and `auto` in the audit
+detail, and its fact metadata carries `auto_accepted: true`. The model that
+proposes them is the next #72 slice.
 
 The embedding index (`fact_embeddings`) is filled by `dt memory reindex`, never
 by a migration. One batch of facts is embedded and its checkpoint committed

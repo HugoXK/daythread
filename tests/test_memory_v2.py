@@ -306,6 +306,35 @@ class ExtractionTest(unittest.TestCase):
         )
         self.assertEqual(malformed["status"], "pending")
 
+    def test_auto_accept_note_is_low_risk(self):
+        set_setting(self.conn, "extraction.auto_accept", "1")
+        row = self.queued(
+            predicate="note",
+            value="prefers async",
+            evidence_span="Maya",
+            confidence=0.95,
+        )
+        self.assertEqual(row["status"], "accepted")
+
+    def test_failed_auto_accept_leaves_no_candidate_or_fact(self):
+        set_setting(self.conn, "extraction.auto_accept", "1")
+        text, item = self.candidate()
+        item["confidence"] = 0.99
+        with mock.patch.object(memory, "add_fact", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                extraction.enqueue(self.conn, text, item)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM extraction_candidates").fetchone()[0],
+            0,
+        )
+        self.assertEqual(memory.list_facts(self.conn), [])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'extraction.accepted'"
+            ).fetchone()[0],
+            0,
+        )
+
     def test_reject_writes_status_and_no_fact(self):
         row = self.queued()
         rejected = extraction.reject(
