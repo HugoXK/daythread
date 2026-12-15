@@ -58,6 +58,16 @@ class SeatClaimError(ValueError):
     """A comment is not a well-formed allocation or claim."""
 
 
+def _is_decimal_id(value: Any) -> bool:
+    """One predicate for comment ids: admitted by the guard, sortable by int().
+
+    ``str.isdigit()`` admits characters such as ``²`` (and non-ASCII digits
+    such as ``١٢٣``) that ``int()`` cannot compare or sort the same way, so the
+    guard and the sort both use ASCII decimal digits only.
+    """
+    return isinstance(value, str) and value.isascii() and value.isdecimal()
+
+
 @dataclass(frozen=True)
 class SeatClaim:
     sha: str
@@ -89,6 +99,10 @@ class Allocation:
 
 
 def parse_instant(text: str) -> datetime:
+    if not isinstance(text, str):
+        raise SeatClaimError(
+            "at must be an ISO-8601 string, got {}".format(type(text).__name__)
+        )
     if not UTCNOW.match(text):
         raise SeatClaimError("at must be an ISO UTC instant ending in Z")
     try:
@@ -104,6 +118,10 @@ def parse_claim(comment_id: str, author: str, body: str) -> SeatClaim:
     A ``Seat-claim:`` inside the body but not on the first line is a quotation,
     never an allocation; so is a short SHA or a wrapped line.
     """
+    if not _is_decimal_id(comment_id):
+        raise SeatClaimError(
+            "comment id must be a non-negative integer, got {!r}".format(comment_id)
+        )
     lines = body.splitlines()
     if not lines or not lines[0].strip():
         raise SeatClaimError("empty comment")
@@ -189,12 +207,21 @@ def object_identity(body: str) -> Optional[str]:
     return None
 
 
+def _comment_order(item: SeatClaim) -> Tuple[datetime, int]:
+    """Order claims by instant and numeric comment id, refusing a bad id."""
+    if not _is_decimal_id(item.comment_id):
+        raise SeatClaimError(
+            "comment id must be a non-negative integer, got {!r}".format(item.comment_id)
+        )
+    return (item.at, int(item.comment_id))
+
+
 def resolve(claims: Sequence[SeatClaim], sha: str, lead: str = LEAD) -> Allocation:
     """Find the governing allocation at ``sha`` and record surplus dispatch."""
     allocation = Allocation(lead=lead, sha=sha)
     allocation.claims = sorted(
         (item for item in claims if item.sha == sha),
-        key=lambda item: (item.at, int(item.comment_id)),
+        key=_comment_order,
     )
     lead_claims = [item for item in allocation.claims if item.by == lead]
     if not lead_claims:
@@ -230,7 +257,7 @@ def reviewer_status(
         return "void: governing allocation names {}".format(
             allocation.governing.reviewer
         )
-    earliest = min(allocation.claims, key=lambda item: (item.at, int(item.comment_id)))
+    earliest = min(allocation.claims, key=_comment_order)
     if claim.comment_id != earliest.comment_id:
         return "void: later than the earliest seat line at this head"
     arrival = sorted(
@@ -387,7 +414,7 @@ def load_comments(items: Sequence[Dict[str, Any]]) -> Tuple[List[SeatClaim], int
             skipped += 1
             continue
         comment_id = str(item.get("id", "")).strip()
-        if not comment_id.isdigit():
+        if not _is_decimal_id(comment_id):
             # ``comment_id`` is sorted and compared as a number, so a feed item
             # without a numeric id must be named here, not crash the sort.
             raise SeatClaimError(
@@ -410,7 +437,15 @@ def load_comments(items: Sequence[Dict[str, Any]]) -> Tuple[List[SeatClaim], int
 
 
 def load_objects(items: Sequence[Dict[str, Any]]) -> List[FormalObject]:
-    """Build objects the way a live comment does: its ``Reviewer:`` line."""
+    """Build objects the way a live comment does: its ``Reviewer:`` line.
+
+    A dismissed object whose ``Reviewer:`` line cannot be resolved is carried
+    with ``reviewer=None`` instead of aborting the feed: ``surplus()`` excludes
+    dismissed objects from every count and the gate ignores them, so refusing
+    one would only make it impossible to withdraw an unattributable object
+    (the inline-only ``COMMENTED`` review shape). A live object with no
+    resolvable reviewer still fails closed here.
+    """
     objects: List[FormalObject] = []
     for item in items:
         object_id = str(item.get("id", "")).strip()
@@ -418,10 +453,39 @@ def load_objects(items: Sequence[Dict[str, Any]]) -> List[FormalObject]:
             raise SeatClaimError("an object entry has no id")
         if "at" not in item:
             raise SeatClaimError("object {}: 'at' is required".format(object_id))
+        if not isinstance(item["at"], str):
+            raise SeatClaimError(
+                "object {}: 'at' must be an ISO-8601 string, got {}".format(
+                    object_id, type(item["at"]).__name__
+                )
+            )
+        dismissed = bool(item.get("dismissed", False))
         reviewer = item.get("reviewer")
+        if reviewer is not None and not isinstance(reviewer, str):
+            raise SeatClaimError(
+                "object {}: 'reviewer' must be a string, got {}".format(
+                    object_id, type(reviewer).__name__
+                )
+            )
         if reviewer is None and item.get("body"):
+            if not isinstance(item["body"], str):
+                raise SeatClaimError(
+                    "object {}: 'body' must be a string, got {}".format(
+                        object_id, type(item["body"]).__name__
+                    )
+                )
             reviewer = object_identity(item["body"])
         if not reviewer:
+            if dismissed:
+                objects.append(
+                    FormalObject(
+                        object_id=str(item.get("id", "")),
+                        reviewer=None,
+                        at=parse_instant(item["at"]),
+                        dismissed=True,
+                    )
+                )
+                continue
             # R4 counts a formal object only when its ``Reviewer:`` line
             # resolves to a seat; an object nobody can attribute cannot bind
             # one, so it is a named refusal and never a silent free pass.
@@ -434,7 +498,7 @@ def load_objects(items: Sequence[Dict[str, Any]]) -> List[FormalObject]:
                 object_id=str(item.get("id", "")),
                 reviewer=canonical(reviewer),
                 at=parse_instant(item["at"]),
-                dismissed=bool(item.get("dismissed", False)),
+                dismissed=dismissed,
             )
         )
     return objects
@@ -790,6 +854,88 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
             in expired[1]
         ), expired[1]
 
+    def comment_id_must_be_ascii_decimal():
+        # #572 AC1: ``²`` is isdigit() but not int()-able, and ``١٢٣`` is both
+        # isdigit() and int()-able; one predicate must admit both the guard and
+        # the sort, so a bad id is a named refusal and never a sort crash.
+        good = "Seat-claim: {} seat=1/2 reviewer={} by={} at=2026-12-09T00:00:00Z".format(
+            HEAD, REVIEWERS[0], LEAD
+        )
+        for bad in ("²", "١٢٣", "", "12a", None):
+            _rejects(
+                lambda bad=bad: load_comments([{"id": bad, "author": LEAD, "body": good}]),
+                "non-negative integer",
+            )
+        _rejects(
+            lambda: parse_claim("²", LEAD, good),
+            "non-negative integer",
+        )
+        claims, _skipped = load_comments(
+            [
+                {"id": "11", "author": LEAD, "body": good},
+                {"id": "12", "author": LEAD, "body": good},
+            ]
+        )
+        assert resolve(claims, HEAD).governing.comment_id == "11"
+
+    def object_at_must_be_a_string():
+        # #572 AC2: ``"at": null`` and ``"at": 123`` pass the presence test.
+        for bad in (None, 123):
+            _rejects(
+                lambda bad=bad: load_objects(
+                    [
+                        {
+                            "id": "o1",
+                            "at": bad,
+                            "reviewer": REVIEWERS[0],
+                        }
+                    ]
+                ),
+                "ISO-8601 string",
+            )
+
+    def object_reviewer_must_be_a_string():
+        # #572 AC3: a non-string reviewer reaches canonical() as a TypeError.
+        for bad in (123, {"seat": 1}):
+            _rejects(
+                lambda bad=bad: load_objects(
+                    [
+                        {
+                            "id": "o1",
+                            "at": "2026-12-09T00:05:00Z",
+                            "reviewer": bad,
+                        }
+                    ]
+                ),
+                "object o1: 'reviewer' must be a string, got {}".format(type(bad).__name__),
+            )
+
+    def dismissed_object_may_be_unattributable():
+        # #572 AC4: withdrawing an unattributable object must not halt the
+        # audit; a live object with no Reviewer: line still fails closed.
+        objects = load_objects(
+            [
+                {"id": "o1", "at": "2026-12-09T00:05:00Z", "reviewer": REVIEWERS[0]},
+                {
+                    "id": "o2",
+                    "at": "2026-12-09T00:06:00Z",
+                    "body": "inline only",
+                    "dismissed": True,
+                },
+            ]
+        )
+        assert len(objects) == 2 and objects[1].dismissed is True
+        assert objects[1].reviewer is None
+        allocation = resolve([_claim("10", "2026-12-09T00:00:00Z", REVIEWERS[0])], HEAD)
+        assert gate(allocation, objects, False)[0] == "PASS"
+        assert surplus(allocation, objects, 1)["surplus_seat"] == 0
+        _rejects(
+            lambda: load_objects(
+                [{"id": "o3", "at": "2026-12-09T00:06:00Z", "body": "inline only"}]
+            ),
+            "no Reviewer: line",
+        )
+
     return [
         ("format rules parse and refuse a bad sha", format_rules),
         ("Seat-claim inside the body refused", body_line),
@@ -811,6 +957,10 @@ def _selftest_cases() -> List[Tuple[str, Any]]:
         ("a provisional claim's status reaches check", provisional_claim_status_reaches_check),
         ("a comment with no author is refused, not trusted", unknown_author_is_refused),
         ("an object with no Reviewer: line fails the surplus gate", an_unattributable_object_is_refused),
+        ("comment ids are ascii decimal or refused", comment_id_must_be_ascii_decimal),
+        ("an object's at must be a string", object_at_must_be_a_string),
+        ("an object's reviewer must be a string", object_reviewer_must_be_a_string),
+        ("a dismissed object may be unattributable, a live one may not", dismissed_object_may_be_unattributable),
     ]
 
 

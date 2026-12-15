@@ -1013,5 +1013,81 @@ class MalformedFeedTest(unittest.TestCase):
         self.assertIn("'at' is required", str(no_at.exception))
 
 
+class UnverifiableInputTest(unittest.TestCase):
+    """#572: malformed feed inputs are one named FAIL, never a traceback."""
+
+    def run_cli(self, comments, objects=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = Path(tmp) / "c.json"
+            cpath.write_text(json.dumps(comments), encoding="utf-8")
+            argv = [sys.executable, str(SCRIPT), "check", "--comments", str(cpath)]
+            argv += ["--head", SHA]
+            if objects is not None:
+                opath = Path(tmp) / "o.json"
+                opath.write_text(json.dumps(objects), encoding="utf-8")
+                argv += ["--objects", str(opath)]
+            return subprocess.run(argv, capture_output=True, text=True, check=False)
+
+    def claim(self, cid="1", at="2026-12-12T06:00:00Z"):
+        return {
+            "id": cid,
+            "author": LEAD,
+            "body": "Seat-claim: {} seat=1/2 reviewer={} by={} at={}".format(
+                SHA, R1, LEAD, at
+            ),
+        }
+
+    def test_non_decimal_comment_id_is_named_not_a_sort_crash(self):
+        for bad in ("²", "١٢٣"):
+            done = self.run_cli([self.claim(bad), self.claim("11")])
+            self.assertEqual((done.returncode, done.stdout), (1, ""), done)
+            self.assertIn("FAIL comment id must be a non-negative integer", done.stderr)
+            self.assertIn(repr(bad), done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+
+    def test_non_string_at_is_named_as_a_seat_claim_error(self):
+        for bad in (None, 123):
+            done = self.run_cli(
+                [self.claim()],
+                [{"id": "o1", "at": bad, "reviewer": R1}],
+            )
+            self.assertEqual((done.returncode, done.stdout), (1, ""), done)
+            self.assertIn("object o1: 'at' must be an ISO-8601 string", done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+
+    def test_non_string_reviewer_is_named_with_its_type(self):
+        for bad, name in ((123, "int"), ({"seat": 1}, "dict")):
+            done = self.run_cli(
+                [self.claim()],
+                [{"id": "o1", "at": "2026-12-12T06:05:00Z", "reviewer": bad}],
+            )
+            self.assertEqual((done.returncode, done.stdout), (1, ""), done)
+            self.assertIn(
+                "object o1: 'reviewer' must be a string, got {}".format(name),
+                done.stderr,
+            )
+            self.assertNotIn("Traceback", done.stderr)
+
+    def test_dismissed_unattributable_object_does_not_abort_the_audit(self):
+        objects = [
+            {"id": "o1", "at": "2026-12-12T06:05:00Z", "reviewer": R1},
+            {
+                "id": "o2",
+                "at": "2026-12-12T06:06:00Z",
+                "body": "inline comment only",
+                "dismissed": True,
+            },
+        ]
+        done = self.run_cli([self.claim()], objects)
+        self.assertEqual(done.returncode, 0, done)
+        self.assertTrue(done.stdout.startswith("PASS "), done.stdout)
+        self.assertIn("surplus_seat=0 ids=none", done.stdout)
+        live = [dict(objects[1], dismissed=False)]
+        refused = self.run_cli([self.claim()], live)
+        self.assertEqual(refused.returncode, 1, refused)
+        self.assertIn("FAIL object o2: no Reviewer: line", refused.stderr)
+        self.assertNotIn("Traceback", refused.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
