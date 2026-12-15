@@ -50,6 +50,9 @@ the exported public key.
 | `SHA256SUMS` | every listed artifact matches the recorded SHA-256 |
 | `release-manifest.json` | artifact digests and sizes, the `sbom.json` hash, and when signed an Ed25519 signature over that manifest (public key embedded) |
 | `attestation.json` | a DSSE-signed in-toto statement (`predicateType` `https://slsa.dev/provenance/v1`) whose subjects cover every other file in `dist/` |
+| `daythread.intoto.jsonl` | GitHub-hosted SLSA v1 provenance produced by the pinned `slsa-framework/slsa-github-generator` generic generator; its subjects are exactly the files in `dist/` at build time |
+| `SHA256SUMS.sigstore.json` | cosign keyless signature bundle over `SHA256SUMS`, bound to the release workflow identity through GitHub OIDC, Fulcio and Rekor |
+| `daythread.intoto.jsonl.sigstore.json` | cosign keyless signature bundle over the generator provenance |
 | `sbom.json` | a CycloneDX SBOM whose `daythread:files` list covers every release artifact with digest and size; `release-manifest.json` fixes its hash |
 
 `scripts/verify_release.py` verifies all four layers locally with no network
@@ -59,6 +62,58 @@ every file in `dist/` except the attestation itself, and SBOM coverage of every
 release artifact. A missing signature, signature over only part of the
 distribution, or uncovered artifact fails the gate. The key-based Ed25519 path
 is always valid offline; no cosign or Sigstore account is required.
+The generator provenance and cosign bundles are additive: the existing
+self-signed Ed25519 manifest and DSSE attestation stay in place and
+`scripts/verify_release.py` keeps verifying them offline. It does not make
+network or Sigstore calls and does not verify the additive generator signature
+or the cosign bundles; verify those keylessly with the commands below (and a
+SLSA provenance verifier for the generator's own signature).
+
+### Verifying generator provenance and cosign bundles
+
+The release workflow creates two additive layers beside the Ed25519 artifacts:
+
+* **SLSA generator provenance.** A job in `.github/workflows/release.yml`
+  calls the pinned `slsa-framework/slsa-github-generator` generic generator with
+  the base64-encoded `sha256sum` list of every file in `dist/`. It produces
+  `daythread.intoto.jsonl` with an OIDC-backed signature; the existing
+  `attestation.json` (self-signed with the release Ed25519 key) is unchanged.
+* **cosign keyless signatures.** The `sign` job uses GitHub OIDC and
+  `cosign sign-blob --yes --bundle` to sign both `SHA256SUMS` and
+  `daythread.intoto.jsonl`, attaching `SHA256SUMS.sigstore.json` and
+  `daythread.intoto.jsonl.sigstore.json` to the draft Release before undraft.
+  A missing provenance asset or bundle keeps the Release a draft.
+
+The layers prove different things: `attestation.json` is self-signed with the
+release Ed25519 key and proves the release key signed the subject list;
+`daythread.intoto.jsonl` adds OIDC-backed build provenance from the pinned
+GitHub generator; the cosign bundles bind `SHA256SUMS` and the provenance to
+the release workflow identity through GitHub OIDC, Fulcio and Rekor.
+
+Verify the keyless signatures against the release workflow identity. Replace
+`<TAG>` with the version number, i.e. the tag without its leading `v`: for
+release tag `v0.26.0`, set `TAG=0.26.0` so the identity ends in
+`refs/tags/v0.26.0`:
+
+```bash
+cosign verify-blob \
+  --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/HugoXK/daythread/.github/workflows/release.yml@refs/tags/v<TAG>" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  SHA256SUMS
+
+cosign verify-blob \
+  --bundle daythread.intoto.jsonl.sigstore.json \
+  --certificate-identity "https://github.com/HugoXK/daythread/.github/workflows/release.yml@refs/tags/v<TAG>" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  daythread.intoto.jsonl
+```
+
+Keyless cosign verification needs network access to Sigstore (Fulcio for the
+certificate identity and Rekor for the transparency log). The key-based
+Ed25519 path (`python3 scripts/verify_release.py --dist dist`) remains the
+default, works offline, and needs no cosign binary or Sigstore account. Local
+builds and `python -m daythread demo` do not require cosign or Sigstore.
 
 ### Reproducible wheels
 
@@ -118,16 +173,54 @@ target triple. The app still honors `DAYTHREAD_BIN` for development.
 
 ## CI
 
-`.github/workflows/release.yml` is split into a read-only `build` job and a
-`publish` job holding `contents: write`, so the 1700-odd tests and
-`pip install -e` never run under a token that can push. `build` validates the
-ref, runs lint and tests, clears `dist/`, builds and signs, runs
-`scripts/verify_release.py`, and uploads the artifact; `publish` downloads it
-and creates the Release.
+`.github/workflows/release.yml` is split into read-only `build`,
+`provenance` and `sign` jobs and a `publish` job holding `contents: write`, so
+the 1700-odd tests and `pip install -e` never run under a token that can push.
+`build` validates the ref, runs lint and tests, clears `dist/`, builds and
+signs, runs `scripts/verify_release.py`, prepares the base64 subjects of every
+file in `dist/`, and uploads the artifact. `provenance` calls the pinned SLSA
+generic generator with job-scoped `id-token: write` and `upload-assets: false`
+(no generator job receives `contents: write`); it uploads
+`daythread.intoto.jsonl` as its workflow artifact. `sign` downloads the build
+and provenance artifacts, installs pinned cosign, signs `SHA256SUMS` and the
+provenance with GitHub OIDC, and uploads the complete signed tree. `publish`
+downloads that tree, creates the Release, refuses to undraft unless
+`SHA256SUMS`, `daythread.intoto.jsonl` and both signature bundles are present
+and the asset count matches `dist/`, and only then clears `draft`. `publish`
+waits for `provenance` and `sign` but runs whenever `build` succeeded, even if
+either failed: it downloads the signed tree when signing succeeded, otherwise
+the available build and provenance artifacts, creates the draft, and the
+required-asset gate keeps that draft unpublished until the missing asset is
+recovered.
 
 A ref that is not a `v*` tag, or a tree whose `pyproject.toml` /
 `daythread/__init__.py` version disagrees with the tag, fails before any Release
 exists.
+
+**Dependency audit (`dependency-audit`).** `requirements-dev.txt` is the
+hashed dev/release-tooling lock: the same `cryptography`, `coverage`, `mypy` and
+`ruff` pins as `pyproject.toml` plus `pip-audit` and every transitive
+dependency. The `dependency-audit` CI job installs it with
+`--require-hashes` and runs:
+
+```bash
+python scripts/audit_dependencies.py
+```
+
+The runner audits `requirements-dev.txt` and `requirements-release.txt`,
+validates `.github/audit-allowlist.json` through
+`scripts/verify_release.py`'s `verify_audit_allowlist` (one parser for the gate
+and the audit), and passes only valid, unexpired allowlist ids to `pip-audit`
+as `--ignore-vuln`. Malformed, unknown-keyed, duplicate or expired allowlist
+entries fail before `pip-audit` runs; any remaining advisory or pip-audit
+failure exits non-zero. `pip-audit` is installed in CI only and is not a
+`daythread` runtime dependency. `dependency-audit` is a `ci-ok` need, while the
+required contexts remain `ci-ok` and `review-gate-runner`. To refresh the lock
+when a pinned tool changes, update `pyproject.toml` (and
+`scripts/crypto_pin.py` for cryptography), read the new version's hashes from
+`https://pypi.org/pypi/<name>/<version>/json`, update `requirements-dev.txt`,
+and run the hashed install plus `python scripts/audit_dependencies.py` in a
+throwaway environment.
 
 **Pinned signing environment (#362).** The job that decrypts the key does not
 use the test environment. `Build and sign` builds the wheel with the test

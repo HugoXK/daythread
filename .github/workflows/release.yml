@@ -24,9 +24,11 @@ jobs:
     permissions:
       contents: read
     # The publishing job must know whether the artifacts are signed without
-    # receiving the signing key itself.
+    # receiving the signing key itself. The provenance job needs the exact
+    # sha256sum input for every file in dist/.
     outputs:
       signed: ${{ steps.build.outputs.signed }}
+      subjects: ${{ steps.subjects.outputs.base64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -143,13 +145,90 @@ jobs:
           python3 -m pip wheel . -w "$repro" --no-deps --no-build-isolation
           python3 scripts/verify_release.py --repro-compare dist "$repro"
 
+      - name: Prepare provenance subjects
+        id: subjects
+        # The SLSA generic generator takes base64-encoded sha256sum output. It is
+        # computed after every build product (including attestation.json) exists
+        # and from exactly the regular files in dist/, so the subjects match the
+        # release assets that the build uploads.
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS= read -r name; do
+            files+=("$name")
+          done < <(cd dist && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::dist/ is empty; refusing to generate provenance subjects"
+            exit 1
+          fi
+          (cd dist && sha256sum -- "${files[@]}") | base64 -w0 > "$RUNNER_TEMP/subjects.b64"
+          echo "base64=$(cat "$RUNNER_TEMP/subjects.b64")" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: daythread-dist
           path: dist
 
-  publish:
+  provenance:
     needs: build
+    # Only this job and the cosign signer get OIDC. The reusable generator never
+    # receives contents: write: upload-assets stays false and the provenance
+    # artifact is attached to the draft Release by publish after the gate below.
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a  # v2.1.0
+    with:
+      base64-subjects: ${{ needs.build.outputs.subjects }}
+      upload-assets: false
+      provenance-name: daythread.intoto.jsonl
+
+  sign:
+    needs: [build, provenance]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: daythread-dist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: daythread.intoto.jsonl
+          path: dist
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Sign SHA256SUMS
+        # Keyless signing uses the job's ambient GitHub OIDC token; a failed
+        # signing step fails the job, so publish (which needs it) never runs and
+        # no public release is created.
+        run: |
+          set -euo pipefail
+          test -f dist/SHA256SUMS
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+          test -s dist/SHA256SUMS.sigstore.json
+      - name: Sign generator provenance
+        run: |
+          set -euo pipefail
+          test -f dist/daythread.intoto.jsonl
+          cosign sign-blob --yes --bundle dist/daythread.intoto.jsonl.sigstore.json dist/daythread.intoto.jsonl
+          test -s dist/daythread.intoto.jsonl.sigstore.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: daythread-signed-dist
+          path: dist
+
+  publish:
+    needs: [build, provenance, sign]
+    # Run after every upstream job has finished, even when provenance or
+    # signing failed, so a failed supply-chain step leaves a draft Release
+    # instead of no Release at all. A failed build still skips publish.
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -162,9 +241,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      # Prefer the fully signed tree. If provenance or signing failed, publish
+      # still runs after a successful build so a draft exists, with whatever
+      # artifacts are available; the required-asset gate below refuses to
+      # undraft it and names the missing asset.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        if: needs.sign.result == 'success'
+        with:
+          name: daythread-signed-dist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        if: needs.sign.result != 'success'
         with:
           name: daythread-dist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        if: needs.sign.result != 'success' && needs.provenance.result == 'success'
+        with:
+          name: daythread.intoto.jsonl
           path: dist
 
       - name: Check for an existing Release
@@ -238,6 +332,19 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --generate-notes "${notes[@]}" "${assets[@]}"
+          # Fail closed on the supply-chain assets before anything turns public.
+          # This runs after the draft exists so a missing provenance or a missing
+          # cosign bundle leaves a draft, never a public release.
+          for required in \
+            SHA256SUMS \
+            daythread.intoto.jsonl \
+            SHA256SUMS.sigstore.json \
+            daythread.intoto.jsonl.sigstore.json; do
+            if [ ! -f "dist/$required" ]; then
+              echo "::error::draft release ${GITHUB_REF_NAME} is missing required asset ${required}; it stays a draft. Recover with: gh release delete ${GITHUB_REF_NAME} --yes, then re-run."
+              exit 1
+            fi
+          done
           # `GET /releases/tags/<tag>` resolves PUBLISHED releases only, so it 404s for the
           # draft created on the line above: the very next call cannot see it, `set -e`
           # aborts, and the tag never publishes (#332). Read the id from the release list
