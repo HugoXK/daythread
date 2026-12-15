@@ -16,6 +16,7 @@ because argparse enforces required positionals.
 import argparse
 import contextlib
 import io
+import json
 import re
 import tempfile
 import unittest
@@ -28,6 +29,8 @@ from daythread.cli import build_parser, main
 ROOT = Path(__file__).resolve().parent.parent
 
 # argv exactly as docs/CLI.md documents the command, minus the trailing --json.
+# test_the_contract_table_matches_documented_forms keeps this table and the
+# forms documented in docs/CLI.md in bijection.
 DOCUMENTED_JSON_ARGV = [
     ["doctor"],
     ["i18n", "check"],
@@ -50,12 +53,113 @@ DOCUMENTED_JSON_ARGV = [
     ["audit", "sink", "--flush"],
     ["config", "show"],
     ["policy", "lint", "policy.json"],
-    # #123: documented in docs/CLI.md:51, :1685 and :794; the leaf flag was
-    # missing, so the documented form was an argparse error at this head.
     ["model", "cache", "stats"],
     ["show", "1"],
     ["ledger", "1"],
+    ["breaker", "list"],
+    ["budget", "set", "--run", "max_tokens=1000"],
+    ["connector", "token", "status"],
+    ["connector", "validate", "connector.json"],
+    ["consent", "revoke", "1"],
+    ["db", "migrate"],
+    ["dlp", "scan", "--file", "notes.txt"],
+    ["flags", "reset", "flag"],
+    ["flags", "set", "flag", "on"],
+    ["model", "local", "list"],
+    ["model", "local", "status"],
+    ["net", "allowlist", "add", "host.example"],
+    ["net", "allowlist", "ls"],
+    ["net", "allowlist", "rm", "host.example"],
+    ["notifications", "flush"],
+    ["notifications", "send", "1"],
+    ["outbound", "check", "--url", "https://x.test/"],
+    ["policy", "explain", "--tool", "message.send"],
+    ["profile", "run", "smoke"],
+    ["receipt", "1"],
+    ["sync", "conflicts"],
+    ["sync", "conflicts", "resolve", "1", "--mode", "keep_local",
+     "--expected-local-version", "1"],
+    ["sync", "status"],
 ]
+
+
+def _subparsers(parser):
+    return [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+
+
+def _accepts_stop(parser):
+    actions = _subparsers(parser)
+    return not actions or not any(getattr(a, "required", False) for a in actions)
+
+
+def _documented_paths_in(command, root):
+    """Subcommand paths from one `dt ... --json` string, if it documents one."""
+    command = command.split("#", 1)[0].strip()
+    match = re.search(r"(?<![\w-])dt\s+(.*)", command)
+    if not match:
+        return set()
+    tokens = match.group(1).replace("`", "").split()
+    if not any(token.strip("[]") == "--json" for token in tokens):
+        return set()
+    states = [((), root)]
+    for raw in tokens:
+        token = raw.strip("[]").rstrip(".,;:")
+        if not token or token.startswith("-"):
+            continue
+        alternatives = [p.strip("[]").rstrip(".,;:") for p in re.split(r"\\?\|", token) if p]
+        next_states = []
+        for path, parser in states:
+            choices = {}
+            for action in _subparsers(parser):
+                choices.update(action.choices)
+            matched = [(alt, choices[alt]) for alt in alternatives if alt in choices]
+            if matched:
+                for alt, child in matched:
+                    next_states.append((path + (alt,), child))
+            else:
+                next_states.append((path, parser))
+        states = next_states
+    return {path for path, parser in states if path and _accepts_stop(parser)}
+
+
+def _documented_json_paths():
+    """Every subcommand path docs/CLI.md documents with `--json`."""
+    root = build_parser()
+    text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+    commands, current, fence = [], None, False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if current is not None:
+                commands.append(current)
+                current = None
+            fence = not fence
+            continue
+        if not fence:
+            for match in re.finditer(r"`([^`]*)`", line):
+                if "dt " in match.group(1) and "--json" in match.group(1):
+                    commands.append(match.group(1))
+            continue
+        if stripped.startswith(("dt ", "$ dt ")):
+            if current is not None:
+                commands.append(current)
+            current = re.sub(r"^\$ ", "", stripped)
+        elif (
+            current is not None
+            and stripped
+            and line[:1].isspace()
+            and not stripped.startswith("#")
+        ):
+            current += " " + stripped
+        elif current is not None:
+            commands.append(current)
+            current = None
+    if current is not None:
+        commands.append(current)
+    paths = set()
+    for command in commands:
+        paths.update(_documented_paths_in(command, root))
+    return paths
 
 
 def _leaves(root=None):
@@ -134,6 +238,26 @@ class JsonAfterLeafTest(unittest.TestCase):
             with self.subTest(command=" ".join(argv)):
                 with self.assertRaises(SystemExit):
                     _parse(argv + ["--json"])
+
+    def test_the_contract_table_matches_documented_forms(self):
+        root = build_parser()
+        documented = _documented_json_paths()
+        table = [
+            next(iter(_documented_paths_in("dt " + " ".join(argv) + " --json", root)))
+            for argv in DOCUMENTED_JSON_ARGV
+        ]
+        self.assertEqual(
+            len(table), len(set(table)), "DOCUMENTED_JSON_ARGV repeats a command"
+        )
+        self.assertEqual(
+            set(table),
+            documented,
+            "docs/CLI.md and DOCUMENTED_JSON_ARGV must list the same `--json` "
+            "commands; only in docs: {}; only in the table: {}".format(
+                sorted(documented - set(table)),
+                sorted(set(table) - documented),
+            ),
+        )
 
 
 class ExitCodeContractTest(unittest.TestCase):
@@ -237,6 +361,35 @@ class ExitCodeContractTest(unittest.TestCase):
         self.assertGreaterEqual(
             len(examples), 2, "the table stopped naming commands; the guard is vacuous"
         )
+
+
+class SyncJsonContractTest(unittest.TestCase):
+    """`dt --json sync status|conflicts` and the leaf form emit one JSON body."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = str(Path(self.tmp.name) / "home")
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["--home", self.home] + argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_sync_status_and_conflicts_match_in_both_flag_positions(self):
+        code, _, err = self.run_cli(["init"])
+        self.assertEqual(code, 0, err)
+        for leaf in (["sync", "status"], ["sync", "conflicts"]):
+            with self.subTest(command=" ".join(leaf)):
+                global_code, global_out, global_err = self.run_cli(
+                    ["--json"] + leaf
+                )
+                leaf_code, leaf_out, leaf_err = self.run_cli(leaf + ["--json"])
+                self.assertEqual(global_code, 0, global_err)
+                self.assertEqual(leaf_code, 0, leaf_err)
+                self.assertEqual(leaf_out, global_out)
+                json.loads(leaf_out)
 
 
 if __name__ == "__main__":  # pragma: no cover
