@@ -59,6 +59,7 @@ JOBS = [
     "docker-sandbox",
     "bwrap-sandbox",
     "sidecar",
+    "dependency-audit",
     "security-review",
     # #540: the required-context doc check runs as its own job inside ci.
     "required-checks",
@@ -70,12 +71,14 @@ CI_OK_NEEDS = [
     "docker-sandbox",
     "bwrap-sandbox",
     "sidecar",
+    "dependency-audit",
     "security-review",
     "required-checks",
 ]
 # #533: an `edited` body repair runs only the jobs the body can change; the
-# five heavy jobs skip on `pull_request.edited`, so no 3.9-3.12 matrix starts.
-HEAVY_JOBS = ["test", "typecheck", "docker-sandbox", "bwrap-sandbox", "sidecar"]
+# six heavy jobs skip on `pull_request.edited`, so no 3.9-3.12 matrix or
+# dependency audit starts.
+HEAVY_JOBS = ["test", "typecheck", "docker-sandbox", "bwrap-sandbox", "sidecar", "dependency-audit"]
 REPAIR_JOBS = ["security-review", "required-checks"]
 EDIT_SKIP_IF = "github.event_name != 'pull_request' || github.event.action != 'edited'"
 EDIT_REPAIR_IF = "github.event_name == 'pull_request' && github.event.action == 'edited'"
