@@ -487,8 +487,8 @@ final: approval re-runs the gate and refuses. See
 | `dt fact resolve <cluster> (--keep ID\|--merge VALUE\|--time-range)` | confirmed resolution |
 | `dt fact extract <text> [--apply]` | deterministic extraction |
 | `dt fact candidates [--status pending\|accepted\|rejected] [--limit N] [--json]` | extraction review queue |
-| `dt fact accept <id>` | accept a candidate: writes its fact and quoted evidence |
-| `dt fact reject <id> [--reason ...]` | reject a candidate without writing a fact |
+| `dt fact accept <id> [--json]` | accept a candidate: writes its fact and quoted evidence |
+| `dt fact reject <id> [--reason ...] [--json]` | reject a candidate without writing a fact |
 | `dt fact history <id>` | audit and history |
 | `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import (`--dry-run` covers both formats) |
 | `dt entity list [--type] [--json]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
