@@ -10,6 +10,17 @@
   It runs in `make ci` and in the `test` job on 3.12. New `docs/quickstart.md`
   goes offline from install to `dt init`, one fact, `dt demo`/`dt brief` and
   `dt doctor --json`. Risk T1 (docs and a build script; no runtime path).
+- The DLP preflight is on the local API (#54). `POST /v1/dlp/scan` takes
+  `{"text": "..."}` (at most 65536 characters) and answers the same findings as
+  `dt dlp scan`: `kind`, `severity`, a half-open character `span` and a 16-hex
+  match digest, with the matched text never present in the response — so the
+  answer is safe to log, and a caller redacts from the spans. A body over the
+  cap answers `400 validation_error` naming the limit instead of being
+  truncated, because a scan of the first N characters would report clean for
+  the part it never read. The route reports and does not decide: block/ask/
+  redact stay with the runtime gate and `dlp.mode`, which the scan body cannot
+  change. Risk T3 (security surface); undo = revert the commit, the route keeps
+  no state of its own.
 - A database can now carry a device identity (#320). `dt device init --name
   laptop` writes one `devices` row — a raw Ed25519 public key, its 16-hex
   SHA-256 fingerprint, `key_version` and `status=pending` — and stores the
