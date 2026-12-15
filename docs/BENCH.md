@@ -143,6 +143,70 @@ PYTHONPATH=. python3 scripts/evaluate_retrieval.py --json --facts 100000 --queri
 A paired run is how a latency change is attributed: same host, same corpus,
 back to back, with the load average reported for each.
 
+## Memory quality evaluation
+
+Deterministic checked-in labels exercise the memory paths without a model or
+network call:
+
+```
+python3 scripts/evaluate_memory.py --json --labels bench/labels/memory \
+  --family extraction,retrieval,conflicts,deletion,temporal --seed 0
+```
+
+`--family` takes a comma-separated subset; `--seed` is recorded but does not
+change behaviour. Each case runs on a fresh `:memory:` database at the current
+`migrations.LATEST_VERSION`; no production code or schema changes. The suite
+scenarios under `bench/scenarios/memory/` and `bench/baselines/memory.json` are
+unchanged; this runner is not wired into the bench gate.
+
+### Label schema
+
+`bench/labels/memory/` holds `extraction.jsonl`, `retrieval.jsonl`,
+`conflicts.jsonl`, `deletion.jsonl` and `temporal.jsonl`, with at least ten
+cases each. Every line is a JSON object with a unique `id` and a `family`
+matching the file name. A fact has `subject_type`, `subject_id`, `predicate`,
+`value`, a per-case `ref`, and optional `valid_from`, `valid_to`, `updated_at`
+and `confidence`. Family fields: extraction has `note` and `expected` (fact
+triples, compared as a multiset of normalised triples); retrieval has `query`,
+`facts` and `relevant` (`{ref, grade}` with grade 1 or 2), with `hybrid_search`
+at pinned `now=2026-06-01T00:00:00Z` and `updated_at`/`valid_to` pinning
+recency and liveness; conflicts has `facts` and `expected_pairs` (unordered
+ref pairs expected in one conflict cluster); deletion has a unique `sentinel`
+inside each fact's `value` and a `delete` ref list; temporal has `facts`,
+`actions` (`edit`, `supersede`, `resolve_time_range`) and `assertions`
+(`fact_field`, `history_actions`, `search_present`, `resolve_order`,
+`has_valid_to`).
+
+A malformed line, unknown family, missing or wrongly typed required field, duplicate
+`id`/`ref` or dangling reference exits 2 with `file:line: field '<name>':
+<reason>` on stderr. Fixtures are synthetic (`example.invalid` addresses and
+invented names), never real personal data or secrets.
+
+### Metrics
+
+- extraction: micro precision, recall and F1 over normalised triples, plus
+  `exact_match`.
+- retrieval: mean nDCG@10, MRR and recall@10 over the labelled grades.
+- conflicts: precision, recall and F1 over unordered pairs from
+  `list_conflict_clusters`.
+- deletion: `deletion_recall` is 1.0 only when no deleted fact leaks (its id
+  or sentinel absent from `search_facts` and from the active `results` and
+  included `candidates` of `hybrid_search`), every deleted id has a tombstone
+  (`get_fact(...).deleted_at`) and a `delete` entry in `history`, and
+  `lifecycle_stats.active` equals the remaining fact count. Any leak, missing
+  tombstone or lifecycle mismatch sets `deletion_recall` to 0.0 and fails the
+  gate. The shipped tombstone/audit records in `get_fact`/`history` retain
+  their content by design, so those paths are checked for tombstone presence,
+  not value absence; only active search paths must hide the fact.
+- temporal: `temporal_exactness` is the matched fraction of assertions across
+  edits, supersessions and time-range resolution.
+
+### Exit codes
+
+`0`: metrics produced, deletion gate passed and `replay_identical: true` (every
+family runs twice and must match). `1`: metric exception, gate failure or
+non-identical replay. `2`: invalid label file. JSON output carries `format`,
+`seed`, per-family metrics, `replay_identical`, `gate` and host provenance.
 
 ## Red-team corpus
 
