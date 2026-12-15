@@ -1,10 +1,10 @@
-"""Device identity: key material and the trust store (#320).
+"""Device identity, the trust store, and pairing (#320, #79 slice B).
 
-The private seed is the one sensitive value this slice creates: these tests
+The private seed is the one sensitive value these slices create: these tests
 assert it never leaves the encrypted vault for the database file, stdout,
-stderr or the audit detail.  Red before the slice: there is no
-``daythread.identity``, no ``crypto.generate_ed25519_keypair`` and no
-``devices`` table on a v43 store.
+stderr or the audit detail.  Pairing adds the self-signed request code, the
+approving token, and v46's ``device_pairings`` rows that store only the code
+hash.
 """
 
 import base64
@@ -18,15 +18,15 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-
-def pickle_urlsafe_decode(value):
-    """Decode a test token payload without importing the production helper."""
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
 from daythread import crypto, db, identity, migrations, sync
 from daythread.cli import main
 from daythread.crypto import SecretVault
 from daythread.errors import DaythreadError
+
+
+def pickle_urlsafe_decode(value):
+    """Decode a test token payload without importing the production helper."""
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 DEVICE_FIELDS = {
     "device_id",
@@ -60,7 +60,7 @@ class MigrationTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def test_v44_adds_the_devices_table_and_a_second_migrate_is_a_no_op(self):
+    def test_v44_and_v46_add_the_identity_and_pairing_tables(self):
         versions = [item.version for item in migrations.MIGRATIONS]
         self.assertIn(44, versions)
         self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
@@ -81,6 +81,20 @@ class MigrationTest(unittest.TestCase):
                 "paired_at",
                 "last_seen",
                 "revoked_at",
+                "created_at",
+            },
+        )
+        pairing_columns = {
+            row[1] for row in self.conn.execute("PRAGMA table_info(device_pairings)")
+        }
+        self.assertEqual(
+            pairing_columns,
+            {
+                "id",
+                "code_hash",
+                "initiator_key",
+                "expires_at",
+                "status",
                 "created_at",
             },
         )
@@ -497,8 +511,8 @@ class PairingTest(unittest.TestCase):
     # -- helpers ---------------------------------------------------------
     def _init(self, home, name, platform):
         code, out, err = run_cli(
-            ["--home", str(home), "device", "init", "--name", name,
-             "--platform", platform, "--json"]
+            ["--json", "--home", str(home), "device", "init", "--name", name,
+             "--platform", platform]
         )
         self.assertEqual(code, 0, err)
         return json.loads(out)
@@ -691,16 +705,17 @@ class PairingTest(unittest.TestCase):
         before = self._list(self.a_home)
         code, _out, err = self._approve(self.a_home, request["code"])
         self.assertNotEqual(code, 0)
-        self.assertIn("already used", err)
+        self.assertIn("already been used", err)
         self.assertEqual(self._list(self.a_home), before)
         self.assertNotIn(request["code"], json.dumps(self._pairings(self.a_home)))
 
         with mock.patch.object(identity, "PAIRING_TTL_SECONDS", -1):
             expired = self._request_code(self.b_home)
+        before_expired = self._list(self.a_home)
         code, _out, err = self._approve(self.a_home, expired["code"])
         self.assertNotEqual(code, 0)
         self.assertIn("expired", err)
-        self.assertNotIn(self.b["device_id"], self._list(self.a_home))
+        self.assertEqual(self._list(self.a_home), before_expired)
 
     # -- AC3 -------------------------------------------------------------
     def test_only_a_trusted_approver_and_no_revoked_new_device(self):
@@ -720,13 +735,16 @@ class PairingTest(unittest.TestCase):
         self.assertIn("revoked", err)
         self.assertNotIn(self.b["device_id"], self._list(self.a_home))
 
-        self._trust(self.a_home, self.a["device_id"])
-        self._insert_revoked_row(self.a_home, self.b_home, self.b["device_id"])
-        code, _out, err = self._approve(self.a_home, request["code"])
+        a2_home = self.root / "approver2"
+        a2_home.mkdir()
+        a2 = self._init(a2_home, "approver2", "linux")
+        self._trust(a2_home, a2["device_id"])
+        self._insert_revoked_row(a2_home, self.b_home, self.b["device_id"])
+        code, _out, err = self._approve(a2_home, request["code"])
         self.assertNotEqual(code, 0)
         self.assertIn("revoked", err)
         self.assertEqual(
-            self._list(self.a_home)[self.b["device_id"]]["status"], "revoked"
+            self._list(a2_home)[self.b["device_id"]]["status"], "revoked"
         )
 
     # -- AC4 -------------------------------------------------------------
@@ -782,34 +800,60 @@ class PairingTest(unittest.TestCase):
     # -- AC5 -------------------------------------------------------------
     def test_audit_exists_and_no_secret_is_leaked(self):
         self._trust(self.a_home, self.a["device_id"])
-        request = self._request_code(self.b_home)
-        approved = self._approve_token(self.a_home, request["code"])
-        code, _out, err = self._accept(self.b_home, approved["token"])
-        self.assertEqual(code, 0, err)
+        code, request_out, request_err = self._request(self.b_home)
+        self.assertEqual(code, 0, request_err)
+        request = json.loads(request_out)
+        code, approve_out, approve_err = self._approve(
+            self.a_home, request["code"]
+        )
+        self.assertEqual(code, 0, approve_err)
+        approved = json.loads(approve_out)
+        code, accept_out, accept_err = self._accept(
+            self.b_home, approved["token"]
+        )
+        self.assertEqual(code, 0, accept_err)
 
         approved_rows = self._audit_details(self.a_home, "device.pairing_approved")
         self.assertTrue(approved_rows)
         audit_text = json.dumps(approved_rows)
         self.assertNotIn(request["code"], audit_text)
 
-        conn = self._conn(self.a_home)
-        try:
-            seed = base64.b64decode(
-                SecretVault(conn, self.a_home).get(
-                    identity.secret_name(self.a["device_id"])
+        # The seed is in the vault, not any devices, pairings or audit row,
+        # and no pairing command prints it.
+        outputs = "".join((request_out, request_err, approve_out, approve_err,
+                           accept_out, accept_err))
+        for home, device in ((self.a_home, self.a), (self.b_home, self.b)):
+            conn = self._conn(home)
+            try:
+                seed = base64.b64decode(
+                    SecretVault(conn, home).get(
+                        identity.secret_name(device["device_id"])
+                    )
                 )
-            )
-            wallet = [
-                row[0] for row in conn.execute("SELECT detail FROM audit")
-            ]
-        finally:
-            conn.close()
-        self.assertNotIn(base64.b64encode(seed).decode("ascii"), "".join(wallet))
+                dump = json.dumps(
+                    {
+                        table: [dict(row) for row in conn.execute(
+                            "SELECT * FROM {} ORDER BY 1".format(table)
+                        )]
+                        for table in ("devices", "device_pairings", "audit")
+                    },
+                    default=str,
+                )
+            finally:
+                conn.close()
+            for form in (
+                base64.b64encode(seed).decode("ascii"),
+                seed.hex(),
+            ):
+                self.assertNotIn(form, dump)
+                self.assertNotIn(form, outputs)
 
-        pending_request = self._request_code(self.b_home)
+        c_home = self.root / "new3"
+        c_home.mkdir()
+        c = self._init(c_home, "new3", "linux")
+        pending_request = self._request_code(c_home)
         # A refusal is audited on the approving device with its reason.
-        # The approver is trusted; use a code for a revoked new device.
-        self._insert_revoked_row(self.a_home, self.b_home, self.b["device_id"])
+        self._insert_revoked_row(self.a_home, c_home, c["device_id"])
         code, _out, _err = self._approve(self.a_home, pending_request["code"])
         self.assertNotEqual(code, 0)
         refused = self._audit_details(self.a_home, "device.pairing_refused")

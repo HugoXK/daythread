@@ -895,6 +895,9 @@ dt device show <device_id> [--json]
 dt device trust <device_id>      # pending -> trusted
 dt device revoke <device_id>     # trusted -> revoked (one-way)
 dt device forget <device_id>     # destroy the private key, then the row
+dt device pair request [--json]  # new device: create an expiring code
+dt device pair approve <code> [--json]   # trusted device: print a token
+dt device pair accept <token> [--json]   # new device: trust the approver
 ```
 
 Migration v44 (destructive, with a pre-migration snapshot) adds one `devices`
@@ -909,14 +912,35 @@ id, exactly like `dt device show`. Without the optional `cryptography` extra the
 command fails closed with `crypto_unavailable` (501) before it writes a row, a
 vault entry or `master.key`.
 
-Only two transitions exist, and each one is audited with
-`{device_id, fingerprint, key_version}`: `pending -> trusted` sets `paired_at`,
-and `trusted -> revoked` sets `revoked_at`. `revoked -> trusted`,
-`trusted -> trusted` and any transition on an unknown id fail and leave the row
-byte-identical. Read a device with `dt device show`; a row whose public key is
-malformed, or whose vault entry is missing (a `forget` that crashed between its
-two deletes), is refused by id and never silently regenerated — `dt device
-forget` is the repair.
+The `dt device trust` and `dt device revoke` commands expose only two
+transitions, and each one is audited with `{device_id, fingerprint,
+key_version}`: `pending -> trusted` sets `paired_at`, and `trusted -> revoked`
+sets `revoked_at`. `revoked -> trusted`, `trusted -> trusted` and any transition
+on an unknown id fail and leave the row byte-identical. Read a device with `dt
+device show`; a row whose public key is malformed, or whose vault entry is
+missing (a `forget` that crashed between its two deletes), is refused by id and
+never silently regenerated — `dt device forget` is the repair.
+
+Migration v46 adds `device_pairings(id, code_hash, initiator_key, expires_at,
+status, created_at)`. A row starts `pending` when the new device runs `request`,
+is `approved` on the approving device, and is `accepted` on the new device. The
+new device prints a self-signed request code carrying its device id, public key
+and expiry; the approving device prints a token signed by its own seed and
+bound to that request. Both printed strings are copied out-of-band; the commands
+use no relay or network. Only SHA-256 hashes of the request code are stored, the
+code is single-use, and the default TTL is 300 seconds. The approving device
+must be `trusted`, the new device must be `pending`, and a request naming a
+revoked, already-trusted or key-colliding device is refused. A genuinely new
+device id/key pair is accepted because the request code proves the new device
+holds that key; the approving home does not need its row beforehand. Before signing,
+both `approve` and `accept` check that the local vault seed derives to the
+public key in its `devices` row; a missing or misbound seed fails closed and
+writes no trust row. Successful pairing audits `device.pairing_approved` on the
+approving device and `device.pairing_accepted` on the new device; a refusal
+audits `device.pairing_refused` with a reason and never the code. `--json`
+returns `{code, expires_at, request_id, device_id}` for `request`,
+`{token, device, expires_at, request_id}` for `approve`, and `{status, device,
+local_device, request_id}` for `accept`.
 
 `dt device forget` deletes the vault entry first and the row second; if the
 vault delete fails, the row and the audit chain are untouched and the command
@@ -926,11 +950,11 @@ deleting the vault entry does not scrub SQLite free pages, the WAL, or copies
 already taken, so whoever holds an old database copy **and** `master.key` can
 still decrypt that seed.
 
-Nothing in this slice enforces anything: `dt sync push|pull` still authenticate
+Pairing writes both trust records, but `dt sync push|pull` still authenticate
 with the relay bearer token and bundles carry no signature, so a `revoked` row
-has **no mechanical effect yet**. It keeps the public key and fingerprint for
-the signing slice to read. `dt sync devices --relay URL` keeps listing remote
-bundles exactly as before (#320).
+still has **no mechanical effect on sync**. It keeps the public key and
+fingerprint for the signing slice to read. `dt sync devices --relay URL` keeps
+listing remote bundles exactly as before (#320).
 
 ## Merkle checkpoints and inclusion proofs
 
