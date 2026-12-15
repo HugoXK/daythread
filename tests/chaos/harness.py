@@ -46,10 +46,11 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-from daythread import net, runtime
+from daythread import net, obs, runtime, webhook
 from daythread.db import connect, init_db
 from daythread.errors import EgressDenied
 from tests.chaos import clock, crash, delivery, network
@@ -119,6 +120,103 @@ def _body_delivery(ctx, handle):
             ctx.effect("delivery", str(record.get("to")))
 
 
+DUPLICATE_SOURCE = "stripe"
+DUPLICATE_KEY = "evt-1"
+DUPLICATE_PAYLOAD = {"id": "evt-1", "value": 1}
+
+
+def _duplicate_effect(ctx, results):
+    """Count the applied deliveries, and refuse anything but exactly one.
+
+    The applied count comes from the webhook's dedupe answer, and the metric is
+    read back from the store, so a duplicate that silently re-applies is caught
+    by a counter, not inferred from the run's exit code.
+    """
+    applied = [item for item in results if not item.get("duplicate")]
+    event_ids = {item.get("event_id") for item in results}
+    if len(applied) != 1:
+        raise AssertionError(
+            "expected exactly one applied delivery, got {}: {}".format(
+                len(applied), results
+            )
+        )
+    if len(event_ids) != 1:
+        raise AssertionError(
+            "both deliveries must answer for the same event: {}".format(results)
+        )
+    ctx.effect("webhook.ingest", sorted(event_ids)[0])
+
+
+def _body_duplicate(ctx, handle):
+    before = obs.snapshot(ctx.conn).get("webhooks.ingested", 0.0)
+    first = webhook.ingest(
+        ctx.conn, DUPLICATE_SOURCE, DUPLICATE_PAYLOAD, dedupe_key=DUPLICATE_KEY
+    )
+    second = webhook.ingest(
+        ctx.conn, DUPLICATE_SOURCE, DUPLICATE_PAYLOAD, dedupe_key=DUPLICATE_KEY
+    )
+    after = obs.snapshot(ctx.conn).get("webhooks.ingested", 0.0)
+    if after - before != 1.0:
+        raise AssertionError(
+            "the pair moved webhooks.ingested by {}, not 1".format(
+                after - before
+            )
+        )
+    if first.get("duplicate") or not second.get("duplicate"):
+        raise AssertionError(
+            "the pair did not dedupe: first={} second={}".format(first, second)
+        )
+    _duplicate_effect(ctx, [first, second])
+
+
+def _body_duplicate_concurrent(ctx, handle):
+    db_path = ctx.home / "db.sqlite"
+    barrier = threading.Barrier(2)
+    results = []
+    errors = []
+
+    def deliver():
+        try:
+            conn = connect(db_path)
+            try:
+                # Hold both halves until they are both inside `ingest`, so the
+                # race is real rather than two serialised calls in a row.
+                barrier.wait(timeout=10)
+                results.append(
+                    webhook.ingest(
+                        conn,
+                        DUPLICATE_SOURCE,
+                        DUPLICATE_PAYLOAD,
+                        dedupe_key=DUPLICATE_KEY,
+                    )
+                )
+            finally:
+                conn.close()
+        except BaseException as exc:  # noqa: BLE001 - reported by the body
+            errors.append(exc)
+
+    threads = [threading.Thread(target=deliver) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    if errors:
+        raise AssertionError(
+            "a concurrent delivery raised instead of answering: {!r}".format(errors[0])
+        )
+    conn = connect(ctx.home / "db.sqlite")
+    try:
+        ingested = obs.snapshot(conn).get("webhooks.ingested", 0.0)
+    finally:
+        conn.close()
+    if ingested != 1.0:
+        raise AssertionError(
+            "two concurrent deliveries applied {} times, not once".format(ingested)
+        )
+    _duplicate_effect(ctx, results)
+
+
 def _body_network(ctx, handle):
     with network.no_real_network() as dials:
         with network.vetted_addresses(network.PUBLIC_IP):
@@ -173,6 +271,21 @@ POINTS = {
     ),
     "kill_after_delivery": Point(
         "delivery", lambda: delivery.kill_after_delivery("message.send"), _body_delivery
+    ),
+    "crash_before_step_s1": Point(
+        "crash", lambda: crash.crash_before_step("s1"), _body_crash
+    ),
+    "crash_before_step_s2": Point(
+        "crash", lambda: crash.crash_before_step("s2"), _body_crash
+    ),
+    "crash_before_step_s3": Point(
+        "crash", lambda: crash.crash_before_step("s3"), _body_crash
+    ),
+    "duplicate_delivery": Point(
+        "delivery", contextlib.nullcontext, _body_duplicate
+    ),
+    "duplicate_delivery_concurrent": Point(
+        "delivery", contextlib.nullcontext, _body_duplicate_concurrent
     ),
     "connection_fault": Point(
         "network", lambda: network.connection_fault("refused"), _body_network

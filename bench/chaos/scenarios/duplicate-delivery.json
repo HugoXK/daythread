@@ -1,0 +1,9 @@
+{
+  "expect": "pass",
+  "fault": "delivery",
+  "invariant": [
+    "no_duplicate_effect"
+  ],
+  "name": "duplicate-delivery",
+  "point": "duplicate_delivery"
+}

@@ -1,0 +1,10 @@
+{
+  "expect": "fail",
+  "expect_reason": "crashed",
+  "fault": "crash",
+  "invariant": [
+    "ledger_preserved"
+  ],
+  "name": "crash-before-step-s1",
+  "point": "crash_before_step_s1"
+}
