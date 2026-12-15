@@ -164,6 +164,8 @@ jobs:
           git config user.name 'HugoXK'
           git config user.email '87640074+HugoXK@users.noreply.github.com'
           git switch -c "$branch"
+          # the man page embeds __version__, so it is re-rendered after the bump (docs/man/dt.1)
+          python3 scripts/gen_man.py --out docs/man
           git add -A
           if git diff --cached --quiet; then
             echo "::error::the plan said v$VERSION but the write changed nothing"
