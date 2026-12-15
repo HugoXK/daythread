@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +9,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
 
 import review_gate
+
+from tests.test_workflows import parse_workflow
 
 HEAD = "a" * 40
 
@@ -509,23 +512,116 @@ class ReviewGateTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("PASS", detail)
 
-    def test_review_gate_runs_when_the_hold_label_changes(self):
-        # The gate is a required check, so applying `state:hold` must re-run it
-        # immediately; otherwise a green result from before the hold would keep
-        # the merge button open until the next scheduled run.
-        workflow = (
-            Path(__file__).resolve().parents[1]
-            / ".github"
-            / "workflows"
-            / "review-gate.yml"
-        ).read_text()
-        self.assertIn("labeled", workflow)
-        self.assertIn("unlabeled", workflow)
-
     def test_inline_and_quoted_verdict_forms_are_already_non_parsing(self):
         old = "b" * 40
         self.assertIsNone(review_gate.parse_verdict("Earlier: Verdict: PASS at " + old))
         self.assertIsNone(review_gate.parse_verdict("> Verdict: PASS at " + old))
+
+
+
+WORKFLOW = (
+    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "review-gate.yml"
+)
+PR_TYPES = ["opened", "synchronize", "reopened", "ready_for_review"]
+LABEL_TRIGGERS = ["labeled", "unlabeled"]
+REVIEW_TYPES = ["submitted", "edited", "dismissed"]
+GROUP_OPERANDS = (
+    "github.event.pull_request.number",
+    "github.event.issue.number",
+    "github.run_id",
+)
+
+
+def load_review_gate_workflow():
+    return parse_workflow(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def assert_review_gate_trigger_policy(workflow):
+    """#581: label flips start no review-gate run; cross-head cancellation stays."""
+    on = workflow.get("on")
+    assert isinstance(on, dict), "on: must be a mapping, got {!r}".format(on)
+    pull = on.get("pull_request")
+    assert isinstance(pull, dict), "on.pull_request must be a mapping"
+    types = pull.get("types")
+    assert isinstance(types, list), "on.pull_request.types must be a list"
+    for event in LABEL_TRIGGERS:
+        assert event not in types, (
+            "on.pull_request.types lists {!r}: a label flip starts a review-gate "
+            "run and cancels the same-head run (#579, #580); #581 removes it".format(
+                event
+            )
+        )
+    assert types == PR_TYPES, (
+        "on.pull_request.types is {!r}, expected {!r}".format(types, PR_TYPES)
+    )
+    reviews = on.get("pull_request_review")
+    assert isinstance(reviews, dict), "on.pull_request_review must be a mapping"
+    assert reviews.get("types") == REVIEW_TYPES, (
+        "on.pull_request_review.types is {!r}, expected {!r}".format(
+            reviews.get("types"), REVIEW_TYPES
+        )
+    )
+    schedule = on.get("schedule")
+    assert isinstance(schedule, list) and schedule and schedule[0].get(
+        "cron"
+    ) == "*/10 * * * *", "on.schedule is {!r}, expected the */10 cron".format(schedule)
+    assert "workflow_dispatch" in on, "on.workflow_dispatch must stay"
+    concurrency = workflow.get("concurrency")
+    assert isinstance(concurrency, dict), "concurrency: must be a mapping"
+    group = concurrency.get("group")
+    assert isinstance(group, str) and group.startswith("review-gate-"), (
+        "concurrency.group is {!r}, expected review-gate-<pr-key>".format(group)
+    )
+    expression = group[len("review-gate-") :].strip()
+    assert expression.startswith("${{") and expression.endswith("}}"), (
+        "concurrency.group is {!r}, expected a single ${{ ... }} expression".format(
+            group
+        )
+    )
+    operands = tuple(part.strip() for part in expression[3:-2].split("||"))
+    assert operands == GROUP_OPERANDS, (
+        "concurrency.group operands are {!r}, expected {!r} so one PR shares one "
+        "group and push/schedule/dispatch fall back to run_id".format(
+            operands, GROUP_OPERANDS
+        )
+    )
+    assert concurrency.get("cancel-in-progress") in (True, "true"), (
+        "concurrency.cancel-in-progress is {!r}, expected true so a newer head "
+        "cancels the older pending run (#581 AC2)".format(
+            concurrency.get("cancel-in-progress")
+        )
+    )
+
+
+class ReviewGateWorkflowTriggerTest(unittest.TestCase):
+    """#581: label churn no longer triggers or cancels the review gate."""
+
+    def test_label_transitions_start_no_review_gate_run(self):
+        assert_review_gate_trigger_policy(load_review_gate_workflow())
+
+    def test_guard_refuses_a_label_triggered_review_gate(self):
+        workflow = copy.deepcopy(load_review_gate_workflow())
+        workflow["on"]["pull_request"]["types"].append("labeled")
+        with self.assertRaises(AssertionError) as caught:
+            assert_review_gate_trigger_policy(workflow)
+        self.assertIn("labeled", str(caught.exception))
+        self.assertIn("#581", str(caught.exception))
+
+    def test_guard_refuses_lost_cross_head_cancellation(self):
+        workflow = copy.deepcopy(load_review_gate_workflow())
+        workflow["concurrency"]["cancel-in-progress"] = "false"
+        with self.assertRaises(AssertionError) as caught:
+            assert_review_gate_trigger_policy(workflow)
+        self.assertIn("cancel-in-progress", str(caught.exception))
+
+    def test_guard_refuses_a_per_head_group(self):
+        workflow = copy.deepcopy(load_review_gate_workflow())
+        workflow["concurrency"]["group"] = (
+            "review-gate-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}"
+        )
+        with self.assertRaises(AssertionError) as caught:
+            assert_review_gate_trigger_policy(workflow)
+        self.assertIn("concurrency.group", str(caught.exception))
 
 
 if __name__ == "__main__":
