@@ -48,4 +48,31 @@ jobs:
           if [ "${APPLY}" = "true" ]; then
             args="${args} --apply"
           fi
-          python3 .github/scripts/fence_sla.py ${args}
+          set +e
+          out=$(python3 .github/scripts/fence_sla.py ${args} 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "${out}"
+          if [ "${rc}" -eq 1 ]; then
+            # Exit 1 is the designed `Fence-missing:` alarm (AC3), not a broken
+            # signer: surface it as a warning on a green run. A traceback also
+            # exits 1 without any alarm line, so it still fails the job.
+            alarm_lines=$(printf '%s\n' "${out}" | grep '^Fence-missing:' || true)
+            if [ -n "${alarm_lines}" ]; then
+              printf '%s\n' "${alarm_lines}" | while IFS= read -r line; do
+                echo "::warning::${line}"
+              done
+              {
+                echo '### Fence SLA alarm'
+                echo 'A green head past the 60-minute SLA has no Fence-request on record; this is not a signer error.'
+                printf '%s\n' "${alarm_lines}"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          if [ "${rc}" -ne 0 ]; then
+            printf '%s\n' "${out}" | grep '^Fence-error:' | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+          fi
+          exit "${rc}"

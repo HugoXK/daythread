@@ -546,6 +546,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("secrets.GITHUB_TOKEN", self.text)
         self.assertNotIn("secrets.", self.text.replace("secrets.GITHUB_TOKEN", ""))
 
+    def test_an_alarm_exit_is_a_warning_not_a_failed_run(self):
+        # `#401`: the `Fence-missing:` alarm is AC3's non-zero exit, so the
+        # workflow must not read it as a broken signer; only an exit with no
+        # alarm line (a traceback also exits 1) or a `Fence-error:` still fails.
+        self.assertIn('if [ "${rc}" -eq 1 ]; then', self.text)
+        self.assertIn("grep '^Fence-missing:'", self.text)
+        self.assertIn("::warning::", self.text)
+        self.assertIn("grep '^Fence-error:'", self.text)
+        self.assertIn("exit 0", self.text)
+
 
 class JsonTest(unittest.TestCase):
     def test_json_is_serialisable_and_says_the_action(self):
@@ -599,6 +609,48 @@ class SignTest(unittest.TestCase):
             outcome = fence_sla.sign(client, "o/r", candidate(pr=7), NOW)
         self.assertEqual(outcome, "skip:re-evaluated-other-contexts")
         self.assertEqual(client.writes, [])
+
+
+
+class ApplyLoopTest(unittest.TestCase):
+    """`#401`: one head's write failure must not abort the remaining heads."""
+
+    def run_apply(self, candidates, side_effect, argv):
+        signer = mock.Mock(side_effect=side_effect)
+        env = {"GH_TOKEN": "token"}
+        with mock.patch.object(fence_sla, "Client", return_value=FakeClient()), \
+                mock.patch.object(fence_sla, "collect", return_value=candidates), \
+                mock.patch.object(fence_sla, "sign", signer), \
+                mock.patch.dict("os.environ", env):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = fence_sla.main(argv)
+        return code, out.getvalue(), err.getvalue(), signer
+
+    def test_a_per_head_error_does_not_abort_the_remaining_heads(self):
+        candidates = [candidate(pr=7), candidate(pr=8)]
+        code, _, err, signer = self.run_apply(
+            candidates, [RuntimeError("boom"), None], ["--repo", "o/r", "--apply"]
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(signer.call_count, 2)
+        self.assertEqual(signer.call_args_list[1][0][2]["pr"], 8)
+        self.assertIn("Fence-error: r#7 RuntimeError: boom", err)
+
+    def test_a_per_head_error_still_prints_alarms_and_exits_two(self):
+        candidates = [
+            candidate(pr=7),
+            candidate(pr=8, request=None, other_green=True,
+                      green_since=NOW - timedelta(minutes=90)),
+        ]
+        code, out, err, signer = self.run_apply(
+            candidates, [RuntimeError("boom")],
+            ["--repo", "o/r", "--apply", "--check"],
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("Fence-missing: r#8", out)
+        self.assertIn("Fence-error: r#7 RuntimeError: boom", err)
+        self.assertEqual(signer.call_count, 1)
 
 
 if __name__ == "__main__":  # pragma: no cover

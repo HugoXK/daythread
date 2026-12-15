@@ -44,6 +44,11 @@ scheduled tick's mode and still refuses every head that fails a condition.
 The script is stdlib only and speaks to the API with ``GITHUB_TOKEN`` (CI) or
 ``GH_TOKEN`` (a laptop). ``--dry-run`` prints the decision for every open pull
 request and never writes.
+
+Exit status separates a working signer with an alarm from a broken one: 0 is
+clean, 1 is at least one ``Fence-missing:`` alarm from ``--check``, and 2 is a
+per-head write failure. A failure while signing one head is reported as
+``Fence-error:`` and never aborts the remaining heads (#401).
 """
 from __future__ import annotations
 
@@ -687,6 +692,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else " [{}]".format(report["contexts_source"]),
             ))
     by_pr = {candidate["pr"]: candidate for candidate in candidates}
+    errors: List[str] = []
     if args.apply and not args.dry_run:
         for report in reports:
             if report["action"] != "sign":
@@ -694,7 +700,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             candidate = by_pr.get(report["pr"])
             if candidate is None:
                 continue
-            outcome = sign(db, repo, candidate, now)
+            try:
+                outcome = sign(db, repo, candidate, now)
+            except Exception as error:  # one head must not abort the rest (#401)
+                line = "Fence-error: {}#{} {}: {}".format(
+                    repo.split("/")[-1], report["pr"], type(error).__name__, error
+                )
+                errors.append(line)
+                print(line, file=sys.stderr)
+                continue
             if outcome:
                 print("Fence-{}: #{}".format(outcome.replace("skip:", ""), report["pr"]))
     alarms = missing(reports)
@@ -703,6 +717,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     stream = sys.stderr if args.json else sys.stdout
     for line in alarms:
         print(line, file=stream)
+    if errors:
+        return 2
     if args.check:
         return check_exit(alarms)
     return 0
