@@ -734,8 +734,8 @@ class LeaseChurnBudgetTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def test_lease_churn_cannot_evade_the_seconds_cap(self):
-        from daythread.errors import LeaseLostError
+    def _churn_run(self, max_seconds=1):
+        """A two-step run whose steps each estimate 0.6 s against a 1 s cap."""
 
         def slow(ctx, args):
             time.sleep(0.6)
@@ -751,7 +751,7 @@ class LeaseChurnBudgetTest(unittest.TestCase):
             "tokens": 0,
         }
         self.addCleanup(budgets.TOOL_ESTIMATES.pop, "test.churn_slow", None)
-        budgets.set_limits(self.conn, "run", {"max_seconds": 1})
+        budgets.set_limits(self.conn, "run", {"max_seconds": max_seconds})
         run = runtime.propose_plan(
             self.conn,
             self.home,
@@ -762,8 +762,35 @@ class LeaseChurnBudgetTest(unittest.TestCase):
             force_approval=True,
         )
         _force_approved(self.conn, run["id"])
+        return run
+
+    def _started_step_ids(self, run_id):
+        """Steps of ``run_id`` whose launch the ledger recorded (#558 AC2)."""
+        rows = self.conn.execute(
+            "SELECT payload FROM run_steps WHERE run_id = ?"
+            " AND kind IN ('step.started', 'execution_started') ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+        return [json.loads(row["payload"]).get("step_id") for row in rows]
+
+    def _assert_interrupted_after_launch(self, run_id, step_id):
+        """A seconds-cap failure is only the #280 shape if a step did launch.
+
+        A pre-launch refusal and an interrupted step both end with
+        ``state == "failed"`` and ``budget_exceeded:seconds`` in the error, so
+        the error text alone cannot tell them apart (#558 AC2); the launch
+        record is what separates them.
+        """
+        self.assertIn(step_id, self._started_step_ids(run_id))
+
+    def test_lease_churn_cannot_evade_the_seconds_cap(self):
+        from daythread.errors import LeaseLostError
+
+        run = self._churn_run()
+        beats = []
 
         def lose(conn, run_id, owner, token=None):
+            beats.append(run_id)
             conn.execute(
                 "UPDATE runs SET lease_owner = ?, lease_until = ? WHERE id = ?",
                 ("winner", "2999-01-01T00:00:00+00:00", run_id),
@@ -771,28 +798,43 @@ class LeaseChurnBudgetTest(unittest.TestCase):
             conn.commit()
             raise LeaseLostError("run lease lost for {}".format(run_id))
 
-        with mock.patch("daythread.runtime._heartbeat", side_effect=lose):
-            with self.assertRaises(LeaseLostError):
-                runtime.execute_run(self.conn, self.home, run["id"])
-        # The loser charged nothing, but the 0.6 s it spent are on record.
-        self.assertEqual(
-            budgets.used(self.conn, run_id=run["id"]).get("seconds", 0.0), 0.0
-        )
-        done = self.conn.execute(
-            "SELECT result FROM idempotency WHERE run_id = ?", (run["id"],)
-        ).fetchone()
-        self.assertIn("duration_seconds", done["result"])
+        # #558: _elapsed_seconds is faked flat on purpose. The guarantee under
+        # test is the ledger charge (a churned step keeps its seconds), while
+        # the wall-clock precheck is a different guard: left on real time it
+        # races this case's 0.6 s step plus coverage/runner overhead against
+        # the 1 s cap, and a slow runner then refuses the run before any step
+        # launches - so _heartbeat never runs and the expected LeaseLostError
+        # cannot be raised (the 3.10 failure at head 2a0b30cc). Timing
+        # assumption, stated where the next reader will need it: step one
+        # spends 0.6 s, so step two's 0.6 s estimate does not fit the cap.
+        with mock.patch("daythread.runtime._elapsed_seconds", return_value=0.0):
+            with mock.patch("daythread.runtime._heartbeat", side_effect=lose):
+                with self.assertRaises(LeaseLostError):
+                    runtime.execute_run(self.conn, self.home, run["id"])
+            # #558 AC2: the loser was interrupted after launch, not refused
+            # before it - the heartbeat ran exactly once and step one's launch
+            # is on the record.
+            self.assertEqual(beats, [run["id"]])
+            self._assert_interrupted_after_launch(run["id"], "s1")
+            # The loser charged nothing, but the 0.6 s it spent are on record.
+            self.assertEqual(
+                budgets.used(self.conn, run_id=run["id"]).get("seconds", 0.0), 0.0
+            )
+            done = self.conn.execute(
+                "SELECT result FROM idempotency WHERE run_id = ?", (run["id"],)
+            ).fetchone()
+            self.assertIn("duration_seconds", done["result"])
 
-        # The resume starts now: the point of #280 is that the seconds the
-        # previous owner spent are in the ledger, not that wall clock remembers
-        # them.
-        self.conn.execute(
-            "UPDATE runs SET lease_owner = NULL, lease_until = ?, created_at = ?"
-            " WHERE id = ?",
-            ("2000-01-01T00:00:00+00:00", utc_now(), run["id"]),
-        )
-        self.conn.commit()
-        finished = runtime.execute_run(self.conn, self.home, run["id"])
+            # The resume starts now: the point of #280 is that the seconds the
+            # previous owner spent are in the ledger, not that wall clock
+            # remembers them.
+            self.conn.execute(
+                "UPDATE runs SET lease_owner = NULL, lease_until = ?, created_at = ?"
+                " WHERE id = ?",
+                ("2000-01-01T00:00:00+00:00", utc_now(), run["id"]),
+            )
+            self.conn.commit()
+            finished = runtime.execute_run(self.conn, self.home, run["id"])
 
         # The resumed step is billed its measured 0.6 s, which the cap sees:
         # step two now projects past the remaining second and is refused,
@@ -802,3 +844,30 @@ class LeaseChurnBudgetTest(unittest.TestCase):
         spent = budgets.used(self.conn, run_id=run["id"]).get("seconds", 0.0)
         self.assertGreaterEqual(spent, 0.6)
         self.assertLessEqual(spent, 1.0 + 0.6)
+
+    def test_seconds_refusal_before_launch_is_not_an_interruption(self):
+        """The historical shape: the precheck refuses the run before any launch.
+
+        This is what a loaded runner produced at head ``2a0b30cc``: the run
+        failed with ``budget_exceeded:seconds`` although no step ever started.
+        The two assertions the old test used (state and error text) pass here,
+        which is why #558 needs the launch record to tell the shapes apart.
+        """
+        run = self._churn_run()
+        beats = []
+
+        def beat(*args, **kwargs):
+            beats.append(args)
+
+        # 2 s "elapsed" against the 1 s cap, without sleeping: the same
+        # refusal the wall-clock precheck makes on a slow runner.
+        with mock.patch("daythread.runtime._heartbeat", side_effect=beat):
+            with mock.patch("daythread.runtime._elapsed_seconds", return_value=2.0):
+                finished = runtime.execute_run(self.conn, self.home, run["id"])
+
+        self.assertEqual(finished["state"], "failed")
+        self.assertIn("budget_exceeded:seconds", finished["error"])
+        self.assertEqual(beats, [])
+        self.assertEqual(self._started_step_ids(run["id"]), [])
+        with self.assertRaises(AssertionError):
+            self._assert_interrupted_after_launch(run["id"], "s1")
