@@ -920,6 +920,29 @@ def seat_claims(
     return found
 
 
+def parse_stamp(value: Any) -> datetime.datetime | None:
+    """Parse a GitHub ISO-8601 timestamp; ``None`` when missing or malformed. (`#574`)
+
+    A claim is evidence only by its order against the verdict object, so a
+    stamp the gate cannot verify cannot seat anything. Comparing the raw
+    strings let a missing or malformed value seat an object whenever it sorted
+    first (`""`, `"0000-not-a-date"`). The API sends `…Z`; an explicit offset is
+    the same time and accepted, a naive or malformed value is refused.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text[-1] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(datetime.timezone.utc)
+
+
 def claim_evidence(
     body: str,
     head: str,
@@ -940,20 +963,46 @@ def claim_evidence(
 
     `#560` finding 4: the order is strict. A claim written in the same second as
     the object cannot be shown to precede it, so it does not seat it.
+
+    `#574`: the order is decided on parsed UTC datetimes, not on raw strings.
+    A missing or unparseable stamp is a named refusal: the old string compare
+    let `""` and any malformed value sorting before the object seat the PASS.
     """
     embedded = seat_claim_at_head(body, head)
+    object_stamp = parse_stamp(stamp)
+    if object_stamp is None:
+        return False, (
+            f"FAIL this verdict object at {head[:7]} has a missing or unparseable "
+            f"timestamp ({stamp or 'missing'}) — an object whose time cannot be "
+            "read cannot be ordered against a claim"
+        )
     edited: list[dict[str, str]] = []
     later: list[str] = []
+    unreadable: list[str] = []
     for claim in claims:
-        created = claim.get("created_at") or ""
-        if not created or created >= stamp:
-            later.append(created)
+        created_raw = claim.get("created_at") or ""
+        created = parse_stamp(created_raw)
+        if created is None:
+            unreadable.append(created_raw or "missing")
             continue
-        updated = claim.get("updated_at") or created
-        if updated >= stamp:
+        if created >= object_stamp:
+            later.append(created_raw)
+            continue
+        updated_raw = claim.get("updated_at") or created_raw
+        updated = parse_stamp(updated_raw)
+        if updated is None:
+            unreadable.append(updated_raw or "missing")
+            continue
+        if updated >= object_stamp:
             edited.append(claim)
             continue
         return True, "ok"
+    if unreadable:
+        return False, (
+            f"FAIL the 'Seat-claim: … at {head[:7]}' comment from {reviewer} has a "
+            f"missing or unparseable stamp ({unreadable[0]}) — an unverifiable "
+            "stamp cannot seat this object; post a new claim comment"
+        )
     if edited:
         return False, (
             f"FAIL the 'Seat-claim: … at {head[:7]}' comment from {reviewer} was "

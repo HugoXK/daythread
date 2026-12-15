@@ -593,6 +593,57 @@ class SeatClaimAndSecurityTest(unittest.TestCase):
         )
         self.assertTrue(ok, detail)
 
+    # -- Finding 2 (`#574`): an unverifiable stamp cannot seat an object ------
+
+    def test_a_claim_without_a_stamp_does_not_seat_the_object(self):
+        # `#574`: a claim comment with `created_at: null` used to seat the
+        # object because `""` sorted before the object's stamp.
+        claim = self.claim()
+        claim["created_at"] = None
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[claim])
+        self.assertFalse(ok, detail)
+        self.assertIn("Seat-claim", detail)
+        self.assertIn("unparseable", detail)
+
+    def test_a_claim_with_an_unparseable_stamp_does_not_seat_the_object(self):
+        # `#574`: as raw text `"0000-not-a-date"` sorts before the object's ISO
+        # stamp, so the old string compare seated the PASS it could not order.
+        claim = self.claim(stamp="0000-not-a-date")
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[claim])
+        self.assertFalse(ok, detail)
+        self.assertIn("Seat-claim", detail)
+        self.assertIn("unparseable", detail)
+
+    def test_a_claim_with_an_unparseable_updated_stamp_does_not_seat_it(self):
+        # `#560` finding 2b: the edit time is evidence too, so a malformed
+        # `updated_at` cannot prove the claim text preceded the verdict.
+        claim = self.claim()
+        claim["updated_at"] = "0000-not-a-date"
+        ok, detail = evaluate([review(self.object_557())], issue_comments=[claim])
+        self.assertFalse(ok, detail)
+        self.assertIn("Seat-claim", detail)
+        self.assertIn("unparseable", detail)
+
+    def test_a_claim_with_an_offset_stamp_still_seats_it(self):
+        # The same instant written with an explicit offset, rather than `Z`, is
+        # parseable and still precedes the object.
+        ok, detail = evaluate(
+            [review(self.object_557())],
+            issue_comments=[self.claim(stamp="2025-12-31T23:59:59+00:00")],
+        )
+        self.assertTrue(ok, detail)
+
+    def test_an_object_without_a_parseable_stamp_cannot_be_seated(self):
+        # `#574`: an object whose own time cannot be read cannot be ordered
+        # against a claim either; the refusal names the object, not the claim.
+        ok, detail = evaluate(
+            [review(self.object_557(), submitted_at="0000-not-a-date")],
+            issue_comments=[self.claim()],
+        )
+        self.assertFalse(ok, detail)
+        self.assertIn("object", detail)
+        self.assertIn("unparseable", detail)
+
     def test_a_claim_comment_edited_after_the_object_does_not_seat_it(self):
         # `#560` finding 2b: a claim comment is editable too. `created_at` says
         # it preceded the object, `updated_at` says the text was rewritten
