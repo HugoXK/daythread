@@ -43,6 +43,65 @@ The attestation is a standard DSSE envelope over an in-toto/SLSA statement
 signed with the same Ed25519 key, so any DSSE verifier can check it against
 the exported public key.
 
+## What each artifact proves
+
+| artifact | proves |
+|---|---|
+| `SHA256SUMS` | every listed artifact matches the recorded SHA-256 |
+| `release-manifest.json` | artifact digests and sizes, the `sbom.json` hash, and when signed an Ed25519 signature over that manifest (public key embedded) |
+| `attestation.json` | a DSSE-signed in-toto statement (`predicateType` `https://slsa.dev/provenance/v1`) whose subjects cover every other file in `dist/` |
+| `sbom.json` | a CycloneDX SBOM whose `daythread:files` list covers every release artifact with digest and size; `release-manifest.json` fixes its hash |
+
+`scripts/verify_release.py` verifies all four layers locally with no network
+access or external account: checksums, manifest entries and signature, the
+provenance signature and predicate type, full provenance subject coverage of
+every file in `dist/` except the attestation itself, and SBOM coverage of every
+release artifact. A missing signature, signature over only part of the
+distribution, or uncovered artifact fails the gate. The key-based Ed25519 path
+is always valid offline; no cosign or Sigstore account is required.
+
+### Reproducible wheels
+
+CI builds the wheel a second time into a fresh output directory after the
+first build and compares the two:
+
+```bash
+python3 scripts/verify_release.py --repro-compare dist "$RUNNER_TEMP/repro-dist"
+```
+
+The comparison normalizes zip entry order and header timestamps, then requires
+every member name and its bytes to match exactly; a content difference
+(including an embedded timestamp) fails before the artifact is uploaded or any
+Release exists. `dist/` holds one first wheel and `$RUNNER_TEMP/repro-dist` the
+second.
+
+### Dependency audit allowlist
+
+`.github/audit-allowlist.json` records reviewed dependency-audit exceptions:
+
+```json
+{
+  "schema": 1,
+  "exceptions": [
+    {
+      "id": "GHSA-xxxx-xxxx-xxxx",
+      "package": "example",
+      "owner": "HugoXK",
+      "expires": "2027-01-31",
+      "reason": "fixed upstream, upgrade tracked in #123"
+    }
+  ]
+}
+```
+
+Every entry requires `id`, `owner`, `expires` (`YYYY-MM-DD`) and `reason`;
+`package` is optional. An entry is valid through its `expires` date and fails
+verification from the next day on (`today > expires`), so exceptions expire
+instead of becoming permanent. Duplicate ids, unknown keys, missing owners and
+unparseable dates all fail. `scripts/verify_release.py` validates the allowlist
+on every gate run (`--audit-allowlist PATH` to point elsewhere, `--today` to
+check a specific date).
+
 ## Tauri sidecar
 
 Build a standalone `dt` binary (PyInstaller) and place it where Tauri expects

@@ -131,6 +131,18 @@ jobs:
             echo "::warning::release built without DAYTHREAD_SIGNING_KEY: no manifest signature and no attestation, so these artifacts carry no cryptographic provenance"
           fi
 
+      - name: Reproducible wheel check
+        # Build the wheel a second time into a fresh output directory and compare
+        # the normalized contents (zip entry order and header timestamps are
+        # ignored). A content difference fails here, before upload and publish.
+        run: |
+          set -euo pipefail
+          repro="$RUNNER_TEMP/repro-dist"
+          rm -rf "$repro"
+          mkdir -p "$repro"
+          python3 -m pip wheel . -w "$repro" --no-deps --no-build-isolation
+          python3 scripts/verify_release.py --repro-compare dist "$repro"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: daythread-dist
