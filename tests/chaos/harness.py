@@ -23,6 +23,8 @@ Exit codes are part of the contract:
 3     the fault is not injectable on this platform (recorded ``unsupported``)
 4     an invariant was violated, ``expect: fail`` did not fail, or the run
       failed for a reason other than the ``expect_reason`` it declared
+5     a recovery-report run could not write or read back its report; a
+      missing report is never a pass
 ====  ====================================================================
 
 ``DAYTHREAD_CHAOS`` is the opt-in the CLI checks. Unset, the runner refuses to
@@ -55,7 +57,7 @@ from pathlib import Path
 from daythread import net, obs, runtime, sync, webhook
 from daythread.db import connect, init_db
 from daythread.errors import EgressDenied, ProviderError
-from tests.chaos import clock, crash, delivery, env, network
+from tests.chaos import clock, crash, delivery, env, network, report
 
 ENV_FLAG = "DAYTHREAD_CHAOS"
 REQUIRED_FIELDS = ("name", "fault", "point", "invariant", "expect", "asserts")
@@ -580,11 +582,10 @@ def validate(spec, source="<scenario>"):
         raise ScenarioError(
             "{}: field 'expect_reason' only applies to expect: fail".format(source)
         )
-    quarantine = spec.get("quarantine", False)
-    if not isinstance(quarantine, bool):
-        raise ScenarioError(
-            "{}: field 'quarantine' must be true or false".format(source)
-        )
+    quarantine = report.parse_quarantine(
+        spec.get("quarantine"),
+        lambda message: ScenarioError("{}: {}".format(source, message)),
+    )
     return {
         "name": spec["name"],
         "fault": fault,
@@ -1156,25 +1157,180 @@ def _enabled():
     return value not in ("", "0", "false", "no", "off")
 
 
+def run_suite(
+    mode,
+    *,
+    report_path=None,
+    scenario_dir=None,
+    today=None,
+    repo_root=None,
+    timeout=None,
+):
+    """Run one suite mode, write the recovery report and return (exit, rows, path).
+
+    ``pr-subset`` runs the small one-per-fault slice; ``nightly`` runs every
+    checked-in scenario. A quarantined scenario is reported ``quarantined``
+    (with its named owner and expiry); an expired quarantine fails the run and
+    names the expiry. The report is written after the scenarios ran, so the
+    per-scenario ``home_isolated`` snapshot never sees the report file.
+    """
+    if mode not in report.REPORT_PATH_NAMES:
+        raise ScenarioError(
+            "unknown suite {!r}; accepted: {}".format(
+                mode, ", ".join(sorted(report.REPORT_PATH_NAMES))
+            )
+        )
+    directory = Path(
+        scenario_dir or (default_repo_root() / "bench" / "chaos" / "scenarios")
+    )
+    specs = [load_scenario(path) for path in sorted(directory.glob("*.json"))]
+    if not specs:
+        raise ScenarioError("no scenario files found in {}".format(directory))
+    if mode == "pr-subset":
+        by_name = {spec["name"]: spec for spec in specs}
+        missing = [name for name in report.PR_SUBSET if name not in by_name]
+        if missing:
+            raise ScenarioError(
+                "the pr-subset scenarios are missing: {}".format(", ".join(missing))
+            )
+        specs = [by_name[name] for name in report.PR_SUBSET]
+    rows = []
+    exit_code = 0
+    for spec in specs:
+        started = time.monotonic()
+        quarantine = spec.get("quarantine")
+        if quarantine and report.quarantine_expired(quarantine, today=today):
+            rows.append(
+                {
+                    "scenario": spec["name"],
+                    "fault": spec["fault"],
+                    "invariant": ",".join(spec["invariants"]),
+                    "result": "fail",
+                    "recovery_ms": round((time.monotonic() - started) * 1000.0, 3),
+                    "quarantine": dict(quarantine),
+                    "detail": "quarantine expired on {} (owner {})".format(
+                        quarantine["expires"], quarantine["owner"]
+                    ),
+                }
+            )
+            exit_code = max(exit_code, 4)
+            continue
+        if quarantine:
+            rows.append(
+                {
+                    "scenario": spec["name"],
+                    "fault": spec["fault"],
+                    "invariant": ",".join(spec["invariants"]),
+                    "result": "quarantined",
+                    "recovery_ms": round((time.monotonic() - started) * 1000.0, 3),
+                    "quarantine": dict(quarantine),
+                    "detail": "quarantined owner={} expires={}".format(
+                        quarantine["owner"], quarantine["expires"]
+                    ),
+                }
+            )
+            continue
+        outcome = run_scenario(spec, timeout=timeout, repo_root=repo_root)
+        row = report.row_from_outcome(outcome)
+        if (
+            outcome.result == "fail"
+            and spec.get("expect") == "fail"
+            and outcome.reason == spec.get("expect_reason")
+        ):
+            # The fault the scenario declared happened and every invariant
+            # held; at the gate level that scenario passed.
+            row["result"] = "pass"
+            row["detail"] = "expected {}: {}".format(outcome.reason, outcome.detail)
+            rows.append(row)
+            continue
+        if outcome.detail:
+            row["detail"] = outcome.detail
+        rows.append(row)
+        if outcome.result == "fail":
+            exit_code = max(exit_code, 4)
+        elif outcome.result == "unsupported":
+            exit_code = max(exit_code, 3)
+    path = Path(report_path) if report_path else (
+        default_repo_root() / "bench" / report.REPORT_PATH_NAMES[mode]
+    )
+    report.write_report(path, mode, rows, FAULTS)
+    return exit_code, rows, path
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="python3 -m tests.chaos.harness",
         description="Run one chaos scenario and print its record as JSON.",
     )
-    parser.add_argument("scenario", help="path to a scenario JSON file")
+    parser.add_argument("scenario", nargs="?", help="path to a scenario JSON file")
     parser.add_argument(
         "--timeout",
         type=float,
         default=None,
         help="seconds the scenario body may run before the home is kept",
     )
+    parser.add_argument(
+        "--suite",
+        choices=sorted(report.REPORT_PATH_NAMES),
+        default=None,
+        help="run the pr-subset or nightly suite and write a recovery report",
+    )
+    parser.add_argument(
+        "--report",
+        default=None,
+        help="path of the recovery report (default: bench/recovery-report-<suite>.json)",
+    )
+    parser.add_argument(
+        "--verify-report",
+        default=None,
+        help="read and validate an existing recovery report; exit 2 on an unknown fault",
+    )
     parser.add_argument("--repo-root", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.verify_report:
+        try:
+            report.load_report(args.verify_report, FAULTS)
+        except report.ReportError as exc:
+            sys.stderr.write("harness: {}\n".format(exc))
+            return 2
+        return 0
     if not _enabled():
         sys.stderr.write(
             "{} is unset: the chaos hooks would be no-ops, so the runner refuses "
             "to start; set {}=1 to inject\n".format(ENV_FLAG, ENV_FLAG)
         )
+        return 2
+    if args.suite:
+        if args.scenario:
+            sys.stderr.write("harness: pass a scenario or --suite, not both\n")
+            return 2
+        try:
+            exit_code, rows, path = run_suite(
+                args.suite,
+                report_path=args.report,
+                repo_root=args.repo_root,
+                timeout=args.timeout,
+            )
+        except report.ReportError as exc:
+            sys.stderr.write("harness: {}\n".format(exc))
+            return 5
+        except ScenarioError as exc:
+            sys.stderr.write("harness: {}\n".format(exc))
+            return 2
+        print(
+            json.dumps(
+                {
+                    "mode": args.suite,
+                    "report": str(path),
+                    "rows": len(rows),
+                    "exit": exit_code,
+                },
+                sort_keys=True,
+            )
+        )
+        return exit_code
+    if not args.scenario:
+        sys.stderr.write("harness: a scenario path or --suite is required\n")
         return 2
     try:
         spec = load_scenario(args.scenario)
