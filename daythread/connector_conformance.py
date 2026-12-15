@@ -722,6 +722,68 @@ def _webhook_tampered_case(
     }
 
 
+def _webhook_malformed_header_case(
+    adapter: connector_adapter.ConnectorAdapter,
+    conn: sqlite3.Connection,
+    *,
+    header: str,
+    value: str,
+) -> Dict[str, Any]:
+    body = json.dumps(
+        {"event": "notification", "delivery_id": "delivery-1", "payload": {"id": 1}},
+        sort_keys=True,
+    ).encode("utf-8")
+    headers = _webhook_headers(body, int(NOW.timestamp()))
+    headers[header] = value
+    ctx = _context(adapter, _short_transport(), conn=conn)
+    try:
+        event = adapter.verify_webhook(ctx, headers, body)
+    except connector_adapter.InvalidWebhookSignature as exc:
+        if exc.code != "invalid_signature":
+            return {
+                "ok": False,
+                "reason": "malformed header refused with code {}, expected invalid_signature".format(exc.code),
+                "code": exc.code,
+            }
+        return {"ok": True, "code": exc.code, "problem": exc.problem()}
+    except Exception as exc:  # fail closed: an unmapped exception is a failure
+        return {
+            "ok": False,
+            "reason": "malformed header raised raw {} instead of InvalidWebhookSignature".format(
+                type(exc).__name__
+            ),
+        }
+    return {
+        "ok": False,
+        "reason": "malformed webhook header was accepted and emitted an event",
+        "event": event,
+    }
+
+
+def _webhook_non_ascii_signature_case(
+    adapter: connector_adapter.ConnectorAdapter,
+    conn: sqlite3.Connection,
+) -> Dict[str, Any]:
+    return _webhook_malformed_header_case(
+        adapter,
+        conn,
+        header=connector_adapter.SIGNATURE_HEADER,
+        value="sha256=\u00e9",
+    )
+
+
+def _webhook_non_ascii_timestamp_case(
+    adapter: connector_adapter.ConnectorAdapter,
+    conn: sqlite3.Connection,
+) -> Dict[str, Any]:
+    return _webhook_malformed_header_case(
+        adapter,
+        conn,
+        header=connector_adapter.TIMESTAMP_HEADER,
+        value="\u0661\u0667\u0669\u0666\u0667\u0663\u0661\u0662\u0660\u0660",
+    )
+
+
 def run(
     connector_id: str,
     *,
@@ -791,6 +853,14 @@ def run(
             _run_case(
                 "webhook_tampered",
                 lambda: _webhook_tampered_case(selected, conn),
+            ),
+            _run_case(
+                "webhook_non_ascii_signature",
+                lambda: _webhook_non_ascii_signature_case(selected, conn),
+            ),
+            _run_case(
+                "webhook_non_ascii_timestamp",
+                lambda: _webhook_non_ascii_timestamp_case(selected, conn),
             ),
         ]
     finally:

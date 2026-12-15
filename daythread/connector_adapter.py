@@ -339,6 +339,12 @@ class GitHubNotificationsAdapter(ConnectorAdapter):
         signature = _header(headers, SIGNATURE_HEADER)
         if not timestamp or not signature:
             raise InvalidWebhookSignature("webhook signature headers are missing")
+        # Header values are attacker-controlled. Keep parsing strictly ASCII:
+        # int() accepts non-ASCII decimal digits, and compare_digest raises on
+        # non-ASCII strings; both must map to invalid_signature, never leak a
+        # raw TypeError/UnicodeEncodeError to the caller.
+        if not timestamp.isascii() or not timestamp.isdigit():
+            raise InvalidWebhookSignature("webhook timestamp is malformed")
         try:
             moment = int(timestamp)
         except (TypeError, ValueError):
@@ -350,8 +356,12 @@ class GitHubNotificationsAdapter(ConnectorAdapter):
             timestamp.encode("ascii") + b"." + raw,
             hashlib.sha256,
         ).hexdigest()
-        expected = WEBHOOK_SIGNATURE_PREFIX + digest
-        if not hmac.compare_digest(signature, expected):
+        expected = (WEBHOOK_SIGNATURE_PREFIX + digest).encode("ascii")
+        try:
+            actual = signature.encode("utf-8")
+        except (AttributeError, TypeError, UnicodeError):
+            raise InvalidWebhookSignature("webhook signature does not verify") from None
+        if not hmac.compare_digest(actual, expected):
             raise InvalidWebhookSignature("webhook signature does not verify")
         try:
             payload = json.loads(raw.decode("utf-8"))

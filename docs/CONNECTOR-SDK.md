@@ -218,7 +218,7 @@ The base class `ConnectorAdapter` exposes five entry points:
 | `manifest()` | Returns the connector's schema-v1 manifest dictionary. Its canonical digest must equal `connector_schema.validate(connectors.manifest(id))` and the adapter must not rewrite the manifest shape. |
 | `sync(ctx, cursor)` | Runs one full sync pass and returns a `SyncResult` (a `list` of connector items carrying `complete`, `capped`, `pages`, `cap_reason`, `cap_limit`, `cursor` and `next_cursor`). `cursor` is the opaque `dict` the host persisted from the previous pass; the result's `cursor` is the final cursor the host saves next. Provider pagination is internal to the adapter: a provider continuation cursor is followed until the provider reports the end, and `next_cursor` is `None` once no page remains. A malformed provider cursor is a mapped `provider_error`, never a silent truncation. |
 | `action(ctx, name, args)` | Runs one action declared by the manifest. An undeclared action (or an action with no handler) raises `validation_error` before any provider call; invalid arguments are refused with `validation_error`. |
-| `verify_webhook(ctx, headers, body)` | Verifies a signed delivery with the injected clock and `ctx.webhook_secret`. A valid delivery returns the documented event `{connector, event, delivery_id, verified: true, payload}`; a tampered body or signature raises `InvalidWebhookSignature` (catalogue code `invalid_signature`) and emits no event. |
+| `verify_webhook(ctx, headers, body)` | Verifies a signed delivery with the injected clock and `ctx.webhook_secret`. A valid delivery returns the documented event `{connector, event, delivery_id, verified: true, payload}`; a tampered body or signature, or a malformed non-ASCII signature/timestamp header, raises `InvalidWebhookSignature` (catalogue code `invalid_signature`) and emits no event. |
 | `health(ctx)` | Returns a structured status instead of raising: `{ok, connector, status, checked_at, error?}` where a provider failure is `{ok: false, status: "unhealthy", error: {code, retryable, message}}` (no traceback, no secret). |
 
 `action_names()` is the adapter's honest list of implemented actions; the
@@ -237,6 +237,14 @@ The host injects `ConnectorContext`:
   tests and in the harness;
 - `conn`, `home`, `webhook_secret` — optional host storage (in-memory in the
   harness), home path and webhook secret for the entry points that need them.
+
+Adapters are trusted in-process code for this slice: `ctx.http` attaches the
+connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
+expose host storage. Only the first-party `github.notifications` adapter is
+registered today, and it calls hardcoded `api.github.com` URLs plus the
+`_github_next_url` host check. Before slice C loads third-party adapter code the
+seam needs a per-connector host allowlist (or credentials stripped on foreign
+hosts); that is recorded as a slice C follow-up on `#83`.
 
 The built-in `github.notifications` is routed through the protocol end to end:
 its manifest, sync items, action result (`list_notifications`) and pass flags
@@ -289,7 +297,11 @@ current cases are:
   does not raise;
 - `webhook_valid` and `webhook_tampered` — a valid stub signature returns the
   documented event; a tampered body and a tampered signature are both refused
-  with `invalid_signature` and emit no event.
+  with `invalid_signature` and emit no event;
+- `webhook_non_ascii_signature` and `webhook_non_ascii_timestamp` — attacker
+  controlled non-ASCII signature/timestamp headers (for example `sha256=é` or
+  non-ASCII decimal digits) are refused with the mapped `invalid_signature`,
+  never a raw `TypeError`/`UnicodeEncodeError`.
 
 `dt connector test` stays before the home/database/network boundary, like
 `dt connector validate`: it requires no connected connector row and no home.

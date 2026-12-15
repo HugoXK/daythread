@@ -138,6 +138,8 @@ class HarnessCliTest(unittest.TestCase):
                 "health",
                 "webhook_valid",
                 "webhook_tampered",
+                "webhook_non_ascii_signature",
+                "webhook_non_ascii_timestamp",
             ],
         )
         self.assertTrue(all(case["ok"] for case in report["cases"]))
@@ -157,7 +159,7 @@ class HarnessCliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("ok    manifest", out)
         self.assertIn("ok    sync_pagination", out)
-        self.assertIn("ok connector.v1 (11 cases, digest ", out)
+        self.assertIn("ok connector.v1 (13 cases, digest ", out)
 
     def test_unknown_connector_fails_and_names_the_id(self):
         code, out, err = run_cli(
@@ -255,6 +257,13 @@ class HarnessCaseDetailsTest(unittest.TestCase):
         self.assertTrue(case["ok"])
         self.assertEqual(case["code"], "validation_error")
         self.assertEqual(case["http_calls"], 0)
+
+    def test_non_ascii_webhook_headers_are_mapped_refusals(self):
+        for name in ("webhook_non_ascii_signature", "webhook_non_ascii_timestamp"):
+            with self.subTest(case=name):
+                case = self.cases[name]
+                self.assertTrue(case["ok"])
+                self.assertEqual(case["code"], "invalid_signature")
 
 
 class HarnessMutationTest(unittest.TestCase):
@@ -480,6 +489,45 @@ class DispatchParityTest(unittest.TestCase):
         with self.assertRaises(errors.DaythreadError) as caught:
             adapter.verify_webhook(ctx, headers, body + b"!")
         self.assertEqual(caught.exception.code, "invalid_signature")
+
+    def test_non_ascii_webhook_headers_raise_mapped_invalid_signature(self):
+        adapter = connector_adapter.get_adapter("github.notifications")
+        body = json.dumps({"event": "notification", "payload": {"id": 9}}).encode()
+        timestamp = int(NOW.timestamp())
+        headers = {
+            connector_adapter.TIMESTAMP_HEADER: str(timestamp),
+            connector_adapter.SIGNATURE_HEADER: connector_conformance.connector_adapter_signature(
+                connector_conformance.WEBHOOK_SECRET, body, timestamp
+            ),
+        }
+        ctx = connector_adapter.ConnectorContext(
+            connector_id="github.notifications",
+            http=lambda *args, **kwargs: {},
+            clock=lambda: NOW,
+            webhook_secret=connector_conformance.WEBHOOK_SECRET,
+        )
+        cases = [
+            (
+                "non-ascii signature",
+                {
+                    **headers,
+                    connector_adapter.SIGNATURE_HEADER: "sha256=\u00e9",
+                },
+            ),
+            (
+                "non-ascii decimal timestamp",
+                {
+                    **headers,
+                    connector_adapter.TIMESTAMP_HEADER: "\u0661\u0667\u0669\u0666\u0667\u0663\u0661\u0662\u0660\u0660",
+                },
+            ),
+        ]
+        for label, broken in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(connector_adapter.InvalidWebhookSignature) as caught:
+                    adapter.verify_webhook(ctx, broken, body)
+                self.assertEqual(caught.exception.code, "invalid_signature")
+                self.assertIsInstance(caught.exception, errors.ValidationError)
 
 
 class ValidateUnchangedTest(unittest.TestCase):
