@@ -1,0 +1,14 @@
+{
+  "asserts": [
+    "rows:run_steps",
+    "counter:net.dials"
+  ],
+  "expect": "pass",
+  "fault": "network",
+  "invariant": [
+    "retry_budget_respected",
+    "no_real_network"
+  ],
+  "name": "network-drop-retry",
+  "point": "network_drop_retry"
+}

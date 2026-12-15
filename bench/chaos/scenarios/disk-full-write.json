@@ -1,0 +1,14 @@
+{
+  "asserts": [
+    "rows:run_steps",
+    "rows:approvals"
+  ],
+  "expect": "pass",
+  "fault": "disk",
+  "invariant": [
+    "disk_full_named",
+    "ledger_preserved"
+  ],
+  "name": "disk-full-write",
+  "point": "disk_full_write"
+}
