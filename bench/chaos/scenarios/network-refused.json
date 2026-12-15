@@ -1,4 +1,7 @@
 {
+  "asserts": [
+    "counter:net.dials"
+  ],
   "expect": "pass",
   "fault": "network",
   "invariant": [

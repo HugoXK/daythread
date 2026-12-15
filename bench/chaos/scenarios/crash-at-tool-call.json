@@ -1,4 +1,7 @@
 {
+  "asserts": [
+    "rows:run_steps"
+  ],
   "expect": "fail",
   "expect_reason": "crashed",
   "fault": "crash",
