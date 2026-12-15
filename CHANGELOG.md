@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Docs: `docs/concepts/README.md` is now a short index linking eight
+  per-concept pages under `docs/concepts/` (facts/evidence, runs/steps,
+  policy/approval/consent, ledger, memory lifecycle, sync/relay/backup,
+  proactivity/briefs, connectors/MCP). The two `#595` review wording findings
+  are fixed: ledger verification now names `verify_run_detailed` (step chain
+  with the first bad step) versus `verify_proof`/`verify_anchor` for
+  checkpoints and anchors, and sync backup wording names `dt backup` and
+  `dt restore` correctly. Risk T1 (documentation only); remaining `#128` slice
+  is per-release migration notes and a deprecation index.
 - Added a deterministic memory-quality evaluation runner
   (`scripts/evaluate_memory.py`) and synthetic labelled fixtures under
   `bench/labels/memory/` for extraction, retrieval, conflicts, deletion and
