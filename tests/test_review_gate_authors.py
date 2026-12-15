@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
 
@@ -342,6 +343,113 @@ class CommittedPolicyTest(unittest.TestCase):
                 self.assertEqual(result["state"], "admitted", result.get("reason"))
                 self.assertEqual(result["seat"], name)
 
+class T3ExemptionIsInertTest(unittest.TestCase):
+    """#562 AC2: the marker changes no derived value and no decision.
+
+    `load_policy()` returns the whole file, so the key legitimately appears in
+    its value; every value the gate derives from that dict must be equal, and so
+    must the decision those values feed. `evaluate()` takes no policy dict
+    (`review_gate.py:923-928`), so the decision test derives exactly what
+    `main()` feeds it (`:1121-1123`); with identical arguments twice it would
+    prove nothing, which is what the first revision of this test did.
+    """
+
+    HEAD = "090ece47b38bc99f100b09661032663bb7e5e678"
+
+    def setUp(self):
+        shipped = review_gate.load_policy()
+        self.marked = dict(shipped, t3Exemption="ruling-c")
+        self.plain = {key: val for key, val in shipped.items() if key != "t3Exemption"}
+        body = (
+            "Verdict: PASS at {}\n\nReviewer: Daythread Review Lead\n\n"
+            "Written-by: HugoXK-bot"
+        ).format(self.HEAD[:7])
+        reviews = [{"id": 1, "user": {"login": "HugoXK-bot"}, "commit_id": self.HEAD,
+                    "state": "APPROVED", "body": body,
+                    "submitted_at": "2026-12-13T20:00:00Z"}]
+        security = [{"user": {"login": "HugoXK"},
+                     "created_at": "2026-12-13T20:01:00Z",
+                     "body": f"Security: {self.HEAD} \u2014 CLEAR"}]
+        commit = {"commit": {"author": {"name": "Daythread Dev 5",
+                                        "email": "dev-5@daythread.invalid"}}}
+
+        def api(path, method="GET", data=None):
+            # `newest_verdict` and `pull_security_line` read one comments
+            # endpoint with different query strings, so match on the prefix,
+            # never on equality. Inline review comments are a separate endpoint
+            # that `evaluate()` never reads, so anything else raises.
+            if path.startswith("/pulls/7/reviews"):
+                return reviews
+            if path.startswith("/issues/7/comments"):
+                return security
+            if path == "/commits/" + self.HEAD:
+                return commit
+            if path.startswith("/commits/"):
+                return []
+            raise AssertionError(f"unstubbed endpoint {path}")
+
+        self.api = api
+        self.pull = {"number": 7, "user": {"login": "HugoXK"},
+                     "head": {"sha": self.HEAD}, "changed_files": 1}
+
+    def _decision(self, policy, pull=None, security_posters=None):
+        """`evaluate()` fed the same derivation `main()` does (`:1121-1123`)."""
+        pull = self.pull if pull is None else pull
+        if security_posters is None:
+            security_posters = review_gate.policy_security_posters(policy)
+        with patch.object(review_gate, "load_policy", lambda: policy), \
+                patch.object(review_gate, "api", self.api):
+            return review_gate.evaluate(
+                pull,
+                review_gate.reviewer_login(policy),
+                policy.get("t0DocsAutoPass") is True,
+                security_posters,
+            )
+
+    def test_the_five_derived_values_are_equal(self):
+        for derive in (review_gate.reviewer_login, review_gate.policy_security_posters,
+                       review_gate.policy_version):
+            with self.subTest(derive=derive.__name__):
+                self.assertEqual(derive(self.plain), derive(self.marked))
+        self.assertEqual(review_gate.authors_table(self.plain.get("authors")),
+                         review_gate.authors_table(self.marked.get("authors")))
+        self.assertIs(self.plain.get("t0DocsAutoPass") is True,
+                      self.marked.get("t0DocsAutoPass") is True)
+
+    def test_the_decision_is_equal_under_both_dicts(self):
+        """A: the marker is invisible to both the derived args and the decision."""
+        self.assertEqual({key for key in self.plain} ^ {key for key in self.marked},
+                         {"t3Exemption"})
+        self.assertEqual(
+            (review_gate.reviewer_login(self.plain),
+             review_gate.policy_security_posters(self.plain),
+             self.plain.get("t0DocsAutoPass") is True),
+            (review_gate.reviewer_login(self.marked),
+             review_gate.policy_security_posters(self.marked),
+             self.marked.get("t0DocsAutoPass") is True),
+        )
+        plain = self._decision(self.plain)
+        marked = self._decision(self.marked)
+        self.assertEqual(plain, marked)
+        self.assertTrue(marked[0], marked[1])
+        with patch.object(review_gate, "api", self.api):
+            self.assertEqual(review_gate.report_attribution(7, self.pull, self.plain),
+                             review_gate.report_attribution(7, self.pull, self.marked))
+
+    def test_a_t3_tip_runs_the_security_path_not_the_docs_exemption(self):
+        """B: a PASS on a `risk:T3` tip clears through Security evidence only."""
+        pull = dict(self.pull, labels=[{"name": "risk:T3"}])
+        ok, reason = self._decision(self.marked, pull, security_posters=["HugoXK"])
+        self.assertTrue(ok, reason)
+        self.assertIn(f"[Security CLEAR at {self.HEAD}]", reason)
+        self.assertFalse(reason.startswith("T0 docs-only"), reason)
+
+    def test_an_unusable_allowlist_fails_closed_on_a_t3_tip(self):
+        """C: reverse control — the allowlist, not the marker, decides the tip."""
+        pull = dict(self.pull, labels=[{"name": "risk:T3"}])
+        ok, reason = self._decision(self.marked, pull, security_posters=[])
+        self.assertFalse(ok, reason)
+        self.assertIn("securityPosters", reason)
 
 if __name__ == "__main__":
     unittest.main()

@@ -187,6 +187,30 @@ class ReviewDocTest(unittest.TestCase):
         self.assertTrue(all(position >= 0 for position in positions), positions)
         self.assertEqual(positions, sorted(positions), positions)
 
+    def test_the_seat_section_names_the_marker_and_the_reader_behaviour(self):
+        """#562 AC5: the marker is a literal, and the reader's behaviour is prose.
+
+        Line numbers drift, so the doc states what the reader does — an explicit
+        count used as-is, an absent key floored at two, `need > nadm` refused —
+        and the test pins those sentences rather than the shell's line numbers.
+        """
+        text = (ROOT / "docs" / "REVIEW.md").read_text(encoding="utf-8")
+        marker = "### Seats on a `risk:T3` pull request"
+        self.assertIn(marker, text)
+        section = text.split(marker, 1)[1].split("\n## ", 1)[0]
+        flat = " ".join(section.split())
+        self.assertIn("`t3Exemption`", flat)
+        self.assertIn("`ruling-c`", flat)
+        self.assertIn("`teams/bin/check-verdict.sh`", flat)
+        self.assertIn("an explicit positive integer `t3Seats` is used as-is", flat)
+        self.assertIn("an absent key falls back to the floor of two", flat)
+        self.assertIn(
+            "a policy whose `need` exceeds the logins it admits (`need > nadm`) is "
+            "refused rather than satisfied by counting one login twice",
+            flat,
+        )
+        # The in-repo gate must stay described as reading no seat key.
+        self.assertIn("ignores `t3Seats` and `seatLogins`", flat)
 
 class CliMigrationDocTest(unittest.TestCase):
     def test_the_migration_section_states_the_snapshot_collision_name(self):
