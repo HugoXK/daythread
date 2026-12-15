@@ -631,6 +631,8 @@ Assets: `assets/icon.svg`, `assets/logo.svg`, `assets/logo-mark.svg`,
 ## Documentation
 
 - [`docs/CLI.md`](docs/CLI.md) — command reference
+- [`docs/concepts/README.md`](docs/concepts/README.md) — concepts: facts and evidence, runs, policy/approval/consent, ledger, memory lifecycle, sync, proactivity, connectors/MCP
+- [`docs/architecture.md`](docs/architecture.md) — the shipped request path and trust boundaries (B1–B8) mapped to modules
 - [`docs/RECIPES.md`](docs/RECIPES.md) — five worked examples; every runnable
   shell block runs in CI against a throwaway home
 - [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — failures by `code:`,

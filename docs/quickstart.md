@@ -70,6 +70,8 @@ envelope: the flag goes before the subcommand and applies to every subcommand.
 
 | You want to | Read |
 | --- | --- |
+| the vocabulary in one page | [Concepts](concepts/README.md) |
+| how the pieces fit and where trust changes hands | [Architecture](architecture.md) |
 | every command and flag | [CLI](CLI.md) |
 | a task-shaped recipe (brief, triage, backup) | [Recipes](RECIPES.md) |
 | what a failure means | [Troubleshooting](TROUBLESHOOTING.md) |
