@@ -69,6 +69,31 @@ def comment(body, who="HugoXK", created_at="2026-01-01T00:00:00Z"):
     return {"user": {"login": who}, "body": body, "created_at": created_at}
 
 
+def verdict_comment(head=HEAD, who="HugoXK-bot", created_at="2026-01-01T00:00:00Z"):
+    """`#560` finding 1: a risk-labelled PASS cites Security in its own body.
+
+    The verdict in these fixtures is a comment, so the claim and the citation
+    live in the same thread as the verdict; the Security read itself is what
+    each test is about.
+    """
+    return comment(
+        "Verdict: PASS at {}\nSecurity: {} — CLEAR".format(head, head),
+        who=who,
+        created_at=created_at,
+    )
+
+
+def seat_claim(who="HugoXK-bot", head=HEAD, created_at="2026-01-01T00:00:00Z"):
+    """`#560` finding 1: a comment-source PASS carries the seat line too.
+
+    These fixtures post the verdict as a comment, so the same login claims the
+    seat immediately before it; the Security read under test is unchanged.
+    """
+    return comment(
+        "Seat-claim: {}".format(head), who=who, created_at=created_at
+    )
+
+
 class SecurityLineParserTest(unittest.TestCase):
     """Table-driven: every row asserts the decision, the accept flag and a reason."""
 
@@ -209,6 +234,7 @@ class SecurityLineParserTest(unittest.TestCase):
     def test_a_security_clear_comment_elsewhere_does_not_poison_another(self):
         fake = FakeApi(
             issue_comments=[
+                seat_claim(),
                 comment(
                     "Security-clear: {}".format(HEAD),
                     who="HugoXK",
@@ -219,7 +245,7 @@ class SecurityLineParserTest(unittest.TestCase):
                     who="HugoXK",
                     created_at="2026-01-02T00:00:00Z",
                 ),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ],
             reviews=[],
         )
@@ -232,7 +258,7 @@ class SecurityLineParserTest(unittest.TestCase):
 
 class SecurityGateTest(unittest.TestCase):
     def _evaluate(self, labels, comments, reviews=None):
-        fake = FakeApi(issue_comments=comments, reviews=reviews or [])
+        fake = FakeApi(issue_comments=[seat_claim()] + list(comments), reviews=reviews or [])
         with patch.object(review_gate, "api", fake):
             return review_gate.evaluate(
                 pull(labels=labels), "HugoXK-bot", False, ALLOWLIST
@@ -264,7 +290,7 @@ class SecurityGateTest(unittest.TestCase):
             ["risk:T3"],
             [
                 comment("Security: {} — CLEAR".format(HEAD), who="HugoXK"),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ],
         )
         self.assertTrue(ok, detail)
@@ -281,7 +307,7 @@ class SecurityGateTest(unittest.TestCase):
         ok, detail = self._evaluate(
             ["risk:T3"],
             [
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
                 comment("Security: {} — BLOCK".format(HEAD), who="HugoXK"),
             ],
         )
@@ -293,7 +319,7 @@ class SecurityGateTest(unittest.TestCase):
             ["risk:T3"],
             [
                 comment("Security: {} — CLEAR".format(OLD), who="HugoXK"),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ],
         )
         self.assertFalse(ok)
@@ -306,7 +332,7 @@ class SecurityGateTest(unittest.TestCase):
             ["risk:T3"],
             [
                 comment("Security: {} — BLOCK".format(OLD), who="HugoXK"),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ],
         )
         self.assertFalse(ok)
@@ -329,14 +355,14 @@ class SecurityGateTest(unittest.TestCase):
                     who="HugoXK",
                     created_at="2026-01-02T00:00:00Z",
                 ),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ],
         )
         self.assertTrue(ok, detail)
 
     def test_non_t3_pull_request_is_unchanged(self):
         ok, detail = self._evaluate(
-            ["risk:T2"], [comment("Verdict: PASS at " + HEAD, who="HugoXK-bot")]
+            ["risk:T2"], [verdict_comment()]
         )
         self.assertTrue(ok, detail)
         ok, detail = self._evaluate(["risk:T2"], [])
@@ -391,13 +417,9 @@ def long_comment_list(count=3001, first="CLEAR", last="BLOCK", verdict=True):
         )
     ]
     if verdict:
-        comments.append(
-            comment(
-                "Verdict: PASS at " + HEAD,
-                who="HugoXK-bot",
-                created_at="2026-01-01T00:00:01Z",
-            )
-        )
+        # `#560` finding 1: the verdict is a comment, so the seat claims first.
+        comments.append(seat_claim(created_at="2026-01-01T00:00:00Z"))
+        comments.append(verdict_comment(created_at="2026-01-01T00:00:01Z"))
     while len(comments) < count - 1:
         comments.append(
             comment(
@@ -781,7 +803,7 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
     """`#318` AC1/AC2: only an allowlisted login is Security evidence at a T3 tip."""
 
     def _evaluate(self, comments, posters=ALLOWLIST, reviews=None):
-        fake = FakeApi(issue_comments=comments, reviews=reviews or [])
+        fake = FakeApi(issue_comments=[seat_claim()] + list(comments), reviews=reviews or [])
         with patch.object(review_gate, "api", fake):
             return review_gate.evaluate(
                 pull(labels=["risk:T3"]), "HugoXK-bot", False, posters
@@ -791,7 +813,7 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
         ok, detail = self._evaluate(
             [
                 comment("Security: {} — CLEAR".format(HEAD), who="someone-else"),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ]
         )
         self.assertFalse(ok)
@@ -812,7 +834,7 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
                     who="someone-else",
                     created_at="2026-01-02T00:00:00Z",
                 ),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ]
         )
         self.assertFalse(ok)
@@ -835,7 +857,7 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
                     who="someone-else",
                     created_at="2026-01-02T00:00:00Z",
                 ),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ]
         )
         self.assertTrue(ok, detail)
@@ -859,7 +881,7 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
                     who="stranger-block",
                     created_at="2026-01-02T00:00:00Z",
                 ),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ]
         )
         self.assertTrue(ok, detail)
@@ -880,7 +902,7 @@ class SecurityPosterAllowlistTest(unittest.TestCase):
                     who="HugoXK",
                     created_at="2026-01-02T00:00:00Z",
                 ),
-                comment("Verdict: PASS at " + HEAD, who="HugoXK-bot"),
+                verdict_comment(),
             ]
         )
         self.assertTrue(ok, detail)
