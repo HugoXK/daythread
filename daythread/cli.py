@@ -37,6 +37,7 @@ from . import (
     entities,
     evidence,
     export,
+    extraction,
     human,
     i18n,
     identity,
@@ -433,6 +434,26 @@ def build_parser() -> argparse.ArgumentParser:
     fact_extract = fact_sub.add_parser("extract", help="extract candidate facts from text")
     fact_extract.add_argument("text")
     fact_extract.add_argument("--apply", action="store_true")
+
+    fact_candidates = fact_sub.add_parser(
+        "candidates", help="list extracted fact candidates awaiting review"
+    )
+    fact_candidates.add_argument("--status", choices=extraction.STATUSES)
+    fact_candidates.add_argument("--limit", type=int, default=extraction.DEFAULT_LIST_LIMIT)
+    _json_option(fact_candidates)
+
+    fact_accept = fact_sub.add_parser(
+        "accept", help="accept an extraction candidate and write its fact"
+    )
+    fact_accept.add_argument("id")
+    _json_option(fact_accept)
+
+    fact_reject = fact_sub.add_parser(
+        "reject", help="reject an extraction candidate without writing a fact"
+    )
+    fact_reject.add_argument("id")
+    fact_reject.add_argument("--reason", default="")
+    _json_option(fact_reject)
 
     fact_history = fact_sub.add_parser("history", help="show fact history")
     fact_history.add_argument("id")
@@ -2253,6 +2274,25 @@ def _fact(args: argparse.Namespace, conn) -> None:
                             candidate["confidence"],
                         )
                     )
+    elif args.fact_cmd == "candidates":
+        rows = extraction.list_candidates(
+            conn, status=args.status, limit=args.limit
+        )
+        _print_json(rows) if args.as_json else _print_candidates(rows)
+    elif args.fact_cmd == "accept":
+        fact = extraction.accept(conn, args.id, reviewed_by=_actor())
+        _print_json(fact) if args.as_json else _print_facts([fact])
+    elif args.fact_cmd == "reject":
+        row = extraction.reject(
+            conn, args.id, reviewed_by=_actor(), reason=args.reason
+        )
+        _print_json(row) if args.as_json else print(
+            "rejected {} · {} · {}".format(
+                row["id"][:8],
+                row["payload"].get("subject_id", "?"),
+                row["payload"].get("predicate", "?"),
+            )
+        )
     elif args.fact_cmd == "history":
         entries = memory.history(conn, args.id)
         if args.as_json:
@@ -5829,6 +5869,27 @@ def _print_facts(facts: List[Dict[str, Any]]) -> None:
             )
         )
 
+
+
+def _print_candidates(rows: List[Dict[str, Any]]) -> None:
+    """Human view of the extraction review queue."""
+    if not rows:
+        print("no extraction candidates")
+        return
+    for row in rows:
+        payload = row.get("payload") or {}
+        span = row.get("evidence_span") or {}
+        print(
+            "{}  {:<9} {} · {} · {}  ({:.2f})  {!r}".format(
+                row["id"][:8],
+                row["status"],
+                payload.get("subject_type", "?"),
+                payload.get("subject_id", "?"),
+                payload.get("predicate", "?"),
+                float(row.get("confidence") or 0.0),
+                span.get("quote", ""),
+            )
+        )
 
 
 def _json_option(parser: argparse.ArgumentParser) -> None:

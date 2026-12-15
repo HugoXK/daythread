@@ -44,6 +44,8 @@ SYNCABLE_TABLES: Tuple[str, ...] = ("entities", "facts", "tasks", "commitments")
 LOCAL_ONLY_TABLES: Tuple[str, ...] = (
     "audit",
     "events",
+    # #72: candidates are local until accepted; the fact they write syncs.
+    "extraction_candidates",
     "meta",
     "model_usage",
     "run_recordings",

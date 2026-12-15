@@ -486,6 +486,9 @@ final: approval re-runs the gate and refuses. See
 | `dt fact conflicts [--include-sensitive --include-resolved]` | clusters, diff, advisory suggestions |
 | `dt fact resolve <cluster> (--keep ID\|--merge VALUE\|--time-range)` | confirmed resolution |
 | `dt fact extract <text> [--apply]` | deterministic extraction |
+| `dt fact candidates [--status pending\|accepted\|rejected] [--limit N] [--json]` | extraction review queue |
+| `dt fact accept <id> [--json]` | accept a candidate: writes its fact and quoted evidence |
+| `dt fact reject <id> [--reason ...] [--json]` | reject a candidate without writing a fact |
 | `dt fact history <id>` | audit and history |
 | `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import (`--dry-run` covers both formats) |
 | `dt entity list [--type] [--json]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
@@ -499,6 +502,17 @@ final: approval re-runs the gate and refuses. See
 
 `dt fact list --json` and `dt fact search "<query>" --json` emit the machine
 forms; `--explain --json` on `dt fact search` returns the ranking payload.
+
+`dt fact candidates` lists the extraction review queue newest first; a candidate
+is a proposal, not a fact. `dt fact accept <id>` re-validates the stored payload
+and, in one transaction, writes the fact, the accepted quote as document
+evidence (M05) and an `extraction.accepted` audit row; `dt fact reject <id>`
+records only the rejection and an `extraction.rejected` audit row. A candidate
+whose predicate is outside the allowlist (`role`, `preference`, `deadline`,
+`note`), whose confidence is outside `0..1`, or whose `evidence_span` does not
+occur exactly in its source text is refused before it is queued — nothing is
+written. Candidates enter through `daythread.extraction.enqueue`; the model
+that proposes them is the next #72 slice.
 
 The embedding index (`fact_embeddings`) is filled by `dt memory reindex`, never
 by a migration. One batch of facts is embedded and its checkpoint committed
