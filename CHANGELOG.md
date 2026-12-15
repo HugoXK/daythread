@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Docs: `docs/concepts/README.md` maps the vocabulary (facts/evidence, runs,
+  policy/approval/consent, ledger, memory lifecycle, sync, proactivity,
+  connectors/MCP) to the reference page that owns each contract, and
+  `docs/architecture.md` traces one action through the shipped Python
+  modules with the B1–B8 trust-boundary table from `docs/THREAT-MODEL.md`.
+  Both are linked from `README.md` and the quickstart's next-step table;
+  #128 slice (remaining: per-concept pages and release/migration notes).
+  Risk T1 (documentation only; link and `docs:run` checks unchanged).
 - Extracted facts now pass through a review queue before they are facts (#72,
   slice 1). Migration v45 adds `extraction_candidates`; `daythread.extraction`
   validates a candidate's subject, predicate (allowlist: `role`, `preference`,
