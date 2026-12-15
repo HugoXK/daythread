@@ -92,25 +92,6 @@ def _accepts_stop(parser):
     return not actions or not any(getattr(a, "required", False) for a in actions)
 
 
-def _command_path(argv, root=None):
-    """The subcommand path of a table argv, walked against the live parser."""
-    parser = root or build_parser()
-    path = []
-    for token in argv:
-        if token.startswith("-"):
-            continue
-        child = None
-        for action in _subparsers(parser):
-            if token in action.choices:
-                child = action.choices[token]
-                break
-        if child is None:
-            break
-        path.append(token)
-        parser = child
-    return tuple(path)
-
-
 def _documented_paths_in(command, root):
     """Subcommand paths from one `dt ... --json` string, if it documents one."""
     command = command.split("#", 1)[0].strip()
@@ -142,50 +123,39 @@ def _documented_paths_in(command, root):
 
 
 def _documented_json_paths():
-    """Every subcommand path docs/CLI.md documents with `--json`.
-
-    Code fences are read as logical commands (continuation lines join the
-    previous `dt` line); outside them, backticked spans carry the forms.
-    """
+    """Every subcommand path docs/CLI.md documents with `--json`."""
     root = build_parser()
-    commands = []
-    fence = False
-    current = None
-
-    def flush():
-        nonlocal current
-        if current is not None:
-            commands.append(current)
-            current = None
-
     text = (ROOT / "docs" / "CLI.md").read_text(encoding="utf-8")
+    commands, current, fence = [], None, False
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("```"):
-            flush()
+            if current is not None:
+                commands.append(current)
+                current = None
             fence = not fence
             continue
-        if fence:
-            if not stripped:
-                flush()
-                continue
-            if stripped.startswith("dt ") or stripped.startswith("$ dt "):
-                flush()
-                current = re.sub(r"^\$ ", "", stripped)
-            elif (
-                current is not None
-                and line[:1].isspace()
-                and not stripped.startswith("#")
-            ):
-                current = current + " " + stripped
-            else:
-                flush()
+        if not fence:
+            for match in re.finditer(r"`([^`]*)`", line):
+                if "dt " in match.group(1) and "--json" in match.group(1):
+                    commands.append(match.group(1))
             continue
-        for match in re.finditer(r"`([^`]*)`", line):
-            span = match.group(1)
-            if "dt " in span and "--json" in span:
-                commands.append(span)
-    flush()
+        if stripped.startswith(("dt ", "$ dt ")):
+            if current is not None:
+                commands.append(current)
+            current = re.sub(r"^\$ ", "", stripped)
+        elif (
+            current is not None
+            and stripped
+            and line[:1].isspace()
+            and not stripped.startswith("#")
+        ):
+            current += " " + stripped
+        elif current is not None:
+            commands.append(current)
+            current = None
+    if current is not None:
+        commands.append(current)
     paths = set()
     for command in commands:
         paths.update(_documented_paths_in(command, root))
@@ -270,8 +240,12 @@ class JsonAfterLeafTest(unittest.TestCase):
                     _parse(argv + ["--json"])
 
     def test_the_contract_table_matches_documented_forms(self):
+        root = build_parser()
         documented = _documented_json_paths()
-        table = [_command_path(argv) for argv in DOCUMENTED_JSON_ARGV]
+        table = [
+            next(iter(_documented_paths_in("dt " + " ".join(argv) + " --json", root)))
+            for argv in DOCUMENTED_JSON_ARGV
+        ]
         self.assertEqual(
             len(table), len(set(table)), "DOCUMENTED_JSON_ARGV repeats a command"
         )
