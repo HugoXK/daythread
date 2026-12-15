@@ -2,12 +2,14 @@ name: review-gate
 
 on:
   pull_request:
-    # #581: label flips (`labeled`/`unlabeled`) start no gate run. A label
-    # swap used to start a run that cancelled the same-head review-gate run
-    # (#579, #580) and left a cancelled `review-gate-runner` required context.
-    # The gate reads live labels from the API and the */10 schedule
-    # re-evaluates every open PR, so a label flip converges without a run.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # #588: label flips (`labeled`/`unlabeled`) re-run the gate promptly on the
+    # unchanged head instead of waiting for the schedule (GitHub delivered the
+    # */10 cron at ~1.8 runs/day in #575). The gate reads live labels from the
+    # API, so a `state:hold` flip repaints `review-gate` red for that head.
+    # `cancel-in-progress` is disabled for these two actions below so a
+    # same-head label flip queues behind a running same-head gate rather than
+    # cancelling its `review-gate-runner` required context (#579, #580).
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   pull_request_review:
     types: [submitted, edited, dismissed]
   schedule:
@@ -27,7 +29,9 @@ permissions:
 
 concurrency:
   group: review-gate-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
-  cancel-in-progress: true
+  # #588: push/review events keep cross-head cancellation (#581 AC2); a
+  # pull_request labeled/unlabeled event must not cancel a same-head run.
+  cancel-in-progress: "${{ !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled')) }}"
 
 jobs:
   review-gate-runner:

@@ -195,10 +195,21 @@ reads `version`, `requiredPass`, `securityPosters`, `authors` and `t0DocsAutoPas
 
 ## What triggers the gate
 
-`review-gate.yml` runs on PR open/update/reopen/review/comment, every 10 minutes
-(commit comments do not trigger workflows), and manual dispatch. The script
-checks out the **base** branch, reads `.github/agent/review-policy.json`, and
-executes no PR code.
+`review-gate.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`,
+`ready_for_review`, `labeled`, `unlabeled`), on `pull_request_review`
+(`submitted`, `edited`, `dismissed`), on a `*/10` schedule, and on manual
+dispatch. It does not listen to `issue_comment`; comment-triggered re-checks
+belong to the separate `review-gate-comment.yml` workflow. The script checks
+out the **base** branch, reads `.github/agent/review-policy.json`, and executes
+no PR code.
+
+A label-only transition (`labeled`/`unlabeled`) on an unchanged head is
+therefore an ordinary event-driven run: the gate re-reads the live labels from
+the API (for example `state:hold`) and repaints `review-gate` and the required
+`review-gate-runner` context for that head. The schedule is only a backstop; in
+practice GitHub delivers `event=schedule` far less often than the `*/10` cron
+expression suggests (measured at ~1.8 runs/day, median gap 14.36h in `#575`), so
+the gate never relies on it for prompt convergence.
 
 ### What starts a `ci` run, and what a superseded run looks like
 
@@ -207,34 +218,37 @@ executes no PR code.
 not start its own run: that commit is covered by the `pull_request` event, and
 running both put two full ten-job runs on one head.
 
-`labeled` is not a trigger (#538). Adding or removing a label — a verdict, a
-risk, a size, an area — changes no byte of the head, so it must not start a
-matrix on it. `#531` accumulated three `ci` runs on one unchanged head: one
-never started, because the per-pull-request concurrency group superseded it
+`labeled` is not a trigger for `ci.yml` (#538). Adding or removing a label — a
+verdict, a risk, a size, an area — changes no byte of the head, so it must not
+start a matrix on it. `#531` accumulated three `ci` runs on one unchanged head:
+one never started, because the per-pull-request concurrency group superseded it
 while it was still pending, and the other two ran the full matrix; `#533`
-records the cost. The trade-off is deliberate and has a price: a label
-applied after the matrix ran (a late `risk:T3`, say) does not re-run
-`security-review` by itself, so the check standing at that sha is stale with
-respect to the new label. Treat it as stale — request the repair through an
-event that still triggers `ci` (a body edit runs only the repair jobs,
-`security-review` and `ci-ok`, at the same head without a matrix; that is how
-`#532` was saved) or a new push, and do not merge a `risk:T3` PR on a
-`security-review` that started
-before the label existed. What a label flip *does* still repaint is
-`review-gate.yml`, which keeps `labeled` and `unlabeled` in its trigger list
-(`review-gate.yml:5`): `review-gate-runner` and the advisory `review-gate`
-check are recomputed in seconds, and no matrix starts.
+records the cost. The trade-off is deliberate and has a price: a label applied
+after the matrix ran (a late `risk:T3`, say) does not re-run `security-review`
+by itself, so the check standing at that sha is stale with respect to the new
+label. Treat it as stale — request the repair through an event that still
+triggers `ci` (a body edit runs only the repair jobs, `security-review` and
+`ci-ok`, at the same head without a matrix; that is how `#532` was saved) or a
+new push, and do not merge a `risk:T3` PR on a `security-review` that started
+before the label existed. What a label flip *does* repaint is `review-gate.yml`,
+which keeps `labeled` and `unlabeled` in its trigger list: the event-driven run
+recomputes `review-gate-runner` and the advisory `review-gate` check at the same
+head, and no matrix starts (#588).
 
-The workflow declares a `concurrency` group keyed on the pull-request number, so
-a second event for the same PR supersedes the run still **pending**. `push` runs
-fall back to `run_id` and therefore never supersede one another: dropping a
-pending run on `main` would silently skip a merge commit. `cancel-in-progress` is
-absent from the group's intent and set to `false` in the file.
+`review-gate.yml` declares a PR-scoped `concurrency` group keyed on the
+pull-request number (falling back to the issue number or `run_id` for events
+without one), so a newer event for the same PR supersedes the run still
+**pending**. `cancel-in-progress` is an expression: it is `true` for pushes and
+reviews, so a newer head cancels the older head's run (#581 AC2), and `false`
+for `pull_request` `labeled`/`unlabeled` actions, so a same-head label flip
+queues behind a running same-head gate instead of cancelling its
+`review-gate-runner` required context (#579, #580, #588).
 
-A superseded **pending** run never starts, so it never creates a check-run and
-`gh pr checks` does not list it — that is why superseding is safe and cancelling
-is not. `cancel-in-progress: true` is not an option in this workflow: `ci-ok` is
-a `needs:`-only aggregate with no cancellation handling, so a cancelled matrix
+`ci.yml` names its group on the pull-request number too, but a superseded
+**pending** run never starts, so it never creates a check-run and `gh pr checks`
+does not list it — that is why superseding is safe and cancelling is not.
+`cancel-in-progress: true` is not an option for `ci.yml`: `ci-ok` is a
+`needs:`-only aggregate with no cancellation handling, so a cancelled matrix
 concludes `fail` and the aggregate with it (`47343147111` and `47344403728` on
 `f820b239`, both `completed/cancelled` while the head's own code was green).
 Never drain a queue by cancelling runs: rerun each cancelled run by hand, or
