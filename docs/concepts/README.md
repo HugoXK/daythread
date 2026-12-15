@@ -7,7 +7,7 @@ details.
 ## Facts and evidence
 
 A **fact** is a typed, timestamped statement (`subject_type`/`subject_id`,
-`predicate`, `value`, `sensitivity`, `tags`) stored in `daythread.db`. Types are
+`predicate`, `object` — the value — `sensitivity`, `tags`) stored in `daythread.db`. Types are
 `self`, `person`, `project`, `org`, `routine`, `goal`; sensitivity controls
 whether a fact is redacted in listings and excluded from model context. Every
 fact records **provenance**: ledger event ids and, since #71, evidence rows that
@@ -88,16 +88,28 @@ See [ENTITIES](../ENTITIES.md) for the entity graph, and [CLI](../CLI.md) for
 
 ## Sync, relay and backup
 
-A **sync bundle** is a passphrase-encrypted (AES-GCM) record of user state:
-entities, facts, tasks and commitments. Device-local tables — runs, steps,
-events, audit, model usage, settings, sync state — are **never** synced,
-because the ledger is per-database by construction. Delta sync
-(`daythread.sync.v2`) adds a change log, per-table monotonic versions, cursors
-and tombstones, with conflicts recorded and resolved explicitly. The relay only
-stores opaque encrypted bundles; it cannot read them. A **backup** is a local
-checksummed snapshot with redaction applied before writing and device-local
-secrets excluded; restore verifies the checksum and can be checked with
-`dt restore FILE --verify`.
+A **sync bundle** is a passphrase-encrypted (AES-GCM) record. There are two
+formats, and they carry different things:
+
+- **v2 delta sync** (`daythread.sync.v2.delta`, built by `sync.build_delta_bundle`
+  and pushed by `dt sync push`) carries only the rows in `SYNCABLE_TABLES` —
+  entities, facts, tasks and commitments. Device-local tables (runs, steps,
+  events, audit, model usage, settings, sync state) are excluded from the
+  change log (`syncops.LOCAL_ONLY_TABLES`), because the ledger is per-database
+  by construction. It adds per-table monotonic versions, cursors and tombstones,
+  with conflicts recorded and resolved explicitly.
+- **v1 full bundle** (`daythread.sync.v1`, built by `sync.build_bundle` from
+  `backup.build_payload`) is the whole-database snapshot used by
+  `dt sync export` and by `dt sync push --full` (and by `dt backup` restore).
+  Its table list is the full `backup.TABLES` set, which **does** include
+  `settings`, `events`, `runs`, `run_steps`, `audit`, `model_usage` and other
+  local tables, and does not include `commitments`. Full-bundle import follows
+  the v1 rules in [SYNC.md](../SYNC.md) (`restore_payload`).
+
+The relay only stores opaque encrypted bundles; it cannot read them. A
+**backup** is a local checksummed snapshot with redaction applied before writing
+and device-local secrets excluded; restore verifies the checksum and can be
+checked with `dt restore FILE --verify`.
 
 See [SYNC](../SYNC.md), [SYNC-STATE-MACHINE](../SYNC-STATE-MACHINE.md) and
 [COMPLIANCE](../COMPLIANCE.md).

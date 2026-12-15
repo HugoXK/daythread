@@ -81,10 +81,12 @@ crossing to the boundaries in [THREAT-MODEL.md](THREAT-MODEL.md).
 7. **Ledger.** Every state change appends to the global `events` hash chain
    (`ledger.append_event`) and every step to its run's `run_steps` chain
    (`ledger.append_step`), serialised so concurrent writers cannot fork the
-   chain. `ledger.verify_run` (and `verify_run_detailed`, checkpoint and
-   anchor verification) recomputes the links; tampering breaks verification,
-   and backups/exports carry the evidence out of the machine. The ledger is
-   tamper-evident, not tamper-proof against a host root.
+   chain. `ledger.verify_run` (and `verify_run_detailed`, which recomputes
+   the step chain and localises the first bad step) checks the links;
+   checkpoints and anchors are verified separately through
+   `ledger.verify_proof` and `ledger.verify_anchor`. Tampering breaks
+   verification, and backups/exports carry the evidence out of the machine.
+   The ledger is tamper-evident, not tamper-proof against a host root.
 
 ## Components and boundaries
 
@@ -121,8 +123,8 @@ and residual risk.
 
 - **Nothing silent widens.** An unknown entity reference is `untrusted`; a
   sandbox backend that cannot express a declared profile refuses the spawn;
-  a plan that changed after approval is refused as stale; a `deny` is never
-  consulted for standing consent.
+  a plan that changed after approval is refused as stale; a `deny` always
+  wins — standing consent is only consulted for an `ask`.
 - **Fail closed on broken policy.** [`POLICY.md`](POLICY.md) §3 names the three
   points where an unevaluable rule refuses instead of falling through to
   `allow`.
