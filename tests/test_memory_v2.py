@@ -8,7 +8,7 @@ from unittest import mock
 
 from daythread import evidence, extraction, memory
 from daythread.cli import main
-from daythread.db import connect, init_db
+from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
 
 
@@ -267,6 +267,44 @@ class ExtractionTest(unittest.TestCase):
         )
         with self.assertRaises(ValidationError):
             extraction.accept(self.conn, row["id"], reviewed_by="dev-1")
+
+    def test_auto_accept_only_when_policy_allows(self):
+        self.queued()
+        self.assertEqual(memory.list_facts(self.conn), [])
+        set_setting(self.conn, "extraction.auto_accept", "1")
+        below = self.queued(confidence=0.89)
+        self.assertEqual(below["status"], "pending")
+        risky = self.queued(
+            predicate="role",
+            value="coffee lover",
+            confidence=0.99,
+            evidence_span="Maya",
+        )
+        self.assertEqual(risky["status"], "pending")
+        self.assertEqual(memory.list_facts(self.conn), [])
+        high = self.queued(confidence=0.9)
+        self.assertEqual(high["status"], "accepted")
+        self.assertIsNotNone(high["fact_id"])
+        self.assertEqual(high["reviewed_by"], "extraction.policy")
+        fact = memory.get_fact(self.conn, high["fact_id"])
+        self.assertEqual(fact["object"], "oat milk")
+        self.assertTrue(fact["metadata"]["auto_accepted"])
+        audit_row = self.conn.execute(
+            "SELECT actor, detail FROM audit WHERE action = 'extraction.accepted' AND target = ?",
+            (high["id"],),
+        ).fetchone()
+        self.assertEqual(audit_row["actor"], "extraction.policy")
+        self.assertTrue(json.loads(audit_row["detail"])["auto"])
+        set_setting(self.conn, "extraction.auto_accept", "0")
+        disabled = self.queued(
+            value="tea", evidence_span="Maya", confidence=0.99
+        )
+        self.assertEqual(disabled["status"], "pending")
+        set_setting(self.conn, "extraction.auto_accept", "maybe")
+        malformed = self.queued(
+            value="cocoa", evidence_span="Maya", confidence=0.99
+        )
+        self.assertEqual(malformed["status"], "pending")
 
     def test_reject_writes_status_and_no_fact(self):
         row = self.queued()
