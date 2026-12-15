@@ -361,13 +361,20 @@ class T3ExemptionIsInertTest(unittest.TestCase):
         self.marked = dict(shipped, t3Exemption="ruling-c")
         self.plain = {key: val for key, val in shipped.items() if key != "t3Exemption"}
         body = (
-            "Verdict: PASS at {}\n\nReviewer: Daythread Review Lead\n\n"
+            "Verdict: PASS at {}\n\n"
+            "Security: {} \u2014 CLEAR\n\n"
+            "Reviewer: Daythread Review Lead\n\n"
             "Written-by: HugoXK-bot"
-        ).format(self.HEAD[:7])
+        ).format(self.HEAD[:7], self.HEAD)
         reviews = [{"id": 1, "user": {"login": "HugoXK-bot"}, "commit_id": self.HEAD,
                     "state": "APPROVED", "body": body,
                     "submitted_at": "2026-12-13T20:00:00Z"}]
-        security = [{"user": {"login": "HugoXK"},
+        security = [{"user": {"login": "HugoXK-bot"},
+                     "created_at": "2026-12-13T19:59:00Z",
+                     "updated_at": "2026-12-13T19:59:00Z",
+                     "body": "Seat-claim: I am the single reviewer for "
+                             f"daythread#7 at {self.HEAD}"},
+                    {"user": {"login": "HugoXK"},
                      "created_at": "2026-12-13T20:01:00Z",
                      "body": f"Security: {self.HEAD} \u2014 CLEAR"}]
         commit = {"commit": {"author": {"name": "Daythread Dev 5",
