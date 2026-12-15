@@ -17,6 +17,7 @@
 | `dt demo` | seed a demo dataset |
 | `dt brief [--kind morning\|evening] [--length short\|standard\|long] [--deliver]` | structured, cited brief |
 | `dt ask <text> [--stream] [--sensitivity P]` | model gateway (local echo by default) |
+| `dt task list [--json]` | list local tasks |
 | `dt model list\|usage` | model config and usage |
 | `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
 | `dt model local list\|status [--json]` | local Ollama models and runtime health (see below) |
@@ -333,11 +334,11 @@ deny-by-default:
 ```bash
 dt net check https://api.example.com/          # resolve + classify, no request sent
 dt net check http://127.0.0.1:11434/           # plaintext to loopback: needs allow_private or an allowlist entry
-dt net allowlist ls                            # --json on ls, add and rm
-dt net allowlist add '*.internal.example'
-dt net allowlist add git.internal.example
-dt net allowlist add 'bücher.example'          # stored as xn--bcher-kva.example
-dt net allowlist rm '*.internal.example'
+dt net allowlist ls [--json]
+dt net allowlist add '*.internal.example' [--json]
+dt net allowlist add git.internal.example [--json]
+dt net allowlist add 'bücher.example' [--json] # stored as xn--bcher-kva.example
+dt net allowlist rm '*.internal.example' [--json]
 ```
 
 `dt net check` classifies the URL as given: it sends no request and does not
@@ -487,7 +488,7 @@ final: approval re-runs the gate and refuses. See
 | `dt fact extract <text> [--apply]` | deterministic extraction |
 | `dt fact history <id>` | audit and history |
 | `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import (`--dry-run` covers both formats) |
-| `dt entity list [--type]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
+| `dt entity list [--type] [--json]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
 | `dt entity merge <from> <to> [--reason] [--consent] [--dry-run]` | join two entities; `secret`/`health` facts need `--consent` and a reason |
 | `dt entity split <merge_id> [--dry-run]` | reverse one merge, driven by its move log |
 | `dt entity alias add <alias> <entity> [--source] [--confidence]` / `alias rm <alias>` | bind or drop a spelling |
@@ -495,6 +496,9 @@ final: approval re-runs the gate and refuses. See
 | `dt privacy forget --subject <id> [--hard]` | soft/hard forget |
 | `dt privacy purge --older-than N` | purge tombstones |
 | `dt memory reindex [--model --batch --limit --restart]` | rebuild the local embedding index; resumable at the last committed batch, idempotent, zero network |
+
+`dt fact list --json` and `dt fact search "<query>" --json` emit the machine
+forms; `--explain --json` on `dt fact search` returns the ranking payload.
 
 The embedding index (`fact_embeddings`) is filled by `dt memory reindex`, never
 by a migration. One batch of facts is embedded and its checkpoint committed
@@ -910,6 +914,7 @@ never disagree with the chain about a step. Inner nodes hash the concatenated
 hex digests of their children; a lone node is promoted, never duplicated.
 
 ```
+dt ledger <run-id> [--json]
 dt ledger <run-id> --checkpoint [--checkpoint-every N]
 dt ledger <run-id> --proof <seq> [--out proof.json]
 dt ledger <run-id> --verify --proof proof.json
@@ -1400,7 +1405,7 @@ version re-activate that version instead of duplicating it.
 ## Connectors and skills
 
 ```bash
-dt connector list | auth <id> | revoke <id> | connect <id> | disconnect <id>
+dt connector list [--json] | auth <id> | revoke <id> | connect <id> | disconnect <id>
 dt connector sync <id> [--reset] | state <id> | reset <id>
 dt connector token status [<id>] [--json]
 dt connector call <id> <action> --arg k=v
@@ -1701,7 +1706,7 @@ dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until
 dt commitment drop <id> | complete|done <id> --evidence ID [--source user|connector]
 dt commitment followup <id>
 dt tick [--job morning|evening|maintenance] | daemon [--interval 60]
-dt notifications [--limit N] | scheduler list
+dt notifications [--limit N] [--json] | scheduler list
 dt notifications send <id> [--adapter auto|macos|linux|command] [--command PATH] [--preview] [--json]
 dt notifications [--limit N] flush [--adapter ...] [--command PATH] [--preview] [--json]
 dt webhook secret set|rm <source> | webhook sign <source> --payload JSON | webhook events
@@ -1874,9 +1879,9 @@ dt maintenance prune --older-than 90 --keep-runs 200 --vacuum
 dt audit [--limit N] [--since T] [--until T] [--actor A] [--action X]
 dt audit --verify
 dt audit export --format jsonl [--out PATH] [filters]
-dt audit sink [--flush] [--check]
+dt audit sink [--flush] [--check] [--json]
 dt metrics | export [--format md|json] [--include-sensitive]
-dt config show [--reveal] | set <key> <value>
+dt config show [--reveal] [--json] | set <key> <value>
 ```
 
 `config show` masks a value whose final key segment is a credential (`token`,

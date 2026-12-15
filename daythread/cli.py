@@ -1332,12 +1332,12 @@ def build_parser() -> argparse.ArgumentParser:
     sync_status = sync_sub.add_parser(
         "status", help="show the change log, cursors, and conflict count"
     )
-    sync_status.add_argument("--json", action="store_true")
+    _json_option(sync_status)
     sync_conflicts = sync_sub.add_parser(
         "conflicts", help="list or resolve conflicts recorded instead of overwritten"
     )
     sync_conflicts.add_argument("--all", action="store_true", help="include resolved")
-    sync_conflicts.add_argument("--json", action="store_true")
+    _json_option(sync_conflicts)
     sync_conflicts.add_argument(
         "--include-sensitive",
         action="store_true",
@@ -1477,6 +1477,7 @@ def build_parser() -> argparse.ArgumentParser:
         audit_sink,
         config_show,
         pol_lint,
+        pol_explain,
         model_cache_stats,
         show,
         ledger,
@@ -4928,7 +4929,7 @@ def _render_conflict_value(value: Any) -> str:
 def _sync(args: argparse.Namespace, conn, home: Path) -> None:
     if args.sync_cmd == "status":
         data = syncops.status(conn)
-        if args.json:
+        if getattr(args, "as_json", False):
             _print_json(data)
         else:
             for table, info in data["tables"].items():
@@ -4955,7 +4956,7 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
                 note=args.note,
                 include_sensitive=include_sensitive,
             )
-            if getattr(args, "as_json", False) or getattr(args, "json", False):
+            if getattr(args, "as_json", False):
                 _print_json(view)
             else:
                 resolution = view["resolution"] or {}
@@ -4979,7 +4980,7 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
             include_sensitive=include_sensitive,
             show_payload=show_payload,
         )
-        if args.json:
+        if getattr(args, "as_json", False):
             _print_json(views)
         elif not views:
             print("no sync conflicts")
