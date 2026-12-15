@@ -11,6 +11,15 @@
   `bench/scenarios/memory/` scenarios and `bench/baselines/memory.json` are
   unchanged. `docs/BENCH.md` documents the label schema and metrics.
   Risk T1 (evaluation-only, no production code or schema change).
+- Guardrail slice 1 (#94): `daythread/guardrails.py` scans text with the
+  shipped `dlp.scan` detectors plus a deterministic injection-rule table
+  (instruction override, role/system-tag spoof, delimiter escape, secret
+  exfiltration requests, tool-invocation injection), records redacted findings
+  in migration v47 `guardrail_findings` with one `guardrail.finding` audit row
+  per finding in one transaction, and exposes `dt guardrail scan|status`
+  (exit 0 clean, 3 findings, 2 usage/I-O). No runtime enforcement, canary
+  tokens or allowlist in this slice; `dlp.py` is unchanged. Risk T3
+  (security-sensitive store and redaction, scope-limited).
 - Docs: `docs/concepts/README.md` maps the vocabulary (facts/evidence, runs,
   policy/approval/consent, ledger, memory lifecycle, sync, proactivity,
   connectors/MCP) to the reference page that owns each contract, and
