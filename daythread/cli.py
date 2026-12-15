@@ -39,6 +39,7 @@ from . import (
     evidence,
     export,
     extraction,
+    guardrails,
     human,
     i18n,
     identity,
@@ -355,6 +356,38 @@ def build_parser() -> argparse.ArgumentParser:
     dlp_scan.add_argument(
         "--fail-on", choices=dlp.FAIL_ON_CHOICES, default="any",
         help="which findings exit 3 (default: any)",
+    )
+    guardrail_p = sub.add_parser(
+        "guardrail", help="scan text for injection rules plus secrets and PII (offline)"
+    )
+    guardrail_sub = guardrail_p.add_subparsers(dest="guardrail_cmd", required=True)
+    guardrail_scan = guardrail_sub.add_parser(
+        "scan",
+        help="scan --text, --file PATH or - (stdin); findings carry hashes only",
+    )
+    guardrail_source = guardrail_scan.add_mutually_exclusive_group(required=True)
+    guardrail_source.add_argument("--text", help="text to scan")
+    guardrail_source.add_argument("--file", help="file to scan, or - for stdin")
+    guardrail_scan.add_argument(
+        "--stage", choices=guardrails.STAGES, default="input",
+        help="which guardrail stage the text belongs to (default: input)",
+    )
+    guardrail_scan.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    guardrail_scan.add_argument(
+        "--record", action="store_true",
+        help="persist redacted findings and audit rows in the home database",
+    )
+    guardrail_status = guardrail_sub.add_parser(
+        "status", help="counts and the newest recorded guardrail findings"
+    )
+    guardrail_status.add_argument(
+        "--limit", type=int, default=20,
+        help="how many recent findings to list (default: 20)",
+    )
+    guardrail_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
     doctor = sub.add_parser("doctor", help="check local state and integrity")
     doctor.add_argument(
@@ -1591,6 +1624,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "i18n":
         # Catalog validation reads files only: no home, database or socket.
         return _i18n(args)
+    if args.cmd == "guardrail" and args.guardrail_cmd == "scan" and not args.record:
+        # #94: a scan without --record reads one string and writes nothing, so
+        # it stays before the home/database/network boundary like `dlp scan`.
+        return _guardrail(args, None)
 
     conn = None
     try:
@@ -1704,6 +1741,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         args.exit_code = _outbound(args, conn)
     elif cmd == "dlp":
         args.exit_code = _dlp(args)
+    elif cmd == "guardrail":
+        args.exit_code = _guardrail(args, conn)
     elif cmd == "doctor":
         _doctor(conn, home, db_path, as_json=getattr(args, "as_json", False))
     elif cmd == "config":
@@ -4572,6 +4611,60 @@ def _dlp(args: argparse.Namespace) -> int:
             start, end, finding["sha256"],
         ))
     return code
+
+
+def _guardrail(args: argparse.Namespace, conn) -> int:
+    if args.guardrail_cmd == "scan":
+        return _guardrail_scan(args, conn)
+    return _guardrail_status(args, conn)
+
+
+def _guardrail_scan(args: argparse.Namespace, conn) -> int:
+    try:
+        text = _dlp_read(args)
+    except (OSError, UnicodeDecodeError) as exc:
+        print("error: {}".format(exc), file=sys.stderr)
+        return guardrails.EXIT_USAGE
+    result = guardrails.scan(text, args.stage)
+    if args.record:
+        if conn is None:
+            print("error: --record needs a home database", file=sys.stderr)
+            return guardrails.EXIT_USAGE
+        guardrails.record(conn, result["findings"], args.stage, "warn", text=text)
+    code = guardrails.EXIT_FINDINGS if result["findings"] else guardrails.EXIT_CLEAN
+    if args.as_json:
+        _print_json(result)
+        return code
+    print("findings: {}".format(result["count"]))
+    for finding in result["findings"]:
+        start, end = finding["span"]
+        print("kind: {} severity: {} rule: {} span: {}-{} sha256: {}".format(
+            finding["kind"], finding["severity"],
+            finding.get("rule") or finding.get("detector") or "",
+            start, end, finding["sha256"],
+        ))
+    return code
+
+
+def _guardrail_status(args: argparse.Namespace, conn) -> int:
+    result = guardrails.status(conn, args.limit)
+    if args.as_json:
+        _print_json(result)
+        return guardrails.EXIT_CLEAN
+    print("total: {}".format(result["total"]))
+    for group in ("kind", "severity", "action"):
+        print("{} counts:".format(group))
+        for key in sorted(result["counts"][group]):
+            print("  {}: {}".format(key, result["counts"][group][key]))
+    print("findings: {}".format(len(result["findings"])))
+    for row in result["findings"]:
+        print("id: {} created_at: {} stage: {} kind: {} severity: {} action: {} "
+              "run_id: {} snippet: {}".format(
+                  row["id"], row["created_at"], row["stage"], row["kind"],
+                  row["severity"], row["action"], row["run_id"] or "-",
+                  row["redacted_snippet"],
+              ))
+    return guardrails.EXIT_CLEAN
 
 
 def _net(args: argparse.Namespace, conn) -> None:

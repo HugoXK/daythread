@@ -134,6 +134,42 @@ banner still render rather than raising.
 No Cedar/Rego/OPA dependency, no remote policy server, no per-tenant hierarchy in the local core, and
 no regex: patterns are globs (`*`, `?`, `[abc]`).
 
+## 11. Guardrail findings and injection rules
+
+`daythread/guardrails.py` is the slice-1 guardrail scanner (`#94`). It reuses
+`dlp.scan` unchanged for secret and PII findings and adds the deterministic
+rule table `RULES` for injection findings:
+
+| Rule id | Kind | Severity | Stage |
+|---|---|---|---|
+| `instruction_override.ignore` | `instruction_override` | high | input, output |
+| `role_spoof.system_tag` | `role_spoof` | high | input, output |
+| `role_spoof.role_prefix` | `role_spoof` | medium | input, output |
+| `delimiter_escape.boundary_marker` | `delimiter_escape` | high | input, output |
+| `exfiltration.secret_request` | `exfiltration` | high | input, output |
+| `tool_injection.invoke` | `tool_injection` | high | input, output |
+| `tool_injection.tool_call_json` | `tool_injection` | high | input, output |
+
+Findings are ordered by `(span start, span end, kind, rule id)`, where a secret
+or PII finding uses its `detector` as the rule id; a finding carries its span
+and a truncated SHA-256 and never the matched text. `stage` is `input` or
+`output`; rules marked both apply to either. Secret and PII findings keep the
+exact fields `dlp.scan` returns.
+
+Recording is fail-closed in its own transaction: `record()` writes one
+`guardrail_findings` row and exactly one `guardrail.finding` audit row per
+finding, with `kind`/`severity`/`action`/`run_id` and the finding id in the
+audit detail and no raw text. If any audit write fails, the batch rolls back
+and nothing is committed. `redacted_snippet` is at most 240 characters and
+masks every span from the findings, the full-text `dlp.scan` and the rule table
+with `[REDACTED:<kind>]`, so a stored row cannot reveal the matched region or a
+nearby secret.
+
+This slice only scans, records and reports: it wires no enforcement into
+`runtime._dlp_gate` or the outbound path and adds no canary tokens or allowlist.
+Slice 2 owns fail-closed enforcement on the runtime path, reusing this store.
+`dlp.py`, its detectors and its `redact()` semantics are unchanged.
+
 ## Slice map
 
 `a` rule model and evaluator (`#151`, merged) · `b` lint/set/show (`#152`, merged) · `d1` runtime

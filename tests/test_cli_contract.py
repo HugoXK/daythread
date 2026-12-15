@@ -70,6 +70,8 @@ DOCUMENTED_JSON_ARGV = [
     ["consent", "revoke", "1"],
     ["db", "migrate"],
     ["dlp", "scan", "--file", "notes.txt"],
+    ["guardrail", "scan", "--file", "notes.txt"],
+    ["guardrail", "status"],
     ["flags", "reset", "flag"],
     ["flags", "set", "flag", "on"],
     ["model", "local", "list"],

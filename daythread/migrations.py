@@ -2719,6 +2719,32 @@ def _migrate_v46(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v47(conn: sqlite3.Connection) -> None:
+    # #94 slice 1: the guardrail findings store.  Rows hold one redacted,
+    # bounded snippet and never a raw matched value; one audit row per finding
+    # is written in the same transaction.  No row is backfilled: no guardrail
+    # finding existed before this build.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS guardrail_findings (
+            id               TEXT PRIMARY KEY,
+            run_id           TEXT,
+            stage            TEXT NOT NULL,
+            kind             TEXT NOT NULL,
+            severity         TEXT NOT NULL,
+            action           TEXT NOT NULL,
+            redacted_snippet TEXT NOT NULL,
+            created_at       TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_guardrail_findings_created
+            ON guardrail_findings(created_at);
+        CREATE INDEX IF NOT EXISTS idx_guardrail_findings_kind_severity
+            ON guardrail_findings(kind, severity);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2862,6 +2888,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         46,
         "device pairing requests and trust exchange",
         _migrate_v46,
+        destructive=True,
+    ),
+    # v47 adds one table and backfills nothing, but the version bump still
+    # blocks a v46 binary, so a revert is only safe on a restored copy (#94).
+    Migration(
+        47,
+        "guardrail findings store",
+        _migrate_v47,
         destructive=True,
     ),
 )

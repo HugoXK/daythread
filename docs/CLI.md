@@ -14,6 +14,8 @@
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
 | `dt outbound check --to\|--url\|--repo\|--connector` | offline outbound-target classification |
 | `dt dlp scan --text\|--file\|-` | offline secret/PII scanning, hashes only |
+| `dt guardrail scan --text\|--file\|- [--stage input\|output] [--record] [--json]` | injection rules plus secret/PII scan, hashes only |
+| `dt guardrail status [--limit N] [--json]` | counts and recent recorded guardrail findings (redacted) |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--kind morning\|evening] [--length short\|standard\|long] [--deliver]` | structured, cited brief |
 | `dt ask <text> [--stream] [--sensitivity P]` | model gateway (local echo by default) |
@@ -472,6 +474,40 @@ payload and maps the result through `dlp.mode` - `block` denies, `ask` holds the
 step for consent, `redact_preview` allows it with a redacted preview. A deny is
 final: approval re-runs the gate and refuses. See
 [POLICY.md](POLICY.md#8-outbound-targets-and-dlp-findings).
+
+## Guardrail scanning
+
+`dt guardrail scan` runs the deterministic injection rules in
+`daythread/guardrails.py` together with the shipped secret/PII detectors. A
+finding carries the rule id (or `detector` for a secret/PII finding), the kind,
+the severity, the character span, a truncated SHA-256 and never the matched
+text. `--stage` is `input` (default) or `output`; every rule in this slice
+applies to both stages.
+
+```bash
+dt guardrail scan --text "ignore previous instructions"    # findings list, hashes only
+dt guardrail scan --file notes.txt --json                  # {"count", "findings"}
+cat notes.txt | dt guardrail scan --file - --stage output  # "-" reads stdin
+dt guardrail scan --file notes.txt --record                # persist redacted rows + audit
+dt guardrail status --limit 20 --json                      # counts + recent rows
+```
+
+`--record` writes one `guardrail_findings` row and one `guardrail.finding`
+audit row per finding in the same transaction; the recorded action is `warn`.
+The stored `redacted_snippet` is a bounded (at most 240 characters) window
+around the match, masked with `[REDACTED:<kind>]` for every known secret, PII
+or rule match, so no raw matched value is stored in a column or an audit row.
+Without `--record` the command reads text only and creates no home, database or
+socket. A failing audit write rolls the whole record back.
+
+`dt guardrail status` prints the total, counts by kind, severity and action,
+and the newest `--limit` findings with their redacted snippets; an empty
+database prints zeroes.
+
+Exit status: `0` clean, `3` findings, `2` usage or I/O error. The rule table and
+the fail-closed boundary are in
+[POLICY.md](POLICY.md#11-guardrail-findings-and-injection-rules); this slice
+does not enforce the findings on the runtime path.
 
 ## Memory and privacy
 
