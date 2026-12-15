@@ -217,6 +217,8 @@ def load_labels(labels_dir, family):
             raise LabelError(path, line_no, "id", "duplicate id '{}'".format(case_id))
         ids.add(case_id)
         cases.append(case)
+    if not cases:
+        raise LabelError(path, 0, "file", "no cases")
     return cases
 
 

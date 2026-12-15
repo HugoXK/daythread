@@ -177,10 +177,11 @@ inside each fact's `value` and a `delete` ref list; temporal has `facts`,
 (`fact_field`, `history_actions`, `search_present`, `resolve_order`,
 `has_valid_to`).
 
-A malformed line, unknown family, missing or wrongly typed required field, duplicate
-`id`/`ref` or dangling reference exits 2 with `file:line: field '<name>':
-<reason>` on stderr. Fixtures are synthetic (`example.invalid` addresses and
-invented names), never real personal data or secrets.
+A malformed line, empty label file (`file:0: field 'file': no cases`), unknown
+family, missing or wrongly typed required field, duplicate `id`/`ref` or
+dangling reference exits 2 with `file:line: field '<name>': <reason>` on stderr.
+Fixtures are synthetic (`example.invalid` addresses and invented names), never
+real personal data or secrets.
 
 ### Metrics
 

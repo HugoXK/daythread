@@ -117,7 +117,15 @@ class DeletionAndFixturesTest(unittest.TestCase):
                 conn.close()
         self.assertTrue(any(position > 1 for position in positions), positions)
         self.assertTrue(any(position > 3 for position in positions), positions)
-        self.assertEqual(migrations.LATEST_VERSION, 45)
+
+    def test_runner_starts_each_case_at_the_current_schema(self):
+        # Base-relative by construction: no absolute LATEST_VERSION pin -- the
+        # runner and its meta-tests must stay green as main adds migrations.
+        conn = em._new_conn()
+        try:
+            self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
+        finally:
+            conn.close()
 
     def test_runner_runs_are_identical_and_clean(self):
         first, code1 = em.run_evaluation(LABELS, em.FAMILIES, 0, replay_check=False)
@@ -151,6 +159,14 @@ class DeletionAndFixturesTest(unittest.TestCase):
             with self.assertRaises(em.LabelError) as caught:
                 em.load_labels(tmp, "retrieval")
             self.assertEqual((caught.exception.line, caught.exception.field), (1, "relevant[0].ref"))
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "retrieval.jsonl").write_text("\n", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = em.main(["--labels", tmp, "--family", "retrieval", "--json"])
+            self.assertEqual(code, 2)
+            self.assertIn("retrieval.jsonl:0: field 'file': no cases", stderr.getvalue())
+            self.assertNotIn("ZeroDivisionError", stderr.getvalue())
 
 
 if __name__ == "__main__":
