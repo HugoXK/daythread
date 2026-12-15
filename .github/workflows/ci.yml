@@ -23,11 +23,16 @@ on:
     types: [opened, synchronize, reopened, edited]
 
 concurrency:
-  # One in-flight run per pull request: a newer event supersedes the *pending*
-  # run instead of queueing a second full matrix on the same head. A superseded
-  # pending run never starts, so it creates no check-run and `gh pr checks`
-  # never reports it. Because `labeled` is not a trigger (#538), a label flip
-  # cannot join this group at all: it can neither queue nor cancel a run.
+  # One in-flight run per pull request and event class. Head events
+  # (`opened`/`synchronize`/`reopened`) share `ci-<pr>-head`: a newer head
+  # supersedes the *pending* run instead of queueing a second matrix on the same
+  # head. An `edited` body repair joins `ci-<pr>-repair` instead (#533), so a
+  # repair can never supersede a pending matrix on the same pull request (that
+  # would let the new head turn green with its tests never run), and the repair
+  # itself runs only the repair jobs below. A superseded pending run never
+  # starts, so it creates no check-run and `gh pr checks` never reports it.
+  # Because `labeled` is not a trigger (#538), a label flip cannot join either
+  # group at all: it can neither queue nor cancel a run.
   #
   # `cancel-in-progress` is false on purpose: cancelling mid-flight poisons
   # `ci-ok`, the `needs:`-only aggregate, which has no cancellation handling and
@@ -35,8 +40,9 @@ concurrency:
   # drain a queue by cancelling runs.
   #
   # `push` falls back to `run_id`, i.e. a group of its own, because dropping a
-  # pending run on `main` would silently skip a merge commit's CI.
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  # pending run on `main` would silently skip a merge commit's CI; the action
+  # suffix is `head` on push because `github.event.action` is empty there.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' && 'repair' || 'head' }}
   cancel-in-progress: false
 
 # Explicit least privilege (#236): the repo default is read today, but CI must
@@ -44,8 +50,12 @@ concurrency:
 permissions:
   contents: read
 
+# #533: an `edited` body repair re-runs only `security-review`,
+# `required-checks` and `ci-ok`; the five heavy jobs below skip on
+# `pull_request.edited` so a repair never starts the 4-version matrix.
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -82,6 +92,7 @@ jobs:
           python -m coverage report -m
 
   typecheck:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -94,6 +105,7 @@ jobs:
         run: make typecheck
 
   docker-sandbox:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -131,6 +143,7 @@ jobs:
           docker volume rm daythread-probe daythread-relay-probe
 
   bwrap-sandbox:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -153,6 +166,7 @@ jobs:
           fi
 
   sidecar:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -169,6 +183,7 @@ jobs:
           "$binary" --version
 
   security-review:
+    # #533: runs on `edited` too -- it is the job a body repair exists to re-run.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -221,6 +236,13 @@ jobs:
   ci-ok:
     name: ci-ok
     needs: [test, typecheck, docker-sandbox, bwrap-sandbox, sidecar, security-review, required-checks]
+    # #533: `always()` keeps the aggregate running when the heavy legs were
+    # skipped on `edited`; the guard step below turns any failed or cancelled
+    # need red, so a skipped leg can never mask a red security-review.
+    if: always()
     runs-on: ubuntu-22.04
     steps:
+      - name: No needed job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
       - run: echo "all ci checks passed"

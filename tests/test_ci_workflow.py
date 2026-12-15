@@ -20,14 +20,22 @@ never on a substring of the file: a test that greps for `concurrency` would pass
 on a commented-out line. YAML shapes the parser does not understand raise
 `unsupported YAML line: ...` from the parser itself instead of being skipped.
 
+#533: `edited` stays as the repair path, but an edit run no longer starts the
+4-version matrix: heavy jobs skip on `pull_request.edited`, only `security-review`,
+`required-checks` and `ci-ok` run, and the concurrency group's event-class suffix
+keeps a repair from superseding a pending head matrix on the same pull request.
+
 Boundary: this is a structural guard on one workflow file. It cannot tell
 whether GitHub honours `concurrency` for a given event; it can only pin what
 the file declares. The negative controls at the bottom prove the guard rejects
 both shapes this card exists to keep apart: a labelled trigger (a matrix on
-unchanged bytes) and a dropped `edited` (no same-head repair path).
+unchanged bytes) and a dropped `edited` (no same-head repair path), plus the
+#533 regressions: a heavy job that runs on `edited`, a merged repair group, and
+a `ci-ok` that cannot see a failed or cancelled need.
 """
 
 import copy
+import re
 import unittest
 from pathlib import Path
 
@@ -69,6 +77,12 @@ CI_OK_NEEDS = [
     "security-review",
     "required-checks",
 ]
+# #533: an `edited` body repair runs only the jobs the body can change; the
+# five heavy jobs skip on `pull_request.edited`, so no 3.9-3.12 matrix starts.
+HEAVY_JOBS = ["test", "typecheck", "docker-sandbox", "bwrap-sandbox", "sidecar"]
+REPAIR_JOBS = ["security-review", "required-checks"]
+EDIT_SKIP_IF = "github.event_name != 'pull_request' || github.event.action != 'edited'"
+EVENT_CLASS_SUFFIX = "${{ github.event.action == 'edited' && 'repair' || 'head' }}"
 
 # The shape #538 removes: `labeled` in the trigger list, i.e. a full matrix on
 # a head whose bytes nobody changed. #531 accumulated three `ci` runs on one
@@ -127,38 +141,47 @@ def load_workflow():
 
 
 def group_operands(group):
-    """The two `||` operands of `concurrency.group`, whitespace-normalised.
+    """The head-key `||` operands plus the #533 event-class suffix check.
 
-    `${{ a || b }}` and `${{a||b}}` are the same GitHub expression, so the guard
-    compares operands instead of the spacing around them (#346 AC2).
+    #533 splits repairs into their own group so an `edited` run cannot
+    supersede a pending head matrix on the same pull request.
     """
     assert isinstance(group, str) and group.startswith(GROUP_PREFIX), (
         "concurrency.group is {!r}, expected a {!r} prefix so every run of this "
         "workflow stays in the `ci` namespace".format(group, GROUP_PREFIX)
     )
     expression = group[len(GROUP_PREFIX) :].strip()
-    assert expression.startswith("${{") and expression.endswith("}}"), (
-        "concurrency.group is {!r}, expected `ci-${{ <key> || <fallback> }}`".format(
-            group
-        )
+    match = re.match(r"^\$\{\{\s*(.*?)\s*\}\}(.*)$", expression)
+    assert match, (
+        "concurrency.group is {!r}, expected `ci-${{{{ <key> || <fallback> }}}}"
+        "-{}`".format(group, EVENT_CLASS_SUFFIX)
     )
-    operands = tuple(part.strip() for part in expression[3:-2].split("||"))
+    operands = tuple(part.strip() for part in match.group(1).split("||"))
     assert len(operands) == 2, (
         "concurrency.group is {!r}, expected one `||` with two operands, got "
         "{!r}".format(group, operands)
+    )
+    suffix = re.sub(r"\s+", " ", match.group(2).strip())
+    expected = "-" + re.sub(r"\s+", " ", EVENT_CLASS_SUFFIX)
+    assert suffix == expected, (
+        "concurrency.group is {!r}: its event-class suffix is {!r}, expected "
+        "{!r} so an `edited` repair runs in its own group and cannot supersede a "
+        "pending head matrix on the same pull request (#533)".format(
+            group, suffix, expected
+        )
     )
     return operands
 
 
 def assert_group_operands(group):
-    """Require `ci-${{ github.event.pull_request.number || github.run_id }}`.
+    """Require the PR-keyed head group with the #533 event-class suffix.
 
-    Operand *order* is the rule, not the presence of the two names (#346 F1).
-    With `github.run_id` on the left the pull-request half is never reached —
-    `github.run_id` is non-empty on every event — so the group is per-run and
-    duplicate runs on one head come back (#314). With a ref-keyed fallback
-    instead, two quick merges to `main` share one group, the newer supersedes
-    the older *pending* run, and a merge commit silently gets no CI (#336).
+    Operand *order* is the rule, not the presence of the two names (#346 F1):
+    `github.run_id` on the left makes the group per-run (#314), and a ref-keyed
+    fallback lets two quick merges to `main` share a group, so a merge commit
+    silently gets no CI (#336). The suffix keeps `edited` repairs out of the
+    head group (#533), or a repair could replace a pending matrix and let the
+    new head turn green without its tests ever running.
     """
     operands = group_operands(group)
     assert operands == (GROUP_KEY, RUN_ID_KEY), (
@@ -170,6 +193,44 @@ def assert_group_operands(group):
         "and a merge commit silently gets no CI.".format(
             group, operands, GROUP_KEY, RUN_ID_KEY, RUN_ID_KEY
         )
+    )
+
+
+def assert_repair_scope(workflow):
+    """#533: `edited` runs the repair jobs only; a red or cancelled need fails ci-ok."""
+    jobs = workflow.get("jobs")
+    assert isinstance(jobs, dict), "jobs: must be a mapping, got {!r}".format(jobs)
+    for name in HEAVY_JOBS:
+        job = jobs.get(name)
+        assert isinstance(job, dict), "jobs.{} is missing".format(name)
+        assert job.get("if") == EDIT_SKIP_IF, (
+            "jobs.{}.if is {!r}, expected the `edited` skip (#533)".format(name, job.get("if"))
+        )
+    for name in REPAIR_JOBS:
+        job = jobs.get(name)
+        assert isinstance(job, dict), "jobs.{} is missing".format(name)
+        assert "if" not in job, "jobs.{} carries if={!r} (#532, #533)".format(
+            name, job.get("if")
+        )
+    ci_ok = jobs.get("ci-ok")
+    assert isinstance(ci_ok, dict), "jobs.ci-ok is missing"
+    assert ci_ok.get("needs") == CI_OK_NEEDS, (
+        "jobs.ci-ok.needs is {!r}, expected {!r}".format(ci_ok.get("needs"), CI_OK_NEEDS)
+    )
+    assert ci_ok.get("if") == "always()", (
+        "jobs.ci-ok.if is {!r}, expected 'always()' (#533)".format(ci_ok.get("if"))
+    )
+    steps = ci_ok.get("steps")
+    guards = [
+        step for step in (steps if isinstance(steps, list) else [])
+        if isinstance(step, dict)
+        and "needs.*.result" in str(step.get("if", ""))
+        and "failure" in str(step.get("if", ""))
+        and "cancelled" in str(step.get("if", ""))
+    ]
+    assert guards, "jobs.ci-ok has no step failing on failure/cancelled needs (#533)"
+    assert "exit 1" in str(guards[0].get("run", "")), (
+        "jobs.ci-ok failure guard must exit non-zero, got {!r}".format(guards[0].get("run"))
     )
 
 
@@ -246,6 +307,7 @@ def assert_trigger_policy(workflow):
         "concurrency.cancel-in-progress is {!r}, expected false — cancelling a "
         "matrix poisons ci-ok (47343147111 on f820b239)".format(cancel)
     )
+    assert_repair_scope(workflow)
 
 
 def push_trigger_matches(workflow, branch, tag=None):
@@ -329,6 +391,20 @@ class CiTriggerTest(unittest.TestCase):
     def test_ci_ok_needs_unchanged(self):
         self.assertEqual(self.workflow["jobs"]["ci-ok"]["needs"], CI_OK_NEEDS)
 
+    def test_a_body_edit_skips_the_heavy_matrix_jobs(self):
+        """#533: `edited` runs only the repair jobs, not the 4-version matrix."""
+        for name in HEAVY_JOBS:
+            self.assertEqual(self.workflow["jobs"][name].get("if"), EDIT_SKIP_IF, name)
+        for name in REPAIR_JOBS:
+            self.assertNotIn("if", self.workflow["jobs"][name], name)
+        self.assertEqual(self.workflow["jobs"]["ci-ok"].get("if"), "always()")
+
+    def test_repair_group_is_separate_from_head_group(self):
+        """#533: an `edited` repair cannot supersede a pending head matrix."""
+        group = self.workflow["concurrency"]["group"]
+        self.assertIn(EVENT_CLASS_SUFFIX, group)
+        assert_group_operands(group)
+
 
 class GuardTest(unittest.TestCase):
     def test_the_file_passes_the_guard(self):
@@ -402,7 +478,14 @@ class GuardTest(unittest.TestCase):
         # spacing in the live file (AC2 edits that spacing on purpose).
         operands = group_operands(live)
         self.assertEqual(set(operands), {GROUP_KEY, RUN_ID_KEY})
-        mutated = GROUP_PREFIX + "${{ " + " || ".join(reversed(operands)) + " }}"
+        base_end = len(GROUP_PREFIX) + live[len(GROUP_PREFIX) :].index("}}") + 2
+        mutated = (
+            GROUP_PREFIX
+            + "${{ "
+            + " || ".join(reversed(operands))
+            + " }}"
+            + live[base_end:]
+        )
         self.assertNotEqual(mutated, live)
         self.assertIn(GROUP_KEY, mutated)
         self.assertIn(RUN_ID_KEY, mutated)
@@ -423,6 +506,52 @@ class GuardTest(unittest.TestCase):
         with self.assertRaises(AssertionError) as caught:
             assert_trigger_policy(workflow)
         self.assertIn("concurrency", str(caught.exception))
+
+    def test_guard_detects_a_matrix_job_running_on_edited(self):
+        """#533: removing the edit skip puts the full matrix back on `edited`."""
+        workflow = copy.deepcopy(load_workflow())
+        workflow["jobs"]["test"].pop("if")
+        with self.assertRaises(AssertionError) as caught:
+            assert_repair_scope(workflow)
+        self.assertIn("jobs.test.if", str(caught.exception))
+        self.assertIn("edited", str(caught.exception))
+
+    def test_guard_detects_a_repair_merged_into_the_head_group(self):
+        """#533: without the event-class suffix a repair supersedes a matrix."""
+        workflow = copy.deepcopy(load_workflow())
+        live = workflow["concurrency"]["group"]
+        base_end = len(GROUP_PREFIX) + live[len(GROUP_PREFIX) :].index("}}") + 2
+        workflow["concurrency"]["group"] = live[:base_end]
+        with self.assertRaises(AssertionError) as caught:
+            assert_trigger_policy(workflow)
+        self.assertIn("event-class", str(caught.exception))
+
+    def test_guard_detects_ci_ok_blind_to_a_failed_need(self):
+        """#533: `always()` alone is not enough; failure/cancelled must fail."""
+        workflow = copy.deepcopy(load_workflow())
+        workflow["jobs"]["ci-ok"]["steps"] = [
+            {"run": 'echo "all ci checks passed"'}
+        ]
+        with self.assertRaises(AssertionError) as caught:
+            assert_repair_scope(workflow)
+        self.assertIn("failure", str(caught.exception))
+        self.assertIn("cancelled", str(caught.exception))
+
+    def test_guard_detects_ci_ok_skipped_after_a_failed_need(self):
+        """#533: without `always()` ci-ok is skipped instead of failing red."""
+        workflow = copy.deepcopy(load_workflow())
+        workflow["jobs"]["ci-ok"].pop("if")
+        with self.assertRaises(AssertionError) as caught:
+            assert_repair_scope(workflow)
+        self.assertIn("always()", str(caught.exception))
+
+    def test_guard_detects_a_repair_job_that_does_not_run_on_edited(self):
+        """#533: skipping security-review on `edited` removes the repair path."""
+        workflow = copy.deepcopy(load_workflow())
+        workflow["jobs"]["security-review"]["if"] = "github.event.action != 'edited'"
+        with self.assertRaises(AssertionError) as caught:
+            assert_repair_scope(workflow)
+        self.assertIn("security-review", str(caught.exception))
 
 
 if __name__ == "__main__":
