@@ -85,6 +85,11 @@ SHA_AFTER_VERDICT_RE = re.compile(
     re.IGNORECASE,
 )
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+# `#560` finding 5: an HTML comment renders as nothing, so a `Seat-claim:` or
+# `Security:` line inside one is invisible to every reader of the page. Parsing
+# it would make the gate accept evidence no reviewer can see. An unterminated
+# opener swallows the rest of the body, exactly as the renderer does.
+HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 
 DOC_FILES = {
     "README.md",
@@ -352,10 +357,15 @@ def pull_attribution(
 
 
 def strip_noise(body: str) -> str:
-    """Drop fenced code blocks and `>`-quoted lines before parsing verdicts."""
+    """Drop HTML comments, fenced code blocks and `>`-quoted lines.
+
+    `#560` finding 5: an HTML comment is invisible on the rendered page, so it
+    is not evidence; the span is replaced with a newline so a line that carried
+    one still ends rather than joining its neighbours into a new line.
+    """
     kept = []
     fence = None
-    for line in (body or "").splitlines():
+    for line in HTML_COMMENT_RE.sub("\n", body or "").splitlines():
         match = FENCE_RE.match(line)
         if fence is None:
             if match:
@@ -386,6 +396,22 @@ SHAPE_WRITTEN_BY_RE = re.compile(
 )
 SHAPE_FIRST_LINE = (
     "FAIL first line must be 'Verdict: <PASS|REQUEST_CHANGES> at <sha>'"
+)
+# `#560`: a shaped object is not a claimed seat. Two seats share one reviewer
+# login, so the object alone cannot say which seat wrote it; the login has to
+# have claimed the seat at this head first, as a comment naming the tip. Both
+# this line and the `Security:` line below are read at column 0 only: an
+# indented line is a code block on GitHub, i.e. a quotation of the evidence and
+# not the evidence.
+SEAT_CLAIM_RE = re.compile(
+    r"^Seat-claim[ \t]*:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE
+)
+SEAT_CLAIM_SHA_RE = re.compile(r"\b([0-9a-fA-F]{7,40})\b")
+# `#560`: a `risk:T2`/`risk:T3` object must cite Security's decision at its own
+# head. This is the object-side citation; `pull_security_line()` stays the
+# authority for a T3 tip, so the two are read, not merged.
+OBJECT_SECURITY_RE = re.compile(
+    r"^Security[ \t]*:[ \t]*([0-9a-fA-F]{40})[ \t]*[—–-][ \t]*(CLEAR|BLOCK)[ \t]*$"
 )
 
 
@@ -811,7 +837,236 @@ def pull_numbers(payload: dict[str, Any]) -> list[int]:
     return [int(pull["number"]) for pull in open_pulls]
 
 
-def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, str]:
+def seat_claim_at_head(body: str, head: str) -> bool:
+    """Does this body claim the seat for ``head``? (`#560`)
+
+    A `Seat-claim:` line binds only through a SHA token written inside that line
+    which is a prefix of the tip: a claim naming another head, or naming no head
+    at all, does not carry over to this one. Fenced and `>`-quoted lines are
+    stripped first, so a quotation of a claim never counts as one. The line must
+    start at column 0, the same markdown rule `Security:` follows: an indented
+    line renders as a code block, i.e. a quotation of a claim rather than one.
+    """
+    lowered = head.lower()
+    for line in strip_noise(body or "").splitlines():
+        match = SEAT_CLAIM_RE.match(line)
+        if not match:
+            continue
+        for token in SEAT_CLAIM_SHA_RE.findall(match.group(1)):
+            if lowered.startswith(token.lower()):
+                return True
+    return False
+
+
+def read_pages(path: str, what: str) -> tuple[list[dict[str, Any]], str]:
+    """Every page of a paged list, or the gap that stopped the walk. (`#560`)
+
+    The claim and the verdict may be written on any page, so a one-page read
+    would refuse a lane whose claim exists (Review Lead's read of the first
+    tip). `#560` finding 3: review objects are read the same way — a newer
+    `REQUEST_CHANGES` beyond page one used to lose to an older `APPROVED`, which
+    is fail-open in the one direction that matters. The walk stops on a short
+    page; a truncated or unreadable walk returns the gap and the caller fails
+    closed, because a list only partly read cannot say which seat claimed the
+    head or what the last verdict was.
+    """
+    items: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        if page > MAX_COMMENT_PAGES:
+            return items, (
+                f"{what} truncated at page {MAX_COMMENT_PAGES}; a claim or verdict "
+                "may exist on a page that was not read"
+            )
+        try:
+            batch = api(f"{path}?per_page={COMMENTS_PER_PAGE}&page={page}")
+        except Exception as error:  # noqa: BLE001 - a read failure fails closed
+            return items, f"{what} unreadable at page {page} ({error})"
+        if not isinstance(batch, list):
+            return items, f"{what} unreadable at page {page} (not a list)"
+        items.extend(batch)
+        if len(batch) < COMMENTS_PER_PAGE:
+            return items, ""
+        page += 1
+
+
+def seat_claims(
+    comments: list[dict[str, Any]], reviewer: str, head: str
+) -> list[dict[str, str]]:
+    """Every `Seat-claim:` at ``head`` from the reviewer login, with its stamps.
+
+    `#560` finding 2: the stamp is part of the evidence, not decoration. A claim
+    written after the object would seat whatever object happens to sit at the
+    head, so the caller keeps only claims that precede the object it reads.
+    `#560` finding 2b: `updated_at` is kept too. A comment body is editable, so
+    a claim whose text changed after the verdict it seats is not the text that
+    preceded the verdict, and the caller must refuse it rather than read it.
+    """
+    found: list[dict[str, str]] = []
+    for comment in comments or []:
+        login = str((comment.get("user") or {}).get("login") or "")
+        if login != reviewer:
+            continue
+        body = str(comment.get("body") or "")
+        if seat_claim_at_head(body, head):
+            created = str(comment.get("created_at") or "")
+            found.append(
+                {
+                    "created_at": created,
+                    "updated_at": str(comment.get("updated_at") or created),
+                    "body": body,
+                }
+            )
+    return found
+
+
+def claim_evidence(
+    body: str,
+    head: str,
+    claims: list[dict[str, str]],
+    stamp: str,
+    reviewer: str,
+) -> tuple[bool, str]:
+    """Did a separate claim comment for ``head`` precede this object?
+
+    `#560` finding A: the claim has to be its own comment. A verdict body is
+    editable after `submitted_at` and carries no edit time in the payload, so an
+    embedded `Seat-claim:` line cannot be ordered against the verdict it seats —
+    accepting one lets a claim-less PASS be seated by editing it afterwards.
+
+    `#560` finding 2b: a claim comment is editable too. `updated_at` at or after
+    the verdict means the text read now may not be the text written before it,
+    so the claim is void and the failure names the edit and asks for a new claim.
+
+    `#560` finding 4: the order is strict. A claim written in the same second as
+    the object cannot be shown to precede it, so it does not seat it.
+    """
+    embedded = seat_claim_at_head(body, head)
+    edited: list[dict[str, str]] = []
+    later: list[str] = []
+    for claim in claims:
+        created = claim.get("created_at") or ""
+        if not created or created >= stamp:
+            later.append(created)
+            continue
+        updated = claim.get("updated_at") or created
+        if updated >= stamp:
+            edited.append(claim)
+            continue
+        return True, "ok"
+    if edited:
+        return False, (
+            f"FAIL the 'Seat-claim: … at {head[:7]}' comment from {reviewer} was "
+            f"edited at {edited[0]['updated_at']}, at or after this object "
+            f"({stamp or 'unstamped'}) — an edited claim is not the text that "
+            "preceded the verdict; a new claim comment is needed"
+        )
+    if later:
+        return False, (
+            f"FAIL no 'Seat-claim: … at {head[:7]}' precedes this object (object "
+            f"{stamp or 'unstamped'}, earliest claim {min(later) or 'unstamped'}) — a "
+            "claim written later cannot seat it retroactively, and one written in "
+            "the same second cannot be shown to come first"
+        )
+    if embedded:
+        return False, (
+            f"FAIL this object embeds its own 'Seat-claim: … at {head[:7]}' line — a "
+            "verdict body stays editable after it is submitted, so a claim inside it "
+            "cannot be ordered against it; the claim must be a separate comment "
+            "stamped before the verdict"
+        )
+    return False, (
+        f"FAIL no 'Seat-claim: … at {head[:7]}' comment from {reviewer} — a verdict "
+        "object alone cannot say which seat wrote it"
+    )
+
+
+def comment_edit_refusal(
+    comment: dict[str, Any], what: str, head: str
+) -> str:
+    """Refuse a PASS comment whose body changed after it was posted. (`#560`)
+
+    A pull request comment and a commit comment both carry `updated_at`, and
+    both stay editable. The verdict stamp is `created_at`, so a body edited
+    afterwards can add the `Security:` citation (or anything else) without
+    moving the stamp the gate reads — the same defect as an embedded claim, on
+    the one source whose edit time the API exposes. Only the PASS side is
+    guarded: an edited block still blocks, because a block that disappears from
+    the read is outranked by any PASS at the head (`#400`).
+    """
+    created = str(comment.get("created_at") or "")
+    updated = str(comment.get("updated_at") or created)
+    if not updated or updated == created:
+        return ""
+    return (
+        f"FAIL this {what} was edited at {updated} after it was posted ({created or 'unstamped'}) "
+        f"at {head[:7]} — a comment body stays editable and only its creation stamp is read, "
+        "so an edited PASS is not evidence; post the verdict in a new comment"
+    )
+
+
+def object_security(body: str, head: str) -> tuple[str | None, str]:
+    """The object's own `Security: <40-hex sha> — CLEAR|BLOCK` line at ``head``.
+
+    Every such line in the body is read at the top level only: an indented line
+    renders as a code block on GitHub and is void, exactly like a fenced one.
+    A line bound to another SHA is not this tip's evidence, and two lines that
+    disagree refuse rather than let the later one win.
+    """
+    decisions: list[str] = []
+    for line in strip_noise(body or "").splitlines():
+        match = OBJECT_SECURITY_RE.match(line)
+        if not match:
+            continue
+        if match.group(1).lower() != head.lower():
+            continue
+        decisions.append(match.group(2).upper())
+    if not decisions:
+        return None, (
+            f"FAIL no 'Security: {head} — CLEAR|BLOCK' line inside the object — a "
+            "risk-labelled tip must cite Security's decision at its own head"
+        )
+    if len(set(decisions)) > 1:
+        return None, (
+            "FAIL the object cites both Security CLEAR and Security BLOCK at the "
+            "tip — a contradicted citation is not a clearance"
+        )
+    if decisions[0] == "BLOCK":
+        return "BLOCK", (
+            f"FAIL Security BLOCK at {head} — the Security seat refused this tip"
+        )
+    return "CLEAR", "ok"
+
+
+def pass_evidence(
+    body: str,
+    head: str,
+    claims: list[tuple[str, str]],
+    stamp: str,
+    *,
+    reviewer: str,
+    labelled: bool,
+) -> tuple[bool, str]:
+    """Can this body be read as a PASS? (`#560`)
+
+    The claim is read first because it is the cheaper refusal and the one the
+    incident lacked; the Security citation is read second, and only on a
+    `risk:T2`/`risk:T3` pull request, so an unlabelled body is judged exactly as
+    it was before. `stamp` is the body's own time: the claim has to precede it.
+    """
+    ok, reason = claim_evidence(body, head, claims, stamp, reviewer)
+    if not ok:
+        return False, reason
+    if labelled:
+        decision, detail = object_security(body, head)
+        if decision != "CLEAR":
+            return False, detail
+    return True, "ok"
+
+
+def newest_verdict(
+    pull: dict[str, Any], reviewer: str, *, risk: str = ""
+) -> tuple[bool | None, str]:
     number = int(pull["number"])
     head = str(pull["head"]["sha"])
     author = str(pull.get("user", {}).get("login", ""))
@@ -824,7 +1079,24 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
     verdicts: list[tuple[str, str, str]] = []
     shape_failures: list[str] = []
 
-    reviews = api(f"/pulls/{number}/reviews?per_page=100")
+    # `#560`: the seat claim and the object are both read from this head, so the
+    # comment walk happens before the review walk rather than beside it. The
+    # claim is read from every page: a claim after the hundredth comment is
+    # evidence like any other, and a partial read fails closed instead of
+    # refusing a lane whose claim exists.
+    comments, gap = read_pages(
+        f"/issues/{number}/comments", "pull request comments"
+    )
+    if gap:
+        return False, f"FAIL {gap} — the seat claim cannot be read from a partial thread"
+    claims = seat_claims(comments, reviewer, head)
+    labelled = risk in ("risk:T2", "risk:T3")
+
+    # `#560` finding 3: review objects are paged too. Reading page one only let
+    # a newer `REQUEST_CHANGES` past page one lose to an older `APPROVED` on it.
+    reviews, gap = read_pages(f"/pulls/{number}/reviews", "review objects")
+    if gap:
+        return False, f"FAIL {gap} — the verdict list cannot be read from a partial walk"
     for review in reviews:
         if str(review.get("user", {}).get("login", "")) != reviewer:
             continue
@@ -841,6 +1113,12 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             shaped, reason = review_object_shape(body, head)
             if not shaped:
                 shape_failures.append(reason)
+                continue
+            allowed, refusal = pass_evidence(
+                body, head, claims, stamp, reviewer=reviewer, labelled=labelled
+            )
+            if not allowed:
+                shape_failures.append(refusal)
                 continue
             verdicts.append((stamp, "PASS", "approving review"))
         elif state == "CHANGES_REQUESTED":
@@ -879,30 +1157,65 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             if not shaped:
                 shape_failures.append(reason)
                 continue
+            allowed, refusal = pass_evidence(
+                body, head, claims, stamp, reviewer=reviewer, labelled=labelled
+            )
+            if not allowed:
+                shape_failures.append(refusal)
+                continue
             verdicts.append((stamp, verdict, "review comment"))
 
-    comments = api(f"/issues/{number}/comments?per_page=100")
+    # `#560` finding 1: a verdict posted as a comment is a PASS source too, so
+    # it carries the same evidence as an object. Only the PASS side is checked:
+    # a block must never disappear from the read (#400).
     for comment in comments:
         if str(comment.get("user", {}).get("login", "")) != reviewer:
             continue
         body = str(comment.get("body") or "")
         verdict = bound_verdict(body, head, require_sha=True)
-        if verdict:
-            verdicts.append(
-                (str(comment.get("created_at") or ""), verdict, "pull request comment")
+        if verdict is None:
+            continue
+        stamp = str(comment.get("created_at") or "")
+        if verdict == "PASS":
+            edited = comment_edit_refusal(comment, "pull request comment", head)
+            if edited:
+                shape_failures.append(edited)
+                continue
+            allowed, refusal = pass_evidence(
+                body, head, claims, stamp, reviewer=reviewer, labelled=labelled
             )
+            if not allowed:
+                shape_failures.append(refusal)
+                continue
+        verdicts.append((stamp, verdict, "pull request comment"))
 
-    commit_comments = api(f"/commits/{head}/comments?per_page=100")
+    commit_comments, gap = read_pages(
+        f"/commits/{head}/comments", "commit comments"
+    )
+    if gap:
+        return False, (
+            f"FAIL {gap} — a commit-comment verdict cannot be read from a partial list"
+        )
     for comment in commit_comments:
         if str(comment.get("user", {}).get("login", "")) != reviewer:
             continue
-        verdict = bound_verdict(
-            str(comment.get("body") or ""), head, require_sha=False
-        )
-        if verdict:
-            verdicts.append(
-                (str(comment.get("created_at") or ""), verdict, "commit comment")
+        body = str(comment.get("body") or "")
+        verdict = bound_verdict(body, head, require_sha=False)
+        if verdict is None:
+            continue
+        stamp = str(comment.get("created_at") or "")
+        if verdict == "PASS":
+            edited = comment_edit_refusal(comment, "commit comment", head)
+            if edited:
+                shape_failures.append(edited)
+                continue
+            allowed, refusal = pass_evidence(
+                body, head, claims, stamp, reviewer=reviewer, labelled=labelled
             )
+            if not allowed:
+                shape_failures.append(refusal)
+                continue
+        verdicts.append((stamp, verdict, "commit comment"))
 
     if not verdicts:
         if shape_failures:
@@ -913,7 +1226,19 @@ def newest_verdict(pull: dict[str, Any], reviewer: str) -> tuple[bool | None, st
             )
         return None, f"no verdict from {reviewer} at {head[:7]}"
 
+    # `#560` finding 4: a block and a PASS stamped in the same second cannot be
+    # ordered, and append order is not evidence. Refuse instead of letting the
+    # source list decide which one governs.
     verdicts.sort(key=lambda item: item[0])
+    newest = verdicts[-1][0]
+    deciding = [item for item in verdicts if item[0] == newest]
+    if len({item[1] for item in deciding}) > 1:
+        rows = "; ".join(f"{state} ({source}, {stamp})" for stamp, state, source in deciding)
+        return False, (
+            f"FAIL {reviewer} posted both PASS and REQUEST_CHANGES in the same second "
+            f"at {head[:7]} ({rows}) — the two objects cannot be ordered, so neither "
+            "governs; one verdict per head, in different seconds"
+        )
     stamp, verdict, source = verdicts[-1]
     if verdict == "PASS":
         return True, f"{reviewer} PASS at {head[:7]} ({source}, {stamp})"
@@ -936,6 +1261,10 @@ def evaluate(
     labels = {
         str(label.get("name", "")) for label in (pull.get("labels") or [])
     }
+    # `#560`: the object-side Security citation is required on a risk-labelled
+    # tip. The label decides which pull requests that is; the citation is read
+    # inside the object, so it cannot be inherited from a sibling comment.
+    risk = "risk:T3" if "risk:T3" in labels else "risk:T2" if "risk:T2" in labels else ""
     if "state:hold" in labels:
         # A hold outranks any verdict, and it must be visible: the required
         # `review-gate` context goes red rather than the lane silently skipping
@@ -959,7 +1288,7 @@ def evaluate(
                 f"Security BLOCK at {head} — the Security seat refused this tip"
             )
         security_note = security_detail
-    verdict, detail = newest_verdict(pull, reviewer)
+    verdict, detail = newest_verdict(pull, reviewer, risk=risk)
     if verdict is not None:
         if verdict and security_note:
             return True, f"{detail} [{security_note}]"

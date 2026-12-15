@@ -40,6 +40,15 @@ def pull(author="HugoXK", changed_files=1):
     }
 
 
+def seat_claim(head=HEAD, who="HugoXK-bot", created_at="2025-12-31T23:59:59Z"):
+    """`#560` finding 1: a comment-source PASS carries the seat line too."""
+    return {
+        "user": {"login": who},
+        "body": "Seat-claim: {}".format(head),
+        "created_at": created_at,
+    }
+
+
 class ReviewGateTest(unittest.TestCase):
     def test_verdict_lines(self):
         self.assertEqual(review_gate.parse_verdict("Verdict: PASS at " + HEAD), "PASS")
@@ -79,13 +88,14 @@ class ReviewGateTest(unittest.TestCase):
 
     def test_commit_comment_pass(self):
         fake = FakeApi(
+            issue_comments=[seat_claim()],
             commit_comments=[
                 {
                     "user": {"login": "HugoXK-bot"},
                     "body": "Verdict: PASS at " + HEAD,
                     "created_at": "2026-01-01T00:00:00Z",
                 }
-            ]
+            ],
         )
         with patch.object(review_gate, "api", fake):
             ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
@@ -95,11 +105,12 @@ class ReviewGateTest(unittest.TestCase):
     def _evaluate_issue_comment(self, body):
         fake = FakeApi(
             issue_comments=[
+                seat_claim(),
                 {
                     "user": {"login": "HugoXK-bot"},
                     "body": body,
                     "created_at": "2026-01-01T00:00:00Z",
-                }
+                },
             ]
         )
         with patch.object(review_gate, "api", fake):
@@ -113,7 +124,9 @@ class ReviewGateTest(unittest.TestCase):
             "body": body,
             "submitted_at": "2026-01-01T00:00:00Z",
         }
-        fake = FakeApi(reviews=[review])
+        # `#560`: a shaped object is a PASS only when the same login claimed the
+        # seat at this head, so every fixture that expects a PASS carries one.
+        fake = FakeApi(reviews=[review], issue_comments=[seat_claim()])
         with patch.object(review_gate, "api", fake):
             return review_gate.evaluate(pull(), "HugoXK-bot", False)
 
@@ -363,12 +376,18 @@ class ReviewGateTest(unittest.TestCase):
                 "created_at": "2026-01-01T00:00:00Z",
             }
 
-        fake = FakeApi(commit_comments=[comment("Verdict: PASS\nhead is " + HEAD)])
+        fake = FakeApi(
+            issue_comments=[seat_claim()],
+            commit_comments=[comment("Verdict: PASS\nhead is " + HEAD)],
+        )
         with patch.object(review_gate, "api", fake):
             ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
         self.assertTrue(ok, detail)
 
-        fake = FakeApi(commit_comments=[comment("looks fine\n\nVerdict: PASS")])
+        fake = FakeApi(
+            issue_comments=[seat_claim()],
+            commit_comments=[comment("looks fine\n\nVerdict: PASS")],
+        )
         with patch.object(review_gate, "api", fake):
             ok, detail = review_gate.evaluate(pull(), "HugoXK-bot", False)
         self.assertFalse(ok, detail)
@@ -454,11 +473,12 @@ class ReviewGateTest(unittest.TestCase):
         held["labels"] = [{"name": "state:hold"}, {"name": "review:approved"}]
         fake = FakeApi(
             issue_comments=[
+                seat_claim(),
                 {
                     "user": {"login": "HugoXK-bot"},
                     "body": "Verdict: PASS at " + HEAD,
                     "created_at": "2026-01-01T00:00:00Z",
-                }
+                },
             ],
             files=[{"filename": "daythread/runtime.py"}],
         )
@@ -475,11 +495,12 @@ class ReviewGateTest(unittest.TestCase):
         unheld["labels"] = [{"name": "needs-review"}]
         fake = FakeApi(
             issue_comments=[
+                seat_claim(),
                 {
                     "user": {"login": "HugoXK-bot"},
                     "body": "Verdict: PASS at " + HEAD,
                     "created_at": "2026-01-01T00:00:00Z",
-                }
+                },
             ],
             files=[{"filename": "daythread/runtime.py"}],
         )
