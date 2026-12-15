@@ -18,6 +18,11 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+
+def pickle_urlsafe_decode(value):
+    """Decode a test token payload without importing the production helper."""
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
 from daythread import crypto, db, identity, migrations, sync
 from daythread.cli import main
 from daythread.crypto import SecretVault
@@ -470,6 +475,369 @@ class IdentityTest(unittest.TestCase):
         self.assertEqual(listed.call_count, 1)
         self.assertIn("peer", out)
         self.assertEqual(json.loads(out), remote)
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class PairingTest(unittest.TestCase):
+    """The pairing ceremony: two local homes, copied code and token (#79)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.a_home = self.root / "approver"
+        self.b_home = self.root / "new"
+        self.a_home.mkdir()
+        self.b_home.mkdir()
+        self.a = self._init(self.a_home, "approver", "linux")
+        self.b = self._init(self.b_home, "new", "darwin")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # -- helpers ---------------------------------------------------------
+    def _init(self, home, name, platform):
+        code, out, err = run_cli(
+            ["--home", str(home), "device", "init", "--name", name,
+             "--platform", platform, "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def _trust(self, home, device_id):
+        code, out, err = run_cli(
+            ["--home", str(home), "device", "trust", device_id]
+        )
+        self.assertEqual(code, 0, err)
+
+    def _request(self, home):
+        code, out, err = run_cli(
+            ["--home", str(home), "device", "pair", "request", "--json"]
+        )
+        return code, out, err
+
+    def _approve(self, home, code_value):
+        code, out, err = run_cli(
+            ["--home", str(home), "device", "pair", "approve", code_value, "--json"]
+        )
+        return code, out, err
+
+    def _accept(self, home, token):
+        code, out, err = run_cli(
+            ["--home", str(home), "device", "pair", "accept", token, "--json"]
+        )
+        return code, out, err
+
+    def _list(self, home):
+        code, out, err = run_cli(
+            ["--home", str(home), "device", "list", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        return {row["device_id"]: row for row in json.loads(out)}
+
+    def _conn(self, home):
+        return db.connect(home / "daythread.db")
+
+    def _set_seed(self, home, device_id):
+        conn = self._conn(home)
+        try:
+            seed, _public = crypto.generate_ed25519_keypair()
+            SecretVault(conn, home).set(
+                identity.secret_name(device_id), base64.b64encode(seed).decode("ascii")
+            )
+        finally:
+            conn.close()
+
+    def _delete_seed(self, home, device_id):
+        conn = self._conn(home)
+        try:
+            SecretVault(conn, home).delete(identity.secret_name(device_id))
+        finally:
+            conn.close()
+
+    def _request_code(self, home):
+        code, out, err = self._request(home)
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIn("code", payload)
+        self.assertIn("expires_at", payload)
+        return payload
+
+    def _approve_token(self, home, code_value):
+        code, out, err = self._approve(home, code_value)
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIn("token", payload)
+        return payload
+
+    def _insert_revoked_row(self, home, source_home, device_id):
+        source = self._conn(source_home)
+        target = self._conn(home)
+        try:
+            row = source.execute(
+                "SELECT * FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            target.execute(
+                """
+                INSERT INTO devices(
+                    device_id, name, platform, public_key, fingerprint, status,
+                    key_version, key_storage, paired_at, last_seen, revoked_at,
+                    created_at
+                ) VALUES(?, ?, ?, ?, ?, 'revoked', ?, ?, NULL, NULL, ?, ?)
+                """,
+                (
+                    row["device_id"], row["name"], row["platform"],
+                    row["public_key"], row["fingerprint"], row["key_version"],
+                    row["key_storage"], db.utc_now(), row["created_at"],
+                ),
+            )
+            target.commit()
+        finally:
+            source.close()
+            target.close()
+
+    def _audit_details(self, home, action):
+        conn = self._conn(home)
+        try:
+            return [
+                json.loads(row[0])
+                for row in conn.execute(
+                    "SELECT detail FROM audit WHERE action = ? ORDER BY seq", (action,)
+                )
+            ]
+        finally:
+            conn.close()
+
+    def _pairings(self, home):
+        conn = self._conn(home)
+        try:
+            return [
+                dict(row) for row in conn.execute(
+                    "SELECT id, code_hash, initiator_key, expires_at, status, created_at "
+                    "FROM device_pairings ORDER BY id"
+                )
+            ]
+        finally:
+            conn.close()
+
+    def _rewrite_token(self, token, mutate):
+        prefix, payload_b64, signature_b64 = token.split(".")
+        raw = pickle_urlsafe_decode(payload_b64)
+        payload = json.loads(raw)
+        mutate(payload)
+        return "{}.{}.{}".format(
+            prefix,
+            base64.urlsafe_b64encode(json.dumps(payload, sort_keys=True).encode()).decode().rstrip("="),
+            signature_b64,
+        )
+
+    # -- AC1 -------------------------------------------------------------
+    def test_pairing_end_to_end_trusts_both_sides(self):
+        self._trust(self.a_home, self.a["device_id"])
+        request = self._request_code(self.b_home)
+        approved = self._approve_token(self.a_home, request["code"])
+        self.assertTrue(approved["token"].startswith("dtpair-token-v1."))
+        code, out, err = self._accept(self.b_home, approved["token"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["status"], "trusted")
+
+        a_rows = self._list(self.a_home)
+        b_rows = self._list(self.b_home)
+        self.assertEqual(a_rows[self.b["device_id"]]["status"], "trusted")
+        self.assertEqual(
+            a_rows[self.b["device_id"]]["fingerprint"], self.b["fingerprint"]
+        )
+        self.assertEqual(b_rows[self.a["device_id"]]["status"], "trusted")
+        self.assertEqual(
+            b_rows[self.a["device_id"]]["fingerprint"], self.a["fingerprint"]
+        )
+        self.assertEqual(b_rows[self.b["device_id"]]["status"], "trusted")
+
+    def test_accept_rejects_a_corrupt_signature_or_swapped_key(self):
+        self._trust(self.a_home, self.a["device_id"])
+        request = self._request_code(self.b_home)
+        token = self._approve_token(self.a_home, request["code"])["token"]
+
+        corrupt = token[:-2] + ("AA" if token[-2:] != "AA" else "BB")
+        code, _out, _err = self._accept(self.b_home, corrupt)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn(self.a["device_id"], self._list(self.b_home))
+
+        _seed, other_public = crypto.generate_ed25519_keypair()
+        swapped = self._rewrite_token(
+            token,
+            lambda payload: payload["new_device"].__setitem__(
+                "public_key", base64.b64encode(other_public).decode("ascii")
+            ),
+        )
+        code, _out, _err = self._accept(self.b_home, swapped)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn(self.a["device_id"], self._list(self.b_home))
+
+        code, _out, err = self._accept(self.b_home, token)
+        self.assertEqual(code, 0, err)
+
+    # -- AC2 -------------------------------------------------------------
+    def test_code_is_hashed_single_use_and_expired(self):
+        self._trust(self.a_home, self.a["device_id"])
+        request = self._request_code(self.b_home)
+        rows = self._pairings(self.b_home)
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn(request["code"], json.dumps(rows))
+        self.assertEqual(
+            rows[0]["code_hash"], hashlib.sha256(request["code"].encode()).hexdigest()
+        )
+        self._approve_token(self.a_home, request["code"])
+
+        before = self._list(self.a_home)
+        code, _out, err = self._approve(self.a_home, request["code"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("already used", err)
+        self.assertEqual(self._list(self.a_home), before)
+        self.assertNotIn(request["code"], json.dumps(self._pairings(self.a_home)))
+
+        with mock.patch.object(identity, "PAIRING_TTL_SECONDS", -1):
+            expired = self._request_code(self.b_home)
+        code, _out, err = self._approve(self.a_home, expired["code"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("expired", err)
+        self.assertNotIn(self.b["device_id"], self._list(self.a_home))
+
+    # -- AC3 -------------------------------------------------------------
+    def test_only_a_trusted_approver_and_no_revoked_new_device(self):
+        request = self._request_code(self.b_home)
+        code, _out, err = self._approve(self.a_home, request["code"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("pending", err)
+        self.assertNotIn(self.b["device_id"], self._list(self.a_home))
+
+        self._trust(self.a_home, self.a["device_id"])
+        code, _out, _err = run_cli(
+            ["--home", str(self.a_home), "device", "revoke", self.a["device_id"]]
+        )
+        self.assertEqual(code, 0)
+        code, _out, err = self._approve(self.a_home, request["code"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("revoked", err)
+        self.assertNotIn(self.b["device_id"], self._list(self.a_home))
+
+        self._trust(self.a_home, self.a["device_id"])
+        self._insert_revoked_row(self.a_home, self.b_home, self.b["device_id"])
+        code, _out, err = self._approve(self.a_home, request["code"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("revoked", err)
+        self.assertEqual(
+            self._list(self.a_home)[self.b["device_id"]]["status"], "revoked"
+        )
+
+    # -- AC4 -------------------------------------------------------------
+    def test_interrupted_approve_leaves_no_partial_trust_and_retry_works(self):
+        self._trust(self.a_home, self.a["device_id"])
+        request = self._request_code(self.b_home)
+        with mock.patch.object(
+            identity, "_write_pairing_trust", side_effect=RuntimeError("injected crash")
+        ):
+            code, _out, _err = self._approve(self.a_home, request["code"])
+        self.assertNotEqual(code, 0)
+        self.assertNotIn(self.b["device_id"], self._list(self.a_home))
+        self.assertEqual(self._pairings(self.a_home), [])
+
+        retry = self._request_code(self.b_home)
+        approved = self._approve_token(self.a_home, retry["code"])
+        code, _out, err = self._accept(self.b_home, approved["token"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self._list(self.a_home)[self.b["device_id"]]["status"], "trusted"
+        )
+
+    def test_missing_or_misbound_seed_refuses_without_writing_trust(self):
+        self._trust(self.a_home, self.a["device_id"])
+        request = self._request_code(self.b_home)
+        self._delete_seed(self.a_home, self.a["device_id"])
+        code, _out, err = self._approve(self.a_home, request["code"])
+        self.assertNotEqual(code, 0)
+        self.assertNotIn(self.b["device_id"], self._list(self.a_home))
+
+        self._set_seed(self.a_home, self.a["device_id"])
+        code, _out, err = self._approve(self.a_home, request["code"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("does not match", err)
+        self.assertNotIn(self.b["device_id"], self._list(self.a_home))
+
+        # A fresh pair, then misbind the new device's seed before accept.
+        a2_home = self.root / "approver2"
+        b2_home = self.root / "new2"
+        a2_home.mkdir()
+        b2_home.mkdir()
+        a2 = self._init(a2_home, "approver2", "linux")
+        b2 = self._init(b2_home, "new2", "linux")
+        self._trust(a2_home, a2["device_id"])
+        request2 = self._request_code(b2_home)
+        token = self._approve_token(a2_home, request2["code"])["token"]
+        self._set_seed(b2_home, b2["device_id"])
+        code, _out, err = self._accept(b2_home, token)
+        self.assertNotEqual(code, 0)
+        self.assertIn("does not match", err)
+        self.assertNotIn(a2["device_id"], self._list(b2_home))
+
+    # -- AC5 -------------------------------------------------------------
+    def test_audit_exists_and_no_secret_is_leaked(self):
+        self._trust(self.a_home, self.a["device_id"])
+        request = self._request_code(self.b_home)
+        approved = self._approve_token(self.a_home, request["code"])
+        code, _out, err = self._accept(self.b_home, approved["token"])
+        self.assertEqual(code, 0, err)
+
+        approved_rows = self._audit_details(self.a_home, "device.pairing_approved")
+        self.assertTrue(approved_rows)
+        audit_text = json.dumps(approved_rows)
+        self.assertNotIn(request["code"], audit_text)
+
+        conn = self._conn(self.a_home)
+        try:
+            seed = base64.b64decode(
+                SecretVault(conn, self.a_home).get(
+                    identity.secret_name(self.a["device_id"])
+                )
+            )
+            wallet = [
+                row[0] for row in conn.execute("SELECT detail FROM audit")
+            ]
+        finally:
+            conn.close()
+        self.assertNotIn(base64.b64encode(seed).decode("ascii"), "".join(wallet))
+
+        pending_request = self._request_code(self.b_home)
+        # A refusal is audited on the approving device with its reason.
+        # The approver is trusted; use a code for a revoked new device.
+        self._insert_revoked_row(self.a_home, self.b_home, self.b["device_id"])
+        code, _out, _err = self._approve(self.a_home, pending_request["code"])
+        self.assertNotEqual(code, 0)
+        refused = self._audit_details(self.a_home, "device.pairing_refused")
+        self.assertTrue(refused)
+        self.assertEqual(refused[-1]["reason"], "new device is revoked")
+        self.assertNotIn(pending_request["code"], json.dumps(refused))
+
+    # -- helpers / crypto -------------------------------------------------
+    def test_crypto_sign_and_verify_helpers(self):
+        seed, public = crypto.generate_ed25519_keypair()
+        message = b"pairing-bound-message"
+        signature = crypto.sign(seed, message)
+        self.assertEqual(len(signature), 64)
+        self.assertTrue(crypto.verify(public, message, signature))
+        self.assertFalse(crypto.verify(public, message + b"!", signature))
+        other_seed, other_public = crypto.generate_ed25519_keypair()
+        self.assertFalse(crypto.verify(other_public, message, signature))
+        self.assertFalse(crypto.verify(other_public, message, b"short"))
+
+    def test_pairing_fails_closed_when_crypto_is_unavailable(self):
+        with mock.patch.object(crypto, "HAVE_CRYPTO", False):
+            code, _out, err = self._request(self.b_home)
+        self.assertNotEqual(code, 0)
+        self.assertIn("crypto_unavailable", err)
+        self.assertIn("daythread[crypto]", err)
+        self.assertEqual(self._pairings(self.b_home), [])
+
+
 
 
 if __name__ == "__main__":
