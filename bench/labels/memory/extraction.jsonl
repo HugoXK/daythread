@@ -1,0 +1,10 @@
+{"id": "ext-002", "family": "extraction", "note": "I prefer oat milk.", "expected": [{"subject_type": "self", "subject_id": "self", "predicate": "preference", "value": "oat milk"}]}
+{"id": "ext-003", "family": "extraction", "note": "deadline is 2026-03-01", "expected": [{"subject_type": "self", "subject_id": "self", "predicate": "deadline", "value": "2026-03-01"}]}
+{"id": "ext-004", "family": "extraction", "note": "remember that the launch is on Friday.", "expected": [{"subject_type": "self", "subject_id": "self", "predicate": "note", "value": "the launch is on Friday"}]}
+{"id": "ext-006", "family": "extraction", "note": "I prefer window seats.", "expected": [{"subject_type": "self", "subject_id": "self", "predicate": "preference", "value": "window seats"}]}
+{"id": "ext-007", "family": "extraction", "note": "deadline is 2027-01-15.", "expected": [{"subject_type": "self", "subject_id": "self", "predicate": "deadline", "value": "2027-01-15"}]}
+{"id": "ext-008", "family": "extraction", "note": "Maya is my co-founder. I prefer green tea.", "expected": [{"subject_type": "person", "subject_id": "maya", "predicate": "role", "value": "co-founder"}, {"subject_type": "self", "subject_id": "self", "predicate": "preference", "value": "green tea"}]}
+{"id": "ext-009", "family": "extraction", "note": "The quick brown fox jumps over the lazy dog.", "expected": []}
+{"id": "ext-010", "family": "extraction", "note": "This note contains no trigger words at all.", "expected": []}
+{"id": "ext-011", "family": "extraction", "note": "Alex is my reviewer, and deadline is 2026-12-31.", "expected": [{"subject_type": "person", "subject_id": "alex", "predicate": "role", "value": "reviewer"}, {"subject_type": "self", "subject_id": "self", "predicate": "deadline", "value": "2026-12-31"}]}
+{"id": "ext-012", "family": "extraction", "note": "I prefer tea. I prefer tea.", "expected": [{"subject_type": "self", "subject_id": "self", "predicate": "preference", "value": "tea"}]}

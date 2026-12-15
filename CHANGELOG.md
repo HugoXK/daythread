@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Added a deterministic memory-quality evaluation runner
+  (`scripts/evaluate_memory.py`) and synthetic labelled fixtures under
+  `bench/labels/memory/` for extraction, retrieval, conflicts, deletion and
+  temporal correctness (#110, slice 1). It seeds a throwaway in-memory
+  database per case, checks the deletion hard gate and replay determinism, and
+  exits 0/1/2 for clean, gate/metric failure and invalid labels; the existing
+  `bench/scenarios/memory/` scenarios and `bench/baselines/memory.json` are
+  unchanged. `docs/BENCH.md` documents the label schema and metrics.
+  Risk T1 (evaluation-only, no production code or schema change).
 - Guardrail slice 1 (#94): `daythread/guardrails.py` scans text with the
   shipped `dlp.scan` detectors plus a deterministic injection-rule table
   (instruction override, role/system-tag spoof, delimiter escape, secret
