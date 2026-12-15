@@ -1,9 +1,10 @@
 """Scenario runner over the shipped chaos injectors (#546, #112 slice 5).
 
-The four injectors in this package are the only faults this runner stages --
-``crash``, ``delivery``, ``network`` and ``clock``. A scenario JSON names one of
-them (``fault``) and one seam it exposes (``point``); the runner maps that pair
-onto the shipped context managers instead of adding a fifth injector.
+The injectors in this package are the only faults this runner stages --
+``crash``, ``delivery``, ``network``, ``clock``, plus the environment faults
+from slice C (``disk``, ``lease``, ``relay`` and ``partial``). A scenario JSON
+names one of them (``fault``) and one seam it exposes (``point``); the runner
+maps that pair onto the shipped context managers.
 
 Every run gets a fresh temp home with a real SQLite file (never ``:memory:``), so
 a killed run leaves rows an operator can reopen. The repository tree is measured
@@ -48,12 +49,13 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-from daythread import net, obs, runtime, webhook
+from daythread import net, obs, runtime, sync, webhook
 from daythread.db import connect, init_db
-from daythread.errors import EgressDenied
-from tests.chaos import clock, crash, delivery, network
+from daythread.errors import EgressDenied, ProviderError
+from tests.chaos import clock, crash, delivery, env, network
 
 ENV_FLAG = "DAYTHREAD_CHAOS"
 REQUIRED_FIELDS = ("name", "fault", "point", "invariant", "expect", "asserts")
@@ -250,6 +252,159 @@ def _body_runtime_clock(ctx, handle):
     runtime.approve(ctx.conn, ctx.home, run["id"])
 
 
+def _rows_for_run(conn, run_id):
+    rows = conn.execute(
+        "SELECT created_at FROM run_steps WHERE run_id = ? ORDER BY seq",
+        (run_id,),
+    ).fetchall()
+    return [row["created_at"] for row in rows]
+
+
+def _parse_created_at(stamp):
+    moment = datetime.fromisoformat(stamp)
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _body_clock_jump(ctx, handle):
+    run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
+    ctx.run_id = run["id"]
+    ctx.observe()
+    runtime.approve(ctx.conn, ctx.home, run["id"])
+    current = runtime.get_run(ctx.conn, ctx.run_id)
+    stamps = _rows_for_run(ctx.conn, ctx.run_id)
+    now = datetime.now(timezone.utc)
+    future = [stamp for stamp in stamps if _parse_created_at(stamp) > now]
+    ctx.state["future_rows"] = future
+    ctx.state["row_count"] = len(stamps)
+    ctx.state["run_state"] = current["state"]
+    ctx.state["run_error"] = current.get("error") or ""
+    if handle["seconds"] > 0:
+        if not future:
+            raise AssertionError("the forward clock jump did not land in a committed row")
+        # The jump is explicit: any row the jump dated in the future carries
+        # this marker on the outcome, rather than being accepted
+        # silently. A runtime may also refuse the run (e.g. its seconds budget
+        # reads the jumped clock); that is still a terminal, detectable state.
+        ctx.state["marker"] = handle["marker"]
+    elif current["state"] != "completed":
+        raise AssertionError(
+            "the backward clock jump did not complete: {}".format(current["state"])
+        )
+
+
+def _body_disk_full(ctx, handle):
+    run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
+    ctx.run_id = run["id"]
+    ctx.observe()
+    runtime.approve(ctx.conn, ctx.home, run["id"])
+    current = runtime.get_run(ctx.conn, ctx.run_id)
+    ctx.state["run_state"] = current["state"]
+    ctx.state["error"] = current.get("error") or ""
+    ctx.state["integrity"] = ctx.conn.execute("PRAGMA integrity_check").fetchone()[0]
+    ctx.state["partial_text"] = handle["partial_text"]
+    ctx.state["partial_path"] = str(handle["partial_path"]) if handle["partial_path"] else ""
+    if current["state"] != "failed":
+        raise AssertionError("the full-disk write did not fail the run: {}".format(current["state"]))
+    if "No space left" not in ctx.state["error"]:
+        raise AssertionError("the failure does not name the full disk: {!r}".format(ctx.state["error"]))
+
+
+def _body_partial_write(ctx, handle):
+    run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
+    ctx.run_id = run["id"]
+    ctx.observe()
+    runtime.approve(ctx.conn, ctx.home, run["id"])
+    failed = runtime.get_run(ctx.conn, ctx.run_id)
+    if failed["state"] != "failed":
+        raise AssertionError("the torn write did not fail the run: {}".format(failed["state"]))
+    ctx.state["partial_text"] = handle["partial_text"]
+    started = time.monotonic()
+    resumed = runtime.resume_run(ctx.conn, ctx.home, ctx.run_id)
+    ctx.recovery_ms = (time.monotonic() - started) * 1000.0
+    ctx.state["run_state"] = resumed["state"]
+    ctx.state["final_content"] = env.note_path(ctx.home, "one.md").read_text(encoding="utf-8")
+    if resumed["state"] != "completed":
+        raise AssertionError("recovery did not reach a terminal state: {}".format(resumed["state"]))
+
+
+def _body_network_retry(ctx, handle):
+    body = b'{"error":"service unavailable"}'
+    response = network.FakeResponse(
+        body=body, status=503, headers=[("Content-Length", str(len(body)))]
+    )
+    attempts = {"n": 0}
+    spec = __import__("daythread.tools", fromlist=["TOOLS"]).TOOLS[handle]
+    original = spec.handler
+
+    def counting(ctx_, args):
+        attempts["n"] += 1
+        return original(ctx_, args)
+
+    spec.handler = counting
+    try:
+        with network.no_real_network() as dials:
+            with network.vetted_addresses(network.PUBLIC_IP):
+                with network.connection_fault(
+                    ["ok", "refused"], response=response
+                ) as made:
+                    run = runtime.propose_plan(
+                        ctx.conn,
+                        ctx.home,
+                        [
+                            {
+                                "id": "s1",
+                                "tool": handle,
+                                "args": {},
+                                "max_attempts": 2,
+                            }
+                        ],
+                        force_approval=True,
+                    )
+                    ctx.run_id = run["id"]
+                    ctx.observe()
+                    runtime.approve(ctx.conn, ctx.home, run["id"])
+                    finished = runtime.get_run(ctx.conn, ctx.run_id)
+                    ctx.state["dials"] = list(dials.calls)
+                    ctx.state["attempts"] = attempts["n"]
+                    ctx.state["connects"] = len(made)
+                    ctx.state["run_state"] = finished["state"]
+                    ctx.state["error"] = finished.get("error") or ""
+    finally:
+        spec.handler = original
+    if finished["state"] != "failed":
+        raise AssertionError("the dropped retry did not fail the run: {}".format(finished["state"]))
+
+
+def _body_lease_expired(ctx, handle):
+    run = runtime.propose_plan(ctx.conn, ctx.home, NOTE_STEPS, force_approval=True)
+    ctx.run_id = run["id"]
+    ctx.observe()
+    env.latest_approval(ctx.conn, ctx.run_id)
+    env.mark_lease_expired(ctx.conn, ctx.run_id, seconds=60)
+    started = time.monotonic()
+    recovered = runtime.recover_stale_runs(ctx.conn, ctx.run_id)
+    resumed = runtime.resume_run(ctx.conn, ctx.home, ctx.run_id)
+    ctx.recovery_ms = (time.monotonic() - started) * 1000.0
+    ctx.state["recovered"] = recovered
+    ctx.state["run_state"] = resumed["state"]
+    if not recovered:
+        raise AssertionError("the expired lease did not recover any run")
+    if resumed["state"] != "completed":
+        raise AssertionError("the recovered run did not complete: {}".format(resumed["state"]))
+
+
+def _body_relay_5xx(ctx, handle):
+    dials, made = handle
+    try:
+        sync.list_remote(env.RELAY_URL, "relay-token", ctx.conn)
+    except ProviderError as exc:
+        ctx.state["relay_error"] = str(exc)
+    else:
+        raise AssertionError("a relay 5xx did not fail the request")
+    ctx.state["dials"] = list(dials.calls)
+    ctx.state["relay_calls"] = len(made)
+
+
 class Point:
     """One ``(fault, point)`` pair: the injector to open and the body to run."""
 
@@ -296,6 +451,23 @@ POINTS = {
     "frozen_runtime_clock": Point(
         "clock", lambda: clock.frozen_runtime_clock(), _body_runtime_clock
     ),
+    "clock_jump_forward": Point(
+        "clock", lambda: env.clock_jump(3600), _body_clock_jump
+    ),
+    "clock_jump_backward": Point(
+        "clock", lambda: env.clock_jump(-3600), _body_clock_jump
+    ),
+    "disk_full_write": Point(
+        "disk", lambda: env.write_fault("disk_full"), _body_disk_full
+    ),
+    "partial_write": Point(
+        "partial", lambda: env.write_fault("partial"), _body_partial_write
+    ),
+    "network_drop_retry": Point(
+        "network", env.retry_network_tool, _body_network_retry
+    ),
+    "lease_expired": Point("lease", contextlib.nullcontext, _body_lease_expired),
+    "relay_5xx": Point("relay", lambda: env.relay_5xx(503), _body_relay_5xx),
 }
 FAULTS = sorted({point.fault for point in POINTS.values()})
 
@@ -460,6 +632,7 @@ class Context:
         self.final = []
         self.effects = []
         self.state = {}
+        self.recovery_ms = None
 
     def observe(self, by="body"):
         """Snapshot the committed ledger; the first call wins.
@@ -615,11 +788,103 @@ def _check_home_isolated(ctx):
     return None
 
 
+def _check_clock_jump_sane(ctx):
+    future = ctx.state.get("future_rows")
+    if future is None:
+        return "the clock jump did not inspect the committed rows"
+    if ctx.state.get("run_state") not in ("completed", "failed"):
+        return "the run did not reach a terminal state under the clock jump"
+    if not ctx.state.get("row_count"):
+        return "no ledger rows were committed under the clock jump"
+    marker = ctx.state.get("marker")
+    if future and not marker:
+        return (
+            "the recovery produced row(s) dated in the future without an "
+            "explicit marker: {}".format(future[:3])
+        )
+    if marker and not future:
+        return "the outcome carries a clock-jump marker but no row is future-dated"
+    return None
+
+
+def _check_disk_full_named(ctx):
+    error = ctx.state.get("error") or ""
+    if ctx.state.get("run_state") != "failed":
+        return "the full-disk scenario did not fail the run"
+    if "No space left" not in error and "full disk" not in error.lower():
+        return "the failure was not reported as full-disk: {!r}".format(error)
+    if "corrupt" in error.lower():
+        return "the full-disk failure was reported as corruption: {!r}".format(error)
+    if ctx.state.get("integrity") != "ok":
+        return "the store failed integrity_check after the full-disk write: {!r}".format(
+            ctx.state.get("integrity")
+        )
+    return None
+
+
+def _check_partial_write_recovered(ctx):
+    if ctx.state.get("partial_text") == ctx.state.get("final_content"):
+        return "the torn prefix was never completed on recovery"
+    if ctx.state.get("final_content") != "one":
+        return "recovery left the note content as {!r}, not 'one'".format(
+            ctx.state.get("final_content")
+        )
+    if ctx.state.get("run_state") != "completed":
+        return "recovery did not reach a terminal state after the torn write"
+    return None
+
+
+def _check_retry_budget_respected(ctx):
+    attempts = ctx.state.get("attempts")
+    if attempts is None:
+        return "the retry scenario did not count attempts"
+    if attempts != 2:
+        return "the retry budget was not honoured: {} attempt(s), expected 2".format(attempts)
+    if ctx.state.get("connects") != 2:
+        return "the socket layer saw {} attempt(s), expected 2".format(
+            ctx.state.get("connects")
+        )
+    if ctx.state.get("run_state") != "failed":
+        return "a run that exhausted its retry budget did not end failed"
+    return None
+
+
+def _check_recovery_terminal(ctx):
+    if not ctx.run_id:
+        return "the recovery scenario recorded no run"
+    if not ctx.state.get("recovered"):
+        return "the expired lease recovered no run"
+    if ctx.state.get("run_state") != "completed":
+        return "recovery did not reach a terminal state: {!r}".format(
+            ctx.state.get("run_state")
+        )
+    if ctx.recovery_ms is None or ctx.recovery_ms < 0:
+        return "recovery_ms was not measured"
+    return None
+
+
+def _check_relay_failure_named(ctx):
+    error = ctx.state.get("relay_error") or ""
+    if "relay HTTP 503" not in error:
+        return "the relay 5xx was not named: {!r}".format(error)
+    if ctx.state.get("relay_calls") != 1:
+        return "the relay 5xx was retried silently: {} call(s)".format(
+            ctx.state.get("relay_calls")
+        )
+    return None
+
+
 INVARIANTS = {
     "ledger_preserved": _check_ledger_preserved,
     "no_duplicate_effect": _check_no_duplicate_effect,
     "no_real_network": _check_no_real_network,
     "home_isolated": _check_home_isolated,
+    "clock_jump_sane": _check_clock_jump_sane,
+    "disk_full_named": _check_disk_full_named,
+    "partial_write_recovered": _check_partial_write_recovered,
+    "retry_budget_respected": _check_retry_budget_respected,
+    "recovery_terminal": _check_recovery_terminal,
+    "relay_failure_named": _check_relay_failure_named,
 }
 ALWAYS_CHECKED = ("home_isolated",)
 
@@ -703,6 +968,8 @@ class Outcome:
         self.final_rows = 0
         self.effect_count = 0
         self.ledger_rows = 0
+        self.recovery_ms = round(duration * 1000.0, 3)
+        self.marker = None
 
     def record(self):
         return {
@@ -727,6 +994,7 @@ class Outcome:
             "db": str(self.db_path),
             "db_is_file": self.db_is_file,
             "duration_s": round(self.duration, 3),
+            "recovery_ms": round(self.recovery_ms, 3),
         }
 
 
@@ -868,6 +1136,9 @@ def run_scenario(
         db_is_file,
         time.monotonic() - started,
     )
+    if ctx.recovery_ms is not None:
+        outcome.recovery_ms = ctx.recovery_ms
+    outcome.marker = ctx.state.get("marker")
     if result == "fail" and reason == "invariant_violated":
         outcome.invariant = violations[0][0]
     outcome.invariants_checked = list(checked)

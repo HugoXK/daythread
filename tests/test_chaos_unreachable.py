@@ -34,6 +34,7 @@ CHAOS_MODULES = (
     "tests.chaos.delivery",
     "tests.chaos.network",
     "tests.chaos.clock",
+    "tests.chaos.env",
     "tests.chaos.harness",
 )
 

@@ -11,7 +11,7 @@ A scenario is an object with these keys (no others):
 | key | meaning |
 | --- | --- |
 | `name` | record name; must be non-empty |
-| `fault` | one shipped injector: `crash`, `delivery`, `network`, `clock` |
+| `fault` | one shipped injector: `crash`, `delivery`, `network`, `clock`, `disk`, `lease`, `relay`, `partial` |
 | `point` | one seam that injector exposes (the runner lists them on a bad value) |
 | `invariant` | one invariant name or a list; checked on every attempt that executes; `home_isolated` always runs too |
 | `expect` | `pass` (the run completes) or `fail` (the fault kills the run) |
@@ -19,7 +19,15 @@ A scenario is an object with these keys (no others):
 | `quarantine` | optional bool; accepted but not enforced in this slice |
 
 Available invariants: `ledger_preserved`, `no_duplicate_effect`,
-`no_real_network`, `home_isolated`.
+`no_real_network`, `home_isolated`, `clock_jump_sane`, `disk_full_named`,
+`partial_write_recovered`, `retry_budget_respected`, `recovery_terminal`,
+`relay_failure_named`.
+
+Slice C faults come from `tests/chaos/env.py`: a clock jump during a write
+(forward/backward), a full disk or torn write, a dropped network retry, an
+expired run lease, and a 5xx relay. A forward clock jump that dates a committed
+row in the future must carry an explicit `marker` on the outcome
+(`clock-jump_sane` refuses an unmarked future row).
 
 A declared invariant is checked on completed, crashed and timed-out attempts,
 against the store the attempt left behind. `home_isolated` is always added, so

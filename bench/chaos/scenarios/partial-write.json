@@ -1,0 +1,14 @@
+{
+  "asserts": [
+    "rows:run_steps",
+    "rows:approvals"
+  ],
+  "expect": "pass",
+  "fault": "partial",
+  "invariant": [
+    "partial_write_recovered",
+    "ledger_preserved"
+  ],
+  "name": "partial-write",
+  "point": "partial_write"
+}

@@ -1,0 +1,14 @@
+{
+  "asserts": [
+    "rows:run_steps",
+    "rows:approvals"
+  ],
+  "expect": "pass",
+  "fault": "lease",
+  "invariant": [
+    "recovery_terminal",
+    "ledger_preserved"
+  ],
+  "name": "lease-expired",
+  "point": "lease_expired"
+}

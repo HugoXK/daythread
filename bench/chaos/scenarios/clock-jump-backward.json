@@ -1,0 +1,14 @@
+{
+  "asserts": [
+    "rows:run_steps",
+    "rows:approvals"
+  ],
+  "expect": "pass",
+  "fault": "clock",
+  "invariant": [
+    "clock_jump_sane",
+    "ledger_preserved"
+  ],
+  "name": "clock-jump-backward",
+  "point": "clock_jump_backward"
+}

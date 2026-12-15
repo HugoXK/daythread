@@ -1,0 +1,14 @@
+{
+  "asserts": [
+    "rows:run_steps",
+    "counter:net.dials"
+  ],
+  "expect": "pass",
+  "fault": "relay",
+  "invariant": [
+    "relay_failure_named",
+    "no_real_network"
+  ],
+  "name": "relay-5xx",
+  "point": "relay_5xx"
+}
