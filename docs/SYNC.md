@@ -287,16 +287,21 @@ encrypted vault under `device:<device_id>:private`. The seed is the storage of
 record: only `master.key` unlocks it, the row keeps the public half alone, and
 `dt device list|show` never print it.
 
-The identity is device-local and not part of the synced tables. Two devices
-paired in the later slice will hold each other's rows, but nothing in this head
-exchanges them.
+The identity is device-local and not part of the synced tables. Device pairing
+(`dt device pair request|approve|accept`, migration v46) writes each side's
+`devices` row with the copied, self-signed request code and approving token;
+it uses no relay or network. Both sides store only a SHA-256 hash of the code,
+the code is single-use and expires after 300 seconds by default, and the
+approving device must be `trusted` while the new device must be `pending`. The
+seed-to-row binding is checked on both `approve` and `accept` before any trust
+is written.
 
-**No signature is enforced yet.** `dt sync push|pull` still authenticate with
-the relay bearer token and a bundle carries no signature, so `revoked` is a
-record — it keeps the public key and fingerprint so the signing slice can name
-the device it refuses, and `docs/CLI.md` says plainly that it blocks nothing
-today. Bundle signatures, revocation propagation, rotation, pairing and the
-recovery code stay in `#79`'s remaining slices.
+**Bundle signatures are still not enforced.** `dt sync push|pull` authenticate
+with the relay bearer token and a bundle carries no signature, so `revoked` is a
+local record — it keeps the public key and fingerprint so the signing slice can
+name the device it refuses, and `docs/CLI.md` says plainly that it blocks
+nothing today. Bundle signatures, revocation propagation, rotation, and the
+recovery code/keychain stay in `#79`'s remaining slices.
 
 Losing the seed means creating a new identity: `dt device forget` deletes the
 vault entry first and the row second, and there is no export or reprint. The

@@ -2694,6 +2694,31 @@ def _migrate_v45(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v46(conn: sqlite3.Connection) -> None:
+    # #79 slice B: one row per pairing request/token exchange.  ``id`` is the
+    # 32-byte nonce, ``initiator_key`` is the new device's public key, and
+    # ``code_hash`` is SHA-256 of the printed request code.  The code itself
+    # is never stored.  Status moves pending -> approved on the approver and
+    # pending -> accepted on the new device; a failed or interrupted run
+    # rolls back before changing this row.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS device_pairings (
+            id            TEXT PRIMARY KEY,
+            code_hash     TEXT NOT NULL UNIQUE,
+            initiator_key TEXT NOT NULL,
+            expires_at    TEXT NOT NULL,
+            status        TEXT NOT NULL
+                          CHECK (status IN ('pending', 'approved', 'accepted')),
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_device_pairings_status_expires
+            ON device_pairings(status, expires_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2829,6 +2854,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         45,
         "extracted fact candidate review queue",
         _migrate_v45,
+        destructive=True,
+    ),
+    # v46 adds the pairing table and backfills nothing; the version bump
+    # still blocks a v45 binary, so a revert is only safe on a restored copy.
+    Migration(
+        46,
+        "device pairing requests and trust exchange",
+        _migrate_v46,
         destructive=True,
     ),
 )

@@ -685,6 +685,42 @@ def build_parser() -> argparse.ArgumentParser:
         "forget", help="destroy the private key, then the row"
     )
     device_forget.add_argument("device_id")
+    device_pair = device_sub.add_parser(
+        "pair", help="pair two device homes with a copied code and token"
+    )
+    device_pair_sub = device_pair.add_subparsers(dest="pair_cmd", required=True)
+    device_pair_request = device_pair_sub.add_parser(
+        "request", help="create a short-lived pairing code on the new device"
+    )
+    device_pair_request.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    device_pair_approve = device_pair_sub.add_parser(
+        "approve", help="approve a code on a trusted device and print its token"
+    )
+    device_pair_approve.add_argument("code")
+    device_pair_approve.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    device_pair_accept = device_pair_sub.add_parser(
+        "accept", help="accept the approving device's token on the new device"
+    )
+    device_pair_accept.add_argument("token")
+    device_pair_accept.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
 
     brief_p = sub.add_parser("brief", help="print the morning or evening brief")
     brief_p.add_argument("--evening", action="store_true")
@@ -2572,6 +2608,35 @@ def _device(args: argparse.Namespace, conn, home: Path) -> None:
             device.get("paired_at") or "-",
             device.get("last_seen") or "-",
             device.get("revoked_at") or "-",
+        ))
+        return
+    if args.device_cmd == "pair":
+        if args.pair_cmd == "request":
+            result = identity.request_pairing(conn, home)
+            if args.as_json:
+                _print_json(result)
+                return
+            print("pairing code: {}".format(result["code"]))
+            print("expires_at: {}  request_id: {}".format(
+                result["expires_at"], result["request_id"]
+            ))
+            return
+        if args.pair_cmd == "approve":
+            result = identity.approve_pairing(conn, home, args.code)
+            if args.as_json:
+                _print_json(result)
+                return
+            print("pairing token: {}".format(result["token"]))
+            print("device {} trusted  expires_at: {}".format(
+                result["device"]["device_id"], result["expires_at"]
+            ))
+            return
+        result = identity.accept_pairing(conn, home, args.token)
+        if args.as_json:
+            _print_json(result)
+            return
+        print("device {} trusted  request_id: {}".format(
+            result["device"]["device_id"], result["request_id"]
         ))
         return
     if args.device_cmd == "trust":

@@ -12,7 +12,11 @@ from .db import utc_now
 from .errors import DaythreadError
 
 try:  # optional dependency: pip install daythread[crypto]
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
     from cryptography.hazmat.primitives.serialization import (
@@ -24,7 +28,9 @@ try:  # optional dependency: pip install daythread[crypto]
 
     HAVE_CRYPTO = True
 except Exception:  # noqa: BLE001 - keep the stdlib-only baseline importable
+    InvalidSignature = None
     Ed25519PrivateKey = None
+    Ed25519PublicKey = None
     AESGCM = None
     Scrypt = None
     Encoding = None
@@ -79,6 +85,42 @@ def public_key_from_seed(seed: bytes) -> bytes:
     return Ed25519PrivateKey.from_private_bytes(bytes(seed)).public_key().public_bytes(
         encoding=Encoding.Raw, format=PublicFormat.Raw
     )
+
+
+def sign(seed: bytes, message: bytes) -> bytes:
+    """Sign ``message`` with a raw 32-byte Ed25519 seed.
+
+    Pairing uses this for the new device's self-signed request and for the
+    approving device's token.  The seed is read from the vault by the caller
+    and is never returned or logged here.
+    """
+    ensure_crypto()
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise DaythreadError("an Ed25519 seed is exactly 32 bytes")
+    if not isinstance(message, (bytes, bytearray)):
+        raise DaythreadError("a signed message must be bytes")
+    return Ed25519PrivateKey.from_private_bytes(bytes(seed)).sign(bytes(message))
+
+
+def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """Verify an Ed25519 signature, refusing malformed input as ``False``.
+
+    A bad key, message or signature is a failed check, not a crash: callers
+    turn it into a typed pairing refusal before writing trust.  ``crypto``
+    availability is still fail-closed and raises ``crypto_unavailable``.
+    """
+    ensure_crypto()
+    if not all(isinstance(value, (bytes, bytearray)) for value in (public_key, message, signature)):
+        return False
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes(public_key)).verify(
+            bytes(signature), bytes(message)
+        )
+    except (InvalidSignature, ValueError):
+        return False
+    return True
 
 
 def random_bytes(length: int) -> bytes:
