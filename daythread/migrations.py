@@ -2664,6 +2664,36 @@ def _migrate_v44(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v45(conn: sqlite3.Connection) -> None:
+    # #72: the review queue for extracted fact candidates.  A row starts
+    # ``pending``; accepting it writes the fact and the evidence link, so this
+    # table is the durable record of proposals that have not become facts yet.
+    # ``fact_id`` is filled on accept only and ``evidence_span`` holds the
+    # resolved ``{start, end, quote}`` span.  No row is backfilled: no candidate
+    # existed before this build.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS extraction_candidates (
+            id              TEXT PRIMARY KEY,
+            source_event_id TEXT,
+            payload_json    TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'accepted', 'rejected')),
+            confidence      REAL NOT NULL,
+            evidence_span   TEXT NOT NULL,
+            model           TEXT,
+            created_at      TEXT NOT NULL,
+            reviewed_at     TEXT,
+            reviewed_by     TEXT,
+            fact_id         TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_extraction_candidates_status
+            ON extraction_candidates(status, created_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2790,6 +2820,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
         44,
         "device identity key material and trust store",
         _migrate_v44,
+        destructive=True,
+    ),
+    # v45 adds the extraction review queue and backfills nothing, but the
+    # version bump still blocks a v44 binary, so a revert is only safe on a
+    # restored copy (#72).
+    Migration(
+        45,
+        "extracted fact candidate review queue",
+        _migrate_v45,
         destructive=True,
     ),
 )

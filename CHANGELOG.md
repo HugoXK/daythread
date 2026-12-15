@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Extracted facts now pass through a review queue before they are facts (#72,
+  slice 1). Migration v45 adds `extraction_candidates`; `daythread.extraction`
+  validates a candidate's subject, predicate (allowlist: `role`, `preference`,
+  `deadline`, `note`), value and confidence, and requires its `evidence_span`
+  to occur exactly in the source text, then keeps it `pending`. Accepting is one
+  transaction that writes the fact, links the quoted text as M05 document
+  evidence and records `extraction.accepted`; rejecting records only
+  `extraction.rejected`. `dt fact candidates`, `dt fact accept <id>` and
+  `dt fact reject <id> [--reason ...]` expose the queue. The model producer,
+  egress gating with regex fallback, auto-accept policy and the extraction
+  bench are the following slices; the deterministic `dt fact extract` path is
+  unchanged. Risk T2 (new schema plus a fact-write path).
 - Fact search now reads the local embedding index (#68, V3). When
   `dt memory reindex` has filled `fact_embeddings`, `memory.hybrid_search`
   adds a `semantic` candidate list: the query terms are embedded with the same
