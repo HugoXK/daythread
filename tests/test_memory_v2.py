@@ -170,6 +170,45 @@ class ExtractionTest(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     extraction.validate_candidate(dict(item, evidence_span=span), text)
 
+    def test_whitespace_only_quote_span_is_rejected(self):
+        text, item = self.candidate(evidence_span=" ")
+        with self.assertRaises(ValidationError):
+            extraction.validate_candidate(item, text)
+        with self.assertRaises(ValidationError):
+            extraction.validate_candidate(
+                dict(item, evidence_span={"start": 4, "end": 5}), text
+            )
+        with self.assertRaises(ValidationError):
+            extraction.enqueue(self.conn, text, item, model="local:test")
+        self.assertEqual(extraction.list_candidates(self.conn), [])
+        self.assertEqual(memory.list_facts(self.conn), [])
+
+    def test_tampered_whitespace_span_cannot_be_accepted(self):
+        row = self.queued()
+        bad = {"start": 0, "end": 1, "quote": " "}
+        payload = dict(row["payload"], evidence_span=bad)
+        self.conn.execute(
+            "UPDATE extraction_candidates SET payload_json = ?, evidence_span = ? WHERE id = ?",
+            (json.dumps(payload), json.dumps(bad), row["id"]),
+        )
+        self.conn.commit()
+        with self.assertRaises(ValidationError):
+            extraction.accept(self.conn, row["id"], reviewed_by="dev-1")
+        self.assertEqual(
+            extraction.get_candidate(self.conn, row["id"])["status"], "pending"
+        )
+        self.assertEqual(memory.list_facts(self.conn), [])
+
+    def test_deadline_must_be_a_real_calendar_date(self):
+        text, item = self.candidate(predicate="deadline", value="2026-12-31")
+        self.assertEqual(
+            extraction.validate_candidate(item, text)["value"], "2026-12-31"
+        )
+        for value in ("2026-13-99", "2026-02-30", "2026-00-10", "2026-12-32"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    extraction.validate_candidate(dict(item, value=value), text)
+
     def test_candidate_shape_is_validated(self):
         text, item = self.candidate()
         missing = dict(item)
@@ -267,6 +306,23 @@ class ExtractionTest(unittest.TestCase):
         self.assertEqual(
             self.conn.execute(
                 "SELECT COUNT(*) FROM audit WHERE action = 'extraction.accepted'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_failed_reject_leaves_the_candidate_pending(self):
+        row = self.queued()
+        with mock.patch.object(
+            extraction, "audit", side_effect=RuntimeError("disk full")
+        ):
+            with self.assertRaises(RuntimeError):
+                extraction.reject(self.conn, row["id"], reviewed_by="dev-1")
+        self.assertEqual(
+            extraction.get_candidate(self.conn, row["id"])["status"], "pending"
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'extraction.rejected'"
             ).fetchone()[0],
             0,
         )

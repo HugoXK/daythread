@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
@@ -70,8 +71,15 @@ def _validate_confidence(value: Any) -> float:
 def _validate_value(predicate: str, value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError("value must be a non-empty string")
-    if predicate == "deadline" and not _DEADLINE.match(value):
-        raise ValidationError("a deadline value must be an ISO date (YYYY-MM-DD)")
+    if predicate == "deadline":
+        if not _DEADLINE.match(value):
+            raise ValidationError("a deadline value must be an ISO date (YYYY-MM-DD)")
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            raise ValidationError(
+                "a deadline value must be a real calendar date (YYYY-MM-DD)"
+            )
     return value
 
 
@@ -123,6 +131,8 @@ def _validate_span(span: Any, text: str) -> Dict[str, Any]:
     if isinstance(span, str):
         if not span:
             raise ValidationError("evidence_span must not be empty")
+        if not span.strip():
+            raise ValidationError("evidence_span must cover some non-whitespace text")
         start = text.find(span)
         if start < 0:
             raise ValidationError("evidence_span does not occur in the source text")
@@ -157,6 +167,8 @@ def _validate_stored_span(span: Any) -> Dict[str, Any]:
         raise ValidationError("stored evidence_span offsets must be integers")
     if start < 0 or end <= start or not isinstance(quote, str) or len(quote) != end - start:
         raise ValidationError("stored evidence_span is not a consistent span")
+    if not quote.strip():
+        raise ValidationError("stored evidence_span must cover some non-whitespace text")
     return {"start": start, "end": end, "quote": quote}
 
 
@@ -396,28 +408,35 @@ def reject(
                 candidate_id, row["status"]
             )
         )
-    cursor = conn.execute(
-        """
-        UPDATE extraction_candidates
-           SET status = 'rejected', reviewed_at = ?, reviewed_by = ?
-         WHERE id = ? AND status = 'pending'
-        """,
-        (utc_now(), reviewer, candidate_id),
-    )
-    if cursor.rowcount != 1:
-        raise ValidationError("candidate {} is no longer pending".format(candidate_id))
-    audit(
-        conn,
-        "extraction.rejected",
-        actor=reviewer,
-        target=candidate_id,
-        detail={
-            "predicate": (row["payload"] or {}).get("predicate"),
-            "model": row["model"],
-            "reason": reason,
-        },
-        commit=False,
-    )
+    try:
+        cursor = conn.execute(
+            """
+            UPDATE extraction_candidates
+               SET status = 'rejected', reviewed_at = ?, reviewed_by = ?
+             WHERE id = ? AND status = 'pending'
+            """,
+            (utc_now(), reviewer, candidate_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValidationError(
+                "candidate {} is no longer pending".format(candidate_id)
+            )
+        audit(
+            conn,
+            "extraction.rejected",
+            actor=reviewer,
+            target=candidate_id,
+            detail={
+                "predicate": (row["payload"] or {}).get("predicate"),
+                "model": row["model"],
+                "reason": reason,
+            },
+            commit=False,
+        )
+    except Exception:
+        if commit:
+            conn.rollback()
+        raise
     if commit:
         conn.commit()
     return get_candidate(conn, candidate_id)
