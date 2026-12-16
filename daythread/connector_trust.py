@@ -15,12 +15,15 @@ The manifest contributes its canonical digest (so key order and whitespace do
 not change the signature); the per-file lines cover every other regular file
 sorted by POSIX relative path. ``connector.json`` and the signature file itself
 (``connector.sig`` by default, or the ``--sig`` target when it is inside the
-bundle) are not hashed as files. Symlinks, non-regular files and unsafe paths
-are refused with ``ValidationError``.
+bundle) are not hashed as files. Symlinks, non-regular files, unreadable
+directories, control characters in relative paths and unsafe paths are refused
+with ``ValidationError``; every file is opened with ``O_NOFOLLOW`` and checked
+through ``fstat`` so a checked entry is the entry that is hashed.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -93,28 +96,50 @@ def _parse_fingerprint_hex(text: str) -> str:
 def load_seed_file(path: Path) -> bytes:
     """Read a 32-byte Ed25519 seed from a hex file that is no wider than 0600."""
     target = Path(path).expanduser()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        info = os.lstat(str(target))
+        fd = os.open(str(target), flags)
     except FileNotFoundError:
         raise NotFoundError("seed file not found: {}".format(target)) from None
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValidationError("refusing a symlink as a seed file: {}".format(target)) from None
         raise ValidationError(
-            "seed file cannot be inspected: {} ({})".format(target, exc.strerror or exc)
+            "seed file cannot be opened: {} ({})".format(target, exc.strerror or exc)
         ) from None
-    if stat.S_ISLNK(info.st_mode):
-        raise ValidationError("refusing a symlink as a seed file: {}".format(target))
-    if not stat.S_ISREG(info.st_mode):
-        raise ValidationError("seed file is not a regular file: {}".format(target))
-    mode = stat.S_IMODE(info.st_mode)
-    if mode & ~0o600:
-        raise PolicyDeniedError(
-            "seed file {} has mode {:04o}; it must not be wider than 0600".format(target, mode)
-        )
-    if info.st_size > MAX_SEED_BYTES:
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValidationError("seed file is not a regular file: {}".format(target))
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & ~0o600:
+            raise PolicyDeniedError(
+                "seed file {} has mode {:04o}; it must not be wider than 0600".format(target, mode)
+            )
+        if info.st_size > MAX_SEED_BYTES:
+            raise ValidationError("seed file is larger than {} bytes".format(MAX_SEED_BYTES))
+        try:
+            handle = os.fdopen(fd, "rb")
+        except OSError as exc:
+            raise ValidationError(
+                "seed file cannot be read: {} ({})".format(target, exc.strerror or exc)
+            ) from None
+        fd = -1
+        try:
+            with handle:
+                data = handle.read(MAX_SEED_BYTES + 1)
+        except OSError as exc:
+            raise ValidationError(
+                "seed file cannot be read: {} ({})".format(target, exc.strerror or exc)
+            ) from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_SEED_BYTES:
         raise ValidationError("seed file is larger than {} bytes".format(MAX_SEED_BYTES))
     try:
-        raw = target.read_text(encoding="ascii").strip()
-    except (OSError, UnicodeDecodeError):
+        raw = data.decode("ascii").strip()
+    except UnicodeDecodeError:
         raise ValidationError("seed file must contain ASCII hex text") from None
     if len(raw) != 64 or any(char not in "0123456789abcdefABCDEF" for char in raw):
         raise ValidationError(
@@ -135,9 +160,24 @@ def _inside_relative(bundle: Path, path: Optional[Path]) -> Optional[str]:
     return rel.as_posix()
 
 
-def _collect_files(bundle: Path, sig_rel: Optional[str]) -> List[Tuple[str, Path]]:
-    files: List[Tuple[str, Path]] = []
-    for root, dirs, names in os.walk(str(bundle), topdown=True, followlinks=False):
+def _has_control_char(text: str) -> bool:
+    return any(ord(char) < 0x20 or ord(char) == 0x7F for char in text)
+
+
+def _collect_files(bundle: Path, sig_rel: Optional[str]) -> List[Tuple[str, Path, os.stat_result]]:
+    files: List[Tuple[str, Path, os.stat_result]] = []
+
+    def on_walk_error(exc: OSError) -> None:
+        target = getattr(exc, "filename", None) or str(bundle)
+        raise ValidationError(
+            "connector bundle directory cannot be read: {} ({})".format(
+                target, exc.strerror or exc
+            )
+        )
+
+    for root, dirs, names in os.walk(
+        str(bundle), topdown=True, onerror=on_walk_error, followlinks=False
+    ):
         root_path = Path(root)
         for dirname in list(dirs):
             candidate = root_path / dirname
@@ -148,6 +188,10 @@ def _collect_files(bundle: Path, sig_rel: Optional[str]) -> List[Tuple[str, Path
         for name in sorted(names):
             candidate = root_path / name
             rel = candidate.relative_to(bundle).as_posix()
+            if _has_control_char(rel):
+                raise ValidationError(
+                    "refusing a control character in connector bundle path: {!r}".format(rel)
+                )
             parts = PurePosixPath(rel).parts
             if os.path.isabs(rel) or ".." in parts:
                 raise ValidationError(
@@ -173,25 +217,65 @@ def _collect_files(bundle: Path, sig_rel: Optional[str]) -> List[Tuple[str, Path
                 continue
             if rel == SIGNATURE_FILE or (sig_rel is not None and rel == sig_rel):
                 continue
-            files.append((rel, candidate))
+            files.append((rel, candidate, info))
     files.sort(key=lambda item: item[0])
     return files
 
 
-def _hash_file(path: Path, display: str) -> Tuple[str, int]:
+def _hash_file(
+    path: Path, display: str, expected: Optional[os.stat_result] = None
+) -> Tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with open(path, "rb") as handle:
-            for block in iter(lambda: handle.read(65536), b""):
-                digest.update(block)
-                size += len(block)
+        fd = os.open(str(path), flags)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValidationError(
+                "refusing a symlink in connector bundle: {}".format(path)
+            ) from None
         raise ValidationError(
-            "connector bundle file cannot be read: {} ({})".format(
+            "connector bundle file cannot be opened: {} ({})".format(
                 display, exc.strerror or exc
             )
         ) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValidationError(
+                "refusing a non-regular file in connector bundle: {}".format(path)
+            )
+        if expected is not None and (info.st_dev, info.st_ino) != (
+            expected.st_dev,
+            expected.st_ino,
+        ):
+            raise ValidationError(
+                "connector bundle entry changed while it was opened: {}".format(display)
+            )
+        try:
+            handle = os.fdopen(fd, "rb")
+        except OSError as exc:
+            raise ValidationError(
+                "connector bundle file cannot be read: {} ({})".format(
+                    display, exc.strerror or exc
+                )
+            ) from None
+        fd = -1
+        try:
+            with handle:
+                for block in iter(lambda: handle.read(65536), b""):
+                    digest.update(block)
+                    size += len(block)
+        except OSError as exc:
+            raise ValidationError(
+                "connector bundle file cannot be read: {} ({})".format(
+                    display, exc.strerror or exc
+                )
+            ) from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return digest.hexdigest(), size
 
 
@@ -220,6 +304,10 @@ def bundle_payload(
     effective_sig = Path(sig_path).expanduser() if sig_path is not None else bundle / SIGNATURE_FILE
     sig_rel = _inside_relative(bundle, effective_sig)
     if sig_rel is not None:
+        if _has_control_char(sig_rel):
+            raise ValidationError(
+                "refusing a control character in signature path: {!r}".format(sig_rel)
+            )
         parts = PurePosixPath(sig_rel).parts
         if os.path.isabs(sig_rel) or ".." in parts:
             raise ValidationError("refusing an unsafe signature path: {}".format(sig_path))
@@ -227,8 +315,8 @@ def bundle_payload(
     files = _collect_files(bundle, sig_rel)
     file_lines: List[str] = []
     entries: List[Dict[str, Any]] = []
-    for rel, path in files:
-        file_hash, size = _hash_file(path, rel)
+    for rel, path, info in files:
+        file_hash, size = _hash_file(path, rel, info)
         file_lines.append("{}  {}\n".format(file_hash, rel))
         entries.append({"path": rel, "sha256": file_hash, "size": size})
 
@@ -313,27 +401,49 @@ def sign_bundle(bundle_dir: Path, key_path: Path, out_path: Optional[Path] = Non
 def read_signature(path: Path) -> Optional[Dict[str, Any]]:
     """Read one signature artifact; ``None`` when the file does not exist."""
     target = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        info = os.lstat(str(target))
+        fd = os.open(str(target), flags)
     except FileNotFoundError:
         return None
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValidationError(
+                "refusing a symlink as a signature file: {}".format(target)
+            ) from None
         raise ValidationError(
-            "signature file cannot be inspected: {} ({})".format(
+            "signature file cannot be opened: {} ({})".format(
                 target, exc.strerror or exc
             )
         ) from None
-    if stat.S_ISLNK(info.st_mode):
-        raise ValidationError("refusing a symlink as a signature file: {}".format(target))
-    if not stat.S_ISREG(info.st_mode):
-        raise ValidationError("signature file is not a regular file: {}".format(target))
-    if info.st_size > MAX_SIGNATURE_BYTES:
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValidationError("signature file is not a regular file: {}".format(target))
+        if info.st_size > MAX_SIGNATURE_BYTES:
+            raise InvalidBundleSignature(
+                "signature file is larger than {} bytes".format(MAX_SIGNATURE_BYTES)
+            )
+        try:
+            handle = os.fdopen(fd, "rb")
+        except OSError:
+            raise InvalidBundleSignature("signature file is unreadable or not UTF-8") from None
+        fd = -1
+        try:
+            with handle:
+                data = handle.read(MAX_SIGNATURE_BYTES + 1)
+        except OSError:
+            raise InvalidBundleSignature("signature file is unreadable or not UTF-8") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_SIGNATURE_BYTES:
         raise InvalidBundleSignature(
             "signature file is larger than {} bytes".format(MAX_SIGNATURE_BYTES)
         )
     try:
-        raw = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        raw = data.decode("utf-8")
+    except UnicodeDecodeError:
         raise InvalidBundleSignature("signature file is unreadable or not UTF-8") from None
     try:
         document = json.loads(raw)

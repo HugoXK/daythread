@@ -1788,7 +1788,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         and args.trust_cmd == "list"
     ):
         # #84: listing publishers is read-only and creates no home.
-        return _connector_trust_list(args)
+        try:
+            return _connector_trust_list(args)
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
     if (
         args.cmd == "connector"
         and args.connector_cmd == "verify"
@@ -4006,15 +4011,27 @@ def _connector_db_path(args: argparse.Namespace) -> Path:
 
 
 def _read_only_conn(db_path: Path):
-    """Open an existing database read-only, or return None when it is not there."""
+    """Open an existing database read-only, or return None when it is not there.
+
+    A database that exists but cannot be opened is an error, never a silent
+    "no trust store": otherwise a permission or corruption problem would read as
+    an empty or unknown registry.
+    """
     if not db_path.exists():
         return None
     try:
         conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
-    except (OSError, sqlite3.Error):
-        return None
+    except (OSError, sqlite3.Error) as exc:
+        raise ValidationError(
+            "trust store cannot be opened read-only: {} ({})".format(db_path, exc)
+        ) from None
     return conn
+
+
+def _missing_trust_schema(exc: sqlite3.Error) -> bool:
+    """True only for an older database that predates migration v51."""
+    return isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower()
 
 
 def _print_verify(args: argparse.Namespace, result: Dict[str, Any]) -> None:
@@ -4104,7 +4121,11 @@ def _connector_inspect(args: argparse.Namespace) -> int:
     if conn is not None:
         try:
             result = _inspect_with_conn(conn, args)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if not _missing_trust_schema(exc):
+                raise ValidationError(
+                    "trust store cannot be read: {} ({})".format(db_path, exc)
+                ) from None
             result = None
         finally:
             conn.close()
@@ -4129,7 +4150,11 @@ def _connector_trust_list(args: argparse.Namespace) -> int:
     if conn is not None:
         try:
             items = connector_trust.list_publishers(conn)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if not _missing_trust_schema(exc):
+                raise ValidationError(
+                    "trust store cannot be read: {} ({})".format(db_path, exc)
+                ) from None
             items = []
         finally:
             conn.close()

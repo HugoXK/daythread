@@ -7,10 +7,12 @@ key, a revoked publisher, an unapproved unsigned bundle and a malformed seed
 must all be refused.
 """
 
+import hashlib
 import io
 import json
 import os
 import socket
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -121,6 +123,47 @@ class PayloadTest(TrustBase):
         with self.assertRaises(errors.ValidationError) as caught:
             connector_trust.bundle_payload(bundle)
         self.assertIn("non-regular", str(caught.exception))
+
+    def test_control_characters_in_file_names_cannot_inject_payload_lines(self):
+        bundle = self.make_bundle(adapter=None)
+        h2 = hashlib.sha256(b"unsigned adapter").hexdigest()
+        forged = bundle / ("a\n{}  b".format(h2))
+        forged.write_bytes(b"CA")
+        with self.assertRaises(errors.ValidationError) as caught:
+            connector_trust.bundle_payload(bundle)
+        self.assertIn("control character", str(caught.exception))
+        with self.assertRaises(errors.ValidationError) as caught:
+            connector_trust.sign_bundle(bundle, self.seed_path)
+        self.assertIn("control character", str(caught.exception))
+        self.assertFalse((bundle / "connector.sig").exists())
+        forged.unlink()
+        for name in ("carriage\rreturn.py", "bell\x07.py", "delete\x7f.py"):
+            victim = bundle / name
+            victim.write_bytes(b"x")
+            try:
+                with self.subTest(name=repr(name)):
+                    with self.assertRaises(errors.ValidationError) as caught:
+                        connector_trust.bundle_payload(bundle)
+                    self.assertIn("control character", str(caught.exception))
+            finally:
+                victim.unlink()
+
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        "root bypasses directory modes",
+    )
+    def test_unreadable_subdirectory_is_refused_not_silently_skipped(self):
+        bundle = self.make_bundle()
+        hidden = bundle / "hidden"
+        hidden.mkdir()
+        (hidden / "evil.py").write_bytes(b"# unsigned adapter content\n")
+        hidden.chmod(0o000)
+        self.addCleanup(lambda: hidden.chmod(0o755))
+        with self.assertRaises(errors.ValidationError) as caught:
+            connector_trust.bundle_payload(bundle)
+        self.assertIn("cannot be read", str(caught.exception))
+        with self.assertRaises(errors.ValidationError):
+            connector_trust.sign_bundle(bundle, self.seed_path)
 
     def test_symlinked_bundle_dir_is_refused(self):
         bundle = self.make_bundle()
@@ -756,6 +799,37 @@ class OfflineTest(TrustBase):
         self.assertEqual(document["signature"]["state"], "valid")
         self.assertEqual(document["signature"]["publisher"]["name"], "Acme")
         self.assertEqual(document["signature"]["publisher"]["trust"], "trusted")
+
+    def test_corrupt_trust_store_is_an_error_not_an_empty_success(self):
+        bad_home = self.root / "bad-home"
+        bad_home.mkdir()
+        (bad_home / "daythread.db").write_bytes(b"this is not a sqlite database")
+        bundle, _ = self.signed_bundle()
+        code, out, err = run_cli(
+            ["--home", str(bad_home), "connector", "trust", "list", "--json"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("trust store cannot be read", err)
+        code, out, err = run_cli(
+            ["--home", str(bad_home), "connector", "inspect", str(bundle), "--json"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("trust store cannot be read", err)
+
+    def test_old_database_without_v51_tables_lists_as_empty_read_only(self):
+        old_home = self.root / "old-home"
+        old_home.mkdir()
+        conn = sqlite3.connect(str(old_home / "daythread.db"))
+        conn.execute("CREATE TABLE legacy (id INTEGER)")
+        conn.commit()
+        conn.close()
+        before = sorted(old_home.iterdir())
+        code, out, err = run_cli(
+            ["--home", str(old_home), "connector", "trust", "list", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+        self.assertEqual(sorted(old_home.iterdir()), before)
 
     def test_crypto_extra_is_still_optional_in_pyproject(self):
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

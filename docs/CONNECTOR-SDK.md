@@ -338,8 +338,14 @@ the signature file itself (`connector.sig` by default, or the `--out`/`--sig`
 target when it is inside the bundle) are not hashed as files. Changing one
 manifest field or one adapter byte changes the payload; replaying a signature
 on another bundle fails because the payload binds the manifest digest and every
-file hash. Symlinks, non-regular files and unsafe paths are refused with
-`validation_error`.
+file hash. Symlinks, non-regular files, unreadable directories, control
+characters (bytes below `0x20` and `0x7f`) in relative paths and unsafe paths
+are refused with `validation_error`: a newline in a file name can never forge
+another file's payload line, and a `chmod 000` subdirectory cannot silently
+hide files from the payload. Each file is opened with `O_NOFOLLOW` and checked
+through `fstat` against the entry that was listed, so the bytes hashed are the
+bytes of the checked regular file; the seed loader and signature reader use the
+same `O_NOFOLLOW` + `fstat` pattern.
 
 The signature is a JSON document written atomically to `<bundle-dir>/connector.sig`
 (or `--out`):
@@ -414,7 +420,11 @@ dt connector trust revoke <fingerprint>
   `trust list` create no home; a `verify` with no existing trust store and no
   flag that writes one runs against an in-memory schema, so its refusal leaves
   no home behind. Writing the trust store (`trust add`/`revoke`, TOFU or an
-  audit row) is the only path that creates the home.
+  audit row) is the only path that creates the home. If an existing trust store
+  cannot be opened or read (for example a corrupt or unreadable database),
+  `inspect` and `trust list` fail with `validation_error` instead of reporting
+  an empty registry; an older database without the v51 tables is read as an
+  empty registry without creating or migrating anything.
 
 ## Tests
 

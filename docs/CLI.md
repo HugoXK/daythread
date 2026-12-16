@@ -1627,7 +1627,10 @@ manifest id, name, version and canonical digest, declared actions, scopes, risk
 classes, data classes, and the signature state (`valid`, `unsigned` or
 `invalid`) with publisher name/fingerprint/trust. It is read-only: it reads an
 existing trust store without creating or migrating a home, never prints public
-or private key bytes, and opens no socket.
+or private key bytes, and opens no socket. `inspect` and `trust list` fail with
+`validation_error` when an existing trust store is corrupt or unreadable; an
+older database without the v51 tables reads as an empty registry without
+migration.
 
 `dt connector trust add <name> --key <hex>` trusts a 32-byte Ed25519 public key
 given as exactly 64 hex characters (a truncated key is refused, never
