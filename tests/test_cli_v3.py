@@ -14,6 +14,7 @@ from daythread import crypto, errors, relay
 from daythread.cli import main
 
 FIXTURE = Path(__file__).parent / "fixtures" / "mcp_echo_server.py"
+REGISTRY_FIXTURE = Path(__file__).parent / "fixtures" / "mcp_registry_server.py"
 
 
 def run_cli(argv):
@@ -153,10 +154,10 @@ class CliV3Test(unittest.TestCase):
     def test_mcp_cli(self):
         command = "{} {}".format(shlex.quote(sys.executable), shlex.quote(str(FIXTURE)))
         code, out, _ = run_cli(
-            ["--home", self.home, "mcp", "add", "echo", "--command", command]
+            ["--home", str(self.home), "mcp", "add", "echo", "--command", command]
         )
         self.assertEqual(code, 0)
-        code, out, _ = run_cli(["--home", self.home, "mcp", "tools", "echo"])
+        code, out, _ = run_cli(["--home", str(self.home), "mcp", "tools", "echo"])
         self.assertEqual(code, 0)
         self.assertIn("echo", out)
         code, out, _ = run_cli(
@@ -804,6 +805,111 @@ class GuardrailCliTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("error:", err)
         self.assertFalse(self.home.exists())
+
+    def test_mcp_pin_verify_diff_allow_and_trust(self):
+        command = "{} {}".format(sys.executable, shlex.quote(str(REGISTRY_FIXTURE)))
+        code, out, err = run_cli(
+            [
+                "--home", str(self.home), "--json", "mcp", "add", "reg",
+                "--command", command,
+                "--env", "MCP_TEST_SCHEMA=v1",
+                "--timeout-seconds", "3",
+                "--max-concurrency", "2",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        added = json.loads(out)
+        self.assertTrue(added["pinned"])
+        self.assertEqual(added["version"], "registry-server 2.5.0")
+        self.assertEqual(added["limits"], {"timeout_seconds": 3.0, "max_concurrency": 2})
+        self.assertIsNone(added["allowed_tools"])
+
+        code, out, err = run_cli(["--home", str(self.home), "mcp", "tools", "reg"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("echo", out)
+        self.assertIn("slow", out)
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "verify", "reg", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["status"], "ok")
+
+        code, out, err = run_cli(
+            [
+                "--home", str(self.home), "mcp", "allow", "reg",
+                "--tool", "echo", "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["allowed_tools"], ["echo"])
+        code, out, err = run_cli(["--home", str(self.home), "mcp", "tools", "reg"])
+        self.assertEqual(code, 0, err)
+        names = [line.split()[0] for line in out.splitlines() if line.strip()]
+        self.assertEqual(names, ["echo"])
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "trust", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report[0]["pin_state"], "pinned")
+        self.assertEqual(report[0]["allowed_tools"], ["echo"])
+
+        code, out, err = run_cli(
+            [
+                "--home", str(self.home), "mcp", "allow", "reg",
+                "--tool", " ", "--json",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("validation_error", err)
+
+        # Simulate a changed env value preserving the env key (the pin covers
+        # keys, so this must not trip the pin check) and a drifted tool schema.
+        db = sqlite3.connect(str(Path(self.home) / "daythread.db"))
+        try:
+            db.execute(
+                "UPDATE mcp_servers SET env = ? WHERE id = 'reg'",
+                (json.dumps({"MCP_TEST_SCHEMA": "v2"}),),
+            )
+            db.commit()
+        finally:
+            db.close()
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "diff", "reg", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        diff = json.loads(out)
+        self.assertTrue(diff["drift"])
+        self.assertEqual(diff["added"], ["extra"])
+        self.assertEqual(diff["removed"], ["slow"])
+        self.assertEqual(diff["changed"], ["echo"])
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "diff", "reg", "--accept", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["accepted"])
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "diff", "reg", "--accept", "--json"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("validation_error", err)
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "tools", "reg"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual([line.split()[0] for line in out.splitlines() if line.strip()], ["echo"])
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "pin", "reg", "--version", "9.9.9", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["version"], "9.9.9")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "mcp", "verify", "reg", "--json"]
+        )
+        self.assertEqual(code, 0, err)
 
     def test_scan_opens_no_socket(self):
         with mock.patch(
