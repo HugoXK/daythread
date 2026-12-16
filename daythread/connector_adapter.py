@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from .errors import DaythreadError, ProviderError, ValidationError
+from .errors import DaythreadError, InvalidSignature, ProviderError, ValidationError
 
 #: A valid webhook delivery may be at most this many seconds from the clock.
 WEBHOOK_MAX_AGE = 300
@@ -54,15 +54,11 @@ TIMESTAMP_HEADER = "X-Daythread-Timestamp"
 WEBHOOK_SIGNATURE_PREFIX = "sha256="
 
 
-class InvalidWebhookSignature(ValidationError):
-    """A webhook delivery whose signature or freshness does not verify.
-
-    It maps to the existing ``invalid_signature`` catalog entry so a caller can
-    branch on the code, while still being a ``ValidationError`` for the
-    command boundary.
-    """
-
-    code = "invalid_signature"
+#: A webhook delivery whose signature or freshness does not verify. It maps to
+#: the existing ``invalid_signature`` catalog entry (shared with bundle
+#: signatures, #84) so a caller can branch on the code, while still being a
+#: ``ValidationError`` for the command boundary.
+InvalidWebhookSignature = InvalidSignature
 
 
 @dataclass

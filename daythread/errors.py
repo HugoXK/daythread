@@ -257,6 +257,18 @@ class SandboxUnsupported(ValidationError):
     """
 
 
+class InvalidSignature(ValidationError):
+    """A webhook delivery or connector bundle whose signature does not verify.
+
+    It maps to the existing ``invalid_signature`` catalog entry (status 401,
+    exit 5) while staying a ``ValidationError`` for the command boundary. Both
+    consumer paths share this one class so no two exception classes claim the
+    same error code (#84).
+    """
+
+    code = "invalid_signature"
+
+
 class ManifestInvalid(ValidationError):
     """A connector manifest the v1 schema refuses.
 

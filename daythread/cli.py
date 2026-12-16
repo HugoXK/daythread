@@ -9,6 +9,7 @@ import os
 import secrets
 import shlex
 import shutil
+import sqlite3
 import sys
 import tempfile
 import traceback
@@ -31,6 +32,7 @@ from . import (
     connector_conformance,
     connector_governor,
     connector_schema,
+    connector_trust,
     connectors,
     consent,
     controls,
@@ -1181,6 +1183,64 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
+    connector_sign = connector_sub.add_parser(
+        "sign", help="sign a connector bundle with an Ed25519 seed file"
+    )
+    connector_sign.add_argument("bundle_dir")
+    connector_sign.add_argument(
+        "--key", required=True,
+        help="seed file holding a 32-byte Ed25519 seed as hex (mode 0600 or stricter)",
+    )
+    connector_sign.add_argument(
+        "--out", default=None,
+        help="signature file (default: <bundle-dir>/connector.sig)",
+    )
+    connector_verify = connector_sub.add_parser(
+        "verify", help="verify a connector bundle signature and publisher trust"
+    )
+    connector_verify.add_argument("bundle_dir")
+    connector_verify.add_argument("--sig", default=None)
+    connector_verify.add_argument("--trust-on-first-use", action="store_true")
+    connector_verify.add_argument("--allow-unsigned", action="store_true")
+    connector_verify.add_argument("--reason", default=None)
+    connector_verify.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_inspect = connector_sub.add_parser(
+        "inspect", help="show a bundle's manifest, risks, data classes and signature state"
+    )
+    connector_inspect.add_argument("bundle_dir")
+    connector_inspect.add_argument("--sig", default=None)
+    connector_inspect.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_trust_parser = connector_sub.add_parser(
+        "trust", help="manage trusted connector publishers"
+    )
+    connector_trust_sub = connector_trust_parser.add_subparsers(
+        dest="trust_cmd", required=True
+    )
+    connector_trust_add = connector_trust_sub.add_parser(
+        "add", help="trust a publisher public key"
+    )
+    connector_trust_add.add_argument("name")
+    connector_trust_add.add_argument(
+        "--key", required=True,
+        help="32-byte Ed25519 public key as 64 hex characters",
+    )
+    connector_trust_list = connector_trust_sub.add_parser(
+        "list", help="list trusted, pending and revoked publishers"
+    )
+    connector_trust_list.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_trust_revoke = connector_trust_sub.add_parser(
+        "revoke", help="revoke a publisher fingerprint (one-way)"
+    )
+    connector_trust_revoke.add_argument("fingerprint")
 
     skill = sub.add_parser("skill", help="manage declarative skills")
     skill_sub = skill.add_subparsers(dest="skill_cmd", required=True)
@@ -1704,6 +1764,45 @@ def main(argv: Optional[List[str]] = None) -> int:
         # #83 slice B: the conformance harness is offline and read-only, so like
         # validate it stays before the home/database/network boundary.
         return _connector_test(args)
+    if args.cmd == "connector" and args.connector_cmd == "sign":
+        # #84: signing reads a bundle and a seed file and writes one signature
+        # file; it touches no home, database or socket.
+        try:
+            return _connector_sign(args)
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
+    if args.cmd == "connector" and args.connector_cmd == "inspect":
+        # #84: inspect is read-only; it reads an existing trust store without
+        # creating or migrating a home and opens no socket.
+        try:
+            return _connector_inspect(args)
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
+    if (
+        args.cmd == "connector"
+        and args.connector_cmd == "trust"
+        and args.trust_cmd == "list"
+    ):
+        # #84: listing publishers is read-only and creates no home.
+        return _connector_trust_list(args)
+    if (
+        args.cmd == "connector"
+        and args.connector_cmd == "verify"
+        and _verify_runs_without_trust_store(args)
+    ):
+        # #84: with no existing trust store and no flag that writes one, a
+        # verification cannot succeed and must not create a home; run it
+        # against an in-memory schema so the refusal has no side effects.
+        try:
+            return _connector_verify_offline(args)
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
     if args.cmd == "completion":
         # #123: a completion only prints words derived from the parser. Like
         # `connector validate`, it must not create a home or open the database.
@@ -3879,6 +3978,203 @@ def _connector_test(args: argparse.Namespace) -> int:
     return 1
 
 
+def _connector_sign(args: argparse.Namespace) -> int:
+    """`dt connector sign <bundle-dir> --key <seed> [--out <sig>]`: offline signing."""
+    result = connector_trust.sign_bundle(
+        Path(args.bundle_dir),
+        Path(args.key),
+        Path(args.out) if args.out else None,
+    )
+    print(
+        "signed {}: publisher {} connector {} version {} manifest {} -> {}".format(
+            result["bundle"],
+            result["publisher"],
+            result["connector_id"],
+            result["version"],
+            result["manifest_hash"],
+            result["signature"],
+        )
+    )
+    return 0
+
+
+def _connector_db_path(args: argparse.Namespace) -> Path:
+    home = Path(args.home).expanduser().resolve()
+    if args.db:
+        return Path(args.db).expanduser().resolve()
+    return home / "daythread.db"
+
+
+def _read_only_conn(db_path: Path):
+    """Open an existing database read-only, or return None when it is not there."""
+    if not db_path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+    except (OSError, sqlite3.Error):
+        return None
+    return conn
+
+
+def _print_verify(args: argparse.Namespace, result: Dict[str, Any]) -> None:
+    if args.as_json:
+        _print_json(result)
+        return
+    if result["status"] == "allowed_unsigned":
+        print(
+            "allowed unsigned {}: {} version {} (reason: {})".format(
+                result["bundle"], result["connector_id"], result["version"], result["reason"]
+            )
+        )
+        return
+    publisher = result["publisher"]
+    print(
+        "{} {}: publisher {} ({}) trust={} manifest {}".format(
+            "trusted on first use" if result["status"] == "trust_on_first_use" else "verified",
+            result["bundle"],
+            publisher["name"],
+            publisher["fingerprint"],
+            publisher["trust"],
+            result["manifest_hash"],
+        )
+    )
+
+
+def _print_inspect(args: argparse.Namespace, result: Dict[str, Any]) -> None:
+    if args.as_json:
+        _print_json(result)
+        return
+    manifest = result["manifest"]
+    signature = result["signature"]
+    print("bundle: {}".format(result["bundle"]))
+    print(
+        "manifest: {} {} digest={}".format(
+            manifest["id"], manifest["version"], manifest["digest"]
+        )
+    )
+    if signature["state"] == "valid":
+        publisher = signature["publisher"]
+        print(
+            "signature: valid publisher={} name={} trust={}".format(
+                publisher["fingerprint"],
+                publisher["name"] or "-",
+                publisher["trust"],
+            )
+        )
+    elif signature["state"] == "invalid":
+        publisher = signature.get("publisher")
+        line = "signature: invalid"
+        if publisher:
+            line += " publisher={} name={} trust={}".format(
+                publisher["fingerprint"],
+                publisher["name"] or "-",
+                publisher["trust"],
+            )
+        print(line)
+    else:
+        print("signature: unsigned")
+    print(
+        "actions: {}".format(
+            ", ".join(
+                "{}({})".format(item["name"], item["risk"])
+                for item in manifest["actions"]
+            )
+            or "none"
+        )
+    )
+    print("scopes: {}".format(", ".join(manifest["scopes"]) or "none"))
+    print("risk classes: {}".format(", ".join(manifest["risk_classes"]) or "none"))
+    print("data classes: {}".format(", ".join(manifest["data_classes"]) or "none"))
+
+
+def _inspect_with_conn(conn, args: argparse.Namespace) -> Dict[str, Any]:
+    return connector_trust.inspect_bundle(
+        conn,
+        Path(args.bundle_dir),
+        Path(args.sig) if args.sig else None,
+    )
+
+
+def _connector_inspect(args: argparse.Namespace) -> int:
+    """Read-only inspect: never creates a home or runs migrations."""
+    db_path = _connector_db_path(args)
+    result = None
+    conn = _read_only_conn(db_path)
+    if conn is not None:
+        try:
+            result = _inspect_with_conn(conn, args)
+        except sqlite3.Error:
+            result = None
+        finally:
+            conn.close()
+    if result is None:
+        # No trust store (or an older one): report an unknown publisher from an
+        # in-memory schema rather than creating or migrating the user's home.
+        conn = connect(Path(":memory:"))
+        try:
+            init_db(conn)
+            result = _inspect_with_conn(conn, args)
+        finally:
+            conn.close()
+    _print_inspect(args, result)
+    return 0
+
+
+def _connector_trust_list(args: argparse.Namespace) -> int:
+    """Read-only publisher listing; creates no home when none exists."""
+    db_path = _connector_db_path(args)
+    items: List[Dict[str, Any]] = []
+    conn = _read_only_conn(db_path)
+    if conn is not None:
+        try:
+            items = connector_trust.list_publishers(conn)
+        except sqlite3.Error:
+            items = []
+        finally:
+            conn.close()
+    if args.as_json:
+        _print_json(items)
+        return 0
+    for item in items:
+        suffix = (
+            "  revoked_at={}".format(item["revoked_at"])
+            if item["revoked_at"]
+            else ""
+        )
+        print(
+            "{}  {:<8} {}  first_seen={}{}".format(
+                item["fingerprint"],
+                item["trust"],
+                item["name"],
+                item["first_seen"],
+                suffix,
+            )
+        )
+    return 0
+
+
+def _verify_runs_without_trust_store(args: argparse.Namespace) -> bool:
+    if args.trust_on_first_use or args.allow_unsigned:
+        return False
+    return not _connector_db_path(args).exists()
+
+
+def _connector_verify_offline(args: argparse.Namespace) -> int:
+    conn = connect(Path(":memory:"))
+    try:
+        init_db(conn)
+        result = connector_trust.verify_bundle(
+            conn,
+            Path(args.bundle_dir),
+            Path(args.sig) if args.sig else None,
+        )
+    finally:
+        conn.close()
+    _print_verify(args, result)
+    return 0
+
+
 def _connector_token(args: argparse.Namespace, conn, home: Path) -> None:
     result = oauth.token_status(conn, home, args.id)
     if args.id is not None and not result["has_token"]:
@@ -4016,6 +4312,27 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             for item in items:
                 print("{}  {:<10} {}".format(item["external_id"], item["kind"], item["payload"]))
+    elif args.connector_cmd == "verify":
+        result = connector_trust.verify_bundle(
+            conn,
+            Path(args.bundle_dir),
+            Path(args.sig) if args.sig else None,
+            trust_on_first_use=args.trust_on_first_use,
+            allow_unsigned=args.allow_unsigned,
+            reason=args.reason,
+        )
+        _print_verify(args, result)
+    elif args.connector_cmd == "trust":
+        if args.trust_cmd == "add":
+            result = connector_trust.add_publisher(conn, args.name, args.key)
+            print(
+                "trusted publisher {} ({})".format(result["name"], result["fingerprint"])
+            )
+        elif args.trust_cmd == "revoke":
+            result = connector_trust.revoke_publisher(conn, args.fingerprint)
+            print(
+                "revoked publisher {} ({})".format(result["name"], result["fingerprint"])
+            )
     elif args.connector_cmd == "limits":
         items = connector_governor.list_limits(conn, args.id)
         if args.as_json:

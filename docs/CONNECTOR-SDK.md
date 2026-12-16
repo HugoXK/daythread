@@ -309,6 +309,113 @@ Future third-party adapters will supply their own provider fixtures when the
 cassette harness (slice C) lands; until then an id with no adapter or no
 conformance fixture fails closed with `adapter_load`.
 
+## Bundle signing, publisher trust and the verify gate
+
+A connector **bundle** is a directory holding `connector.json` (a schema-v1
+manifest) plus optional adapter source files. Slice 1 of #84 signs, verifies
+and inspects bundles; it never imports, installs or executes them. The signer
+needs the optional `crypto` extra (`pip install 'daythread[crypto]'`); with the
+extra absent every signing or verification path fails closed with
+`crypto_unavailable` (exit `5`), and `pyproject.toml` `dependencies` stays
+empty.
+
+### Signed payload and signature format
+
+The payload is canonical UTF-8 text:
+
+```
+manifest <connector_schema.digest(manifest)>
+<sha256 hex>  <relative POSIX path>
+<sha256 hex>  <relative POSIX path>
+...
+```
+
+The first line binds the manifest's canonical digest (so key order and
+whitespace in `connector.json` do not change the signature). Every other
+regular file in the bundle contributes one line, sorted by POSIX relative path,
+with two spaces between the file's sha256 and its path. `connector.json` and
+the signature file itself (`connector.sig` by default, or the `--out`/`--sig`
+target when it is inside the bundle) are not hashed as files. Changing one
+manifest field or one adapter byte changes the payload; replaying a signature
+on another bundle fails because the payload binds the manifest digest and every
+file hash. Symlinks, non-regular files and unsafe paths are refused with
+`validation_error`.
+
+The signature is a JSON document written atomically to `<bundle-dir>/connector.sig`
+(or `--out`):
+
+```json
+{
+  "format": "daythread.connector.signature.v1",
+  "publisher": "<sha256 hex of the raw 32-byte Ed25519 public key>",
+  "public_key": "<64 hex characters (32 bytes)>",
+  "signature": "<128 hex characters (64 bytes)>"
+}
+```
+
+Keys and signatures are strict-length hex: a truncated, prefixed or malformed key
+is refused with `validation_error`, never prefix-matched. Private keys are raw
+32-byte Ed25519 seeds read from a hex file whose mode is `0600` or stricter
+(wider modes are refused with `policy_denied`); the seed is never stored in the
+database, never printed and never written to an audit row. Ed25519 signing and
+verification follow RFC 8032 and live in `daythread/crypto.py`
+(`sign_ed25519`, `verify_ed25519`).
+
+### Publisher trust states
+
+Migration v51 adds `connector_publishers(fingerprint PRIMARY KEY, name, trust,
+first_seen, revoked_at)` and `connector_signatures(connector_id, version,
+manifest_hash, adapter_hash, signature, publisher, created_at)`. A publisher
+fingerprint is the lowercase hex sha256 of the raw 32-byte Ed25519 public key.
+
+- `pending`: seen through trust-on-first-use handling, not yet trusted.
+- `trusted`: explicitly added with `dt connector trust add` or promoted by a
+  successful `dt connector verify --trust-on-first-use`. Verify succeeds for a
+  trusted publisher.
+- `revoked`: one-way terminal state. `dt connector trust revoke <fingerprint>`
+  sets `revoked_at` once and never clears it; `trust add` refuses to resurrect
+  a revoked fingerprint (`policy_denied`), and `verify` re-checks the revocation
+  row on every run (`policy_denied`, naming the fingerprint), even with
+  `--trust-on-first-use`.
+
+Audit rows: `connector.publisher_trusted` on `trust add` and on TOFU
+promotion (detail records `via: trust_on_first_use`), `connector.publisher_revoked`
+on revocation, and `connector.unsigned_allowed` with the stored reason when an
+unsigned bundle is explicitly allowed.
+
+### CLI and fail-closed rules
+
+```bash
+dt connector sign <bundle-dir> --key <seed-file> [--out <sig-file>]
+dt connector verify <bundle-dir> [--sig <file>] [--trust-on-first-use] [--allow-unsigned --reason <text>] [--json]
+dt connector inspect <bundle-dir> [--sig <file>] [--json]
+dt connector trust add <name> --key <hex>
+dt connector trust list [--json]
+dt connector trust revoke <fingerprint>
+```
+
+- `sign` is offline: it reads the bundle and seed file, writes one signature
+  file, and opens no home, database or socket.
+- `verify` exits `0` only when (a) the signature verifies and its publisher is
+  `trusted`, (b) `--trust-on-first-use` promotes unknown → `trusted` (or
+  `pending` → `trusted`), or (c) the bundle is unsigned and `--allow-unsigned`
+  carries a non-empty reason of at most 200 characters. It records the verified
+  signature in `connector_signatures`.
+- Every other path fails closed: invalid, malformed or missing signature, or
+  unsigned without the flag → `invalid_signature` (exit `5`); unknown publisher
+  without TOFU, revoked publisher, or pending publisher without TOFU →
+  `policy_denied` (exit `5`); an empty or over-long `--allow-unsigned`
+  `--reason` → `validation_error` (exit `2`). `inspect` reports state instead of
+  gating: `signature.state` is `valid`, `unsigned` or `invalid`.
+- `inspect` reports the manifest id, name, version and digest, actions, scopes,
+  risk classes, data classes and publisher name/fingerprint/trust; it never
+  prints public or private key bytes.
+- `verify`, `inspect` and `trust` open no socket. `sign`, `inspect` and
+  `trust list` create no home; a `verify` with no existing trust store and no
+  flag that writes one runs against an in-memory schema, so its refusal leaves
+  no home behind. Writing the trust store (`trust add`/`revoke`, TOFU or an
+  audit row) is the only path that creates the home.
+
 ## Tests
 
 `tests/test_connector_schema.py` covers the valid document and its digest, every

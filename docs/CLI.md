@@ -625,6 +625,14 @@ and `memory.rotated` audit events plus `memory.unlock_events` and
 `sensitive_locked` metrics. `dt memory unlock` and field encryption of fact
 rows follow in later #75 slices.
 
+### Connector bundle signatures (slice 1)
+
+Migration v51 adds `connector_publishers` and `connector_signatures` for the
+connector bundle signature and publisher trust registry (`dt connector
+sign|verify|inspect|trust`); it is additive and does not rewrite connector
+rows. The payload format, trust states and fail-closed rules are documented in
+`docs/CONNECTOR-SDK.md`.
+
 ### Entity merges and splits
 
 `dt entity merge` joins two spellings of one person and `dt entity split`
@@ -1564,6 +1572,12 @@ dt connector call <id> <action> --arg k=v
 dt connector items <id>
 dt connector validate <path> [--json]
 dt connector test <id> [--json]
+dt connector sign <bundle-dir> --key <seed-file> [--out <sig-file>]
+dt connector verify <bundle-dir> [--sig <file>] [--trust-on-first-use] [--allow-unsigned --reason <text>] [--json]
+dt connector inspect <bundle-dir> [--sig <file>] [--json]
+dt connector trust add <name> --key <hex>
+dt connector trust list [--json]
+dt connector trust revoke <fingerprint>
 dt skill list | show <id> | install <file> | run <id> | uninstall <id>
 ```
 
@@ -1585,6 +1599,45 @@ and needs no connected row (`--json` also works before `connector`). Exit `0`
 only when every case passes; otherwise exit `1` and each failed case is named
 with its reason. See `docs/CONNECTOR-SDK.md` for the cases and the adapter
 protocol.
+
+`dt connector sign <bundle-dir> --key <seed-file> [--out <sig-file>]` signs a
+connector bundle (schema-v1 `connector.json` plus optional adapter files) with
+an Ed25519 seed read from a `0600` file. It writes
+`<bundle-dir>/connector.sig` by default (or `--out`), opens no database, home
+or socket, and never prints or stores the seed. A seed file wider than `0600`
+is refused with `policy_denied`; a malformed seed or key with
+`validation_error`.
+
+`dt connector verify <bundle-dir> [--sig <file>] [--trust-on-first-use] [--allow-unsigned --reason <text>] [--json]`
+is the fail-closed signature gate. Exit `0` only when the signature verifies
+and its publisher is `trusted`, when `--trust-on-first-use` promotes an unknown
+or pending fingerprint to `trusted` (audited as `connector.publisher_trusted`),
+or when the bundle is unsigned and `--allow-unsigned` carries a non-empty
+reason of at most 200 characters (audited as `connector.unsigned_allowed`); a
+missing, empty or over-long reason fails with `validation_error` (exit `2`).
+An invalid, malformed or missing signature, or an unsigned bundle without the
+flag, fails with `invalid_signature` (exit `5`). An unknown publisher without
+`--trust-on-first-use` or a revoked publisher fails with `policy_denied` (exit
+`5`); revocation is re-checked on every run even with `--trust-on-first-use`.
+A signed verification records the manifest hash, adapter hash, signature and
+publisher in `connector_signatures` (migration v51).
+
+`dt connector inspect <bundle-dir> [--sig <file>] [--json]` reports the
+manifest id, name, version and canonical digest, declared actions, scopes, risk
+classes, data classes, and the signature state (`valid`, `unsigned` or
+`invalid`) with publisher name/fingerprint/trust. It is read-only: it reads an
+existing trust store without creating or migrating a home, never prints public
+or private key bytes, and opens no socket.
+
+`dt connector trust add <name> --key <hex>` trusts a 32-byte Ed25519 public key
+given as exactly 64 hex characters (a truncated key is refused, never
+prefix-matched); adding a revoked fingerprint is refused with `policy_denied`.
+`dt connector trust list [--json]` lists every publisher with its trust state
+(`pending`, `trusted` or `revoked`), first-seen time and revocation time;
+it creates no home.
+`dt connector trust revoke <fingerprint>` is one-way: `revoked_at` is set once
+and never cleared, and the change is audited as `connector.publisher_revoked`.
+See `docs/CONNECTOR-SDK.md` for the payload format and trust model.
 
 ### Local connectors (no OAuth)
 

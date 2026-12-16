@@ -67,10 +67,11 @@ class RegistryTest(unittest.TestCase):
         # v44 adds the devices table (key material and trust store); v45 adds the
         # extraction candidate review queue; v46 adds device_pairings, v47 adds
         # the guardrail findings store, v48 adds bitemporal recorded_at
-        # columns and indexes, v49 adds the encrypted blob sync tables, and v50
-        # adds the sensitivity key ring and unlock audit tables.
-        self.assertEqual(migrations.LATEST_VERSION, 50)
-        self.assertEqual(migrations.LATEST_VERSION, 50)
+        # columns and indexes, v49 adds the encrypted blob sync tables, v50
+        # adds the sensitivity key ring and unlock audit tables, and v51 adds
+        # the connector publisher trust registry and bundle signatures.
+        self.assertEqual(migrations.LATEST_VERSION, 51)
+        self.assertEqual(migrations.LATEST_VERSION, 51)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:
