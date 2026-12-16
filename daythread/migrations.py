@@ -2807,6 +2807,42 @@ def _migrate_v49(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v50(conn: sqlite3.Connection) -> None:
+    # #75 slice 1: per-sensitivity key ring and unlock audit.  ``wrapped_key``
+    # is AES-GCM key material wrapped under the home master key (never
+    # plaintext); ``sensitive_unlocks`` has no key material.  ``facts.enc_version``
+    # defaults to 0 (plaintext) for existing rows: the migration marks the
+    # pre-encryption state and does not rewrite or encrypt any row.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS sensitive_keys (
+            sensitivity TEXT NOT NULL
+                        CHECK (sensitivity IN ('health', 'secret')),
+            version     INTEGER NOT NULL CHECK (version >= 1),
+            wrapped_key TEXT NOT NULL,
+            created_at  TEXT NOT NULL,
+            retired_at  TEXT,
+            PRIMARY KEY (sensitivity, version)
+        );
+        CREATE TABLE IF NOT EXISTS sensitive_unlocks (
+            id          TEXT PRIMARY KEY,
+            ts          TEXT NOT NULL,
+            action      TEXT NOT NULL
+                        CHECK (action IN ('unlocked', 'locked', 'expired')),
+            sensitivity TEXT NOT NULL
+                        CHECK (sensitivity IN ('health', 'secret')),
+            version     INTEGER,
+            ttl_seconds INTEGER,
+            detail      TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_sensitive_unlocks_ts
+            ON sensitive_unlocks(ts);
+        """,
+    )
+    _add_column(conn, "facts", "enc_version", "INTEGER NOT NULL DEFAULT 0")
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2974,6 +3010,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
         49,
         "encrypted chunked blob sync",
         _migrate_v49,
+        destructive=True,
+    ),
+    # v50 adds the sensitivity key ring and unlock audit tables and the
+    # facts.enc_version marker (default 0, no row rewritten).  The version bump
+    # still blocks a v49 binary, so a revert needs a restored copy (#75).
+    Migration(
+        50,
+        "sensitivity key ring, unlock audit, and fact enc_version",
+        _migrate_v50,
         destructive=True,
     ),
 )

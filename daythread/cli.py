@@ -68,6 +68,7 @@ from . import (
     runtime,
     sandbox,
     scheduler,
+    sensitivity,
     skills,
     sync,
     syncops,
@@ -547,6 +548,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="discard an unfinished run and start from the first fact",
     )
     reindex_p.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    key_p = memory_sub.add_parser(
+        "key", help="inspect and rotate per-sensitivity partition keys"
+    )
+    key_sub = key_p.add_subparsers(dest="key_cmd", required=True)
+    key_status = key_sub.add_parser("status", help="show key versions (no key material)")
+    key_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    key_rotate = key_sub.add_parser(
+        "rotate", help="rotate one sensitivity to a new key version (old kept)"
+    )
+    key_rotate.add_argument("--sensitivity", required=True)
+    key_rotate.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
 
@@ -1824,7 +1840,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "fact":
         _fact(args, conn)
     elif cmd == "memory":
-        _memory(args, conn)
+        _memory(args, conn, home)
     elif cmd == "entity":
         _entity(args, conn)
     elif cmd == "task":
@@ -2282,7 +2298,50 @@ def _entity(args: argparse.Namespace, conn) -> None:
                 print("removed alias {!r}".format(normalized))
 
 
-def _memory(args: argparse.Namespace, conn) -> None:
+def _memory_key(args: argparse.Namespace, conn, home) -> None:
+    ring = sensitivity.SensitiveKeyRing(conn, home)
+    if args.key_cmd == "rotate":
+        sensitivity_name = args.sensitivity
+        from_version = ring.active_version(sensitivity_name)
+        to_version = ring.rotate(sensitivity_name)
+        payload = {
+            "sensitivity": sensitivity_name,
+            "from_version": from_version,
+            "to_version": to_version,
+        }
+        if args.as_json:
+            _print_json(payload)
+        elif from_version is None:
+            print("created {} key v{}".format(sensitivity_name, to_version))
+        else:
+            print("rotated {} key v{} -> v{}".format(sensitivity_name, from_version, to_version))
+        return
+    if args.key_cmd != "status":  # pragma: no cover - the parser pins it
+        raise ValidationError("unknown memory key command: {}".format(args.key_cmd))
+    payload = {"sensitivities": {}}
+    for item in sensitivity.SENSITIVITIES:
+        versions = ring.versions(item)
+        if versions:
+            payload["sensitivities"][item] = {
+                "active_version": ring.active_version(item),
+                "versions": versions,
+            }
+    if args.as_json:
+        _print_json(payload)
+        return
+    if not payload["sensitivities"]:
+        print("no sensitivity keys")
+        return
+    for item, data in payload["sensitivities"].items():
+        for row in data["versions"]:
+            state = "active" if row["active"] else "retired"
+            print("{} v{} {}".format(item, row["version"], state))
+
+
+def _memory(args: argparse.Namespace, conn, home) -> None:
+    if args.memory_cmd == "key":
+        _memory_key(args, conn, home)
+        return
     if args.memory_cmd != "reindex":  # pragma: no cover - the parser pins it
         raise ValidationError("unknown memory command: {}".format(args.memory_cmd))
     progress = None

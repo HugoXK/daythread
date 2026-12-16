@@ -536,6 +536,8 @@ does not enforce the findings on the runtime path.
 | `dt privacy forget --subject <id> [--hard]` | soft/hard forget |
 | `dt privacy purge --older-than N` | purge tombstones |
 | `dt memory reindex [--model --batch --limit --restart]` | rebuild the local embedding index; resumable at the last committed batch, idempotent, zero network |
+| `dt memory key status [--json]` | list per-sensitivity key versions and state (never key material) |
+| `dt memory key rotate --sensitivity <health\|secret> [--json]` | create the next key version and retire the old one; retired versions stay readable for rollback |
 
 `dt fact list --json` and `dt fact search "<query>" --json` emit the machine
 forms; `--explain --json` on `dt fact search` returns the ranking payload.
@@ -605,6 +607,23 @@ above), so a reindex can change a query result: it adds semantic hits, while a
 fact whose stored vector is stale, missing or unreadable simply gets none.
 
 Sensitive (`secret`/`health`) facts are hidden unless `--include-sensitive`.
+
+### Sensitivity key ring (slice 1)
+
+Migration v50 adds `sensitive_keys`, `sensitive_unlocks`, and
+`facts.enc_version` (default 0, plaintext; no existing row is rewritten or
+encrypted by the migration). One AES-256 key per sensitivity partition
+(`health`, `secret`) is derived from the home master key with HKDF-SHA256 and
+stored wrapped under the master key with AES-GCM whose AAD binds sensitivity
+and version; a mismatched or tampered wrapped key fails closed. `dt memory key
+rotate` adds the next version and retires the old row without deleting it, so
+the retired key remains usable for rollback until the re-encryption slice
+finishes. `dt memory key status` lists versions and never prints key material.
+The process-local unlock registry enforces a monotonic TTL, zeroizes keys on
+lock, expiry and process exit, and records `memory.unlocked`, `memory.locked`
+and `memory.rotated` audit events plus `memory.unlock_events` and
+`sensitive_locked` metrics. `dt memory unlock` and field encryption of fact
+rows follow in later #75 slices.
 
 ### Entity merges and splits
 
