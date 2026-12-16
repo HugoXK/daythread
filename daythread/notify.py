@@ -36,6 +36,30 @@ _MACOS_SCRIPT = (
 )
 
 
+def _dbus_notify_argv(title: str, body: str) -> List[str]:
+    """Fixed argv for ``dbus-send`` on the session bus (no shell, no interpolation).
+
+    Title and body are separate typed argv elements, so quotes, ``;`` and
+    ``$(...)`` remain data. The Notify signature is (susssasa{sv}i).
+    """
+    return [
+        "dbus-send",
+        "--session",
+        "--type=method_call",
+        "--dest=org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications.Notify",
+        "string:Daythread",
+        "uint32:0",
+        "string:",
+        "string:" + title,
+        "string:" + body,
+        "array:string:",
+        "dict:string:string:",
+        "int32:5000",
+    ]
+
+
 def resolve_adapter(
     requested: str = "auto", command: Optional[str] = None
 ) -> Tuple[str, Callable[[str, str], List[str]]]:
@@ -49,9 +73,14 @@ def resolve_adapter(
             raise ValidationError("osascript is not available on this host")
         return "macos", lambda title, body: ["osascript", "-e", _MACOS_SCRIPT, title, body]
     if requested == "linux":
-        if not shutil.which("notify-send"):
-            raise ValidationError("notify-send is not available on this host")
-        return "linux", lambda title, body: ["notify-send", title, body]
+        if shutil.which("notify-send"):
+            return "linux", lambda title, body: ["notify-send", title, body]
+        if shutil.which("dbus-send"):
+            return "linux-dbus", _dbus_notify_argv
+        raise ValidationError(
+            "notify-send and dbus-send are not available on this host; "
+            "pass --adapter command --command PATH"
+        )
     if requested != "auto":
         raise ValidationError(
             "unknown notification adapter: {!r} (auto, macos, linux, command)".format(
@@ -64,9 +93,11 @@ def resolve_adapter(
         return "macos", lambda title, body: ["osascript", "-e", _MACOS_SCRIPT, title, body]
     if shutil.which("notify-send"):
         return "linux", lambda title, body: ["notify-send", title, body]
+    if shutil.which("dbus-send"):
+        return "linux-dbus", _dbus_notify_argv
     raise ValidationError(
         "no native notification adapter on this host; install notify-send "
-        "or pass --adapter command --command PATH"
+        "or dbus-send, or pass --adapter command --command PATH"
     )
 
 

@@ -338,6 +338,109 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertFalse(json.loads(out)["delivered"])
 
+    def dbus_bin(self, code=0):
+        """A PATH with a fake dbus-send and no notify-send."""
+        bindir = self.home / "bin"
+        bindir.mkdir(exist_ok=True)
+        path = bindir / "dbus-send"
+        path.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n"
+            "printf '%s\\n' \"$@\" >&2\nexit {}\n".format(self.args, code),
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return str(bindir)
+
+    def test_linux_without_notify_send_falls_back_to_dbus(self):
+        bindir = self.dbus_bin()
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            result = notify.deliver(self.conn, "n1", adapter="linux")
+            self.assertTrue(result["delivered"])
+            self.assertEqual(result["adapter"], "linux-dbus")
+            self.assertEqual(result["attempts"], 1)
+            self.assertEqual(self.row()["status"], "delivered")
+            argv = self.args.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--session", argv)
+            self.assertIn("--dest=org.freedesktop.Notifications", argv)
+            self.assertIn("org.freedesktop.Notifications.Notify", argv)
+            self.assertIn("string:Morning brief", argv)
+            self.assertIn("string:Your morning brief is ready.", argv)
+            self.assertNotIn(SECRET, "\n".join(argv))
+            self.conn.execute(
+                "UPDATE notifications SET status = 'queued', attempts = 0,"
+                " ack_at = NULL, delivered_at = NULL WHERE id = 'n1'"
+            )
+            self.conn.commit()
+            code, out, err = run_cli([
+                "--home", str(self.home), "notifications", "send", "n1",
+                "--adapter", "linux", "--json",
+            ])
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["adapter"], "linux-dbus")
+            self.assertEqual(payload["status"], "delivered")
+
+    def test_auto_prefers_notify_send_then_dbus(self):
+        def which(present):
+            return lambda name: "/usr/bin/" + name if name in present else None
+
+        all_three = {"osascript", "notify-send", "dbus-send"}
+        with mock.patch.object(notify.shutil, "which", which(all_three)):
+            self.assertEqual(notify.resolve_adapter("auto")[0], "macos")
+        with mock.patch.object(
+            notify.shutil, "which", which({"notify-send", "dbus-send"})
+        ):
+            name, build = notify.resolve_adapter("auto")
+            self.assertEqual(name, "linux")
+            self.assertEqual(build("T", "B"), ["notify-send", "T", "B"])
+        with mock.patch.object(notify.shutil, "which", which({"dbus-send"})):
+            self.assertEqual(notify.resolve_adapter("auto")[0], "linux-dbus")
+            self.assertEqual(notify.resolve_adapter("linux")[0], "linux-dbus")
+
+    def test_no_linux_adapter_refuses_before_touching_row(self):
+        with mock.patch.object(notify.shutil, "which", return_value=None):
+            for requested in ("linux", "auto"):
+                with self.assertRaises(ValidationError) as ctx:
+                    notify.deliver(self.conn, "n1", adapter=requested)
+                for needle in ("notify-send", "dbus-send", "--adapter command"):
+                    self.assertIn(needle, str(ctx.exception))
+        self.assertEqual(self.row()["status"], "queued")
+        self.assertEqual(self.row()["attempts"], 0)
+
+    def test_dbus_fallback_keeps_redacted_default_body(self):
+        bindir = self.dbus_bin()
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            result = notify.deliver(self.conn, "n1", adapter="linux")
+            self.assertEqual(result["adapter"], "linux-dbus")
+            argv = self.args.read_text(encoding="utf-8").splitlines()
+            self.assertIn("string:Morning brief", argv)
+            self.assertIn("string:Your morning brief is ready.", argv)
+            self.assertNotIn(SECRET, "\n".join(argv))
+            self.assertNotIn("maya@example.com", "\n".join(argv))
+            self.conn.execute(
+                "UPDATE notifications SET status = 'queued', attempts = 0,"
+                " ack_at = NULL, delivered_at = NULL WHERE id = 'n1'"
+            )
+            self.conn.commit()
+            notify.deliver(self.conn, "n1", adapter="linux", preview=True)
+            argv = self.args.read_text(encoding="utf-8").splitlines()
+            self.assertIn("string:" + SECRET, argv)
+
+    def test_dbus_failure_under_preview_stores_no_body(self):
+        bindir = self.dbus_bin(code=7)
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            result = notify.deliver(
+                self.conn, "n1", adapter="linux", preview=True
+            )
+        self.assertFalse(result["delivered"])
+        row = self.row()
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["attempts"], 1)
+        self.assertEqual(row["last_error"], "adapter exited 7")
+        for leaked in (SECRET, "maya@example.com", "Morning brief"):
+            self.assertNotIn(leaked, row["last_error"])
+            self.assertNotIn(leaked, result["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
