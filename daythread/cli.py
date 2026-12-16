@@ -4613,7 +4613,7 @@ def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
         if args.as_json:
             _print_json(server)
         else:
-            print("registered MCP server {} (pinned)".format(server["id"]))
+            print("registered MCP server {}".format(server["id"]))
     elif args.mcp_cmd == "list":
         servers = mcp.list_servers(conn)
         if args.as_json:
