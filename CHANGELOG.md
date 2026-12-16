@@ -7,7 +7,9 @@
   quotas (429 + `Retry-After`), signed writes (Ed25519 over method, path,
   device, single-use persisted nonce, timestamp and body SHA-256 for
   `daythread.sync.v2` bundles and blob chunk PUTs; v1 `--full` bundles remain
-  unsigned), `401 stale_request`, `409 replay_detected`, `409 stale_bundle`,
+  unsigned), `401 stale_request`, `409 replay_detected`, `409 stale_bundle`
+  (a missing, non-string or unparseable `created_at` on either side is refused
+  with `400 validation_error` when replacing an existing bundle),
   `403` for untrusted/revoked/cross-device signers, `503 verifier_unavailable`
   when the verifier is unavailable, and `503 metadata_corrupt` on corrupt
   `devices.json` (writes fail closed, reads keep the last good snapshot);

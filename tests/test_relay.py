@@ -485,6 +485,29 @@ class RelayV2Test(unittest.TestCase):
         status, _, _, _ = self._send(server, "GET", "/v1/health")
         self.assertEqual(status, 200)
 
+    def test_v1_bundle_without_created_at_cannot_replace_newer_bundle(self):
+        server = self._server(device_tokens={self.id_a: "device-token"})
+        newer = self._bundle(created_at="2026-12-16T00:00:00+00:00")
+        status, _, _, _, _ = self._signed_put(server, self.id_a, newer)
+        self.assertEqual(status, 200)
+        slot_path = server.directory / "{}.json".format(self.id_a)
+        before = slot_path.read_bytes()
+
+        legacy = sync.build_bundle(self.conn_a, "pw")
+        self.assertEqual(legacy["format"], "daythread.sync.v1")
+        legacy.pop("created_at", None)
+        raw = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
+        status, body, _, _ = self._send(
+            server,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_a),
+            "device-token",
+            raw,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "validation_error")
+        self.assertEqual(slot_path.read_bytes(), before)
+
     # -- signatures ------------------------------------------------------
     def test_unsigned_v2_bundle_rejected(self):
         server = self._server()

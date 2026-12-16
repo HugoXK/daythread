@@ -1318,7 +1318,7 @@ def _is_older_bundle(
     incoming_ts = incoming.get("created_at")
     existing_ts = existing.get("created_at")
     if not isinstance(incoming_ts, str) or not isinstance(existing_ts, str):
-        return False
+        return None
     new = _parse_aware_timestamp(incoming_ts)
     old = _parse_aware_timestamp(existing_ts)
     if new is None or old is None:
