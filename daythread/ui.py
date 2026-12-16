@@ -4045,6 +4045,142 @@ def trust_page(
 
 
 
+def _sync_status_section(conn) -> str:
+    """Read-only sync status panel on /ui/system (A05.4, #109 slice 1).
+
+    Reads ``syncops.status`` when this device has an id. When the setting is
+    absent it reads the sync tables with SELECTs only, because
+    ``device_id``/``push_slot``/``status`` would create the missing setting on
+    a GET (the panel must never mutate the database).
+    """
+    local = get_setting(conn, "device.id", "") or ""
+    not_registered = not bool(local)
+    if not not_registered:
+        state = syncops.status(conn)
+        device = str(state.get("device_id") or "")
+        tables = state.get("tables") or {}
+        devices = state.get("devices") or []
+        applied = int(state.get("applied_ops") or 0)
+        conflicts = int(state.get("conflicts") or 0)
+        erased = int(state.get("erased") or 0)
+    else:
+        device = ""
+        versions = {
+            row["entity_table"]: int(row["last_version"] or 0)
+            for row in conn.execute(
+                "SELECT entity_table, last_version FROM sync_state"
+            )
+        }
+        tables = {
+            table: {"version": versions.get(table, 0), "push_cursor": 0}
+            for table in syncops.SYNCABLE_TABLES
+        }
+        devices = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT device_id, last_seen, last_ack_version "
+                "FROM sync_devices ORDER BY device_id"
+            )
+        ]
+        applied = int(
+            conn.execute("SELECT COUNT(*) FROM sync_applied").fetchone()[0]
+        )
+        conflicts = len(syncops.conflicts(conn))
+        erased = int(
+            conn.execute("SELECT COUNT(*) FROM sync_erased").fetchone()[0]
+        )
+
+    table_items = []
+    pending_total = 0
+    for table in syncops.SYNCABLE_TABLES:
+        info = tables.get(table) or {}
+        version = int(info.get("version") or 0)
+        cursor = int(info.get("push_cursor") or 0)
+        pending = max(version - cursor, 0)
+        if not not_registered:
+            pending_total += pending
+        tone = "warn" if pending > 0 else "ok"
+        table_items.append(
+            (
+                '<li class="health-row" data-sync-table="{table}">'
+                '<div class="panel-head"><h3><code>{table}</code></h3>'
+                '<span class="badge {tone}">{pending} pending</span></div>'
+                '<p class="muted">version {version} · push cursor {cursor}'
+                " · {pending} pending</p></li>"
+            ).format(
+                table=esc(table),
+                tone=tone,
+                pending=pending,
+                version=version,
+                cursor=cursor,
+            )
+        )
+
+    device_items = []
+    for item in devices:
+        device_key = item.get("device_id")
+        seen = _health_time(item.get("last_seen"))
+        ack = int(item.get("last_ack_version") or 0)
+        device_items.append(
+            (
+                '<li class="health-row" data-sync-device="{device}">'
+                '<div class="panel-head"><h3><code>{device}</code></h3>'
+                '<span class="badge tag">ack v{ack}</span></div>'
+                '<p class="muted">last seen {seen}</p></li>'
+            ).format(
+                device=esc(device_key),
+                ack=ack,
+                seen=esc(seen),
+            )
+        )
+
+    if not_registered:
+        convergence = "not-registered"
+        badge_text = "not registered yet"
+        badge_tone = "tag"
+        pending_attr = 0
+        local_line = "Local device: not registered yet"
+    else:
+        convergence = "pending" if pending_total > 0 else "in-sync"
+        badge_text = "{} pending".format(pending_total) if pending_total else "in sync"
+        badge_tone = "warn" if pending_total > 0 else "ok"
+        pending_attr = pending_total
+        local_line = "Local device: <code data-sync-local-device>{}</code>".format(
+            esc(device)
+        )
+
+    counts = (
+        '<span data-sync-applied="{applied}">applied ops {applied}</span> · '
+        '<a href="/ui/conflicts" data-sync-conflicts="{conflicts}">'
+        "open conflicts {conflicts}</a> · "
+        '<span data-sync-erased="{erased}">erased {erased}</span>'
+    ).format(applied=applied, conflicts=conflicts, erased=erased)
+
+    return (
+        '<section class="panel" data-sync-status-panel '
+        'data-sync-convergence="{convergence}" data-sync-pending="{pending}" '
+        'aria-labelledby="sync-status-h">'
+        '<div class="panel-head"><h2 id="sync-status-h">Sync status</h2>'
+        '<span class="badge {badge_tone}">{badge_text}</span>'
+        '<a class="panel-link" href="/ui/conflicts">Conflicts</a></div>'
+        '<p class="muted">{local_line}</p>'
+        '<ul class="plain">{table_rows}</ul>'
+        '<ul class="plain">{device_rows}</ul>'
+        '<p class="muted">{counts}</p>'
+        "</section>"
+    ).format(
+        convergence=convergence,
+        pending=pending_attr,
+        badge_tone=badge_tone,
+        badge_text=esc(badge_text),
+        local_line=local_line,
+        table_rows="".join(table_items),
+        device_rows="".join(device_items)
+        or '<li class="health-empty">No peer device recorded yet.</li>',
+        counts=counts,
+    )
+
+
 def system_page(
     conn,
     page_nonce: str,
@@ -4306,6 +4442,19 @@ def system_page(
         rows="".join(connector_items),
     )
 
+    try:
+        sync_section = _sync_status_section(conn)
+    except Exception:
+        # A page must still render if the sync tables are unreadable; the API
+        # route is where that condition is reported by name.
+        sync_section = (
+            '<section class="panel" data-sync-status-panel '
+            'aria-labelledby="sync-status-h">'
+            '<div class="panel-head"><h2 id="sync-status-h">Sync status</h2>'
+            "</div>"
+            '<p class="muted">Sync state is unreadable.</p></section>'
+        )
+
     body = [
         '<header class="page-head"><div><p class="eyebrow">Operations</p>'
         "<h1>System health</h1>"
@@ -4320,6 +4469,7 @@ def system_page(
         webhook_section,
         breaker_section,
         connector_section,
+        sync_section,
         '<p class="muted">Advisory only; use <code>dt scheduler tick</code>, '
         "<code>dt webhook renew</code> or <code>dt breaker reset</code>.</p>",
     ]

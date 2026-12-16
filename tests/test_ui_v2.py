@@ -861,6 +861,157 @@ class SystemHealth(UiV2Test):
         self.assertIn('data-system-health="attention"', body)
 
 
+class SyncStatus(UiV2Test):
+    def _snapshot(self):
+        tables = ["settings", "meta"]
+        tables.extend(
+            row["name"]
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name LIKE 'sync_%' ORDER BY name"
+            )
+        )
+        return {
+            table: [tuple(row) for row in self.conn.execute("SELECT * FROM {}".format(table))]
+            for table in tables
+        }
+
+    def test_panel_on_empty_db_is_in_sync(self):
+        status, _, body = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertIn("data-sync-status-panel", body)
+        self.assertIn('data-sync-convergence="in-sync"', body)
+        self.assertIn('data-sync-pending="0"', body)
+        for table in ("entities", "facts", "tasks", "commitments", "blobs"):
+            self.assertIn('data-sync-table="{}"'.format(table), body)
+        self.assertIn("data-sync-local-device", body)
+        self.assertIn("No peer device recorded yet.", body)
+        self.assertIn('data-sync-applied="0"', body)
+        self.assertIn('data-sync-conflicts="0"', body)
+        self.assertIn('data-sync-erased="0"', body)
+        self.assertIn('href="/ui/conflicts"', body)
+
+    def test_panel_shows_tables_devices_and_counts(self):
+        set_setting(self.conn, "device.id", "dev-local")
+        self.conn.execute(
+            "UPDATE sync_state SET last_version = 3 WHERE entity_table = 'facts'"
+        )
+        self.conn.execute(
+            "UPDATE sync_state SET last_version = 2 WHERE entity_table = 'tasks'"
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_cursors(peer_device, entity_table, last_version) "
+            "VALUES('dev-local', 'facts', 1)"
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_cursors(peer_device, entity_table, last_version) "
+            "VALUES('dev-local', 'tasks', 0)"
+        )
+        seen = "2026-01-02T03:04:05+00:00"
+        self.conn.execute(
+            "INSERT INTO sync_devices(device_id, last_seen, last_ack_version) "
+            "VALUES('peer-a', ?, 2)",
+            (seen,),
+        )
+        self.conn.execute(
+            "INSERT INTO sync_devices(device_id, last_seen, last_ack_version) "
+            "VALUES('peer-b', NULL, 0)"
+        )
+        self.conn.execute(
+            "INSERT INTO sync_applied(op_id, device_id, applied_at) "
+            "VALUES('op-1', 'peer-a', ?)",
+            (seen,),
+        )
+        self.conn.execute(
+            "INSERT INTO sync_conflicts(id, entity_table, entity_id, op_id, created_at) "
+            "VALUES('conflict-1', 'facts', 'fact-1', 'op-2', ?)",
+            (seen,),
+        )
+        self.conn.execute(
+            "INSERT INTO sync_erased(entity_table, entity_id, erased_at, "
+            "erase_version, tombstone_hash, reason) "
+            "VALUES('facts', 'fact-2', ?, 4, 'hash', 'user')",
+            (seen,),
+        )
+        self.conn.commit()
+
+        status, _, body = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertIn('data-sync-convergence="pending"', body)
+        self.assertIn('data-sync-pending="4"', body)
+        facts_row = re.search(
+            r'<li class="health-row" data-sync-table="facts">.*?</li>', body, re.S
+        )
+        self.assertIsNotNone(facts_row)
+        self.assertIn("version 3", facts_row.group(0))
+        self.assertIn("push cursor 1", facts_row.group(0))
+        self.assertIn("2 pending", facts_row.group(0))
+        tasks_row = re.search(
+            r'<li class="health-row" data-sync-table="tasks">.*?</li>', body, re.S
+        )
+        self.assertIsNotNone(tasks_row)
+        self.assertIn("version 2", tasks_row.group(0))
+        self.assertIn("push cursor 0", tasks_row.group(0))
+        self.assertIn("2 pending", tasks_row.group(0))
+        self.assertIn('data-sync-device="peer-a"', body)
+        self.assertIn("last seen {}".format(ui._health_time(seen)), body)
+        self.assertIn("ack v2", body)
+        self.assertIn('data-sync-device="peer-b"', body)
+        self.assertIn("ack v0", body)
+        self.assertIn('data-sync-applied="1"', body)
+        self.assertIn('data-sync-conflicts="1"', body)
+        self.assertIn('data-sync-erased="1"', body)
+
+    def test_get_is_read_only_and_never_creates_device_id(self):
+        before = self._snapshot()
+        status, _, _ = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertEqual(before, self._snapshot())
+
+        self.conn.execute("DELETE FROM settings WHERE key = 'device.id'")
+        self.conn.commit()
+        before = self._snapshot()
+        status, _, body = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertIn('data-sync-convergence="not-registered"', body)
+        self.assertIn("not registered yet", body)
+        self.assertNotIn("data-sync-local-device", body)
+        after = self._snapshot()
+        self.assertEqual(before, after)
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT value FROM settings WHERE key = 'device.id'"
+            ).fetchone()
+        )
+
+    def test_device_ids_are_escaped(self):
+        hostile = "<script>alert(1)</script>"
+        self.conn.execute(
+            "INSERT INTO sync_devices(device_id, last_seen, last_ack_version) "
+            "VALUES(?, '2026-01-02T03:04:05+00:00', 1)",
+            (hostile,),
+        )
+        self.conn.commit()
+        status, _, body = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertNotIn(hostile, body)
+        self.assertIn(html.escape(hostile), body)
+        self.assertNotIn(" style=", body)
+        self.assertNotIn("<img", body)
+        self.assertNotRegex(body, r'(?:src|href)="https?://')
+
+    def test_unreadable_sync_state_degrades(self):
+        with mock.patch(
+            "daythread.ui._sync_status_section", side_effect=RuntimeError("boom")
+        ):
+            status, _, body = self.get("/ui/system")
+        self.assertEqual(status, 200)
+        self.assertIn("data-sync-status-panel", body)
+        self.assertIn("Sync state is unreadable.", body)
+        self.assertIn("data-connector-health-panel", body)
+        self.assertIn("data-scheduler-panel", body)
+
+
 class FactWhy(UiV2Test):
     def add_fact(self, **kwargs):
         fact = memory.add_fact(

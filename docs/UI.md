@@ -99,6 +99,12 @@ Rules: one focus only. If the agent has nothing to suggest, show a calm empty st
 4. Grouped sections with a head (`h2` + count/note) and a list.
 5. Inline actions; destructive actions live behind a `<details>` disclosure.
 
+### System health page (`/ui/system`)
+
+1. Page head + read-only framing.
+2. Health summary, Scheduler, Webhook expiry, Circuit breakers, Connector sync.
+3. Read-only **Sync status** panel (`data-sync-status-panel`): local device id, one row per `SYNCABLE_TABLES` table (version, push cursor, pending), peer devices from `sync_devices`, and counts for applied ops, open conflicts (link to `/ui/conflicts`) and erased rows. It renders ids, versions, cursors, counts and timestamps only — no payload values and no write action.
+
 ## 5. Connector surface
 
 Every connector card answers, in order:
@@ -124,6 +130,10 @@ Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focus
 | Loading | Server-rendered pages have no spinner. A form submit disables nothing; the redirect is the feedback. |
 | Success | One-shot flash cookie on the 303, rendered as `role="status"`, then cleared. |
 | Disabled / unavailable | Explain the missing prerequisite and give the exact command. |
+| Sync in sync | `in-sync` convergence when every table's version minus push cursor is zero. |
+| Sync pending | `pending` convergence with the summed pending rows (`{n} pending`). |
+| Sync not registered | `not-registered` when `settings.device.id` is absent; reads the sync tables without creating the setting and shows `not registered yet`. |
+| Sync unreadable | Keep the rest of `/ui/system`; the Sync status panel shows `Sync state is unreadable.` |
 
 ## 7. Accessibility
 
