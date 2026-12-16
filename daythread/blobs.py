@@ -126,10 +126,17 @@ def _chunk_path(home: Path, digest: str) -> Path:
     return Path(home) / "blobs" / "chunks" / digest
 
 
-def _blob_id(master_key: bytes, data: bytes) -> str:
-    return hmac.new(
-        master_key, b"daythread.blob.id.v1:" + data, hashlib.sha256
-    ).hexdigest()
+def _blob_id(master_key: bytes, data: bytes, chunk_size: int) -> str:
+    # chunk_size is part of the id so the same plaintext chunked two ways
+    # cannot derive the same per-blob key/nonce for different chunk boundaries
+    # (which would reuse an AES-GCM nonce under one key).
+    label = (
+        b"daythread.blob.id.v1:"
+        + str(int(chunk_size)).encode("ascii")
+        + b":"
+        + data
+    )
+    return hmac.new(master_key, label, hashlib.sha256).hexdigest()
 
 
 def _blob_key(master_key: bytes, blob_id: str) -> bytes:
@@ -286,7 +293,7 @@ def add_bytes(
     if len(payload) > MAX_MANIFEST_CHUNKS * MAX_CHUNK_SIZE:
         raise ValidationError("blob is larger than the manifest entry cap allows")
     master_key = crypto.load_master_key_material(home)
-    blob_id = _blob_id(master_key, payload)
+    blob_id = _blob_id(master_key, payload, size)
     existing = conn.execute("SELECT * FROM blobs WHERE id = ?", (blob_id,)).fetchone()
     if existing is not None and existing["deleted_at"] is None:
         manifest = _load_manifest(existing)
@@ -412,7 +419,10 @@ def restore(
         raise ValidationError("blob restore path escapes the blob root")
     master_key = crypto.load_master_key_material(home)
     plaintext = _decrypt_manifest(conn, home, manifest, master_key)
-    if not hmac.compare_digest(_blob_id(master_key, plaintext), manifest["blob_id"]):
+    if not hmac.compare_digest(
+        _blob_id(master_key, plaintext, int(manifest["chunk_size"])),
+        manifest["blob_id"],
+    ):
         raise BlobIntegrityError("restored blob content does not match its blob id")
     if dest.exists():
         try:
@@ -812,12 +822,9 @@ def pull(
                 except OSError:
                     present = False
             if present:
-                conn.execute(
-                    "UPDATE blob_chunks SET uploaded_at = COALESCE(uploaded_at, ?) "
-                    "WHERE blob_id = ? AND idx = ?",
-                    (utc_now(), row["id"], idx),
-                )
-                conn.commit()
+                # Local presence says nothing about relay presence: do not
+                # set uploaded_at here, or push() would skip an upload the
+                # relay never received.
                 skipped += 1
                 skipped_here += 1
                 continue
@@ -853,12 +860,14 @@ def pull(
                     )
                 )
             _write_chunk(home, digest, accepted)
-            conn.execute(
-                "UPDATE blob_chunks SET uploaded_at = COALESCE(uploaded_at, ?) "
-                "WHERE blob_id = ? AND idx = ?",
-                (utc_now(), row["id"], idx),
-            )
-            conn.commit()
+            if fetcher is None:
+                # A successful relay GET confirms the chunk is on the relay.
+                conn.execute(
+                    "UPDATE blob_chunks SET uploaded_at = COALESCE(uploaded_at, ?) "
+                    "WHERE blob_id = ? AND idx = ?",
+                    (utc_now(), row["id"], idx),
+                )
+                conn.commit()
             fetched += 1
             fetched_here += 1
             total_bytes += len(accepted)

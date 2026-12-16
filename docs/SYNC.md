@@ -318,11 +318,14 @@ chunks (`daythread.blobs`, schema v49). The manifest row in `blobs` is ordinary
 synced state; only encrypted ciphertext chunks ever leave the device.
 
 - **Identity and keys.** The blob id is
-  `HMAC-SHA256(master_key, "daythread.blob.id.v1:" + plaintext)`. Each blob gets
-  a key derived from the master key and the blob id, and each chunk a
-  deterministic nonce derived from the master key, blob id and chunk index. The
-  relay therefore sees a stable blob id but cannot tell two uploads with the
-  same content apart, and cannot derive keys.
+  `HMAC-SHA256(master_key, "daythread.blob.id.v1:" + chunk_size + ":" + plaintext)`.
+  Binding `chunk_size` into the id keeps the same plaintext chunked two ways
+  from deriving the same per-blob key and nonce for different chunk boundaries
+  (which would reuse an AES-GCM nonce). Each blob gets a key derived from the
+  master key and the blob id, and each chunk a deterministic nonce derived from
+  the master key, blob id and chunk index. The relay therefore sees a stable
+  blob id but cannot tell two uploads with the same content apart, and cannot
+  derive keys.
 - **Chunks.** Plaintext is split into `chunk_size` pieces (default 1 MiB,
   bounds 1 KiB..8 MiB, at most 4096 chunks per manifest). Each piece is
   AES-256-GCM encrypted with AAD `daythread.blob.v1:<blob_id>:<idx>`; the stored
@@ -336,14 +339,17 @@ synced state; only encrypted ciphertext chunks ever leave the device.
   `home/blobs/files/<path>` (or `--root`); if that path already exists with
   different content, the restored copy is written as
   `<name>.conflict-<blob_id[:8]>` so neither file is lost.
-- **Transfer.** `push` skips chunks already marked `uploaded_at`, probes the
-  relay with HEAD for chunks that exist locally but are not marked uploaded (so
-  an interrupted upload resumes), and PUTs only the missing ciphertext chunks,
+- **Transfer.** `uploaded_at` records confirmed relay presence only: a
+  successful HEAD probe, PUT, or relay GET sets it; local presence alone never
+  does. `push` skips chunks already marked `uploaded_at`, probes the relay with
+  HEAD for chunks that exist locally but are not marked uploaded (so an
+  interrupted upload resumes), and PUTs only the missing ciphertext chunks,
   committing each chunk row as it lands. `pull` skips chunks already present
-  locally, fetches the rest, verifies `sha256(body) == hash`, discards a
-  mismatched chunk and refetches up to 3 attempts; exhaustion raises
-  `BlobIntegrityError` (`blob_integrity`). The relay stores chunks as opaque
-  files under `blobs/chunks/<hash>` and never sees the manifest or paths.
+  locally (without marking them uploaded), fetches the rest, verifies
+  `sha256(body) == hash`, discards a mismatched chunk and refetches up to 3
+  attempts; exhaustion raises `BlobIntegrityError` (`blob_integrity`). The
+  relay stores chunks as opaque files under `blobs/chunks/<hash>` and never
+  sees the manifest or paths.
 - **Relay access and retention.** Relay chunk endpoints require the admin
   token or a valid device token; a revoked device token is refused with 403.
   The relay verifies `sha256(body) == hash` on PUT, enforces an optional

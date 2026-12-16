@@ -328,6 +328,79 @@ class BlobSyncTest(unittest.TestCase):
         )
         self.assertEqual(restored.read_bytes(), b"safe")
 
+    def test_same_content_different_chunk_size_derives_distinct_blobs(self):
+        data = b"same plaintext, two different chunkings" * 300
+        small = blobs.add_bytes(
+            self.conn, self.home, "notes/small.bin", data, chunk_size=1024
+        )
+        large = blobs.add_bytes(
+            self.conn, self.home, "notes/large.bin", data, chunk_size=4096
+        )
+        self.assertNotEqual(small["blob_id"], large["blob_id"])
+        self.assertEqual(len(small["chunks"]), (len(data) + 1023) // 1024)
+        self.assertEqual(len(large["chunks"]), (len(data) + 4095) // 4096)
+        nonce_small = (
+            self.home / "blobs" / "chunks" / small["chunks"][0]["hash"]
+        ).read_bytes()[:12]
+        nonce_large = (
+            self.home / "blobs" / "chunks" / large["chunks"][0]["hash"]
+        ).read_bytes()[:12]
+        self.assertNotEqual(nonce_small, nonce_large)
+        # Same plaintext and same chunk size stay content-addressed.
+        again = blobs.add_bytes(
+            self.conn, self.home, "notes/small-copy.bin", data, chunk_size=1024
+        )
+        self.assertEqual(again["blob_id"], small["blob_id"])
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 2
+        )
+        blobs.push(self.conn, self.home, self.relay.url, "relay-token")
+        self.assertEqual(
+            len(self._relay_chunks()),
+            len(small["chunks"]) + len(large["chunks"]),
+        )
+        for manifest in (small, large):
+            restored = blobs.restore(self.conn, self.home, manifest["blob_id"])
+            self.assertEqual(restored.read_bytes(), data)
+
+    def test_pull_does_not_mark_local_chunks_as_uploaded(self):
+        data = b"local chunks are not relay chunks" * 200
+        manifest = blobs.add_bytes(
+            self.conn, self.home, "notes/local.bin", data, chunk_size=1024
+        )
+        # Local chunks exist from add_bytes, but the relay has nothing yet.
+        pulled = blobs.pull(self.conn, self.home, self.relay.url, "relay-token")
+        self.assertEqual(pulled["fetched"], 0)
+        self.assertEqual(pulled["skipped"], len(manifest["chunks"]))
+        uploaded = self.conn.execute(
+            "SELECT COUNT(*) FROM blob_chunks WHERE uploaded_at IS NOT NULL"
+        ).fetchone()[0]
+        self.assertEqual(uploaded, 0)
+        self.assertEqual(self._relay_chunks(), [])
+        # push must upload every chunk instead of trusting local presence.
+        pushed = blobs.push(self.conn, self.home, self.relay.url, "relay-token")
+        self.assertEqual(pushed["uploaded"], len(manifest["chunks"]))
+        self.assertEqual(len(self._relay_chunks()), len(manifest["chunks"]))
+        # A second device syncs the manifest and pulls intact chunks.
+        home_b, conn_b = self._second_home()
+        bundle = sync.build_delta_bundle(self.conn, self.PASSPHRASE, full=True)
+        sync.apply_delta(conn_b, bundle, self.PASSPHRASE)
+        pulled_b = blobs.pull(conn_b, home_b, self.relay.url, "relay-token")
+        self.assertEqual(pulled_b["fetched"], len(manifest["chunks"]))
+        self.assertEqual(
+            blobs.restore(conn_b, home_b, manifest["blob_id"]).read_bytes(), data
+        )
+        # A real relay GET confirms remote presence, so a later push skips.
+        uploaded_b = conn_b.execute(
+            "SELECT COUNT(*) FROM blob_chunks WHERE uploaded_at IS NOT NULL"
+        ).fetchone()[0]
+        self.assertEqual(uploaded_b, len(manifest["chunks"]))
+        second_push = blobs.push(
+            conn_b, home_b, self.relay.url, "relay-token"
+        )
+        self.assertEqual(second_push["uploaded"], 0)
+        self.assertEqual(second_push["skipped"], len(manifest["chunks"]))
+
     def test_delete_tombstone_propagates_to_peer(self):
         manifest = blobs.add_bytes(
             self.conn, self.home, "notes/delete-me.txt", b"tombstone payload"
