@@ -508,6 +508,91 @@ class RelayV2Test(unittest.TestCase):
         self.assertEqual(body["error"], "validation_error")
         self.assertEqual(slot_path.read_bytes(), before)
 
+    def test_v1_bundle_non_string_created_at_rejected(self):
+        server = self._server(device_tokens={self.id_a: "device-token"})
+        status, _, _, _, _ = self._signed_put(
+            server,
+            self.id_a,
+            self._bundle(created_at="2026-12-16T00:00:00+00:00"),
+        )
+        self.assertEqual(status, 200)
+        slot_path = server.directory / "{}.json".format(self.id_a)
+        before = slot_path.read_bytes()
+        for bad in (12345, ["2026-12-16T00:00:00+00:00"], {"at": "now"}, ""):
+            legacy = sync.build_bundle(self.conn_a, "pw")
+            self.assertEqual(legacy["format"], "daythread.sync.v1")
+            legacy["created_at"] = bad
+            raw = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
+            status, body, _, _ = self._send(
+                server,
+                "PUT",
+                "/v1/bundles/{}".format(self.id_a),
+                "device-token",
+                raw,
+            )
+            self.assertEqual(status, 400, "created_at {!r}".format(bad))
+            self.assertEqual(body["error"], "validation_error")
+            self.assertEqual(slot_path.read_bytes(), before)
+
+    def test_v1_bundle_invalid_created_at_never_stored(self):
+        server = self._server(device_tokens={self.id_a: "device-token"})
+        slot_path = server.directory / "{}.json".format(self.id_a)
+        for bad in ("missing", 12345, "2026-12-16T00:00:00", "not-a-timestamp"):
+            legacy = sync.build_bundle(self.conn_a, "pw")
+            if bad == "missing":
+                legacy.pop("created_at", None)
+            else:
+                legacy["created_at"] = bad
+            raw = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
+            status, body, _, _ = self._send(
+                server,
+                "PUT",
+                "/v1/bundles/{}".format(self.id_a),
+                "device-token",
+                raw,
+            )
+            self.assertEqual(status, 400, "created_at {!r}".format(bad))
+            self.assertEqual(body["error"], "validation_error")
+            self.assertFalse(slot_path.exists())
+
+    def test_v1_bundle_valid_timestamp_ordering_and_replacement(self):
+        server = self._server(device_tokens={self.id_a: "device-token"})
+        slot_path = server.directory / "{}.json".format(self.id_a)
+        signed_newer = self._bundle(created_at="2026-12-16T00:00:00+00:00")
+        status, _, _, _, _ = self._signed_put(server, self.id_a, signed_newer)
+        self.assertEqual(status, 200)
+        before = slot_path.read_bytes()
+
+        stale = sync.build_bundle(self.conn_a, "pw")
+        stale["created_at"] = "2020-01-01T00:00:00+00:00"
+        raw_stale = json.dumps(stale, ensure_ascii=False).encode("utf-8")
+        status, body, _, _ = self._send(
+            server,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_a),
+            "device-token",
+            raw_stale,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"], "stale_bundle")
+        self.assertEqual(slot_path.read_bytes(), before)
+
+        newer = sync.build_bundle(self.conn_a, "pw")
+        newer["created_at"] = "2026-12-17T00:00:00+00:00"
+        raw_newer = json.dumps(newer, ensure_ascii=False).encode("utf-8")
+        status, body, _, _ = self._send(
+            server,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_a),
+            "device-token",
+            raw_newer,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["device_id"], self.id_a)
+        stored = json.loads(slot_path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["created_at"], "2026-12-17T00:00:00+00:00")
+        self.assertEqual(stored["format"], "daythread.sync.v1")
+
     # -- signatures ------------------------------------------------------
     def test_unsigned_v2_bundle_rejected(self):
         server = self._server()

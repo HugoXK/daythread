@@ -336,15 +336,16 @@ writes, quotas, replay/freshness checks, acknowledgement-aware GC and metrics:
   expires at `max(received_at, signed_timestamp) + window`, so a future-dated
   timestamp cannot make its nonce expire while the request is still inside the
   freshness window. A timestamp outside the 300-second window is refused with
-  `401 stale_request`. A `daythread.sync.v2` bundle's `created_at` must carry an
-  explicit timezone (a naive value answers `400 validation_error`). A bundle
-  older than the one already stored for that slot is refused with `409
-  stale_bundle` even with a fresh nonce, so a captured old request cannot roll
-  a slot back; if the incoming or stored timestamp is missing, non-string,
-  ambiguous or unparseable the PUT is refused with `400 validation_error`
-  instead of dropping the connection or replacing the stored bundle. A
-  `daythread.sync.v1` bundle therefore still needs a comparable `created_at`
-  when it replaces an existing bundle.
+  `401 stale_request`. Every bundle PUT (`daythread.sync.v1` and
+  `daythread.sync.v2`) must carry a timezone-aware ISO-8601 `created_at`
+  (missing, non-string, naive or unparseable values answer `400
+  validation_error` before anything is stored; `v1` bundles stay unsigned for
+  compatibility but obey the same timestamp rule). A bundle older than the one
+  already stored for that slot is refused with `409 stale_bundle` even with a
+  fresh nonce, so a captured old request cannot roll a slot back; if the
+  stored timestamp is missing, non-string, ambiguous or unparseable the PUT is
+  refused with `400 validation_error` instead of dropping the connection or
+  replacing the stored bundle.
 - **Quotas.** `devices.json` entries may carry `quota: {bytes, bundles, rate}`
   (also set via `dt relay devices add --quota-bytes/--quota-bundles/--rate-limit`).
   `bytes` caps one bundle PUT's opaque size, `bundles` caps active + acked

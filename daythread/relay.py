@@ -946,9 +946,6 @@ def _make_handler(owner: RelayServer):
                     self._signature_failure("bundle claims another device id")
                     self._json(403, {"error": "device_mismatch"})
                     return
-                if not _valid_iso_timestamp(bundle.get("created_at")):
-                    self._json(400, {"error": "validation_error"})
-                    return
             else:
                 _unused, error = self._verify_signature(
                     config,
@@ -962,6 +959,11 @@ def _make_handler(owner: RelayServer):
                     status, code = error
                     self._json(status, {"error": code})
                     return
+            # Every bundle format (v1 and v2) must carry a comparable,
+            # timezone-aware created_at before it can be stored or ordered.
+            if not _valid_iso_timestamp(bundle.get("created_at")):
+                self._json(400, {"error": "validation_error"})
+                return
             for key in ("salt", "nonce", "ciphertext"):
                 if key not in bundle:
                     self._json(400, {"error": "missing field: {}".format(key)})
