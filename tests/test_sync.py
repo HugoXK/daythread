@@ -10,12 +10,13 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import blobs, cli, crypto, memory, relay, runtime, sync
+from daythread import blobs, cli, crypto, memory, relay, runtime, sync, syncops
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import (
     BlobIntegrityError,
     BlobStoreFull,
     DaythreadError,
+    NotFoundError,
     ProviderError,
     ValidationError,
 )
@@ -326,6 +327,28 @@ class BlobSyncTest(unittest.TestCase):
             self.conn, self.home, manifest["blob_id"], target="nested/ok.txt"
         )
         self.assertEqual(restored.read_bytes(), b"safe")
+
+    def test_delete_tombstone_propagates_to_peer(self):
+        manifest = blobs.add_bytes(
+            self.conn, self.home, "notes/delete-me.txt", b"tombstone payload"
+        )
+        blobs.push(self.conn, self.home, self.relay.url, "relay-token")
+        home_b, conn_b = self._second_home()
+        before_delete = syncops.vector(self.conn)
+        bundle = sync.build_delta_bundle(self.conn, self.PASSPHRASE, full=True)
+        sync.apply_delta(conn_b, bundle, self.PASSPHRASE)
+        blobs.pull(conn_b, home_b, self.relay.url, "relay-token")
+        blobs.delete(self.conn, self.home, manifest["blob_id"])
+        delta = sync.build_delta_bundle(self.conn, self.PASSPHRASE, since=before_delete)
+        applied = sync.apply_delta(conn_b, delta, self.PASSPHRASE)
+        self.assertEqual(applied["deleted"].get("blobs"), 1)
+        row = conn_b.execute(
+            "SELECT deleted_at FROM blobs WHERE id = ?", (manifest["blob_id"],)
+        ).fetchone()
+        self.assertIsNotNone(row["deleted_at"])
+        self.assertEqual(blobs.status(conn_b, home_b)["tombstones"], 1)
+        with self.assertRaises(NotFoundError):
+            blobs.restore(conn_b, home_b, manifest["blob_id"])
 
     def test_hash_mismatch_discard_and_refetch(self):
         data = b"refetch me" * 300
