@@ -2771,6 +2771,42 @@ def _migrate_v48(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v49(conn: sqlite3.Connection) -> None:
+    # #80 (S04): encrypted, chunked blob sync. ``blobs`` rows carry the local
+    # metadata and manifest (synced as a manifest op); ``blob_chunks`` tracks
+    # which ciphertext chunks a device has uploaded/pulled. No row is
+    # backfilled: attachments were not synced before this build.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS blobs (
+            id            TEXT PRIMARY KEY,
+            path          TEXT NOT NULL,
+            size          INTEGER NOT NULL,
+            chunk_size    INTEGER NOT NULL,
+            manifest_json TEXT NOT NULL,
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL,
+            deleted_at    TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_blobs_path ON blobs(path);
+        CREATE INDEX IF NOT EXISTS idx_blobs_deleted_at ON blobs(deleted_at);
+        CREATE TABLE IF NOT EXISTS blob_chunks (
+            blob_id     TEXT NOT NULL,
+            idx         INTEGER NOT NULL,
+            hash        TEXT NOT NULL,
+            size        INTEGER NOT NULL,
+            uploaded_at TEXT,
+            PRIMARY KEY (blob_id, idx)
+        );
+        CREATE INDEX IF NOT EXISTS idx_blob_chunks_hash ON blob_chunks(hash);
+        """,
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_state(entity_table, last_version) VALUES ('blobs', 0)"
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2930,6 +2966,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         48,
         "bitemporal fact valid and recorded time",
         _migrate_v48,
+        destructive=True,
+    ),
+    # v49 adds the blob and blob_chunks tables; a v48 binary does not know
+    # them, so a revert needs a restored copy.
+    Migration(
+        49,
+        "encrypted chunked blob sync",
+        _migrate_v49,
         destructive=True,
     ),
 )

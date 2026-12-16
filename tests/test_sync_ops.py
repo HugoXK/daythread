@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from daythread import commitments, crypto, entities, memory, privacy, sync, syncops, tools
+from daythread import blobs, commitments, crypto, entities, memory, privacy, sync, syncops, tools
 from daythread.db import canonical, connect, init_db, utc_now
 from daythread.errors import BackupError
 
@@ -111,6 +111,7 @@ class SyncOpsTest(unittest.TestCase):
         tools.task_done(ctx, {"id": task.data["task_id"]})
         commitment = commitments.propose(self.conn, "send the deck", due_at="2030-01-01")
         commitments.confirm(self.conn, commitment["id"], due_at="2030-01-01")
+        blobs.add_bytes(self.conn, self.home, "notes/op.txt", b"op payload")
 
         tables = {row["entity_table"] for row in self.ops()}
         self.assertEqual(tables, set(syncops.SYNCABLE_TABLES))

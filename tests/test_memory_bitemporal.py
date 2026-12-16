@@ -74,7 +74,7 @@ class MigrationV48Test(BitemporalBase):
             (T1,),
         )
         conn.commit()
-        self.assertEqual(migrations.migrate(conn), 48)
+        self.assertEqual(migrations.migrate(conn, target=48, snapshot=False), 48)
         fact = conn.execute("SELECT * FROM facts WHERE id = 'legacy'").fetchone()
         self.assertEqual(fact["recorded_at"], T2)
         hist = conn.execute("SELECT * FROM fact_history WHERE id = 'h1'").fetchone()

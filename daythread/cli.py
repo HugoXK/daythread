@@ -22,6 +22,7 @@ from . import (
     audit_sink,
     backup,
     bench,
+    blobs,
     breakers,
     brief,
     budgets,
@@ -1455,6 +1456,50 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="push the full v1 payload / re-apply the relay bundle from scratch",
         )
+    sync_blobs = sync_sub.add_parser(
+        "blobs", help="encrypted, chunked, resumable blob sync"
+    )
+    blobs_sub = sync_blobs.add_subparsers(dest="blobs_cmd", required=True)
+    blobs_push = blobs_sub.add_parser(
+        "push", help="upload missing ciphertext chunks to a relay"
+    )
+    blobs_pull = blobs_sub.add_parser(
+        "pull", help="fetch missing ciphertext chunks from a relay"
+    )
+    for command in (blobs_push, blobs_pull):
+        command.add_argument("--relay", required=True)
+        command.add_argument("--token", default=None)
+        command.add_argument("--token-env", default="DAYTHREAD_RELAY_TOKEN")
+        command.add_argument("--blob", default=None, help="limit to one blob id")
+        _json_option(command)
+    blobs_status = blobs_sub.add_parser(
+        "status", help="show blob count, bytes, chunks, tombstones and conflicts"
+    )
+    _json_option(blobs_status)
+    blobs_add = blobs_sub.add_parser(
+        "add", help="chunk, encrypt, and store a file under home/blobs"
+    )
+    blobs_add.add_argument("path", help="source file to add")
+    blobs_add.add_argument("--as", dest="rel_path", default=None, help="relative blob path")
+    blobs_add.add_argument(
+        "--chunk-size", type=int, default=blobs.DEFAULT_CHUNK_SIZE
+    )
+    _json_option(blobs_add)
+    blobs_restore = blobs_sub.add_parser(
+        "restore", help="decrypt a blob into home/blobs/files"
+    )
+    blobs_restore.add_argument("blob_id")
+    blobs_restore.add_argument("--to", dest="target", default=None, help="relative restore path")
+    blobs_restore.add_argument("--root", default=None, help="restore root directory")
+    _json_option(blobs_restore)
+    blobs_delete = blobs_sub.add_parser("delete", help="tombstone a blob")
+    blobs_delete.add_argument("blob_id")
+    _json_option(blobs_delete)
+    blobs_gc = blobs_sub.add_parser(
+        "gc", help="remove tombstones past retention and unreferenced chunks"
+    )
+    blobs_gc.add_argument("--retention-days", type=int, default=30)
+    _json_option(blobs_gc)
     sync_status = sync_sub.add_parser(
         "status", help="show the change log, cursors, and conflict count"
     )
@@ -5239,6 +5284,9 @@ def _render_conflict_value(value: Any) -> str:
 
 
 def _sync(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.sync_cmd == "blobs":
+        _sync_blobs(args, conn, home)
+        return
     if args.sync_cmd == "status":
         data = syncops.status(conn)
         if getattr(args, "as_json", False):
@@ -5402,6 +5450,110 @@ def _sync(args: argparse.Namespace, conn, home: Path) -> None:
                 info["created_at"], info["counts"].get("facts", 0), info["schema_version"]
             )
         )
+
+
+def _sync_blobs(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.blobs_cmd == "status":
+        data = blobs.status(conn, home)
+        if getattr(args, "as_json", False):
+            _print_json(data)
+        else:
+            print(
+                "blobs: {blobs} ({bytes} bytes, {chunks} chunk(s), "
+                "{local_chunks} local, {uploaded_chunks} on relay)".format(**data)
+            )
+            print(
+                "tombstones: {tombstones}, path conflicts: {conflicts}".format(**data)
+            )
+        return
+    if args.blobs_cmd == "add":
+        relative = args.rel_path or args.path
+        manifest = blobs.add_file(
+            conn,
+            home,
+            relative,
+            Path(args.path).expanduser(),
+            chunk_size=args.chunk_size,
+        )
+        if getattr(args, "as_json", False):
+            _print_json(manifest)
+        else:
+            print(
+                "blob {} stored: {} byte(s) in {} chunk(s) at {}".format(
+                    manifest["blob_id"],
+                    manifest["size"],
+                    len(manifest["chunks"]),
+                    manifest["path"],
+                )
+            )
+        return
+    if args.blobs_cmd == "push":
+        result = blobs.push(
+            conn,
+            home,
+            args.relay,
+            _relay_token(args),
+            blob_id=args.blob,
+        )
+        if getattr(args, "as_json", False):
+            _print_json(result)
+        else:
+            print(
+                "pushed {} chunk(s), {} already present ({} bytes)".format(
+                    result["uploaded"], result["skipped"], result["bytes"]
+                )
+            )
+        return
+    if args.blobs_cmd == "pull":
+        result = blobs.pull(
+            conn,
+            home,
+            args.relay,
+            _relay_token(args),
+            blob_id=args.blob,
+        )
+        if getattr(args, "as_json", False):
+            _print_json(result)
+        else:
+            print(
+                "pulled {} chunk(s), {} already local, {} refetched ({} bytes)".format(
+                    result["fetched"],
+                    result["skipped"],
+                    result["refetched"],
+                    result["bytes"],
+                )
+            )
+        return
+    if args.blobs_cmd == "restore":
+        root = Path(args.root).expanduser() if args.root else None
+        path = blobs.restore(
+            conn, home, args.blob_id, target=args.target, root=root
+        )
+        if getattr(args, "as_json", False):
+            _print_json({"path": str(path)})
+        else:
+            print("blob restored to {}".format(path))
+        return
+    if args.blobs_cmd == "delete":
+        result = blobs.delete(conn, home, args.blob_id)
+        if getattr(args, "as_json", False):
+            _print_json(result)
+        else:
+            print("blob {} deleted".format(result["blob_id"]))
+        return
+    if args.blobs_cmd == "gc":
+        result = blobs.gc(conn, home, retention_days=args.retention_days)
+        if getattr(args, "as_json", False):
+            _print_json(result)
+        else:
+            print(
+                "gc removed {} blob(s), {} unreferenced chunk(s) ({} bytes)".format(
+                    result["blobs_deleted"],
+                    result["chunks_deleted"],
+                    result["bytes_freed"],
+                )
+            )
+        return
 
 
 def _webhook(args: argparse.Namespace, conn, home: Path) -> None:
