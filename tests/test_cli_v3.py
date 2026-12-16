@@ -911,6 +911,46 @@ class GuardrailCliTest(unittest.TestCase):
         )
         self.assertEqual(code, 0, err)
 
+    def test_mcp_pin_and_allow_json_redact_env_values(self):
+        sentinel = "sentinel-secret-xyz"
+        command = "{} {}".format(sys.executable, shlex.quote(str(REGISTRY_FIXTURE)))
+        code, out, err = run_cli(
+            [
+                "--home", str(self.home), "--json", "mcp", "add", "reg",
+                "--command", command,
+                "--env", "API_KEY={}".format(sentinel),
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = run_cli(
+            [
+                "--home", str(self.home), "--json", "mcp", "allow", "reg",
+                "--tool", "echo",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(sentinel, out)
+        allowed = json.loads(out)
+        self.assertEqual(allowed["allowed_tools"], ["echo"])
+        self.assertNotIn("env", allowed)
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "mcp", "pin", "reg"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(sentinel, out)
+        pinned = json.loads(out)
+        self.assertNotIn("env", pinned)
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "mcp", "verify", "reg"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(sentinel, out)
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "mcp", "trust"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(sentinel, out)
+
     def test_scan_opens_no_socket(self):
         with mock.patch(
             "socket.socket", side_effect=AssertionError("socket opened")

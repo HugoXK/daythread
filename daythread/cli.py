@@ -4596,6 +4596,13 @@ def _model_local(args: argparse.Namespace, conn) -> None:
         args.exit_code = 1
 
 
+def _public_mcp_server(server: Dict[str, Any]) -> Dict[str, Any]:
+    """Return an MCP server row without env values for JSON output."""
+    public = dict(server)
+    public.pop("env", None)
+    return public
+
+
 def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
     if args.mcp_cmd == "add":
         parts = shlex.split(args.command)
@@ -4649,7 +4656,7 @@ def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
             max_concurrency=getattr(args, "max_concurrency", None),
         )
         if args.as_json:
-            _print_json(server)
+            _print_json(_public_mcp_server(server))
         else:
             print(
                 "pinned MCP server {} ({})".format(
@@ -4690,7 +4697,7 @@ def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
     elif args.mcp_cmd == "allow":
         server = mcp.allow_tool(conn, args.id, args.tool, remove=args.remove)
         if args.as_json:
-            _print_json(server)
+            _print_json(_public_mcp_server(server))
         else:
             allowed = server.get("allowed_tools")
             print(

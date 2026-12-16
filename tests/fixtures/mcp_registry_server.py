@@ -7,6 +7,14 @@ import time
 
 
 def _tools(schema):
+    if schema == "v3":
+        return _tools("v2") + [
+            {
+                "name": "third",
+                "description": "Added in v3.",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ]
     if schema == "v2":
         return [
             {

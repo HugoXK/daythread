@@ -162,6 +162,85 @@ class McpRegistryTest(unittest.TestCase):
         self.assertTrue(failed["pinned"])
         self.assertEqual(len(failed["binary_hash"]), 64)
 
+    def test_version_probe_uses_restricted_env(self):
+        token_name = "DSH_SECRET_GH_TOKEN_MAIN"
+        sentinel_name = "DAYTHREAD_TEST_SECRET"
+        os.environ[token_name] = "probe-token-secret"
+        os.environ[sentinel_name] = "probe-sentinel"
+        dump = self.home / "probe-env.json"
+        script = (
+            "import json, os, sys\n"
+            "open(sys.argv[1], 'w').write(json.dumps(sorted(os.environ)))\n"
+            "print('probe-server 1.0')\n"
+        )
+        try:
+            server = mcp.add_server(
+                self.conn,
+                "probe-env",
+                sys.executable,
+                ["-c", script, str(dump)],
+                env={"MCP_TEST_SCHEMA": "v1", "EXTRA_TOKEN": "configured"},
+                probe_version=True,
+            )
+            self.assertEqual(server["version"], "probe-server 1.0")
+            probed = set(json.loads(dump.read_text()))
+            self.assertEqual(probed, set(mcp._base_env()))
+            for name in (
+                token_name,
+                sentinel_name,
+                "MCP_TEST_SCHEMA",
+                "EXTRA_TOKEN",
+            ):
+                self.assertNotIn(name, probed)
+            dump.unlink()
+            mcp.pin_server(self.conn, "probe-env", probe_version=True)
+            probed_pin = set(json.loads(dump.read_text()))
+            self.assertEqual(probed_pin, set(mcp._base_env()))
+            self.assertNotIn(token_name, probed_pin)
+            self.assertNotIn(sentinel_name, probed_pin)
+            self.assertNotIn("MCP_TEST_SCHEMA", probed_pin)
+        finally:
+            os.environ.pop(token_name, None)
+            os.environ.pop(sentinel_name, None)
+
+    def test_duplicate_add_is_refused_without_touching_existing_row(self):
+        self._add(
+            "dup",
+            env={"KNOWN": "v1"},
+            allowed_tools=["echo"],
+            version="1.0",
+        )
+        self.conn.execute(
+            "UPDATE mcp_servers SET schema_hash = ? WHERE id = 'dup'",
+            ("schema-baseline",),
+        )
+        self.conn.commit()
+        before = mcp.get_server(self.conn, "dup")
+        with self.assertRaises(ValidationError) as exc:
+            mcp.add_server(
+                self.conn,
+                "dup",
+                sys.executable,
+                [str(REGISTRY_FIXTURE)],
+                {"KNOWN": "v2"},
+                probe_version=False,
+            )
+        self.assertIn("dt mcp remove dup", str(exc.exception))
+        after = mcp.get_server(self.conn, "dup")
+        for field in (
+            "env",
+            "allowed_tools",
+            "schema_hash",
+            "pinned_at",
+            "binary_hash",
+            "version",
+            "limits",
+        ):
+            self.assertEqual(after[field], before[field], field)
+        self.assertEqual(after["allowed_tools"], ["echo"])
+        self.assertEqual(after["schema_hash"], "schema-baseline")
+        self.assertEqual(len(self._audits("mcp.server.added")), 1)
+
     def test_env_values_never_enter_hash_audit_or_trust_output(self):
         secret = "supersecretvalue-123"
         server = self._add(
@@ -357,6 +436,44 @@ class McpRegistryTest(unittest.TestCase):
             "v2",
         )
 
+    def test_consecutive_schema_drifts_diff_from_approved_baseline(self):
+        self._add(env={"MCP_TEST_SCHEMA": "v1"})
+        mcp.server_tools(self.conn, "reg", cwd=self.home)
+        self.conn.execute(
+            "UPDATE mcp_servers SET env = ? WHERE id = 'reg'",
+            (canonical({"MCP_TEST_SCHEMA": "v2"}),),
+        )
+        self.conn.commit()
+        with self.assertRaises(PolicyDeniedError):
+            mcp.server_tools(self.conn, "reg", cwd=self.home)
+        # A second drift arrives before the operator accepted the first one.
+        self.conn.execute(
+            "UPDATE mcp_servers SET env = ? WHERE id = 'reg'",
+            (canonical({"MCP_TEST_SCHEMA": "v3"}),),
+        )
+        self.conn.commit()
+        with self.assertRaises(PolicyDeniedError) as exc:
+            mcp.server_tools(self.conn, "reg", cwd=self.home)
+        self.assertIn("extra", str(exc.exception))
+        self.assertIn("third", str(exc.exception))
+        diff = mcp.diff_schema(self.conn, "reg")
+        self.assertTrue(diff["drift"])
+        self.assertEqual(diff["added"], ["extra", "third"])
+        self.assertEqual(diff["removed"], ["slow"])
+        self.assertEqual(diff["changed"], ["echo"])
+        accepted = mcp.diff_schema(self.conn, "reg", accept=True)
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(accepted["added"], ["extra", "third"])
+        self.assertEqual(accepted["removed"], ["slow"])
+        history = self._history()
+        approved = [row for row in history if int(row["approved"]) == 1]
+        self.assertEqual(len(approved), 2)
+        self.assertEqual(approved[-1]["schema_hash"], accepted["schema_hash"])
+        self.assertEqual(
+            {tool["name"] for tool in mcp.server_tools(self.conn, "reg", cwd=self.home)},
+            {"echo", "hidden", "extra", "third"},
+        )
+
     def test_unchanged_schema_calls_without_a_prompt(self):
         self._add()
         mcp.server_tools(self.conn, "reg", cwd=self.home)
@@ -470,8 +587,13 @@ class McpRegistryTest(unittest.TestCase):
             {"timeout_seconds": 0},
             {"timeout_seconds": -1},
             {"timeout_seconds": "fast"},
+            {"timeout_seconds": float("nan")},
+            {"timeout_seconds": float("inf")},
+            {"timeout_seconds": float("-inf")},
             {"max_concurrency": 0},
             {"max_concurrency": 1.5},
+            {"max_concurrency": float("nan")},
+            {"max_concurrency": float("inf")},
             {"max_concurrency": True},
             {"unknown": 1},
         ):

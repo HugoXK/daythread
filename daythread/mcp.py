@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -246,8 +247,13 @@ def _pin_hash(
     return resolved_command, resolved_args, digest.hexdigest()
 
 
-def _probe_version(command: str, args: List[str]) -> Optional[str]:
+def _probe_version(
+    command: str,
+    args: List[str],
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
     argv = [command] + list(args) + ["--version"]
+    probe_env = dict(_base_env() if env is None else env)
     try:
         proc = subprocess.Popen(
             argv,
@@ -255,6 +261,7 @@ def _probe_version(command: str, args: List[str]) -> Optional[str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=probe_env,
             start_new_session=(os.name == "posix"),
         )
     except OSError:
@@ -286,6 +293,8 @@ def _validate_limits(limits: Any) -> Dict[str, Any]:
             raise ValidationError("unknown MCP limit: {}".format(key))
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValidationError("MCP limit {} must be a number".format(key))
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValidationError("MCP limit {} must be finite".format(key))
         if key == "max_concurrency":
             if isinstance(value, float) and not value.is_integer():
                 raise ValidationError("MCP limit max_concurrency must be an integer")
@@ -387,6 +396,12 @@ def add_server(
     if not command:
         raise ValidationError("command is required")
     validate_command(conn, command)
+    if conn.execute("SELECT 1 FROM mcp_servers WHERE id = ?", (server_id,)).fetchone():
+        raise ValidationError(
+            "MCP server {} is already registered; remove it first with `dt mcp remove {}`".format(
+                server_id, server_id
+            )
+        )
     if allowed_tools is not None:
         if not isinstance(allowed_tools, (list, tuple)) or any(
             not isinstance(item, str) or not item.strip() for item in allowed_tools
@@ -398,13 +413,13 @@ def add_server(
     if version is not None:
         probed_version = str(version).strip() or None
     elif probe_version:
-        probed_version = _probe_version(resolved_command, resolved_args)
+        probed_version = _probe_version(resolved_command, resolved_args, _base_env())
     else:
         probed_version = None
     pinned_at = utc_now()
     conn.execute(
         """
-        INSERT OR REPLACE INTO mcp_servers(
+        INSERT INTO mcp_servers(
             id, command, args, env, status, created_at, last_error,
             version, binary_hash, schema_hash, allowed_tools_json, limits_json, pinned_at
         )
@@ -481,7 +496,7 @@ def pin_server(
     if version is not None:
         probed_version = str(version).strip() or None
     elif probe_version:
-        probed_version = _probe_version(resolved_command, resolved_args)
+        probed_version = _probe_version(resolved_command, resolved_args, _base_env())
     else:
         probed_version = server.get("version")
     pinned_at = utc_now()
@@ -671,8 +686,20 @@ def _latest_history(conn, server_id: str):
     ).fetchone()
 
 
+def _approved_history(conn, server_id: str):
+    return conn.execute(
+        """
+        SELECT * FROM mcp_schema_history
+         WHERE server_id = ? AND approved = 1
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1
+        """,
+        (server_id,),
+    ).fetchone()
+
+
 def _history_tools(conn, server_id: str) -> List[Dict[str, Any]]:
-    row = _latest_history(conn, server_id)
+    row = _approved_history(conn, server_id)
     if row is None:
         return []
     try:
