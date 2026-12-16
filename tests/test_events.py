@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from daythread import crypto, events, notify, runtime, sync, ui
+from daythread import crypto, events, identity, notify, runtime, sync, ui
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
 from daythread.relay import RelayServer
@@ -489,7 +489,13 @@ class EventProducerTest(unittest.TestCase):
     def test_a_sync_push_emits_a_sync_event(self):
         set_setting(self.conn, "net.allow_private", "1")
         set_setting(self.conn, "net.allow_http", "1")
-        relay_server = RelayServer(self.home / "relay", token="relay-token", port=0).start()
+        device = identity.init_identity(self.conn, self.home, name="a")
+        relay_server = RelayServer(
+            self.home / "relay",
+            token="relay-token",
+            port=0,
+            trusted_devices={device["device_id"]: device["public_key"]},
+        ).start()
         self.addCleanup(relay_server.stop)
         sync.push(
             self.conn,

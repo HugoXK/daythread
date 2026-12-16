@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Relay v2 hardening (#81, compatibility slice; no core DB migration, schema
+  stays v50): `daythread/relay.py` now enforces per-device byte/bundle/rate
+  quotas (429 + `Retry-After`), signed writes (Ed25519 over method, path,
+  device, single-use persisted nonce, timestamp and body SHA-256 for
+  `daythread.sync.v2` bundles and blob chunk PUTs; v1 `--full` bundles remain
+  unsigned), `401 stale_request`, `409 replay_detected`, `409 stale_bundle`,
+  `403` for untrusted/revoked/cross-device signers, `503 verifier_unavailable`
+  when the verifier is unavailable, and `503 metadata_corrupt` on corrupt
+  `devices.json` (writes fail closed, reads keep the last good snapshot).
+  Successful pulls ack the applied digest (`POST /v1/bundles/<slot>/ack`);
+  GC keeps acknowledged snapshots and reports bytes freed; `GET /metrics`
+  exposes Prometheus counters/gauges and `.relay_state/relay.log` records
+  events with a hashed device id and no tokens, nonces or plaintext. CLI gains
+  `dt relay devices add --public-key/--quota-*/--rate-limit`, `dt relay
+  status`, `dt relay gc`, and `dt device list|show --json` now includes
+  `public_key`; `dt sync push` / `dt sync blobs push` sign with the local
+  identity (a `dt device init` hint when absent). Risk T3 (auth, crypto,
+  deletion). Undo recipe: stop the relay and restore `relay/` from backup or
+  git-tracked config; acked snapshots are copies, so deleting `.relay_state/`
+  resets replay/quota accounting; signed bundles cannot be un-signed once
+  accepted, so downgrade means reverting this commit and serving writes
+  token-only again (explicitly lowering security).
+
 - Sensitivity partitions, slice 1 (#75): migration v50 adds `sensitive_keys`,
   `sensitive_unlocks`, and `facts.enc_version` (default 0; no row is
   encrypted or rewritten by the migration). `daythread/sensitivity.py` derives

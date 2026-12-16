@@ -1,3 +1,4 @@
+import base64
 import errno
 import hashlib
 import io
@@ -10,7 +11,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import blobs, cli, crypto, memory, relay, runtime, sync, syncops
+from daythread import blobs, cli, crypto, identity, memory, relay, runtime, sync, syncops
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import (
     BlobIntegrityError,
@@ -112,11 +113,13 @@ class BlobSyncTest(unittest.TestCase):
         init_db(self.conn)
         set_setting(self.conn, "net.allow_private", "1")
         set_setting(self.conn, "net.allow_http", "1")
+        self.device = identity.init_identity(self.conn, self.home, name="a")
         self.relay = relay.RelayServer(
             self.root / "relay",
             token="relay-token",
             port=0,
             device_tokens={"device-a": "device-token-a"},
+            trusted_devices={self.device["device_id"]: self.device["public_key"]},
         )
         self.relay.start()
         self.conn_b = None
@@ -136,6 +139,10 @@ class BlobSyncTest(unittest.TestCase):
         init_db(self.conn_b)
         set_setting(self.conn_b, "net.allow_private", "1")
         set_setting(self.conn_b, "net.allow_http", "1")
+        device_b = identity.init_identity(self.conn_b, home_b, name="b")
+        self.relay.trusted_devices[device_b["device_id"]] = base64.b64decode(
+            device_b["public_key"]
+        )
         return home_b, self.conn_b
 
     def _relay_chunks(self):
@@ -586,13 +593,20 @@ class BlobSyncTest(unittest.TestCase):
             token="relay-token",
             port=0,
             blob_quota_bytes=100,
+            trusted_devices={
+                self.device["device_id"]: self.device["public_key"]
+            },
         ).start()
         try:
             with self.assertRaises(ProviderError) as caught:
                 blobs.push(self.conn, self.home, quota_relay.url, "relay-token")
             self.assertIn("quota", str(caught.exception))
             stored = list((self.root / "quota-relay").rglob("*"))
-            files = [p for p in stored if p.is_file()]
+            files = [
+                p
+                for p in stored
+                if p.is_file() and ".relay_state" not in p.parts
+            ]
             self.assertEqual(files, [])
         finally:
             quota_relay.stop()
