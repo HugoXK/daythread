@@ -1359,10 +1359,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp_p = sub.add_parser("mcp", help="manage MCP stdio servers")
     mcp_sub = mcp_p.add_subparsers(dest="mcp_cmd", required=True)
-    mcp_add = mcp_sub.add_parser("add", help="register an MCP server")
+    mcp_add = mcp_sub.add_parser("add", help="register and pin an MCP server")
     mcp_add.add_argument("id")
     mcp_add.add_argument("--command", required=True, help="command line, e.g. 'python3 server.py'")
     mcp_add.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+    mcp_add.add_argument("--timeout-seconds", type=float, default=None)
+    mcp_add.add_argument("--max-concurrency", type=int, default=None)
+    mcp_add.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     mcp_sub.add_parser("list", help="list MCP servers")
     mcp_remove = mcp_sub.add_parser("remove", help="remove an MCP server")
     mcp_remove.add_argument("id")
@@ -1373,6 +1378,37 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_call.add_argument("tool")
     mcp_call.add_argument("--intent", default=None)
     mcp_call.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE")
+    mcp_pin = mcp_sub.add_parser("pin", help="pin an MCP server and bind its hashes")
+    mcp_pin.add_argument("id")
+    mcp_pin.add_argument("--version", default=None, help="operator-supplied server version")
+    mcp_pin.add_argument("--timeout-seconds", type=float, default=None)
+    mcp_pin.add_argument("--max-concurrency", type=int, default=None)
+    mcp_pin.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    mcp_verify = mcp_sub.add_parser("verify", help="verify an MCP server pin")
+    mcp_verify.add_argument("id")
+    mcp_verify.add_argument("--update-pin", action="store_true")
+    mcp_verify.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    mcp_diff = mcp_sub.add_parser("diff", help="show or accept MCP tool schema drift")
+    mcp_diff.add_argument("id")
+    mcp_diff.add_argument("--accept", action="store_true")
+    mcp_diff.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    mcp_allow = mcp_sub.add_parser("allow", help="allow or disallow an MCP tool")
+    mcp_allow.add_argument("id")
+    mcp_allow.add_argument("--tool", required=True)
+    mcp_allow.add_argument("--remove", action="store_true")
+    mcp_allow.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    mcp_trust = mcp_sub.add_parser("trust", help="show MCP server pin and drift state")
+    mcp_trust.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     mcp_serve = mcp_sub.add_parser("serve", help="run Daythread as an MCP stdio server")
     mcp_serve.add_argument("--allow-write", action="store_true")
 
@@ -4603,14 +4639,31 @@ def _model_local(args: argparse.Namespace, conn) -> None:
         args.exit_code = 1
 
 
+def _public_mcp_server(server: Dict[str, Any]) -> Dict[str, Any]:
+    """Return an MCP server row without env values for JSON output."""
+    public = dict(server)
+    public.pop("env", None)
+    return public
+
+
 def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
     if args.mcp_cmd == "add":
         parts = shlex.split(args.command)
         if not parts:
             raise ValueError("command is empty")
         env = _parse_kv(args.env)
-        server = mcp.add_server(conn, args.id, parts[0], parts[1:], env)
-        _print_json(server) if args.as_json else print("registered MCP server {}".format(server["id"]))
+        limits: Dict[str, Any] = {}
+        if getattr(args, "timeout_seconds", None) is not None:
+            limits["timeout_seconds"] = args.timeout_seconds
+        if getattr(args, "max_concurrency", None) is not None:
+            limits["max_concurrency"] = args.max_concurrency
+        server = mcp.add_server(
+            conn, args.id, parts[0], parts[1:], env, limits=limits or None
+        )
+        if args.as_json:
+            _print_json(server)
+        else:
+            print("registered MCP server {}".format(server["id"]))
     elif args.mcp_cmd == "list":
         servers = mcp.list_servers(conn)
         if args.as_json:
@@ -4637,6 +4690,86 @@ def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             for tool in tools:
                 print("{:<20} {}".format(tool.get("name", ""), tool.get("description", "")))
+    elif args.mcp_cmd == "pin":
+        server = mcp.pin_server(
+            conn,
+            args.id,
+            version=args.version,
+            timeout_seconds=getattr(args, "timeout_seconds", None),
+            max_concurrency=getattr(args, "max_concurrency", None),
+        )
+        if args.as_json:
+            _print_json(_public_mcp_server(server))
+        else:
+            print(
+                "pinned MCP server {} ({})".format(
+                    server["id"], (server.get("binary_hash") or "")[:12]
+                )
+            )
+    elif args.mcp_cmd == "verify":
+        result = mcp.verify_server(conn, args.id, update_pin=args.update_pin)
+        if args.as_json:
+            _print_json(result)
+        elif result.get("status") == "updated":
+            print(
+                "updated pin for MCP server {}: {} -> {}".format(
+                    args.id,
+                    result.get("previous_hash"),
+                    (result.get("binary_hash") or "")[:12],
+                )
+            )
+        else:
+            print(
+                "MCP server {} pin OK ({})".format(
+                    args.id, (result.get("binary_hash") or "")[:12]
+                )
+            )
+    elif args.mcp_cmd == "diff":
+        result = mcp.diff_schema(conn, args.id, accept=args.accept, cwd=home)
+        if args.as_json:
+            _print_json(result)
+        elif not result.get("drift"):
+            print("no schema drift for MCP server {}".format(args.id))
+        else:
+            print("schema drift for MCP server {}:".format(args.id))
+            for key in ("added", "removed", "changed"):
+                names = result.get(key) or []
+                print("  {}: {}".format(key, ", ".join(names) if names else "(none)"))
+            if args.accept:
+                print("accepted schema for MCP server {}".format(args.id))
+    elif args.mcp_cmd == "allow":
+        server = mcp.allow_tool(conn, args.id, args.tool, remove=args.remove)
+        if args.as_json:
+            _print_json(_public_mcp_server(server))
+        else:
+            allowed = server.get("allowed_tools")
+            print(
+                "MCP server {} allowed tools: {}".format(
+                    args.id, ", ".join(allowed) if allowed is not None else "(all)"
+                )
+            )
+    elif args.mcp_cmd == "trust":
+        report = mcp.trust_report(conn)
+        if args.as_json:
+            _print_json(report)
+        else:
+            if not report:
+                print("no MCP servers")
+            for item in report:
+                allowed = item.get("allowed_tools")
+                limits = item.get("limits") or {}
+                drift = item.get("last_drift")
+                print(
+                    "{:<14} {:<9} bin={} schema={} allowed={} limits={} last_drift={}".format(
+                        item["id"],
+                        item["pin_state"],
+                        (item.get("binary_hash") or "-")[:12],
+                        (item.get("schema_hash") or "-")[:12],
+                        ",".join(allowed) if allowed is not None else "(all)",
+                        canonical(limits) if limits else "{}",
+                        canonical(drift) if drift else "none",
+                    )
+                )
     elif args.mcp_cmd == "serve":
         from . import mcp_server
 

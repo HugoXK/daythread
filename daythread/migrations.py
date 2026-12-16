@@ -2873,6 +2873,34 @@ def _migrate_v51(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v52(conn: sqlite3.Connection) -> None:
+    # #85 slice 1: durable MCP server pins and tool schema history.  The
+    # mcp_servers columns are additive and nullable so rows registered before
+    # this build remain unpinned (refused until an operator pins them); no row
+    # is backfilled and no history row is created.
+    _add_column(conn, "mcp_servers", "version", "TEXT")
+    _add_column(conn, "mcp_servers", "binary_hash", "TEXT")
+    _add_column(conn, "mcp_servers", "schema_hash", "TEXT")
+    _add_column(conn, "mcp_servers", "allowed_tools_json", "TEXT")
+    _add_column(conn, "mcp_servers", "limits_json", "TEXT")
+    _add_column(conn, "mcp_servers", "pinned_at", "TEXT")
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS mcp_schema_history (
+            id          TEXT PRIMARY KEY,
+            server_id   TEXT NOT NULL,
+            schema_hash TEXT NOT NULL,
+            diff_json   TEXT NOT NULL,
+            approved    INTEGER NOT NULL DEFAULT 0,
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_schema_history_server
+            ON mcp_schema_history(server_id, created_at);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3058,6 +3086,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
         51,
         "connector publisher trust registry and bundle signatures",
         _migrate_v51,
+        destructive=True,
+    ),
+    # v52 adds MCP server pin columns and the schema history table; a v51
+    # binary does not know the history table, so a revert needs a restored
+    # copy (#85).
+    Migration(
+        52,
+        "MCP server pins and tool schema history",
+        _migrate_v52,
         destructive=True,
     ),
 )

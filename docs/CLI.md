@@ -2148,9 +2148,79 @@ encryption/transfer, the deferred compaction, and the undo recipe — is in
 
 ```bash
 dt mcp add|list|remove|tools|call|serve
+dt mcp pin <id> [--version <v>] [--timeout-seconds N] [--max-concurrency N] [--json]
+dt mcp verify <id> [--update-pin] [--json]
+dt mcp diff <id> [--accept] [--json]
+dt mcp allow <id> --tool <name> [--remove] [--json]
+dt mcp trust [--json]
 dt serve [--host 127.0.0.1] [--port 8765] [--certfile cert --keyfile key]
 dt ui [--port 8765] [--no-browser] [--embed-token]
 ```
+
+An MCP server is usable only when **pinned**. `dt mcp add` pins immediately and
+its `--json` output carries the pin state (`pinned_at`, `binary_hash`,
+`version`, `allowed_tools`, `limits`); rows that predate migration **v52** or
+were inserted by raw SQL have `pinned_at` null and are refused by `dt mcp
+tools`, `dt mcp call` and the runtime `mcp.call` step with a `policy_denied`
+error naming `dt mcp pin <id>` until an operator runs `dt mcp pin <id>`.
+Adding an id that is already registered is refused with `validation_error` and
+never replaces the existing pin, allowlist or schema baseline; run `dt mcp
+remove <id>` first. The `<command> <args> --version` version probe runs with
+only the base environment allowlist (`PATH`, `HOME`, `LANG`, `LC_ALL`,
+`TMPDIR`, and the Windows equivalents), never the parent environment or the
+resolved `secret:`/`env:` values used at runtime.
+
+The pin binds `binary_hash` = sha256 over the resolved executable bytes plus
+the canonical JSON of the server command, resolved args and the sorted env
+**key** names (env values never enter the hash, pin rows, audit rows or
+output). Only env key names enter the hash, not values, so changing a value
+such as `NODE_OPTIONS` or `PYTHONPATH` does not trip the pin (it still changes
+runtime behaviour); for launchers such as `npx` or `uvx` the pin covers only
+the launcher executable and arguments, not packages fetched at runtime.
+`version` comes from `--version`, or from a bounded 5 s `<command>
+<args> --version` probe whose failure leaves `version` null without
+invalidating the pin. A changed executable, command or argument makes `dt mcp
+verify`, `tools` and `call` refuse with a `policy_denied` error naming the old
+and new hashes (`mcp.pin_refused` audit) before any child is spawned;
+`dt mcp verify <id> --update-pin` records the new hash, audits
+`mcp.pin_updated` and repairs the pin. A tampered pin row is refused the same
+way and is never auto-repaired.
+
+`schema_hash` is sha256 of the canonical sorted `tools/list` result (name,
+description, inputSchema). The first successful observation after a pin
+records the baseline in `mcp_schema_history` (v52; approved=1 with the tool
+snapshot). A later observation with a different hash fails closed with a
+`policy_denied` error naming added, removed and changed tools and writes an
+unapproved `mcp_schema_history` row; `dt mcp diff <id>` shows it and `dt mcp
+diff <id> --accept` updates `schema_hash`, marks that row approved, audits
+`mcp.schema_accepted` and increments `mcp.schema_drifts` (run on a drift; an
+unchanged schema never asks for acceptance). Drift is always computed against
+the most recent approved schema, so several unapproved changes in a row are
+all shown on the next diff and accepting approves the latest observation with
+that cumulative diff. `--accept` with no pending drift is refused with
+`validation_error` (no-op only in the sense that no row is written). Removing
+a tool from an allowlist never bypasses drift.
+
+`allowed_tools_json` null allows every declared tool; a list hides the others
+from `dt mcp tools` and refuses their `call` before spawning with
+`policy_denied` and audit `mcp.tool_refused`. An allowed tool missing from the
+live schema is refused too. `dt mcp allow` narrows or removes entries. The
+JSON output of `dt mcp pin` and `dt mcp allow` omits the `env` field, and
+`dt mcp verify`, `dt mcp trust`, audit rows and schema history never include
+env values (the JSON output of `mcp add` and `mcp list` keeps the stored `env`
+field for compatibility).
+`limits_json` accepts `timeout_seconds` (overrides `mcp.timeout_seconds`) and
+`max_concurrency` (default 4, per server per process; a second concurrent call
+is refused with `policy_denied` before spawning). Invalid limits (non-numeric,
+non-finite such as NaN or Infinity, or ≤0) are refused with
+`validation_error` at pin/allow time. Per-server
+timeouts kill the child's process group on expiry. `dt mcp trust` prints each
+server's pin state (`pinned`/`unpinned`/`mismatch`/`missing`), binary hash,
+schema hash, allowed tools, limits and last pending drift. Removing a server
+whose binary disappeared stays explicit: `dt mcp remove <id>`.
+
+Migration **v52** adds the nullable pin columns to `mcp_servers` and the
+`mcp_schema_history` table; it is additive and backfills nothing.
 
 `dt ui` serves the loopback dashboard. It does **not** embed the API bearer
 token by default (`api.ui_embed_token=0`), because any local process can read an

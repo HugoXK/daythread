@@ -298,7 +298,7 @@ class MigrationV34Test(unittest.TestCase):
             )
         self.conn.commit()
         self.assertEqual(migrations.migrate(self.conn), migrations.LATEST_VERSION)
-        self.assertEqual(migrations.LATEST_VERSION, 51)
+        self.assertEqual(migrations.LATEST_VERSION, 52)
         self.assertEqual(vectors.count(self.conn), 0)
         tables = {
             row["name"]
