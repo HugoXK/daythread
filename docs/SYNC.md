@@ -326,22 +326,31 @@ writes, quotas, replay/freshness checks, acknowledgement-aware GC and metrics:
   and a missing identity raises a `dt device init` hint.
 - **Replay and freshness.** Nonces are single-use per device and persisted in
   `.relay_state/state.json` across restarts; a replay answers `409
-  replay_detected` and increments `relay_replay_rejections_total`. A timestamp
-  outside the 300-second window is refused with `401 stale_request`. A bundle
+  replay_detected` and increments `relay_replay_rejections_total`. A nonce
+  expires at `max(received_at, signed_timestamp) + window`, so a future-dated
+  timestamp cannot make its nonce expire while the request is still inside the
+  freshness window. A timestamp outside the 300-second window is refused with
+  `401 stale_request`. A `daythread.sync.v2` bundle's `created_at` must carry an
+  explicit timezone (a naive value answers `400 validation_error`). A bundle
   older than the one already stored for that slot is refused with `409
   stale_bundle` even with a fresh nonce, so a captured old request cannot roll
-  a slot back.
+  a slot back; if the stored timestamp is ambiguous or unparseable the PUT is
+  refused with `400 validation_error` instead of dropping the connection.
 - **Quotas.** `devices.json` entries may carry `quota: {bytes, bundles, rate}`
   (also set via `dt relay devices add --quota-bytes/--quota-bundles/--rate-limit`).
   `bytes` caps one bundle PUT's opaque size, `bundles` caps active + acked
   snapshot slots, and `rate` caps requests per 60-second window. Over quota
   answers `429 quota_exceeded` with `Retry-After` and increments
   `relay_quota_rejections_total`. Corrupt metadata (bad JSON, malformed key,
-  negative quota) makes writes fail closed `503 metadata_corrupt` while reads
-  serve the last good snapshot.
+  negative quota, or a metadata file that vanishes after it was loaded) makes
+  writes fail closed `503 metadata_corrupt` while reads serve the last good
+  snapshot.
 - **Acknowledgement and GC.** After a successful pull, `sync.pull` best-effort
   POSTs `/v1/bundles/<slot>/ack` with the canonical digest of the bundle it
-  applied; a 409 means a newer bundle landed in between and no ack is stored.
+  applied. The request body must carry `sha256` equal to the current stored
+  digest: a missing or malformed digest answers `400 validation_error`, and a
+  different digest answers `409 version_conflict` (a newer bundle landed in
+  between) with no ack stored.
   The relay copies the current bundle to `acked/<slot>.json`, which GC never
   deletes. GC with `retention_days > 0` deletes expired bundles unless their
   digest equals the acked snapshot, deletes stale chunks, reports `bytes_freed`

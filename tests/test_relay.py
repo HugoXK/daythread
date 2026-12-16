@@ -410,6 +410,22 @@ class RelayV2Test(unittest.TestCase):
         self.assertEqual(again[0], 409)
         self.assertEqual(again[1]["error"], "replay_detected")
 
+    def test_future_timestamp_nonce_not_replayable_while_fresh(self):
+        server = self._server(nonce_window_seconds=2)
+        future = int(time.time()) + 2
+        status, _, _, headers, raw = self._signed_put(
+            server, self.id_a, self._bundle(), timestamp=future
+        )
+        self.assertEqual(status, 200)
+        # Wait past now+window, but stay inside timestamp+window: the nonce
+        # expiry must be anchored to the signed timestamp, not the receive time.
+        time.sleep(2.15)
+        replay = self._send(
+            server, "PUT", "/v1/bundles/{}".format(self.id_a), "relay-token", raw, headers
+        )
+        self.assertEqual(replay[0], 409)
+        self.assertEqual(replay[1]["error"], "replay_detected")
+
     def test_stale_bundle_rejected(self):
         server = self._server()
         status, _, _, _, _ = self._signed_put(
@@ -422,6 +438,36 @@ class RelayV2Test(unittest.TestCase):
         status, body, _, _, _ = self._signed_put(server, self.id_a, older)
         self.assertEqual(status, 409)
         self.assertEqual(body["error"], "stale_bundle")
+
+    def test_created_at_requires_timezone_and_compare_never_crashes(self):
+        server = self._server()
+        slot_path = server.directory / "{}.json".format(self.id_a)
+        # A v2 bundle with a naive created_at is refused before it is stored.
+        status, body, _, _, _ = self._signed_put(
+            server, self.id_a, self._bundle(created_at="2026-12-16T00:00:00")
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "validation_error")
+        self.assertFalse(slot_path.exists())
+        # The connection still works and an aware timestamp is accepted.
+        status, body, _, _, _ = self._signed_put(
+            server, self.id_a, self._bundle(created_at="2026-12-16T00:00:00+00:00")
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["device_id"], self.id_a)
+
+        # A legacy stored bundle with a naive timestamp is not comparable to an
+        # aware incoming one: answer 400 instead of raising TypeError and
+        # closing the connection.
+        legacy = self._bundle(created_at="2026-12-17T00:00:00")
+        slot_path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+        status, body, _, _, _ = self._signed_put(
+            server, self.id_a, self._bundle(created_at="2026-12-18T00:00:00+00:00")
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "validation_error")
+        status, _, _, _ = self._send(server, "GET", "/v1/health")
+        self.assertEqual(status, 200)
 
     # -- signatures ------------------------------------------------------
     def test_unsigned_v2_bundle_rejected(self):
@@ -551,6 +597,44 @@ class RelayV2Test(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(body["error"], "metadata_corrupt")
 
+    def test_metadata_file_vanishing_after_load_denies_writes(self):
+        devices_path = self.root / "vanish-devices.json"
+        entry = {
+            self.id_a: {
+                "token": "token-a",
+                "public_key": self.dev_a["public_key"],
+            }
+        }
+        devices_path.write_text(json.dumps(entry), encoding="utf-8")
+        server = relay.RelayServer(
+            self.root / "vanish-relay",
+            token="relay-token",
+            port=0,
+            devices_file=devices_path,
+        ).start()
+        self.servers.append(server)
+        status, _, _, _, _ = self._signed_put(server, self.id_a, self._bundle())
+        self.assertEqual(status, 200)
+
+        devices_path.unlink()
+        status, body, _, _, _ = self._signed_put(server, self.id_a, self._bundle())
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"], "metadata_corrupt")
+        # Reads still serve the last good snapshot.
+        status, body, _, _ = self._send(
+            server, "GET", "/v1/bundles/{}".format(self.id_a), "relay-token"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["device_id"], self.id_a)
+
+        # Restoring the metadata clears the corrupt state.
+        devices_path.write_text(json.dumps(entry), encoding="utf-8")
+        future = time.time() + 5
+        os.utime(devices_path, (future, future))
+        status, body, _, _, _ = self._signed_put(server, self.id_a, self._bundle())
+        self.assertEqual(status, 200)
+        self.assertEqual(body["device_id"], self.id_a)
+
     def test_verifier_unavailable_fails_closed(self):
         server = self._server()
         with mock.patch.object(
@@ -628,6 +712,39 @@ class RelayV2Test(unittest.TestCase):
         self.assertEqual(body["error"], "validation_error")
 
     # -- acknowledgement and GC ------------------------------------------
+    def test_ack_requires_matching_digest(self):
+        server = self._server()
+        slot = self.id_a
+        status, _, _, _, _ = self._signed_put(server, slot, self._bundle())
+        self.assertEqual(status, 200)
+        path = "/v1/bundles/{}/ack".format(slot)
+        acked = server.directory / "acked" / "{}.json".format(slot)
+        # A missing or malformed sha256 may not acknowledge whatever is current.
+        status, _, _, _ = self._send(server, "POST", path, "relay-token", None)
+        self.assertEqual(status, 400)
+        self.assertFalse(acked.exists())
+        for raw in (
+            b"{}",
+            json.dumps({"sha256": ""}).encode("utf-8"),
+            json.dumps({"sha256": 123}).encode("utf-8"),
+        ):
+            status, body, _, _ = self._send(server, "POST", path, "relay-token", raw)
+            self.assertEqual(status, 400)
+            self.assertEqual(body["error"], "validation_error")
+            self.assertFalse(acked.exists())
+        raw = json.dumps({"sha256": "0" * 64}).encode("utf-8")
+        status, body, _, _ = self._send(server, "POST", path, "relay-token", raw)
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"], "version_conflict")
+        self.assertFalse(acked.exists())
+        active = server.directory / "{}.json".format(slot)
+        digest = hashlib.sha256(active.read_bytes()).hexdigest()
+        raw = json.dumps({"sha256": digest}).encode("utf-8")
+        status, body, _, _ = self._send(server, "POST", path, "relay-token", raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["sha256"], digest)
+        self.assertTrue(acked.is_file())
+
     def test_gc_keeps_acked_snapshot(self):
         server = self._server(retention_days=7)
         slot = "slot-a"

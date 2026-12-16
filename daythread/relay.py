@@ -415,6 +415,12 @@ class RelayServer:
                 self._file_mtime = -1.0
                 self._file_config = parse_devices_config({})
                 self._metadata_corrupt = bool(self._corrupt_at_init)
+            elif self._file_mtime != -1.0:
+                # The file was loaded before and has now vanished (or cannot be
+                # stat'ed): keep the last good snapshot for reads, but fail
+                # writes closed instead of silently reverting to an empty map.
+                self._file_mtime = -2.0
+                self._metadata_corrupt = True
             return
         if self._file_mtime == stat.st_mtime and self._file_config is not None:
             return
@@ -645,7 +651,10 @@ def _make_handler(owner: RelayServer):
                             pass
                         owner._log("replay", device_hash=owner._device_hash(device_id))
                         return None, (409, "replay_detected")
-                    device_nonces[nonce] = now + owner.nonce_window
+                    # Expiry is anchored to the signed timestamp, not the moment
+                    # the request was received: a timestamp ahead of the clock
+                    # must not let its nonce expire while it is still fresh.
+                    device_nonces[nonce] = max(now, float(timestamp)) + owner.nonce_window
                     try:
                         owner._save_state()
                     except OSError:
@@ -933,9 +942,14 @@ def _make_handler(owner: RelayServer):
             # A replayed or stale bundle may never replace a newer one, even
             # when the request carries a fresh nonce.
             existing = _read_bundle(owner.directory, device)
-            if existing is not None and _is_older_bundle(bundle, existing):
-                self._json(409, {"error": "stale_bundle"})
-                return
+            if existing is not None:
+                older = _is_older_bundle(bundle, existing)
+                if older is None:
+                    self._json(400, {"error": "validation_error"})
+                    return
+                if older:
+                    self._json(409, {"error": "stale_bundle"})
+                    return
             quota = owner._quota_for(config, device)
             if quota.get("bytes") is not None and len(raw) > quota["bytes"]:
                 owner._bump("quota_rejections")
@@ -1040,7 +1054,10 @@ def _make_handler(owner: RelayServer):
                 self._json(404, {"error": "not found"})
                 return
             requested = payload.get("sha256")
-            if requested is not None and str(requested) != current:
+            if not isinstance(requested, str) or not requested:
+                self._json(400, {"error": "validation_error"})
+                return
+            if requested != current:
                 self._json(409, {"error": "version_conflict"})
                 return
             quota = owner._quota_for(config, device)
@@ -1241,27 +1258,48 @@ def _make_handler(owner: RelayServer):
     return Handler
 
 
-def _valid_iso_timestamp(value: Any) -> bool:
+def _parse_aware_timestamp(value: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp that carries an explicit timezone.
+
+    A naive timestamp is ambiguous (it could mean any offset), so it is not
+    accepted for v2 bundles and not compared against aware timestamps.
+    """
     if not isinstance(value, str) or not value:
-        return False
+        return None
     try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    return True
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
-def _is_older_bundle(incoming: Dict[str, Any], existing: Dict[str, Any]) -> bool:
+def _valid_iso_timestamp(value: Any) -> bool:
+    return _parse_aware_timestamp(value) is not None
+
+
+def _is_older_bundle(
+    incoming: Dict[str, Any], existing: Dict[str, Any]
+) -> Optional[bool]:
+    """Return whether ``incoming`` is older, or ``None`` if not comparable.
+
+    Total function: callers answer ``400 validation_error`` on ``None`` rather
+    than letting a ``TypeError`` from mixing naive and aware timestamps close
+    the connection.
+    """
     incoming_ts = incoming.get("created_at")
     existing_ts = existing.get("created_at")
     if not isinstance(incoming_ts, str) or not isinstance(existing_ts, str):
         return False
+    new = _parse_aware_timestamp(incoming_ts)
+    old = _parse_aware_timestamp(existing_ts)
+    if new is None or old is None:
+        return None
     try:
-        new = datetime.fromisoformat(incoming_ts.replace("Z", "+00:00"))
-        old = datetime.fromisoformat(existing_ts.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    return new < old
+        return new < old
+    except TypeError:
+        return None
 
 
 def _bundle_size(directory: Path, device: str) -> int:
