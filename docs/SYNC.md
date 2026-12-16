@@ -321,7 +321,13 @@ writes, quotas, replay/freshness checks, acknowledgement-aware GC and metrics:
   token) is used. Missing verifier support (`cryptography` unavailable) fails
   closed with `503 verifier_unavailable`, a revoked device/token with `403`,
   an untrusted key with `403 untrusted_device`, and a cross-device claim with
-  `403 device_mismatch`. Local signing uses `identity.local_signing_key`: a
+  `403 device_mismatch`. Device tokens loaded from `devices.json` honour
+  `expires_at` (an ISO-8601 timestamp with an explicit timezone; `dt relay
+  devices add --expires-days N` sets it): expired, malformed or naive expiry
+  answers `401 unauthorized` on both bundle and chunk paths, matching the
+  explicit `device_tokens` map. The bundle slot `devices` is refused with
+  `400 invalid device id` because `<relay dir>/devices.json` is the relay's
+  device metadata. Local signing uses `identity.local_signing_key`: a
   pending identity may sign, a revoked identity refuses before any request,
   and a missing identity raises a `dt device init` hint.
 - **Replay and freshness.** Nonces are single-use per device and persisted in

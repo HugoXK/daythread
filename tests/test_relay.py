@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -6,10 +7,12 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from daythread import crypto, identity, memory, relay, sync
+from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ProviderError, ValidationError
 
@@ -353,6 +356,19 @@ class RelayV2Test(unittest.TestCase):
         )
         return status, body, response_headers, headers, raw
 
+    def _signed_chunk_put(self, server, data, token, seed=None, signer=None):
+        digest = hashlib.sha256(data).hexdigest()
+        path = "/v1/blobs/chunks/{}".format(digest)
+        signer = signer or self.id_a
+        headers = relay.sign_relay_request(
+            seed or self.seed_a, signer, "PUT", path, data
+        )
+        headers.setdefault("Content-Type", "application/octet-stream")
+        status, body, response_headers, _ = self._send(
+            server, "PUT", path, token, data, headers
+        )
+        return status, body, response_headers, digest
+
     # -- quota -----------------------------------------------------------
     def test_quota_429_with_retry_after(self):
         server = self._server(device_quotas={self.id_a: {"bytes": 10}})
@@ -634,6 +650,225 @@ class RelayV2Test(unittest.TestCase):
         status, body, _, _, _ = self._signed_put(server, self.id_a, self._bundle())
         self.assertEqual(status, 200)
         self.assertEqual(body["device_id"], self.id_a)
+
+    def test_devices_file_expired_token_rejected_for_bundles_and_chunks(self):
+        devices_path = self.root / "expiry-devices.json"
+        devices_path.write_text(
+            json.dumps(
+                {
+                    self.id_a: {
+                        "token": "expired-token",
+                        "expires_at": "2000-01-01T00:00:00+00:00",
+                        "public_key": self.dev_a["public_key"],
+                    },
+                    self.id_b: {
+                        "token": "fresh-token",
+                        "expires_at": "2999-01-01T00:00:00+00:00",
+                        "public_key": self.dev_b["public_key"],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        server = relay.RelayServer(
+            self.root / "expiry-relay",
+            token="relay-token",
+            port=0,
+            devices_file=devices_path,
+        ).start()
+        self.servers.append(server)
+
+        # Expired devices_file token: bundle PUT and chunk PUT are 401, and
+        # nothing is stored.
+        raw_a = json.dumps(self._bundle(), ensure_ascii=False).encode("utf-8")
+        headers_a = relay.sign_relay_request(
+            self.seed_a,
+            self.id_a,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_a),
+            raw_a,
+        )
+        status, body, _, _ = self._send(
+            server,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_a),
+            "expired-token",
+            raw_a,
+            headers_a,
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"], "unauthorized")
+        self.assertFalse((server.directory / "{}.json".format(self.id_a)).exists())
+        status, _, _, _ = self._send(
+            server, "GET", "/v1/bundles/{}".format(self.id_a), "expired-token"
+        )
+        self.assertEqual(status, 401)
+
+        chunk = b"expiry chunk data"
+        status, body, _, digest = self._signed_chunk_put(
+            server, chunk, "expired-token"
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"], "unauthorized")
+        self.assertFalse((server.directory / "blobs" / "chunks" / digest).exists())
+
+        # Unexpired devices_file token: bundle and chunk paths both succeed.
+        raw_b = json.dumps(
+            self._bundle(conn=self.conn_b), ensure_ascii=False
+        ).encode("utf-8")
+        headers_b = relay.sign_relay_request(
+            self.seed_b,
+            self.id_b,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_b),
+            raw_b,
+        )
+        status, body, _, _ = self._send(
+            server,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_b),
+            "fresh-token",
+            raw_b,
+            headers_b,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["device_id"], self.id_b)
+        status, body, _, _ = self._send(
+            server, "GET", "/v1/bundles/{}".format(self.id_b), "fresh-token"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["device_id"], self.id_b)
+
+        status, body, _, digest = self._signed_chunk_put(
+            server,
+            chunk,
+            "fresh-token",
+            seed=self.seed_b,
+            signer=self.id_b,
+        )
+        self.assertEqual(status, 200)
+        request = urllib.request.Request(
+            server.url + "/v1/blobs/chunks/{}".format(digest),
+            headers={"Authorization": "Bearer fresh-token"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), chunk)
+
+    def test_cli_relay_serve_loads_devices_file_expiry(self):
+        home = self.root / "cli-home"
+        relay_dir = home / "relay"
+        relay_dir.mkdir(parents=True)
+        devices_path = relay_dir / "devices.json"
+        devices_path.write_text(
+            json.dumps(
+                {
+                    self.id_a: {
+                        "token": "expired-token",
+                        "expires_at": "2000-01-01T00:00:00+00:00",
+                        "public_key": self.dev_a["public_key"],
+                    },
+                    self.id_b: {
+                        "token": "fresh-token",
+                        "expires_at": "2999-01-01T00:00:00+00:00",
+                        "public_key": self.dev_b["public_key"],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        captured = []
+
+        def capture_serve(instance):
+            captured.append(instance)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(relay.RelayServer, "serve_forever", capture_serve):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = cli_main(
+                    [
+                        "--home",
+                        str(home),
+                        "relay",
+                        "serve",
+                        "--port",
+                        "0",
+                        "--token",
+                        "relay-token",
+                    ]
+                )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(len(captured), 1)
+        server = captured[0].start()
+        self.servers.append(server)
+        self.assertEqual(server.devices_file, devices_path)
+
+        status, body, _, _ = self._send(
+            server, "GET", "/v1/bundles/{}".format(self.id_a), "expired-token"
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"], "unauthorized")
+
+        raw_b = json.dumps(
+            self._bundle(conn=self.conn_b), ensure_ascii=False
+        ).encode("utf-8")
+        headers_b = relay.sign_relay_request(
+            self.seed_b,
+            self.id_b,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_b),
+            raw_b,
+        )
+        status, body, _, _ = self._send(
+            server,
+            "PUT",
+            "/v1/bundles/{}".format(self.id_b),
+            "fresh-token",
+            raw_b,
+            headers_b,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["device_id"], self.id_b)
+
+    def test_bundle_slot_named_devices_cannot_overwrite_devices_file(self):
+        directory = self.root / "slot-relay"
+        directory.mkdir(parents=True)
+        devices_path = directory / "devices.json"
+        devices_path.write_text(
+            json.dumps(
+                {
+                    self.id_a: {
+                        "token": "token-a",
+                        "public_key": self.dev_a["public_key"],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        server = relay.RelayServer(
+            directory,
+            token="relay-token",
+            port=0,
+            devices_file=devices_path,
+        ).start()
+        self.servers.append(server)
+        before = devices_path.read_text(encoding="utf-8")
+
+        status, body, _, _, _ = self._signed_put(
+            server, "devices", self._bundle()
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "invalid device id")
+        self.assertEqual(devices_path.read_text(encoding="utf-8"), before)
+        status, body, _, _ = self._send(
+            server, "GET", "/v1/bundles/devices", "relay-token"
+        )
+        self.assertEqual(status, 400)
+        status, body, _, _ = self._send(
+            server, "DELETE", "/v1/bundles/devices", "relay-token"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(devices_path.read_text(encoding="utf-8"), before)
 
     def test_verifier_unavailable_fails_closed(self):
         server = self._server()

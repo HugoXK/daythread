@@ -2073,7 +2073,10 @@ keep working unchanged. The relay enforces the following v2 contract (#81):
   SHA-256 hash and never contain bearer tokens, nonces, payloads or plaintext.
 - **Device file.** A corrupt `devices.json` (bad JSON, malformed key or negative
   quota) makes writes fail closed with `503 metadata_corrupt`; reads keep
-  serving the last good snapshot.
+  serving the last good snapshot. A device entry's `expires_at` (set by
+  `dt relay devices add --expires-days N`) is enforced for both bundle and
+  chunk requests: an expired token answers `401 unauthorized`; the bundle slot
+  `devices` is reserved and answers `400 invalid device id`.
 
 `--since auto` (the default for `push`) resumes from the cursor of the relay
 slot being written, so a retried push uploads only what the last successful one

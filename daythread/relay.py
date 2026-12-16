@@ -40,6 +40,9 @@ from .db import utc_now
 MAX_BODY = 8 * 1024 * 1024
 MAX_CHUNK_BODY = 9 * 1024 * 1024
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+# A bundle slot is stored as ``<relay dir>/<slot>.json``; the slot name
+# ``devices`` would collide with the relay's own ``devices.json`` metadata.
+RESERVED_BUNDLE_SLOTS = frozenset({"devices"})
 CHUNK_RE = re.compile(r"^[0-9a-f]{64}$")
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 BUNDLE_FORMAT = "daythread.sync.v1"
@@ -141,6 +144,14 @@ def _decode_public_key(value: Any) -> bytes:
     return raw
 
 
+def _valid_bundle_slot(device: Any) -> bool:
+    return (
+        isinstance(device, str)
+        and bool(DEVICE_RE.match(device))
+        and device not in RESERVED_BUNDLE_SLOTS
+    )
+
+
 def _quota_int(value: Any, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise RelayConfigError("{} must be a non-negative integer".format(label))
@@ -151,6 +162,7 @@ def _parse_device_entry(device_id: str, entry: Any) -> Dict[str, Any]:
     """Normalise one ``devices.json`` entry without trusting its shape."""
     parsed: Dict[str, Any] = {
         "token": None,
+        "expires_at": None,
         "status": "trusted",
         "public_key": None,
         "quota": {},
@@ -164,6 +176,10 @@ def _parse_device_entry(device_id: str, entry: Any) -> Dict[str, Any]:
     if token is not None and not isinstance(token, str):
         raise RelayConfigError("device {} token must be a string".format(device_id))
     parsed["token"] = token
+    expires_at = entry.get("expires_at")
+    if expires_at is not None and not isinstance(expires_at, str):
+        raise RelayConfigError("device {} expires_at must be a string".format(device_id))
+    parsed["expires_at"] = expires_at
     status = entry.get("status", "trusted")
     if status not in ("trusted", "pending", "revoked"):
         raise RelayConfigError("device {} status is not recognised".format(device_id))
@@ -214,7 +230,15 @@ def parse_devices_config(entries: Dict[str, Any]) -> Dict[str, Any]:
             config["corrupt"] = True
             continue
         if parsed["token"]:
-            config["tokens"][device_id] = parsed["token"]
+            if parsed["expires_at"] is not None:
+                # Keep the expiry with the token so both authorization paths
+                # enforce it uniformly, including tokens loaded from a file.
+                config["tokens"][device_id] = {
+                    "token": parsed["token"],
+                    "expires_at": parsed["expires_at"],
+                }
+            else:
+                config["tokens"][device_id] = parsed["token"]
         if parsed["status"] == "revoked":
             config["revoked"].add(device_id)
             if parsed["token"]:
@@ -236,6 +260,34 @@ def load_devices_config(path: Path) -> Dict[str, Any]:
     except (OSError, ValueError):
         return {"tokens": {}, "trusted": {}, "quotas": {}, "revoked": set(), "corrupt": True}
     return parse_devices_config(data)
+
+
+def _device_token_matches(entry: Any, supplied: str) -> bool:
+    """Return True when a device token entry matches and has not expired.
+
+    Shared by bundle and chunk authorization and by both the explicit
+    ``device_tokens`` map and tokens loaded from ``devices.json``. A malformed
+    or naive expiry fails closed (the token is treated as expired), never
+    raising while comparing naive and aware datetimes.
+    """
+    if isinstance(entry, dict):
+        token = entry.get("token")
+        expires_at = entry.get("expires_at")
+    elif isinstance(entry, str):
+        token = entry
+        expires_at = None
+    else:
+        return False
+    if not isinstance(token, str) or not token:
+        return False
+    if expires_at is not None:
+        parsed = _parse_aware_timestamp(expires_at)
+        if parsed is None or parsed <= datetime.now(timezone.utc):
+            return False
+    try:
+        return hmac.compare_digest(supplied, token)
+    except TypeError:
+        return False
 
 
 class RelayServer:
@@ -686,21 +738,7 @@ def _make_handler(owner: RelayServer):
             if hmac.compare_digest(supplied, owner.token):
                 return True, "admin"
             for device_id, entry in config["tokens"].items():
-                if entry is None:
-                    continue
-                expires_at = None
-                if isinstance(entry, dict):
-                    expires_at = entry.get("expires_at")
-                    token = entry.get("token")
-                else:
-                    token = entry
-                if expires_at:
-                    try:
-                        if datetime.fromisoformat(str(expires_at)) <= datetime.now(timezone.utc):
-                            continue
-                    except ValueError:
-                        continue
-                if token and hmac.compare_digest(supplied, str(token)):
+                if _device_token_matches(entry, supplied):
                     return True, device_id
             return False, None
 
@@ -724,18 +762,7 @@ def _make_handler(owner: RelayServer):
             if hmac.compare_digest(supplied, owner.token):
                 return True, None
             for device_id, entry in config["tokens"].items():
-                if isinstance(entry, dict):
-                    expires_at = entry.get("expires_at")
-                    if expires_at:
-                        try:
-                            if datetime.fromisoformat(str(expires_at)) <= datetime.now(timezone.utc):
-                                continue
-                        except ValueError:
-                            continue
-                    token = entry.get("token")
-                else:
-                    token = entry
-                if token and hmac.compare_digest(supplied, str(token)):
+                if _device_token_matches(entry, supplied):
                     return True, device_id
             return False, None
 
@@ -809,7 +836,7 @@ def _make_handler(owner: RelayServer):
             if path.startswith("/v1/bundles/"):
                 parts = path.split("/")
                 device = parts[3]
-                if not DEVICE_RE.match(device):
+                if not _valid_bundle_slot(device):
                     self._json(400, {"error": "invalid device id"})
                     return
                 if not self._authorized(config, device):
@@ -874,7 +901,7 @@ def _make_handler(owner: RelayServer):
                 return
             parts = path.split("/")
             device = parts[3] if len(parts) > 3 else ""
-            if not DEVICE_RE.match(device):
+            if not _valid_bundle_slot(device):
                 self._json(400, {"error": "invalid device id"})
                 return
             if not self._authorized(config, device):
@@ -1018,7 +1045,7 @@ def _make_handler(owner: RelayServer):
             if len(parts) < 5 or parts[4] != "ack":
                 self._json(404, {"error": "not found"})
                 return
-            if not DEVICE_RE.match(device):
+            if not _valid_bundle_slot(device):
                 self._json(400, {"error": "invalid device id"})
                 return
             if not self._authorized(config, device):
@@ -1125,7 +1152,7 @@ def _make_handler(owner: RelayServer):
                 return
             parts = path.split("/")
             device = parts[3] if len(parts) > 3 else ""
-            if not DEVICE_RE.match(device):
+            if not _valid_bundle_slot(device):
                 self._json(400, {"error": "invalid device id"})
                 return
             if not self._authorized(config, device):

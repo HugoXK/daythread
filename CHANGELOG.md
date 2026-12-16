@@ -2,15 +2,19 @@
 
 ## Unreleased
 
-- Relay v2 hardening (#81, compatibility slice; no core DB migration, schema
-  stays v50): `daythread/relay.py` now enforces per-device byte/bundle/rate
+- Relay v2 hardening (#81, compatibility slice; no core DB migration):
+  `daythread/relay.py` now enforces per-device byte/bundle/rate
   quotas (429 + `Retry-After`), signed writes (Ed25519 over method, path,
   device, single-use persisted nonce, timestamp and body SHA-256 for
   `daythread.sync.v2` bundles and blob chunk PUTs; v1 `--full` bundles remain
   unsigned), `401 stale_request`, `409 replay_detected`, `409 stale_bundle`,
   `403` for untrusted/revoked/cross-device signers, `503 verifier_unavailable`
   when the verifier is unavailable, and `503 metadata_corrupt` on corrupt
-  `devices.json` (writes fail closed, reads keep the last good snapshot).
+  `devices.json` (writes fail closed, reads keep the last good snapshot);
+  device tokens loaded from `devices.json` honour `expires_at` on both bundle
+  and chunk paths (expired or malformed expiry answers 401), and the bundle
+  slot `devices` is rejected with 400 because it would collide with
+  `devices.json`.
   Successful pulls ack the applied digest (`POST /v1/bundles/<slot>/ack`);
   GC keeps acknowledged snapshots and reports bytes freed; `GET /metrics`
   exposes Prometheus counters/gauges and `.relay_state/relay.log` records
