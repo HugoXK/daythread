@@ -299,17 +299,80 @@ approving device must be `trusted` while the new device must be `pending`. The
 seed-to-row binding is checked on both `approve` and `accept` before any trust
 is written.
 
-**Bundle signatures are still not enforced.** `dt sync push|pull` authenticate
-with the relay bearer token and a bundle carries no signature, so `revoked` is a
-local record — it keeps the public key and fingerprint so the signing slice can
-name the device it refuses, and `docs/CLI.md` says plainly that it blocks
-nothing today. Bundle signatures, revocation propagation, rotation, and the
-recovery code/keychain stay in `#79`'s remaining slices.
-
 Losing the seed means creating a new identity: `dt device forget` deletes the
 vault entry first and the row second, and there is no export or reprint. The
 vault keeps ciphertext under `master.key`; deleting an entry does not scrub
 SQLite free pages, the WAL, or copies already taken.
+
+## Relay v2 hardening (#81)
+
+Self-hosted relays shipped in #80 with token-only auth. Slice #81 adds signed
+writes, quotas, replay/freshness checks, acknowledgement-aware GC and metrics:
+
+- **Signed requests.** Every signed write carries `X-Daythread-Device`,
+  `X-Daythread-Nonce`, `X-Daythread-Timestamp`, `X-Daythread-Signature` and
+  `X-Daythread-Body-SHA256`. The Ed25519 signature covers the prefix
+  `daythread.relay.v1`, method, path, device id, nonce, timestamp and body
+  SHA-256. A `daythread.sync.v2` bundle PUT and every blob chunk PUT require a
+  valid signature from a device trusted in the relay's `devices.json` (an entry
+  with `public_key` and status `trusted`); `v1` full bundles stay unsigned for
+  compatibility. A bundle's `device_id` must equal the signer, a chunk signer
+  must equal the device token's identity when a device token (not the admin
+  token) is used. Missing verifier support (`cryptography` unavailable) fails
+  closed with `503 verifier_unavailable`, a revoked device/token with `403`,
+  an untrusted key with `403 untrusted_device`, and a cross-device claim with
+  `403 device_mismatch`. Device tokens loaded from `devices.json` honour
+  `expires_at` (an ISO-8601 timestamp with an explicit timezone; `dt relay
+  devices add --expires-days N` sets it): expired, malformed or naive expiry
+  answers `401 unauthorized` on both bundle and chunk paths, matching the
+  explicit `device_tokens` map. The bundle slot `devices` is refused with
+  `400 invalid device id` because `<relay dir>/devices.json` is the relay's
+  device metadata. Local signing uses `identity.local_signing_key`: a
+  pending identity may sign, a revoked identity refuses before any request,
+  and a missing identity raises a `dt device init` hint.
+- **Replay and freshness.** Nonces are single-use per device and persisted in
+  `.relay_state/state.json` across restarts; a replay answers `409
+  replay_detected` and increments `relay_replay_rejections_total`. A nonce
+  expires at `max(received_at, signed_timestamp) + window`, so a future-dated
+  timestamp cannot make its nonce expire while the request is still inside the
+  freshness window. A timestamp outside the 300-second window is refused with
+  `401 stale_request`. Every bundle PUT (`daythread.sync.v1` and
+  `daythread.sync.v2`) must carry a timezone-aware ISO-8601 `created_at`
+  (missing, non-string, naive or unparseable values answer `400
+  validation_error` before anything is stored; `v1` bundles stay unsigned for
+  compatibility but obey the same timestamp rule). A bundle older than the one
+  already stored for that slot is refused with `409 stale_bundle` even with a
+  fresh nonce, so a captured old request cannot roll a slot back; if the
+  stored timestamp is missing, non-string, ambiguous or unparseable the PUT is
+  refused with `400 validation_error` instead of dropping the connection or
+  replacing the stored bundle.
+- **Quotas.** `devices.json` entries may carry `quota: {bytes, bundles, rate}`
+  (also set via `dt relay devices add --quota-bytes/--quota-bundles/--rate-limit`).
+  `bytes` caps one bundle PUT's opaque size, `bundles` caps active + acked
+  snapshot slots, and `rate` caps requests per 60-second window. Over quota
+  answers `429 quota_exceeded` with `Retry-After` and increments
+  `relay_quota_rejections_total`. Corrupt metadata (bad JSON, malformed key,
+  negative quota, or a metadata file that vanishes after it was loaded) makes
+  writes fail closed `503 metadata_corrupt` while reads serve the last good
+  snapshot.
+- **Acknowledgement and GC.** After a successful pull, `sync.pull` best-effort
+  POSTs `/v1/bundles/<slot>/ack` with the canonical digest of the bundle it
+  applied. The request body must carry `sha256` equal to the current stored
+  digest: a missing or malformed digest answers `400 validation_error`, and a
+  different digest answers `409 version_conflict` (a newer bundle landed in
+  between) with no ack stored.
+  The relay copies the current bundle to `acked/<slot>.json`, which GC never
+  deletes. GC with `retention_days > 0` deletes expired bundles unless their
+  digest equals the acked snapshot, deletes stale chunks, reports `bytes_freed`
+  and persists `relay_gc_freed_bytes_total`. `dt relay gc --retention-days N`
+  and `dt relay status [--json]` expose the same operation offline.
+- **Observability.** `GET /metrics` renders Prometheus text counters/gauges:
+  `relay_requests_total{method,status}`, `relay_bytes_stored`,
+  `relay_quota_rejections_total`, `relay_gc_freed_bytes_total`,
+  `relay_signature_failures_total`, `relay_replay_rejections_total`.
+  `.relay_state/relay.log` holds structured JSON lines with a truncated
+  SHA-256 device hash; bearer tokens, nonces, payloads and plaintext never
+  appear in logs.
 
 ## Encrypted blobs and attachments
 
@@ -350,12 +413,15 @@ synced state; only encrypted ciphertext chunks ever leave the device.
   attempts; exhaustion raises `BlobIntegrityError` (`blob_integrity`). The
   relay stores chunks as opaque files under `blobs/chunks/<hash>` and never
   sees the manifest or paths.
-- **Relay access and retention.** Relay chunk endpoints require the admin
-  token or a valid device token; a revoked device token is refused with 403.
-  The relay verifies `sha256(body) == hash` on PUT, enforces an optional
-  `blob_quota_bytes` (over quota: 429 `budget_exceeded`, surfaced as a
-  `ProviderError` naming quota), and its retention cleanup removes stale chunk
-  files like stale bundles.
+- **Relay access and retention.** Relay chunk reads and deletes require the
+  admin token or a valid device token; a revoked device token is refused with
+  403. A chunk PUT is a signed write (#81): it also requires a valid signature
+  from a trusted device (and the signer must match a device token's identity
+  when one is used). The relay verifies `sha256(body) == hash` on PUT,
+  enforces an optional `blob_quota_bytes` (over quota: 429 `budget_exceeded`,
+  surfaced as a `ProviderError` naming quota), and its retention cleanup removes
+  stale chunk files like stale bundles, while keeping acknowledged bundle
+  snapshots.
 - **Conflicts and deletes.** Adding a new blob at a path that already has a
   live blob keeps both rows and records a `sync_conflicts` row
   (`entity_table = 'blobs'`, `reason = 'path_conflict'`, payload with the path

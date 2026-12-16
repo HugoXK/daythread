@@ -26,10 +26,10 @@ import urllib.error
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
-from . import controls, crypto, net, obs, syncops
+from . import controls, crypto, net, obs, relay, syncops
 from .db import canonical, utc_now
 from .errors import (
     BlobIntegrityError,
@@ -606,16 +606,18 @@ def _chunk_request(
     body: Optional[bytes] = None,
     *,
     allow_missing: bool = False,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     if not token:
         raise ValidationError("relay token is required")
-    headers = {
+    request_headers = {
         "Authorization": "Bearer {}".format(token),
         "Accept": "application/json",
+        **(headers or {}),
     }
     if body is not None:
-        headers["Content-Type"] = "application/octet-stream"
-    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        request_headers["Content-Type"] = "application/octet-stream"
+    request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
     try:
         response = net.fetch(request, timeout=30)
         raw = response.read() if hasattr(response, "read") else response
@@ -677,6 +679,12 @@ def push(
     rows = _manifest_rows(conn, blob_id)
     if blob_id is not None and not rows:
         raise NotFoundError("blob not found: {}".format(blob_id))
+    # Chunk PUTs carry a signed request (#81); the identity is checked even
+    # when every chunk is already on the relay so a device without a key gets
+    # a clear refusal before any network call.
+    from . import identity
+
+    signer, seed = identity.local_signing_key(conn, home)
     uploaded = 0
     skipped = 0
     total_bytes = 0
@@ -723,12 +731,17 @@ def push(
                 skipped += 1
                 skipped_here += 1
                 continue
+            chunk_url = _chunk_url(relay_url, digest)
+            signed = relay.sign_relay_request(
+                seed, signer, "PUT", urlsplit(chunk_url).path, ciphertext
+            )
             with net.bind(conn):
                 _chunk_request(
                     "PUT",
-                    _chunk_url(relay_url, digest),
+                    chunk_url,
                     relay_token,
                     ciphertext,
+                    headers=signed,
                 )
             conn.execute(
                 "UPDATE blob_chunks SET uploaded_at = ? WHERE blob_id = ? AND idx = ?",

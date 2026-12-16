@@ -22,7 +22,7 @@ import json
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import crypto, obs, sync
 from .crypto import SecretVault
@@ -94,6 +94,7 @@ def describe(row: sqlite3.Row) -> Dict[str, Any]:
         "status": record["status"],
         "key_version": int(record["key_version"]),
         "key_storage": record["key_storage"],
+        "public_key": record["public_key"],
         "fingerprint": record["fingerprint"],
         "paired_at": record.get("paired_at"),
         "last_seen": record.get("last_seen"),
@@ -312,6 +313,34 @@ def init_identity(
     return create_device(
         conn, home, name=name, platform=platform, device_id=device_id, actor=actor
     )
+
+
+def local_signing_key(
+    conn: sqlite3.Connection, home: Any
+) -> Tuple[str, bytes]:
+    """This device's id and private seed for signing relay writes (#81).
+
+    A pending identity may sign so a new device can upload before its first
+    pairing write is approved; a revoked identity may not.  The seed is read
+    through :func:`_local_seed`, so a missing or misbound vault entry fails
+    closed instead of signing with the wrong key.
+    """
+    device_id = sync.device_id(conn)
+    row = conn.execute(
+        "SELECT * FROM devices WHERE device_id = ?", (device_id,)
+    ).fetchone()
+    if row is None:
+        raise ValidationError(
+            "no device identity; run `dt device init --name <name>` before "
+            "signing relay writes"
+        )
+    if row["status"] == REVOKED:
+        raise ValidationError(
+            "device {} is revoked; relay writes cannot be signed with it".format(
+                device_id
+            )
+        )
+    return device_id, _local_seed(conn, home, row)
 
 
 def list_devices(conn: sqlite3.Connection) -> List[Dict[str, Any]]:

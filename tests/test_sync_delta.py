@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from daythread import crypto, memory, privacy, relay, sync, syncops, tools
+from daythread import crypto, identity, memory, privacy, relay, sync, syncops, tools
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ProviderError
@@ -57,8 +57,16 @@ class DeltaSyncTest(unittest.TestCase):
         for conn in (self.conn_a, self.conn_b):
             set_setting(conn, "net.allow_private", "1")
             set_setting(conn, "net.allow_http", "1")
+        self.dev_a = identity.init_identity(self.conn_a, self.home_a, name="a")
+        self.dev_b = identity.init_identity(self.conn_b, self.home_b, name="b")
         self.server = relay.RelayServer(
-            self.root / "relay", token="relay-token", port=0
+            self.root / "relay",
+            token="relay-token",
+            port=0,
+            trusted_devices={
+                self.dev_a["device_id"]: self.dev_a["public_key"],
+                self.dev_b["device_id"]: self.dev_b["public_key"],
+            },
         ).start()
 
     def tearDown(self):

@@ -97,6 +97,8 @@ DOCUMENTED_JSON_ARGV = [
     ["sync", "conflicts", "resolve", "1", "--mode", "keep_local",
      "--expected-local-version", "1"],
     ["sync", "status"],
+    ["relay", "status"],
+    ["relay", "gc", "--retention-days", "7"],
 ]
 
 

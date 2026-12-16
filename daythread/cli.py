@@ -1692,7 +1692,34 @@ def build_parser() -> argparse.ArgumentParser:
     relay_serve.add_argument("--certfile", default=None)
     relay_serve.add_argument("--keyfile", default=None)
     relay_serve.add_argument("--retention-days", type=int, default=0)
-    relay_serve.add_argument("--devices", default=None, help="JSON file mapping device_id to token")
+    relay_serve.add_argument(
+        "--devices",
+        default=None,
+        help="JSON file mapping device_id to token, public_key and quotas",
+    )
+    relay_status = relay_sub.add_parser(
+        "status", help="show relay storage, acknowledged snapshots and metrics"
+    )
+    relay_status.add_argument("--dir", default=None)
+    relay_status.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    relay_gc = relay_sub.add_parser(
+        "gc", help="delete expired unacknowledged relay bundles and chunks"
+    )
+    relay_gc.add_argument("--dir", default=None)
+    relay_gc.add_argument("--retention-days", type=int, required=True)
+    relay_gc.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
     relay_devices = relay_sub.add_parser("devices", help="manage relay device tokens")
     relay_devices_sub = relay_devices.add_subparsers(dest="relay_devices_cmd", required=True)
     for action in ("add", "remove", "list"):
@@ -1703,6 +1730,18 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "add":
             command.add_argument("--token", default=None)
             command.add_argument("--expires-days", type=int, default=None)
+            command.add_argument(
+                "--public-key",
+                default=None,
+                help="base64 Ed25519 public key that may sign bundles/chunks",
+            )
+            command.add_argument("--quota-bytes", type=int, default=None)
+            command.add_argument("--quota-bundles", type=int, default=None)
+            command.add_argument(
+                "--rate-limit", type=int, default=None, help="requests per minute"
+            )
+        if action in ("add", "list"):
+            _json_option(command)
 
     serve.add_argument("--print-token", action="store_true")
     serve.add_argument("--rotate-token", action="store_true")
@@ -2264,6 +2303,10 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "relay":
         if args.relay_cmd == "devices":
             _relay_devices(args, home)
+        elif args.relay_cmd == "status":
+            _relay_status(args, home)
+        elif args.relay_cmd == "gc":
+            _relay_gc(args, home)
         else:
             _relay(args, home)
     elif cmd == "ui":
@@ -6176,7 +6219,6 @@ def _relay(args: argparse.Namespace, home: Path) -> None:
         if args.devices
         else home / "relay" / "devices.json"
     )
-    devices = relay.load_devices(devices_path) if devices_path.exists() else None
     server = relay.RelayServer(
         directory,
         token=token,
@@ -6185,7 +6227,7 @@ def _relay(args: argparse.Namespace, home: Path) -> None:
         certfile=args.certfile,
         keyfile=args.keyfile,
         retention_days=args.retention_days,
-        device_tokens=devices,
+        devices_file=devices_path,
     )
     print("daythread relay on {}".format(server.url))
     print("token: {}".format(server.token))
@@ -6193,6 +6235,54 @@ def _relay(args: argparse.Namespace, home: Path) -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         server.stop()
+
+
+def _relay_status(args: argparse.Namespace, home: Path) -> None:
+    directory = Path(args.dir).expanduser() if args.dir else home / "relay"
+    data = relay.relay_status(directory)
+    if getattr(args, "as_json", False):
+        _print_json(data)
+        return
+    print("relay: {}".format(data["directory"]))
+    print(
+        "bundles: {}  acked: {}  chunks: {}  bytes: {}".format(
+            data["bundles_count"],
+            len(data["acked"]),
+            data["chunks_count"],
+            data["bytes_stored"],
+        )
+    )
+    metrics = data["metrics"]
+    print(
+        "rejections: quota={quota} signature={sig} replay={replay}  "
+        "gc_freed_bytes={gc}".format(
+            quota=metrics["quota_rejections"],
+            sig=metrics["signature_failures"],
+            replay=metrics["replay_rejections"],
+            gc=metrics["gc_freed_bytes"],
+        )
+    )
+
+
+def _relay_gc(args: argparse.Namespace, home: Path) -> None:
+    directory = Path(args.dir).expanduser() if args.dir else home / "relay"
+    if args.retention_days < 0:
+        raise ValidationError("--retention-days must not be negative")
+    result = relay.relay_gc(directory, args.retention_days)
+    if getattr(args, "as_json", False):
+        _print_json(result)
+        return
+    print(
+        "deleted {} bundle(s), {} chunk(s), freed {} bytes".format(
+            result["bundles_deleted"],
+            result["chunks_deleted"],
+            result["bytes_freed"],
+        )
+    )
+    if result["kept_acked"]:
+        print("kept acknowledged snapshot(s): {}".format(", ".join(result["kept_acked"])))
+    for error in result["errors"]:
+        print("gc error: {}".format(error))
 
 
 def _relay_devices(args: argparse.Namespace, home: Path) -> None:
@@ -6216,15 +6306,48 @@ def _relay_devices(args: argparse.Namespace, home: Path) -> None:
                 print("{}  {}  {}".format(device_id, token[:8] + "...", expires))
     elif args.relay_devices_cmd == "add":
         token = args.token or secrets.token_urlsafe(24)
-        if args.expires_days is not None:
-            expires = (
-                datetime.now(timezone.utc) + timedelta(days=args.expires_days)
-            ).replace(microsecond=0).isoformat()
-            devices[args.device_id] = {"token": token, "expires_at": expires}
-        else:
-            devices[args.device_id] = token
+        extras = (
+            args.expires_days,
+            args.public_key,
+            args.quota_bytes,
+            args.quota_bundles,
+            args.rate_limit,
+        )
+        entry: Any = token
+        output: Dict[str, Any] = {
+            "device_id": args.device_id,
+            "token": token,
+        }
+        if any(value is not None for value in extras):
+            record: Dict[str, Any] = {"token": token}
+            if args.expires_days is not None:
+                expires = (
+                    datetime.now(timezone.utc) + timedelta(days=args.expires_days)
+                ).replace(microsecond=0).isoformat()
+                record["expires_at"] = expires
+                output["expires_at"] = expires
+            if args.public_key is not None:
+                record["public_key"] = args.public_key
+                output["public_key"] = args.public_key
+            quota: Dict[str, int] = {}
+            if args.quota_bytes is not None:
+                quota["bytes"] = args.quota_bytes
+            if args.quota_bundles is not None:
+                quota["bundles"] = args.quota_bundles
+            if args.rate_limit is not None:
+                quota["rate"] = args.rate_limit
+            if quota:
+                record["quota"] = quota
+                output["quota"] = quota
+            entry = record
+        devices[args.device_id] = entry
+        parsed = relay.parse_devices_config(devices)
+        if parsed["corrupt"]:
+            raise ValidationError(
+                "invalid relay device configuration for {}".format(args.device_id)
+            )
         relay.save_devices(path, devices)
-        _print_json({"device_id": args.device_id, "token": token}) if args.as_json else print(
+        _print_json(output) if args.as_json else print(
             "device {} token: {}".format(args.device_id, token)
         )
     elif args.relay_devices_cmd == "remove":

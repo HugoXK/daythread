@@ -1002,7 +1002,9 @@ Migration v44 (destructive, with a pre-migration snapshot) adds one `devices`
 row per identity: `device_id`, `name`, `platform`, the base64 32-byte Ed25519
 `public_key`, `fingerprint` (the first 16 hex characters of its SHA-256),
 `status` (`pending|trusted|revoked`), `key_version`, `key_storage`, `paired_at`,
-`last_seen`, `revoked_at` and `created_at`. `dt device init` is idempotent: a
+`last_seen`, `revoked_at` and `created_at`. `dt device list|show --json` also
+returns the base64 `public_key`, which is the value to register on a relay's
+`devices.json` with `dt relay devices add --public-key`. `dt device init` is idempotent: a
 second run returns the same row, the same key and the same fingerprint, and
 writes no second `device.identity_created` audit row — an identity is never
 rotated by init. A second run on a row whose vault entry is gone is refused by
@@ -1052,11 +1054,17 @@ deleting the vault entry does not scrub SQLite free pages, the WAL, or copies
 already taken, so whoever holds an old database copy **and** `master.key` can
 still decrypt that seed.
 
-Pairing writes both trust records, but `dt sync push|pull` still authenticate
-with the relay bearer token and bundles carry no signature, so a `revoked` row
-still has **no mechanical effect on sync**. It keeps the public key and
-fingerprint for the signing slice to read. `dt sync devices --relay URL` keeps
-listing remote bundles exactly as before (#320).
+Pairing writes both trust records. Relay v2 writes now verify the device key:
+a `daythread.sync.v2` bundle PUT and every blob chunk PUT must carry a signed
+request (`X-Daythread-Device`, `X-Daythread-Nonce`, `X-Daythread-Timestamp`,
+`X-Daythread-Signature` plus the body SHA-256), and the relay checks it against
+the `public_key` entries in its `devices.json` (a `revoked` entry is refused,
+and a bundle's `device_id` must equal the signer). A local `revoked` identity
+row can no longer sign. `dt sync push` and `dt sync blobs push` require an
+identity (`dt device init --name ...`); legacy `dt sync push --full` v1 bundles
+and token-only reads remain accepted for compatibility. Full details are in the
+relay section below; `dt sync devices --relay URL` still lists remote bundles
+exactly as before (#320).
 
 ## Merkle checkpoints and inclusion proofs
 
@@ -2020,6 +2028,11 @@ dt sync blobs delete BLOB_ID
 dt sync blobs gc [--retention-days N] [--json]
 dt relay serve [--port 8788] [--certfile cert --keyfile key] [--devices FILE]
 dt relay devices add|list|remove [--file PATH]
+dt relay devices add DEVICE_ID [--token TOKEN] [--expires-days N]
+                    [--public-key BASE64] [--quota-bytes N]
+                    [--quota-bundles N] [--rate-limit N]
+dt relay status [--dir DIR] [--json]
+dt relay gc --retention-days N [--dir DIR] [--json]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
 dt restore <file> [--verify] [--replace] [--trust]
 ```
@@ -2027,7 +2040,43 @@ dt restore <file> [--verify] [--replace] [--trust]
 `push` and `pull` exchange `daythread.sync.v2` bundles: a plaintext header
 (device id, op count, checksum) around an encrypted payload of ops, so the relay
 never sees per-table volume. The relay still sees only an opaque blob, and `--if-match`/`--on-conflict`
-keep working unchanged.
+keep working unchanged. The relay enforces the following v2 contract (#81):
+
+- **Signed writes.** Both `daythread.sync.v2` bundle PUTs and blob chunk PUTs
+  must be signed with the local device's Ed25519 key. The signature covers the
+  method, path, device id, a single-use nonce, a timestamp (default 300-second
+  window) and the SHA-256 of the body. The relay trusts only device ids listed
+  with a `public_key` in `devices.json`; a revoked entry, an untrusted key, a
+  signature from a different device than the bundle claims, or a unavailable
+  verifier (`503 verifier_unavailable`) is refused, and a replayed nonce is
+  refused with `409 replay_detected`. A bundle older than the one already held
+  for that slot is refused with `409 stale_bundle`. `--full` v1 bundles stay
+  unsigned for compatibility. `dt sync push` and `dt sync blobs push` without
+  an identity fail with a `dt device init` hint.
+- **Quotas.** Per-device `quota` values in `devices.json` limit `bytes` per
+  bundle PUT, `bundles` (active bundle + acknowledged snapshot) and `rate`
+  requests per `rate_window_seconds` (60 by default). Over quota answers `429
+  quota_exceeded` with `Retry-After` and increments the quota-rejection metric.
+- **Acknowledgement and GC.** After a successful pull the client POSTs
+  `/v1/bundles/<slot>/ack` with the digest of the bundle it applied (best
+  effort; a newer bundle landing in between answers 409 and no ack is
+  recorded). The relay copies that snapshot under `acked/<slot>.json`; GC never
+  deletes an acknowledged copy, keeps an expired active bundle whose digest
+  still equals it, and deletes other expired bundles/chunks while reporting
+  `bytes_freed`. `dt relay gc --retention-days N` runs it and `dt relay status
+  --json` reports stored bundles/chunks, acks and metrics.
+- **Observability.** `GET /metrics` (unauthenticated, loopback relay) exposes
+  Prometheus text metrics `relay_requests_total`, `relay_bytes_stored`,
+  `relay_quota_rejections_total`, `relay_gc_freed_bytes_total`,
+  `relay_signature_failures_total` and `relay_replay_rejections_total`.
+  Structured JSON logs in `.relay_state/relay.log` name devices by a truncated
+  SHA-256 hash and never contain bearer tokens, nonces, payloads or plaintext.
+- **Device file.** A corrupt `devices.json` (bad JSON, malformed key or negative
+  quota) makes writes fail closed with `503 metadata_corrupt`; reads keep
+  serving the last good snapshot. A device entry's `expires_at` (set by
+  `dt relay devices add --expires-days N`) is enforced for both bundle and
+  chunk requests: an expired token answers `401 unauthorized`; the bundle slot
+  `devices` is reserved and answers `400 invalid device id`.
 
 `--since auto` (the default for `push`) resumes from the cursor of the relay
 slot being written, so a retried push uploads only what the last successful one
@@ -2082,7 +2131,9 @@ AES-256-GCM chunks encrypted under keys derived from the master key, stores
 them locally under `home/blobs/chunks/<hash>`, and writes a manifest row that
 syncs like other user state. `push` uploads only missing ciphertext chunks to
 the relay (`--blob ID` limits it to one blob); an interrupted push resumes
-without re-uploading landed chunks. `pull` fetches missing chunks, verifies
+without re-uploading landed chunks, and each PUT is signed with the device key
+(so `dt device init` is required; a device token must match the signing
+device). `pull` reads are still authenticated by the relay bearer token. `pull` fetches missing chunks, verifies
 each chunk hash and retries up to 3 times before raising `blob_integrity`.
 `restore` decrypts to `home/blobs/files/<path>` (or `--to`/`--root`), writing a
 `.conflict-<id>` copy instead of overwriting a different existing file. `delete`

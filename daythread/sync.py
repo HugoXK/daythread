@@ -10,9 +10,9 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
-from . import backup, controls, crypto, events, migrations, net, obs, syncops
+from . import backup, controls, crypto, events, migrations, net, obs, relay, syncops
 from .db import canonical, utc_now
 from .errors import BackupError, DaythreadError, ProviderError
 
@@ -358,12 +358,28 @@ def push(
 
     bundle, advance = build()
     url = "{}/v1/bundles/{}".format(relay_url.rstrip("/"), quote(target, safe=""))
-    headers = {"If-Match": if_match} if if_match else None
-    try:
-        with net.bind(conn):
-            result = _relay_request(
-                "PUT", url, relay_token, payload=bundle, headers=headers
+    path = urlsplit(url).path
+
+    def put(bundle: Dict[str, Any], if_match: Optional[str] = None) -> Any:
+        raw = json.dumps(bundle, ensure_ascii=False).encode("utf-8")
+        headers: Dict[str, str] = {}
+        if not full:
+            # v2 bundles are signed (#81): the relay verifies the Ed25519
+            # signature over method, path, device, nonce and body hash before
+            # accepting the write. Legacy v1 full bundles stay unsigned.
+            signer, seed = _signing_key(conn, home)
+            headers.update(
+                relay.sign_relay_request(seed, signer, "PUT", path, raw)
             )
+        if if_match:
+            headers["If-Match"] = if_match
+        with net.bind(conn):
+            return _relay_request(
+                "PUT", url, relay_token, body=raw, headers=headers or None
+            )
+
+    try:
+        result = put(bundle, if_match)
     except ProviderError as exc:
         if on_conflict != "pull" or "409" not in str(exc):
             raise
@@ -377,10 +393,7 @@ def push(
             replace=False,
         )
         bundle, advance = build()
-        with net.bind(conn):
-            result = _relay_request(
-                "PUT", url, relay_token, payload=bundle, headers=None
-            )
+        result = put(bundle)
     if not full:
         for table, version in advance.items():
             syncops.set_cursor(conn, target, table, int(version))
@@ -446,6 +459,9 @@ def pull(
         syncops.forget_peer(conn, peer)
         conn.commit()
     counts = import_bundle(conn, bundle, passphrase, replace=replace)
+    # Acknowledging lets the relay GC keep the snapshot this device actually
+    # applied. Best effort: a failed ack never fails a successful pull.
+    _ack_bundle(conn, relay_url, relay_token, target, bundle)
     obs.audit(
         conn,
         "sync.pulled",
@@ -477,6 +493,42 @@ def list_remote(relay_url: str, relay_token: str, conn=None) -> Any:
     return _relay_request(*request)
 
 
+def _signing_key(conn, home: Path) -> Tuple[str, bytes]:
+    """Return the local identity seed used to sign relay writes (#81)."""
+    from . import identity
+
+    signer, seed = identity.local_signing_key(conn, home)
+    return signer, seed
+
+
+def _ack_bundle(
+    conn,
+    relay_url: str,
+    relay_token: str,
+    target: str,
+    bundle: Dict[str, Any],
+) -> None:
+    """Best-effort POST ack for the bundle just pulled.
+
+    The relay stores the acknowledged snapshot under ``acked/`` and GC keeps
+    it. The digest binds the ack to the exact bytes that were pulled: if a
+    newer bundle landed in between, the relay answers 409 and we leave the
+    ack to a later pull instead of claiming we applied bytes we never saw.
+    """
+    canonical_bytes = json.dumps(
+        bundle, ensure_ascii=False, sort_keys=True
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical_bytes).hexdigest()
+    url = "{}/v1/bundles/{}/ack".format(
+        relay_url.rstrip("/"), quote(target, safe="")
+    )
+    try:
+        with net.bind(conn):
+            _relay_request("POST", url, relay_token, payload={"sha256": digest})
+    except Exception:  # noqa: BLE001 - ack is advisory, never fails the pull
+        return
+
+
 def _relay_request(
     method: str,
     url: str,
@@ -484,6 +536,7 @@ def _relay_request(
     payload: Optional[Dict[str, Any]] = None,
     opener=None,
     headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
 ) -> Any:
     if not token:
         raise ValueError("relay token is required")
@@ -492,9 +545,10 @@ def _relay_request(
         "Accept": "application/json",
         **(headers or {}),
     }
-    data = None
+    data = body
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if data is not None:
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:

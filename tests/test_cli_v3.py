@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -270,11 +271,22 @@ class CliV3Test(unittest.TestCase):
 
     @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
     def test_sync_push_pull_cli(self):
-        server = relay.RelayServer(Path(self.home) / "relay", token="t", port=0).start()
+        for home in (self.home, str(Path(self.home) / "other")):
+            run_cli(["--home", home, "config", "set", "net.allow_private", "1"])
+            run_cli(["--home", home, "config", "set", "net.allow_http", "1"])
+        run_cli(["--home", self.home, "device", "init", "--name", "cli"])
+        code, listed, err = run_cli(
+            ["--home", self.home, "device", "list", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        device = json.loads(listed)[0]
+        server = relay.RelayServer(
+            Path(self.home) / "relay",
+            token="t",
+            port=0,
+            trusted_devices={device["device_id"]: device["public_key"]},
+        ).start()
         try:
-            for home in (self.home, str(Path(self.home) / "other")):
-                run_cli(["--home", home, "config", "set", "net.allow_private", "1"])
-                run_cli(["--home", home, "config", "set", "net.allow_http", "1"])
             run_cli(
                 [
                     "--home",
@@ -330,6 +342,60 @@ class CliV3Test(unittest.TestCase):
             self.assertIn("maya", out)
         finally:
             server.stop()
+
+    def test_relay_devices_trust_quotas_status_gc_cli(self):
+        key = base64.b64encode(b"k" * 32).decode("ascii")
+        code, out, err = run_cli(
+            [
+                "--home", self.home, "relay", "devices", "add", "laptop",
+                "--public-key", key,
+                "--quota-bytes", "100",
+                "--quota-bundles", "2",
+                "--rate-limit", "5",
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        added = json.loads(out)
+        self.assertEqual(added["quota"], {"bytes": 100, "bundles": 2, "rate": 5})
+        devices_path = Path(self.home) / "relay" / "devices.json"
+        stored = json.loads(devices_path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["laptop"]["public_key"], key)
+        self.assertEqual(stored["laptop"]["token"], added["token"])
+        self.assertTrue(stored["laptop"]["token"])
+
+        bad_key = base64.b64encode(b"short").decode("ascii")
+        code, _, err = run_cli(
+            [
+                "--home", self.home, "relay", "devices", "add", "bad",
+                "--public-key", bad_key,
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("invalid relay device configuration", err)
+        self.assertNotIn(
+            "bad", json.loads(devices_path.read_text(encoding="utf-8"))
+        )
+
+        code, out, err = run_cli(
+            ["--home", self.home, "relay", "status", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        status = json.loads(out)
+        self.assertEqual(status["bundles_count"], 0)
+        self.assertEqual(status["acked"], [])
+        self.assertIn("gc_freed_bytes", status["metrics"])
+
+        code, out, err = run_cli(
+            [
+                "--home", self.home, "relay", "gc",
+                "--retention-days", "7", "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        gc = json.loads(out)
+        self.assertEqual(gc["bundles_deleted"], 0)
+        self.assertEqual(gc["bytes_freed"], 0)
 
     def test_connector_auth_wiring(self):
         with mock.patch(

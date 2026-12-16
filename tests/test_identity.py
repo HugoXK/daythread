@@ -35,6 +35,7 @@ DEVICE_FIELDS = {
     "status",
     "key_version",
     "key_storage",
+    "public_key",
     "fingerprint",
     "paired_at",
     "last_seen",
