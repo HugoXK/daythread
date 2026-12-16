@@ -1937,6 +1937,12 @@ dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]
 dt sync conflicts resolve <id> --mode keep_local|keep_remote
                     --expected-local-version N [--note TEXT]
                     [--include-sensitive] [--json]
+dt sync blobs add FILE [--as PATH] [--chunk-size BYTES] [--json]
+dt sync blobs push|pull --relay URL --token TOKEN|--token-env ENV [--blob ID]
+dt sync blobs status [--json]
+dt sync blobs restore BLOB_ID [--to PATH] [--root DIR]
+dt sync blobs delete BLOB_ID
+dt sync blobs gc [--retention-days N] [--json]
 dt relay serve [--port 8788] [--certfile cert --keyfile key] [--devices FILE]
 dt relay devices add|list|remove [--file PATH]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
@@ -1996,8 +2002,21 @@ does not merge two rival rows field by field, and it is a separate record from
 the fact clusters `dt fact conflicts` lists. Full contract in
 [SYNC.md](SYNC.md#resolving-a-recorded-divergence).
 
-Full contract — table split, tombstones, checks, conflict rules, the deferred
-compaction, and the undo recipe — is in [SYNC.md](SYNC.md).
+`dt sync blobs` handles encrypted attachments. `add` splits a file into
+AES-256-GCM chunks encrypted under keys derived from the master key, stores
+them locally under `home/blobs/chunks/<hash>`, and writes a manifest row that
+syncs like other user state. `push` uploads only missing ciphertext chunks to
+the relay (`--blob ID` limits it to one blob); an interrupted push resumes
+without re-uploading landed chunks. `pull` fetches missing chunks, verifies
+each chunk hash and retries up to 3 times before raising `blob_integrity`.
+`restore` decrypts to `home/blobs/files/<path>` (or `--to`/`--root`), writing a
+`.conflict-<id>` copy instead of overwriting a different existing file. `delete`
+tombstones a blob and `gc` removes expired tombstones and unreferenced local
+chunks. The relay never sees manifests, paths or plaintext.
+
+Full contract — table split, tombstones, checks, conflict rules, blob
+encryption/transfer, the deferred compaction, and the undo recipe — is in
+[SYNC.md](SYNC.md).
 
 ## MCP and HTTP
 

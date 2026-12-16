@@ -41,6 +41,8 @@ _TAXONOMY = {
     "fencing_rejected": (409, "conflict", False, "Re-read the run: a newer claim owns it, so this executor must stop without writing.", "Stale fencing token"),
     "provider_error": (502, "network", True, "Reconnect the provider (`dt connector connect <name>`) and retry; rate limits clear on their own.", "Provider failed"),
     "backup_error": (400, "internal", False, "Check the backup path and free space, then run `dt backup --out <dir>` again.", "Backup failed"),
+    "blob_store_full": (507, "internal", False, "Free disk space in the local blob store (home/blobs), then retry the blob add or pull; no manifest was written.", "Blob store full"),
+    "blob_integrity": (500, "internal", True, "Retry `dt sync blobs pull --relay <url> --token-env DAYTHREAD_RELAY_TOKEN` to refetch the chunk from the relay; if it still mismatches, the source blob must be re-added.", "Blob integrity mismatch"),
     "migration_error": (500, "internal", False, "Run `dt db status`; if the plan fails again, restore from `dt backup --out <dir>`.", "Migration failed"),
     "migration_drift": (409, "conflict", False, "Restore the matching build or run `dt db migrate --accept-drift` deliberately.", "Migration drift"),
     "mcp_error": (502, "network", True, "Restart the MCP server and retry; check `dt mcp list` for its status.", "MCP server failed"),
@@ -374,6 +376,18 @@ class ProviderError(DaythreadError):
 
 class BackupError(DaythreadError):
     code = "backup_error"
+
+
+class BlobStoreFull(DaythreadError):
+    """The local blob store ran out of space; the manifest was not written."""
+
+    code = "blob_store_full"
+
+
+class BlobIntegrityError(DaythreadError):
+    """A blob chunk or restored content failed its hash/authentication check."""
+
+    code = "blob_integrity"
 
 
 class ApprovalStaleError(DaythreadError):

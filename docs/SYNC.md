@@ -7,12 +7,15 @@ record for issue #77; the ADR-lite lives on the issue itself.
 
 `daythread/syncops.py` names the split explicitly:
 
-- **Synced tables** — `entities`, `facts`, `tasks`, `commitments`. These are
-  user state: a second device should converge to the same rows.
+- **Synced tables** — `entities`, `facts`, `tasks`, `commitments`, `blobs`.
+  These are user state: a second device should converge to the same rows. A
+  `blobs` row carries only the manifest and metadata; the ciphertext chunks
+  live in `blob_chunks` and are transferred separately (see *Encrypted blobs and
+  attachments* below).
 - **Device-local tables** — `runs`, `run_steps`, `events`, `audit`,
-  `model_usage`, `settings`, and every `sync_*` table. These describe what one
-  machine did; replaying another machine's ledger on top of this one would be a
-  lie, and the audit chain is per-database by construction.
+  `model_usage`, `settings`, `blob_chunks`, and every `sync_*` table. These
+  describe what one machine did; replaying another machine's ledger on top of
+  this one would be a lie, and the audit chain is per-database by construction.
 
 A test enumerates the synced tables and mutates each through its public API,
 then asserts that exactly one op per write exists. Adding a synced table without
@@ -308,6 +311,58 @@ vault entry first and the row second, and there is no export or reprint. The
 vault keeps ciphertext under `master.key`; deleting an entry does not scrub
 SQLite free pages, the WAL, or copies already taken.
 
+## Encrypted blobs and attachments
+
+Attachments, exports and other opaque files sync as content-addressed encrypted
+chunks (`daythread.blobs`, schema v49). The manifest row in `blobs` is ordinary
+synced state; only encrypted ciphertext chunks ever leave the device.
+
+- **Identity and keys.** The blob id is
+  `HMAC-SHA256(master_key, "daythread.blob.id.v1:" + plaintext)`. Each blob gets
+  a key derived from the master key and the blob id, and each chunk a
+  deterministic nonce derived from the master key, blob id and chunk index. The
+  relay therefore sees a stable blob id but cannot tell two uploads with the
+  same content apart, and cannot derive keys.
+- **Chunks.** Plaintext is split into `chunk_size` pieces (default 1 MiB,
+  bounds 1 KiB..8 MiB, at most 4096 chunks per manifest). Each piece is
+  AES-256-GCM encrypted with AAD `daythread.blob.v1:<blob_id>:<idx>`; the stored
+  chunk is nonce || ciphertext, and its content address is
+  `sha256(nonce || ciphertext)`. The local chunk store is
+  `home/blobs/chunks/<hash>`.
+- **Manifest.** `{format: "daythread.blob.v1", blob_id, path, size, chunk_size,
+  chunks: [{idx, hash, size, plaintext_size}]}` is the row's `manifest_json`.
+  Paths are normalized and validated: absolute paths, `..`, backslashes and
+  control characters are rejected. Restoring writes under
+  `home/blobs/files/<path>` (or `--root`); if that path already exists with
+  different content, the restored copy is written as
+  `<name>.conflict-<blob_id[:8]>` so neither file is lost.
+- **Transfer.** `push` skips chunks already marked `uploaded_at`, probes the
+  relay with HEAD for chunks that exist locally but are not marked uploaded (so
+  an interrupted upload resumes), and PUTs only the missing ciphertext chunks,
+  committing each chunk row as it lands. `pull` skips chunks already present
+  locally, fetches the rest, verifies `sha256(body) == hash`, discards a
+  mismatched chunk and refetches up to 3 attempts; exhaustion raises
+  `BlobIntegrityError` (`blob_integrity`). The relay stores chunks as opaque
+  files under `blobs/chunks/<hash>` and never sees the manifest or paths.
+- **Relay access and retention.** Relay chunk endpoints require the admin
+  token or a valid device token; a revoked device token is refused with 403.
+  The relay verifies `sha256(body) == hash` on PUT, enforces an optional
+  `blob_quota_bytes` (over quota: 429 `budget_exceeded`, surfaced as a
+  `ProviderError` naming quota), and its retention cleanup removes stale chunk
+  files like stale bundles.
+- **Conflicts and deletes.** Adding a new blob at a path that already has a
+  live blob keeps both rows and records a `sync_conflicts` row
+  (`entity_table = 'blobs'`, `reason = 'path_conflict'`, payload with the path
+  and both blob ids); `blobs.conflicts` counts them. `delete` soft-deletes the
+  row like a fact and records a `blob.deleted` audit entry. `gc` hard-deletes
+  tombstones older than the retention window (default 30 days) and removes
+  unreferenced local chunks, recording metric `blobs.gc`.
+- **Errors.** Local disk exhaustion while storing a chunk raises
+  `BlobStoreFull` (`blob_store_full`, 507) and never corrupts the manifest or
+  leaves a `blobs` row behind; an interrupted upload can be resumed. Metrics
+  `blobs.bytes`, `blobs.chunks`, `blobs.gc` and `blobs.upload_retries` expose
+  volume and failure counts.
+
 ## Known limitations
 
 - **One bundle per device on the relay.** The relay stores a single
@@ -339,6 +394,13 @@ SQLite free pages, the WAL, or copies already taken.
   re-reads its bundle. Ops this database already reflected are skipped as
   stale; only ops newer than the local version are applied (recovery after a
   restore, not a re-import).
+- `dt sync blobs add FILE [--as PATH] [--chunk-size BYTES]` — store a local
+  file as an encrypted, chunked blob; prints the manifest id (or manifest JSON
+  with `--json`). `push` uploads ciphertext chunks to the relay, `pull` fetches
+  missing chunks with hash verification, `status` reports blobs/chunks/bytes/
+  conflicts, `restore BLOB_ID [--to PATH] [--root DIR]` decrypts, `delete
+  BLOB_ID` records a tombstone, and `gc [--retention-days N]` drops expired
+  tombstones and unreferenced local chunks.
 
 **Undo recipe.** Sync writes are ordinary rows, so reverting is:
 

@@ -37,12 +37,13 @@ from .errors import (
 # Tables whose row-level mutations travel between devices. Execution logs
 # (runs, run_steps, events, audit, model_usage) and device settings stay local
 # on purpose: they describe what one machine did, not shared user state.
-SYNCABLE_TABLES: Tuple[str, ...] = ("entities", "facts", "tasks", "commitments")
+SYNCABLE_TABLES: Tuple[str, ...] = ("entities", "facts", "tasks", "commitments", "blobs")
 
 #: Rows that are never written to the change log, listed so the test that
 #: enumerates writers can assert the split deliberately instead of by accident.
 LOCAL_ONLY_TABLES: Tuple[str, ...] = (
     "audit",
+    "blob_chunks",
     "events",
     # #72: candidates are local until accepted; the fact they write syncs.
     "extraction_candidates",
@@ -617,11 +618,13 @@ def _apply_aliases(
 
 
 def _apply_delete(conn: sqlite3.Connection, table: str, entity_id: str) -> None:
-    if table == "facts":
-        # Facts keep their row: a soft delete is the local tombstone, and the
-        # evidence snippets were already redacted by the writer.
+    if table in ("facts", "blobs"):
+        # Facts and blobs keep their row: a soft delete is the local tombstone,
+        # and blob chunks stay until retention GC removes them (#80).
         conn.execute(
-            "UPDATE facts SET deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE id = ?",
+            "UPDATE {} SET deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE id = ?".format(
+                table
+            ),
             (utc_now(), utc_now(), entity_id),
         )
         return
@@ -632,9 +635,9 @@ def _apply_delete(conn: sqlite3.Connection, table: str, entity_id: str) -> None:
 
 def _row_exists(conn: sqlite3.Connection, table: str, entity_id: str) -> bool:
     """Whether a live (not deleted) row still exists locally."""
-    if table == "facts":
+    if table in ("facts", "blobs"):
         row = conn.execute(
-            "SELECT deleted_at FROM facts WHERE id = ?", (entity_id,)
+            "SELECT deleted_at FROM {} WHERE id = ?".format(table), (entity_id,)
         ).fetchone()
         return row is not None and row["deleted_at"] is None
     row = conn.execute(
@@ -1642,6 +1645,12 @@ def seed_baseline(conn: sqlite3.Connection) -> int:
     owner = device_id(conn)
     seeded = 0
     for table in SYNCABLE_TABLES:
+        # A table added by a later migration does not exist yet when the v25
+        # baseline seed runs; it has no rows to seed and is skipped.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone() is None:
+            continue
         rows = conn.execute("SELECT * FROM {}".format(table)).fetchall()
         for row in rows:
             payload = (

@@ -14,13 +14,15 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 from uuid import uuid4
 
 from .db import utc_now
 
 MAX_BODY = 8 * 1024 * 1024
+MAX_CHUNK_BODY = 9 * 1024 * 1024
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+CHUNK_RE = re.compile(r"^[0-9a-f]{64}$")
 BUNDLE_FORMAT = "daythread.sync.v1"
 # v2 delta bundles are the same opaque envelope: header plus encrypted payload,
 # so the relay keeps seeing ciphertext only (#77).
@@ -38,6 +40,8 @@ class RelayServer:
         keyfile: Optional[str] = None,
         retention_days: int = 0,
         device_tokens: Optional[Dict[str, str]] = None,
+        blob_quota_bytes: int = 0,
+        revoked_tokens: Optional[Iterable[str]] = None,
     ) -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -48,6 +52,8 @@ class RelayServer:
         self.token = token or secrets.token_urlsafe(32)
         self.retention_days = max(int(retention_days), 0)
         self.device_tokens = dict(device_tokens or {})
+        self.blob_quota_bytes = max(int(blob_quota_bytes or 0), 0)
+        self.revoked_tokens = {str(item) for item in (revoked_tokens or ())}
         handler = _make_handler(self)
         self.httpd = ThreadingHTTPServer((host, port), handler)
         if certfile and keyfile:
@@ -83,6 +89,17 @@ class RelayServer:
                     removed += 1
             except OSError:
                 continue
+        # Blob chunks are opaque ciphertext too; retention GC removes stale
+        # chunks the same way it removes stale bundles (S05 owns the policy).
+        chunks = _chunk_dir(self.directory)
+        if chunks.is_dir():
+            for path in chunks.iterdir():
+                try:
+                    if path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                        removed += 1
+                except OSError:
+                    continue
         return removed
 
     def stop(self) -> None:
@@ -106,6 +123,32 @@ def _make_handler(owner: "RelayServer"):
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
             if path == "/v1/health":
                 self._json(200, {"ok": True})
+                return
+            if path.startswith("/v1/blobs/chunks/"):
+                status = self._blob_authorized(owner)
+                if status != "ok":
+                    self._json(403 if status == "revoked" else 401, {"error": "unauthorized"})
+                    return
+                digest = path[len("/v1/blobs/chunks/"):]
+                if not CHUNK_RE.match(digest):
+                    self._json(400, {"error": "validation_error"})
+                    return
+                chunk = _chunk_path(owner.directory, digest)
+                if not chunk.is_file():
+                    self._json(404, {"error": "not_found"})
+                    return
+                try:
+                    data = chunk.read_bytes()
+                except OSError:
+                    self._json(404, {"error": "not_found"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if path == "/v1/bundles":
                 if not self._authorized(owner.token):
@@ -142,8 +185,35 @@ def _make_handler(owner: "RelayServer"):
                 return
             self._json(404, {"error": "not found"})
 
+        def do_HEAD(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if not path.startswith("/v1/blobs/chunks/"):
+                self._json(404, {"error": "not found"})
+                return
+            status = self._blob_authorized(owner)
+            if status != "ok":
+                self._json(403 if status == "revoked" else 401, {"error": "unauthorized"})
+                return
+            digest = path[len("/v1/blobs/chunks/"):]
+            if not CHUNK_RE.match(digest):
+                self._json(400, {"error": "validation_error"})
+                return
+            chunk = _chunk_path(owner.directory, digest)
+            if not chunk.is_file():
+                self._json(404, {"error": "not_found"})
+                return
+            size = chunk.stat().st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
         def do_PUT(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path.startswith("/v1/blobs/chunks/"):
+                self._put_chunk(path[len("/v1/blobs/chunks/"):])
+                return
             if not path.startswith("/v1/bundles/"):
                 self._json(404, {"error": "not found"})
                 return
@@ -184,6 +254,24 @@ def _make_handler(owner: "RelayServer"):
 
         def do_DELETE(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path.startswith("/v1/blobs/chunks/"):
+                status = self._blob_authorized(owner)
+                if status != "ok":
+                    self._json(403 if status == "revoked" else 401, {"error": "unauthorized"})
+                    return
+                digest = path[len("/v1/blobs/chunks/"):]
+                if not CHUNK_RE.match(digest):
+                    self._json(400, {"error": "validation_error"})
+                    return
+                chunk = _chunk_path(owner.directory, digest)
+                existed = chunk.is_file()
+                if existed:
+                    try:
+                        chunk.unlink()
+                    except OSError:
+                        pass
+                self._json(200, {"hash": digest, "deleted": existed})
+                return
             if not path.startswith("/v1/bundles/"):
                 self._json(404, {"error": "not found"})
                 return
@@ -198,6 +286,55 @@ def _make_handler(owner: "RelayServer"):
             if path_obj.exists():
                 path_obj.unlink()
             self._json(200, {"device_id": device, "deleted": True})
+
+        def _put_chunk(self, digest: str) -> None:
+            status = self._blob_authorized(owner)
+            if status != "ok":
+                self._json(403 if status == "revoked" else 401, {"error": "unauthorized"})
+                return
+            if not CHUNK_RE.match(digest):
+                self._json(400, {"error": "validation_error"})
+                return
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0 or length > MAX_CHUNK_BODY:
+                self._json(400, {"error": "validation_error"})
+                return
+            body = self.rfile.read(length)
+            if hashlib.sha256(body).hexdigest() != digest:
+                self._json(400, {"error": "validation_error"})
+                return
+            chunk = _chunk_path(owner.directory, digest)
+            if not chunk.is_file():
+                if owner.blob_quota_bytes and _chunk_bytes(owner.directory) + len(body) > owner.blob_quota_bytes:
+                    self._json(429, {"error": "budget_exceeded"})
+                    return
+                _write_chunk_file(owner.directory, digest, body)
+            self._json(200, {"hash": digest, "size": len(body)})
+
+        def _blob_authorized(self, server: "RelayServer") -> str:
+            header = self.headers.get("Authorization", "")
+            if not header.startswith("Bearer "):
+                return "unauthorized"
+            supplied = header[len("Bearer "):]
+            if supplied in server.revoked_tokens:
+                return "revoked"
+            if hmac.compare_digest(supplied, server.token):
+                return "ok"
+            for entry in server.device_tokens.values():
+                if isinstance(entry, dict):
+                    expires_at = entry.get("expires_at")
+                    if expires_at:
+                        try:
+                            if datetime.fromisoformat(str(expires_at)) <= datetime.now(timezone.utc):
+                                continue
+                        except ValueError:
+                            continue
+                    token = entry.get("token")
+                else:
+                    token = entry
+                if token and hmac.compare_digest(supplied, str(token)):
+                    return "ok"
+            return "unauthorized"
 
         def _authorized(self, admin_token: str, device: Optional[str] = None) -> bool:
             header = self.headers.get("Authorization", "")
@@ -334,3 +471,47 @@ def _list_bundles(directory: Path) -> Dict[str, Any]:
             }
         )
     return {"bundles": items}
+
+
+def _chunk_dir(directory: Path) -> Path:
+    return Path(directory) / "blobs" / "chunks"
+
+
+def _chunk_path(directory: Path, digest: str) -> Path:
+    return _chunk_dir(directory) / digest
+
+
+def _chunk_bytes(directory: Path) -> int:
+    chunks = _chunk_dir(directory)
+    if not chunks.is_dir():
+        return 0
+    total = 0
+    for path in chunks.iterdir():
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _write_chunk_file(directory: Path, digest: str, data: bytes) -> None:
+    chunks = _chunk_dir(directory)
+    chunks.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(chunks, 0o700)
+    except OSError:
+        pass
+    path = chunks / digest
+    temp = chunks / ".{}.{}.tmp".format(digest, uuid4().hex)
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(str(temp), str(path))
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise

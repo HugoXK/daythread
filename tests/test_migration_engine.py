@@ -66,9 +66,9 @@ class RegistryTest(unittest.TestCase):
         # columns; v43 adds the durable wait columns and the human_tasks table;
         # v44 adds the devices table (key material and trust store); v45 adds the
         # extraction candidate review queue; v46 adds device_pairings, v47 adds
-        # the guardrail findings store, and v48 adds bitemporal recorded_at
-        # columns and indexes.
-        self.assertEqual(migrations.LATEST_VERSION, 48)
+        # the guardrail findings store, v48 adds bitemporal recorded_at
+        # columns and indexes, and v49 adds the encrypted blob sync tables.
+        self.assertEqual(migrations.LATEST_VERSION, 49)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:
