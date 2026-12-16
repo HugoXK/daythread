@@ -2843,6 +2843,36 @@ def _migrate_v50(conn: sqlite3.Connection) -> None:
     _add_column(conn, "facts", "enc_version", "INTEGER NOT NULL DEFAULT 0")
 
 
+def _migrate_v51(conn: sqlite3.Connection) -> None:
+    # #84 slice 1: local connector publisher trust registry and accepted
+    # signature records.  ``connector_publishers`` has no key material (only
+    # the sha256 fingerprint); ``connector_signatures`` is a local record of
+    # verified bundle signatures.  No row is backfilled: no bundle could be
+    # signed or verified before this build.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS connector_publishers (
+            fingerprint TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,
+            trust       TEXT NOT NULL CHECK(trust IN ('pending', 'trusted', 'revoked')),
+            first_seen  TEXT NOT NULL,
+            revoked_at  TEXT
+        );
+        CREATE TABLE IF NOT EXISTS connector_signatures (
+            connector_id  TEXT,
+            version       TEXT,
+            manifest_hash TEXT,
+            adapter_hash  TEXT,
+            signature     TEXT,
+            publisher     TEXT,
+            created_at    TEXT,
+            PRIMARY KEY(connector_id, version, manifest_hash, publisher)
+        );
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3019,6 +3049,15 @@ MIGRATIONS: Tuple[Migration, ...] = (
         50,
         "sensitivity key ring, unlock audit, and fact enc_version",
         _migrate_v50,
+        destructive=True,
+    ),
+    # v51 adds the local connector publisher trust registry and accepted
+    # signature records; a v50 binary does not know those tables, so a revert
+    # needs a restored copy (#84).
+    Migration(
+        51,
+        "connector publisher trust registry and bundle signatures",
+        _migrate_v51,
         destructive=True,
     ),
 )

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .db import utc_now
-from .errors import DaythreadError
+from .errors import DaythreadError, ValidationError
 
 try:  # optional dependency: pip install daythread[crypto]
     from cryptography.exceptions import InvalidSignature
@@ -119,6 +119,45 @@ def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
             bytes(signature), bytes(message)
         )
     except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def sign_ed25519(seed: bytes, message: bytes) -> bytes:
+    """Sign ``message`` with a raw 32-byte Ed25519 seed (#84).
+
+    Raises ``ValidationError`` for a wrong-length seed or non-bytes message and
+    ``crypto_unavailable`` when the optional ``crypto`` extra is absent.
+    """
+    ensure_crypto()
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise ValidationError("an Ed25519 seed is exactly 32 bytes")
+    if not isinstance(message, (bytes, bytearray)):
+        raise ValidationError("a signed message must be bytes")
+    return Ed25519PrivateKey.from_private_bytes(bytes(seed)).sign(bytes(message))
+
+
+def verify_ed25519(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """Verify an Ed25519 signature; malformed input is a ``ValidationError``.
+
+    A syntactically valid signature that does not match returns ``False``; a
+    wrong-length key or signature, or a non-bytes message, is refused as
+    ``ValidationError``. The optional ``crypto`` extra is fail-closed.
+    """
+    ensure_crypto()
+    if not isinstance(public_key, (bytes, bytearray)) or len(public_key) != 32:
+        raise ValidationError("an Ed25519 public key is exactly 32 bytes")
+    if not isinstance(message, (bytes, bytearray)):
+        raise ValidationError("a verified message must be bytes")
+    if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+        raise ValidationError("an Ed25519 signature is exactly 64 bytes")
+    try:
+        key = Ed25519PublicKey.from_public_bytes(bytes(public_key))
+    except ValueError:
+        raise ValidationError("malformed Ed25519 public key") from None
+    try:
+        key.verify(bytes(signature), bytes(message))
+    except InvalidSignature:
         return False
     return True
 

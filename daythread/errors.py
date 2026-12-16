@@ -62,7 +62,7 @@ _TAXONOMY = {
     "conflict": (409, "conflict", False, "Re-read the object; it changed since it was loaded.", "Conflict"),
     "invalid_webhook_source": (400, "usage", False, "Register the sending provider with `dt webhook sub add <source>` before delivering events.", "Unknown webhook source"),
     "webhook_paused": (409, "conflict", True, "Resume the subscription with `dt webhook sub resume <id>` and resend the event.", "Webhook paused"),
-    "invalid_signature": (401, "auth", False, "Check the webhook secret configured for this subscription matches the sender.", "Invalid signature"),
+    "invalid_signature": (401, "auth", False, "For a webhook, check the subscription secret matches the sender; for a connector bundle, verify the publisher key and that the manifest and adapter files have not changed, then re-sign with `dt connector sign <bundle> --key <seed>`.", "Invalid signature"),
     "invalid_json": (400, "usage", False, "Send a JSON object as the request body (`GET /v1/openapi.json` lists shapes).", "Invalid JSON"),
     "payload_must_be_object": (400, "usage", False, "Wrap the request body in a JSON object; arrays and scalars are rejected.", "Payload must be an object"),
     "version_conflict": (409, "conflict", False, "Re-read the peer's state and retry the sync from the current version.", "Version conflict"),
@@ -255,6 +255,18 @@ class SandboxUnsupported(ValidationError):
     unenforceable profile is the same refusal one step later — not an internal
     error, and never a reason to run the step unwrapped.
     """
+
+
+class InvalidSignature(ValidationError):
+    """A webhook delivery or connector bundle whose signature does not verify.
+
+    It maps to the existing ``invalid_signature`` catalog entry (status 401,
+    exit 5) while staying a ``ValidationError`` for the command boundary. Both
+    consumer paths share this one class so no two exception classes claim the
+    same error code (#84).
+    """
+
+    code = "invalid_signature"
 
 
 class ManifestInvalid(ValidationError):
