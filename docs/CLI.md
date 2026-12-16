@@ -525,7 +525,8 @@ does not enforce the findings on the runtime path.
 | `dt fact candidates [--status pending\|accepted\|rejected] [--limit N] [--json]` | extraction review queue |
 | `dt fact accept <id> [--json]` | accept a candidate: writes its fact and quoted evidence |
 | `dt fact reject <id> [--reason ...] [--json]` | reject a candidate without writing a fact |
-| `dt fact history <id>` | audit and history |
+| `dt fact history <id>` | audit and history, including `recorded_at` and event id |
+| `dt fact as-of <timestamp> [--valid\|--recorded]` | belief state at an instant; `--valid` filters `valid_from <= t < valid_to` (default), `--recorded` replays history `recorded_at <= t` |
 | `dt fact import <path> [--format json\|markdown] [--path DIR] [--vault-name NAME] [--dry-run] [--strict] [--trusted]` | JSON or Markdown/Obsidian vault import (`--dry-run` covers both formats) |
 | `dt entity list [--type] [--json]` / `show <id\|alias>` | entities, their aliases, and their merge/split history |
 | `dt entity merge <from> <to> [--reason] [--consent] [--dry-run]` | join two entities; `secret`/`health` facts need `--consent` and a reason |
@@ -538,6 +539,40 @@ does not enforce the findings on the runtime path.
 
 `dt fact list --json` and `dt fact search "<query>" --json` emit the machine
 forms; `--explain --json` on `dt fact search` returns the ranking payload.
+
+### Bitemporal time
+
+Facts carry two clocks. **Valid time** is set by `valid_from`/`valid_to`: when
+the fact holds in the real world. **Recorded time** is when Daythread learned
+it: `facts.recorded_at` is stamped on creation and never rewritten by edits or
+deletes, while each `fact_history` row records its own `recorded_at` beside the
+ledger `event_id`. Migration v48 adds both columns (backfilling existing facts
+from `updated_at` and history from `ts`) and the indexes
+`idx_facts_valid_time(subject_type, subject_id, predicate, valid_from,
+valid_to)` and `idx_facts_recorded_at(recorded_at)`.
+
+`dt fact as-of <timestamp> --valid` returns facts whose interval contains the
+instant, with `valid_from` inclusive and `valid_to` exclusive. `dt fact as-of
+<timestamp> --recorded` replays the last history snapshot recorded at or before
+the instant, so a supersede, edit, or delete is undone only for the purpose of
+reading the earlier belief — the stored rows never change. A missing history
+row falls back to the current fact and marks it `history_incomplete`. Deleted
+facts remain deleted on both timelines (use `--include-deleted` to see the
+tombstone); sensitivity is enforced against both the snapshot and the current
+row, so a fact edited to `secret` or `health` is hidden for every earlier
+instant unless `--include-sensitive` is passed. Malformed timestamps and a
+`valid_to` earlier than `valid_from` are rejected with a validation error; a
+clock-skewed history row is ordered by its stored time and flagged rather than
+hidden.
+
+`dt export --as-of <timestamp> [--timeline valid|recorded]` writes one
+consistent snapshot: facts from the same as-of view, tasks/calendar/runs created
+at or before the instant, and `as_of`/`timeline`/`redacted` metadata. Secret and
+health values are always redacted in a time-travel export, even with
+`--include-sensitive`; the run records the `memory.exported_as_of` audit row
+(without fact content) and increments `memory.time_travel_exports`.
+Observability counters `memory.as_of_queries` and `memory.as_of_ms` are written
+by every as-of query.
 
 `dt fact candidates` lists the extraction review queue newest first; a candidate
 is a proposal, not a fact. `dt fact accept <id>` re-validates the stored payload
@@ -956,6 +991,10 @@ on an unknown id fail and leave the row byte-identical. Read a device with `dt
 device show`; a row whose public key is malformed, or whose vault entry is
 missing (a `forget` that crashed between its two deletes), is refused by id and
 never silently regenerated — `dt device forget` is the repair.
+
+Migration v48 adds `facts.recorded_at` and `fact_history.recorded_at`, backfills
+them from `updated_at` and `ts`, and creates `idx_facts_valid_time` and
+`idx_facts_recorded_at` for bitemporal as-of queries.
 
 Migration v46 adds `device_pairings(id, code_hash, initiator_key, expires_at,
 status, created_at)`. A row starts `pending` when the new device runs `request`,
@@ -1984,7 +2023,7 @@ dt audit [--limit N] [--since T] [--until T] [--actor A] [--action X]
 dt audit --verify
 dt audit export --format jsonl [--out PATH] [filters]
 dt audit sink [--flush] [--check] [--json]
-dt metrics | export [--format md|json] [--include-sensitive]
+dt metrics | export [--format md|json] [--include-sensitive] [--as-of TIMESTAMP]
 dt config show [--reveal] [--json] | set <key> <value>
 ```
 

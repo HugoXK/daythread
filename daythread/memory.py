@@ -10,7 +10,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from time import perf_counter
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 from uuid import uuid4
 
 from . import entities, obs, syncops
@@ -308,10 +308,10 @@ def add_fact(
             INSERT INTO facts(
                 id, subject_type, subject_id, entity_id, predicate, object, confidence,
                 provenance, valid_from, valid_to, superseded_by, created_by,
-                deleted_at, updated_at, sensitivity, tags, metadata, score,
+                deleted_at, updated_at, recorded_at, sensitivity, tags, metadata, score,
                 last_accessed_at, supersedes, pinned, importance, archived_at,
                 decay_exempt, last_decayed_at, last_decay_factor, decay_base
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
             """,
             (
                 fact_id,
@@ -324,6 +324,7 @@ def add_fact(
                 canonical([event["id"]]),
                 valid_from or now,
                 created_by,
+                now,
                 now,
                 sensitivity,
                 canonical(list(tags or [])),
@@ -372,13 +373,20 @@ def add_fact(
         fact = get_fact(conn, fact_id)
 
         if old is not None:
+            assert supersedes is not None
             conn.execute(
                 "UPDATE facts SET superseded_by = ?, valid_to = ?, updated_at = ? WHERE id = ?",
                 (fact_id, now, now, supersedes),
             )
             syncops.record_row(conn, "facts", old["id"], "update")
-            _append_history(conn, supersedes, event["id"], "supersede", old, fact)
-        _append_history(conn, fact_id, event["id"], "add", None, fact)
+            old_after = get_fact(conn, supersedes)
+            _append_history(
+                conn, supersedes, event["id"], "supersede", old, old_after,
+                recorded_at=now,
+            )
+        _append_history(
+            conn, fact_id, event["id"], "add", None, fact, recorded_at=now
+        )
         if commit:
             conn.commit()
         # ``resolved_by`` says how write-time resolution placed this fact
@@ -1754,8 +1762,215 @@ def history(conn: sqlite3.Connection, fact_id: str) -> List[Dict[str, Any]]:
         item = dict(row)
         item["before"] = json_load(item["before"]) if item["before"] else None
         item["after"] = json_load(item["after"]) if item["after"] else None
+        if not item.get("recorded_at"):
+            item["recorded_at"] = item.get("ts")
         entries.append(item)
     return entries
+
+
+# --------------------------------------------------------------------------- #
+# Bitemporal queries (#70): valid time vs recorded time
+# --------------------------------------------------------------------------- #
+
+TIMELINES = ("valid", "recorded")
+
+
+def parse_as_of(value: Any) -> datetime:
+    """Parse an explicit as-of timestamp; malformed input is a clear ValueError."""
+    if isinstance(value, str):
+        text = value.strip()
+    else:
+        text = ""
+    if not text:
+        raise ValueError("timestamp is required and must be an ISO-8601 timestamp")
+    parsed = _parse_ts(text)
+    if parsed is None:
+        raise ValueError(
+            "invalid timestamp {!r}; expected ISO-8601 such as 2026-01-02T03:04:05Z".format(value)
+        )
+    return parsed
+
+
+def _as_of_valid(
+    conn: sqlite3.Connection,
+    target: datetime,
+    include_sensitive: bool,
+    include_deleted: bool,
+    include_archived: bool,
+) -> List[Dict[str, Any]]:
+    stamp = target.isoformat()
+    bad = conn.execute(
+        """
+        SELECT id FROM facts
+        WHERE valid_from IS NOT NULL AND valid_to IS NOT NULL
+          AND valid_to < valid_from
+        LIMIT 1
+        """
+    ).fetchone()
+    if bad is not None:
+        raise ValueError("fact {} has valid_to before valid_from".format(bad["id"]))
+    clauses = ["valid_from IS NOT NULL", "valid_from <= ?", "(valid_to IS NULL OR valid_to > ?)"]
+    params: List[Any] = [stamp, stamp]
+    if not include_deleted:
+        clauses.append("deleted_at IS NULL")
+    if not include_archived:
+        clauses.append("archived_at IS NULL")
+    if not include_sensitive:
+        clauses.append("sensitivity NOT IN ('secret', 'health')")
+    rows = conn.execute(
+        "SELECT * FROM facts WHERE {} ORDER BY updated_at DESC, id DESC".format(
+            " AND ".join(clauses)
+        ),
+        params,
+    ).fetchall()
+    return [_row_to_fact(row) for row in rows]
+
+
+def _as_of_recorded(
+    conn: sqlite3.Connection,
+    target: datetime,
+    include_sensitive: bool,
+    include_deleted: bool,
+    include_superseded: bool,
+    include_archived: bool,
+) -> List[Dict[str, Any]]:
+    stamp = target.isoformat()
+    latest_row = conn.execute(
+        "SELECT MAX(recorded_at) AS latest FROM fact_history"
+    ).fetchone()
+    latest = latest_row["latest"] if latest_row is not None else None
+    clauses: List[str] = ["(recorded_at IS NULL OR recorded_at <= ?)"]
+    params: List[Any] = [stamp]
+    if not include_deleted:
+        clauses.append("deleted_at IS NULL")
+    if not include_sensitive:
+        clauses.append("sensitivity NOT IN ('secret', 'health')")
+    where = " WHERE " + " AND ".join(clauses)
+    rows = conn.execute(
+        "SELECT * FROM facts{} ORDER BY updated_at DESC, id DESC".format(where),
+        params,
+    ).fetchall()
+    snapshots: Dict[str, Dict[str, Any]] = {}
+    latest_parsed = _parse_ts(latest) if latest else None
+    if latest is None or (latest_parsed is not None and target >= latest_parsed):
+        known = {
+            item["fact_id"]
+            for item in conn.execute("SELECT DISTINCT fact_id FROM fact_history")
+        }
+        fast_current = True
+    else:
+        fast_current = False
+        known = set()
+        snap_rows = conn.execute(
+            """
+            SELECT fact_id, after FROM (
+                SELECT fact_id, after,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY fact_id
+                           ORDER BY recorded_at DESC, ts DESC, rowid DESC
+                       ) AS rn
+                FROM fact_history
+                WHERE recorded_at <= ?
+            ) WHERE rn = 1
+            """,
+            (stamp,),
+        ).fetchall()
+        for item in snap_rows:
+            if item["after"]:
+                loaded = json_load(item["after"])
+                if isinstance(loaded, dict):
+                    snapshots[item["fact_id"]] = loaded
+    visible: List[Dict[str, Any]] = []
+    for row in rows:
+        fact_id = row["id"]
+        incomplete = False
+        state: Optional[Dict[str, Any]] = None
+        if fast_current and fact_id in known:
+            state = _row_to_fact(row)
+        elif not fast_current and fact_id in snapshots:
+            state = _row_to_fact(cast(Any, snapshots[fact_id]))
+            state["id"] = fact_id
+        else:
+            recorded_raw = row["recorded_at"] or row["updated_at"]
+            if recorded_raw and recorded_raw > stamp:
+                continue
+            recorded = _parse_ts(row["recorded_at"]) or _parse_ts(
+                row["updated_at"]
+            )
+            if recorded is None or recorded > target:
+                continue
+            incomplete = True
+        if state is None:
+            state = _row_to_fact(row)
+            incomplete = True
+        if incomplete:
+            state["history_incomplete"] = True
+        if "recorded_at" not in state or state.get("recorded_at") is None:
+            state["recorded_at"] = row["recorded_at"]
+        # A tombstone is authoritative across every timeline. An earlier
+        # recorded instant cannot revive a deleted fact.
+        if row["deleted_at"]:
+            state["deleted_at"] = row["deleted_at"]
+        if state.get("deleted_at") and not include_deleted:
+            continue
+        if state.get("superseded_by") and not include_superseded:
+            continue
+        if state.get("archived_at") and not include_archived:
+            continue
+        if not include_sensitive and (
+            state.get("sensitivity") in ("secret", "health")
+            or row["sensitivity"] in ("secret", "health")
+        ):
+            continue
+        visible.append(state)
+    visible.sort(key=lambda item: (item.get("updated_at") or "", item.get("id") or ""), reverse=True)
+    return visible
+
+
+def as_of(
+    conn: sqlite3.Connection,
+    timestamp: str,
+    timeline: str = "valid",
+    include_sensitive: bool = False,
+    include_deleted: bool = False,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+) -> List[Dict[str, Any]]:
+    """Return the belief state at ``timestamp`` on the requested timeline.
+
+    ``valid`` filters on ``valid_from <= t < valid_to`` (the real-world interval
+    a fact holds). ``recorded`` replays ``fact_history`` rows whose
+    ``recorded_at`` is at or before ``t`` and returns each fact's snapshot then.
+    A fact with no usable history falls back to its current row and is marked
+    ``history_incomplete``. Deleted facts stay deleted on both timelines.
+    """
+    target = parse_as_of(timestamp)
+    if timeline not in TIMELINES:
+        raise ValueError("timeline must be one of {}".format(", ".join(TIMELINES)))
+    started = perf_counter()
+    if timeline == "valid":
+        facts = _as_of_valid(
+            conn, target, include_sensitive, include_deleted, include_archived
+        )
+    else:
+        facts = _as_of_recorded(
+            conn,
+            target,
+            include_sensitive,
+            include_deleted,
+            include_superseded,
+            include_archived,
+        )
+    elapsed_ms = (perf_counter() - started) * 1000.0
+    row = conn.execute(
+        "SELECT value FROM metrics WHERE name = ?", ("memory.as_of_queries",)
+    ).fetchone()
+    queries = (float(row["value"]) if row is not None else 0.0) + 1.0
+    obs.set_metrics(
+        conn,
+        {"memory.as_of_queries": queries, "memory.as_of_ms": elapsed_ms},
+    )
+    return facts
 
 
 # --------------------------------------------------------------------------- #
@@ -2614,11 +2829,15 @@ def _append_history(
     action: str,
     before: Optional[Dict[str, Any]],
     after: Optional[Dict[str, Any]],
+    recorded_at: Optional[str] = None,
 ) -> None:
+    now = recorded_at or utc_now()
     conn.execute(
         """
-        INSERT INTO fact_history(id, fact_id, event_id, action, before, after, ts)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO fact_history(
+            id, fact_id, event_id, action, before, after, ts, recorded_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             uuid4().hex,
@@ -2627,6 +2846,7 @@ def _append_history(
             action,
             canonical(before) if before is not None else None,
             canonical(after) if after is not None else None,
-            utc_now(),
+            now,
+            now,
         ),
     )

@@ -35,6 +35,7 @@ from . import (
     controls,
     dlp,
     events,
+    export,
     human,
     memory,
     migrations,
@@ -829,6 +830,23 @@ def _make_handler(
                 return 200, {"version": __version__}
             if method == "GET" and path == "/v1/openapi.json":
                 return 200, _openapi()
+            if method == "GET" and path == "/v1/export":
+                include_sensitive = query.get("include_sensitive", ["0"])[0] in (
+                    "1", "true", "yes",
+                )
+                include_recordings = query.get("include_recordings", ["0"])[0] in (
+                    "1", "true", "yes",
+                )
+                as_of = query.get("as_of", [None])[0] or None
+                timeline = query.get("timeline", ["valid"])[0]
+                document = export.export_json(
+                    conn,
+                    include_sensitive=include_sensitive,
+                    include_recordings=include_recordings,
+                    as_of=as_of,
+                    timeline=timeline,
+                )
+                return 200, document
             if method == "GET" and path == "/v1/today":
                 evening = query.get("evening", ["0"])[0] in ("1", "true", "yes")
                 kind = "evening" if evening else "morning"
@@ -869,6 +887,24 @@ def _make_handler(
                     "true",
                     "yes",
                 )
+                as_of = query.get("as_of", [None])[0] or None
+                if as_of is not None:
+                    if cursor or q:
+                        raise ValueError(
+                            "as_of cannot be combined with q or cursor"
+                        )
+                    include_deleted = query.get("include_deleted", ["0"])[0] in (
+                        "1", "true", "yes",
+                    )
+                    rows = memory.as_of(
+                        conn,
+                        as_of,
+                        timeline=query.get("timeline", ["valid"])[0],
+                        include_sensitive=include_sensitive,
+                        include_deleted=include_deleted,
+                        include_archived=include_archived,
+                    )
+                    return _paged_result(rows, None, False)
                 fact_filters = {
                     "type": query.get("type", [None])[0],
                     "subject": query.get("subject", [None])[0],
@@ -3033,10 +3069,43 @@ def _openapi() -> Dict[str, Any]:
                 }
             },
             "/v1/today": {"get": {"summary": "Morning or evening brief"}},
+            "/v1/export": {
+                "get": {
+                    "summary": "Export memory and local state",
+                    "parameters": [
+                        {
+                            "name": "as_of",
+                            "in": "query",
+                            "schema": {"type": "string"},
+                            "description": "ISO-8601 timestamp; returns a redacted snapshot",
+                        },
+                        {
+                            "name": "timeline",
+                            "in": "query",
+                            "schema": {"type": "string", "enum": ["valid", "recorded"]},
+                        },
+                    ],
+                }
+            },
             "/v1/facts": {
                 "get": {
                     "summary": "List facts",
-                    "parameters": [_limit(), _offset(), _cursor()],
+                    "parameters": [
+                        _limit(),
+                        _offset(),
+                        _cursor(),
+                        {
+                            "name": "as_of",
+                            "in": "query",
+                            "schema": {"type": "string"},
+                            "description": "ISO-8601 timestamp for a bitemporal view",
+                        },
+                        {
+                            "name": "timeline",
+                            "in": "query",
+                            "schema": {"type": "string", "enum": ["valid", "recorded"]},
+                        },
+                    ],
                     "responses": {"400": _invalid_cursor_response()},
                 },
                 "post": {"summary": "Add a fact"},

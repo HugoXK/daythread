@@ -2745,6 +2745,32 @@ def _migrate_v47(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v48(conn: sqlite3.Connection) -> None:
+    # #70: bitemporal memory. ``facts.recorded_at`` is when Daythread learned
+    # the fact; existing rows are backfilled from ``updated_at``. History rows
+    # carry the instant they were recorded, backfilled from their original ts.
+    # ``valid_from``/``valid_to`` keep their existing valid-time semantics.
+    _add_column(conn, "facts", "recorded_at", "TEXT")
+    _add_column(conn, "fact_history", "recorded_at", "TEXT")
+    conn.execute(
+        "UPDATE facts SET recorded_at = updated_at WHERE recorded_at IS NULL OR recorded_at = ''"
+    )
+    conn.execute(
+        "UPDATE fact_history SET recorded_at = ts WHERE recorded_at IS NULL OR recorded_at = ''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_facts_valid_time "
+        "ON facts(subject_type, subject_id, predicate, valid_from, valid_to)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_facts_recorded_at ON facts(recorded_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fact_history_recorded_at "
+        "ON fact_history(recorded_at)"
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -2896,6 +2922,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         47,
         "guardrail findings store",
         _migrate_v47,
+        destructive=True,
+    ),
+    # v48 adds bitemporal columns and indexes and backfills recorded_at; the
+    # version bump still blocks a v47 binary, so a revert needs a restored copy.
+    Migration(
+        48,
+        "bitemporal fact valid and recorded time",
+        _migrate_v48,
         destructive=True,
     ),
 )
