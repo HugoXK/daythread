@@ -378,7 +378,7 @@ class DryRunTest(MergeTestBase):
 
 class MigrationTest(MergeTestBase):
     def test_v29_is_registered_and_applies_to_a_v28_database(self):
-        self.assertEqual(migrations.LATEST_VERSION, 49)
+        self.assertEqual(migrations.LATEST_VERSION, 50)
         self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_moves)")}
         self.assertEqual(columns, {"merge_id", "kind", "row_id", "from_entity", "to_entity"})
@@ -397,9 +397,10 @@ class MigrationTest(MergeTestBase):
         # v42 (connector token version and last refresh), v43 (durable waits and
         # human tasks), v44 (devices), v45 (extraction candidate review queue)
         # v46 (device pairings), v47 (guardrail findings store), v48 (bitemporal
-        # recorded_at columns) and v49 (blob sync tables) come after this branch's
-        # own entry; the wind-back has to remove them too, or the drift guard sees
-        # schema_migrations ahead of meta.
+        # recorded_at columns), v49 (blob sync tables), and v50 (sensitivity key
+        # ring tables) come after this branch's own entry; the wind-back has to
+        # remove them too, or the drift guard sees schema_migrations ahead of
+        # meta.
         self.conn.execute("DROP TABLE approvals")
         self.conn.execute("DROP TABLE flags")
         self.conn.execute("DROP TABLE freezes")
@@ -418,9 +419,11 @@ class MigrationTest(MergeTestBase):
         self.conn.execute("DROP TABLE guardrail_findings")
         self.conn.execute("DROP TABLE blob_chunks")
         self.conn.execute("DROP TABLE blobs")
+        self.conn.execute("DROP TABLE sensitive_keys")
+        self.conn.execute("DROP TABLE sensitive_unlocks")
         self.conn.execute(
             "DELETE FROM schema_migrations WHERE version "
-            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49)"
+            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50)"
         )
         self.conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
         self.conn.commit()

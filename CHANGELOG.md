@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Sensitivity partitions, slice 1 (#75): migration v50 adds `sensitive_keys`,
+  `sensitive_unlocks`, and `facts.enc_version` (default 0; no row is
+  encrypted or rewritten by the migration). `daythread/sensitivity.py` derives
+  separate HKDF-SHA256 keys for `health` and `secret` from the master key,
+  wraps each version under the master key with AES-GCM (AAD binds sensitivity
+  and version), fails closed on a swapped or tampered wrapped key, keeps
+  retired versions for rollback, and tracks in-memory unlocks with a monotonic
+  TTL that zeroizes on lock, expiry and process exit. `dt memory key
+  status|rotate` list versions (no key material) and rotate them; unlock/lock
+  and rotation events are audited (`memory.unlocked`, `memory.locked`,
+  `memory.rotated`) with `memory.unlock_events`/`sensitive_locked` metrics.
+  Field encryption, HMAC search tokens, batch re-encryption, and the CLI
+  unlock/server wiring are later slices. Risk T3.
+
 - Docs: `docs/concepts/README.md` is now a short index linking eight
   per-concept pages under `docs/concepts/` (facts/evidence, runs/steps,
   policy/approval/consent, ledger, memory lifecycle, sync/relay/backup,

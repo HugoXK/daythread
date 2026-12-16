@@ -72,6 +72,8 @@ DOCUMENTED_JSON_ARGV = [
     ["dlp", "scan", "--file", "notes.txt"],
     ["guardrail", "scan", "--file", "notes.txt"],
     ["guardrail", "status"],
+    ["memory", "key", "status"],
+    ["memory", "key", "rotate", "--sensitivity", "health"],
     ["flags", "reset", "flag"],
     ["flags", "set", "flag", "on"],
     ["model", "local", "list"],
