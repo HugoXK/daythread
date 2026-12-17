@@ -2153,8 +2153,8 @@ encryption/transfer, the deferred compaction, and the undo recipe — is in
 
 ```bash
 dt mcp add|list|remove|tools|call|serve
-dt mcp call <id> <tool> [--arg KEY=VALUE] [--progress] [--intent TEXT] [--json]
-dt approve <run> [--progress] [--scope once|session|standing]
+dt [--json] mcp call <id> <tool> [--arg KEY=VALUE] [--progress] [--intent TEXT]
+dt [--json] approve <run> [--progress] [--scope once|session|standing]
 dt mcp pin <id> [--version <v>] [--timeout-seconds N] [--max-concurrency N] [--json]
 dt mcp verify <id> [--update-pin] [--json]
 dt mcp diff <id> [--accept] [--json]
@@ -2230,7 +2230,8 @@ whose binary disappeared stays explicit: `dt mcp remove <id>`.
 
 `dt mcp call <id> <tool> --progress` prints one line per matching
 `notifications/progress` to **stderr** while the step runs (`progress: 3/10
-message`); stdout stays the same run JSON as without the flag. Without
+message`); stdout stays the same run output as without the flag (the same JSON
+with `--json`). Without
 `--progress` nothing is printed to stderr, but the runtime still records
 ordered progress entries on the executed step payload under `progress`
 (`{"entries": [...], "dropped": N}`), keeping the last 100 entries and counting
