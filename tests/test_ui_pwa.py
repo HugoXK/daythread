@@ -126,7 +126,7 @@ class PwaTest(unittest.TestCase):
                        '<link rel="icon" type="image/svg+xml" href="/ui/icon.svg">',
                        '<meta name="theme-color" content="#f4ede1" media="(prefers-color-scheme: light)">',
                        '<meta name="theme-color" content="#14100b" media="(prefers-color-scheme: dark)">',
-                       '<button type="button" class="head-link" data-pwa-install hidden>Install app</button>'):
+                       '<button type="button" class="head-link" data-pwa-install hidden>Install app</button>', '[hidden]{display:none!important}'):
             self.assertIn(needle, body)
         self.assertNotRegex(body, r"\son[a-z]+\s*=")
         self.assertNotIn(" style=", body)

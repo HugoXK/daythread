@@ -945,6 +945,7 @@ button kbd{color:inherit;border-color:currentColor;opacity:.7}
 .head-meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:6px}
 .head-link{display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:0 2px;font-size:12px;color:var(--muted);text-decoration:none;white-space:nowrap}
 .head-link:hover{color:var(--text)}
+[hidden]{display:none!important}
 .hero{position:relative;display:grid;grid-template-columns:minmax(0,1.55fr) minmax(280px,1fr);gap:28px;padding:26px 28px;margin:0 0 22px;background:radial-gradient(520px 210px at 8% -20%,rgba(163,173,255,.14),transparent 68%),linear-gradient(155deg,#1b1c23,#121318 62%);border:1px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
 .hero::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.02));pointer-events:none}
 .hero-main{position:relative;z-index:1;min-width:0}
