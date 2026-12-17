@@ -7,7 +7,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +19,8 @@ from daythread.errors import (
     DaythreadError,
     NotFoundError,
     ProviderError,
+    SyncConflictGone,
+    SyncConflictStale,
     ValidationError,
 )
 
@@ -703,3 +705,150 @@ class BlobSyncTest(unittest.TestCase):
         status = json.loads(out.getvalue())
         self.assertEqual(status["blobs"], 1)
         self.assertEqual(status["chunks"], len(manifest["chunks"]))
+
+
+class MergeEngineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.a, self.b = self.db("device-a"), self.db("device-b")
+    def db(self, name):
+        conn = connect(self.root / (name + ".sqlite"))
+        init_db(conn)
+        set_setting(conn, "device.id", name)
+        self.addCleanup(conn.close)
+        return conn
+    def merge(self, local, remote, table="facts", local_ts="2026-01-01T00:00:00+00:00", remote_ts="2026-02-01T00:00:00+00:00", device="device-a", remote_device="device-b"):
+        return syncops.merge_payloads(table, local, {"ts": local_ts, "device_id": device}, remote, {"ts": remote_ts, "device_id": remote_device})
+    def at(self, ts, conn, fn, *a, **kw):
+        with mock.patch.object(syncops, "utc_now", return_value=ts), mock.patch.object(memory, "utc_now", return_value=ts):
+            return fn(conn, *a, **kw)
+    def shared(self, predicate="role", **kw):
+        fact = memory.add_fact(self.a, "person", "maya", predicate, "base", tags=["base"], **kw)
+        with self.b:
+            syncops.apply_ops(self.b, syncops.ops_since(self.a), "device-a")
+        return fact["id"]
+    def rival(self, local_ts="2026-03-01T00:00:00+00:00", remote_ts="2026-02-01T00:00:00+00:00", **kw):
+        fid = self.shared(**kw)
+        self.at(local_ts, self.a, memory.edit_fact, fid, value="local")
+        self.at(remote_ts, self.b, memory.edit_fact, fid, tags=["remote"])
+        with self.a:
+            self.assertEqual(syncops.apply_ops(self.a, [op for op in syncops.ops_since(self.b) if op["entity_id"] == fid], "device-b")["conflicts"], 1)
+        return fid, syncops.list_conflicts(self.a)[-1]
+    def state(self, conflict):
+        row = self.a.execute("SELECT * FROM facts WHERE id = ?", (conflict["entity_id"],)).fetchone()
+        return (tuple(row) if row is not None else None, self.a.execute("SELECT resolved_at FROM sync_conflicts WHERE id = ?", (conflict["id"],)).fetchone()[0], self.a.execute("SELECT COUNT(*) FROM sync_ops").fetchone()[0])
+    def fake_conflict(self, reason, table="facts"):
+        cid = "c-%s-%s" % (reason, table)
+        self.a.execute("INSERT INTO sync_conflicts(id, entity_table, entity_id, op_id, device_id, base_version, local_version, remote_version, payload_json, payload_hash, reason, created_at) VALUES (?,?,?,?,?,0,0,0,?,?,?,?)", (cid, table, "nope", "op-" + cid, "device-b", '{"id":"nope"}', "h", reason, syncops.utc_now()))
+        self.a.commit()
+        return cid
+    def test_lww_picks_newer_field_and_keeps_older_other_field(self):
+        local = {"id": "f1", "object": "old", "predicate": "role", "tags": '["base"]'}
+        merged, fields = self.merge(local, {"id": "f1", "object": "new"})
+        newer, nf = self.merge(local, {"id": "f1", "object": "new"}, local_ts="2026-03-01T00:00:00+00:00")
+        self.assertEqual((merged["object"], merged["predicate"], merged["tags"], fields, newer["object"], newer["predicate"], nf), ("new", "role", '["base"]', {"object": "remote"}, "old", "role", {"object": "local"}))
+    def test_tie_breaks_on_device_id_then_value_hash(self):
+        _, fields = self.merge({"id": "f1", "predicate": "role"}, {"id": "f1", "predicate": "other"}, remote_ts="2026-01-01T00:00:00+00:00")
+        merged, tie = self.merge({"id": "f1", "object": "a"}, {"id": "f1", "object": "b"}, remote_ts="2026-01-01T00:00:00+00:00", remote_device="device-a")
+        expected = max(["a", "b"], key=lambda v: hashlib.sha256(json.dumps(v).encode()).hexdigest())
+        self.assertEqual((fields, merged["object"], tie["object"]), ({"predicate": "remote"}, expected, "remote" if expected == "b" else "local"))
+    def test_tags_union_is_order_independent(self):
+        local = {"id": "f1", "object": "x", "tags": '["shared", "a"]'}
+        first, fields = self.merge(local, {"id": "f1", "tags": '["b", "shared"]'})
+        second, _ = self.merge(local, {"id": "f1", "tags": '["shared", "b"]'})
+        self.assertEqual((first["tags"], second["tags"], fields["tags"]), (syncops.canonical(["a", "b", "shared"]), syncops.canonical(["a", "b", "shared"]), "union"))
+        for bad in ('{"a": 1}', '["a", 2]', "not json"):
+            with self.assertRaises(ValidationError):
+                self.merge(local, {"id": "f1", "tags": bad})
+    def test_entity_merge_unions_aliases_and_rows(self):
+        left = {"id": "e1", "row": {"id": "e1", "name": "old"}, "aliases": [{"alias": "m"}]}
+        right = {"id": "e1", "row": {"id": "e1", "name": "new"}, "aliases": [{"alias": "maya"}]}
+        merged, fields = self.merge(left, right, table="entities")
+        self.assertEqual((merged["row"]["name"], [a["alias"] for a in merged["aliases"]], fields["aliases"]), ("new", ["m", "maya"], "union"))
+    def test_merge_resolution_records_winner_and_keeps_loser(self):
+        fid, conflict = self.rival()
+        loser = syncops.reflected_hash(self.a, "facts", fid)
+        view = syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
+        fields = {"metadata": "local", "provenance": "local", "tags": "union", "updated_at": "local"}
+        self.assertEqual((view["resolution"]["mode"], view["resolution"]["fields"], view["resolution"]["tombstone"], view["resolution"]["losing_payload_hash"], view["resolved_at"] is not None), ("merge", fields, False, loser, True))
+        row = self.a.execute("SELECT object, tags FROM facts WHERE id = ?", (fid,)).fetchone()
+        new = self.a.execute("SELECT op, base_version, version FROM sync_ops WHERE entity_table='facts' AND entity_id=? AND version=3", (fid,)).fetchone()
+        detail = json.loads(self.a.execute("SELECT detail FROM audit WHERE action='sync.conflict.resolved' AND target=?", (conflict["id"],)).fetchone()["detail"])
+        self.assertEqual((json.loads(row["object"]), json.loads(row["tags"]), tuple(new), detail["mode"], detail["fields"], detail["tombstone"], detail["losing_payload_hash"]), ("local", ["base", "remote"], ("update", 2, 3), "merge", fields, False, loser))
+    def test_tombstone_wins_and_merge_never_resurrects(self):
+        fid = self.shared()
+        self.at("2026-02-01T00:00:00+00:00", self.a, memory.edit_fact, fid, value="local")
+        self.at("2026-02-01T00:00:00+00:00", self.b, memory.delete_fact, fid)
+        with self.a:
+            self.assertEqual(syncops.apply_ops(self.a, [op for op in syncops.ops_since(self.b) if op["entity_id"] == fid], "device-b")["conflicts"], 1)
+        conflict = syncops.list_conflicts(self.a)[-1]
+        view = syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=conflict["local_version"])
+        self.assertEqual((memory.get_fact(self.a, fid)["deleted_at"] is not None, view["resolution"]["tombstone"], view["resolution"]["fields"], self.a.execute("SELECT op FROM sync_ops WHERE entity_id=? AND version=3", (fid,)).fetchone()[0]), (True, True, {}, "delete"))
+        fid2 = self.shared(predicate="title")
+        self.at("2026-03-01T00:00:00+00:00", self.a, memory.delete_fact, fid2)
+        self.at("2026-02-01T00:00:00+00:00", self.b, memory.edit_fact, fid2, value="remote")
+        with self.a:
+            self.assertEqual(syncops.apply_ops(self.a, [op for op in syncops.ops_since(self.b) if op["entity_id"] == fid2], "device-b")["conflicts"], 1)
+        conflict = syncops.list_conflicts(self.a)[-1]
+        view = syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=conflict["local_version"])
+        self.assertEqual((memory.get_fact(self.a, fid2)["deleted_at"] is not None, view["resolution"]["tombstone"]), (True, True))
+    def test_merge_is_idempotent_when_reapplied(self):
+        fid, conflict = self.rival()
+        syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
+        merged_op = [op for op in syncops.ops_since(self.a) if op["version"] == 3][0]
+        before_ops = self.a.execute("SELECT COUNT(*) FROM sync_ops").fetchone()[0]
+        with self.a:
+            replay = syncops.apply_ops(self.a, [merged_op], "device-a")
+        self.assertEqual((replay["stale"], replay["applied"], replay["conflicts"], self.a.execute("SELECT object FROM facts WHERE id = ?", (fid,)).fetchone()[0], self.a.execute("SELECT COUNT(*) FROM sync_ops").fetchone()[0]), (1, {}, 0, '"local"', before_ops))
+    def test_merge_op_converges_on_second_device(self):
+        fid, conflict = self.rival()
+        syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
+        merged_op = [op for op in syncops.ops_since(self.a) if op["version"] == 3][0]
+        with self.b:
+            counts = syncops.apply_ops(self.b, [merged_op], "device-a")
+        rows = (tuple(self.a.execute("SELECT object, tags, deleted_at FROM facts WHERE id = ?", (fid,)).fetchone()), tuple(self.b.execute("SELECT object, tags, deleted_at FROM facts WHERE id = ?", (fid,)).fetchone()))
+        conflicts_b = self.b.execute("SELECT COUNT(*) FROM sync_conflicts").fetchone()[0]
+        with self.b:
+            again = syncops.apply_ops(self.b, [merged_op], "device-a")
+        self.assertEqual((rows[0], rows[1], conflicts_b, counts["conflicts"], again["skipped"]), (rows[0], rows[0], 0, 0, 1))
+    def test_merge_refuses_unsupported_reason_table_and_payload(self):
+        fid, conflict = self.rival()
+        before = self.state(conflict)
+        with self.assertRaises(SyncConflictStale):
+            syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=1)
+        self.assertEqual(self.state(conflict), before)
+        for reason, table in (("path_conflict", "facts"), ("missing_row", "facts"), ("erased", "facts"), ("rival_live", "blobs")):
+            with self.assertRaises(SyncConflictGone if reason == "erased" else ValidationError):
+                syncops.resolve_conflict(self.a, self.fake_conflict(reason, table), "merge", expected_local_version=0)
+        self.a.execute("UPDATE sync_conflicts SET payload_json = ? WHERE id = ?", ('["not-a-row"]', conflict["id"]))
+        self.a.commit()
+        with self.assertRaises(ValidationError):
+            syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
+        self.assertEqual(self.state(conflict), before)
+    def test_missing_op_metadata_fails_closed_no_write(self):
+        fid, conflict = self.rival()
+        before = self.state(conflict)
+        key = syncops._MERGE_OP_META + conflict["op_id"]
+        for sql, args in (("UPDATE meta SET value = 'not json' WHERE key = ?", (key,)), ("DELETE FROM meta WHERE key = ?", (key,))):
+            self.a.execute(sql, args)
+            self.a.commit()
+            with self.assertRaises(ValidationError):
+                syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
+            self.assertEqual(self.state(conflict), before)
+        self.a.execute("DELETE FROM sync_ops WHERE entity_table = 'facts' AND entity_id = ? AND version = 2", (fid,))
+        self.a.commit()
+        before = self.state(conflict)
+        with self.assertRaises(ValidationError):
+            syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
+        self.assertEqual(self.state(conflict), before)
+    def test_cli_resolves_conflict_with_merge(self):
+        _, conflict = self.rival()
+        argv = ["--home", str(self.root), "--db", str(self.root / "device-a.sqlite"), "sync", "conflicts", "resolve"]
+        with redirect_stdout(out := io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(argv + [conflict["id"], "--mode", "merge", "--expected-local-version", "2", "--json"])
+        self.assertEqual((code, json.loads(out.getvalue())["resolution"]["mode"], json.loads(out.getvalue())["resolution"]["fields"]["tags"]), (0, "merge", "union"))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(argv + ["no-such-id", "--mode", "merge", "--expected-local-version", "0", "--json"])
+        self.assertNotEqual(code, 0)

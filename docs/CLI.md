@@ -2047,7 +2047,7 @@ dt sync pull --relay URL --device ID [--full]
 dt sync push --if-match ETAG [--on-conflict fail|pull]
 dt sync status [--json]
 dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]
-dt sync conflicts resolve <id> --mode keep_local|keep_remote
+dt sync conflicts resolve <id> --mode keep_local|keep_remote|merge
                     --expected-local-version N [--note TEXT]
                     [--include-sensitive] [--json]
 dt sync blobs add FILE [--as PATH] [--chunk-size BYTES] [--json]
@@ -2133,13 +2133,17 @@ whose `sensitivity` is `pii`, `health` or `secret` renders `local`/`remote` as
 peer payload under the same rule. A `reason = "erased"` row never renders bytes
 — only `withheld (entity erased)` — and is listed only by `--all`.
 
-`dt sync conflicts resolve <id> --mode keep_local|keep_remote
---expected-local-version N` picks a side. `keep_local` re-records the local row
+`dt sync conflicts resolve <id> --mode keep_local|keep_remote|merge
+--expected-local-version N` picks a side (or merges with `--mode merge`). `keep_local` re-records the local row
 as a new op so the peer converges on it; when that row is a soft-deleted `facts`
 row, the op is a **delete** with `base_version = local_version`, so a peer
 without the row applies the tombstone. `keep_remote` applies the fields the peer
 op carries over the local row and records the result; on a deleted row it is
-refused with `409 sync_conflict_tombstoned` and writes nothing. `--expected-local-version`
+refused with `409 sync_conflict_tombstoned` and writes nothing. `--mode merge`
+(only `rival_live` on entities/facts/tasks/commitments) merges per field by
+`(ts, device_id, value hash)`, unions tags and aliases and lets tombstones win;
+other reasons or an unreadable payload fail closed with `400 validation_error`.
+`--expected-local-version`
 is the `local_version` the listing showed: if the entity moved since, the command
 exits non-zero (`409 sync_conflict_stale`) and writes nothing. A
 `pii`/`health`/`secret` row needs `--include-sensitive` (`403
@@ -2152,7 +2156,7 @@ characters is a validation error. The choice is written once: `resolved_at` on t
 `keep_local`, the superseded local op's payload hash for `keep_remote`) that
 `sync conflicts --all` and the API keep readable. That payload hash identifies
 the losing bytes without copying them. This plane resolves an op collision; it
-does not merge two rival rows field by field, and it is a separate record from
+does not merge two rival rows field by field except with `--mode merge`, and it is a separate record from
 the fact clusters `dt fact conflicts` lists. Full contract in
 [SYNC.md](SYNC.md#resolving-a-recorded-divergence).
 
