@@ -1,14 +1,16 @@
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import memory, proactivity
+from daythread import entities, memory, migrations, proactivity
 from daythread.db import connect, init_db, set_setting
-from daythread.errors import PolicyDeniedError, ValidationError
+from daythread.errors import NotFoundError, PolicyDeniedError, ValidationError
 
 NOON = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
 NIGHT = datetime(2026, 11, 26, 3, 0, tzinfo=timezone.utc)
@@ -612,3 +614,1004 @@ class CommitmentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        from daythread.cli import main
+
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class BanditTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.tmp.cleanup()
+
+    def _signal_candidate(self, title="Review launch", kind="note", taint="trusted"):
+        signal = proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            kind,
+            {"title": title},
+            dedupe_key=title,
+            taint=taint,
+            now=NOON,
+        )
+        for candidate in proactivity.generate_candidates(self.conn, now=NOON):
+            if candidate["kind"] == "signal:{}".format(kind) and candidate["title"] == title:
+                return signal, candidate
+        self.fail("no candidate created for signal {}".format(signal["id"]))
+
+    def _audit_count(self, action):
+        return self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit WHERE action = ?", (action,)
+        ).fetchone()["n"]
+
+    def test_arm_persists_and_cold_start_is_explained(self):
+        _, candidate = self._signal_candidate()
+        explained = proactivity.explain(self.conn, candidate["id"])
+        self.assertEqual(explained["formula"], "cold-start")
+        self.assertEqual(explained["weights_version"], 1)
+        self.assertIsNone(explained["sampled_value"])
+        self.assertEqual(explained["fallback_reason"], "cold-start")
+        self.assertAlmostEqual(sum(explained["contributions"].values()), explained["score"], delta=1e-3)
+        self.assertAlmostEqual(explained["score"], 0.56, places=3)
+        self.assertEqual(explained["arm"]["pulls"], 0)
+        self.assertEqual(explained["arm"]["arm_id"], "signal:note|afternoon|desktop")
+        arm = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?",
+            ("signal:note|afternoon|desktop",),
+        ).fetchone()
+        self.assertIsNotNone(arm)
+        self.assertEqual(arm["pulls"], 0)
+        self.assertAlmostEqual(arm["alpha"], 1.0)
+        self.assertAlmostEqual(arm["beta"], 1.0)
+
+        self.conn.close()
+        self.conn = connect(self.db_path)
+        again = proactivity.explain(self.conn, candidate["id"])
+        self.assertEqual(again["formula"], "cold-start")
+        self.assertEqual(again["arm"]["pulls"], 0)
+        self.assertIsNotNone(
+            self.conn.execute(
+                "SELECT 1 FROM proactivity_arms WHERE arm_id = ?",
+                ("signal:note|afternoon|desktop",),
+            ).fetchone()
+        )
+
+    def test_feedback_updates_arm_rewards_decay_and_bounds(self):
+        _, first = self._signal_candidate("First")
+        result = proactivity.feedback(self.conn, first["id"], "accept")
+        self.assertEqual(result["reward"], 1)
+        self.assertEqual(result["arm_id"], "signal:note|afternoon|desktop")
+        arm = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?", (result["arm_id"],)
+        ).fetchone()
+        self.assertAlmostEqual(arm["alpha"], 1.98, places=6)
+        self.assertAlmostEqual(arm["beta"], 0.98, places=6)
+        self.assertEqual(arm["pulls"], 1)
+
+        _, second = self._signal_candidate("Second")
+        ignored = proactivity.feedback(self.conn, second["id"], "ignore")
+        self.assertEqual(ignored["reward"], 0)
+        arm = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?", (result["arm_id"],)
+        ).fetchone()
+        self.assertAlmostEqual(arm["alpha"], 1.98 * 0.98, places=6)
+        self.assertAlmostEqual(arm["beta"], 0.98 * 0.98, places=6)
+
+        _, third = self._signal_candidate("Third")
+        muted = proactivity.feedback(self.conn, third["id"], "mute")
+        self.assertEqual(muted["reward"], -1)
+        arm = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?", (result["arm_id"],)
+        ).fetchone()
+        self.assertAlmostEqual(arm["beta"], 0.98 * 0.98 * 0.98 + 1.0, places=6)
+
+        with self.assertRaises(ValidationError) as caught:
+            proactivity.feedback(self.conn, first["id"], "shrug")
+        self.assertIsInstance(caught.exception, ValueError)
+
+        self.conn.execute(
+            "UPDATE proactivity_arms SET alpha = 999999.0, beta = 1e-9 WHERE arm_id = ?",
+            (result["arm_id"],),
+        )
+        self.conn.commit()
+        _, fourth = self._signal_candidate("Fourth")
+        proactivity.feedback(self.conn, fourth["id"], "accept")
+        arm = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?", (result["arm_id"],)
+        ).fetchone()
+        self.assertLessEqual(arm["alpha"], 1e6)
+        self.assertGreaterEqual(arm["alpha"], 1e-6)
+        self.assertLessEqual(arm["beta"], 1e6)
+        self.assertGreaterEqual(arm["beta"], 1e-6)
+
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        high = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Very urgent",
+            {},
+            relevance=9.0,
+            urgency=9.0,
+            actionability=9.0,
+            novelty=9.0,
+            now=NOON,
+        )
+        self.assertGreaterEqual(high["score"], 0.0)
+        self.assertLessEqual(high["score"], 1.0)
+        self.assertEqual(high["score"], 1.0)
+        low = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Not urgent",
+            {},
+            relevance=-5.0,
+            urgency=-5.0,
+            actionability=-5.0,
+            novelty=-5.0,
+            now=NOON,
+        )
+        self.assertEqual(low["score"], 0.0)
+
+    def test_weights_versions_rollback_and_audit(self):
+        weights_v2 = {
+            "relevance": 0.4,
+            "urgency": 0.3,
+            "actionability": 0.2,
+            "novelty": 0.1,
+        }
+        updated = proactivity.update_weights(self.conn, weights_v2)
+        self.assertEqual(updated["version"], 2)
+        self.assertEqual(proactivity.active_weights(self.conn)["version"], 2)
+        self.assertEqual(self._audit_count("proactivity.weights_updated"), 1)
+        stored = self.conn.execute(
+            "SELECT weights_json FROM proactivity_weights WHERE version = 2"
+        ).fetchone()["weights_json"]
+        rolled = proactivity.rollback_weights(self.conn, 1)
+        self.assertEqual(rolled["version"], 1)
+        original = self.conn.execute(
+            "SELECT weights_json FROM proactivity_weights WHERE version = 1"
+        ).fetchone()["weights_json"]
+        self.assertEqual(rolled["weights_json"], original)
+        self.assertTrue(rolled["active"])
+        self.assertEqual(proactivity.active_weights(self.conn)["version"], 1)
+        self.assertEqual(self._audit_count("proactivity.weights_rolled_back"), 1)
+        self.assertNotEqual(original, stored)
+
+        with self.assertRaises(NotFoundError):
+            proactivity.rollback_weights(self.conn, 99)
+        with self.assertRaises(ValidationError):
+            proactivity.rollback_weights(self.conn, -1)
+        with self.assertRaises(ValidationError):
+            proactivity.rollback_weights(self.conn, 1)
+        with self.assertRaises(ValidationError):
+            proactivity.update_weights(self.conn, weights_v2, version=1)
+        self.assertEqual(self._audit_count("proactivity.weights_rolled_back"), 1)
+
+    def test_bandit_contributions_scale_when_raw_score_exceeds_one(self):
+        proactivity.update_weights(
+            self.conn,
+            {
+                "relevance": 2.0,
+                "urgency": 0.0,
+                "actionability": 0.0,
+                "novelty": 0.0,
+            },
+        )
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        candidate = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Overweighted",
+            {},
+            relevance=1.0,
+            urgency=0.0,
+            actionability=0.0,
+            novelty=0.0,
+            now=NOON,
+        )
+        self.assertEqual(candidate["score"], 1.0)
+        explained = proactivity.explain(self.conn, candidate["id"])
+        self.assertEqual(explained["formula"], "bandit")
+        self.assertEqual(explained["score"], 1.0)
+        self.assertLessEqual(
+            abs(explained["score"] - sum(explained["contributions"].values())),
+            1e-3,
+        )
+        self.assertAlmostEqual(
+            sum(explained["contributions"].values()), 1.0, delta=1e-3
+        )
+        self.assertGreaterEqual(explained["score"], 0.0)
+        self.assertLessEqual(explained["score"], 1.0)
+
+    def test_negative_raw_bandit_contributions_are_clamped(self):
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        candidate = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Negative features",
+            {},
+            relevance=-5.0,
+            urgency=-5.0,
+            actionability=-5.0,
+            novelty=-5.0,
+            now=NOON,
+        )
+        self.assertEqual(candidate["score"], 0.0)
+        explained = proactivity.explain(self.conn, candidate["id"])
+        self.assertEqual(explained["formula"], "bandit")
+        self.assertEqual(explained["score"], 0.0)
+        self.assertLessEqual(
+            abs(explained["score"] - sum(explained["contributions"].values())),
+            1e-3,
+        )
+        self.assertLessEqual(
+            abs(explained["score"] - explained["feature_sum"]), 1e-3
+        )
+
+    def test_cold_start_and_safety_kind_clamp_out_of_range_features(self):
+        set_setting(self.conn, "proactivity.bandit.cold_start", "50")
+        cold_high = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Cold high",
+            {},
+            relevance=9.0,
+            urgency=9.0,
+            actionability=9.0,
+            novelty=9.0,
+            now=NOON,
+        )
+        cold_low = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Cold low",
+            {},
+            relevance=-5.0,
+            urgency=-5.0,
+            actionability=-5.0,
+            novelty=-5.0,
+            now=NOON,
+        )
+        for candidate, expected in ((cold_high, 1.0), (cold_low, 0.0)):
+            self.assertEqual(candidate["score"], expected)
+            explained = proactivity.explain(self.conn, candidate["id"])
+            self.assertEqual(explained["formula"], "cold-start")
+            self.assertEqual(explained["score"], expected)
+            self.assertLessEqual(
+                abs(explained["score"] - sum(explained["contributions"].values())),
+                1e-3,
+            )
+            self.assertLessEqual(
+                abs(explained["score"] - explained["feature_sum"]), 1e-3
+            )
+
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        for title, value, expected in (
+            ("Safety high", 9.0, 1.0),
+            ("Safety low", -5.0, 0.0),
+        ):
+            candidate = proactivity.add_candidate(
+                self.conn,
+                "approval",
+                title,
+                {},
+                relevance=value,
+                urgency=value,
+                actionability=value,
+                novelty=value,
+                now=NOON,
+            )
+            self.assertEqual(candidate["score"], expected)
+            explained = proactivity.explain(self.conn, candidate["id"])
+            self.assertEqual(explained["formula"], "cold-start")
+            self.assertEqual(explained["fallback_reason"], "safety-kind")
+            self.assertEqual(explained["score"], expected)
+            self.assertLessEqual(
+                abs(explained["score"] - sum(explained["contributions"].values())),
+                1e-3,
+            )
+            self.assertLessEqual(
+                abs(explained["score"] - explained["feature_sum"]), 1e-3
+            )
+
+    def test_safety_kind_never_explores_or_pulls_an_arm(self):
+        self.conn.execute(
+            "INSERT INTO runs(id, intent, tool, args, state, risk, decision, created_at, updated_at)"
+            " VALUES('run-1', 'x', 'note.write', '{}', 'pending_approval', 'write', 'allow', ?, ?)",
+            (NOON.isoformat(), NOON.isoformat()),
+        )
+        self.conn.commit()
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        candidates = proactivity.generate_candidates(self.conn, now=NOON)
+        approval = [item for item in candidates if item["kind"] == "approval"]
+        self.assertEqual(len(approval), 1)
+        explained = proactivity.explain(self.conn, approval[0]["id"])
+        self.assertEqual(explained["formula"], "cold-start")
+        self.assertEqual(explained["fallback_reason"], "safety-kind")
+        self.assertIsNone(explained["sampled_value"])
+        self.assertEqual(explained["arm_id"], "approval|afternoon|desktop")
+        row = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?",
+            ("approval|afternoon|desktop",),
+        ).fetchone()
+        self.assertIsNone(row)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) AS n FROM proactivity_arms").fetchone()["n"], 0
+        )
+
+    def test_corrupt_arm_resets_and_explains_reason(self):
+        _, candidate = self._signal_candidate()
+        arm_id = "signal:note|afternoon|desktop"
+        self.conn.execute(
+            "UPDATE proactivity_arms SET alpha = 'oops' WHERE arm_id = ?", (arm_id,)
+        )
+        self.conn.commit()
+        proactivity.add_candidate(
+            self.conn, "signal:note", "Second", {}, now=NOON
+        )
+        arm = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?", (arm_id,)
+        ).fetchone()
+        self.assertAlmostEqual(arm["alpha"], 1.0)
+        self.assertAlmostEqual(arm["beta"], 1.0)
+        self.assertEqual(arm["pulls"], 0)
+        self.assertEqual(self._audit_count("proactivity.arm_reset"), 1)
+
+        self.conn.execute(
+            "UPDATE proactivity_arms SET pulls = -3 WHERE arm_id = ?", (arm_id,)
+        )
+        self.conn.commit()
+        explained = proactivity.explain(self.conn, candidate["id"])
+        self.assertEqual(explained["reset_reason"], "negative pulls")
+        self.assertEqual(explained["arm"]["reset_reason"], "negative pulls")
+        self.assertEqual(self._audit_count("proactivity.arm_reset"), 2)
+        arm = self.conn.execute(
+            "SELECT * FROM proactivity_arms WHERE arm_id = ?", (arm_id,)
+        ).fetchone()
+        self.assertEqual(arm["pulls"], 0)
+        self.assertAlmostEqual(arm["alpha"], 1.0)
+
+    def test_hard_constraints_win_with_high_reward_arm(self):
+        _, first = self._signal_candidate("High one")
+        arm_id = "signal:note|afternoon|desktop"
+        self.conn.execute(
+            "UPDATE proactivity_arms SET alpha = 50.0, beta = 1.0, pulls = 60 WHERE arm_id = ?",
+            (arm_id,),
+        )
+        self.conn.commit()
+
+        night = proactivity.proactive(self.conn, now=NIGHT, deliver=True)
+        self.assertTrue(night["deferred"])
+        self.assertEqual(night["deferred_reason"], "quiet")
+        self.assertEqual(night["selected"], [])
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NIGHT)["sent"], 0
+        )
+
+        self.conn.execute(
+            "UPDATE budgets SET sent = 0, max_sent = 0 WHERE date = ?",
+            (NOON.date().isoformat(),),
+        )
+        self.conn.commit()
+        full = proactivity.proactive(self.conn, now=NOON, deliver=True)
+        self.assertTrue(full["deferred"])
+        self.assertEqual(full["deferred_reason"], "budget-full")
+        self.assertEqual(full["selected"], [])
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NOON)["sent"], 0
+        )
+
+        self.conn.execute(
+            "INSERT INTO tasks(id, title, status, due, created_at, updated_at) VALUES('t1', 'Ship it', 'open', ?, ?, ?)",
+            (NOON.date().isoformat(), NOON.isoformat(), NOON.isoformat()),
+        )
+        self.conn.commit()
+        self.conn.execute(
+            "UPDATE budgets SET sent = 0, max_sent = 3 WHERE date = ?",
+            (NOON.date().isoformat(),),
+        )
+        self.conn.commit()
+        set_setting(self.conn, "proactivity.min_score", "0.5")
+        _, second = self._signal_candidate("High two")
+        proactivity.feedback(self.conn, first["id"], "mute")
+        # A new signal candidate of the muted kind must not be delivered; the
+        # safe task candidate wins as the fallback.
+        _, third = self._signal_candidate("High three")
+        self.conn.execute("UPDATE candidates SET status = 'new' WHERE id = ?", (second["id"],))
+        self.conn.execute("UPDATE candidates SET status = 'new' WHERE id = ?", (third["id"],))
+        self.conn.commit()
+        delivered = proactivity.proactive(self.conn, now=NOON, deliver=True)
+        self.assertFalse(delivered["deferred"])
+        self.assertTrue(delivered["selected"])
+        self.assertTrue(all(item["kind"] != "signal:note" for item in delivered["selected"]))
+        self.assertTrue(any(item["kind"] == "task" for item in delivered["selected"]))
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NOON)["sent"], 1
+        )
+
+    def test_muted_kind_defers_with_reason(self):
+        _, first = self._signal_candidate("Mute one")
+        proactivity.feedback(self.conn, first["id"], "mute")
+        _, second = self._signal_candidate("Mute two")
+        result = proactivity.proactive(self.conn, now=NOON, deliver=True)
+        self.assertTrue(result["deferred"])
+        self.assertEqual(result["deferred_reason"], "muted")
+        self.assertEqual(result["selected"], [])
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NOON)["sent"], 0
+        )
+
+    def test_cli_weights_explain_and_errors(self):
+        home = self.home / "bandit-home"
+        code, out, err = _run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        code, out, err = _run_cli(
+            [
+                "--home", str(home), "--json", "signal", "add",
+                "--source", "demo", "--kind", "note",
+                "--payload", '{"title":"Review launch"}',
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = _run_cli(["--home", str(home), "--json", "proactive"])
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertTrue(result["candidates"])
+        candidate_id = [
+            item for item in result["candidates"] if item["kind"] == "signal:note"
+        ][0]["id"]
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "proactive", "explain", candidate_id]
+        )
+        self.assertEqual(code, 0, err)
+        explained = json.loads(out)
+        self.assertEqual(explained["formula"], "cold-start")
+        self.assertEqual(explained["weights_version"], 1)
+        self.assertIsNone(explained["sampled_value"])
+        self.assertAlmostEqual(
+            sum(explained["contributions"].values()), explained["score"], delta=1e-3
+        )
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "proactive", "weights"]
+        )
+        self.assertEqual(code, 0, err)
+        active = json.loads(out)
+        self.assertEqual(active["version"], 1)
+        self.assertTrue(active["active"])
+        self.assertEqual(
+            set(active["weights"]), {"relevance", "urgency", "actionability", "novelty"}
+        )
+        self.assertIn("created_at", active)
+
+        conn = connect(home / "daythread.db")
+        try:
+            proactivity.update_weights(
+                conn,
+                {
+                    "relevance": 0.4,
+                    "urgency": 0.3,
+                    "actionability": 0.2,
+                    "novelty": 0.1,
+                },
+            )
+            v1_json = conn.execute(
+                "SELECT weights_json FROM proactivity_weights WHERE version = 1"
+            ).fetchone()["weights_json"]
+        finally:
+            conn.close()
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "proactive", "weights", "--rollback", "1"]
+        )
+        self.assertEqual(code, 0, err)
+        rolled = json.loads(out)
+        self.assertEqual(rolled["version"], 1)
+        self.assertEqual(rolled["weights_json"], v1_json)
+        conn = connect(home / "daythread.db")
+        try:
+            actions = [
+                row["action"]
+                for row in conn.execute(
+                    "SELECT action FROM audit WHERE action LIKE 'proactivity.weights_%'"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        self.assertIn("proactivity.weights_updated", actions)
+        self.assertIn("proactivity.weights_rolled_back", actions)
+
+        code, out, err = _run_cli(
+            ["--home", str(home), "proactive", "weights", "--rollback", "99"]
+        )
+        self.assertNotEqual(code, 0)
+        code, out, err = _run_cli(
+            ["--home", str(home), "proactive", "explain", "0" * 32]
+        )
+        self.assertNotEqual(code, 0)
+
+
+class SignalPipelineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.tmp.cleanup()
+
+    def _count(self):
+        return self.conn.execute("SELECT COUNT(*) AS n FROM signals").fetchone()["n"]
+
+    def test_envelope_validation_and_migration(self):
+        envelope = proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            "note",
+            {"title": "Review launch"},
+            dedupe_key="event-1",
+            subject="Maya",
+            object="Deck",
+            urgency=0.7,
+            links={"source": "calendar"},
+            now=NOON,
+        )
+        for key in (
+            "id", "source", "kind", "ts", "subject", "object", "urgency",
+            "taint", "dedupe_key", "payload", "links", "status", "error", "attempts",
+        ):
+            self.assertIn(key, envelope)
+        self.assertEqual(envelope["status"], "pending")
+        self.assertEqual(envelope["attempts"], 0)
+        self.assertEqual(envelope["urgency"], 0.7)
+        self.assertEqual(envelope["subject"], "Maya")
+        self.assertEqual(envelope["links"]["source"], "calendar")
+        self.assertRegex(envelope["id"], r"^[0-9a-f]{32}$")
+
+        before = self._count()
+        bad_calls = [
+            lambda: proactivity.ingest_signal(self.conn, "demo", "note", ["x"], now=NOON),
+            lambda: proactivity.ingest_signal(self.conn, "demo", "note", {"x": {1, 2}}, now=NOON),
+            lambda: proactivity.ingest_signal(self.conn, "", "note", {}, now=NOON),
+            lambda: proactivity.ingest_signal(self.conn, "demo", "  ", {}, now=NOON),
+            lambda: proactivity.ingest_signal(
+                self.conn, "demo", "note", {"title": "x"}, dedupe_key="k" * 129, now=NOON
+            ),
+            lambda: proactivity.ingest_signal(
+                self.conn, "demo", "note", {"title": "x"}, urgency=1.5, now=NOON
+            ),
+            lambda: proactivity.ingest_signal(
+                self.conn, "demo", "note", {"title": "x"}, urgency=-0.1, now=NOON
+            ),
+            lambda: proactivity.ingest_signal(
+                self.conn, "demo", "note", {"title": "x"}, urgency="high", now=NOON
+            ),
+            lambda: proactivity.ingest_signal(
+                self.conn, "demo", "note", {"title": "x"}, urgency=True, now=NOON
+            ),
+        ]
+        for call in bad_calls:
+            with self.assertRaises(ValidationError):
+                call()
+        self.assertEqual(self._count(), before)
+        set_setting(self.conn, "proactivity.signal_max_payload_bytes", "10")
+        with self.assertRaises(ValidationError):
+            proactivity.ingest_signal(
+                self.conn, "demo", "note", {"title": "x" * 100}, now=NOON
+            )
+        self.assertEqual(self._count(), before)
+        set_setting(self.conn, "proactivity.signal_max_payload_bytes", "65536")
+
+        path = self.home / "legacy-signals.sqlite"
+        legacy_conn = connect(path)
+        try:
+            legacy = [m for m in migrations.MIGRATIONS if m.version <= 53]
+            self.assertEqual(migrations.migrate(legacy_conn, target=53, migrations=legacy), 53)
+            legacy_conn.execute(
+                "INSERT INTO signals(id, source, kind, payload, ts, taint, dedupe_key, processed)"
+                " VALUES('sig-processed', 'demo', 'note', '{}', ?, 'trusted', 'a', 1)",
+                (NOON.isoformat(),),
+            )
+            legacy_conn.execute(
+                "INSERT INTO signals(id, source, kind, payload, ts, taint, dedupe_key, processed)"
+                " VALUES('sig-pending', 'demo', 'note', '{}', ?, 'trusted', 'b', 0)",
+                (NOON.isoformat(),),
+            )
+            legacy_conn.commit()
+            self.assertEqual(migrations.migrate(legacy_conn), migrations.LATEST_VERSION)
+            columns = {
+                row["name"]
+                for row in legacy_conn.execute("PRAGMA table_info(signals)").fetchall()
+            }
+            for name in (
+                "subject", "object", "urgency", "links_json", "status", "error",
+                "attempts", "claimed_at",
+            ):
+                self.assertIn(name, columns)
+            rows = {
+                row["id"]: row
+                for row in legacy_conn.execute("SELECT * FROM signals").fetchall()
+            }
+            self.assertEqual(rows["sig-processed"]["status"], "processed")
+            self.assertEqual(rows["sig-pending"]["status"], "pending")
+            indexes = {
+                row["name"]
+                for row in legacy_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'signals'"
+                ).fetchall()
+            }
+            for name in ("idx_signals_status_ts", "idx_signals_dedupe", "idx_signals_processed"):
+                self.assertIn(name, indexes)
+        finally:
+            legacy_conn.close()
+
+    def test_dedupe_window_and_duplicate_counter(self):
+        first = proactivity.ingest_signal(
+            self.conn, "demo", "note", {"title": "One"}, dedupe_key="opaque-key", now=NOON
+        )
+        near = proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            "note",
+            {"title": "One"},
+            dedupe_key="opaque-key",
+            now=NOON + timedelta(hours=23, minutes=59),
+        )
+        self.assertEqual(near["id"], first["id"])
+        self.assertEqual(self._count(), 1)
+        self.assertEqual(proactivity.list_signals(self.conn)[0]["dedupe_key"], "opaque-key")
+        after = proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            "note",
+            {"title": "One"},
+            dedupe_key="opaque-key",
+            now=NOON + timedelta(hours=24, minutes=1),
+        )
+        self.assertNotEqual(after["id"], first["id"])
+        self.assertEqual(self._count(), 2)
+        self.assertEqual(proactivity.obs.snapshot(self.conn)["signals.duplicates"], 1)
+
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            "note",
+            {"title": "secret", "token": secret},
+            dedupe_key="caller-key",
+            now=NOON,
+        )
+        stored = self.conn.execute(
+            "SELECT dedupe_key FROM signals WHERE ts = ? AND dedupe_key = 'caller-key'",
+            (NOON.isoformat(),),
+        ).fetchone()
+        self.assertIsNotNone(stored)
+        self.assertNotIn(secret, stored["dedupe_key"])
+
+    def test_entity_link_taint_and_entity_error_dlq(self):
+        entity = entities.create_entity(self.conn, "person", "Maya Chen")
+        entities.add_alias(
+            self.conn, entity["id"], "maya@example.com", confidence=0.9
+        )
+        entities_before = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM entities"
+        ).fetchone()["n"]
+        signal = proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            "note",
+            {"title": "Maya deck"},
+            dedupe_key="maya",
+            subject="maya@example.com",
+            object="Unknown Person",
+            now=NOON,
+        )
+        candidates = proactivity.generate_candidates(self.conn, now=NOON)
+        self.assertTrue(
+            any(
+                item["kind"] == "signal:note" and item["title"] == "Maya deck"
+                for item in candidates
+            )
+        )
+        processed = proactivity.get_signal(self.conn, signal["id"])
+        self.assertEqual(processed["status"], "processed")
+        self.assertEqual(processed["processed"], 1)
+        self.assertEqual(processed["attempts"], 1)
+        subject = processed["links"]["subject"]
+        self.assertFalse(subject["unresolved"])
+        self.assertEqual(subject["entity_id"], entity["id"])
+        self.assertEqual(subject["type"], "person")
+        self.assertAlmostEqual(subject["confidence"], 0.9)
+        obj = processed["links"]["object"]
+        self.assertTrue(obj["unresolved"])
+        self.assertEqual(obj["value"], "Unknown Person")
+        self.assertEqual(obj["raw"], "Unknown Person")
+        self.assertGreaterEqual(obj["confidence"], 0.0)
+        self.assertLessEqual(obj["confidence"], 1.0)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) AS n FROM entities").fetchone()["n"],
+            entities_before,
+        )
+
+        untrusted = proactivity.ingest_signal(
+            self.conn,
+            "webhook",
+            "note",
+            {"title": "Untrusted event"},
+            dedupe_key="untrusted",
+            taint="untrusted",
+            now=NOON,
+        )
+        untrusted_candidates = proactivity.generate_candidates(self.conn, now=NOON)
+        untrusted_candidate = [
+            item for item in untrusted_candidates
+            if item["kind"] == "signal:note" and item["title"] == "Untrusted event"
+        ][0]
+        self.assertEqual(untrusted_candidate["taint"], "untrusted")
+        stored = self.conn.execute(
+            "SELECT taint FROM candidates WHERE id = ?", (untrusted_candidate["id"],)
+        ).fetchone()
+        self.assertEqual(stored["taint"], "untrusted")
+        self.assertEqual(
+            proactivity.get_signal(self.conn, untrusted["id"])["status"], "processed"
+        )
+
+        broken = proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            "note",
+            {"title": "Broken link"},
+            dedupe_key="broken",
+            subject="maya@example.com",
+            now=NOON + timedelta(minutes=1),
+        )
+        with mock.patch(
+            "daythread.proactivity.entities.resolve_alias",
+            side_effect=ValueError("alias broken"),
+        ):
+            proactivity.generate_candidates(self.conn, now=NOON + timedelta(minutes=1))
+        failed = proactivity.get_signal(self.conn, broken["id"])
+        self.assertEqual(failed["status"], "dlq")
+        self.assertEqual(failed["error"], "entity-link-failed")
+        self.assertEqual(failed["attempts"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) AS n FROM entities").fetchone()["n"],
+            entities_before,
+        )
+
+    def test_backpressure_dlq_resume_and_retry(self):
+        set_setting(self.conn, "proactivity.signal_queue_max", "2")
+        first = proactivity.ingest_signal(
+            self.conn, "demo", "note", {"title": "Queued one"}, dedupe_key="q1", now=NOON
+        )
+        second = proactivity.ingest_signal(
+            self.conn, "demo", "note", {"title": "Queued two"}, dedupe_key="q2", now=NOON
+        )
+        with self.assertRaises(PolicyDeniedError) as caught:
+            proactivity.ingest_signal(
+                self.conn, "demo", "note", {"title": "Overflow"}, dedupe_key="q3", now=NOON
+            )
+        self.assertIn("signal queue is full", str(caught.exception))
+        with self.assertRaises(proactivity.SignalQueueFullError):
+            proactivity.ensure_signal_capacity(self.conn, 1)
+        self.assertTrue(
+            issubclass(proactivity.SignalQueueFullError, PolicyDeniedError)
+        )
+        pending = [
+            row["id"]
+            for row in self.conn.execute(
+                "SELECT id FROM signals WHERE status = 'pending' ORDER BY ts, id"
+            ).fetchall()
+        ]
+        self.assertEqual(set(pending), {first["id"], second["id"]})
+        self.assertEqual(len(proactivity.list_signals(self.conn)), 2)
+        set_setting(self.conn, "proactivity.signal_queue_max", "1000")
+
+        malformed = proactivity.ingest_signal(
+            self.conn, "demo", "note", {"title": "Corrupt me"}, dedupe_key="bad", now=NOON
+        )
+        self.conn.execute("UPDATE signals SET payload = 'not-json' WHERE id = ?", (malformed["id"],))
+        self.conn.commit()
+        proactivity.generate_candidates(self.conn, now=NOON)
+        failed = proactivity.get_signal(self.conn, malformed["id"])
+        self.assertEqual(failed["status"], "dlq")
+        self.assertEqual(failed["error"], "bad-payload")
+        self.assertGreaterEqual(failed["attempts"], 1)
+        self.assertGreaterEqual(proactivity.obs.snapshot(self.conn)["signals.dlq"], 1)
+
+        resume = proactivity.ingest_signal(
+            self.conn, "demo", "note", {"title": "Resume me"}, dedupe_key="resume", now=NOON
+        )
+        proactivity.generate_candidates(self.conn, now=NOON)
+        def count():
+            return self.conn.execute(
+                "SELECT COUNT(*) AS n FROM candidates WHERE title = 'Resume me'"
+            ).fetchone()["n"]
+
+        self.assertEqual(count(), 1)
+        self.assertEqual(proactivity.get_signal(self.conn, resume["id"])["status"], "processed")
+        stale = (NOON - timedelta(seconds=600)).isoformat()
+        self.conn.execute(
+            "UPDATE signals SET status = 'processing', processed = 0, claimed_at = ?, attempts = 1 WHERE id = ?",
+            (stale, resume["id"]),
+        )
+        self.conn.commit()
+        proactivity.generate_candidates(self.conn, now=NOON)
+        resumed = proactivity.get_signal(self.conn, resume["id"])
+        self.assertEqual(resumed["status"], "processed")
+        self.assertEqual(resumed["attempts"], 2)
+        self.assertEqual(count(), 1)
+
+        maxed = proactivity.ingest_signal(
+            self.conn, "demo", "note", {"title": "Maxed"}, dedupe_key="max", now=NOON
+        )
+        self.conn.execute(
+            "UPDATE signals SET status = 'processing', processed = 0, claimed_at = ?, attempts = 3 WHERE id = ?",
+            (stale, maxed["id"]),
+        )
+        self.conn.commit()
+        proactivity.generate_candidates(self.conn, now=NOON)
+        self.assertEqual(proactivity.get_signal(self.conn, maxed["id"])["status"], "dlq")
+
+        retry_sig = proactivity.ingest_signal(
+            self.conn,
+            "demo",
+            "note",
+            {"title": "Retry event"},
+            dedupe_key="retry",
+            subject="maya@example.com",
+            now=NOON + timedelta(minutes=5),
+        )
+        with mock.patch(
+            "daythread.proactivity.entities.resolve_alias",
+            side_effect=ValueError("alias broken"),
+        ):
+            proactivity.generate_candidates(self.conn, now=NOON + timedelta(minutes=5))
+        dead = proactivity.get_signal(self.conn, retry_sig["id"])
+        self.assertEqual(dead["status"], "dlq")
+        self.assertEqual(dead["error"], "entity-link-failed")
+        retried = proactivity.retry_signal(self.conn, retry_sig["id"])
+        self.assertEqual(retried["status"], "processed")
+        self.assertEqual(retried["processed"], 1)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM audit WHERE action = 'signal.replayed' AND target = ?",
+                (retry_sig["id"],),
+            ).fetchone()["n"],
+            1,
+        )
+        self.assertGreaterEqual(proactivity.obs.snapshot(self.conn)["signals.replayed"], 1)
+        with self.assertRaises(NotFoundError):
+            proactivity.retry_signal(self.conn, retry_sig["id"])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM audit WHERE action = 'signal.replayed' AND target = ?",
+                (retry_sig["id"],),
+            ).fetchone()["n"],
+            1,
+        )
+        with self.assertRaises(NotFoundError):
+            proactivity.retry_signal(self.conn, "0" * 32)
+        pending_sig = proactivity.ingest_signal(
+            self.conn, "demo", "note", {"title": "Still pending"}, dedupe_key="p", now=NOON
+        )
+        with self.assertRaises(NotFoundError):
+            proactivity.retry_signal(self.conn, pending_sig["id"])
+
+    def test_cli_signal_list_show_retry(self):
+        home = self.home / "signal-home"
+        code, out, err = _run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        secret = "AKIAIOSFODNN7EXAMPLE"
+        payload = json.dumps({"title": "Secret event", "token": secret})
+        code, out, err = _run_cli(
+            [
+                "--home", str(home), "--json", "signal", "add",
+                "--source", "demo", "--kind", "note", "--payload", payload,
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        signal_id = json.loads(out)["id"]
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "signal", "show", signal_id]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(secret, out)
+        self.assertIn("[REDACTED", out)
+        shown = json.loads(out)
+        self.assertEqual(shown["id"], signal_id)
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "signal", "list", "--status", "pending"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(signal_id, [item["id"] for item in json.loads(out)])
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "signal", "list", "--unprocessed"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(signal_id, [item["id"] for item in json.loads(out)])
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "signal", "list", "--status", "dlq"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+        code, out, err = _run_cli(
+            ["--home", str(home), "signal", "show", "0" * 32]
+        )
+        self.assertNotEqual(code, 0)
+
+        retry_sig = json.loads(
+            _run_cli(
+                [
+                    "--home", str(home), "--json", "signal", "add",
+                    "--source", "demo", "--kind", "note",
+                    "--payload", '{"title":"Retry me"}',
+                ]
+            )[1]
+        )["id"]
+        conn = sqlite3.connect(str(home / "daythread.db"))
+        try:
+            conn.execute(
+                "UPDATE signals SET status = 'dlq', error = 'bad-payload' WHERE id = ?",
+                (retry_sig,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "signal", "list", "--status", "dlq"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(retry_sig, [item["id"] for item in json.loads(out)])
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "signal", "retry", retry_sig]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["status"], "processed")
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "signal", "retry", retry_sig]
+        )
+        self.assertNotEqual(code, 0)
+        code, out, err = _run_cli(
+            ["--home", str(home), "signal", "retry", "0" * 32]
+        )
+        self.assertNotEqual(code, 0)
+
+    def test_cli_signal_queue_full_uses_policy_exit_code(self):
+        home = self.home / "queue-full-home"
+        code, out, err = _run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        conn = connect(home / "daythread.db")
+        try:
+            set_setting(conn, "proactivity.signal_queue_max", "0")
+        finally:
+            conn.close()
+        code, out, err = _run_cli(
+            [
+                "--home", str(home), "--json", "signal", "add",
+                "--source", "demo", "--kind", "note",
+                "--payload", '{"title":"Overflow"}',
+            ]
+        )
+        self.assertEqual(code, 5, err)
+        self.assertIn("policy_denied", err)

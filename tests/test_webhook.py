@@ -8,7 +8,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from daythread import crypto, proactivity, scheduler, webhook
+from daythread import controls, crypto, proactivity, scheduler, webhook
 from daythread.db import connect, init_db, set_setting
 from daythread.server import ApiServer
 
@@ -100,7 +100,21 @@ class WebhookTest(unittest.TestCase):
             with urllib.request.urlopen(request, timeout=5) as response:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as exc:
-            return exc.code, {}
+            raw = exc.read()
+            try:
+                return exc.code, json.loads(raw)
+            except ValueError:
+                return exc.code, {}
+
+    def _post_signed(self, payload):
+        body = json.dumps(payload).encode("utf-8")
+        signed = webhook.sign("shared-secret", body)
+        headers = {
+            "Content-Type": "application/json",
+            webhook.TIMESTAMP_HEADER: signed["timestamp"],
+            webhook.SIGNATURE_HEADER: signed["signature"],
+        }
+        return self._post("/v1/webhooks/demo", body, headers)
 
     def test_server_microsoft_mode(self):
         set_setting(self.conn, "webhook.demo.mode", "microsoft")
@@ -127,6 +141,156 @@ class WebhookTest(unittest.TestCase):
                 )[0],
                 401,
             )
+        finally:
+            self.server.stop()
+
+    def test_ingest_queue_full_maps_to_429(self):
+        set_setting(self.conn, "proactivity.signal_queue_max", "0")
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            body = json.dumps({"id": "evt-q", "title": "Deploy finished"}).encode("utf-8")
+            signed = webhook.sign("shared-secret", body)
+            headers = {
+                "Content-Type": "application/json",
+                webhook.TIMESTAMP_HEADER: signed["timestamp"],
+                webhook.SIGNATURE_HEADER: signed["signature"],
+            }
+            status, _ = self._post("/v1/webhooks/demo", body, headers)
+            self.assertEqual(status, 429)
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 0)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM webhook_events"
+                ).fetchone()["n"],
+                0,
+            )
+
+            set_setting(self.conn, "proactivity.signal_queue_max", "1000")
+            status, payload = self._post("/v1/webhooks/demo", body, headers)
+            self.assertEqual(status, 202)
+            self.assertFalse(payload["duplicate"])
+            self.assertIsNotNone(payload["signal_id"])
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 1)
+        finally:
+            self.server.stop()
+
+    def test_ingest_multi_value_capacity_is_all_or_nothing(self):
+        set_setting(self.conn, "proactivity.signal_queue_max", "1")
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            body = json.dumps(
+                {
+                    "id": "evt-multi",
+                    "value": [
+                        {"id": "ms-a", "title": "First"},
+                        {"id": "ms-b", "title": "Second"},
+                    ],
+                }
+            ).encode("utf-8")
+            signed = webhook.sign("shared-secret", body)
+            headers = {
+                "Content-Type": "application/json",
+                webhook.TIMESTAMP_HEADER: signed["timestamp"],
+                webhook.SIGNATURE_HEADER: signed["signature"],
+            }
+            status, _ = self._post("/v1/webhooks/demo", body, headers)
+            self.assertEqual(status, 429)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM webhook_events"
+                ).fetchone()["n"],
+                0,
+            )
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 0)
+
+            set_setting(self.conn, "proactivity.signal_queue_max", "1000")
+            status, payload = self._post("/v1/webhooks/demo", body, headers)
+            self.assertEqual(status, 202)
+            self.assertFalse(payload["duplicate"])
+            self.assertIsNotNone(payload["signal_id"])
+            self.assertEqual(len(payload["signal_ids"]), 2)
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 2)
+        finally:
+            self.server.stop()
+
+    def test_ingest_multi_value_invalid_item_is_all_or_nothing(self):
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            bad = {
+                "id": "evt-bad",
+                "value": [
+                    {"id": "ok", "title": "good"},
+                    {"id": "bad", "title": "x" * 70000},
+                ],
+            }
+            status, _ = self._post_signed(bad)
+            self.assertEqual(status, 400)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM webhook_events"
+                ).fetchone()["n"],
+                0,
+            )
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 0)
+            rows = webhook.list_dlq(self.conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["reason"], "invalid_event_id")
+
+            fixed = {
+                "id": "evt-bad",
+                "value": [
+                    {"id": "ok", "title": "good"},
+                    {"id": "bad", "title": "fine"},
+                ],
+            }
+            status, payload = self._post_signed(fixed)
+            self.assertEqual(status, 202)
+            self.assertFalse(payload["duplicate"])
+            self.assertEqual(len(payload["signal_ids"]), 2)
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 2)
+        finally:
+            self.server.stop()
+
+    def test_ingest_freeze_returns_403_policy_denied_and_dlq_row(self):
+        controls.freeze(self.conn, "external", "incident drill")
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            status, payload = self._post_signed(
+                {"id": "evt-frozen", "title": "Deploy finished"}
+            )
+            self.assertEqual(status, 403)
+            self.assertEqual(payload.get("code"), "policy_denied")
+            self.assertFalse(payload.get("retryable", True))
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 0)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM webhook_events"
+                ).fetchone()["n"],
+                0,
+            )
+            rows = webhook.list_dlq(self.conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["reason"], "policy_denied")
+            self.assertEqual(rows[0]["event_id"], "evt-frozen")
+            self.assertEqual(rows[0]["status"], "failed")
+        finally:
+            self.server.stop()
+
+    def test_ingest_safe_mode_returns_403_policy_denied_and_dlq_row(self):
+        controls.enter_safe_mode(self.conn)
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            status, payload = self._post_signed(
+                {"id": "evt-safe", "title": "Deploy finished"}
+            )
+            self.assertEqual(status, 403)
+            self.assertEqual(payload.get("code"), "policy_denied")
+            self.assertFalse(payload.get("retryable", True))
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 0)
+            rows = webhook.list_dlq(self.conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["reason"], "policy_denied")
+            self.assertEqual(rows[0]["event_id"], "evt-safe")
         finally:
             self.server.stop()
 

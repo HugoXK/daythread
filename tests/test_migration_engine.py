@@ -72,7 +72,7 @@ class RegistryTest(unittest.TestCase):
         # the connector publisher trust registry and bundle signatures, v52
         # adds the MCP server pin columns and schema history table, and v53
         # adds the bounded MCP client session table.
-        self.assertEqual(migrations.LATEST_VERSION, 53)
+        self.assertEqual(migrations.LATEST_VERSION, 55)
         self.assertEqual(len(set(versions)), len(versions))
         self.assertTrue(all(earlier < later for earlier, later in zip(versions, versions[1:])))
         for item in migrations.MIGRATIONS:

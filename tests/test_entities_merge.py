@@ -378,7 +378,7 @@ class DryRunTest(MergeTestBase):
 
 class MigrationTest(MergeTestBase):
     def test_v29_is_registered_and_applies_to_a_v28_database(self):
-        self.assertEqual(migrations.LATEST_VERSION, 53)
+        self.assertEqual(migrations.LATEST_VERSION, 55)
         self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_moves)")}
         self.assertEqual(columns, {"merge_id", "kind", "row_id", "from_entity", "to_entity"})
@@ -400,8 +400,9 @@ class MigrationTest(MergeTestBase):
         # recorded_at columns), v49 (blob sync tables), v50 (sensitivity key
         # ring tables), v51 (connector publisher trust and bundle signatures),
         # v52 (MCP server pins and schema history) and v53 (MCP client sessions)
-        # come after this branch's own entry; the wind-back has to remove them
-        # too, or the drift guard sees schema_migrations ahead of meta.
+        # come after this branch's own entry, as do v54-v55 (signal pipeline and
+        # proactivity bandit); the wind-back has to remove
+        # them too, or the drift guard sees schema_migrations ahead of meta.
         self.conn.execute("DROP TABLE approvals")
         self.conn.execute("DROP TABLE flags")
         self.conn.execute("DROP TABLE freezes")
@@ -426,9 +427,15 @@ class MigrationTest(MergeTestBase):
         self.conn.execute("DROP TABLE connector_signatures")
         self.conn.execute("DROP TABLE mcp_schema_history")
         self.conn.execute("DROP TABLE mcp_sessions")
+        # v54 (signal pipeline columns and candidate taint) and v55
+        # (proactivity bandit arms, weight versions and decision log) come
+        # after this branch's own entry too.
+        self.conn.execute("DROP TABLE proactivity_arms")
+        self.conn.execute("DROP TABLE proactivity_weights")
+        self.conn.execute("DROP TABLE proactivity_decisions")
         self.conn.execute(
             "DELETE FROM schema_migrations WHERE version "
-            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53)"
+            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55)"
         )
         self.conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
         self.conn.commit()

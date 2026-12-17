@@ -2923,6 +2923,76 @@ def _migrate_v53(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v54(conn: sqlite3.Connection) -> None:
+    # #99 slice 1: structured signal envelope and queue states.
+    _add_column(conn, "signals", "subject", "TEXT")
+    _add_column(conn, "signals", "object", "TEXT")
+    _add_column(conn, "signals", "urgency", "REAL")
+    _add_column(conn, "signals", "links_json", "TEXT")
+    _add_column(conn, "signals", "status", "TEXT NOT NULL DEFAULT 'pending'")
+    _add_column(conn, "signals", "error", "TEXT")
+    _add_column(conn, "signals", "attempts", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "signals", "claimed_at", "TEXT")
+    conn.execute(
+        "UPDATE signals SET status = CASE WHEN processed = 1 THEN 'processed' ELSE 'pending' END"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_signals_status_ts ON signals(status, ts)"
+    )
+    _add_column(conn, "candidates", "taint", "TEXT")
+
+
+def _migrate_v55(conn: sqlite3.Connection) -> None:
+    # #98 slice 1: persisted contextual-bandit state.  Arm and weight rows
+    # carry no candidate content; feedback gains nullable arm/reward columns.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS proactivity_arms (
+            arm_id     TEXT PRIMARY KEY,
+            kind       TEXT NOT NULL,
+            bucket     TEXT NOT NULL,
+            channel    TEXT NOT NULL,
+            alpha      REAL NOT NULL,
+            beta       REAL NOT NULL,
+            mean       REAL,
+            variance   REAL,
+            pulls      INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            UNIQUE(kind, bucket, channel)
+        );
+        CREATE TABLE IF NOT EXISTS proactivity_weights (
+            version      INTEGER PRIMARY KEY,
+            weights_json TEXT NOT NULL,
+            created_at   TEXT NOT NULL,
+            active       INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_proactivity_weights_active
+            ON proactivity_weights(active) WHERE active = 1;
+        INSERT OR IGNORE INTO proactivity_weights(version, weights_json, created_at, active)
+        VALUES(1, '{"actionability":0.2,"novelty":0.15,"relevance":0.35,"urgency":0.3}',
+               strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'), 1);
+        CREATE TABLE IF NOT EXISTS proactivity_decisions (
+            candidate_id       TEXT PRIMARY KEY,
+            arm_id             TEXT,
+            kind               TEXT NOT NULL,
+            bucket             TEXT NOT NULL,
+            channel            TEXT NOT NULL,
+            weights_version    INTEGER NOT NULL,
+            contributions_json TEXT NOT NULL,
+            prior_mean         REAL,
+            sampled_value      REAL,
+            formula            TEXT NOT NULL,
+            fallback_reason    TEXT,
+            reset_reason       TEXT,
+            created_at         TEXT NOT NULL
+        );
+        """,
+    )
+    _add_column(conn, "feedback", "arm_id", "TEXT")
+    _add_column(conn, "feedback", "reward", "REAL")
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3125,6 +3195,24 @@ MIGRATIONS: Tuple[Migration, ...] = (
         53,
         "MCP client sessions",
         _migrate_v53,
+        destructive=True,
+    ),
+    # v54: signal pipeline envelope/status/DLQ columns and candidate taint
+    # (#99).  Additive columns and an index; existing rows are backfilled from
+    # processed so old readers keep working.  A revert needs a restored copy.
+    Migration(
+        54,
+        "signal pipeline envelope, status, DLQ and candidate taint",
+        _migrate_v54,
+        destructive=True,
+    ),
+    # v55: proactivity contextual-bandit arms, weight versions, decision
+    # records and nullable feedback arm/reward columns (#98).  Additive only;
+    # a revert needs a restored copy.
+    Migration(
+        55,
+        "proactivity bandit arms, weights, decisions and feedback columns",
+        _migrate_v55,
         destructive=True,
     ),
 )

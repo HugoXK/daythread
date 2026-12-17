@@ -55,7 +55,7 @@ from . import (
     webhook,
 )
 from .db import connect, get_setting, init_db, is_initialized, utc_now
-from .errors import DaythreadError, ValidationError, coerce_error, error_for_code
+from .errors import DaythreadError, PolicyDeniedError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
 # `POST /v1/dlp/scan` is a preflight, not a bulk import: the cap keeps one
@@ -2629,6 +2629,18 @@ def _make_handler(
                 )
             except ValidationError:
                 reject("invalid_event_id", "invalid_json", verified=True)
+                return
+            except proactivity.SignalQueueFullError:
+                # #99 AC4: a full signal queue is transient backpressure, not
+                # a malformed event, so it is surfaced as 429 without moving
+                # the verified event into the dead-letter queue.
+                self._problem(error_for_code("rate_limited"), request_id)
+                return
+            except PolicyDeniedError:
+                # Other policy refusals (freeze, safe mode) are terminal for
+                # this delivery: keep the verified event in the dead-letter
+                # queue and answer 403 policy_denied rather than 429.
+                reject("policy_denied", "policy_denied", verified=True)
                 return
             except Exception:
                 candidate = str(dedupe) if dedupe else None
