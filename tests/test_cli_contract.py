@@ -104,6 +104,8 @@ DOCUMENTED_JSON_ARGV = [
     ["sync", "status"],
     ["relay", "status"],
     ["relay", "gc", "--retention-days", "7"],
+    ["proactive"],
+    ["signal", "add", "--source", "s", "--kind", "k"],
 ]
 
 

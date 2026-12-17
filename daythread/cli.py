@@ -1024,6 +1024,9 @@ def build_parser() -> argparse.ArgumentParser:
     signal_add.add_argument("--kind", required=True)
     signal_add.add_argument("--payload", default="{}")
     signal_add.add_argument("--dedupe-key", default=None)
+    signal_add.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     signal_list = signal_sub.add_parser("list", help="list signals")
     signal_list.add_argument("--unprocessed", action="store_true")
     signal_list.add_argument(
