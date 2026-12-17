@@ -2069,12 +2069,12 @@ def _maildir_time(message: Any, path: Path) -> str:
         return datetime(1970, 1, 1, tzinfo=timezone.utc).isoformat()
 
 
-def _action_local_maildir_list_messages(conn, home, token, args, opener=None):
+def _action_local_maildir_list_messages_pass(conn, home, token, args, opener=None):
     items = list_items(conn, "local.maildir", kind="message")
     return {"items": items, "count": len(items)}
 
 
-def _sync_local_maildir(
+def _local_maildir_pass(
     now: datetime,
     token: Optional[Dict[str, Any]] = None,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
@@ -2283,12 +2283,12 @@ def _files_time(path: Path) -> str:
         return datetime(1970, 1, 1, tzinfo=timezone.utc).isoformat()
 
 
-def _action_local_files_list_documents(conn, home, token, args, opener=None):
+def _action_local_files_list_documents_pass(conn, home, token, args, opener=None):
     items = list_items(conn, "local.files", kind="note")
     return {"items": items, "count": len(items)}
 
 
-def _sync_local_files(
+def _local_files_pass(
     now: datetime,
     token: Optional[Dict[str, Any]] = None,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
@@ -2717,12 +2717,12 @@ def _ics_text(event: Dict[str, Tuple[Dict[str, str], str]], name: str) -> str:
     return _ics_unescape(prop[1]).strip() if prop else ""
 
 
-def _action_local_ics_list_events(conn, home, token, args, opener=None):
+def _action_local_ics_list_events_pass(conn, home, token, args, opener=None):
     items = list_items(conn, "local.ics", kind="calendar")
     return {"items": items, "count": len(items)}
 
 
-def _sync_local_ics(
+def _local_ics_pass(
     now: datetime,
     token: Optional[Dict[str, Any]] = None,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
@@ -2788,6 +2788,83 @@ def _sync_local_ics(
                 "payload": payload,
             })
     return items
+
+
+def _local_action_via_adapter(
+    connector_id: str,
+    action: str,
+    conn: sqlite3.Connection,
+    home: Optional[Any],
+    token: Optional[Dict[str, Any]],
+    args: Dict[str, Any],
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+) -> Dict[str, Any]:
+    """The legacy action seam, now routed through the registered adapter."""
+    adapter = connector_adapter.get_adapter(connector_id)
+    if adapter is None:
+        raise ValidationError(
+            "no adapter registered for connector {}".format(connector_id)
+        )
+    ctx = _adapter_context(
+        connector_id,
+        datetime.now(timezone.utc),
+        token,
+        opener,
+        conn=conn,
+        home=home,
+    )
+    return adapter.action(ctx, action, args)
+
+
+def _action_local_maildir_list_messages(conn, home, token, args, opener=None):
+    return _local_action_via_adapter(
+        "local.maildir", "list_messages", conn, home, token, args, opener
+    )
+
+
+def _action_local_files_list_documents(conn, home, token, args, opener=None):
+    return _local_action_via_adapter(
+        "local.files", "list_documents", conn, home, token, args, opener
+    )
+
+
+def _action_local_ics_list_events(conn, home, token, args, opener=None):
+    return _local_action_via_adapter(
+        "local.ics", "list_events", conn, home, token, args, opener
+    )
+
+
+def _sync_local_via_adapter(
+    connector_id: str,
+    now: datetime,
+    token: Optional[Dict[str, Any]] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    state: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """The legacy module seam, now routed through the registered adapter."""
+    adapter = connector_adapter.get_adapter(connector_id)
+    if adapter is None:
+        raise ValidationError(
+            "no adapter registered for connector {}".format(connector_id)
+        )
+    return adapter.sync(
+        _adapter_context(connector_id, now, token, opener),
+        dict(state or {}),
+    )
+
+
+def _sync_local_maildir(now, token=None, opener=None, state=None):
+    return _sync_local_via_adapter(
+        "local.maildir", now, token, opener, state
+    )
+
+
+def _sync_local_files(now, token=None, opener=None, state=None):
+    return _sync_local_via_adapter("local.files", now, token, opener, state)
+
+
+def _sync_local_ics(now, token=None, opener=None, state=None):
+    return _sync_local_via_adapter("local.ics", now, token, opener, state)
 
 
 #: Git read bounds. A pass asks for at most 100 commits and gives the process

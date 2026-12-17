@@ -16,12 +16,14 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
+import tempfile
 import urllib.error
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import connector_adapter, connector_governor, connector_schema
-from .db import init_db
+from .db import init_db, set_setting
 from .errors import DaythreadError, EgressDenied, ProviderError, ValidationError
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
@@ -197,6 +199,119 @@ def connector_adapter_signature(secret: str, body: bytes, timestamp: int) -> str
         hashlib.sha256,
     ).hexdigest()
     return connector_adapter.WEBHOOK_SIGNATURE_PREFIX + digest
+
+
+def _is_local_adapter(adapter: connector_adapter.ConnectorAdapter) -> bool:
+    """True when the manifest declares the local (filesystem) provider kind."""
+    try:
+        manifest = adapter.manifest()
+    except Exception:  # noqa: BLE001 - the manifest case reports this failure
+        return False
+    return isinstance(manifest, dict) and manifest.get("auth") == "local"
+
+
+def _local_fixture(connector_id: str, root: Path) -> Optional[Path]:
+    """Write the smallest real input for one local connector, under ``root``."""
+    if connector_id == "local.ics":
+        path = root / "calendar.ics"
+        path.write_text(
+            "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\n"
+            "UID:conformance-local@example.com\n"
+            "DTSTART:20261209T100000Z\nDTEND:20261209T110000Z\n"
+            "SUMMARY:Conformance local event\nEND:VEVENT\nEND:VCALENDAR\n",
+            encoding="utf-8",
+        )
+        return path
+    if connector_id == "local.maildir":
+        root = root / "Maildir"
+        (root / "cur").mkdir(parents=True)
+        (root / "new").mkdir()
+        (root / "new" / "1700000000.M1P1.host").write_text(
+            "From: Ada <ada@example.com>\n"
+            "To: Bob <bob@example.com>\n"
+            "Subject: Conformance local note\n"
+            "Date: Tue, 08 Dec 2026 10:00:00 +0000\n"
+            "Message-ID: <conformance-local@example.com>\n"
+            "Content-Type: text/plain; charset=utf-8\n\n"
+            "Conformance local body.\n",
+            encoding="utf-8",
+        )
+        return root
+    if connector_id == "local.files":
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "conformance.md").write_text(
+            "# Conformance local note\n\nBody.\n", encoding="utf-8"
+        )
+        return root
+    return None
+
+
+def _local_sync_case(
+    connector_id: str, adapter: connector_adapter.ConnectorAdapter
+) -> Dict[str, Any]:
+    """Exercise one complete local pass through an injected stub and clock.
+
+    The fixture lives in a temporary directory, never the user's home.  A
+    local adapter that touched its HTTP stub or lost the path cursor fails
+    here, exactly as ``dt connector test`` must fail rather than report a
+    network-only pass.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = _local_fixture(connector_id, root)
+        if path is None:
+            return {
+                "ok": False,
+                "reason": "no local sync fixture for connector {}".format(
+                    connector_id
+                ),
+            }
+        conn = _scratch_conn()
+        try:
+            set_setting(
+                conn,
+                "connector.{}.path".format(connector_id),
+                str(path),
+            )
+            transport = _short_transport()
+            ctx = _context(adapter, transport, conn=conn)
+            result = adapter.sync(ctx, {})
+            if transport.requests:
+                return {
+                    "ok": False,
+                    "reason": "local sync reached the HTTP stub {} time(s)".format(
+                        len(transport.requests)
+                    ),
+                }
+            if not isinstance(result, connector_adapter.SyncResult):
+                return {
+                    "ok": False,
+                    "reason": "local sync did not return a SyncResult",
+                }
+            if not result:
+                return {"ok": False, "reason": "local sync returned no items"}
+            if result.cursor != {"path": str(path)}:
+                return {
+                    "ok": False,
+                    "reason": "local sync cursor lost the configured path",
+                    "cursor": result.cursor,
+                }
+            if connector_id == "local.maildir" and not getattr(
+                result, "unread_ids", None
+            ):
+                return {
+                    "ok": False,
+                    "reason": "maildir sync lost its unread ids",
+                }
+            return {
+                "ok": True,
+                "items": len(result),
+                "cursor": result.cursor,
+                "complete": bool(result.complete),
+                "capped": bool(result.capped),
+            }
+        finally:
+            conn.close()
 
 
 def _case(name: str, ok: bool, **extra: Any) -> Dict[str, Any]:
@@ -809,6 +924,7 @@ def run(
         return report
     conn = _scratch_conn()
     try:
+        local = _is_local_adapter(selected)
         cases = [
             _run_case(
                 "manifest",
@@ -826,43 +942,65 @@ def run(
                 "input_validation",
                 lambda: _input_validation_case(selected, conn),
             ),
-            _run_case(
-                "sync_pagination",
-                lambda: _pagination_case(selected, conn),
-            ),
-            _run_case(
-                "cursor_malformed",
-                lambda: _malformed_cursor_case(selected, conn),
-            ),
-            _run_case(
-                "provider_error",
-                lambda: _provider_error_case(selected, conn),
-            ),
-            _run_case(
-                "quota",
-                lambda: _quota_case(selected),
-            ),
+        ]
+        if local:
+            # A local connector has no transport pagination, token or webhook
+            # protocol.  Run the one case that proves its filesystem seam
+            # instead of reporting HTTP-only cases as skipped failures.
+            cases.append(
+                _run_case(
+                    "sync_local",
+                    lambda: _local_sync_case(connector_id, selected),
+                )
+            )
+        else:
+            cases.extend(
+                [
+                    _run_case(
+                        "sync_pagination",
+                        lambda: _pagination_case(selected, conn),
+                    ),
+                    _run_case(
+                        "cursor_malformed",
+                        lambda: _malformed_cursor_case(selected, conn),
+                    ),
+                    _run_case(
+                        "provider_error",
+                        lambda: _provider_error_case(selected, conn),
+                    ),
+                    _run_case(
+                        "quota",
+                        lambda: _quota_case(selected),
+                    ),
+                ]
+            )
+        cases.append(
             _run_case(
                 "health",
                 lambda: _health_case(selected, conn),
-            ),
-            _run_case(
-                "webhook_valid",
-                lambda: _webhook_valid_case(selected, conn),
-            ),
-            _run_case(
-                "webhook_tampered",
-                lambda: _webhook_tampered_case(selected, conn),
-            ),
-            _run_case(
-                "webhook_non_ascii_signature",
-                lambda: _webhook_non_ascii_signature_case(selected, conn),
-            ),
-            _run_case(
-                "webhook_non_ascii_timestamp",
-                lambda: _webhook_non_ascii_timestamp_case(selected, conn),
-            ),
-        ]
+            )
+        )
+        if not local:
+            cases.extend(
+                [
+                    _run_case(
+                        "webhook_valid",
+                        lambda: _webhook_valid_case(selected, conn),
+                    ),
+                    _run_case(
+                        "webhook_tampered",
+                        lambda: _webhook_tampered_case(selected, conn),
+                    ),
+                    _run_case(
+                        "webhook_non_ascii_signature",
+                        lambda: _webhook_non_ascii_signature_case(selected, conn),
+                    ),
+                    _run_case(
+                        "webhook_non_ascii_timestamp",
+                        lambda: _webhook_non_ascii_timestamp_case(selected, conn),
+                    ),
+                ]
+            )
     finally:
         conn.close()
     report["cases"] = cases
