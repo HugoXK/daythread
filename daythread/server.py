@@ -2630,11 +2630,17 @@ def _make_handler(
             except ValidationError:
                 reject("invalid_event_id", "invalid_json", verified=True)
                 return
-            except PolicyDeniedError:
+            except proactivity.SignalQueueFullError:
                 # #99 AC4: a full signal queue is transient backpressure, not
                 # a malformed event, so it is surfaced as 429 without moving
                 # the verified event into the dead-letter queue.
                 self._problem(error_for_code("rate_limited"), request_id)
+                return
+            except PolicyDeniedError:
+                # Other policy refusals (freeze, safe mode) are terminal for
+                # this delivery: keep the verified event in the dead-letter
+                # queue and answer 403 policy_denied rather than 429.
+                reject("policy_denied", "policy_denied", verified=True)
                 return
             except Exception:
                 candidate = str(dedupe) if dedupe else None

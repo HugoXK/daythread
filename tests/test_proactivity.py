@@ -803,6 +803,42 @@ class BanditTest(unittest.TestCase):
             proactivity.update_weights(self.conn, weights_v2, version=1)
         self.assertEqual(self._audit_count("proactivity.weights_rolled_back"), 1)
 
+    def test_bandit_contributions_scale_when_raw_score_exceeds_one(self):
+        proactivity.update_weights(
+            self.conn,
+            {
+                "relevance": 2.0,
+                "urgency": 0.0,
+                "actionability": 0.0,
+                "novelty": 0.0,
+            },
+        )
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        candidate = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Overweighted",
+            {},
+            relevance=1.0,
+            urgency=0.0,
+            actionability=0.0,
+            novelty=0.0,
+            now=NOON,
+        )
+        self.assertEqual(candidate["score"], 1.0)
+        explained = proactivity.explain(self.conn, candidate["id"])
+        self.assertEqual(explained["formula"], "bandit")
+        self.assertEqual(explained["score"], 1.0)
+        self.assertLessEqual(
+            abs(explained["score"] - sum(explained["contributions"].values())),
+            1e-3,
+        )
+        self.assertAlmostEqual(
+            sum(explained["contributions"].values()), 1.0, delta=1e-3
+        )
+        self.assertGreaterEqual(explained["score"], 0.0)
+        self.assertLessEqual(explained["score"], 1.0)
+
     def test_safety_kind_never_explores_or_pulls_an_arm(self):
         self.conn.execute(
             "INSERT INTO runs(id, intent, tool, args, state, risk, decision, created_at, updated_at)"
@@ -1285,6 +1321,11 @@ class SignalPipelineTest(unittest.TestCase):
                 self.conn, "demo", "note", {"title": "Overflow"}, dedupe_key="q3", now=NOON
             )
         self.assertIn("signal queue is full", str(caught.exception))
+        with self.assertRaises(proactivity.SignalQueueFullError):
+            proactivity.ensure_signal_capacity(self.conn, 1)
+        self.assertTrue(
+            issubclass(proactivity.SignalQueueFullError, PolicyDeniedError)
+        )
         pending = [
             row["id"]
             for row in self.conn.execute(
@@ -1464,3 +1505,22 @@ class SignalPipelineTest(unittest.TestCase):
             ["--home", str(home), "signal", "retry", "0" * 32]
         )
         self.assertNotEqual(code, 0)
+
+    def test_cli_signal_queue_full_uses_policy_exit_code(self):
+        home = self.home / "queue-full-home"
+        code, out, err = _run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        conn = connect(home / "daythread.db")
+        try:
+            set_setting(conn, "proactivity.signal_queue_max", "0")
+        finally:
+            conn.close()
+        code, out, err = _run_cli(
+            [
+                "--home", str(home), "--json", "signal", "add",
+                "--source", "demo", "--kind", "note",
+                "--payload", '{"title":"Overflow"}',
+            ]
+        )
+        self.assertEqual(code, 5, err)
+        self.assertIn("policy_denied", err)

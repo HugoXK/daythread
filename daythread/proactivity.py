@@ -43,6 +43,21 @@ WEIGHTS_V1 = {
 }
 WEIGHT_KEYS = ("relevance", "urgency", "actionability", "novelty")
 FEEDBACK_REWARDS = {"accept": 1.0, "ignore": 0.0, "mute": -1.0}
+
+
+class SignalQueueFullError(PolicyDeniedError):
+    """Transient signal backpressure, distinct from policy refusals."""
+
+
+def ensure_signal_capacity(conn: sqlite3.Connection, count: int = 1) -> None:
+    queue_max = _int_setting(conn, "proactivity.signal_queue_max", 0)
+    pending = conn.execute(
+        "SELECT COUNT(*) AS n FROM signals WHERE status = 'pending'"
+    ).fetchone()["n"]
+    if pending + max(int(count), 0) > queue_max:
+        raise SignalQueueFullError("signal queue is full; retry after drain")
+
+
 SIGNAL_STATUSES = ("pending", "processing", "processed", "dlq")
 CANDIDATE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 ARM_BOUNDS = (1e-6, 1e6)
@@ -209,12 +224,7 @@ def ingest_signal(
         if existing is not None:
             obs.incr(conn, "signals.duplicates")
             return _signal_envelope(existing)
-    queue_max = _int_setting(conn, "proactivity.signal_queue_max", 0)
-    pending = conn.execute(
-        "SELECT COUNT(*) AS n FROM signals WHERE status = 'pending'"
-    ).fetchone()["n"]
-    if pending >= queue_max:
-        raise PolicyDeniedError("signal queue is full; retry after drain")
+    ensure_signal_capacity(conn, 1)
     signal_id = uuid4().hex
     link_doc = _initial_links(subject, object, links)
     conn.execute(
@@ -443,6 +453,12 @@ def _score_context(
             key: weights[key] * features[key] * factor for key in WEIGHT_KEYS
         }
         raw = sum(contributions.values())
+        if raw > 1.0:
+            scale = 1.0 / raw
+            contributions = {
+                key: value * scale for key, value in contributions.items()
+            }
+            raw = 1.0
         score = round(min(1.0, max(0.0, raw)), 3)
         conn.execute(
             "UPDATE proactivity_arms SET pulls = pulls + 1, updated_at = ? WHERE arm_id = ?",
