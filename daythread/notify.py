@@ -6,6 +6,7 @@ every attempt is recorded so a bad adapter cannot spin.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,19 @@ _MACOS_SCRIPT = (
 )
 
 
+def _busctl_notify_argv(title: str, body: str) -> List[str]:
+    """Fixed argv for ``busctl`` on the user bus; ``--`` keeps title/body as data."""
+    return ["busctl", "--user", "--", "call", "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+            "Notify", "susssasa{sv}i", "Daythread", "0", "", title, body,
+            "0", "0", "5000"]
+
+
+def _busctl_reply_ok(stdout: str) -> bool:
+    """Only busctl's typed ``u <replaces_id>`` reply is a delivery ack."""
+    return bool(re.fullmatch(r"u \d+", stdout.strip()))
+
+
 def resolve_adapter(
     requested: str = "auto", command: Optional[str] = None
 ) -> Tuple[str, Callable[[str, str], List[str]]]:
@@ -49,9 +63,14 @@ def resolve_adapter(
             raise ValidationError("osascript is not available on this host")
         return "macos", lambda title, body: ["osascript", "-e", _MACOS_SCRIPT, title, body]
     if requested == "linux":
-        if not shutil.which("notify-send"):
-            raise ValidationError("notify-send is not available on this host")
-        return "linux", lambda title, body: ["notify-send", title, body]
+        if shutil.which("notify-send"):
+            return "linux", lambda title, body: ["notify-send", title, body]
+        if shutil.which("busctl"):
+            return "linux-dbus", _busctl_notify_argv
+        raise ValidationError(
+            "notify-send and busctl are not available on this host; "
+            "pass --adapter command --command PATH"
+        )
     if requested != "auto":
         raise ValidationError(
             "unknown notification adapter: {!r} (auto, macos, linux, command)".format(
@@ -64,9 +83,11 @@ def resolve_adapter(
         return "macos", lambda title, body: ["osascript", "-e", _MACOS_SCRIPT, title, body]
     if shutil.which("notify-send"):
         return "linux", lambda title, body: ["notify-send", title, body]
+    if shutil.which("busctl"):
+        return "linux-dbus", _busctl_notify_argv
     raise ValidationError(
         "no native notification adapter on this host; install notify-send "
-        "or pass --adapter command --command PATH"
+        "or busctl, or pass --adapter command --command PATH"
     )
 
 
@@ -184,11 +205,15 @@ def deliver(
             _encode_argv(build(title, body)), capture_output=True, text=True,
             timeout=max(0.1, float(timeout)), check=False,
         )
-        ok = proc.returncode == 0
-        error = None if ok else _failure_reason(
-            proc.returncode, (proc.stderr or proc.stdout or "").strip(),
-            preview,
-        )
+        if proc.returncode != 0:
+            ok, error = False, _failure_reason(
+                proc.returncode, (proc.stderr or proc.stdout or "").strip(),
+                preview,
+            )
+        elif name == "linux-dbus" and not _busctl_reply_ok(proc.stdout or ""):
+            ok, error = False, "adapter returned an invalid reply"
+        else:
+            ok, error = True, None
     except subprocess.TimeoutExpired:
         # The exception string carries the argv, which is the preview body on
         # ``--preview``; name the timeout instead of storing the brief text.

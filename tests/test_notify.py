@@ -338,6 +338,144 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertFalse(json.loads(out)["delivered"])
 
+    def busctl_bin(self, code=0, stdout="u 1", stderr="", delay=0):
+        """A PATH with a fake busctl and no notify-send."""
+        bindir = self.home / "bin"
+        bindir.mkdir(exist_ok=True)
+        body = "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n".format(self.args)
+        if delay:
+            body += "/bin/sleep {}\n".format(delay)
+        if stdout:
+            body += "printf '%s' '{}'\n".format(stdout)
+        if stderr:
+            body += "printf '%s' '{}' >&2\n".format(stderr)
+        path = bindir / "busctl"
+        path.write_text(body + "exit {}\n".format(code), encoding="utf-8")
+        path.chmod(0o755)
+        return str(bindir)
+
+    def reset(self, title=None, body=None):
+        self.conn.execute(
+            "UPDATE notifications SET status='queued', attempts=0, ack_at=NULL,"
+            " delivered_at=NULL WHERE id='n1'")
+        if title is not None:
+            self.conn.execute("UPDATE notifications SET title=?, body=? WHERE id='n1'", (title, body))
+        self.conn.commit()
+
+    def test_linux_without_notify_send_falls_back_to_busctl(self):
+        bindir = self.busctl_bin()
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            result = notify.deliver(self.conn, "n1", adapter="linux")
+            row = self.row()
+            self.assertEqual((result["delivered"], result["adapter"], result["attempts"]),
+                             (True, "linux-dbus", 1))
+            self.assertEqual((row["status"], row["ack_at"] is not None,
+                              row["delivered_at"] is not None), ("delivered", True, True))
+            self.assertEqual(
+                self.args.read_text(encoding="utf-8").splitlines(),
+                ["--user", "--", "call", "org.freedesktop.Notifications",
+                 "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+                 "Notify", "susssasa{sv}i", "Daythread", "0", "",
+                 "Morning brief", "Your morning brief is ready.", "0", "0", "5000"],
+            )
+            self.reset("T; $(id) 'q'", 'B; $(id) "d"')
+            notify.deliver(self.conn, "n1", adapter="linux", preview=True)
+            argv = self.args.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(argv[11:13], ["T; $(id) 'q'", 'B; $(id) "d"'])
+            self.reset()
+            code, out, err = run_cli([
+                "--home", str(self.home), "notifications", "send", "n1",
+                "--adapter", "linux", "--json",
+            ])
+            self.assertEqual((code, json.loads(out)["adapter"]), (0, "linux-dbus"))
+
+    def test_busctl_error_reply_is_not_recorded_as_delivered(self):
+        bindir = self.busctl_bin(code=1, stdout="",
+            stderr="Call failed: org.freedesktop.DBus.Error.InvalidArgs: invalid")
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            result = notify.deliver(self.conn, "n1", adapter="linux")
+        row = self.row()
+        self.assertFalse(result["delivered"])
+        self.assertEqual((row["status"], row["attempts"]), ("failed", 1))
+        self.assertEqual((row["ack_at"], row["delivered_at"]), (None, None))
+        self.assertIn("adapter exited 1: Call failed:", row["last_error"])
+        actions = [r["action"] for r in self.conn.execute("SELECT action FROM audit WHERE target='n1'")]
+        self.assertIn("notification.failed", actions)
+        self.assertNotIn("notification.delivered", actions)
+        payloads = [json.loads(r["payload_json"]) for r in self.conn.execute("SELECT payload_json FROM event_log WHERE type='notification'")]
+        self.assertTrue(payloads and all(p["status"] == "failed" for p in payloads))
+        for bad in ('s "ok"', ""):
+            self.reset()
+            with mock.patch.dict(os.environ, {"PATH": self.busctl_bin(stdout=bad)}):
+                result = notify.deliver(self.conn, "n1", adapter="linux")
+            self.assertFalse(result["delivered"])
+            self.assertEqual(result["error"], "adapter returned an invalid reply")
+            self.assertIsNone(self.row()["ack_at"])
+
+    def test_busctl_timeout_is_not_delivered(self):
+        bindir = self.busctl_bin(delay=2)
+        for expected in ("failed", "failed", "dead_letter"):
+            with mock.patch.dict(os.environ, {"PATH": bindir}):
+                result = notify.deliver(self.conn, "n1", adapter="linux", timeout=0.2)
+            self.assertFalse(result["delivered"])
+            self.assertEqual(result["status"], expected)
+            self.assertIsNone(self.row()["ack_at"])
+        self.assertEqual(self.row()["last_error"], "adapter timed out after 0.2s")
+
+    def test_auto_prefers_notify_send_then_busctl(self):
+        def which(present):
+            return lambda name: "/usr/bin/" + name if name in present else None
+
+        with mock.patch.object(notify.shutil, "which", which({"osascript", "notify-send", "busctl"})):
+            self.assertEqual(notify.resolve_adapter("auto")[0], "macos")
+        with mock.patch.object(notify.shutil, "which", which({"notify-send", "busctl"})):
+            name, build = notify.resolve_adapter("auto")
+            self.assertEqual(name, "linux")
+            self.assertEqual(build("T", "B"), ["notify-send", "T", "B"])
+        with mock.patch.object(notify.shutil, "which", which({"notify-send"})):
+            self.assertEqual(notify.resolve_adapter("auto")[0], "linux")
+        with mock.patch.object(notify.shutil, "which", which({"busctl"})):
+            name, build = notify.resolve_adapter("auto")
+            self.assertEqual(name, "linux-dbus")
+            self.assertEqual(notify.resolve_adapter("linux")[0], "linux-dbus")
+            self.assertEqual(build("T", "B")[8:], ["susssasa{sv}i", "Daythread", "0", "", "T", "B", "0", "0", "5000"])
+
+    def test_no_linux_adapter_refuses_before_touching_row(self):
+        with mock.patch.object(notify.shutil, "which", return_value=None):
+            for requested in ("linux", "auto"):
+                with self.assertRaises(ValidationError) as ctx:
+                    notify.deliver(self.conn, "n1", adapter=requested)
+                for needle in ("notify-send", "busctl", "--adapter command"):
+                    self.assertIn(needle, str(ctx.exception))
+        self.assertEqual(self.row()["status"], "queued")
+        self.assertEqual(self.row()["attempts"], 0)
+
+    def test_busctl_fallback_keeps_redacted_default_body(self):
+        bindir = self.busctl_bin()
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            result = notify.deliver(self.conn, "n1", adapter="linux")
+            self.assertEqual(result["adapter"], "linux-dbus")
+            argv = self.args.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(argv[12], "Your morning brief is ready.")
+            self.assertNotIn(SECRET, "\n".join(argv))
+            self.assertNotIn("maya@example.com", "\n".join(argv))
+            self.reset()
+            notify.deliver(self.conn, "n1", adapter="linux", preview=True)
+            argv = self.args.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(argv[12], SECRET)
+
+    def test_busctl_failure_under_preview_stores_no_body(self):
+        bindir = self.busctl_bin(code=7, stdout="", stderr="Call failed: " + SECRET)
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            result = notify.deliver(self.conn, "n1", adapter="linux", preview=True)
+        self.assertFalse(result["delivered"])
+        row = self.row()
+        self.assertEqual((row["status"], row["attempts"]), ("failed", 1))
+        self.assertEqual(row["last_error"], "adapter exited 7")
+        for leaked in (SECRET, "maya@example.com", "Morning brief"):
+            self.assertNotIn(leaked, row["last_error"])
+            self.assertNotIn(leaked, result["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

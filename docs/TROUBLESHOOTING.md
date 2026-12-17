@@ -200,7 +200,9 @@ write was refused, the interesting question is why the plan proposed it.
 flush` exits `1` if **any** row failed. The row keeps `attempts` and a redacted
 `last_error`, and a third failure moves it to `dead_letter`, which is terminal —
 create a new notification after fixing the adapter instead of flushing the old
-one. `last_error` distinguishes the cases: `adapter exited N` means the adapter
+one. On Linux the native transport tries `notify-send` first and falls back to
+`busctl` (user bus, `org.freedesktop.Notifications.Notify`); when neither binary
+exists the refusal names both and `--adapter command --command PATH`. `last_error` distinguishes the cases: `adapter exited N` means the adapter
 ran and refused (with `--preview` its output is never persisted, so no brief text
 can leak into the column), a timeout stores the timeout, and `adapter output
 could not be decoded` means the adapter printed bytes that are not text in the
