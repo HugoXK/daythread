@@ -235,14 +235,14 @@ Three actions:
   row it is refused with `409 sync_conflict_tombstoned`: the row exists, so
   the conflict is not `gone`, but merging live bytes back would resurrect it.
   A soft-deleted fact cannot be resurrected — `memory.restore_fact` refuses a
-  deleted fact and nothing clears `deleted_at` — so `keep_local` is the only way
-  to close the row. If the peer's value must win, create the fact fresh.
+  deleted fact and nothing clears `deleted_at` — so `keep_local` and `merge`
+  (tombstone wins) close the row. If the peer's value must win, create the fact fresh.
 - `merge` (only a `rival_live` conflict on `entities`, `facts`, `tasks` or
   `commitments`): per-field last-writer-wins by `(op ts, device_id,
   sha256(canonical(value)))`; `facts.tags` is a sorted union, entity rows and
-  aliases union, and a tombstone on either side wins; other reasons/tables or
-  an unreadable payload is `400 validation_error`, and missing op metadata
-  fails closed and writes nothing.
+  aliases union, and a tombstone on either side wins; non-erased other reasons/tables or
+  an unreadable payload is `400 validation_error` (an erased row is `409
+  sync_conflict_gone`), and missing op metadata fails closed and writes nothing.
 
 `--expected-local-version` must equal the entity's current version; a write made
 after the listing was fetched is refused with `409 sync_conflict_stale` and

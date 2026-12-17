@@ -11,6 +11,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import daythread.commitments as commitments
+import daythread.entities as entities
+import daythread.tools as tools
 from daythread import blobs, cli, crypto, identity, memory, relay, runtime, sync, syncops
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import (
@@ -722,7 +725,7 @@ class MergeEngineTest(unittest.TestCase):
     def merge(self, local, remote, table="facts", local_ts="2026-01-01T00:00:00+00:00", remote_ts="2026-02-01T00:00:00+00:00", device="device-a", remote_device="device-b"):
         return syncops.merge_payloads(table, local, {"ts": local_ts, "device_id": device}, remote, {"ts": remote_ts, "device_id": remote_device})
     def at(self, ts, conn, fn, *a, **kw):
-        with mock.patch.object(syncops, "utc_now", return_value=ts), mock.patch.object(memory, "utc_now", return_value=ts):
+        with mock.patch.object(syncops, "utc_now", return_value=ts), mock.patch.object(memory, "utc_now", return_value=ts), mock.patch.object(entities, "utc_now", return_value=ts), mock.patch.object(tools, "utc_now", return_value=ts), mock.patch.object(commitments, "utc_now", return_value=ts):
             return fn(conn, *a, **kw)
     def shared(self, predicate="role", **kw):
         fact = memory.add_fact(self.a, "person", "maya", predicate, "base", tags=["base"], **kw)
@@ -843,6 +846,36 @@ class MergeEngineTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
         self.assertEqual(self.state(conflict), before)
+    def settle(self, table, eid):
+        with self.a:
+            self.assertEqual(syncops.apply_ops(self.a, [op for op in syncops.ops_since(self.b) if op["entity_id"] == eid], "device-b")["conflicts"], 1)
+        conflict = syncops.list_conflicts(self.a)[-1]
+        view = syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=conflict["local_version"])
+        return conflict, view, self.a.execute("SELECT op, base_version, version FROM sync_ops WHERE entity_table=? AND entity_id=? AND version=3", (table, eid)).fetchone()
+    def test_entity_merge_resolves_rival_live_with_alias_union(self):
+        eid = entities.create_entity(self.a, "person", "maya", entity_id="e1")["id"]
+        with self.b:
+            syncops.apply_ops(self.b, syncops.ops_since(self.a), "device-a")
+        self.at("2026-03-01T00:00:00+00:00", self.a, entities.add_alias, eid, "maya-local")
+        self.at("2026-02-01T00:00:00+00:00", self.b, entities.add_alias, eid, "maya-remote")
+        conflict, view, new = self.settle("entities", eid)
+        self.assertEqual((conflict["entity_table"], sorted(i["alias"] for i in entities.list_aliases(self.a, eid)), view["resolution"]["fields"], view["resolution"]["mode"], tuple(new)), ("entities", ["maya-local", "maya-remote"], {"aliases": "union"}, "merge", ("update", 2, 3)))
+    def test_task_merge_resolves_rival_live_row(self):
+        tools.task_create(tools.ToolContext(self.a, self.root, "r"), {"id": "t1", "title": "base"})
+        with self.b:
+            syncops.apply_ops(self.b, syncops.ops_since(self.a), "device-a")
+        self.at("2026-03-01T00:00:00+00:00", self.a, lambda c: tools.task_update(tools.ToolContext(c, self.root, "r"), {"id": "t1", "title": "local"}))
+        self.at("2026-02-01T00:00:00+00:00", self.b, lambda c: tools.task_update(tools.ToolContext(c, self.root, "r"), {"id": "t1", "title": "remote"}))
+        conflict, view, new = self.settle("tasks", "t1")
+        self.assertEqual((conflict["entity_table"], tuple(self.a.execute("SELECT title, updated_at FROM tasks WHERE id='t1'").fetchone()), view["resolution"]["fields"], view["resolution"]["mode"], tuple(new)), ("tasks", ("local", "2026-03-01T00:00:00+00:00"), {"title": "local", "updated_at": "local"}, "merge", ("update", 2, 3)))
+    def test_commitment_merge_resolves_rival_live_row(self):
+        cid = commitments.propose(self.a, "send the deck", due_at="2030-01-01")["id"]
+        with self.b:
+            syncops.apply_ops(self.b, syncops.ops_since(self.a), "device-a")
+        self.at("2026-03-01T00:00:00+00:00", self.a, commitments.confirm, cid, due_at="2030-01-01")
+        self.at("2026-02-01T00:00:00+00:00", self.b, commitments.confirm, cid, due_at="2030-02-02")
+        conflict, view, new = self.settle("commitments", cid)
+        self.assertEqual((conflict["entity_table"], tuple(self.a.execute("SELECT status, due_at, confirmed_at FROM commitments WHERE id=?", (cid,)).fetchone()), view["resolution"]["fields"], view["resolution"]["mode"], tuple(new)), ("commitments", ("active", "2030-01-01T00:00:00+00:00", "2026-03-01T00:00:00+00:00"), {"due_at": "local", "updated_at": "local", "confirmed_at": "local"}, "merge", ("update", 2, 3)))
     def test_cli_resolves_conflict_with_merge(self):
         _, conflict = self.rival()
         argv = ["--home", str(self.root), "--db", str(self.root / "device-a.sqlite"), "sync", "conflicts", "resolve"]

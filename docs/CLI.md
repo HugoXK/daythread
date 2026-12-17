@@ -2142,7 +2142,8 @@ op carries over the local row and records the result; on a deleted row it is
 refused with `409 sync_conflict_tombstoned` and writes nothing. `--mode merge`
 (only `rival_live` on entities/facts/tasks/commitments) merges per field by
 `(ts, device_id, value hash)`, unions tags and aliases and lets tombstones win;
-other reasons or an unreadable payload fail closed with `400 validation_error`.
+non-erased other reasons or an unreadable payload fail closed with `400 validation_error`
+(an erased row is `409 sync_conflict_gone`).
 `--expected-local-version`
 is the `local_version` the listing showed: if the entity moved since, the command
 exits non-zero (`409 sync_conflict_stale`) and writes nothing. A
