@@ -16,6 +16,11 @@ satisfy it. The order is the rule, not the presence: the renderer reads
 `__version__`, so a generator before the bump rewrites the previous version's
 text, and one after `git add -A` is never staged at all.
 
+Only executable lines count (#569): shell comments and heredoc bodies are
+removed by the same normalization before every check, so a generator that is
+only text inside a heredoc (or a comment mentioning `scripts/gen_man.py`) can
+neither satisfy the guard nor trigger the committed-directory assertion.
+
 Boundary: this pins the workflow file. It cannot run the scheduled Friday cron
 — nobody can force a cron locally — which is the one item AC4 keeps as
 `Not run:`; every other item is executed and pasted on the PR.
@@ -42,12 +47,120 @@ def _indent(raw):
     return len(raw) - len(raw.lstrip(" "))
 
 
-def extract_step_run_block(text, step_name=OPEN_STEP):
-    """The `run: |` body of the single step named `step_name`.
+def _strip_comment(line):
+    """Drop a shell comment that starts at the beginning of a word."""
+    quote = None
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in ("'", '"'):
+            quote = char
+            continue
+        if char == "#" and (index == 0 or line[index - 1].isspace()):
+            return line[:index].rstrip()
+    return line.rstrip()
 
-    Lines are returned verbatim (stripped only of their common indentation) so
-    the ordering check below reads what the runner would execute, comments
-    excluded.
+
+def _heredoc_delimiters(line):
+    """Return `(delimiter, strip_tabs)` pairs opened on one executable line."""
+    found = []
+    index = 0
+    quote = None
+    while index < len(line):
+        char = line[index]
+        if quote is not None:
+            if char == "\\" and quote == '"':
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if line.startswith("<<", index) and not line.startswith("<<<", index):
+            cursor = index + 2
+            strip_tabs = cursor < len(line) and line[cursor] == "-"
+            if strip_tabs:
+                cursor += 1
+            while cursor < len(line) and line[cursor] in " \t":
+                cursor += 1
+            if cursor < len(line):
+                opener = line[cursor]
+                if opener in ("'", '"'):
+                    close = line.find(opener, cursor + 1)
+                    if close != -1 and close > cursor + 1:
+                        found.append((line[cursor + 1 : close], strip_tabs))
+                        index = close + 1
+                        continue
+                else:
+                    end = cursor
+                    while (
+                        end < len(line)
+                        and not line[end].isspace()
+                        and line[end] not in ";|&<>()"
+                    ):
+                        end += 1
+                    if end > cursor:
+                        found.append((line[cursor:end].lstrip("\\"), strip_tabs))
+                        index = end
+                        continue
+        index += 1
+    return found
+
+
+def _dedent_block(block):
+    lines = [line.rstrip("\r\n") for line in block]
+    widths = [_indent(line) for line in lines if line.strip()]
+    base = min(widths) if widths else 0
+    return [
+        line[base:]
+        if len(line) >= base and not line[:base].strip()
+        else line
+        for line in lines
+    ]
+
+
+def normalize_run_block(block):
+    """Return the executable lines: comments and heredoc bodies removed."""
+    lines = _dedent_block(block)
+    executable = []
+    pending = []
+    for position, line in enumerate(lines):
+        if pending:
+            delimiter, _strip_tabs = pending[0]
+            if line.strip() == delimiter:
+                pending.pop(0)
+            continue
+        code = _strip_comment(line)
+        if not code.strip():
+            continue
+        executable.append(code)
+        for delimiter, strip_tabs in _heredoc_delimiters(code):
+            if any(raw.strip() == delimiter for raw in lines[position + 1 :]):
+                pending.append((delimiter, strip_tabs))
+    return executable
+
+
+def extract_step_run_block(text, step_name=OPEN_STEP):
+    """The executable `run: |` body of the single step named `step_name`.
+
+    Common indentation, comment-only lines and heredoc bodies are removed so
+    the ordering check below reads what the runner would execute.
     """
     lines = text.splitlines()
     starts = [
@@ -82,7 +195,7 @@ def extract_step_run_block(text, step_name=OPEN_STEP):
         if raw.strip() and _indent(raw) <= item_indent:
             break
         block.append(raw)
-    return block
+    return normalize_run_block(block)
 
 
 def check_release_stages_man_page(block):
@@ -91,11 +204,7 @@ def check_release_stages_man_page(block):
     Raises :class:`AssertionError` naming the violation, so the negative
     controls below drive the same code path as the real file.
     """
-    body = [
-        line.strip()
-        for line in block
-        if line.strip() and not line.strip().startswith("#")
-    ]
+    body = [line.strip() for line in normalize_run_block(block) if line.strip()]
 
     def only(predicate, what):
         hits = [index for index, line in enumerate(body) if predicate(line)]
@@ -189,6 +298,71 @@ class WeeklyReleaseManPageTest(unittest.TestCase):
         with self.assertRaises(AssertionError) as caught:
             check_release_stages_man_page(rest)
         self.assertIn("previous version", str(caught.exception))
+
+    def test_generator_hidden_in_heredoc_is_missing(self):
+        block = load_block()
+        generator = [line for line in block if GEN_MAN in line]
+        self.assertEqual(len(generator), 1)
+        rest = [line for line in block if GEN_MAN not in line]
+        stage = [index for index, line in enumerate(rest) if line.strip() == STAGE]
+        self.assertEqual(len(stage), 1)
+        rest[stage[0] + 1 : stage[0] + 1] = [
+            ": <<'NOGEN'",
+            generator[0],
+            "NOGEN",
+        ]
+        with self.assertRaises(AssertionError) as caught:
+            check_release_stages_man_page(rest)
+        self.assertIn("missing", str(caught.exception))
+
+    def test_comment_mentioning_generator_without_out_is_ignored(self):
+        block = load_block()
+        comment = "# scripts/gen_man.py writes to stdout unless --out is passed"
+        with_comment = [block[0], comment] + block[1:]
+        normalized = normalize_run_block(with_comment)
+        self.assertNotIn(comment, normalized)
+        self.assertTrue(check_release_stages_man_page(with_comment))
+        generators = [line for line in normalized if GEN_MAN in line]
+        self.assertEqual(len(generators), 1)
+        for line in generators:
+            self.assertIn(MAN_DIR, line)
+
+    def test_extract_drops_comments_and_heredoc_bodies(self):
+        sample = "\n".join(
+            [
+                "      - name: Open",
+                "        run: |",
+                "          python3 scripts/weekly_release.py --set 1 --write pyproject.toml",
+                "          # scripts/gen_man.py writes to stdout unless --out is passed",
+                "          : <<'NOGEN'",
+                "          python3 scripts/gen_man.py --out docs/man",
+                "          NOGEN",
+                "          python3 scripts/gen_man.py --out docs/man",
+                "          git add -A",
+                "        env:",
+                "          example: true",
+            ]
+        )
+        block = extract_step_run_block(sample)
+        self.assertFalse(any("writes to stdout" in line for line in block))
+        generators = [line for line in block if GEN_MAN in line]
+        self.assertEqual(len(generators), 1)
+        self.assertTrue(check_release_stages_man_page(block))
+
+    def test_normalizer_handles_unquoted_and_dash_heredocs(self):
+        block = [
+            "cat <<END",
+            "python3 scripts/gen_man.py --out docs/man",
+            "END",
+            "cat <<-'END2'",
+            "\tpython3 scripts/gen_man.py --out docs/man",
+            "\tEND2",
+            "git add -A",
+        ]
+        self.assertEqual(
+            normalize_run_block(block),
+            ["cat <<END", "cat <<-'END2'", "git add -A"],
+        )
 
 
 if __name__ == "__main__":
