@@ -444,6 +444,42 @@ def _drop_step_temp(step_temp: Optional[Path]) -> None:
         shutil.rmtree(str(step_temp), ignore_errors=True)
 
 
+def _parse_progress_event(line: str) -> Optional[Dict[str, Any]]:
+    try:
+        payload = json.loads(line)
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and set(payload) == {"daythread_progress"}:
+        entry = payload.get("daythread_progress")
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def _terminate_isolated(proc: subprocess.Popen, grace: float = 2.0) -> None:
+    """Ask the isolated tool to unwind, then kill its group and reap it."""
+    try:
+        if os.name == "posix":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+        else:  # pragma: no cover - Windows
+            proc.terminate()
+    except Exception:  # noqa: BLE001 - best effort cleanup
+        pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+    except Exception:  # noqa: BLE001 - already gone
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
+
 def _run_isolated(
     conn: sqlite3.Connection,
     home: Path,
@@ -452,6 +488,7 @@ def _run_isolated(
     timeout: float,
     allow_network: bool = True,
     profile: Optional[SandboxProfile] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Optional[_IsolatedRun]:
     file_db = _db_file(conn)
     if not file_db:
@@ -514,13 +551,60 @@ def _run_isolated(
         env=plan.environment() or {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
     obs.incr(conn, "sandbox.starts.{}".format(plan.backend))
+    stdout_lines: List[str] = []
+    stderr_chunks: List[str] = []
+
+    def _read_stdout() -> None:
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                text = raw.rstrip("\n")
+                if not text.strip():
+                    continue
+                entry = _parse_progress_event(text)
+                if entry is not None:
+                    if on_progress is not None:
+                        try:
+                            on_progress(entry)
+                        except Exception:  # noqa: BLE001 - display must not stop the tool
+                            pass
+                    continue
+                stdout_lines.append(text)
+        except Exception:  # noqa: BLE001 - best effort reader
+            pass
+
+    def _read_stderr() -> None:
+        try:
+            assert proc.stderr is not None
+            stderr_chunks.append(proc.stderr.read())
+        except Exception:  # noqa: BLE001 - best effort reader
+            pass
+
+    out_thread = threading.Thread(target=_read_stdout, daemon=True)
+    err_thread = threading.Thread(target=_read_stderr, daemon=True)
+    out_thread.start()
+    err_thread.start()
+    timed_out = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_isolated(proc)
     finally:
         _drop_step_temp(step_temp)
+    out_thread.join(timeout=2)
+    err_thread.join(timeout=2)
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            if stream:
+                stream.close()
+        except Exception:  # noqa: BLE001 - best effort cleanup
+            pass
+    if timed_out:
+        raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
+    stdout = "\n".join(stdout_lines)
+    stderr = "".join(stderr_chunks)
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError(
@@ -533,12 +617,14 @@ def _run_isolated(
     if not payload.get("ok"):
         raise RuntimeError(payload.get("error", "isolated tool failed"))
     result = payload.get("result") or {}
+    progress = result.get("progress")
     tool_result = ToolResult(
         summary=str(result.get("summary", "")),
         undo=result.get("undo"),
         irreversible=bool(result.get("irreversible", False)),
         no_op=bool(result.get("no_op", False)),
         data=result.get("data") or {},
+        progress=progress if isinstance(progress, dict) else None,
     )
     return _IsolatedRun(result=tool_result, record=plan.record())
 
@@ -1454,6 +1540,7 @@ def propose_plan(
     clock: Optional[Clock] = None,
     on_failure: Optional[str] = None,
     allow_irreversible: bool = False,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     normalized = planner.validate(steps)
     if taint not in ("trusted", "untrusted"):
@@ -1613,7 +1700,7 @@ def propose_plan(
     )
 
     if aggregate["state"] == "approved":
-        return execute_run(conn, home, run_id)
+        return execute_run(conn, home, run_id, on_progress=on_progress)
     if aggregate["state"] == "denied":
         obs.incr(conn, "runs.denied")
         append_step(conn, run_id, "denied", {"reason": "policy", "decisions": decisions})
@@ -1630,6 +1717,7 @@ def propose(
     intent: Optional[str] = None,
     idempotency_key: Optional[str] = None,
     taint: str = "trusted",
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     return propose_plan(
         conn,
@@ -1638,6 +1726,7 @@ def propose(
         intent=intent,
         idempotency_key=idempotency_key,
         taint=taint,
+        on_progress=on_progress,
     )
 
 
@@ -1786,6 +1875,7 @@ def approve(
     session_id: Optional[str] = None,
     note: Optional[str] = None,
     clock: Optional[Clock] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] != "pending_approval":
@@ -1953,7 +2043,7 @@ def approve(
             "scope": chosen,
         },
     )
-    execute_run(conn, home, run_id, session_id=session_id)
+    execute_run(conn, home, run_id, session_id=session_id, on_progress=on_progress)
     return get_run(conn, run_id)
 
 
@@ -2053,6 +2143,7 @@ def execute_run(
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     clock: Optional[Clock] = None,
     session_id: Optional[str] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     # #284: step timing reads this clock instead of the wall clock directly, so
     # an injected clock makes the recorded step timestamps reproducible.
@@ -2223,6 +2314,7 @@ def execute_run(
                 parallel,
                 _failure_policy(conn),
                 clock,
+                on_progress,
             )
             if failure is not None:
                 return failure
@@ -2358,6 +2450,7 @@ def execute_run(
                         budget,
                         connect_factory=connect_factory,
                         fencing_token=fencing_token,
+                        on_progress=on_progress,
                     )
                     _heartbeat(conn, run_id, owner, fencing_token)
                 except LeaseLostError:
@@ -2672,6 +2765,7 @@ def _execute_parallel(
     max_parallel: int,
     failure_policy: str,
     clock: Optional[Clock] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run ready-set steps concurrently and commit the ledger in canonical order.
 
@@ -2755,6 +2849,7 @@ def _execute_parallel(
                         budget,
                         connect_factory=factory,
                         fencing_token=fencing_token,
+                        on_progress=on_progress,
                     )
                 except BaseException as exc:  # noqa: BLE001 - decision lives here
                     error = exc
@@ -3322,6 +3417,7 @@ def _execute_step(
     budget: Dict[str, Any],
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     fencing_token: Optional[int] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> _StepCharge:
     """Run one step and return what it measured, so the caller charges it once.
 
@@ -3461,7 +3557,13 @@ def _execute_step(
             {"step_id": step["id"], "tool": step["tool"], "attempt": attempt},
             fencing_token=fencing_token,
         )
-        ctx = ToolContext(conn=conn, home=Path(home), run_id=run["id"], idempotency_key=step_key)
+        ctx = ToolContext(
+            conn=conn,
+            home=Path(home),
+            run_id=run["id"],
+            idempotency_key=step_key,
+            on_progress=on_progress,
+        )
         timeout = float(
             step.get("timeout_seconds")
             or get_setting(conn, "runtime.step_timeout_seconds", "60")
@@ -3504,6 +3606,7 @@ def _execute_step(
                             max(timeout, 0.1),
                             allow_network=spec.network,
                             profile=spec.sandbox_profile,
+                            on_progress=on_progress,
                         )
                         if isolated is not None:
                             result = isolated.result
@@ -3611,6 +3714,8 @@ def _execute_step(
             "no_op": bool(result.no_op),
             "data": result.data,
         }
+        if result.progress is not None:
+            payload["progress"] = result.progress
         # #355: keep the joined taint and the entities it came from on the
         # executed step itself, so `dt run show` can print the chain.
         step_taint, step_sources, step_missing = taint_store.effective(

@@ -2901,6 +2901,28 @@ def _migrate_v52(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v53(conn: sqlite3.Connection) -> None:
+    # #86 slice 1: bounded MCP client sessions.  Additive table only; no
+    # existing row is changed and no prompt/result text is stored here.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS mcp_sessions (
+            id            TEXT PRIMARY KEY,
+            server_id     TEXT NOT NULL,
+            request_id    TEXT,
+            state         TEXT NOT NULL,
+            progress_json TEXT,
+            started_at    TEXT NOT NULL,
+            closed_at     TEXT,
+            error         TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_sessions_server_state
+            ON mcp_sessions(server_id, state);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3095,6 +3117,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         52,
         "MCP server pins and tool schema history",
         _migrate_v52,
+        destructive=True,
+    ),
+    # v53 adds the MCP client session table; a v52 binary does not know it, so
+    # a revert needs a restored copy (#86).
+    Migration(
+        53,
+        "MCP client sessions",
+        _migrate_v53,
         destructive=True,
     ),
 )

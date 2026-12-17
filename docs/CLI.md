@@ -2183,6 +2183,8 @@ encryption/transfer, the deferred compaction, and the undo recipe — is in
 
 ```bash
 dt mcp add|list|remove|tools|call|serve
+dt mcp call <id> <tool> [--arg KEY=VALUE] [--progress] [--intent TEXT]
+dt approve <run> [--progress] [--scope once|session|standing]
 dt mcp pin <id> [--version <v>] [--timeout-seconds N] [--max-concurrency N] [--json]
 dt mcp verify <id> [--update-pin] [--json]
 dt mcp diff <id> [--accept] [--json]
@@ -2254,8 +2256,67 @@ server's pin state (`pinned`/`unpinned`/`mismatch`/`missing`), binary hash,
 schema hash, allowed tools, limits and last pending drift. Removing a server
 whose binary disappeared stays explicit: `dt mcp remove <id>`.
 
+### MCP client v2: progress, cancellation, server requests, sessions
+
+`dt mcp call <id> <tool> --progress` prints one line per matching
+`notifications/progress` to **stderr** while the step runs (`progress: 3/10
+message`); stdout stays the same run output as without the flag (the same JSON
+with `--json`). Without
+`--progress` nothing is printed to stderr, but the runtime still records
+ordered progress entries on the executed step payload under `progress`
+(`{"entries": [...], "dropped": N}`), keeping the last 100 entries and counting
+older ones in `dropped`. Each entry has only `seq`, `progress`, `total` and
+`message` (truncated to 200 characters); raw arguments and results are never
+copied into progress, session rows or audit rows. Progress notifications for
+another token are ignored. A pending MCP call runs only after approval; use
+`dt approve <run> --progress` for the pending case or a standing consent to
+run `dt mcp call --progress` directly.
+
+Per-call timeout: `mcp.call(..., timeout=...)` overrides the server limit,
+which overrides `mcp.timeout_seconds` (default 10). A timeout bounds
+initialize, list and call; on expiry the client sends
+`notifications/cancelled`, sends SIGTERM to the child process group, waits a
+bounded second, then sends SIGKILL and reaps the child, failing with
+`MCP call timed out after Ns`. `McpStdioClient.cancel(request_id)` does the
+same on demand, is idempotent for the same id, and a pending call fails with
+a `cancelled` message. MCP children are spawned in their own session and die
+with their parent, so a runtime step timeout kills the group and reaps the
+child with no orphan even when the server ignores SIGTERM.
+
+Server-initiated `sampling/createMessage` and `elicitation/create` requests
+are refused by default: the client answers with a JSON-RPC error, audits
+`mcp.server_request_refused`, and the in-flight call fails with
+`policy_denied`. A handler is only invoked when `dt config set
+mcp.allow_server_requests 1` is set and the caller passes `server_requests`;
+the runtime never passes one. Request and response are validated against a
+bounded schema (`maxTokens` ≤ `mcp.sampling_max_tokens`, default 512;
+elicitation schemas are flat objects with at most 20 primitive properties and
+`required` a subset of `properties`); invalid input, invalid output or a
+handler exception is refused with a JSON-RPC error and audit, never kills the
+parent, and accepted requests audit `mcp.server_request_accepted`. Audit
+details contain only the method and a reason, never prompt or result text.
+
+Bounds and sessions: `mcp.max_message_bytes` (default 1048576) caps a single
+JSON-RPC line; a larger line fails with `MCP message too large`, kills the
+child group and records the session failed. `mcp.max_concurrent_calls`
+(default 4) is the per-process, per-server cap when the server limits do not
+set `max_concurrency`; exceeding it refuses before spawning. Invalid values
+for `mcp.max_concurrent_calls`, `mcp.max_message_bytes`,
+`mcp.sampling_max_tokens`, `mcp.session_lease_seconds` or
+`mcp.allow_server_requests` raise `validation_error` when read, and invalid
+`max_message_bytes` behaves the same for `dt mcp tools`. Migration **v53**
+adds the additive `mcp_sessions` table (`id`, `server_id`, `request_id`,
+`state`, `progress_json`, `started_at`, `closed_at`, `error` with an index on
+`server_id, state`). Every client lifecycle opens one `running` session and
+closes it in `completed`, `failed`, `cancelled` or `timed_out`, even on
+exceptions; on the next operation for that server, a `running` session older
+than `mcp.session_lease_seconds` (default 300) is marked `interrupted` and
+audited as `mcp.session_interrupted`. Sessions and audits never store prompt
+or result text.
+
 Migration **v52** adds the nullable pin columns to `mcp_servers` and the
-`mcp_schema_history` table; it is additive and backfills nothing.
+`mcp_schema_history` table; it is additive and backfills nothing. Migration
+**v53** adds `mcp_sessions` and is additive too.
 
 `dt ui` serves the loopback dashboard. It does **not** embed the API bearer
 token by default (`api.ui_embed_token=0`), because any local process can read an

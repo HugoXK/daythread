@@ -5,6 +5,7 @@ would spawn is asserted directly, and the one test that needs a kernel feature
 (the landlock backend) skips with a reason rather than mocking it.
 """
 
+import io
 import json
 import os
 import platform
@@ -305,8 +306,16 @@ class SandboxWiringTest(unittest.TestCase):
         class _Proc:
             returncode = 0
 
-            def communicate(self, timeout=None):
-                return json.dumps({"ok": True, "result": {"summary": "ok"}}), ""
+            def __init__(self):
+                self.stdout = io.StringIO(
+                    json.dumps({"ok": True, "result": {"summary": "ok"}}))
+                self.stderr = io.StringIO("")
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
 
         def _popen(argv, **kwargs):
             seen.append(kwargs.get("env") or {})
