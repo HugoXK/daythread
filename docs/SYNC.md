@@ -218,7 +218,7 @@ An erased row (`reason = "erased"`) renders `withheld (entity erased)` in every
 mode and is listed only with `--all` / `include_resolved=1`; a `missing_row`
 row whose local row is gone reports `local: "missing"` instead of a dict.
 
-Two actions, and only two:
+Three actions:
 
 - `keep_local` re-records the current local row as a new op on top of the
   conflicted version, so the peer converges on the local state on its next pull.
@@ -235,8 +235,14 @@ Two actions, and only two:
   row it is refused with `409 sync_conflict_tombstoned`: the row exists, so
   the conflict is not `gone`, but merging live bytes back would resurrect it.
   A soft-deleted fact cannot be resurrected — `memory.restore_fact` refuses a
-  deleted fact and nothing clears `deleted_at` — so `keep_local` is the only way
-  to close the row. If the peer's value must win, create the fact fresh.
+  deleted fact and nothing clears `deleted_at` — so `keep_local` and `merge`
+  (tombstone wins) close the row. If the peer's value must win, create the fact fresh.
+- `merge` (only a `rival_live` conflict on `entities`, `facts`, `tasks` or
+  `commitments`): per-field last-writer-wins by `(op ts, device_id,
+  sha256(canonical(value)))`; `facts.tags` is a sorted union, entity rows and
+  aliases union, and a tombstone on either side wins; non-erased other reasons/tables or
+  an unreadable payload is `400 validation_error` (an erased row is `409
+  sync_conflict_gone`), and missing op metadata fails closed and writes nothing.
 
 `--expected-local-version` must equal the entity's current version; a write made
 after the listing was fetched is refused with `409 sync_conflict_stale` and
@@ -252,14 +258,14 @@ The decision is written once and to existing places only (no new core table):
 `sync.conflict.resolved` audit row naming the conflict id, and the losing bytes
 stay identifiable by hash — `losing_payload_hash` is the peer payload's hash for
 `keep_local` and the superseded local op's `reflected_hash` for `keep_remote` —
-without copying those bytes anywhere. `sync status` counts only open rows, so
+without copying those bytes anywhere (for `merge`, the winning local op's
+`reflected_hash`). `sync status` counts only open rows, so
 the count goes down when the choice is made.
 
 The op collision and the fact cluster are two records, not one: `dt sync
 conflicts` handles an op that was skipped, `dt fact conflicts` handles rival
 values already in the local `facts` table, and resolving either does not close
-the other. Sync resolution also never merges two rival rows field by field —
-that is the merge engine's work (`#78`).
+the other. Sync resolution merges rival rows per field only through `--mode merge` (`#78`).
 
 `/ui/conflicts` shows the same rows in their own Sync section, with a
 Keep local / Keep remote button pair per row (CSRF token and the response nonce
@@ -465,7 +471,7 @@ synced state; only encrypted ciphertext chunks ever leave the device.
   count, applied ops, conflicts.
 - `dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]`
   — conflicts recorded, never overwritten.
-- `dt sync conflicts resolve <id> --mode keep_local|keep_remote
+- `dt sync conflicts resolve <id> --mode keep_local|keep_remote|merge
   --expected-local-version N [--note TEXT] [--include-sensitive]` —
   record the choice, close the row, re-record so both devices converge.
 - `dt sync push --full` — uploads the v1 full payload (bootstrap or recovery).

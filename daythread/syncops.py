@@ -16,9 +16,11 @@ Design record: ``docs/SYNC.md`` (contract) and the ADR-lite on issue #77.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from uuid import uuid4
 
@@ -677,6 +679,13 @@ def _record_conflict(
     """
     if _conflict_exists(conn, str(op["id"])):
         return
+    # The peer op stays out of ``sync_ops`` and conflicts carry no timestamp column.
+    captured = {"ts": op.get("ts"), "device_id": op.get("device_id"),
+                "tombstone": bool(op.get("tombstone") or op.get("op") == "delete"), "op": op.get("op")}
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_MERGE_OP_META + str(op["id"]), canonical(captured)),
+    )
     payload = op.get("payload_json")
     digest = (
         None
@@ -810,6 +819,7 @@ def _validate_op(op: Any) -> Dict[str, Any]:
         "version": int(op["version"]),
         "base_version": int(op["base_version"]),
         "device_id": op.get("device_id") or "",
+        "ts": op.get("ts"),
         "payload_json": text,
         "payload_hash": digest,
         "payload": payload,
@@ -1040,7 +1050,11 @@ def conflicts(
 #: bytes are stored so the choice can be made, not so a list command prints them.
 SENSITIVITIES: Tuple[str, ...] = ("normal", "pii", "health", "secret")
 
-RESOLVE_MODES: Tuple[str, ...] = ("keep_local", "keep_remote")
+RESOLVE_MODES: Tuple[str, ...] = ("keep_local", "keep_remote", "merge")
+#: Tables whose two recorded sides can be merged field by field. Blobs and
+#: non-rival reasons stay out: they have no per-column row to merge.
+MERGE_TABLES: Tuple[str, ...] = ("entities", "facts", "tasks", "commitments")
+_MERGE_OP_META = "sync.conflict.op."
 
 RESOLUTION_ACTION = "sync.conflict.resolved"
 
@@ -1125,6 +1139,8 @@ def _resolution_record(
         "at": detail.get("at") or row["ts"],
         "note": detail.get("note") or "",
         "losing_payload_hash": detail.get("losing_payload_hash"),
+        "fields": detail.get("fields") or {},
+        "tombstone": bool(detail.get("tombstone", False)),
     }
 
 
@@ -1161,6 +1177,8 @@ def conflict_view(
                 else ""
             ),
             "losing_payload_hash": None,
+            "fields": {},
+            "tombstone": False,
         }
     sensitivity = conflict_sensitivity(conn, row)
     view: Dict[str, Any] = {
@@ -1272,6 +1290,119 @@ def _record_current(
     return op
 
 
+def _merge_meta(meta: Any, side: str) -> Tuple[datetime, str]:
+    ts, dev = (meta.get("ts"), meta.get("device_id")) if isinstance(meta, Mapping) else (None, None)
+    stamp = None
+    with contextlib.suppress(ValueError):
+        stamp = datetime.fromisoformat(ts.replace("Z", "+00:00")) if isinstance(ts, str) else None
+    if stamp is None or stamp.tzinfo is None or not isinstance(dev, str) or not dev:
+        raise ValidationError("merge {} op needs ISO-8601 UTC ts and device_id".format(side))
+    return stamp.astimezone(timezone.utc), dev
+def _merge_hash(value: Any) -> str:
+    try:
+        return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("merge value is not JSON-serialisable: {}".format(exc))
+def _merge_tags(left: Any, right: Any) -> str:
+    merged: set = set()
+    for raw in (left, right):
+        parsed = None
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(raw) if isinstance(raw, str) else None
+        if not isinstance(parsed, list) or any(not isinstance(x, str) for x in parsed):
+            raise ValidationError("merge facts.tags must be two lists of strings")
+        merged.update(parsed)
+    return canonical(sorted(merged))
+def _merge_row(table: str, payload: Any, side: str) -> Mapping[str, Any]:
+    if not isinstance(payload, Mapping):
+        raise ValidationError("merge {} payload is not a row".format(side))
+    body: Any = payload
+    if table == "entities":
+        body = payload.get("row")
+        if set(payload) - {"id", "row", "aliases"} or not isinstance(body, Mapping) or not isinstance(payload.get("aliases"), list) or payload.get("id") not in (None, body.get("id")):
+            raise ValidationError("merge {} entity payload is malformed".format(side))
+    if not isinstance(body.get("id"), str) or not body["id"]:
+        raise ValidationError("merge {} payload has no row id".format(side))
+    return body
+def _merge_aliases(local, remote, local_key, remote_key):
+    found = [{}, {}]
+    for side, payload in enumerate((local, remote)):
+        for item in payload.get("aliases") or []:
+            name = item.get("alias") if isinstance(item, Mapping) else None
+            if not isinstance(name, str) or not name or name in found[side]:
+                raise ValidationError("merge alias is missing or duplicated")
+            found[side][name] = dict(item)
+    left, right = found
+    merged = {}
+    for name in sorted(set(left) | set(right)):
+        lv, rv = left.get(name), right.get(name)
+        rwin = lv is None or (rv is not None and canonical(lv) != canonical(rv) and remote_key + (_merge_hash(rv),) > local_key + (_merge_hash(lv),))
+        merged[name] = rv if rwin else lv
+    return [merged[name] for name in sorted(merged)], canonical(left) != canonical(right)
+def merge_payloads(table, local_payload, local_meta, remote_payload, remote_meta):
+    """Merge the two recorded sides of one row deterministically (pure).
+    Returns ``(merged_payload, fields)``; ``fields`` maps each differing
+    column to ``local``, ``remote`` or ``union``. Equal columns are omitted.
+    """
+    if table not in MERGE_TABLES:
+        raise ValidationError("merge supports only {}".format(", ".join(MERGE_TABLES)))
+    local_key, remote_key = _merge_meta(local_meta, "local"), _merge_meta(remote_meta, "remote")
+    left, right = _merge_row(table, local_payload, "local"), _merge_row(table, remote_payload, "remote")
+    if left["id"] != right["id"]:
+        raise ValidationError("merge sides name different rows")
+    if set(right) - set(left):
+        raise ValidationError("merge remote payload names unknown column(s): {}".format(", ".join(sorted(set(right) - set(left)))))
+    merged: Dict[str, Any] = {}
+    fields: Dict[str, str] = {}
+    for name, value in left.items():
+        if name not in right or right[name] == value:
+            merged[name] = value
+        elif table == "facts" and name == "tags":
+            merged[name], fields[name] = _merge_tags(value, right[name]), "union"
+        elif remote_key + (_merge_hash(right[name]),) > local_key + (_merge_hash(value),):
+            merged[name], fields[name] = right[name], "remote"
+        else:
+            merged[name], fields[name] = value, "local"
+    if table == "entities":
+        aliases, changed = _merge_aliases(local_payload, remote_payload, local_key, remote_key)
+        if changed:
+            fields["aliases"] = "union"
+        return {"id": local_payload.get("id") or merged["id"], "row": merged, "aliases": aliases}, fields
+    return merged, fields
+def _local_op_meta(conn: sqlite3.Connection, table: str, entity_id: str, version: int) -> Dict[str, Any]:
+    stored = conn.execute("SELECT ts, device_id FROM sync_ops WHERE entity_table = ? AND entity_id = ? AND version = ? ORDER BY rowid DESC LIMIT 1", (table, entity_id, int(version))).fetchone()
+    if stored is None:
+        raise ValidationError("merge local op metadata is missing for {} {} version {}".format(table, entity_id, int(version)))
+    return {"ts": stored["ts"], "device_id": stored["device_id"]}
+def _remote_op_meta(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
+    captured = conn.execute("SELECT value FROM meta WHERE key = ?", (_MERGE_OP_META + str(row["op_id"]),)).fetchone()
+    if captured is not None:
+        detail = None
+        with contextlib.suppress(ValueError):
+            detail = json.loads(str(captured["value"]))
+        if not isinstance(detail, dict):
+            raise ValidationError("sync conflict {} peer op metadata is unreadable".format(row["id"]))
+        return detail
+    stored = conn.execute("SELECT ts, device_id, op, tombstone FROM sync_ops WHERE id = ?", (str(row["op_id"]),)).fetchone()
+    if stored is None:
+        raise ValidationError("merge peer op metadata is missing for {}".format(row["op_id"]))
+    return {"ts": stored["ts"], "device_id": stored["device_id"], "tombstone": bool(stored["tombstone"] or stored["op"] == "delete"), "op": stored["op"]}
+def _prepare_merge(conn, row, table, entity_id, local_version, live_row, remote_payload):
+    local_meta, remote_meta = _local_op_meta(conn, table, entity_id, local_version), _remote_op_meta(conn, row)
+    _merge_meta(local_meta, "local")
+    _merge_meta(remote_meta, "remote")
+    if not live_row or remote_meta.get("tombstone") or remote_meta.get("op") == "delete":
+        if live_row:
+            _apply_delete(conn, table, entity_id)
+        return True, {}
+    stored = None if table == "entities" else conn.execute("SELECT * FROM {} WHERE id = ?".format(table), (entity_id,)).fetchone()
+    local_payload = entity_payload(conn, entity_id) if table == "entities" else (row_to_dict(stored) if stored is not None else None)
+    merged_payload, fields = merge_payloads(table, local_payload, local_meta, remote_payload, remote_meta)
+    try:
+        _apply_row(conn, table, merged_payload)
+    except (sqlite3.Error, ValueError) as exc:
+        raise ValidationError("sync conflict {} merged row could not be applied: {}".format(row["id"], exc))
+    return False, fields
 def resolve_conflict(
     conn: sqlite3.Connection,
     conflict_id: str,
@@ -1292,6 +1423,13 @@ def resolve_conflict(
     ``keep_remote`` merges the peer payload's *present* fields over the local
     row (the applier's rule, not a whole-row replacement) and records the
     result as a new local op, so both devices converge on the peer's bytes.
+    ``merge`` (a ``rival_live`` conflict on ``entities``, ``facts``, ``tasks`` or
+    ``commitments``) picks each differing column by the newer op key
+    ``(ts, device_id)`` (ties: value hash), unions ``facts.tags`` and entity
+    aliases, and lets a tombstone on either side win by recording a delete op;
+    the resolution reports ``fields``/``tombstone``; an erased row stays ``409
+    gone`` and other non-erased reasons/tables or unreadable/unkeyed payloads
+    fail closed with ``400 validation`` and write nothing.
 
     Refusals are typed and write nothing: ``409 stale`` when the entity moved
     since the caller fetched it, ``409 gone`` when the row is truly absent, was
@@ -1350,6 +1488,8 @@ def resolve_conflict(
                     conflict_id, table
                 )
             )
+        if mode == "merge" and (row["reason"] != "rival_live" or table not in MERGE_TABLES):
+            raise ValidationError("sync conflict {} cannot be merged: reason {!r} on table {!r} needs rival_live on {}".format(conflict_id, row["reason"], table, ", ".join(MERGE_TABLES)))
         local_version = latest_version(conn, table, entity_id)
         if int(expected_local_version) != local_version:
             raise SyncConflictStale(
@@ -1380,14 +1520,18 @@ def resolve_conflict(
             )
         payload = _conflict_payload(row)
         if payload is None:
+            if mode == "merge" and row["payload_json"] is not None:
+                raise ValidationError("sync conflict {} payload is not a readable row".format(conflict_id))
             raise SyncConflictGone(
                 "sync conflict {} is gone: its peer payload is unreadable".format(
                     conflict_id
                 )
             )
+        fields: Dict[str, str] = {}
+        merge_tombstone = False
         if mode == "keep_local":
             losing_hash = row["payload_hash"]
-        else:
+        elif mode == "keep_remote":
             # The peer's bytes are merged in place, then logged as one local op;
             # the superseded local value is the one reflected before the merge.
             losing_hash = reflected_hash(conn, table, entity_id)
@@ -1399,13 +1543,18 @@ def resolve_conflict(
                         conflict_id, exc
                     )
                 )
+        else:
+            losing_hash = reflected_hash(conn, table, entity_id)
+            merge_tombstone, fields = _prepare_merge(
+                conn, row, table, entity_id, local_version, live_row, payload
+            )
         # The stale gate above compares the caller's ``expected_local_version``
         # with the applied version. The recorded op must instead base on the
         # higher version this device has *seen* for the entity, including the
         # rival row's ``remote_version``: that is the version the peer is at,
         # so a lower base makes the decision look like a stale branch there.
         base_version = known_version(conn, table, entity_id)
-        if not live_row and mode == "keep_local":
+        if (not live_row and mode == "keep_local") or merge_tombstone:
             # The row is a tombstone locally, so the decision to propagate is
             # the deletion itself. An ``update`` op would be a row a fresh peer
             # cannot recreate: it refuses the pull ("a push was missed") or
@@ -1446,9 +1595,12 @@ def resolve_conflict(
                 "local_version": local_version,
                 "new_version": int(op["version"]),
                 "losing_payload_hash": losing_hash,
+                **({"fields": fields, "tombstone": bool(merge_tombstone)} if mode == "merge" else {}),
             },
             commit=False,
         )
+        # The captured peer op metadata is only needed while the row is open.
+        conn.execute("DELETE FROM meta WHERE key = ?", (_MERGE_OP_META + str(row["op_id"]),))
     return get_conflict(
         conn, conflict_id, include_sensitive=include_sensitive
     )
