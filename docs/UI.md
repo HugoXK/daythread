@@ -156,3 +156,11 @@ Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focus
 - Component CSS must not target `[data-theme]`; theme changes belong in the token block.
 - `:has()` is used only for the one-card connector grid. Browsers without it
   fall back to the multi-column grid; no layout may depend on it.
+
+## 9. PWA shell
+
+- Routes `/ui/manifest.webmanifest`, `/ui/icon.svg`, `/ui-sw.js` are static (`no-store`, locked-down CSP); `/ui/offline` is the HTML shell with nonce and no token, CSRF, form, or network call.
+- Manifest sets `start_url`/`scope` `/ui` and `display: standalone` with a local SVG icon; the worker is network-first for same-origin `/ui` navigations and caches only `/ui/offline`.
+- The shell links the manifest/icon, registers `/ui-sw.js` with scope `/ui`, and shows the install button only after `beforeinstallprompt`; Today saves `offline: {date, items}` to `localStorage["daythread-last-brief"]`.
+- The offline page renders that snapshot with a stale banner; PWA routes return 404 with `api.ui_enabled=0` and 405 for non-GET. CSP adds `manifest-src 'self'` and `worker-src 'self'` only.
+- Rollback: revert `daythread/ui.py`, `daythread/server.py`, `tests/test_ui_pwa.py`, and this section; no schema migration (`LATEST_VERSION` stays 52) and no new dependency.

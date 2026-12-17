@@ -126,10 +126,11 @@ def _if_match_satisfied(supplied: str, current: str) -> bool:
 
 HTML_CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-    "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
-    "base-uri 'none'; frame-ancestors 'none'"
+    "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
+    "worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
 FRAME_CONTENT_SECURITY_POLICY = "frame-ancestors 'none'"
+STATIC_CONTENT_SECURITY_POLICY = "default-src 'none'; frame-ancestors 'none'"
 
 
 def _html_csp(nonce: str) -> str:
@@ -410,6 +411,10 @@ def _make_handler(
                             "auto_freeze": {"armed": [], "last": None},
                         }
                     self._json(200, payload, request_id)
+                    return
+                if path in ("/ui/manifest.webmanifest", "/ui/icon.svg", "/ui-sw.js",
+                            "/ui/offline"):
+                    self._handle_ui_pwa(path, method, conn, request_id)
                     return
                 if path == "/ui" and method == "GET":
                     if not _ui_enabled(conn):
@@ -1769,6 +1774,39 @@ def _make_handler(
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
             self.wfile.write(encoded)
+
+        def _static(self, content_type: str, body: str, request_id: str) -> None:
+            """A constant PWA response: no-store, locked-down CSP, no token."""
+            encoded = body.encode("utf-8")
+            self.send_response(200)
+            for name, value in (("Content-Type", content_type),
+                                ("Content-Length", str(len(encoded))),
+                                ("Cache-Control", "no-store")):
+                self.send_header(name, value)
+            self._send_security_headers(STATIC_CONTENT_SECURITY_POLICY)
+            self.send_header("X-Request-Id", request_id)
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def _handle_ui_pwa(
+            self, path: str, method: str, conn, request_id: str
+        ) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            if method != "GET":
+                self._problem(error_for_code("method_not_allowed"), request_id,
+                              extra_headers={"Allow": "GET"})
+                return
+            static = {"/ui/manifest.webmanifest": ("application/manifest+json; charset=utf-8",
+                                                   ui._PWA_MANIFEST_JSON),
+                      "/ui/icon.svg": ("image/svg+xml; charset=utf-8", ui._PWA_ICON),
+                      "/ui-sw.js": ("application/javascript; charset=utf-8", ui._UI_SW_JS)}
+            if path in static:
+                self._static(*static[path], request_id=request_id)
+                return
+            page_nonce = ui.nonce()
+            self._html(200, ui.offline_page(page_nonce), request_id, page_nonce)
 
         def _handle_ui_approval(
             self, path: str, method: str, conn, request_id: str

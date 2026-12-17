@@ -1538,6 +1538,127 @@ _THEME_SWITCH = (
 )
 
 
+_PWA_MANIFEST = {
+    "name": "Daythread", "short_name": "Daythread",
+    "description": "Daythread: local-first, auditable personal agent.",
+    "start_url": "/ui", "scope": "/ui", "display": "standalone",
+    "background_color": "#f4ede1", "theme_color": "#f4ede1",
+    "icons": [{"src": "/ui/icon.svg", "sizes": "any", "type": "image/svg+xml",
+               "purpose": "any"}],
+}
+# The static web-app manifest; same-origin paths only, no remote URL.
+_PWA_MANIFEST_JSON = json.dumps(_PWA_MANIFEST, ensure_ascii=False, sort_keys=True)
+
+_PWA_ICON = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+    '<rect width="64" height="64" rx="14" fill="#221a11"/>'
+    '<path d="M18 46 46 18" stroke="#f4ede1" stroke-width="6" stroke-linecap="round"/>'
+    '<circle cx="18" cy="46" r="7" fill="#ab4326"/>'
+    '<circle cx="46" cy="18" r="7" fill="#ab4326"/></svg>\n'
+)
+
+
+_UI_SW_JS = """/* Daythread UI shell worker (#107): caches only /ui/offline. */
+var CACHE = 'daythread-ui-v1';
+self.addEventListener('install', function (event) {
+  event.waitUntil(caches.open(CACHE).then(function (cache) {
+    return cache.addAll(['/ui/offline']); }));
+});
+self.addEventListener('activate', function (event) {
+  event.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (key) {
+      return key.indexOf('daythread-ui-') === 0 && key !== CACHE;
+    }).map(function (key) { return caches.delete(key); })); })
+    .then(function () { return self.clients.claim(); }));
+});
+self.addEventListener('fetch', function (event) {
+  var request = event.request, url = new URL(request.url);
+  if (request.method !== 'GET' || request.mode !== 'navigate') { return; }
+  if (url.origin !== self.location.origin) { return; }
+  if (url.pathname !== '/ui' && url.pathname.indexOf('/ui/') !== 0) { return; }
+  event.respondWith(fetch(request).catch(function () {
+    return caches.match('/ui/offline').then(function (cached) {
+      return cached || new Response('Daythread is offline and no offline shell is cached.',
+        {status: 503, headers: {'Content-Type': 'text/plain; charset=utf-8'}});
+    }); }));
+});
+"""
+
+_PWA_INSTALL_BUTTON = (
+    '<button type="button" class="head-link" data-pwa-install hidden>Install app</button>'
+)
+_PWA_JS = """
+(function () {
+  if (document.querySelector('[data-offline-banner]')) { return; }
+  var button = document.querySelector('[data-pwa-install]'), deferred = null;
+  function hide() { if (button) { button.hidden = true; } }
+  window.addEventListener('beforeinstallprompt', function (event) {
+    event.preventDefault(); deferred = event;
+    if (button) { button.hidden = false; }
+  });
+  window.addEventListener('appinstalled', function () { deferred = null; hide(); });
+  if (button) {
+    button.addEventListener('click', function () {
+      if (!deferred) { hide(); return; }
+      var event = deferred; deferred = null;
+      hide(); event.prompt();
+    });
+  }
+  document.addEventListener('DOMContentLoaded', function () {
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+      try { navigator.serviceWorker.register('/ui-sw.js', {scope: '/ui'}).catch(function () {}); }
+      catch (err) {}
+    }
+  });
+})();
+"""
+
+_OFFLINE_JS = """
+(function () {
+  var list = document.querySelector('[data-offline-brief]');
+  var updated = document.querySelector('[data-offline-updated]');
+  var retry = document.querySelector('[data-offline-retry]');
+  function empty() {
+    var li = document.createElement('li');
+    li.textContent = 'No saved brief yet. Open Daythread while online to keep the last brief here.';
+    list.appendChild(li); }
+  if (retry) { retry.addEventListener('click', function () { window.location.reload(); }); }
+  var snapshot = null;
+  try {
+    var raw = localStorage.getItem('daythread-last-brief');
+    if (raw) { snapshot = JSON.parse(raw); }
+  } catch (err) { snapshot = null; }
+  if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.items) ||
+      !snapshot.items.length) { empty(); return; }
+  if (updated && snapshot.savedAt) { updated.textContent = String(snapshot.savedAt); }
+  snapshot.items.forEach(function (item) {
+    if (!item || typeof item !== 'object') { return; }
+    var li = document.createElement('li'), when = document.createElement('span');
+    var title = document.createElement('span');
+    when.className = 'muted';
+    when.textContent = item.when ? String(item.when) + ' · ' : '';
+    title.textContent = item.title ? String(item.title) : '';
+    li.appendChild(when); li.appendChild(title); list.appendChild(li); });
+  if (!list.children.length) { empty(); }
+})();
+"""
+
+
+def offline_page(page_nonce: str) -> str:
+    """The static offline shell: no token, no CSRF, no form and no network call."""
+    body = (
+        '<section class="panel" aria-labelledby="offline-title"><h1 id="offline-title">'
+        'Offline</h1><div class="card warning" role="status" data-offline-banner>'
+        "<strong>You are offline.</strong> Showing the last brief saved in this browser; "
+        "it may be stale. Last updated: <span data-offline-updated>unknown</span></div>"
+        '<p class="muted">The local Daythread server is unreachable. This page is the '
+        "static offline shell and cannot load or change anything.</p>"
+        '<ul class="plain" data-offline-brief></ul>'
+        '<button type="button" class="head-link" data-offline-retry>Try again</button>'
+        "</section>")
+    return _shell("Offline", page_nonce, body, {}, _OFFLINE_JS, embed_token=None)
+
+
 def _script_payload(value: Any) -> str:
     text = json.dumps(value, ensure_ascii=False, sort_keys=True)
     return text.replace("<", "\\u003c").replace(">", "\\u003e")
@@ -1683,13 +1804,17 @@ def _shell(
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '<meta name="description" content="Daythread: local-first, auditable personal agent.">\n'
+        '<link rel="manifest" href="/ui/manifest.webmanifest">\n'
+        '<link rel="icon" type="image/svg+xml" href="/ui/icon.svg">\n'
+        '<meta name="theme-color" content="#f4ede1" media="(prefers-color-scheme: light)">\n'
+        '<meta name="theme-color" content="#14100b" media="(prefers-color-scheme: dark)">\n'
         "<title>{title} · Daythread</title>\n"
         '<script nonce="{nonce}">{theme_js}</script>\n'
         '<style nonce="{nonce}">{css}</style>\n</head>\n<body>\n'
         '<a class="skip" href="#main">Skip to content</a>\n'
         '<header class="top"><a class="brand" href="/ui" aria-label="Daythread home">'
         '<span class="brand-mark">{logo}</span><span>Daythread</span></a><nav>{nav}</nav>'
-        '{theme_switch}'
+        '{theme_switch}{install}'
         '<div class="rail-foot"><span class="pulse" aria-hidden="true"></span>'
         "Local · loopback only</div></header>\n"
         '<main id="main">\n{body}\n</main>\n'
@@ -1701,17 +1826,25 @@ def _shell(
         css=_CSS,
         body=body,
         payload=_script_payload(payload),
-        script=auth_script + _COPY_TRACE_SCRIPT + script,
+        script=auth_script + _COPY_TRACE_SCRIPT + _PWA_JS + script,
         logo=_LOGO,
         nav=_nav_links(active),
         theme_js=_THEME_JS,
         theme_switch=_THEME_SWITCH,
+        install=_PWA_INSTALL_BUTTON,
     )
 
 
 _TODAY_JS = """
 (function () {
   var data = JSON.parse(document.getElementById('dt-data').textContent);
+  try {
+    if (data.offline && data.offline.date) {
+      localStorage.setItem("daythread-last-brief", JSON.stringify({
+        savedAt: new Date().toISOString(), date: data.offline.date,
+        items: data.offline.items}));
+    }
+  } catch (err) {}
   var dialog = document.getElementById('palette');
   var input = document.getElementById('palette-q');
   var list = document.getElementById('palette-results');
@@ -2204,7 +2337,10 @@ def today_page(
         "Today",
         page_nonce,
         "\n".join(parts),
-        {"palette": view["palette"]},
+        {
+            "palette": view["palette"],
+            "offline": {"date": view["date"], "items": view["items"]},
+        },
         _TODAY_JS + (_EVENTS_JS if embed_token is not None else ""),
         embed_token=embed_token,
     )
