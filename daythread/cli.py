@@ -1555,7 +1555,13 @@ def build_parser() -> argparse.ArgumentParser:
     restore = sub.add_parser("restore", help="restore or verify a backup")
     restore.add_argument("path")
     restore.add_argument("--replace", action="store_true")
-    restore.add_argument("--verify", action="store_true")
+    restore_mode = restore.add_mutually_exclusive_group()
+    restore_mode.add_argument("--verify", action="store_true")
+    restore_mode.add_argument(
+        "--drill",
+        action="store_true",
+        help="restore into an isolated temporary home and verify it",
+    )
     restore.add_argument("--trust", action="store_true", help="skip backup signature verification")
     restore.add_argument("--passphrase", default=None)
     restore.add_argument("--passphrase-env", default="DAYTHREAD_BACKUP_PASSPHRASE")
@@ -1869,6 +1875,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _warn_deprecations(args)
+    if args.cmd == "restore" and getattr(args, "drill", False):
+        # #115: a drill restores into a throwaway home and never opens the live
+        # database; keep it before the home/database/network boundary.
+        try:
+            return _restore_drill(args)
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
+        except Exception as exc:  # noqa: BLE001 - the CLI boundary never leaks a traceback
+            if getattr(args, "debug", False):
+                traceback.print_exc(file=sys.stderr)
+            return _fail(
+                coerce_error(exc, debug=bool(getattr(args, "debug", False))), args
+            )
     if args.cmd == "connector" and args.connector_cmd == "validate":
         # #321: validating a manifest reads one file and nothing else. Going
         # through the normal boundary would create the home directory, open (and
@@ -5919,6 +5940,37 @@ def _secret(args: argparse.Namespace, conn, home: Path) -> None:
     elif args.secret_cmd == "rm":
         vault.delete(args.name)
         print("removed secret {}".format(args.name))
+
+
+def _restore_drill(args: argparse.Namespace) -> int:
+    """Run `dt restore <file> --drill` without touching the live database (#115)."""
+    if args.replace:
+        raise ValidationError("--replace cannot be combined with --drill")
+    home = Path(args.home).expanduser().resolve()
+    if not args.trust:
+        # The signed-bundle check reads the home's master key; keep the same
+        # home resolution as the normal restore path, but never open the DB.
+        home.mkdir(parents=True, exist_ok=True)
+    report = backup.drill_backup(
+        Path(args.path).expanduser(),
+        home=home,
+        passphrase=_backup_passphrase(args),
+        verify_signature=not args.trust,
+    )
+    if args.as_json:
+        _print_json(report)
+    else:
+        print(
+            "drill OK: created {} schema v{}, {} tables, {} facts, integrity ok, rpo {}s, rto {}s".format(
+                report["created_at"],
+                report["schema_version"],
+                len(report["tables"]),
+                report["facts"],
+                report["rpo_seconds"],
+                report["rto_seconds"],
+            )
+        )
+    return 0
 
 
 def _backup_passphrase(args: argparse.Namespace):

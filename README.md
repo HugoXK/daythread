@@ -61,7 +61,7 @@ coverage, 75% gate), not feature breadth.
 - **Skills**: declarative plans with explicit capabilities, builtin skills,
   install/uninstall, and validation.
 - **Backup/restore**: checksummed versioned bundles, secret redaction, verify,
-  merge or replace restore.
+  merge or replace restore, and an isolated verified drill (`restore --drill`).
 - **Secrets**: optional AES-256-GCM + scrypt vault with a `0600` master key,
   and `secret:` references for MCP environment variables.
 - **E2EE sync**: passphrase-encrypted bundles, verify/import, plus a
@@ -196,7 +196,7 @@ dt privacy export|forget|purge
 dt compliance evidence [--out FILE]
 dt fact list|search ... [--include-sensitive]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
-dt restore <file> [--verify] [--replace] [--trust] [--passphrase-env ...]
+dt restore <file> [--verify | --drill] [--replace] [--trust] [--passphrase-env ...]
 dt serve [--host 127.0.0.1] [--port 8765] [--print-token] [--rotate-token]
          [--certfile cert.pem --keyfile key.pem]
 ```
@@ -337,6 +337,7 @@ dt connector call feishu.tasks create_task --arg title="Review deck" --arg due=2
 dt backup
 DAYTHREAD_BACKUP_PASSPHRASE=... dt backup
 dt restore ~/.daythread/backups/daythread-*.json --verify
+dt restore ~/.daythread/backups/daythread-*.json --drill   # isolated, verified drill
 dt restore ~/.daythread/backups/daythread-*.json
 dt restore ~/.daythread/backups/daythread-*.json --trust   # new device / new home
 
