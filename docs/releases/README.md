@@ -27,3 +27,10 @@ The slot is filled at most once. The 13:00Z catch-up (and any manual dispatch
 after the slot) refuses with `slot-shipped` when the newest tag was created at
 or after the Friday 12:00Z boundary, so a late run cannot ship a second release
 in the same week.
+
+## Registers
+
+- [MIGRATIONS.md](MIGRATIONS.md) — per-release schema migration ledger and the
+  operator checklist for upgrading a store.
+- [DEPRECATIONS.md](DEPRECATIONS.md) — index of open deprecations (surface,
+  replacement, removal release) and completed removals.
