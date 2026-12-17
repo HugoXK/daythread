@@ -21,6 +21,19 @@ class DashboardCharts(unittest.TestCase):
         self.assertNotIn("href=", line)
         self.assertNotIn("Event start", line)
 
+    def test_all_day_and_non_clock_rows_have_no_marker(self):
+        line = ui_charts.dayline(
+            [
+                {"when": "All day", "title": "Holiday", "all_day": True},
+                {"when": "9:30", "title": "Malformed"},
+                {"when": "09:30", "title": "Standup", "all_day": False},
+            ],
+            datetime(2026, 1, 1, 9, 40),
+        )
+        self.assertNotIn('href="#event-0"', line)
+        self.assertNotIn('href="#event-1"', line)
+        self.assertIn('href="#event-2"', line)
+
     def test_empty_and_mixed_run_windows(self):
         self.assertEqual(ui._outcomes([]), "")
         chart = ui._outcomes([{"state": state} for state in (

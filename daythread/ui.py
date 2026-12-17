@@ -2161,6 +2161,16 @@ def today_page(
         )
         hero_meta = '<p class="hero-meta">{}</p>'.format(esc(next_event["meta"]))
         hero_class = "hero"
+    elif agenda and all(row.get("all_day") for row in agenda):
+        hero_time = ""
+        title = (
+            "All-day event today"
+            if len(agenda) == 1
+            else "All-day events today"
+        )
+        hero_title = '<h2 class="hero-title">{}</h2>'.format(title)
+        hero_meta = '<p class="hero-meta">No timed events left today.</p>'
+        hero_class = "hero hero-clear"
     else:
         hero_time = ""
         hero_title = '<h2 class="hero-title">No upcoming events</h2>'

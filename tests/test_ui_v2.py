@@ -1072,6 +1072,41 @@ class LocalDayTest(unittest.TestCase):
         self.assertEqual(rows["ICS-ALLDAY-TODAY"]["when"], "All day")
         self.assertEqual(rows["TIMED-MIDNIGHT-UTC-TODAY-LOCAL"]["when"], "19:00")
 
+    def test_today_page_renders_both_all_day_shapes(self):
+        self.set_tz("America/New_York")
+        now = datetime.now().astimezone()
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        rows = [
+            (
+                "g",
+                "GOOGLE-ALLDAY-TODAY",
+                today.isoformat(),
+                tomorrow.isoformat(),
+            ),
+            (
+                "i",
+                "ICS-ALLDAY-TODAY",
+                today.isoformat() + "T00:00:00+00:00",
+                tomorrow.isoformat() + "T00:00:00+00:00",
+            ),
+        ]
+        for identifier, title, start, end in rows:
+            self.conn.execute(
+                "INSERT INTO calendar_events(id, title, start, end, created_at)"
+                " VALUES(?,?,?,?,?)",
+                (identifier, title, start, end, now.isoformat()),
+            )
+        self.conn.commit()
+        page = ui.today_page(self.conn, "csrf", "nonce")
+        self.assertIn("GOOGLE-ALLDAY-TODAY", page)
+        self.assertIn("ICS-ALLDAY-TODAY", page)
+        self.assertNotIn('href="#event-0"', page)
+        self.assertNotIn('href="#event-1"', page)
+        self.assertIn("All-day events today", page)
+        self.assertNotIn("No upcoming events", page)
+        self.assertNotIn("Your schedule is clear for the rest of today.", page)
+
 
 if __name__ == "__main__":
     unittest.main()

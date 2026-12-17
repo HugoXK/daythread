@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from html import escape
-from typing import Iterable, Mapping, Sequence, Tuple
+from typing import Any, Iterable, Mapping, Sequence, Tuple
 
 
 def breakdown(
@@ -52,7 +52,7 @@ def breakdown(
     )
 
 
-def dayline(agenda: Sequence[Mapping[str, str]], now: datetime) -> str:
+def dayline(agenda: Sequence[Mapping[str, Any]], now: datetime) -> str:
     """Map local event starts to the agenda, grouping close marks into lanes."""
     minute = now.hour * 60 + now.minute
     ticks = "".join(
@@ -63,10 +63,18 @@ def dayline(agenda: Sequence[Mapping[str, str]], now: datetime) -> str:
     lanes = []
     overflow = 0
     for index, row in enumerate(agenda):
-        when = row["when"]
-        if when == "—":
+        if row.get("all_day"):
             continue
-        hour, mins = map(int, when.split(":"))
+        when = row["when"]
+        if (
+            len(when) != 5
+            or when[2] != ":"
+            or not (when[:2].isdigit() and when[3:].isdigit())
+        ):
+            continue
+        hour, mins = int(when[:2]), int(when[3:])
+        if hour > 23 or mins > 59:
+            continue
         start = hour * 60 + mins
         lane = next((i for i, end in enumerate(lanes) if start >= end), len(lanes))
         if lane >= 4:
