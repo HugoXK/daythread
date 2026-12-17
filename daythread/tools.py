@@ -61,6 +61,7 @@ class ToolContext:
     run_id: str
     idempotency_key: Optional[str] = None
     db_path: Optional[Path] = None
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None
 
 
 @dataclass
@@ -83,6 +84,9 @@ class ToolResult:
     # the user-initiated rollback; a tool that needs a different recovery
     # action (or none) says so here.
     compensate: Optional[Dict[str, Any]] = None
+    # Bounded progress entries for long-running tools (#86); additive and
+    # omitted from serialized results when a tool reports none.
+    progress: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -623,10 +627,28 @@ def mcp_call(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
             raise ValueError("arguments must be a JSON object")
     if not isinstance(arguments, dict):
         raise ValueError("arguments must be a JSON object")
-    result = mcp.call(ctx.conn, server, tool, arguments, cwd=ctx.home)
+    entries: List[Dict[str, Any]] = []
+    dropped = 0
+
+    def _buffer(entry: Dict[str, Any]) -> None:
+        nonlocal dropped
+        if len(entries) >= 100:
+            entries.pop(0)
+            dropped += 1
+        entries.append(entry)
+        if ctx.on_progress is not None:
+            ctx.on_progress(entry)
+
+    result = mcp.call(
+        ctx.conn, server, tool, arguments, cwd=ctx.home, progress=_buffer
+    )
+    progress = (
+        {"entries": list(entries), "dropped": dropped} if entries else None
+    )
     return ToolResult(
         summary="called MCP {}.{}".format(server, tool),
         data={"server": server, "tool": tool, "result": result},
+        progress=progress,
     )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 from pathlib import Path
 
 if os.environ.get("COVERAGE_PROCESS_START"):
@@ -19,7 +20,23 @@ from .db import connect, init_db
 from .tools import ToolContext, get_tool
 
 
+class _ToolTerminated(Exception):
+    """Raised from the SIGTERM handler so cleanup can cancel an MCP call."""
+
+
+def _emit_progress(entry):
+    print(json.dumps({"daythread_progress": entry}, ensure_ascii=False), flush=True)
+
+
 def main(argv=None) -> int:
+    if os.name == "posix" and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(signum, frame):
+            raise _ToolTerminated("tool terminated")
+
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except (OSError, ValueError):
+            pass
     parser = argparse.ArgumentParser(prog="daythread-tool")
     parser.add_argument("--db", required=True)
     parser.add_argument("--home", required=True)
@@ -39,19 +56,20 @@ def main(argv=None) -> int:
             run_id=args.run_id,
             idempotency_key=args.idempotency_key,
             db_path=Path(args.db),
+            on_progress=_emit_progress,
         )
         spec = get_tool(args.tool)
         result = spec.handler(context, json.loads(args.args))
-        payload = {
-            "ok": True,
-            "result": {
-                "summary": result.summary,
-                "undo": result.undo,
-                "irreversible": result.irreversible,
-                "no_op": result.no_op,
-                "data": result.data,
-            },
+        result_payload = {
+            "summary": result.summary,
+            "undo": result.undo,
+            "irreversible": result.irreversible,
+            "no_op": result.no_op,
+            "data": result.data,
         }
+        if result.progress is not None:
+            result_payload["progress"] = result.progress
+        payload = {"ok": True, "result": result_payload}
         print(json.dumps(payload, ensure_ascii=False), flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001 - serialized to the parent

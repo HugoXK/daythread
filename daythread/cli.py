@@ -907,6 +907,11 @@ def build_parser() -> argparse.ArgumentParser:
         help='also grant standing consent, e.g. \'{"action":"message.send",'
         '"resource":"maya@example.com","expires_in":"7d"}\'',
     )
+    approve_p.add_argument(
+        "--progress",
+        action="store_true",
+        help="print MCP progress notifications to stderr while the step runs",
+    )
     for name, help_text in (
         ("approve", "approve a pending run"),
         ("reject", "reject a pending run"),
@@ -1378,6 +1383,11 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_call.add_argument("tool")
     mcp_call.add_argument("--intent", default=None)
     mcp_call.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE")
+    mcp_call.add_argument(
+        "--progress",
+        action="store_true",
+        help="print MCP progress notifications to stderr while the step runs",
+    )
     mcp_pin = mcp_sub.add_parser("pin", help="pin an MCP server and bind its hashes")
     mcp_pin.add_argument("id")
     mcp_pin.add_argument("--version", default=None, help="operator-supplied server version")
@@ -2097,6 +2107,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 expires_in=getattr(args, "expires_in", None),
                 session_id=getattr(args, "session", None),
                 note=getattr(args, "note", None),
+                on_progress=_progress_printer if getattr(args, "progress", False) else None,
             ),
             args.as_json,
             steps=True,
@@ -4782,6 +4793,7 @@ def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
             "mcp.call",
             {"server": args.id, "tool": args.tool, "arguments": arguments},
             intent=args.intent or "mcp {} {}".format(args.id, args.tool),
+            on_progress=_progress_printer if getattr(args, "progress", False) else None,
         )
         _print_run(run, args.as_json)
 
@@ -6728,6 +6740,20 @@ def _step_extras(step: Dict[str, Any], irreversible: Optional[set] = None) -> st
     if step.get("irreversible") or step.get("id") in (irreversible or ()):
         extras.append("irreversible")
     return ("  " + "  ".join(extras)) if extras else ""
+
+
+def _progress_printer(entry: Dict[str, Any]) -> None:
+    """Render one MCP progress notification on stderr; stdout stays JSON-only."""
+    value = entry.get("progress")
+    total = entry.get("total")
+    if total is not None:
+        text = "progress: {}/{}".format(value, total)
+    else:
+        text = "progress: {}".format(value)
+    message = entry.get("message")
+    if message:
+        text += " {}".format(message)
+    print(text, file=sys.stderr, flush=True)
 
 
 def _print_run(

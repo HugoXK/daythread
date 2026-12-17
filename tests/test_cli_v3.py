@@ -872,6 +872,51 @@ class GuardrailCliTest(unittest.TestCase):
         self.assertIn("error:", err)
         self.assertFalse(self.home.exists())
 
+    def test_mcp_call_progress_flag_prints_stderr_only(self):
+        command = "{} {}".format(sys.executable, shlex.quote(str(FIXTURE)))
+        code, out, err = self.run_cli("mcp", "add", "echo", "--command", command)
+        self.assertEqual(code, 0, err)
+        code, out, err = self.run_cli(
+            "--json", "mcp", "call", "echo", "progress",
+            "--arg", "count=3", "--arg", "message=cli",
+        )
+        self.assertEqual(code, 0, err)
+        first = json.loads(out)
+        self.assertEqual(first["state"], "pending_approval")
+        code, out, err = self.run_cli(
+            "--json", "approve", first["id"], "--scope", "standing"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "completed")
+
+        code, out, err = self.run_cli(
+            "--json", "mcp", "call", "echo", "progress",
+            "--arg", "count=3", "--arg", "message=cli", "--progress",
+        )
+        self.assertEqual(code, 0, err)
+        run = json.loads(out)
+        self.assertEqual(run["state"], "completed")
+        self.assertNotIn("progress:", out)
+        self.assertEqual(
+            [line for line in err.splitlines() if line.startswith("progress:")],
+            [
+                "progress: 1/3 cli 1",
+                "progress: 2/3 cli 2",
+                "progress: 3/3 cli 3",
+            ],
+        )
+
+        code, out, err = self.run_cli(
+            "--json", "mcp", "call", "echo", "progress",
+            "--arg", "count=3", "--arg", "message=cli",
+        )
+        self.assertEqual(code, 0, err)
+        plain = json.loads(out)
+        self.assertEqual(plain["state"], "completed")
+        self.assertEqual(set(plain), set(run))
+        self.assertNotIn("progress:", out)
+        self.assertNotIn("progress:", err)
+
     def test_mcp_pin_verify_diff_allow_and_trust(self):
         command = "{} {}".format(sys.executable, shlex.quote(str(REGISTRY_FIXTURE)))
         code, out, err = run_cli(
