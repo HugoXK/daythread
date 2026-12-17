@@ -215,6 +215,14 @@ The prompt-injection and exfiltration corpus is separate from the performance
 scenarios and runs through its own `redteam` workflow. See
 [`docs/REDTEAM.md`](REDTEAM.md) for its schema and fast/full split.
 
+## Chaos recovery harness
+
+The chaos/fault-injection harness and its recovery report run in CI through
+`.github/workflows/chaos.yml` (advisory check; PR subset on pull requests,
+nightly suite on schedule and manual dispatch) and can be run locally. See
+[`bench/chaos/README.md`](../bench/chaos/README.md) for the scenarios, the
+report contract, the CI trigger/mode mapping and the artifact details.
+
 ## Adding a scenario
 
 1. Add `bench/scenarios/<suite>/<name>.json` with `format: daythread.bench.scenario.v1`,

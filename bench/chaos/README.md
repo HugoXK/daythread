@@ -89,3 +89,27 @@ outbox, the process dies before the step result is recorded. On the kept home,
 message (the in-run guard for the same condition is `UncertainOutcomeError`), so
 no shipped scenario can produce a second send; `no_duplicate_effect` is pinned
 by the meta-test instead of a scenario.
+
+## In CI
+
+`.github/workflows/chaos.yml` runs the same harness in CI; the check is
+advisory (not a required context).
+
+| trigger | mode | suite |
+| --- | --- | --- |
+| `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review`) | `pr-subset` | the 8 scenarios in `report.PR_SUBSET` |
+| `schedule` (daily UTC) | `nightly` | all 18 checked-in scenarios |
+| `workflow_dispatch` | `nightly` | all 18 checked-in scenarios |
+
+The job sets `DAYTHREAD_CHAOS=1`, writes the report to
+`$RUNNER_TEMP/recovery-report-${MODE}.json`, verifies it with
+`--verify-report`, and uploads it as the `chaos-recovery-report` artifact
+(`if: always()`, `if-no-files-found: error`, retention 14 days). The report is
+never committed to the worktree. Exit codes are unchanged: a non-zero suite
+exit fails the job, and a missing or invalid report fails the verify step. A
+pull-request `edited` event does not rerun the suite. Reproduce locally:
+
+```sh
+DAYTHREAD_CHAOS=1 python3 -m tests.chaos.harness --suite pr-subset --report /tmp/recovery-report-pr-subset.json
+python3 -m tests.chaos.harness --verify-report /tmp/recovery-report-pr-subset.json
+```
