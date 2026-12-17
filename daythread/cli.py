@@ -1026,13 +1026,40 @@ def build_parser() -> argparse.ArgumentParser:
     signal_add.add_argument("--dedupe-key", default=None)
     signal_list = signal_sub.add_parser("list", help="list signals")
     signal_list.add_argument("--unprocessed", action="store_true")
+    signal_list.add_argument(
+        "--status", choices=("pending", "processing", "processed", "dlq"), default=None
+    )
     signal_list.add_argument("--limit", type=int, default=50)
+    signal_list.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    signal_show = signal_sub.add_parser("show", help="show one signal with its payload redacted")
+    signal_show.add_argument("id")
+    signal_show.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    signal_retry = signal_sub.add_parser("retry", help="re-process one dead-lettered signal")
+    signal_retry.add_argument("id")
+    signal_retry.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
 
     proactive = sub.add_parser("proactive", help="score candidates and enforce the interrupt budget")
     proactive.add_argument("--deliver", action="store_true")
     proactive.add_argument(
-        "action", nargs="?", choices=("report",), default=None,
-        help="report: weekly transparency digest",
+        "action", nargs="?", choices=("report", "weights", "explain"), default=None,
+        help="report: weekly digest; weights: show/rollback weights; explain: candidate scoring",
+    )
+    proactive.add_argument(
+        "target", nargs="?", default=None,
+        help="candidate id for `explain`",
+    )
+    proactive.add_argument(
+        "--rollback", type=int, default=None, metavar="VERSION",
+        help="with `weights`: make VERSION the active weights version",
+    )
+    proactive.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
     proactive.add_argument(
         "--week", default="current", help="current, last, or an ISO week such as 2026-W49"
@@ -3857,7 +3884,12 @@ def _signal(args: argparse.Namespace, conn) -> None:
             "signal {} ({}:{})".format(signal["id"][:8], signal["source"], signal["kind"])
         )
     elif args.signal_cmd == "list":
-        signals = proactivity.list_signals(conn, unprocessed=args.unprocessed, limit=args.limit)
+        signals = proactivity.list_signals(
+            conn,
+            unprocessed=args.unprocessed,
+            limit=args.limit,
+            status=getattr(args, "status", None),
+        )
         if args.as_json:
             _print_json(signals)
         else:
@@ -3869,9 +3901,68 @@ def _signal(args: argparse.Namespace, conn) -> None:
                         signal["ts"], signal["source"], signal["kind"], signal["payload"]
                     )
                 )
+    elif args.signal_cmd == "show":
+        envelope = proactivity.get_signal(conn, args.id)
+        redacted = json.loads(dlp.redact(canonical(envelope)))
+        if args.as_json:
+            _print_json(redacted)
+        else:
+            print(json.dumps(redacted, indent=2, sort_keys=True, ensure_ascii=False))
+    elif args.signal_cmd == "retry":
+        envelope = proactivity.retry_signal(conn, args.id)
+        if args.as_json:
+            _print_json(envelope)
+        else:
+            print(
+                "retried signal {} status={}".format(
+                    envelope["id"][:8], envelope["status"]
+                )
+            )
 
 
 def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.action == "weights":
+        if args.rollback is not None:
+            result = proactivity.rollback_weights(conn, args.rollback)
+            if args.as_json:
+                _print_json(result)
+            else:
+                print(
+                    "weights version {} active (rolled back)".format(result["version"])
+                )
+            return
+        result = proactivity.active_weights(conn)
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(
+                "weights version {}  created_at={}  {}".format(
+                    result["version"],
+                    result["created_at"],
+                    json.dumps(result["weights"], sort_keys=True),
+                )
+            )
+        return
+    if args.action == "explain":
+        if not args.target:
+            raise ValidationError("explain requires a candidate id")
+        result = proactivity.explain(conn, args.target)
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(
+                "candidate {}  score={:.3f}  weights_version={}  formula={}".format(
+                    result["candidate_id"],
+                    result["score"],
+                    result["weights_version"],
+                    result["formula"],
+                )
+            )
+            for key in sorted(result["contributions"]):
+                print("  {:<14} {:.6f}".format(key, result["contributions"][key]))
+            if result.get("reset_reason"):
+                print("  reset_reason={}".format(result["reset_reason"]))
+        return
     if args.action == "report":
         report = proactivity.weekly_report(
             conn,
@@ -3892,7 +3983,10 @@ def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
     budget = result["budget"]
     print(
         "budget: {}/{}  can_interrupt={}  deferred={}".format(
-            budget["sent"], budget["max_sent"], result["can_interrupt"], result.get("deferred", False)
+            budget["sent"],
+            budget["max_sent"],
+            result["can_interrupt"],
+            result.get("deferred", False),
         )
     )
     if not result["candidates"]:

@@ -130,6 +130,23 @@ class WebhookTest(unittest.TestCase):
         finally:
             self.server.stop()
 
+    def test_ingest_queue_full_maps_to_429(self):
+        set_setting(self.conn, "proactivity.signal_queue_max", "0")
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            body = json.dumps({"id": "evt-q", "title": "Deploy finished"}).encode("utf-8")
+            signed = webhook.sign("shared-secret", body)
+            headers = {
+                "Content-Type": "application/json",
+                webhook.TIMESTAMP_HEADER: signed["timestamp"],
+                webhook.SIGNATURE_HEADER: signed["signature"],
+            }
+            status, _ = self._post("/v1/webhooks/demo", body, headers)
+            self.assertEqual(status, 429)
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 0)
+        finally:
+            self.server.stop()
+
     def test_server_webhook(self):
         self.server = ApiServer(self.home, self.db_path, port=0).start()
         try:

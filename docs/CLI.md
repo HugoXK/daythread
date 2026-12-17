@@ -1948,9 +1948,11 @@ reports undo as unavailable.
 ## Proactivity, scheduler, webhooks
 
 ```bash
-dt signal add|list
-dt proactive [--deliver] | candidate list | feedback <id> accept|ignore|mute
+dt signal add <--source S --kind K> [--payload JSON] [--dedupe-key KEY] | list [--status pending|processing|processed|dlq] [--unprocessed] [--limit N] [--json] | show <id> [--json] | retry <id> [--json]
+dt proactive [--deliver] [--json]
+dt proactive weights [--rollback VERSION] [--json] | explain <candidate-id> [--json]
 dt proactive report [--week current|last|YYYY-Www] [--timezone IANA] [--format text|json|markdown] [--no-deliver]
+dt candidate list [--status S] [--limit N] | feedback <id> accept|ignore|mute
 dt commitment create|add <description> [--counterparty C] [--due ISO]
                  [--direction outbound|inbound] [--sensitivity normal|sensitive|secret|health]
 dt commitment list [--status S] | confirm <id> [--due ISO] | snooze <id> --until ISO
@@ -1999,6 +2001,60 @@ adapter output is kept after the exit code for diagnosis. `send` exits 1 on a
 failed delivery, `flush` if any row
 failed. `GET /v1/today` exposes the same sections and citations while keeping
 the legacy top-level fields.
+
+`dt signal add` stores a structured signal envelope (`id`, `source`, `kind`,
+`ts`, `subject`, `object`, `urgency`, `taint`, `dedupe_key`, `payload`, `links`,
+`status`, `error`, `attempts`). A non-object or non-JSON payload, empty
+`source`/`kind`, a `dedupe_key` over 128 characters, an urgency outside `[0,1]`
+or non-numeric, or a canonical payload over
+`proactivity.signal_max_payload_bytes` (default 65536) raises `ValidationError`
+and writes nothing. Dedupe is the 24-hour per `(source, kind, taint,
+dedupe_key)` rule; the stored key is verbatim (never derived from payload) and a
+duplicate increments `signals.duplicates`. Subject/object link through
+`entities.resolve_alias` only (lookup, never create or merge); a resolved link
+records entity id/type/confidence, an unresolved one keeps the raw value with
+`unresolved: true`, and an entity error dead-letters the row with
+`entity-link-failed`. An untrusted signal yields a candidate with
+`taint: "untrusted"`, which the runtime gate refuses to auto-run. The queue
+cap `proactivity.signal_queue_max` (default 1000) counts `pending` rows; ingest
+at the cap raises `PolicyDeniedError("signal queue is full; retry after
+drain")` and webhook ingress maps it to HTTP 429. Processing claims rows,
+increments `attempts`, records `signals.dlq` on failure with a fixed code
+(`payload-too-large`, `bad-ts`, `entity-link-failed`, `bad-payload`), moves
+rows reaching `proactivity.signal_max_attempts` (default 3) to DLQ, and
+reclaims a `processing` row whose `claimed_at` is older than
+`proactivity.signal_lease_seconds` (default 300) without duplicating a
+candidate. `dt signal list --status <state>` filters by state while legacy
+`--unprocessed` still works. `dt signal show <id>` prints the envelope with
+payload fields redacted by DLP and opens no socket; `dt signal retry <id>`
+re-processes one `dlq` row through the same path, audits `signal.replayed`,
+counts `signals.replayed`, and exits non-zero (no audit) for unknown or
+non-DLQ rows.
+
+Scoring uses persisted contextual-bandit arms keyed by `(kind, UTC-hour
+bucket, channel)`, where the buckets are `morning` (06:00-11:59), `afternoon`
+(12:00-17:59) and `evening` (18:00-05:59). Arms seed `alpha = beta = 1` and are
+only exploited once `pulls >= proactivity.bandit.cold_start` (default 50, >= 0;
+0 always learns; negative values are rejected when read). Below cold start, or
+for a safety kind listed in `proactivity.bandit.safety_kinds` (default
+`approval`), the score is exactly the fixed 0.35/0.30/0.20/0.15 formula and no
+arm is updated or pulled; safety kinds also ignore feedback rewards. `feedback`
+rewards are accept=1, ignore=0, mute=-1, decay `proactivity.bandit.decay`
+(default 0.98) is applied to alpha/beta, and both are clamped to `[1e-6, 1e6]`
+after every update; the stored candidate score stays in `[0,1]`. A corrupt arm
+(non-numeric, non-finite, non-positive prior, negative pulls) is reset to the
+uniform prior with audit `proactivity.arm_reset` and never raises. Weight
+versions live in `proactivity_weights` (version 1 seeded with the fixed
+weights); `dt proactive weights [--json]` prints the active version, weights
+and `created_at`, `dt proactive weights --rollback VERSION` restores that
+version's JSON byte-for-byte, audits `proactivity.weights_rolled_back`, and
+exits non-zero for an unknown version (`NotFoundError`) or a duplicate/negative
+version (`ValidationError`); weight changes audit
+`proactivity.weights_updated`. `dt proactive explain <candidate-id> [--json]`
+lists feature contributions summing to the stored score within 1e-3, the
+active weights version, the formula used (`cold-start` or `bandit`), the arm,
+sampled value and any `reset_reason`; an id that is not 32 hex characters is
+`NotFoundError` before SQLite is touched, and an unknown id exits non-zero.
 
 `dt proactive report` builds the weekly transparency digest from the
 `candidates`, `feedback` and `budgets` tables (not from render-time fixtures).
