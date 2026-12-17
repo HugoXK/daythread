@@ -2120,7 +2120,7 @@ dt relay devices add DEVICE_ID [--token TOKEN] [--expires-days N]
 dt relay status [--dir DIR] [--json]
 dt relay gc --retention-days N [--dir DIR] [--json]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
-dt restore <file> [--verify] [--replace] [--trust]
+dt restore <file> [--verify | --drill] [--replace] [--trust]
 ```
 
 `push` and `pull` exchange `daythread.sync.v2` bundles: a plaintext header
@@ -2234,6 +2234,22 @@ chunks. The relay never sees manifests, paths or plaintext.
 Full contract — table split, tombstones, checks, conflict rules, blob
 encryption/transfer, the deferred compaction, and the undo recipe — is in
 [SYNC.md](SYNC.md).
+
+`dt restore <file> --drill` proves a backup can be restored without touching the
+live home or database: the bundle goes through the existing `load_backup()`
+checks (checksum, optional signature, newer-schema refusal) into a throwaway
+`daythread-drill-*` directory, where a fresh database runs `init_db()` and
+`restore_payload()`. The drill checks `PRAGMA integrity_check` (`ok`),
+`PRAGMA foreign_key_check` (no rows), every restored table count against the
+payload's `counts`, and smoke-queries `facts` and `tasks`. It reports `ok`,
+`path`, `created_at`, `schema_version`, `tables`, `facts`, `integrity`,
+`foreign_key_violations`, `rpo_seconds` and `rto_seconds` (with `--json`), or
+the line `drill OK: created <created_at> schema v<version>, <n> tables, <f>
+facts, integrity ok, rpo <rpo>s, rto <rto>s`. `--drill` is mutually exclusive
+with `--verify` and refuses `--replace` (both exit 2); `--trust` skips the
+signature check. Tampered or malformed bundles keep the existing `load_backup()`
+errors, and restore/integrity/count failures raise `drill failed: ...`; the
+temporary directory is removed on success and on every failure.
 
 ## MCP and HTTP
 

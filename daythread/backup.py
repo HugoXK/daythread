@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import shutil
 import sqlite3
+import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -283,6 +286,116 @@ def verify_backup(
         "counts": data.get("counts", {}),
         "encrypted": passphrase is not None,
     }
+
+
+def drill_backup(
+    path: Path,
+    home: Optional[Path] = None,
+    passphrase: Optional[str] = None,
+    verify_signature: bool = True,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Restore a backup into an isolated temporary home and verify it (#115).
+
+    The live home and database are never written: ``home`` is only used for the
+    existing signature check. Any failure closes the temporary connection and
+    removes the temporary directory before it is raised.
+    """
+    started = time.monotonic()
+    path = Path(path)
+    data = load_backup(
+        path, home=home, passphrase=passphrase, verify_signature=verify_signature
+    )
+    try:
+        created_at = _utc_timestamp(data.get("created_at"))
+    except ValueError as exc:
+        raise BackupError("drill failed: malformed created_at: {}".format(exc))
+    if now is None:
+        current = datetime.now(timezone.utc)
+    else:
+        current = now
+        if current.tzinfo is None or current.utcoffset() != timedelta(0):
+            raise BackupError("drill failed: now must be timezone-aware UTC")
+    counts = data.get("counts")
+    if not isinstance(counts, dict):
+        raise BackupError("drill failed: payload counts are missing")
+    expected: Dict[str, int] = {}
+    for table in TABLES:
+        value = counts.get(table, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise BackupError("drill failed: malformed count for table {}".format(table))
+        expected[table] = value
+    workspace = Path(tempfile.mkdtemp(prefix="daythread-drill-"))
+    conn = None
+    try:
+        try:
+            from .db import connect, init_db
+
+            conn = connect(workspace / "daythread.db")
+            init_db(conn)
+            # ``replace=True`` so rows the fresh init_db seeded (the device id
+            # setting and the migration audit trail) are overwritten instead of
+            # silently ignored: the drill must prove every payload row lands.
+            restored = restore_payload(conn, data, replace=True)
+            integrity = [
+                row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()
+            ]
+            if integrity != ["ok"]:
+                raise BackupError(
+                    "drill failed: integrity check: {}".format(
+                        "; ".join(str(item) for item in integrity)
+                    )
+                )
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                tables = sorted({str(row[0]) for row in violations})
+                raise BackupError(
+                    "drill failed: foreign_key_check: {} violation(s) in {}".format(
+                        len(violations), ", ".join(tables)
+                    )
+                )
+            smoke: Dict[str, int] = {}
+            for table in ("facts", "tasks"):
+                smoke[table] = conn.execute(
+                    "SELECT COUNT(*) FROM {}".format(table)
+                ).fetchone()[0]
+        except BackupError as exc:
+            if str(exc).startswith("drill failed: "):
+                raise
+            raise BackupError("drill failed: restore: {}".format(exc)) from exc
+        except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            raise BackupError("drill failed: restore: {}".format(exc)) from exc
+        for table in TABLES:
+            got = restored.get(table, 0)
+            if got != expected[table]:
+                raise BackupError(
+                    "drill failed: count mismatch for table {}: restored {}, expected {}".format(
+                        table, got, expected[table]
+                    )
+                )
+            if table in smoke and smoke[table] != expected[table]:
+                raise BackupError(
+                    "drill failed: smoke query {}: found {}, expected {}".format(
+                        table, smoke[table], expected[table]
+                    )
+                )
+        rpo = max(0.0, (current - created_at).total_seconds())
+        return {
+            "ok": True,
+            "path": str(path),
+            "created_at": data.get("created_at"),
+            "schema_version": data.get("schema_version"),
+            "tables": {table: restored.get(table, 0) for table in TABLES},
+            "facts": smoke["facts"],
+            "integrity": "ok",
+            "foreign_key_violations": 0,
+            "rpo_seconds": round(rpo, 3),
+            "rto_seconds": round(time.monotonic() - started, 3),
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+        shutil.rmtree(workspace, ignore_errors=True)
 
 
 def _table_shape(conn: sqlite3.Connection, table: str) -> tuple:

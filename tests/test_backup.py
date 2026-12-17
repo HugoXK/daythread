@@ -1,11 +1,16 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
-from daythread import backup, connectors, crypto, entities, mcp, memory, policy, skills
+from daythread import backup, connectors, crypto, entities, mcp, memory, migrations, policy, skills
+from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
-from daythread.errors import BackupError
+from daythread.errors import BackupError, DaythreadError
 
 
 class BackupTest(unittest.TestCase):
@@ -415,6 +420,197 @@ class RestoreTombstoneTest(unittest.TestCase):
             ],
             [("facts", "f1", "malformed")],
         )
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class DrillTest(unittest.TestCase):
+    """#115: the verified restore drill restores into an isolated temp home."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        self.conn.execute(
+            "INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES('t1', 'Ship it', 'open', '2026-01-01', '2026-01-01')"
+        )
+        self.conn.commit()
+        self.path = backup.create_backup(self.conn, self.home)
+        self.data = backup.load_backup(self.path, home=self.home)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _rewrite(self, name, mutate):
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        mutate(bundle["data"])
+        bundle["checksum"] = backup._checksum(bundle["data"])
+        target = self.root / name
+        target.write_text(json.dumps(bundle), encoding="utf-8")
+        return target
+
+    def test_drill_reports_integrity_and_rpo_rto(self):
+        created = backup._utc_timestamp(self.data["created_at"])
+        report = backup.drill_backup(
+            self.path, home=self.home, now=created + timedelta(seconds=12.5)
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["path"], str(self.path))
+        self.assertEqual(report["created_at"], self.data["created_at"])
+        self.assertEqual(report["schema_version"], migrations.LATEST_VERSION)
+        self.assertEqual(report["integrity"], "ok")
+        self.assertEqual(report["foreign_key_violations"], 0)
+        self.assertEqual(report["facts"], 1)
+        self.assertEqual(set(report["tables"]), set(backup.TABLES))
+        self.assertEqual(report["tables"]["facts"], 1)
+        self.assertEqual(report["tables"]["tasks"], 1)
+        self.assertAlmostEqual(report["rpo_seconds"], 12.5, places=3)
+        self.assertGreaterEqual(report["rto_seconds"], 0.0)
+
+    def test_drill_does_not_touch_live_database_and_cleans_temp(self):
+        controlled = self.root / "tmp"
+        controlled.mkdir()
+        memory.add_fact(self.conn, "person", "maya", "role", "added-after-backup")
+        before = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        with mock.patch.object(tempfile, "tempdir", str(controlled)):
+            report = backup.drill_backup(self.path, home=self.home)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["facts"], 1, "drill reads the backup, not the live DB")
+        after = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        self.assertEqual(after, before)
+        self.assertEqual(len(memory.list_facts(self.conn)), 2)
+        self.assertEqual(list(controlled.glob("daythread-drill-*")), [])
+
+    def test_drill_rejects_tampered_checksum(self):
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        bundle["data"]["counts"]["facts"] = 999
+        tampered = self.root / "tampered-checksum.json"
+        tampered.write_text(json.dumps(bundle), encoding="utf-8")
+        with self.assertRaisesRegex(BackupError, "backup checksum mismatch"):
+            backup.drill_backup(tampered, home=self.home)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_drill_rejects_tampered_signature_and_wrong_home(self):
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIn("signature", bundle)
+        bundle["signature"] = "0" * len(bundle["signature"])
+        tampered = self.root / "tampered-signature.json"
+        tampered.write_text(json.dumps(bundle), encoding="utf-8")
+        with self.assertRaisesRegex(BackupError, "backup signature mismatch"):
+            backup.drill_backup(tampered, home=self.home)
+
+        other_home = self.root / "other-home"
+        other_home.mkdir()
+        crypto.load_or_create_master_key(other_home)
+        with self.assertRaisesRegex(BackupError, "backup signature mismatch"):
+            backup.drill_backup(self.path, home=other_home)
+        report = backup.drill_backup(self.path, home=other_home, verify_signature=False)
+        self.assertTrue(report["ok"])
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_drill_encrypted_backup(self):
+        enc = backup.create_backup(
+            self.conn, self.home, out_dir=self.root / "enc", passphrase="drill-pass"
+        )
+        with self.assertRaisesRegex(BackupError, "encrypted backup requires a passphrase"):
+            backup.drill_backup(enc, home=self.home)
+        with self.assertRaises(DaythreadError):
+            backup.drill_backup(enc, home=self.home, passphrase="wrong")
+        report = backup.drill_backup(enc, home=self.home, passphrase="drill-pass")
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["facts"], 1)
+
+    def test_drill_failure_is_isolated(self):
+        controlled = self.root / "tmp"
+        controlled.mkdir()
+        before = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        bad_table = self._rewrite(
+            "malformed.json", lambda data: data["tables"].__setitem__("tasks", "not-a-list")
+        )
+        bad_count = self._rewrite(
+            "count-mismatch.json", lambda data: data["counts"].__setitem__("facts", 99)
+        )
+        with mock.patch.object(tempfile, "tempdir", str(controlled)):
+            with self.assertRaisesRegex(
+                BackupError, "drill failed: restore: table tasks is malformed"
+            ):
+                backup.drill_backup(bad_table, home=self.home, verify_signature=False)
+            with self.assertRaisesRegex(
+                BackupError, "drill failed: count mismatch for table facts"
+            ):
+                backup.drill_backup(bad_count, home=self.home, verify_signature=False)
+        after = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        self.assertEqual(after, before)
+        self.assertEqual(list(controlled.glob("daythread-drill-*")), [])
+
+    def test_drill_cli_contract(self):
+        code, out, err = run_cli(
+            ["--json", "--home", str(self.home), "restore", str(self.path), "--drill"]
+        )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["integrity"], "ok")
+        self.assertEqual(report["foreign_key_violations"], 0)
+        self.assertEqual(report["schema_version"], migrations.LATEST_VERSION)
+        self.assertEqual(report["facts"], 1)
+        self.assertGreaterEqual(report["rpo_seconds"], 0.0)
+        self.assertGreaterEqual(report["rto_seconds"], 0.0)
+        self.assertEqual(set(report["tables"]), set(backup.TABLES))
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "restore", str(self.path), "--drill"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("drill OK: created "), out)
+
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        bundle["data"]["counts"]["facts"] = 999
+        bad_checksum = self.root / "cli-checksum.json"
+        bad_checksum.write_text(json.dumps(bundle), encoding="utf-8")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "restore", str(bad_checksum), "--drill"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("backup checksum mismatch", err)
+        self.assertNotIn("Traceback", err)
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "restore", str(self.path), "--drill", "--replace"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--replace cannot be combined with --drill", err)
+
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--home",
+                        str(self.home),
+                        "restore",
+                        str(self.path),
+                        "--drill",
+                        "--verify",
+                    ]
+                )
+        self.assertEqual(raised.exception.code, 2)
+
+        fresh_home = self.root / "fresh-home"
+        code, out, err = run_cli(
+            ["--home", str(fresh_home), "restore", str(self.path), "--drill", "--trust"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertFalse(fresh_home.exists(), "a drill never creates the live home")
 
 
 if __name__ == "__main__":
