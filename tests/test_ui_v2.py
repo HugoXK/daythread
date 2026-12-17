@@ -1259,5 +1259,69 @@ class LocalDayTest(unittest.TestCase):
         self.assertNotIn("Your schedule is clear for the rest of today.", page)
 
 
+class ConnectorMarks(UiV2Test):
+    TRIPLES = (
+        ("local.weather", "weather", "Weather"),
+        ("local.files", "files", "Files"),
+        ("local.ics", "ics", "Calendar file"),
+        ("local.maildir", "maildir", "Maildir"),
+        ("local.git", "git", "Git"),
+        ("local.rss", "rss", "RSS / Atom"),
+    )
+
+    def test_six_local_marks_are_wired_distinct_and_labelled(self):
+        marks = {}
+        for connector_id, provider, label in self.TRIPLES:
+            self.assertEqual(ui._CONNECTOR_PROVIDER.get(connector_id), provider)
+            self.assertEqual(ui._PROVIDER_LABEL.get(provider), label)
+            self.assertIn("provider-{}".format(provider), ui._connector_mark(connector_id))
+            mark = ui._CONNECTOR_MARKS.get(provider)
+            self.assertIsInstance(mark, str)
+            self.assertIn('aria-hidden="true"', mark)
+            self.assertIn('focusable="false"', mark)
+            self.assertNotIn("<img", mark)
+            self.assertNotIn(" style=", mark)
+            marks[provider] = mark
+        self.assertEqual(len(set(marks.values())), 6)
+        for mark in marks.values():
+            self.assertNotEqual(mark, ui._CONNECTOR_MARKS["local"])
+        status, _, body = self.get("/ui/connections")
+        self.assertEqual(status, 200)
+        for connector_id, provider, label in self.TRIPLES:
+            card = re.search(
+                r'data-connector="{id}".*?'
+                r'class="provider-mark provider-{provider}".*?'
+                r'<p class="connector-sub">\s*{label} · local\s*</p>'.format(
+                    id=re.escape(connector_id),
+                    provider=re.escape(provider),
+                    label=re.escape(label),
+                ),
+                body,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(card, "missing card/mark/label for {}".format(connector_id))
+
+    def test_unmapped_connector_keeps_local_fallback(self):
+        self.assertEqual(ui._CONNECTOR_PROVIDER.get("local.unknown", "local"), "local")
+        mark = ui._connector_mark("local.unknown")
+        self.assertIn("provider-local", mark)
+        self.assertIn(ui._CONNECTOR_MARKS["local"], mark)
+        card = ui._connector_card(
+            {
+                "id": "local.unknown",
+                "name": "Unknown",
+                "auth": "local",
+                "status": "available",
+            },
+            "csrf",
+            self.conn,
+            0,
+            [],
+        )
+        self.assertIn('data-connector="local.unknown"', card)
+        self.assertIn('class="provider-mark provider-local"', card)
+        self.assertIn("Local · local", card)
+
+
 if __name__ == "__main__":
     unittest.main()

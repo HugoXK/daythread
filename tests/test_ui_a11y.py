@@ -13,7 +13,7 @@ import urllib.request
 from http.cookies import SimpleCookie
 from pathlib import Path
 
-from daythread import controls, runtime
+from daythread import controls, runtime, ui
 from daythread.db import connect, init_db
 from daythread.server import ApiServer
 
@@ -196,13 +196,28 @@ class A11yTest(unittest.TestCase):
     def test_connector_marks_use_local_geometry(self):
         status, _, body = self.get("/ui/connections")
         self.assertEqual(status, 200)
-        for provider in ("google", "gmail", "microsoft", "feishu", "lark", "github", "mock", "local"):
+        for provider in (
+            "google", "gmail", "microsoft", "feishu", "lark", "github", "mock",
+            "weather", "files", "ics", "maildir", "git", "rss",
+        ):
             self.assertIn(
                 'class="provider-mark provider-{}"'.format(provider), body,
                 "missing {} mark".format(provider),
             )
+        # Every registered connector now maps to its own provider, so the
+        # generic local fallback is exercised through the helper rather than
+        # by a card on this page.
+        self.assertIn("provider-local", ui._connector_mark("local.unknown"))
+        marks = re.findall(r'<span class="provider-mark[^"]*"[^>]*>.*?</span>', body, re.S)
+        self.assertTrue(marks)
+        for mark in marks:
+            self.assertIn(
+                '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">',
+                mark,
+            )
         self.assertNotIn("<img", body)
         self.assertNotIn(" style=", body)
+        self.assertNotRegex(body, r'(?:src|href)="https?://')
         self.assertIn("data-copy=", body)
 
     def test_axe_never_becomes_a_dependency(self):
