@@ -373,6 +373,13 @@ writes, quotas, replay/freshness checks, acknowledgement-aware GC and metrics:
   `.relay_state/relay.log` holds structured JSON lines with a truncated
   SHA-256 device hash; bearer tokens, nonces, payloads and plaintext never
   appear in logs.
+- **Benchmark.** `TMPDIR=/tmp python3 scripts/bench_relay.py` runs 1,000
+  signed v2 bundle pushes and 1,000 pulls against a loopback relay, asserts
+  push/pull p95 below 100 ms, replays the last signed PUT (expects
+  `409 replay_detected`), checks exact byte, bundle-slot and request-rate
+  quota boundaries, and GCs 10,000 expired bundles in under 5 seconds
+  (measured separately from file creation). It prints a JSON report and exits
+  non-zero if any budget or assertion fails.
 
 ## Encrypted blobs and attachments
 
