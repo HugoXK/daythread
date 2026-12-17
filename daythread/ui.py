@@ -310,6 +310,53 @@ _CONNECTOR_MARKS = {
         '<path d="M12 24h8M16 20v4" stroke="#c7cbd4" stroke-width="1.8" '
         'stroke-linecap="round"/></svg>'
     ),
+    "weather": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<circle cx="21" cy="11" r="4" fill="#f2b84b"/>'
+        '<path d="M9.5 22.5h12a4 4 0 000-8 5.2 5.2 0 00-9.8 1.4 '
+        '3.4 3.4 0 00-2.2 6.6z" fill="#c7cbd4"/></svg>'
+    ),
+    "files": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<path d="M8 12h5l2 2h9v9a1.5 1.5 0 01-1.5 1.5h-13A1.5 1.5 0 018 23z" '
+        'fill="none" stroke="#7fb8ef" stroke-width="1.8" stroke-linejoin="round"/>'
+        '</svg>'
+    ),
+    "ics": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<rect x="8" y="9" width="16" height="15" rx="2.5" fill="none" '
+        'stroke="#f08080" stroke-width="1.8"/>'
+        '<path d="M8 13.5h16M12 7.5v3.5M20 7.5v3.5" stroke="#f08080" '
+        'stroke-width="1.8" stroke-linecap="round"/>'
+        '<rect x="12" y="16.5" width="3" height="3" fill="#f08080"/></svg>'
+    ),
+    "maildir": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<rect x="7" y="10" width="18" height="13" rx="2.5" fill="none" '
+        'stroke="#7fd6a4" stroke-width="1.8"/>'
+        '<path d="M8 11.5l8 6 8-6" fill="none" stroke="#7fd6a4" '
+        'stroke-width="1.8" stroke-linejoin="round"/></svg>'
+    ),
+    "git": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<circle cx="11" cy="9" r="2.2" fill="#c792ea"/>'
+        '<circle cx="11" cy="23" r="2.2" fill="#c792ea"/>'
+        '<circle cx="21" cy="12" r="2.2" fill="#c792ea"/>'
+        '<path d="M11 11.2v9.6M11 15h4a4 4 0 004-4v1.8" fill="none" '
+        'stroke="#c792ea" stroke-width="1.8" stroke-linecap="round"/></svg>'
+    ),
+    "rss": (
+        '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect x="3" y="3" width="26" height="26" rx="7" fill="#3a3d47"/>'
+        '<circle cx="10" cy="22" r="2.2" fill="#f78c6c"/>'
+        '<path d="M10 17.5a4.5 4.5 0 014.5 4.5M10 13a9 9 0 019 9" fill="none" '
+        'stroke="#f78c6c" stroke-width="1.8" stroke-linecap="round"/></svg>'
+    ),
 }
 
 _CONNECTOR_PROVIDER = {
@@ -324,6 +371,12 @@ _CONNECTOR_PROVIDER = {
     "github.notifications": "github",
     "mock.gcal": "mock",
     "mock.gmail": "mock",
+    "local.weather": "weather",
+    "local.files": "files",
+    "local.ics": "ics",
+    "local.maildir": "maildir",
+    "local.git": "git",
+    "local.rss": "rss",
 }
 
 _PROVIDER_LABEL = {
@@ -335,6 +388,12 @@ _PROVIDER_LABEL = {
     "mock": "Demo",
     "github": "GitHub",
     "local": "Local",
+    "weather": "Weather",
+    "files": "Files",
+    "ics": "Calendar file",
+    "maildir": "Maildir",
+    "git": "Git",
+    "rss": "RSS / Atom",
 }
 
 

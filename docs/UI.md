@@ -118,7 +118,7 @@ Every connector card answers, in order:
 
 Grouping: `Needs attention` → `Connected` → `Available` → `Demo`. Demo cards are visually distinct and never claim a network connection.
 
-Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focusable="false"`. A mark is an identifier, not the status; status always has a text badge.
+Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focusable="false"`. A mark is an identifier, not the status; status always has a text badge. The six zero-OAuth local connectors render their own marks and provider labels: `local.weather` → `Weather`, `local.files` → `Files`, `local.ics` → `Calendar file`, `local.maildir` → `Maildir`, `local.git` → `Git`, `local.rss` → `RSS / Atom`; any unknown connector id keeps the `Local` fallback.
 
 ## 6. States
 
