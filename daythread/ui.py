@@ -1601,7 +1601,7 @@ _PWA_JS = """
     button.addEventListener('click', function () {
       if (!deferred) { hide(); return; }
       var event = deferred; deferred = null;
-      hide(); event.prompt();
+      event.prompt(); hide();
     });
   }
   document.addEventListener('DOMContentLoaded', function () {
@@ -1654,7 +1654,7 @@ def offline_page(page_nonce: str) -> str:
         '<p class="muted">The local Daythread server is unreachable. This page is the '
         "static offline shell and cannot load or change anything.</p>"
         '<ul class="plain" data-offline-brief></ul>'
-        '<button type="button" class="head-link" data-offline-retry>Try again</button>'
+        '<button type="button" data-offline-retry>Try again</button>'
         "</section>")
     return _shell("Offline", page_nonce, body, {}, _OFFLINE_JS, embed_token=None)
 

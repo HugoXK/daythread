@@ -148,7 +148,7 @@ class PwaTest(unittest.TestCase):
         self.assertIsNotNone(banner, "no offline stale banner")
         self.assertIn('role="status"', banner.group(0))
         self.assertIn("stale", body[banner.start():])
-        for needle in ("data-offline-brief", "data-offline-retry", ">Try again<"):
+        for needle in ("data-offline-brief", '<button type="button" data-offline-retry>Try again</button>'):
             self.assertIn(needle, body)
         code, _ = self.code(body)
         for needle in ("daythread-last-brief", "localStorage", "textContent", "createElement"):
