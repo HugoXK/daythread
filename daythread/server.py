@@ -3179,8 +3179,8 @@ def _openapi() -> Dict[str, Any]:
                     "description": (
                         "Picks a side for one recorded divergence: keep_local "
                         "re-records the local row so the decision propagates, "
-                        "keep_remote merges the peer's present payload fields "
-                        "over the local row. Requires expected_local_version; "
+                        "keep_remote applies the peer's payload fields over the local row, "
+                        "merge combines both rival rows field by field. Requires expected_local_version; "
                         "409 stale/gone, 403 locked for a sensitive row without "
                         "include_sensitive."
                     ),

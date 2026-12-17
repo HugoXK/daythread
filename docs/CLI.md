@@ -2047,7 +2047,7 @@ dt sync pull --relay URL --device ID [--full]
 dt sync push --if-match ETAG [--on-conflict fail|pull]
 dt sync status [--json]
 dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]
-dt sync conflicts resolve <id> --mode keep_local|keep_remote
+dt sync conflicts resolve <id> --mode keep_local|keep_remote|merge
                     --expected-local-version N [--note TEXT]
                     [--include-sensitive] [--json]
 dt sync blobs add FILE [--as PATH] [--chunk-size BYTES] [--json]
@@ -2133,8 +2133,8 @@ whose `sensitivity` is `pii`, `health` or `secret` renders `local`/`remote` as
 peer payload under the same rule. A `reason = "erased"` row never renders bytes
 — only `withheld (entity erased)` — and is listed only by `--all`.
 
-`dt sync conflicts resolve <id> --mode keep_local|keep_remote
---expected-local-version N` picks a side. `keep_local` re-records the local row
+`dt sync conflicts resolve <id> --mode keep_local|keep_remote|merge
+--expected-local-version N` picks a side or merges. `keep_local` re-records the local row
 as a new op so the peer converges on it; when that row is a soft-deleted `facts`
 row, the op is a **delete** with `base_version = local_version`, so a peer
 without the row applies the tombstone. `keep_remote` applies the fields the peer
@@ -2151,8 +2151,8 @@ characters is a validation error. The choice is written once: `resolved_at` on t
 (`mode`, `by`, `at`, `note`, `losing_payload_hash` — the peer payload hash for
 `keep_local`, the superseded local op's payload hash for `keep_remote`) that
 `sync conflicts --all` and the API keep readable. That payload hash identifies
-the losing bytes without copying them. This plane resolves an op collision; it
-does not merge two rival rows field by field, and it is a separate record from
+the losing bytes without copying them. This plane resolves an op collision; `--mode
+merge` also joins the two rival rows field by field (two-sided LWW, tags/aliases union, tombstones win, fail closed), and it is a separate record from
 the fact clusters `dt fact conflicts` lists. Full contract in
 [SYNC.md](SYNC.md#resolving-a-recorded-divergence).
 
