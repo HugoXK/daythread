@@ -1953,15 +1953,14 @@ a failed write leaves the brief `undelivered` and its notification `queued` for
 retry.
 
 `dt notifications send <id>` and `dt notifications flush` are the native
-transport: `osascript` (macOS), `notify-send` (Linux), `dbus-send` (Linux
-fallback when `notify-send` is absent; fixed argv over the session bus to
+transport: `osascript` (macOS), `notify-send` (Linux), `busctl` (Linux
+fallback when `notify-send` is absent; fixed argv over the user bus to
 `org.freedesktop.Notifications.Notify`, reported as `linux-dbus`), or
-`--adapter command
---command PATH`, which receives `title` and `body` as two argv elements and
-never a shell. `--adapter auto` tries `osascript`, then `notify-send`, then
-`dbus-send`; with neither Linux binary it refuses before claiming the row and
-names both binaries and `--adapter command --command PATH`. The default body
-is generic ("Your morning brief is ready.");
+`--adapter command --command PATH`, which receives `title` and `body` as two
+argv elements and never a shell. `--adapter auto` tries `osascript`, then
+`notify-send`, then `busctl`; with neither Linux binary it refuses before
+claiming the row and names both binaries and `--adapter command --command
+PATH`. The default body is generic ("Your morning brief is ready.");
 the stored brief reaches the OS only with `--preview`, so a lock screen does
 not leak it. `attempts` and redacted `last_error` are persisted, and `ack_at` is when the
 adapter accepted. A row is claimed (`sending`, with a `claimed_at` lease) before
