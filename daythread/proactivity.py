@@ -412,6 +412,24 @@ def _load_weights(row: Optional[Dict[str, Any]]) -> Dict[str, float]:
     return weights
 
 
+def _normalize_score(contributions: Dict[str, float]):
+    """Scale contributions into [0, 1] so score and sum always agree.
+
+    Positive overflow scales every contribution by 1/raw; negative raw
+    clamps the total to 0 by zeroing the contributions instead of leaving
+    a negative sum under a 0.0 score.
+    """
+    raw = sum(contributions.values())
+    if raw > 1.0:
+        scale = 1.0 / raw
+        contributions = {key: value * scale for key, value in contributions.items()}
+        raw = 1.0
+    elif raw < 0.0:
+        contributions = {key: 0.0 for key in contributions}
+        raw = 0.0
+    return round(min(1.0, max(0.0, raw)), 3), contributions
+
+
 def _score_context(
     conn: sqlite3.Connection,
     kind: str,
@@ -428,8 +446,9 @@ def _score_context(
     cold_start = _int_setting(conn, "proactivity.bandit.cold_start", 0)
     if kind in _safety_kinds(conn):
         contributions = {key: WEIGHTS_V1[key] * features[key] for key in WEIGHT_KEYS}
+        score, contributions = _normalize_score(contributions)
         return {
-            "score": round(sum(contributions.values()), 3),
+            "score": score,
             "contributions": contributions,
             "weights_version": version,
             "arm_id": arm_id,
@@ -452,14 +471,7 @@ def _score_context(
         contributions = {
             key: weights[key] * features[key] * factor for key in WEIGHT_KEYS
         }
-        raw = sum(contributions.values())
-        if raw > 1.0:
-            scale = 1.0 / raw
-            contributions = {
-                key: value * scale for key, value in contributions.items()
-            }
-            raw = 1.0
-        score = round(min(1.0, max(0.0, raw)), 3)
+        score, contributions = _normalize_score(contributions)
         conn.execute(
             "UPDATE proactivity_arms SET pulls = pulls + 1, updated_at = ? WHERE arm_id = ?",
             (utc_now(), arm_id),
@@ -478,8 +490,9 @@ def _score_context(
             "bucket": bucket,
         }
     contributions = {key: WEIGHTS_V1[key] * features[key] for key in WEIGHT_KEYS}
+    score, contributions = _normalize_score(contributions)
     return {
-        "score": round(sum(contributions.values()), 3),
+        "score": score,
         "contributions": contributions,
         "weights_version": version,
         "arm_id": arm_id,

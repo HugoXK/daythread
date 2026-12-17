@@ -839,6 +839,97 @@ class BanditTest(unittest.TestCase):
         self.assertGreaterEqual(explained["score"], 0.0)
         self.assertLessEqual(explained["score"], 1.0)
 
+    def test_negative_raw_bandit_contributions_are_clamped(self):
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        candidate = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Negative features",
+            {},
+            relevance=-5.0,
+            urgency=-5.0,
+            actionability=-5.0,
+            novelty=-5.0,
+            now=NOON,
+        )
+        self.assertEqual(candidate["score"], 0.0)
+        explained = proactivity.explain(self.conn, candidate["id"])
+        self.assertEqual(explained["formula"], "bandit")
+        self.assertEqual(explained["score"], 0.0)
+        self.assertLessEqual(
+            abs(explained["score"] - sum(explained["contributions"].values())),
+            1e-3,
+        )
+        self.assertLessEqual(
+            abs(explained["score"] - explained["feature_sum"]), 1e-3
+        )
+
+    def test_cold_start_and_safety_kind_clamp_out_of_range_features(self):
+        set_setting(self.conn, "proactivity.bandit.cold_start", "50")
+        cold_high = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Cold high",
+            {},
+            relevance=9.0,
+            urgency=9.0,
+            actionability=9.0,
+            novelty=9.0,
+            now=NOON,
+        )
+        cold_low = proactivity.add_candidate(
+            self.conn,
+            "task",
+            "Cold low",
+            {},
+            relevance=-5.0,
+            urgency=-5.0,
+            actionability=-5.0,
+            novelty=-5.0,
+            now=NOON,
+        )
+        for candidate, expected in ((cold_high, 1.0), (cold_low, 0.0)):
+            self.assertEqual(candidate["score"], expected)
+            explained = proactivity.explain(self.conn, candidate["id"])
+            self.assertEqual(explained["formula"], "cold-start")
+            self.assertEqual(explained["score"], expected)
+            self.assertLessEqual(
+                abs(explained["score"] - sum(explained["contributions"].values())),
+                1e-3,
+            )
+            self.assertLessEqual(
+                abs(explained["score"] - explained["feature_sum"]), 1e-3
+            )
+
+        set_setting(self.conn, "proactivity.bandit.cold_start", "0")
+        for title, value, expected in (
+            ("Safety high", 9.0, 1.0),
+            ("Safety low", -5.0, 0.0),
+        ):
+            candidate = proactivity.add_candidate(
+                self.conn,
+                "approval",
+                title,
+                {},
+                relevance=value,
+                urgency=value,
+                actionability=value,
+                novelty=value,
+                now=NOON,
+            )
+            self.assertEqual(candidate["score"], expected)
+            explained = proactivity.explain(self.conn, candidate["id"])
+            self.assertEqual(explained["formula"], "cold-start")
+            self.assertEqual(explained["fallback_reason"], "safety-kind")
+            self.assertEqual(explained["score"], expected)
+            self.assertLessEqual(
+                abs(explained["score"] - sum(explained["contributions"].values())),
+                1e-3,
+            )
+            self.assertLessEqual(
+                abs(explained["score"] - explained["feature_sum"]), 1e-3
+            )
+
     def test_safety_kind_never_explores_or_pulls_an_arm(self):
         self.conn.execute(
             "INSERT INTO runs(id, intent, tool, args, state, risk, decision, created_at, updated_at)"

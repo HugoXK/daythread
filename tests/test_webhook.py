@@ -213,6 +213,44 @@ class WebhookTest(unittest.TestCase):
         finally:
             self.server.stop()
 
+    def test_ingest_multi_value_invalid_item_is_all_or_nothing(self):
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        try:
+            bad = {
+                "id": "evt-bad",
+                "value": [
+                    {"id": "ok", "title": "good"},
+                    {"id": "bad", "title": "x" * 70000},
+                ],
+            }
+            status, _ = self._post_signed(bad)
+            self.assertEqual(status, 400)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM webhook_events"
+                ).fetchone()["n"],
+                0,
+            )
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 0)
+            rows = webhook.list_dlq(self.conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["reason"], "invalid_event_id")
+
+            fixed = {
+                "id": "evt-bad",
+                "value": [
+                    {"id": "ok", "title": "good"},
+                    {"id": "bad", "title": "fine"},
+                ],
+            }
+            status, payload = self._post_signed(fixed)
+            self.assertEqual(status, 202)
+            self.assertFalse(payload["duplicate"])
+            self.assertEqual(len(payload["signal_ids"]), 2)
+            self.assertEqual(len(proactivity.list_signals(self.conn)), 2)
+        finally:
+            self.server.stop()
+
     def test_ingest_freeze_returns_403_policy_denied_and_dlq_row(self):
         controls.freeze(self.conn, "external", "incident drill")
         self.server = ApiServer(self.home, self.db_path, port=0).start()

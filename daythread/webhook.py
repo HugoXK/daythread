@@ -340,7 +340,11 @@ def ingest(
             signal_ids.append(signal["id"])
             if not existed:
                 created_ids.append(signal["id"])
-    except proactivity.SignalQueueFullError:
+    except Exception:
+        # Any failure while materialising the batch (per-item validation,
+        # queue-full race, unexpected error) must undo the event, taint row
+        # and any signals already committed for the items processed so far.
+        conn.rollback()
         created_ids = list(dict.fromkeys(created_ids))
         for signal_id in created_ids:
             conn.execute("DELETE FROM signals WHERE id = ?", (signal_id,))
