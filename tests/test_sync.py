@@ -771,7 +771,7 @@ class MergeEngineTest(unittest.TestCase):
         fid, conflict = self.rival()
         loser = syncops.reflected_hash(self.a, "facts", fid)
         view = syncops.resolve_conflict(self.a, conflict["id"], "merge", expected_local_version=2)
-        fields = {"metadata": "local", "provenance": "local", "tags": "union", "updated_at": "local"}
+        fields = {"object": "local", "metadata": "local", "provenance": "local", "tags": "union", "updated_at": "local"}
         self.assertEqual((view["resolution"]["mode"], view["resolution"]["fields"], view["resolution"]["tombstone"], view["resolution"]["losing_payload_hash"], view["resolved_at"] is not None), ("merge", fields, False, loser, True))
         row = self.a.execute("SELECT object, tags FROM facts WHERE id = ?", (fid,)).fetchone()
         new = self.a.execute("SELECT op, base_version, version FROM sync_ops WHERE entity_table='facts' AND entity_id=? AND version=3", (fid,)).fetchone()

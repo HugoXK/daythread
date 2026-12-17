@@ -405,15 +405,9 @@ def record_row(
         return None
     payload = row_to_dict(row)
     if previous is not None and op == "update":
-        changed = {}
-        for name, value in payload.items():
-            old = previous.get(name)
-            try:
-                same = old == value or (isinstance(value, str) and json.loads(value) == old)
-            except ValueError:
-                same = False
-            if not same:
-                changed[name] = value
+        changed = {
+            name: value for name, value in payload.items() if previous.get(name) != value
+        }
         changed["id"] = payload["id"]
         payload = changed
     return record(
