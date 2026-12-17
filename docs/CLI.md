@@ -2153,8 +2153,8 @@ encryption/transfer, the deferred compaction, and the undo recipe — is in
 
 ```bash
 dt mcp add|list|remove|tools|call|serve
-dt [--json] mcp call <id> <tool> [--arg KEY=VALUE] [--progress] [--intent TEXT]
-dt [--json] approve <run> [--progress] [--scope once|session|standing]
+dt mcp call <id> <tool> [--arg KEY=VALUE] [--progress] [--intent TEXT]
+dt approve <run> [--progress] [--scope once|session|standing]
 dt mcp pin <id> [--version <v>] [--timeout-seconds N] [--max-concurrency N] [--json]
 dt mcp verify <id> [--update-pin] [--json]
 dt mcp diff <id> [--accept] [--json]
