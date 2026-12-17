@@ -218,7 +218,7 @@ An erased row (`reason = "erased"`) renders `withheld (entity erased)` in every
 mode and is listed only with `--all` / `include_resolved=1`; a `missing_row`
 row whose local row is gone reports `local: "missing"` instead of a dict.
 
-Two actions, and only two:
+Three actions:
 
 - `keep_local` re-records the current local row as a new op on top of the
   conflicted version, so the peer converges on the local state on its next pull.
@@ -258,8 +258,15 @@ the count goes down when the choice is made.
 The op collision and the fact cluster are two records, not one: `dt sync
 conflicts` handles an op that was skipped, `dt fact conflicts` handles rival
 values already in the local `facts` table, and resolving either does not close
-the other. Sync resolution also never merges two rival rows field by field —
-that is the merge engine's work (`#78`).
+the other. `dt sync conflicts resolve <id> --mode merge` merges the two sides of one
+recorded `rival_live` conflict field by field; two-sided, never N-way, never applied on pull.
+
+Per-column last-writer-wins uses `(op_ts, device_id, sha256(canonical(value)))`;
+`facts.tags` is unioned as a sorted set, `entities` aliases union by `alias`, and
+a tombstone on either side wins (a delete op is recorded, never a resurrection).
+Unsupported reason/table, non-row payload, malformed tags or missing op metadata
+fail closed with `400 validation_error` and write nothing; `resolution` adds
+`fields` and `tombstone`, and `losing_payload_hash` is the superseded local op's `reflected_hash`.
 
 `/ui/conflicts` shows the same rows in their own Sync section, with a
 Keep local / Keep remote button pair per row (CSRF token and the response nonce
@@ -465,7 +472,7 @@ synced state; only encrypted ciphertext chunks ever leave the device.
   count, applied ops, conflicts.
 - `dt sync conflicts [--all] [--json] [--include-sensitive] [--show-payload]`
   — conflicts recorded, never overwritten.
-- `dt sync conflicts resolve <id> --mode keep_local|keep_remote
+- `dt sync conflicts resolve <id> --mode keep_local|keep_remote|merge
   --expected-local-version N [--note TEXT] [--include-sensitive]` —
   record the choice, close the row, re-record so both devices converge.
 - `dt sync push --full` — uploads the v1 full payload (bootstrap or recovery).
