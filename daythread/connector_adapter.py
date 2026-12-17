@@ -38,11 +38,13 @@ so drift in either direction fails closed.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .errors import DaythreadError, InvalidSignature, ProviderError, ValidationError
@@ -408,6 +410,215 @@ class GitHubNotificationsAdapter(ConnectorAdapter):
         }
 
 
+class _LocalAdapter(ConnectorAdapter):
+    """A local-folder adapter on the same protocol as a network connector.
+
+    Local connectors have no token, no egress and no webhook.  Their provider
+    seam is the configured filesystem path from ``ctx.conn``; the path checks
+    still run before any reader, and the host still owns storage, taint and
+    cursors.  The cursor keeps the configured path so a direct reuse of an
+    already-persisted cursor behaves like the pre-adapter implementation.
+    """
+
+    ACTIONS: tuple = ()
+
+    def manifest(self) -> Dict[str, Any]:
+        from . import connectors as host
+
+        # Return a copy, not the registry object: a mutated declaration in an
+        # adapter can never change what the host publishes.
+        return copy.deepcopy(host.manifest(self.connector_id))
+
+    def action_names(self) -> List[str]:
+        return list(self.ACTIONS)
+
+    def _state(
+        self, ctx: ConnectorContext, cursor: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        state = dict(cursor or {})
+        raw = str(state.get("path") or "").strip()
+        if not raw and ctx.conn is not None:
+            raw = str(host._local_connector_path(ctx.conn, self.connector_id))
+        if raw:
+            if ".." in Path(raw).parts:
+                raise ValidationError(
+                    "connector {} path must not contain '..': {!r}".format(
+                        self.connector_id, raw
+                    )
+                )
+            state["path"] = raw
+        return state
+
+    def sync(
+        self, ctx: ConnectorContext, cursor: Dict[str, Any]
+    ) -> SyncResult:
+        state = self._state(ctx, cursor)
+        listing = self._run_sync(ctx, state)
+        result = SyncResult(
+            list(listing),
+            complete=bool(getattr(listing, "complete", True)),
+            capped=bool(getattr(listing, "capped", False)),
+            cap_reason=getattr(listing, "cap_reason", None),
+            cap_limit=getattr(listing, "cap_limit", None),
+            cursor=state,
+        )
+        if hasattr(listing, "unread_ids"):
+            # Maildir drops rows already stored before this pass; the host's
+            # filter reads this attribute from the listing it is handed.
+            result.unread_ids = frozenset(listing.unread_ids)
+        return result
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        if name not in self.ACTIONS:
+            raise ValidationError(
+                "unknown action {} for {} (available: {})".format(
+                    name, self.connector_id, ", ".join(self.ACTIONS)
+                )
+            )
+        if not isinstance(args, dict):
+            raise ValidationError("arguments must be an object")
+        if ctx.conn is None:
+            raise ValidationError(
+                "connector {} action requires a database connection".format(
+                    self.connector_id
+                )
+            )
+        return self._run_action(ctx, name, args)
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        from . import connectors as host
+
+        checked_at = ctx.now().isoformat()
+        try:
+            if ctx.conn is None:
+                raise ValidationError(
+                    "connector {} health requires a database connection".format(
+                        self.connector_id
+                    )
+                )
+            path = host._local_connector_path(ctx.conn, self.connector_id)
+            if ".." in Path(str(path)).parts:
+                raise ValidationError(
+                    "connector {} path must not contain '..': {!r}".format(
+                        self.connector_id, str(path)
+                    )
+                )
+            self._check_path(host, path)
+        except DaythreadError as exc:
+            return {
+                "ok": False,
+                "connector": self.connector_id,
+                "status": "unhealthy",
+                "checked_at": checked_at,
+                "error": {
+                    "code": exc.code,
+                    "retryable": bool(exc.retryable),
+                    "message": str(exc),
+                },
+            }
+        return {
+            "ok": True,
+            "connector": self.connector_id,
+            "status": "healthy",
+            "checked_at": checked_at,
+        }
+
+    def _check_path(self, host: Any, path: Path) -> None:
+        raise NotImplementedError  # pragma: no cover - subclass contract
+
+    def _run_sync(
+        self, ctx: ConnectorContext, state: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        raise NotImplementedError  # pragma: no cover - subclass contract
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        raise NotImplementedError  # pragma: no cover - subclass contract
+
+
+class LocalIcsAdapter(_LocalAdapter):
+    """Read a local iCalendar file; no socket and no OAuth."""
+
+    connector_id = "local.ics"
+    ACTIONS = ("list_events",)
+
+    def _check_path(self, host: Any, path: Path) -> None:
+        host._require_local_feed_file(path, self.connector_id)
+
+    def _run_sync(
+        self, ctx: ConnectorContext, state: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._local_ics_pass(ctx.now(), state=state)
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        return host._action_local_ics_list_events_pass(
+            ctx.conn, ctx.home, None, args, None
+        )
+
+
+class LocalMaildirAdapter(_LocalAdapter):
+    """Read a local Maildir without a send or an attachment body."""
+
+    connector_id = "local.maildir"
+    ACTIONS = ("list_messages",)
+
+    def _check_path(self, host: Any, path: Path) -> None:
+        host._require_local_maildir(path, self.connector_id)
+
+    def _run_sync(
+        self, ctx: ConnectorContext, state: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._local_maildir_pass(ctx.now(), state=state)
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        return host._action_local_maildir_list_messages_pass(
+            ctx.conn, ctx.home, None, args, None
+        )
+
+
+class LocalFilesAdapter(_LocalAdapter):
+    """Index local Markdown and text notes from a configured directory."""
+
+    connector_id = "local.files"
+    ACTIONS = ("list_documents",)
+
+    def _check_path(self, host: Any, path: Path) -> None:
+        host._require_local_directory(path, self.connector_id, "notes")
+
+    def _run_sync(
+        self, ctx: ConnectorContext, state: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._local_files_pass(ctx.now(), state=state)
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        return host._action_local_files_list_documents_pass(
+            ctx.conn, ctx.home, None, args, None
+        )
+
+
 _ADAPTERS: Dict[str, ConnectorAdapter] = {}
 
 
@@ -430,3 +641,6 @@ def adapter_ids() -> List[str]:
 
 
 register_adapter(GitHubNotificationsAdapter())
+register_adapter(LocalIcsAdapter())
+register_adapter(LocalMaildirAdapter())
+register_adapter(LocalFilesAdapter())

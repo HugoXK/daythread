@@ -1603,10 +1603,12 @@ same schema. See `docs/CONNECTOR-SDK.md`.
 for a registered connector: it validates the registered manifest, compares its
 digest to the registry manifest, and exercises the adapter with an injected HTTP
 stub, fixed clock and in-memory database. It opens no socket, creates no home
-and needs no connected row (`--json` also works before `connector`). Exit `0`
-only when every case passes; otherwise exit `1` and each failed case is named
-with its reason. See `docs/CONNECTOR-SDK.md` for the cases and the adapter
-protocol.
+and needs no connected row (`--json` also works before `connector`). For
+`local.ics`, `local.maildir` and `local.files` the transport-only cases are
+replaced by `sync_local`, which runs one pass against a temporary fixture and
+never calls the stub. Exit `0` only when every case passes; otherwise exit `1`
+and each failed case is named with its reason. See `docs/CONNECTOR-SDK.md` for
+the cases and the adapter protocol.
 
 `dt connector sign <bundle-dir> --key <seed-file> [--out <sig-file>]` signs a
 connector bundle (schema-v1 `connector.json` plus optional adapter files) with
@@ -1654,7 +1656,9 @@ See `docs/CONNECTOR-SDK.md` for the payload format and trust model.
 
 `local.rss` reads one RSS 2.0 or Atom file and `local.maildir` reads a Maildir
 folder (`cur/`, `new/`). Both are read-only, open no socket, and store items
-only after `connect`.
+only after `connect`. `local.maildir` is served through the `ConnectorAdapter`
+protocol, like `local.ics` and `local.files`; `dt connector test local.maildir`
+runs its offline conformance case set.
 
 ```bash
 dt config set connector.local.rss.path "/absolute/path/feed.xml"
@@ -1669,6 +1673,25 @@ The path must be absolute. A symlink, a special file, a Maildir without
 stores headers, the first inline `text/plain` body, and attachment
 name/type/size — never the attachment bytes — and skips one unreadable or
 oversize message instead of failing the whole folder.
+
+### Local calendars (no OAuth)
+
+`local.ics` reads one iCalendar file and expands its events around the current
+time, without a network or an OAuth token. Recurrences are bounded to 200
+occurrences within a 90-day horizon; a malformed event is skipped, while a
+missing or non-calendar file is a typed refusal.
+
+```bash
+dt config set connector.local.ics.path "/absolute/path/calendar.ics"
+dt connector connect local.ics
+dt connector sync local.ics
+dt connector call local.ics list_events
+```
+
+The configured path must be absolute and is re-checked at sync time: a root
+swapped for a symlink or special file is refused. The connector is served
+through the `ConnectorAdapter` protocol, so `dt connector test local.ics` runs
+its offline `sync_local` case without opening a socket.
 
 ### Local notes (no OAuth)
 
@@ -1694,7 +1717,9 @@ a truncated pass leaves the existing rows alone. `connector.max_items`
 directory is larger than the window. An empty or temporarily unmounted
 directory is a valid, empty mirror and drops the stored notes; the files on disk
 remain the source of truth. A directory the process cannot list is not empty:
-that pass keeps the stored notes and retries on the next sync.
+that pass keeps the stored notes and retries on the next sync. The connector is
+served through the `ConnectorAdapter` protocol, so `dt connector test
+local.files` runs its offline `sync_local` case without opening a socket.
 
 ### Local weather cache (no OAuth)
 
