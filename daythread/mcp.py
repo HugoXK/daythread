@@ -438,13 +438,16 @@ class McpStdioClient:
         self._id += 1
         request_id = self._id
         self.last_request_id = request_id
-        self._active_request_id = request_id
         payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
         try:
             self._write(payload)
         except BaseException:
             self._active_request_id = None
+            if request_id in self._cancelled_ids:
+                raise McpError("MCP call cancelled") from None
             raise
+        if request_id not in self._cancelled_ids:
+            self._active_request_id = request_id
         deadline = time.monotonic() + effective_timeout
         try:
             while True:
