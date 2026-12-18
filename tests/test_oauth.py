@@ -930,6 +930,220 @@ class OAuthRotationTest(unittest.TestCase):
         self.assertIn("no second exchange", str(caught.exception))
 
 
+class CountingOpener:
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, request):
+        self.calls += 1
+        raise AssertionError("unexpected provider call")
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class OAuthBindingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        # The CLI resolves --home to daythread.db, so use that filename here.
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        set_setting(self.conn, "oauth.google.auth_url", "https://example.invalid/auth")
+        set_setting(self.conn, "oauth.google.token_url", "https://example.invalid/token")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def grant(self, opener=None):
+        def on_url(url):
+            params = parse_qs(urlparse(url).query)
+            callback = "{}?code=abc&state={}".format(
+                params["redirect_uri"][0], params["state"][0]
+            )
+            urllib.request.urlopen(callback, timeout=5).read()
+
+        return oauth.authorize(
+            self.conn,
+            self.home,
+            "google.calendar",
+            open_browser=False,
+            timeout=5,
+            on_url=on_url,
+            opener=opener or FakeTokenEndpoint(),
+        )
+
+    def _audit(self, action):
+        return [
+            json.loads(row["detail"])
+            for row in self.conn.execute(
+                "SELECT detail FROM audit WHERE action = ? ORDER BY seq", (action,)
+            )
+        ]
+
+    def test_grant_records_device_binding_and_thumbprint(self):
+        self.grant()
+        stored = oauth.TokenStore(self.conn, self.home).load("google.calendar")
+        thumbprint = oauth.device_thumbprint(self.conn, self.home)
+        self.assertEqual(stored["binding"], thumbprint)
+        self.assertEqual(stored["binding_kind"], "device")
+        self.assertNotIn("PRIVATE KEY", json.dumps(stored))
+        vault = crypto.SecretVault(self.conn, self.home)
+        self.assertIn("oauth.device_key", vault.names())
+
+    def test_existing_token_without_binding_is_bound_on_refresh(self):
+        token = self.grant()
+        unbound = {
+            key: value
+            for key, value in token.items()
+            if key not in ("binding", "binding_kind")
+        }
+        unbound["expires_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).isoformat()
+        store = oauth.TokenStore(self.conn, self.home)
+        # Write the pre-slice shape directly: save() is the code under test.
+        store.vault.set("oauth.google.calendar", json.dumps(unbound))
+        refreshed = connectors._get_token(
+            self.conn,
+            connectors.get_connector("google.calendar"),
+            self.home,
+            opener=FakeTokenEndpoint(),
+        )
+        self.assertEqual(
+            refreshed["binding"], oauth.device_thumbprint(self.conn, self.home)
+        )
+        self.assertEqual(refreshed["binding_kind"], "device")
+
+    def test_token_status_reports_binding_and_storage(self):
+        self.grant()
+        status = oauth.token_status(self.conn, self.home, "google.calendar")
+        self.assertEqual(status["binding"], "device")
+        self.assertEqual(status["storage"], crypto.inspect_root_key(self.home)["storage"])
+        self.assertNotIn(
+            oauth.device_thumbprint(self.conn, self.home), json.dumps(status)
+        )
+
+    def test_binding_mismatch_refuses_without_provider_call(self):
+        self.grant()
+        store = oauth.TokenStore(self.conn, self.home)
+        stored = store.load("google.calendar")
+        stored["binding"] = "A" * 43
+        store.vault.set("oauth.google.calendar", json.dumps(stored))
+        opener = CountingOpener()
+        with self.assertRaises(oauth.TokenBindingMismatch) as caught:
+            connectors._get_token(
+                self.conn,
+                connectors.get_connector("google.calendar"),
+                self.home,
+                opener=opener,
+            )
+        self.assertEqual(opener.calls, 0)
+        self.assertIn("dt connector auth google.calendar", str(caught.exception))
+        self.assertIsNone(store.load("google.calendar"))
+        row = self.conn.execute(
+            "SELECT status, error FROM connectors WHERE id = 'google.calendar'"
+        ).fetchone()
+        self.assertEqual(row["status"], "disconnected")
+        self.assertEqual(row["error"], "token binding mismatch")
+        rows = [
+            dict(row)
+            for row in self.conn.execute(
+                "SELECT action, actor, target, detail FROM audit "
+                "WHERE action = 'connector.token_binding_mismatch'"
+            )
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["actor"], "agent")
+        self.assertEqual(rows[0]["target"], "google.calendar")
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["connector"], "google.calendar")
+        self.assertIn("thumbprint_prefix", detail)
+        self.assertNotIn(stored["binding"], rows[0]["detail"])
+
+    def test_missing_crypto_fails_closed_before_network(self):
+        opener = CountingOpener()
+        with mock.patch.object(crypto, "HAVE_CRYPTO", False):
+            with self.assertRaises(crypto.CryptoUnavailable):
+                oauth.authorize(
+                    self.conn,
+                    self.home,
+                    "google.calendar",
+                    open_browser=False,
+                    timeout=5,
+                    on_url=lambda url: None,
+                    opener=opener,
+                )
+            with self.assertRaises(crypto.CryptoUnavailable):
+                oauth.device_thumbprint(self.conn, self.home)
+        self.assertEqual(opener.calls, 0)
+        names = [
+            row["name"]
+            for row in self.conn.execute("SELECT name FROM secrets ORDER BY name")
+        ]
+        self.assertNotIn("oauth.google.calendar", names)
+        self.assertNotIn("oauth.device_key", names)
+        self.assertFalse((self.home / "master.key").exists())
+        self.assertEqual(crypto.inspect_root_key(self.home)["storage"], "missing")
+
+    def test_status_reports_storage_and_binding_in_text_and_json(self):
+        self.grant()
+        expected_storage = crypto.inspect_root_key(self.home)["storage"]
+        code, out, _ = run_cli([
+            "--home", str(self.home), "connector", "token", "status",
+            "google.calendar", "--json",
+        ])
+        self.assertEqual(code, 0)
+        status = json.loads(out)
+        self.assertEqual(status["binding"], "device")
+        self.assertEqual(status["storage"], expected_storage)
+        code, text, _ = run_cli([
+            "--home", str(self.home), "connector", "token", "status",
+            "google.calendar",
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("binding: device", text)
+        self.assertIn("storage: {}".format(expected_storage), text)
+        self.assertNotIn(
+            oauth.device_thumbprint(self.conn, self.home), text
+        )
+        self.assertNotIn("access-123", text)
+
+    def test_token_stays_encrypted_under_fallback_root_key(self):
+        access = "access-" + "A" * 60
+        refresh = "refresh-" + "B" * 60
+
+        def endpoint(request):
+            return json.dumps(
+                {
+                    "access_token": access,
+                    "refresh_token": refresh,
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+            ).encode("utf-8")
+
+        with mock.patch.object(crypto.keychain, "default_backend", return_value=None):
+            self.grant(opener=endpoint)
+        self.assertEqual(crypto.inspect_root_key(self.home)["storage"], "fallback")
+        blob = b"".join(
+            path.read_bytes()
+            for path in sorted(self.home.glob("daythread.db*"))
+        )
+        self.assertNotIn(access.encode("utf-8"), blob)
+        self.assertNotIn(refresh.encode("utf-8"), blob)
+        self.assertNotIn(b"BEGIN PRIVATE KEY", blob)
+        self.assertTrue(self._audit("keys.fallback_used"))
+        code, out, _ = run_cli([
+            "--home", str(self.home), "connector", "token", "status",
+            "google.calendar", "--json",
+        ])
+        self.assertEqual(code, 0)
+        status = json.loads(out)
+        self.assertEqual(status["binding"], "device")
+        self.assertEqual(status["storage"], "fallback")
+
+
 def _stored_version(token):
     return token.get("token_version", 1)
 

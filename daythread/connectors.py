@@ -3537,6 +3537,33 @@ def _mark_token_reuse(
         logger.warning("could not audit token reuse for %s", connector_id)
 
 
+def _mark_token_binding_mismatch(
+    conn: sqlite3.Connection, connector_id: str, thumbprint: str
+) -> None:
+    """Disconnect after a token bound to another device key is found."""
+    conn.execute(
+        "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
+        "error = ? WHERE id = ?",
+        ("token binding mismatch", connector_id),
+    )
+    conn.commit()
+    try:
+        obs.audit(
+            conn,
+            "connector.token_binding_mismatch",
+            actor="agent",
+            target=connector_id,
+            detail={
+                "connector": connector_id,
+                "thumbprint_prefix": thumbprint[:8],
+            },
+        )
+    except Exception:  # noqa: BLE001 - the disconnect already happened
+        logger.warning(
+            "could not audit token binding mismatch for %s", connector_id
+        )
+
+
 def _mark_grant_revoked(
     conn: sqlite3.Connection, connector_id: str, reason: str
 ) -> None:
@@ -3574,10 +3601,12 @@ def _get_token(
     from .oauth import (
         GrantRevoked,
         ReauthorizeRequired,
+        TokenBindingMismatch,
         TokenReused,
         TokenStore,
         action_scopes,
         connector_lock,
+        device_thumbprint,
         enabled_actions,
         ensure_token,
         get_oauth_config,
@@ -3599,6 +3628,12 @@ def _get_token(
             raise ValidationError(
                 "connector {} is not authorized: dt connector auth {}".format(target, target)
             )
+        if token.get("binding"):
+            current = device_thumbprint(conn, home)
+            if current != token.get("binding"):
+                store.delete(target)
+                _mark_token_binding_mismatch(conn, target, current)
+                raise TokenBindingMismatch(target)
         stored = _connector_token_version(conn, target)
         presented = token_version(token, stored)
         if presented < stored:
@@ -3633,7 +3668,12 @@ def _get_token(
             token["last_refresh_at"] = refreshed_at
             # save() owns the version; the row reads it back, so a grant and a
             # refresh cannot leave the two ledgers at different numbers.
-            token = store.save(target, token, kind="refresh")
+            token = store.save(
+                target,
+                token,
+                kind="refresh",
+                requested_binding=config.token_binding,
+            )
             _set_connector_token_version(
                 conn, target, token_version(token), refreshed_at
             )
