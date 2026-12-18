@@ -2121,8 +2121,13 @@ dt relay status [--dir DIR] [--json]
 dt relay gc --retention-days N [--dir DIR] [--json]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
 dt restore <file> [--verify | --drill] [--replace] [--trust]
+dt update verify --manifest FILE --public-key FILE [--current VERSION --platform ID] [--json]
 ```
 
+`dt update verify` checks a `daythread.update.v1` manifest against a caller-pinned
+32-byte Ed25519 public key (base64 text file) before any download or install. It is
+offline and read-only; `--current` and `--platform` together also select an artifact
+(`--json` reports `update_available` and the artifact, or `null`).
 `push` and `pull` exchange `daythread.sync.v2` bundles: a plaintext header
 (device id, op count, checksum) around an encrypted payload of ops, so the relay
 never sees per-table volume. The relay still sees only an opaque blob, and `--if-match`/`--on-conflict`
