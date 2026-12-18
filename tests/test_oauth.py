@@ -1065,6 +1065,11 @@ class OAuthBindingTest(OAuthHomeCase):
                 )
             with self.assertRaises(crypto.CryptoUnavailable):
                 oauth.device_thumbprint(self.conn, self.home)
+            with self.assertRaises(crypto.CryptoUnavailable):
+                oauth.dpop_proof(
+                    self.conn, self.home, method="POST",
+                    url="https://example.invalid/token",
+                )
         self.assertEqual(opener.calls, 0)
         names = self.conn.execute(
             "SELECT COUNT(*) FROM secrets WHERE name IN ('oauth.google.calendar', 'oauth.device_key')"
@@ -1196,6 +1201,7 @@ class OAuthDPoPTest(OAuthHomeCase):
         self.assertNotIn("authorization", headers)
         header, payload = _decode_dpop(headers["dpop"])
         self.assertEqual((header["typ"], header["alg"]), ("dpop+jwt", "ES256"))
+        self.assertEqual(set(header), {"typ", "alg", "jwk"})
         self.assertEqual(set(header["jwk"]), {"crv", "kty", "x", "y"})
         thumbprint = oauth.device_thumbprint(self.conn, self.home)
         self.assertEqual(_jwk_thumbprint(header["jwk"]), thumbprint)
@@ -1205,7 +1211,7 @@ class OAuthDPoPTest(OAuthHomeCase):
         )
         self.assertIsInstance(payload["iat"], int)
         self.assertTrue(payload["jti"])
-        self.assertNotIn("ath", payload)
+        self.assertEqual(set(payload), {"htm", "htu", "iat", "jti"})
         stored = self.stored()
         self.assertEqual(
             (stored["binding_kind"], stored["binding"]), ("dpop", thumbprint)
