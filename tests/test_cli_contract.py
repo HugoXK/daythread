@@ -90,6 +90,7 @@ DOCUMENTED_JSON_ARGV = [
     ["flags", "set", "flag", "on"],
     ["model", "local", "list"],
     ["model", "local", "status"],
+    ["model", "local", "caps"],
     ["net", "allowlist", "add", "host.example"],
     ["net", "allowlist", "ls"],
     ["net", "allowlist", "rm", "host.example"],

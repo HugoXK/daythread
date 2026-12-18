@@ -266,6 +266,10 @@ _INVENTORY_REGISTRY: Dict[
         "encrypted model response cache", "until expiry or pruned", "operational",
         "key provider model response created_at expires_at sensitivity", ("response",), {"response": "sensitive"},
     ),
+    "model_capabilities": (
+        "probed capabilities for local models", "until replaced or cleared", "operational",
+        "model caps_json checked_at", (), {},
+    ),
     "model_usage": (
         "per-call model usage telemetry", "retention window (maintenance.prune)", "operational",
         "id ts provider model task prompt_tokens completion_tokens latency_ms ok cached error", (), {"error": _CLASS_SENSITIVE},
