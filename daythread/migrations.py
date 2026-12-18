@@ -3015,6 +3015,32 @@ def _migrate_v56(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE budgets_v56 RENAME TO budgets")
 
 
+def _migrate_v57(conn: sqlite3.Connection) -> None:
+    # #630: local-time quiet windows and travel periods stored with UTC
+    # instants; additive only, so a revert needs a restored copy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS quiet_windows (
+            id        TEXT PRIMARY KEY,
+            start_utc TEXT NOT NULL,
+            end_utc   TEXT NOT NULL,
+            timezone  TEXT NOT NULL,
+            reason    TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS travel_periods (
+            id         TEXT PRIMARY KEY,
+            start_date TEXT NOT NULL,
+            end_date   TEXT NOT NULL,
+            timezone   TEXT NOT NULL
+        )
+        """
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3243,6 +3269,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         56,
         "per-channel interrupt budgets",
         _migrate_v56,
+        destructive=True,
+    ),
+    # v57: local-time quiet windows and travel periods (#630).  Additive only;
+    # a revert needs a restored copy.
+    Migration(
+        57,
+        "quiet windows and travel periods",
+        _migrate_v57,
         destructive=True,
     ),
 )
