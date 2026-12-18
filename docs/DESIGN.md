@@ -31,6 +31,7 @@ Daythread（中文：**朝夕**）是一个**本地优先、可审计、可自�
 - 核心用 **Cedar** 做策略；参考托管实现（独立仓库）用 **Temporal** 跑持久化工作流、**microVM** 做执行沙箱。
 - 所有连接器走 **MCP + OAuth broker**，连接器是「能力清单 + 风险分级」。
 - 全链路 **Run Ledger**（哈希链、可回放），作为信任与审计底座。
+- 本地 **Tracing**（slice 1）：span 只写本地 `events` ledger，不导出、不出网；模型与字段见 [`TRACING.md`](TRACING.md)。
 - 开源核心 **Apache-2.0**；托管云/企业版独立许可。
 
 **不做什么**（第一版明确排除）：全自主发送、医疗诊断、企业 RBAC、家庭共享记忆、Windows/Linux 屏幕控制。

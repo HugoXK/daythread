@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -32,6 +33,7 @@ from . import (
     dlp,
     events,
     obs,
+    otel,
     outbound,
     planner,
     policy,
@@ -103,6 +105,12 @@ def _update_state(
     fencing_token: Optional[int] = None,
 ) -> None:
     now = utc_now()
+    prior = None
+    if state in FINAL_STATES:
+        row = conn.execute(
+            "SELECT state FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        prior = row["state"] if row is not None else None
     if error is None:
         sql = "UPDATE runs SET state = ?, updated_at = ? WHERE id = ?"
         values: List[Any] = [state, now, run_id]
@@ -133,6 +141,8 @@ def _update_state(
         {"run_id": run_id, "state": state},
         commit=not conn.in_transaction,
     )
+    if state in FINAL_STATES and prior not in FINAL_STATES:
+        otel.finish_run(conn, run_id, state, error=error)
 
 
 def _lease_owner() -> str:
@@ -920,6 +930,7 @@ def _decisions(
     steps: List[Dict[str, Any]],
     taint: str = "trusted",
     consult_consent: bool = True,
+    trace: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     rules, policy_version, policy_error = _policy_rules(conn)
     items = []
@@ -952,7 +963,26 @@ def _decisions(
                     item["taint_missing"] = step_missing
             items.append(item)
             continue
-        verdict = policy.evaluate(rules, request)
+        if trace is None:
+            verdict = policy.evaluate(rules, request)
+        else:
+            attributes = {
+                "run.id": str(trace.get("run_id") or ""),
+                "step.id": str(step["id"]),
+                "policy.risk": request.risk,
+                "taint": step_taint,
+            }
+            with otel.span(
+                conn,
+                "policy.evaluate",
+                trace_id=trace["trace_id"],
+                parent_span_id=trace["parent_span_id"],
+                attributes=attributes,
+            ) as policy_span:
+                verdict = policy.evaluate(rules, request)
+                if policy_span is not None:
+                    policy_span.set_attribute("policy.decision", verdict.decision)
+                    policy_span.set_attribute("policy.rule_id", verdict.rule_id)
         spec = get_tool(step["tool"])
         outbound_effect, outbound_detail = _outbound_gate(conn, step)
         dlp_effect, dlp_detail = _dlp_gate(conn, step)
@@ -1556,7 +1586,12 @@ def propose_plan(
         if existing:
             return get_run(conn, existing["id"])
 
-    decisions = _decisions(conn, normalized, taint)
+    source = id_source or IdSource()
+    run_id = source.run_id()
+    trace_id = source.trace_id()
+    run_meta = otel.begin_run(conn, trace_id)
+    run_trace = otel.trace_from_meta(run_meta, run_id)
+    decisions = _decisions(conn, normalized, taint, trace=run_trace)
     aggregate = _aggregate(decisions)
     # #373: the approval row must say what the join decided, not what the caller
     # declared. `decisions` already carries the per-step join; collapse it once.
@@ -1574,8 +1609,6 @@ def propose_plan(
     # #284: every id and timestamp this row records comes from a source the
     # caller can replace; what was not replaced is stored on the run so a later
     # inspect can say why the ledger is not replayable byte for byte.
-    run_id = (id_source or IdSource()).run_id()
-    trace_id = (id_source or IdSource()).trace_id()
     now = (clock or Clock()).now()
     not_replayable = canonical(uninjected_sources(id_source, clock))
     single = len(normalized) == 1
@@ -1635,19 +1668,22 @@ def propose_plan(
     preview_steps = normalized if not single else None
     if has_dlp and preview_steps is not None:
         preview_steps = _redact_value(preview_steps)
+    proposed_payload = {
+        "tool": tool_name,
+        "args": preview_args,
+        "intent": _redact_text(intent) if intent else intent,
+        "risk": aggregate["risk"],
+        "taint": taint,
+        "steps": preview_steps,
+        "consent_id": decisions[0].get("consent_id") if single else None,
+    }
+    if run_meta is not None:
+        proposed_payload["otel"] = run_meta
     append_step(
         conn,
         run_id,
         "proposed" if single else "plan",
-        {
-            "tool": tool_name,
-            "args": preview_args,
-            "intent": _redact_text(intent) if intent else intent,
-            "risk": aggregate["risk"],
-            "taint": taint,
-            "steps": preview_steps,
-            "consent_id": decisions[0].get("consent_id") if single else None,
-        },
+        proposed_payload,
     )
     append_step(
         conn,
@@ -1704,6 +1740,7 @@ def propose_plan(
     if aggregate["state"] == "denied":
         obs.incr(conn, "runs.denied")
         append_step(conn, run_id, "denied", {"reason": "policy", "decisions": decisions})
+        otel.finish_run(conn, run_id, "denied")
     else:
         obs.incr(conn, "runs.pending_approval")
     return get_run(conn, run_id)
@@ -1903,6 +1940,7 @@ def approve(
         run["plan"]["steps"],
         run.get("taint") or "trusted",
         consult_consent=False,
+        trace=otel.trace_for_run(conn, run_id),
     )
     denied = next((item for item in rechecked if item["decision"] == "deny"), None)
     if denied is not None:
@@ -2043,6 +2081,7 @@ def approve(
             "scope": chosen,
         },
     )
+    otel.record_approval_wait(conn, run_id, "approved")
     execute_run(conn, home, run_id, session_id=session_id, on_progress=on_progress)
     return get_run(conn, run_id)
 
@@ -2056,6 +2095,7 @@ def reject(conn: sqlite3.Connection, run_id: str, approver: str = "user") -> Dic
         approvals.mark_rejected(conn, binding["id"], approver)
         conn.commit()
     append_step(conn, run_id, "rejection", {"approver": approver})
+    otel.record_approval_wait(conn, run_id, "rejected")
     _update_state(conn, run_id, "rejected")
     obs.audit(conn, "run.rejected", actor=approver, target=run_id, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.rejected")
@@ -3408,6 +3448,18 @@ def _measured_egress(data: Any) -> Optional[float]:
     return amount
 
 
+def _traced_step(fn):
+    """Keep step-span plumbing out of the large execution function."""
+
+    @functools.wraps(fn)
+    def wrapper(conn, home, run, step, single, *args, **kwargs):
+        with otel.step_scope(conn, run, step, single):
+            return fn(conn, home, run, step, single, *args, **kwargs)
+
+    return wrapper
+
+
+@_traced_step
 def _execute_step(
     conn: sqlite3.Connection,
     home: Path,
@@ -3424,6 +3476,7 @@ def _execute_step(
     The charge carries the egress the tool reported, the wall clock of the
     attempt that did the work, and whether that duration is an estimate (#280).
     """
+    correlation = otel.step_correlation()
     spec = get_tool(step["tool"])
     # The seconds dimension is bounded during the step, not only before the
     # next one: cap the step's own timeout at what is left in the tightest
@@ -3452,6 +3505,7 @@ def _execute_step(
                 "irreversible": False,
                 "data": replayed,
                 "idempotent_hit": True,
+                **correlation,
             },
             fencing_token=fencing_token,
         )
@@ -3597,24 +3651,29 @@ def _execute_step(
             with lease:
                 result = None
                 try:
-                    if spec.isolated:
-                        isolated = _run_isolated(
-                            conn,
-                            Path(home),
-                            run["id"],
-                            step,
-                            max(timeout, 0.1),
-                            allow_network=spec.network,
-                            profile=spec.sandbox_profile,
-                            on_progress=on_progress,
-                        )
-                        if isolated is not None:
-                            result = isolated.result
-                            sandbox_record = isolated.record
-                    if result is None:
-                        result = _run_with_timeout(
-                            spec.handler, ctx, step["args"], max(timeout, 0.1)
-                        )
+                    with otel.span(
+                        conn,
+                        "tool",
+                        attributes={"tool.name": step["tool"]},
+                    ):
+                        if spec.isolated:
+                            isolated = _run_isolated(
+                                conn,
+                                Path(home),
+                                run["id"],
+                                step,
+                                max(timeout, 0.1),
+                                allow_network=spec.network,
+                                profile=spec.sandbox_profile,
+                                on_progress=on_progress,
+                            )
+                            if isolated is not None:
+                                result = isolated.result
+                                sandbox_record = isolated.record
+                        if result is None:
+                            result = _run_with_timeout(
+                                spec.handler, ctx, step["args"], max(timeout, 0.1)
+                            )
                 except _TimerFired as exc:
                     if not capped_by_budget:
                         # The step's own timeout fired: keep the documented
@@ -3792,11 +3851,14 @@ def _execute_step(
                     ),
                 )
                 _commit_fenced(cursor, conn, run["id"], fencing_token, "idempotency result")
+        executed_payload = dict(payload)
+        if correlation:
+            executed_payload.update(correlation)
         append_step(
             conn,
             run["id"],
             "executed" if single else "step.succeeded",
-            payload,
+            executed_payload,
             fencing_token=fencing_token,
         )
         obs.incr(conn, "steps.succeeded")
