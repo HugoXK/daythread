@@ -165,9 +165,11 @@ def _backup_encrypted_file(path: Path, backup_path: Path) -> None:
     """Copy the encrypted database to a private exclusive backup atomically."""
     src_fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     dst_fd = -1
+    created = False
     try:
         try:
             dst_fd, inode = _create_private_backup(backup_path)
+            created = True
             with os.fdopen(src_fd, "rb") as src:
                 src_fd = -1
                 with os.fdopen(dst_fd, "wb") as dst:
@@ -181,7 +183,8 @@ def _backup_encrypted_file(path: Path, backup_path: Path) -> None:
                     os.close(leftover)
         _verify_private_backup(backup_path, inode)
     except Exception:
-        backup_path.unlink(missing_ok=True)
+        if created:
+            backup_path.unlink(missing_ok=True)
         raise
 
 

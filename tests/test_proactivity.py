@@ -237,6 +237,11 @@ class QuietWindowsTest(unittest.TestCase):
             self.conn, "2026-01-11", "2026-01-12", "America/New_York"
         )
         self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
+        # Equal start dates break ties by insertion order: the later row wins.
+        proactivity.add_travel_period(
+            self.conn, "2026-01-11", "2026-01-12", "Europe/Berlin"
+        )
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
 
     def test_quiet_window_validation_names_value(self):
         cases = [
@@ -263,6 +268,23 @@ class QuietWindowsTest(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("proactivity.timezone", message)
         self.assertIn("Not/AZone", message)
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-01-05T22:00:00",
+                "2026-01-06T07:00:00",
+                None,
+                "sleep",
+            )
+        self.assertIn("None", str(ctx.exception))
+        with self.assertRaises(ValidationError):
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-01-05T22:00:00",
+                "2026-01-06T07:00:00",
+                "UTC",
+                "x" * 501,
+            )
 
     def test_local_timezone_setting_without_windows_or_travel(self):
         self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 12, 0)))

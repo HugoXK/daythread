@@ -454,6 +454,12 @@ class SqlCipherTest(unittest.TestCase):
         second = self.home / "reverse.db"
         self._convert(second, to="plaintext")
         self.assertEqual(stat.S_IMODE(os.lstat(second).st_mode), 0o600)
+        # A path created after the precheck must survive the refused backup.
+        raced = self.home / "raced.db"
+        raced.write_text("keep")
+        with self.assertRaises(ValidationError):
+            sqlcipher._backup_encrypted_file(self.db, raced)
+        self.assertEqual(raced.read_text(), "keep")
 
     def test_wal_refusals(self):
         wal = Path(str(self.db) + "-wal")

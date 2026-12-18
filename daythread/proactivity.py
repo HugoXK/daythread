@@ -141,6 +141,12 @@ def _decay(conn: sqlite3.Connection) -> float:
 def _zone_or_validation(name: str, setting: Optional[str] = None) -> Any:
     if name == "UTC":
         return timezone.utc
+    if not isinstance(name, str):
+        if setting is not None:
+            raise ValidationError(
+                "setting {} has unknown timezone {!r}".format(setting, name)
+            )
+        raise ValidationError("unknown timezone: {!r}".format(name))
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError) as exc:
@@ -206,6 +212,8 @@ def add_quiet_window(
     zone = _zone_or_validation(timezone)
     if not isinstance(reason, str) or not reason.strip():
         raise ValidationError("quiet window reason must be non-empty, got {!r}".format(reason))
+    if len(reason) > 500:
+        raise ValidationError("quiet window reason must be at most 500 characters")
     start = _local_instant(local_start, zone, timezone, "local_start")
     end = _local_instant(local_end, zone, timezone, "local_end")
     if end <= start:
@@ -290,16 +298,17 @@ def _is_quiet(conn: sqlite3.Connection, moment: datetime) -> bool:
         ):
             return True
     # A travel period applies by the local date in its own zone; the most
-    # recently started matching row wins.
+    # recently started matching row wins, and equal start dates fall back to
+    # insertion order (rowid) so the tie-break is deterministic.
     zone = None
     candidates = []
-    for row in conn.execute("SELECT * FROM travel_periods").fetchall():
+    for row in conn.execute("SELECT rowid AS seq, * FROM travel_periods").fetchall():
         travel_zone = _zone_or_validation(row["timezone"])
         local_day = instant.astimezone(travel_zone).date()
         start_day = _date_or_validation(row["start_date"], "start_date")
         end_day = _date_or_validation(row["end_date"], "end_date")
         if start_day <= local_day <= end_day:
-            candidates.append((row["start_date"], row["id"], travel_zone))
+            candidates.append((row["start_date"], row["seq"], travel_zone))
     if candidates:
         candidates.sort(key=lambda item: (item[0], item[1]))
         zone = candidates[-1][2]
