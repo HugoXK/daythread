@@ -91,8 +91,8 @@ A row names:
 | `max_cost` | declared non-negative cost limit; default `0.0` |
 | `max_latency_ms` | declared positive latency limit; default `500` |
 
-`max_cost` and `max_latency_ms` are validated declarations in this slice; cost
-and latency telemetry that could enforce or score them arrives with slice 2.
+`max_cost` and `max_latency_ms` are validated declarations; `ewma_latency_ms`
+is the health signal reported below, and cost-aware scoring stays in slice 3.
 The key is absent or empty by default, and a task with no matching rows uses
 the static chain exactly as before.
 
@@ -112,7 +112,10 @@ and the first is selected. The route object returned by
 ```json
 {"task": "chat", "candidates": [
   {"provider": "local.echo", "model": "echo-1", "priority": 1,
-   "selected": true, "reason": "selected"}
+   "selected": true, "reason": "selected",
+   "health": {"success_rate": 1.0, "ewma_latency_ms": 0.0,
+              "consecutive_failures": 0, "samples": 0,
+              "breaker": "closed", "retry_after": null}}
 ], "fallback": null}
 ```
 
@@ -125,7 +128,59 @@ provider/model actually used so one route cannot read or write another
 provider's cache row. Response, usage and audit rows name the resolved
 provider/model and the task.
 
+### Route health and circuit breaker
+
+The health window and breaker are settings too, so no migration is needed:
+
+| Setting | Default | Bounds / meaning |
+|---|---|---|
+| `model.route_health.window` | `50` | integer 1–500; last N non-cached `model_usage` rows for the `(task, provider, model)` key |
+| `model.breaker.failures` | `3` | integer 1–100; consecutive failures that open the breaker |
+| `model.breaker.cooldown_s` | `300` | integer 0–86400; seconds before an open breaker allows a probe |
+| `model.route_breaker` | empty | JSON mapping `<task>\|<provider>\|<model>` to `{"failures": int, "opened_at": iso\|null, "next_probe_at": iso\|null}` |
+
+Invalid bounds or corrupt/invalid `model.route_breaker` JSON raise
+`ValidationError` naming the key (fail closed; never silently reset).
+
+Health is deterministic EWMA over the last `window` non-cached rows ordered
+newest first by `(ts DESC, id DESC)`, then walked oldest→newest: seed `v` with
+the oldest sample, then `v = 0.2 * s + 0.8 * v` for each later sample.
+`success_rate` applies the formula to `1.0` for `ok=1` and `0.0` for `ok=0`;
+`ewma_latency_ms` applies it to `latency_ms`. Cached hits (`cached=1`) are
+excluded. Empty history returns `success_rate: 1.0`, `ewma_latency_ms: 0.0`,
+`samples: 0`, `consecutive_failures: 0`. `consecutive_failures` counts trailing
+`ok=0` rows in the window. The pure function
+`route_health(conn, task, provider, model, config)` returns
+`{"success_rate", "ewma_latency_ms", "consecutive_failures", "samples",
+"breaker", "retry_after"}`. Every real non-cached call outcome updates the
+breaker entry: success resets `failures=0`, `opened_at=null` and
+`next_probe_at=null`; failure increments `failures`, and when it reaches the
+threshold opens the breaker with `opened_at=now` and
+`next_probe_at=now+cooldown_s`. Cache hits never probe and never write breaker
+state.
+
+The three breaker states are:
+
+- `closed`: failures are below the threshold; the candidate is eligible.
+- `open`: failures are at/above threshold and `now < next_probe_at`; the
+  candidate is rejected with reason `breaker-open (retry after <iso>)`, and a
+  static-chain pair is skipped the same way.
+- `half-open`: at/after `next_probe_at`; exactly one probe call is allowed with
+  reason `half-open probe` (no retry); success closes the breaker, failure
+  reopens it with a fresh `opened_at`/`next_probe_at`.
+
+Selection adds a breaker filter between the constraint/egress/sensitivity filter
+and the existing `(priority, provider, model)` rank; health never reorders
+candidates. Every candidate carries its `health` object. On the static-chain
+fallback an open `(task, provider, model)` pair is skipped (to `model.fallback`
+or fail closed); if no pair remains `chat()` raises `ProviderError` containing
+the rejection reasons. Egress/safe-mode/sensitivity checks still run before any
+probe call.
+
 ```sh
+dt config set model.route_health.window 50
+dt config set model.breaker.failures 3
+dt config set model.breaker.cooldown_s 300
 dt config set model.routes '{"routes":[{"task":"brief","provider":"local.echo","model":"echo-1","priority":1,"local_only":true,"max_cost":0.0,"max_latency_ms":500}]}'
 dt model route --task brief
 dt model route --task brief --explain
@@ -133,20 +188,23 @@ dt model route --task brief --sensitivity health --json
 ```
 
 `dt model route` prints the selected provider/model. `--explain` adds one line
-per candidate with its priority, selected flag and reason:
+per candidate with its priority, selected flag, reason, and health/breaker
+fields:
 
 ```
 selected: local.echo/echo-1
-candidate 1: local.echo/echo-1 priority=1 selected=yes reason=selected
-candidate 2: openai.compatible/gpt-4.1 priority=0 selected=no reason=rejected: egress local_only blocks remote provider
+candidate 1: local.echo/echo-1 priority=1 selected=yes reason=selected breaker=closed state=closed success_rate=1.000 latency_ms=0.0 samples=0 consecutive_failures=0 retry_after=-
+candidate 2: openai.compatible/gpt-4.1 priority=0 selected=no reason=rejected: egress local_only blocks remote provider breaker=closed state=closed success_rate=1.000 latency_ms=0.0 samples=0 consecutive_failures=0 retry_after=-
 ```
 
 When no row survives, the first line is
 `selected: <provider>/<model> (static chain)` and `fallback: static-chain`
 follows. `--json` prints the route object instead of the human lines, and an
 unknown task exits non-zero with the `ValidationError` message. The table is
-read at request time; deleting the `model.routes` setting restores the static
-chain without a migration or data rollback.
+read at request time; deleting `model.route_breaker` and resetting the health
+and breaker settings restores selection to slice-1 priority order, and
+deleting `model.routes` restores the static chain without a migration or data
+rollback.
 
 ## Deprecation policy
 

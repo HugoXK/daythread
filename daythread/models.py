@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 from uuid import uuid4
 
 from . import __version__, controls, crypto, net, obs
-from .db import canonical, get_setting, json_load, utc_now
+from .db import canonical, get_setting, json_load, set_setting, utc_now
 from .errors import BudgetExceededError, EgressDenied, ProviderError, ValidationError
 
 DEFAULTS = {
@@ -51,6 +51,12 @@ DEFAULTS = {
     # #650: optional JSON route table.  Empty means "no task routes"; the
     # static provider/fallback chain stays in charge.
     "model.routes": "",
+    # #651: route health EWMA window and per-route circuit breaker.  These are
+    # settings, not schema: no migration is needed.
+    "model.route_health.window": "50",
+    "model.breaker.failures": "3",
+    "model.breaker.cooldown_s": "300",
+    "model.route_breaker": "",
     # #317/#654: local runtime (Ollama or llama.cpp). Inert until
     # model.provider=local.ollama|local.llamacpp.
     "model.local.base_url": "http://127.0.0.1:11434",
@@ -954,6 +960,7 @@ class ModelGateway:
         egress = _setting(self.conn, "model.egress")
         if controls.safe_mode_enabled(self.conn):
             egress = "local_only"
+        route_settings = _route_runtime_settings(self.conn)
         return {
             "provider": _setting(self.conn, "model.provider"),
             "model": _setting(self.conn, "model.model"),
@@ -970,6 +977,10 @@ class ModelGateway:
             "retry_attempts": int(_setting(self.conn, "model.retry_attempts")),
             "retry_backoff": float(_setting(self.conn, "model.retry_backoff")),
             "egress": egress,
+            "route_health_window": route_settings["window"],
+            "breaker_failures": route_settings["failures"],
+            "breaker_cooldown_s": route_settings["cooldown_s"],
+            "route_breaker": route_settings["breaker"],
             "local": {
                 "base_url": _setting(self.conn, "model.local.base_url"),
                 "kind": _setting(self.conn, "model.local.kind"),
@@ -1012,6 +1023,13 @@ class ModelGateway:
         # and is classified here without constructing it (it would need the
         # API key).
         return False
+
+    def _provider_is_local_for_config(
+        self, provider_name: str, config: Dict[str, Any]
+    ) -> bool:
+        if provider_name in ("local.ollama", "local.llamacpp"):
+            return net.is_loopback_host(_local_endpoint_host(config))
+        return self._provider_is_local(provider_name)
 
     def _route_rows(self) -> List[Dict[str, Any]]:
         raw = _setting(self.conn, "model.routes")
@@ -1198,18 +1216,37 @@ class ModelGateway:
             candidate, ok, reason = self._route_candidate(
                 index, row, config, partition
             )
+            health = route_health(
+                self.conn,
+                normalized_task,
+                candidate["provider"],
+                candidate["model"],
+                config,
+            )
+            candidate["health"] = health
+            if ok:
+                breaker = health["breaker"]
+                if breaker == "open":
+                    ok = False
+                    reason = "breaker-open (retry after {})".format(
+                        health["retry_after"]
+                    )
+                elif breaker == "half-open":
+                    reason = "half-open probe"
+            candidate["reason"] = reason
             if ok:
                 accepted.append(candidate)
             else:
                 candidate["selected"] = False
-                candidate["reason"] = reason
                 rejected.append(candidate)
         accepted.sort(
             key=lambda item: (item["priority"], item["provider"], item["model"])
         )
         for index, candidate in enumerate(accepted):
             candidate["selected"] = index == 0
-            if index == 0:
+            if index == 0 and candidate["health"]["breaker"] == "half-open":
+                candidate["reason"] = "half-open probe"
+            elif index == 0:
                 candidate["reason"] = "selected"
             else:
                 candidate["reason"] = "accepted; ranked after {}/{}".format(
@@ -1291,12 +1328,33 @@ class ModelGateway:
                         )
                     )
                 budget_checked = True
+            if (
+                partition in SENSITIVE_PARTITIONS
+                and not self._provider_is_local_for_config(provider_name, config)
+            ):
+                errors.append(
+                    "{}: sensitive partition {!r} cannot route remote provider".format(
+                        provider_name, partition
+                    )
+                )
+                continue
+            breaker_state, retry_after = _breaker_state_for(
+                config, task, provider_name, model_name
+            )
+            if breaker_state == "open":
+                errors.append(
+                    "{}: breaker-open (retry after {})".format(
+                        provider_name, retry_after
+                    )
+                )
+                continue
+            pair_attempts = 1 if breaker_state == "half-open" else attempts
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
                 if provider_name == "local.ollama":
                     self._ensure_local_capabilities(provider, normalized)
-                for attempt in range(attempts):
+                for attempt in range(pair_attempts):
                     try:
                         started = time.monotonic()
                         response = provider.complete(
@@ -1335,7 +1393,7 @@ class ModelGateway:
                     except _CapabilityRefusal:
                         raise
                     except Exception:  # noqa: BLE001 - retry/fallback
-                        if attempt + 1 < attempts:
+                        if attempt + 1 < pair_attempts:
                             obs.incr(self.conn, "model.retries")
                             time.sleep(config["retry_backoff"] * (2 ** attempt))
                             continue
@@ -1355,6 +1413,7 @@ class ModelGateway:
         max_tokens: Optional[int] = None,
     ) -> Iterator[str]:
         normalized = _validate_messages(messages)
+        task = _route_task(task)
         config = self.config()
         input_chars = sum(len(item["content"]) for item in normalized)
         if input_chars > config["max_input_chars"]:
@@ -1377,6 +1436,16 @@ class ModelGateway:
         errors: List[str] = []
         for provider_name in chain:
             yielded = False
+            breaker_state, retry_after = _breaker_state_for(
+                config, task, provider_name, config["model"]
+            )
+            if breaker_state == "open":
+                errors.append(
+                    "{}: breaker-open (retry after {})".format(
+                        provider_name, retry_after
+                    )
+                )
+                continue
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
@@ -1653,6 +1722,7 @@ class ModelGateway:
             (uuid4().hex, utc_now(), provider, model, task, error),
         )
         self.conn.commit()
+        _update_breaker(self.conn, task, provider, model, False)
 
     def _record_budget(
         self,
@@ -1711,6 +1781,10 @@ class ModelGateway:
             ),
         )
         self.conn.commit()
+        if not cached:
+            _update_breaker(
+                self.conn, task, response.provider, response.model, bool(ok)
+            )
 
 
 def list_models(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -1759,6 +1833,275 @@ def ask_stream(
 
 def _setting(conn, key: str) -> str:
     return str(get_setting(conn, key, DEFAULTS[key]))
+
+
+def _coerce_route_int(value: Any, key: str, low: int, high: int) -> int:
+    number = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    elif isinstance(value, str):
+        try:
+            number = int(value.strip())
+        except ValueError:
+            number = None
+    if number is None or not low <= number <= high:
+        raise ValidationError(
+            "{} must be an integer between {} and {}, got {!r}".format(
+                key, low, high, value
+            )
+        )
+    return number
+
+
+def _route_int_setting(conn, key: str, low: int, high: int) -> int:
+    return _coerce_route_int(_setting(conn, key), key, low, high)
+
+
+def _parse_breaker_ts(key: str, value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(
+            "model.route_breaker[{!r}] timestamps must be ISO strings or null".format(key)
+        )
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValidationError(
+            "model.route_breaker[{!r}] has invalid timestamp {!r}".format(key, value)
+        ) from exc
+    if parsed.tzinfo is None:
+        raise ValidationError(
+            "model.route_breaker[{!r}] timestamp must include a timezone".format(key)
+        )
+    return parsed
+
+
+def _parse_breaker_doc(raw: Any) -> Dict[str, Dict[str, Any]]:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, str):
+        try:
+            document = json.loads(raw)
+        except ValueError as exc:
+            raise ValidationError(
+                "model.route_breaker is not valid JSON: {}".format(exc)
+            ) from exc
+    else:
+        document = raw
+    if not isinstance(document, dict):
+        raise ValidationError(
+            "model.route_breaker must be a JSON object keyed by task|provider|model"
+        )
+    parsed: Dict[str, Dict[str, Any]] = {}
+    for key, entry in document.items():
+        if not isinstance(key, str):
+            raise ValidationError("model.route_breaker keys must be strings")
+        parts = key.split("|")
+        if (
+            len(parts) != 3
+            or any(not part for part in parts)
+            or parts[0] not in ROUTE_TASKS
+        ):
+            raise ValidationError(
+                "model.route_breaker key {!r} must be task|provider|model "
+                "with a known task".format(key)
+            )
+        if not isinstance(entry, dict):
+            raise ValidationError(
+                "model.route_breaker[{!r}] must be an object".format(key)
+            )
+        if "failures" not in entry:
+            raise ValidationError(
+                "model.route_breaker[{!r}] has no failures".format(key)
+            )
+        failures = entry.get("failures")
+        if isinstance(failures, bool) or not isinstance(failures, int) or failures < 0:
+            raise ValidationError(
+                "model.route_breaker[{!r}].failures must be a non-negative integer".format(
+                    key
+                )
+            )
+        opened = _parse_breaker_ts(key, entry.get("opened_at"))
+        next_probe = _parse_breaker_ts(key, entry.get("next_probe_at"))
+        parsed[key] = {
+            "failures": failures,
+            "opened_at": opened.isoformat() if opened else None,
+            "next_probe_at": next_probe.isoformat() if next_probe else None,
+        }
+    return parsed
+
+
+def _breaker_document(conn) -> Dict[str, Dict[str, Any]]:
+    return _parse_breaker_doc(_setting(conn, "model.route_breaker"))
+
+
+def _route_runtime_settings(conn) -> Dict[str, Any]:
+    return {
+        "window": _route_int_setting(conn, "model.route_health.window", 1, 500),
+        "failures": _route_int_setting(conn, "model.breaker.failures", 1, 100),
+        "cooldown_s": _route_int_setting(
+            conn, "model.breaker.cooldown_s", 0, 86400
+        ),
+        "breaker": _breaker_document(conn),
+    }
+
+
+def _runtime_config(conn, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if config is None:
+        return _route_runtime_settings(conn)
+    if not isinstance(config, dict):
+        raise ValidationError("model route config must be an object")
+
+    def pick(key, names, low, high):
+        for name in names:
+            if name in config:
+                return _coerce_route_int(config[name], key, low, high)
+        return _route_int_setting(conn, key, low, high)
+
+    window = pick(
+        "model.route_health.window", ("route_health_window", "window"), 1, 500
+    )
+    failures = pick(
+        "model.breaker.failures", ("breaker_failures", "failures"), 1, 100
+    )
+    cooldown_s = pick(
+        "model.breaker.cooldown_s", ("breaker_cooldown_s", "cooldown_s"), 0, 86400
+    )
+    if "route_breaker" in config:
+        breaker = _parse_breaker_doc(config["route_breaker"])
+    elif "breaker" in config:
+        breaker = _parse_breaker_doc(config["breaker"])
+    else:
+        breaker = _breaker_document(conn)
+    return {
+        "window": window,
+        "failures": failures,
+        "cooldown_s": cooldown_s,
+        "breaker": breaker,
+    }
+
+
+def _breaker_entry_state(
+    key: str,
+    entry: Optional[Dict[str, Any]],
+    threshold: int,
+    now: datetime,
+):
+    if entry is None or entry["failures"] < threshold:
+        return "closed", None
+    next_iso = entry.get("next_probe_at")
+    if next_iso is None:
+        raise ValidationError(
+            "model.route_breaker[{!r}] has failures at/above threshold "
+            "without next_probe_at".format(key)
+        )
+    next_at = _parse_breaker_ts(key, next_iso)
+    if now < next_at:
+        return "open", next_iso
+    return "half-open", None
+
+
+def _breaker_state_for(
+    config: Dict[str, Any], task: str, provider: str, model: str
+):
+    key = "{}|{}|{}".format(task, provider, model)
+    entry = config.get("route_breaker", {}).get(key)
+    return _breaker_entry_state(
+        key, entry, config["breaker_failures"], datetime.now(timezone.utc)
+    )
+
+
+def route_health(
+    conn,
+    task: str,
+    provider: str,
+    model: str,
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute deterministic health and breaker state for one route key."""
+    normalized_task = _route_task(task)
+    runtime = _runtime_config(conn, config)
+    rows = conn.execute(
+        """
+        SELECT ok, latency_ms FROM model_usage
+        WHERE task = ? AND provider = ? AND model = ? AND cached = 0
+        ORDER BY ts DESC, id DESC LIMIT ?
+        """,
+        (normalized_task, provider, model, runtime["window"]),
+    ).fetchall()
+    samples = list(reversed(rows))
+    if samples:
+        success = 1.0 if samples[0]["ok"] else 0.0
+        latency = float(samples[0]["latency_ms"] or 0.0)
+        for row in samples[1:]:
+            success = 0.2 * (1.0 if row["ok"] else 0.0) + 0.8 * success
+            latency = 0.2 * float(row["latency_ms"] or 0.0) + 0.8 * latency
+        consecutive_failures = 0
+        for row in reversed(samples):
+            if row["ok"]:
+                break
+            consecutive_failures += 1
+    else:
+        success, latency, consecutive_failures = 1.0, 0.0, 0
+    key = "{}|{}|{}".format(normalized_task, provider, model)
+    breaker, retry_after = _breaker_entry_state(
+        key,
+        runtime["breaker"].get(key),
+        runtime["failures"],
+        datetime.now(timezone.utc),
+    )
+    return {
+        "success_rate": success,
+        "ewma_latency_ms": latency,
+        "consecutive_failures": consecutive_failures,
+        "samples": len(samples),
+        "breaker": breaker,
+        "retry_after": retry_after,
+    }
+
+
+def _update_breaker(
+    conn, task: str, provider: str, model: str, ok: bool
+) -> None:
+    normalized_task = _route_task(task)
+    runtime = _route_runtime_settings(conn)
+    document = runtime["breaker"]
+    key = "{}|{}|{}".format(normalized_task, provider, model)
+    entry = document.get(key) or {
+        "failures": 0,
+        "opened_at": None,
+        "next_probe_at": None,
+    }
+    if ok:
+        document[key] = {
+            "failures": 0,
+            "opened_at": None,
+            "next_probe_at": None,
+        }
+    else:
+        failures = entry["failures"] + 1
+        opened_at = entry.get("opened_at")
+        next_probe = entry.get("next_probe_at")
+        if failures >= runtime["failures"]:
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            opened_at = now.isoformat()
+            next_probe = (
+                now + timedelta(seconds=runtime["cooldown_s"])
+            ).isoformat()
+        document[key] = {
+            "failures": failures,
+            "opened_at": opened_at,
+            "next_probe_at": next_probe,
+        }
+    set_setting(
+        conn,
+        "model.route_breaker",
+        json.dumps(document, sort_keys=True, separators=(",", ":")),
+    )
 
 
 def _route_task(task: Any) -> str:

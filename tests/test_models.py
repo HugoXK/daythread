@@ -1620,5 +1620,331 @@ class LocalLlamaCppTest(unittest.TestCase):
             self.assertIn("llamacpp", str(raised.exception))
 
 
+def seed_usage(conn, rows, task="chat", provider="test.a", model="a-1"):
+    for index, (ok, latency, cached) in enumerate(rows, 1):
+        conn.execute(
+            "INSERT INTO model_usage(id, ts, provider, model, task, prompt_tokens, completion_tokens,"
+            " latency_ms, ok, cached, error) VALUES(?, ?, ?, ?, ?, 1, 1, ?, ?, ?, NULL)",
+            ("u{}".format(index), "2026-01-01T00:00:{:02d}+00:00".format(index),
+             provider, model, task, latency, 1 if ok else 0, 1 if cached else 0),
+        )
+    conn.commit()
+
+
+def breaker_doc(*keys, failures=3, next_probe="2999-01-01T00:00:00+00:00"):
+    entry = {"failures": failures, "opened_at": "2026-01-01T00:00:00+00:00", "next_probe_at": next_probe}
+    return {key: entry for key in keys}
+
+
+def failing_provider():
+    provider = mock.Mock()
+    provider.name = "test.a"
+    provider.local = True
+    provider.complete.side_effect = RuntimeError("probe failed")
+    return provider
+
+
+class _RouteBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        self.gateway = models.ModelGateway(self.conn)
+        self.messages = [{"role": "user", "content": "hi"}]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _set_breaker(self, *keys, **kw):
+        set_setting(self.conn, "model.route_breaker", json.dumps(breaker_doc(*keys, **kw)))
+
+    def _stored(self):
+        row = self.conn.execute("SELECT value FROM settings WHERE key = 'model.route_breaker'").fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def _configure(self, values):
+        for key, value in values.items():
+            set_setting(self.conn, key, value)
+
+    def _routes(self, *rows):
+        set_setting(self.conn, "model.routes", json.dumps({"routes": list(rows)}))
+
+    def _health(self, provider="test.a", model="a-1", task="chat"):
+        return models.route_health(self.conn, task, provider, model, self.gateway.config())
+
+
+class RouteHealthTest(_RouteBase):
+    """#651: health EWMA from model_usage rows and the per-route breaker."""
+
+    def test_ewma_formula_and_cached_exclusion(self):
+        seed_usage(self.conn, [(True, 100, False), (True, 999, True), (False, 300, False), (True, 500, False)])
+        health = self._health()
+        self.assertEqual(health["samples"], 3)
+        self.assertAlmostEqual(health["success_rate"], 0.84)
+        self.assertAlmostEqual(health["ewma_latency_ms"], 212.0)
+        self.assertEqual(health["consecutive_failures"], 0)
+        self.assertEqual(health["breaker"], "closed")
+        self.assertIsNone(health["retry_after"])
+        empty = self._health(model="no-history")
+        self.assertEqual((empty["samples"], empty["consecutive_failures"], empty["success_rate"], empty["ewma_latency_ms"], empty["breaker"]), (0, 0, 1.0, 0.0, "closed"))
+        set_setting(self.conn, "model.route_health.window", "2")
+        health = self._health()
+        self.assertEqual(health["samples"], 2)
+        self.assertAlmostEqual(health["success_rate"], 0.2)
+        self.assertAlmostEqual(health["ewma_latency_ms"], 340.0)
+
+    def test_consecutive_failures_counts_trailing_rows(self):
+        seed_usage(self.conn, [(True, 10, False), (False, 20, False), (False, 30, False), (True, 5, True)])
+        health = self._health()
+        self.assertEqual((health["samples"], health["consecutive_failures"]), (3, 2))
+        self.assertAlmostEqual(health["success_rate"], 0.64)
+
+    def test_breaker_opens_on_threshold(self):
+        self._configure({"model.provider": "test.a", "model.model": "a-1", "model.retry_attempts": "1",
+                         "model.breaker.failures": "2", "model.breaker.cooldown_s": "300"})
+        provider = failing_provider()
+        gateway = models.ModelGateway(self.conn, {"test.a": provider})
+        for _ in range(2):
+            with self.assertRaises(ProviderError):
+                gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(provider.complete.call_count, 2)
+        health = models.route_health(self.conn, "chat", "test.a", "a-1", gateway.config())
+        self.assertEqual((health["breaker"], health["consecutive_failures"]), ("open", 2))
+        self.assertIsNotNone(health["retry_after"])
+        stored = self._stored()["chat|test.a|a-1"]
+        self.assertEqual(stored["failures"], 2)
+        self.assertIsNotNone(stored["opened_at"])
+        self.assertIsNotNone(stored["next_probe_at"])
+        with self.assertRaises(ProviderError) as caught:
+            gateway.chat(self.messages, use_cache=False)
+        self.assertIn("breaker-open", str(caught.exception))
+        self.assertIn(stored["next_probe_at"], str(caught.exception))
+        self.assertEqual(provider.complete.call_count, 2)
+
+    def test_open_breaker_skips_candidate_without_call(self):
+        a, b = RouteProvider("test.a"), RouteProvider("test.b")
+        gateway = models.ModelGateway(self.conn, {"test.a": a, "test.b": b})
+        self._routes(route_row(provider="test.a", model="a-1", priority=0), route_row(provider="test.b", model="b-1", priority=1))
+        self._set_breaker("chat|test.a|a-1")
+        decision = gateway.route("chat")
+        by = {item["provider"]: item for item in decision["candidates"]}
+        self.assertFalse(by["test.a"]["selected"])
+        self.assertEqual(by["test.a"]["reason"], "breaker-open (retry after 2999-01-01T00:00:00+00:00)")
+        self.assertEqual(by["test.a"]["health"]["breaker"], "open")
+        self.assertTrue(by["test.b"]["selected"])
+        self.assertEqual(by["test.b"]["health"]["breaker"], "closed")
+        response = gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(response.provider, "test.b")
+        self.assertEqual((a.calls, b.calls), (0, 1))
+
+    def test_half_open_allows_single_probe_and_reopens_on_failure(self):
+        self._configure({"model.retry_attempts": "2", "model.breaker.failures": "3",
+                         "model.provider": "test.a", "model.model": "a-1"})
+        provider = failing_provider()
+        gateway = models.ModelGateway(self.conn, {"test.a": provider})
+        self._routes(route_row(provider="test.a", model="a-1", priority=0))
+        self._set_breaker("chat|test.a|a-1", failures=3, next_probe="2000-01-01T00:00:00+00:00")
+        candidate = gateway.route("chat")["candidates"][0]
+        self.assertTrue(candidate["selected"])
+        self.assertEqual(candidate["reason"], "half-open probe")
+        self.assertEqual(candidate["health"]["breaker"], "half-open")
+        with self.assertRaises(ProviderError):
+            gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(provider.complete.call_count, 1)
+        self.assertEqual(self._health()["breaker"], "open")
+        with self.assertRaises(ProviderError) as caught:
+            gateway.chat(self.messages, use_cache=False)
+        self.assertIn("breaker-open", str(caught.exception))
+        self.assertEqual(provider.complete.call_count, 1)
+
+    def test_success_closes_breaker_and_cache_hit_is_ignored(self):
+        provider = RouteProvider("test.a")
+        gateway = models.ModelGateway(self.conn, {"test.a": provider}, home=Path(self.tmp.name))
+        self._routes(route_row(provider="test.a", model="a-1", priority=0))
+        past = "2000-01-01T00:00:00+00:00"
+        self._set_breaker("chat|test.a|a-1", failures=3, next_probe=past)
+        first = gateway.chat(self.messages, use_cache=False)
+        self.assertEqual((first.provider, provider.calls), ("test.a", 1))
+        health = models.route_health(self.conn, "chat", "test.a", "a-1", gateway.config())
+        self.assertEqual((health["breaker"], health["consecutive_failures"]), ("closed", 0))
+        if not crypto.HAVE_CRYPTO:
+            return
+        self._set_breaker("chat|test.a|a-1", failures=3, next_probe=past)
+        second = gateway.chat([{"role": "user", "content": "cached"}], use_cache=True)
+        self.assertFalse(second.cached)
+        self.assertEqual(provider.calls, 2)
+        self._set_breaker("chat|test.a|a-1", failures=3, next_probe=past)
+        hit = gateway.chat([{"role": "user", "content": "cached"}], use_cache=True)
+        self.assertTrue(hit.cached)
+        self.assertEqual(provider.calls, 2)
+        health = models.route_health(self.conn, "chat", "test.a", "a-1", gateway.config())
+        self.assertEqual(health["breaker"], "half-open")
+        self.assertIsNone(health["retry_after"])
+
+
+class RouterHealthTest(_RouteBase):
+    """#651: route()/chat()/CLI honor health and the breaker."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = RouteProvider("test.a")
+        self.b = RouteProvider("test.b")
+        self.c = RouteProvider("test.c")
+        self.remote = RouteProvider("test.remote", local=False)
+        self.gateway = models.ModelGateway(
+            self.conn,
+            {"test.a": self.a, "test.b": self.b, "test.c": self.c, "test.remote": self.remote},
+        )
+
+    def _candidate(self, decision, provider):
+        return next(item for item in decision["candidates"] if item["provider"] == provider)
+
+    def test_route_rejects_open_breaker_and_selects_next_healthy(self):
+        self._routes(
+            route_row(provider="test.a", model="a-1", priority=0),
+            route_row(provider="test.b", model="b-1", priority=1),
+        )
+        self._set_breaker("chat|test.a|a-1")
+        decision = self.gateway.route("chat")
+        self.assertFalse(self._candidate(decision, "test.a")["selected"])
+        self.assertIn("breaker-open", self._candidate(decision, "test.a")["reason"])
+        self.assertTrue(self._candidate(decision, "test.b")["selected"])
+        self.assertEqual(self._candidate(decision, "test.b")["reason"], "selected")
+        response = self.gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(response.provider, "test.b")
+        self.assertEqual((self.a.calls, self.b.calls), (0, 1))
+
+    def test_all_open_falls_back_to_static_chain_with_reasons(self):
+        set_setting(self.conn, "model.provider", "test.c")
+        set_setting(self.conn, "model.model", "c-1")
+        self._routes(route_row(provider="test.a", model="a-1", priority=0), route_row(provider="test.b", model="b-1", priority=1))
+        self._set_breaker("chat|test.a|a-1", "chat|test.b|b-1")
+        decision = self.gateway.route("chat")
+        self.assertEqual(decision["fallback"], "static-chain")
+        self.assertTrue(all(not item["selected"] and item["reason"].startswith("breaker-open (retry after ") for item in decision["candidates"]))
+        response = self.gateway.chat(self.messages, use_cache=False)
+        self.assertEqual((response.provider, response.model), ("test.c", "c-1"))
+        self.assertEqual((self.a.calls, self.b.calls, self.c.calls), (0, 0, 1))
+
+    def test_static_chain_skips_open_breaker_and_fails_closed(self):
+        self._configure({"model.provider": "test.a", "model.model": "a-1", "model.fallback": "test.b", "model.retry_attempts": "1"})
+        self._set_breaker("chat|test.a|a-1", "chat|test.b|a-1")
+        with self.assertRaises(ProviderError) as caught:
+            self.gateway.chat(self.messages, use_cache=False)
+        message = str(caught.exception)
+        for part in ("breaker-open", "test.a", "test.b"):
+            self.assertIn(part, message)
+        self.assertEqual((self.a.calls, self.b.calls), (0, 0))
+        usage = self.conn.execute("SELECT COUNT(*) FROM model_usage").fetchone()[0]
+        self.assertEqual(usage, 0)
+        self._set_breaker("chat|test.a|a-1")
+        response = self.gateway.chat(self.messages, use_cache=False)
+        self.assertEqual((response.provider, self.a.calls, self.b.calls), ("test.b", 0, 1))
+
+    def test_egress_still_blocks_before_probe(self):
+        self._configure({"model.provider": "test.a", "model.model": "a-1"})
+        self._routes(route_row(provider="test.remote", model="remote-1", priority=0), route_row(provider="test.a", model="a-1", priority=1))
+        self._set_breaker("chat|test.remote|remote-1", next_probe="2000-01-01T00:00:00+00:00")
+        set_setting(self.conn, "model.egress", "local_only")
+        decision = self.gateway.route("chat")
+        remote = self._candidate(decision, "test.remote")
+        self.assertFalse(remote["selected"])
+        self.assertIn("local_only", remote["reason"])
+        self.assertTrue(self._candidate(decision, "test.a")["selected"])
+        self.assertEqual(remote["health"]["breaker"], "half-open")
+        self.gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(self.remote.calls, 0)
+        set_setting(self.conn, "model.egress", "allow")
+        decision = self.gateway.route("chat", sensitivity="health")
+        remote = self._candidate(decision, "test.remote")
+        self.assertFalse(remote["selected"])
+        self.assertIn("sensitive", remote["reason"])
+        self.gateway.chat(self.messages, sensitivity="health", use_cache=False)
+        self.assertEqual(self.remote.calls, 0)
+        self._routes()
+        set_setting(self.conn, "model.provider", "test.remote")
+        set_setting(self.conn, "model.model", "remote-1")
+        set_setting(self.conn, "model.fallback", "test.a")
+        self._set_breaker("chat|test.remote|remote-1", next_probe="2000-01-01T00:00:00+00:00")
+        before = self.a.calls
+        response = self.gateway.chat(self.messages, sensitivity="health", use_cache=False)
+        self.assertEqual((response.provider, response.model, self.remote.calls, self.a.calls), ("test.a", "remote-1", 0, before + 1))
+
+    def _cli_home(self, breaker=None, usage=None):
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        code, _, err = run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        conn = connect(home / "daythread.db")
+        try:
+            self._routes_for_cli(conn)
+            if breaker:
+                set_setting(conn, "model.route_breaker", json.dumps(breaker))
+            if usage:
+                seed_usage(conn, usage, provider="local.echo", model="echo-1")
+        finally:
+            conn.close()
+        return home
+
+    @staticmethod
+    def _routes_for_cli(conn):
+        rows = [route_row(task="brief", provider="openai.compatible", model="gpt-4.1", priority=0),
+                route_row(task="brief", provider="local.echo", model="echo-1", priority=1)]
+        set_setting(conn, "model.routes", json.dumps({"routes": rows}))
+
+    def test_cli_route_explain_shows_health_and_breaker(self):
+        home = self._cli_home(breaker=breaker_doc("brief|openai.compatible|gpt-4.1"),
+                              usage=[(True, 40, False), (True, 60, False)])
+        code, out, err = run_cli(["--home", str(home), "model", "route", "--task", "brief", "--explain"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("selected: local.echo/echo-1", out)
+        self.assertIn("openai.compatible/gpt-4.1", out)
+        for part in ("breaker=open", "state=open", "success_rate=", "latency", "breaker=closed", "retry_after=2999-01-01T00:00:00+00:00"):
+            self.assertIn(part, out)
+
+    def test_cli_route_json_has_health_fields(self):
+        home = self._cli_home(breaker=breaker_doc("brief|openai.compatible|gpt-4.1"))
+        code, out, err = run_cli(["--home", str(home), "model", "route", "--task", "brief", "--json"])
+        self.assertEqual(code, 0, err)
+        document = json.loads(out)
+        self.assertEqual(set(document), {"task", "candidates", "fallback"})
+        by = {item["provider"]: item for item in document["candidates"]}
+        self.assertEqual(set(by["openai.compatible"]["health"]), {"success_rate", "ewma_latency_ms", "consecutive_failures", "samples", "breaker", "retry_after"})
+        self.assertEqual(by["openai.compatible"]["health"]["breaker"], "open")
+        self.assertEqual(by["local.echo"]["health"]["breaker"], "closed")
+        self.assertTrue(by["local.echo"]["selected"])
+
+    def test_invalid_window_threshold_and_corrupt_breaker_json_rejected(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        cases = [
+            ("model.route_health.window", "0"),
+            ("model.route_health.window", "501"),
+            ("model.route_health.window", "many"),
+            ("model.breaker.failures", "0"),
+            ("model.breaker.failures", "101"),
+            ("model.breaker.cooldown_s", "-1"),
+            ("model.breaker.cooldown_s", "86401"),
+            ("model.route_breaker", "{not-json"),
+            ("model.route_breaker", "[]"),
+            ("model.route_breaker", '{"bad": []}'),
+            ("model.route_breaker", '{"chat|test.a|a-1": {"failures": "x"}}'),
+        ]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                set_setting(self.conn, key, value)
+                try:
+                    for call in (
+                        lambda: self.gateway.route("chat"),
+                        lambda: self.gateway.chat(self.messages, task="chat", use_cache=False),
+                    ):
+                        with self.assertRaises(ValidationError) as caught:
+                            call()
+                        self.assertIn(key, str(caught.exception))
+                finally:
+                    self.conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+                    self.conn.commit()
+        self.assertEqual(self.a.calls, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
