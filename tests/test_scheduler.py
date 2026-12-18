@@ -34,14 +34,16 @@ class SchedulerTest(unittest.TestCase):
         self.assertFalse(result["already_ran"])
         self.assertIn(result["status"], ("delivered", "queued"))
         notifications = scheduler.list_notifications(self.conn)
-        self.assertEqual(len(notifications), 1)
-        self.assertEqual(notifications[0]["kind"], "morning")
-        if notifications[0]["status"] == "delivered":
+        self.assertEqual(len(notifications), 2)
+        by_kind = {item["kind"]: item for item in notifications}
+        morning = by_kind["morning"]
+        self.assertIn("proactive_digest", by_kind)
+        if morning["status"] == "delivered":
             self.assertTrue((self.home / "outbox" / "notifications.jsonl").exists())
 
         again = scheduler.tick(self.conn, self.home, "morning", now=MORNING)
         self.assertTrue(again["already_ran"])
-        self.assertEqual(len(scheduler.list_notifications(self.conn)), 1)
+        self.assertEqual(len(scheduler.list_notifications(self.conn)), 2)
 
     def test_night_tick_is_queued(self):
         result = scheduler.tick(self.conn, self.home, "morning", now=NIGHT)
@@ -53,7 +55,8 @@ class SchedulerTest(unittest.TestCase):
     def test_evening_tick(self):
         result = scheduler.tick(self.conn, self.home, "evening", now=EVENING)
         self.assertEqual(result["job"], "evening")
-        self.assertEqual(len(scheduler.list_notifications(self.conn)), 1)
+        kinds = {item["kind"] for item in scheduler.list_notifications(self.conn)}
+        self.assertEqual(kinds, {"evening", "proactive_digest"})
 
     def test_maintenance(self):
         result = scheduler.tick(self.conn, self.home, "maintenance", now=NIGHT)
