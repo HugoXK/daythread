@@ -108,6 +108,7 @@ DOCUMENTED_JSON_ARGV = [
     ["signal", "add", "--source", "s", "--kind", "k"],
     ["otel", "status"],
     ["otel", "trace", "1"],
+    ["update", "verify", "--manifest", "m.json", "--public-key", "m.pub"],
 ]
 
 

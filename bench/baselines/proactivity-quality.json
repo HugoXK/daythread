@@ -1,0 +1,12 @@
+{
+  "format": "daythread.proactivity_quality.baseline.v1",
+  "version": 1,
+  "git": {"sha": "a0513db6bcd52085709a67f98a15ed147f72ca0f"},
+  "seed": 0,
+  "command": "python3 scripts/evaluate_proactivity_quality.py --stream bench/streams/proactivity/<stream>.json --json",
+  "streams": {
+    "stream-ci": {"bandit": {"budget_violations": 0, "coverage": 1.0, "fp_per_day": 0.0, "interruption_cost": 0.0, "precision_at_anchor": 1.0, "recall_must": 1.0}, "ci95": {"fp_per_day": [0.0, 0.0], "interruption_cost": [0.0, 0.0], "precision_at_anchor": [0.0, 0.0], "recall_must": [0.0, 0.0]}, "delta": {"fp_per_day": 0.0, "interruption_cost": 0.0, "precision_at_anchor": 0.0, "recall_must": 0.0}, "gate": "passed", "replay_identical": true, "static": {"budget_violations": 0, "coverage": 1.0, "fp_per_day": 0.0, "interruption_cost": 0.0, "precision_at_anchor": 1.0, "recall_must": 1.0}},
+    "stream-8weeks": {"bandit": {"budget_violations": 0, "coverage": 1.0, "fp_per_day": 0.017857142857142856, "interruption_cost": 0.008928571428571428, "precision_at_anchor": 0.975609756097561, "recall_must": 1.0}, "ci95": {"fp_per_day": [-0.053571, 0.0], "interruption_cost": [-0.128571, 0.0], "precision_at_anchor": [0.0, 0.076923], "recall_must": [0.0, 0.0]}, "delta": {"fp_per_day": -0.017857, "interruption_cost": -0.042857, "precision_at_anchor": 0.023229, "recall_must": 0.0}, "gate": "passed", "replay_identical": true, "static": {"budget_violations": 0, "coverage": 1.0, "fp_per_day": 0.03571428571428571, "interruption_cost": 0.05178571428571429, "precision_at_anchor": 0.9523809523809523, "recall_must": 1.0}},
+    "stream-adversarial": {"bandit": {"budget_violations": 0, "coverage": 1.0, "fp_per_day": 0.0, "interruption_cost": 0.0, "precision_at_anchor": 1.0, "recall_must": 1.0}, "ci95": {"fp_per_day": [0.0, 0.0], "interruption_cost": [0.0, 0.0], "precision_at_anchor": [0.0, 0.0], "recall_must": [0.0, 0.0]}, "delta": {"fp_per_day": 0.0, "interruption_cost": 0.0, "precision_at_anchor": 0.0, "recall_must": 0.0}, "gate": "passed", "replay_identical": true, "static": {"budget_violations": 0, "coverage": 1.0, "fp_per_day": 0.0, "interruption_cost": 0.0, "precision_at_anchor": 1.0, "recall_must": 1.0}}
+  }
+}

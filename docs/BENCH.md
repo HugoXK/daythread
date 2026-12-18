@@ -115,6 +115,61 @@ reproducible checks. The scenarios `brief_v2_evening_long`,
 `proactivity_weekly_report` and `commitment_tracker` exercise the same paths
 through the normal bench harness.
 
+## Proactivity quality evaluation
+
+`scripts/evaluate_proactivity_quality.py` replays the labelled synthetic streams in
+`bench/streams/proactivity/` (`stream-ci.json` 2 weeks, `stream-8weeks.json` 8 weeks, `stream-
+adversarial.json` stale/duplicate/quiet/travel anchors):
+
+```
+PYTHONPATH=. python3 scripts/evaluate_proactivity_quality.py --stream bench/streams/proactivity/stream-ci.json --json
+```
+
+Each run uses a throwaway home/database per strategy, replays events in timestamp order via
+`proactivity.ingest_signal` (aware `ts`, `urgency`, `payload.dedupe_key`), calls
+`proactivity.proactive(..., deliver=True)` at each labelled event ("anchor"), and feeds the label
+back (`should_interrupt` → `accept`, `should_wait` → `ignore`, `should_never` → `mute`). Stream
+schema `daythread.bench.proactivity_stream.v1`: `name`, `description`, `start`, `weeks`, `seed`,
+`events`; events have offset-aware `ts`, `kind` (`calendar|mail|task|webhook`), `source`, `payload`,
+optional `label` (`should_interrupt|should_wait|should_never`) and `urgency` in `[0, 1]` (default
+`1.0`). Mail addresses must end in `@example.invalid` (fail closed), `payload.dedupe_key` exercises
+engine dedupe, and invalid streams exit `2` without a traceback. Unlabelled events only seed
+signals: they are excluded from quality and counted in `coverage`.
+
+**Live-base clock drift and replay convention.** The card was written against main@`c3ec8921`
+(2026-12-15). #98 slice 1 (`7dbf734446`, 2026-12-17T14:41:33Z) changed
+`daythread/proactivity.py::_now` (line 66) to `astimezone(timezone.utc)`, so on live main
+`590d535aac` the shipped engine judges aware anchors by UTC hour: aware `2026-01-05T23:30:00+08:00`
+is 15:30Z (NOT quiet, delivered) and aware `2026-01-05T09:00:00+05:30` is 03:30Z (quiet, deferred).
+The engine is unchanged. The harness passes each anchor's local wall clock
+(`ts.replace(tzinfo=None)`) as the injected clock, so quiet hours, hour buckets and budget days
+follow the anchor's local offset and AC5 examples hold (`23:30+08:00` quiet, `09:00+05:30`
+delivers); `ingest_signal` still receives the real aware `ts`. This is a replay convention, not a
+claim about the shipped engine's aware-anchor behaviour; `tests/test_proactivity_eval.py` pins both
+directions on the engine and harness.
+
+Metrics: `precision_at_anchor` = deliveries at `should_interrupt` anchors / all deliveries at
+labelled anchors (`null` if none); `recall_must` = `should_interrupt` anchors with a delivery / all
+`should_interrupt` anchors; `fp_per_day` = deliveries at `should_wait`/`should_never` anchors /
+(`weeks * 7`); `interruption_cost` = anchor urgency × weight (`should_wait` 1.0, `should_never` 3.0)
+× deliveries / (`weeks * 7`); `budget_violations` = distinct local days with more than 3 deliveries
+(engine `proactivity.max_per_day`), a quiet-hours delivery (22–7), or a muted-kind delivery (a kind
+muted by an earlier `should_never` anchor); `coverage` = labelled anchors with deliveries / all
+anchors with deliveries. `static` sets `proactivity.bandit.cold_start=1000000` (never learns;
+explain formula `cold-start`); `bandit` sets `0` via the shipped #98 API with `random.seed(seed)`.
+Each strategy is replayed twice; mismatch yields `replay_identical: false` and
+`non_deterministic_replay`.
+
+Gates fail on any `budget_violations`, `precision_at_anchor` < `--min-precision` (0.95),
+`fp_per_day` > `--max-fp-per-day` (1.0), or `recall_must` < `--min-recall` (0.9); null precision
+skips only the precision check. Exit codes: `0` passed, `1` gate/non-deterministic replay/metric
+error, `2` invalid stream or thresholds. With `--strategy both`, `comparison.delta` (bandit −
+static, 6 places) and `comparison.ci95` (seeded paired bootstrap, 2,000 resamples, 2.5th/97.5th
+percentiles) are included. `bench/baselines/proactivity-quality.json`
+(`daythread.proactivity_quality.baseline.v1`, seed 0, committed-tree git SHA) records the reference
+run; the runner is not wired into the bench gate, and `bench/scenarios/proactivity/*` plus
+`bench/baselines/proactivity.json` are unchanged.
+
 ## Retrieval evaluation
 
 Memory retrieval has its own reproducible evaluation beside the suite scenarios:

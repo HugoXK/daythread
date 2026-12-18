@@ -197,6 +197,7 @@ dt compliance evidence [--out FILE]
 dt fact list|search ... [--include-sensitive]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
 dt restore <file> [--verify | --drill] [--replace] [--trust] [--passphrase-env ...]
+dt update verify --manifest FILE --public-key FILE [--current VERSION --platform ID] [--json]
 dt serve [--host 127.0.0.1] [--port 8765] [--print-token] [--rotate-token]
          [--certfile cert.pem --keyfile key.pem]
 ```
