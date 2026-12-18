@@ -4743,6 +4743,9 @@ def _connector_token(args: argparse.Namespace, conn, home: Path) -> None:
             item["expired"], item["token_version"],
         ))
         print("  last_refresh_at: {}".format(item["last_refresh_at"] or "never"))
+        print("  binding: {}  storage: {}".format(item["binding"], item["storage"]))
+        if item["binding_mismatch"]:
+            print("  binding_mismatch: true")
         print("  scopes:          {}".format(", ".join(item["scopes"]) or "none"))
         if item["disconnected_reason"]:
             print("  disconnected:    {}".format(item["disconnected_reason"]))
