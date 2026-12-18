@@ -24,7 +24,7 @@
 | `dt model list\|usage` | model config and usage |
 | `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
 | `dt model route --task T [--sensitivity P] [--explain] [--json]` | resolve and explain the route for a task (see below) |
-| `dt model local list\|status [--json]` | local Ollama models and runtime health (see below) |
+| `dt model local list\|status\|caps [--model M] [--require CAP[,CAP...]] [--json]` | local Ollama models, runtime health and model capabilities (see below) |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 | `dt profile run <scenario> [--json]` | wall/CPU/RSS/allocations + query-plan gate (see [`docs/PERFORMANCE.md`](PERFORMANCE.md)) |
@@ -202,6 +202,27 @@ is refused rather than followed, the body is capped at 1 MiB, and
 `model.egress=local_only` refuses a remote runtime regardless of those two
 settings. A stopped runtime is never started automatically; the only advice is
 `ollama serve`.
+
+`dt model local caps [--model M] [--require CAP[,CAP...]] [--json]` probes
+`POST {base_url}/api/show` for the named, configured or first-discovered model
+and stores the row in `model_capabilities` (replacing a stale one). It prints
+`model`, `context_length`, `streaming`, `json_mode`, `tool_calling` and
+`checked_at`. `context_length` is the largest positive integer among
+`model_info` values whose key ends in `.context_length`. `streaming` and
+`json_mode` are `"completion" in capabilities`; Ollama's `format: json` is
+accepted for completion models and the wire has no separate JSON flag, so we do
+not claim one the server did not report. `tool_calling` is
+`"tools" in capabilities`. `--require` exits non-zero when a stored capability is
+missing or unknown.
+
+Before a real (non-cache-hit) `local.ollama` call the gateway ensures the row
+exists, probing once and storing it. It refuses with a provider error when
+`_estimate_tokens(json.dumps(normalized))` exceeds `context_length`, and requires
+`tool_calling` for tool-bearing messages. Probe and refusal run before
+`/chat/completions`; a refusal never falls back to `local.echo` or another
+provider, and a cache hit is served without probing. A runtime without
+`/api/show` (HTTP 404) reports that error from `caps`; tool-bearing prompts are
+still refused there because tool support cannot be verified.
 
 ## Message catalogs
 

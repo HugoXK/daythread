@@ -1,13 +1,16 @@
+import contextlib
 import io
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from daythread import controls, crypto, models
+from daythread import cli, controls, crypto, migrations, models
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import BudgetExceededError, ProviderError, ValidationError
@@ -68,6 +71,90 @@ class RemoteProvider:
 
     def complete(self, model, messages, temperature, max_tokens):
         return models.ModelResponse("remote", self.name, model)
+
+
+class CountingProvider:
+    name = "local.echo"
+    local = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, model, messages, temperature, max_tokens):
+        self.calls += 1
+        return models.ModelResponse("counted", self.name, model)
+
+
+class _CapabilityHandler(BaseHTTPRequestHandler):
+    def _send(self, data, status=200):
+        if not isinstance(data, bytes):
+            data = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/api/tags":
+            self._send({"models": [{"name": name} for name in self.server.models]})
+        else:
+            self._send({"error": "not found"}, 404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/api/show":
+            self.server.show_bodies.append(payload)
+            if self.server.show_redirect:
+                self.send_response(302)
+                self.send_header("Location", "http://example.com/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send(self.server.show_payload)
+            return
+        if self.path == "/chat/completions":
+            self.server.chat_bodies.append(payload)
+            self._send(
+                {
+                    "model": payload["model"],
+                    "choices": [{"message": {"content": "hi there"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 7},
+                }
+            )
+            return
+        self._send({"error": "not found"}, 404)
+
+    def log_message(self, *args):
+        return None
+
+
+class _CapabilityServer:
+    def __init__(self):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _CapabilityHandler)
+        self.httpd.models = ["llama3.2:1b"]
+        self.httpd.show_bodies = []
+        self.httpd.chat_bodies = []
+        self.httpd.show_payload = {
+            "model_info": {"llama.context_length": 8192},
+            "capabilities": ["completion", "tools"],
+        }
+        self.httpd.show_redirect = False
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:{}".format(self.httpd.server_address[1])
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
 
 
 class ModelsTest(unittest.TestCase):
@@ -822,6 +909,345 @@ class RouterTest(unittest.TestCase):
         self.assertIn("bogus", err)
         for task in ("chat", "brief", "extract", "plan", "classify"):
             self.assertIn(task, err)
+
+
+class CapabilitiesMigrationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_model_capabilities_table_upsert_and_pins(self):
+        self.assertEqual(migrations.LATEST_VERSION, 59)
+        entry = migrations.MIGRATIONS[-1]
+        self.assertEqual(
+            (entry.version, entry.name, entry.destructive),
+            (59, "model capabilities", True),
+        )
+        columns = {
+            row["name"]: row
+            for row in self.conn.execute(
+                "PRAGMA table_info(model_capabilities)"
+            ).fetchall()
+        }
+        self.assertEqual(set(columns), {"model", "caps_json", "checked_at"})
+        self.assertEqual(
+            [row["name"] for row in columns.values() if row["pk"]], ["model"]
+        )
+        first = {
+            "model": "llama3.2:1b",
+            "context_length": 8192,
+            "streaming": True,
+            "json_mode": True,
+            "tool_calling": False,
+            "checked_at": "2026-12-18T00:00:00Z",
+        }
+        models.store_capabilities(self.conn, first)
+        self.assertEqual(
+            models.get_capabilities(self.conn, "llama3.2:1b"), first
+        )
+        second = dict(
+            first,
+            context_length=4096,
+            tool_calling=True,
+            checked_at="2026-12-18T00:01:00Z",
+        )
+        models.store_capabilities(self.conn, second)
+        rows = self.conn.execute(
+            "SELECT model, caps_json, checked_at FROM model_capabilities"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["model"], "llama3.2:1b")
+        self.assertEqual(json.loads(rows[0]["caps_json"]), second)
+        self.assertEqual(rows[0]["checked_at"], "2026-12-18T00:01:00Z")
+        self.assertIsNone(models.get_capabilities(self.conn, "other:1b"))
+
+
+class LocalCapabilitiesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        self.addCleanup(self.conn.close)
+        init_db(self.conn)
+
+    def set(self, key, value):
+        set_setting(self.conn, key, str(value))
+
+    def configure(self, server):
+        self.set("model.provider", "local.ollama")
+        self.set("model.model", "")
+        self.set("model.retry_attempts", "1")
+        self.set("model.local.base_url", server.url)
+        self.set("model.local.model", "llama3.2:1b")
+
+    def _cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["--home", str(self.home)] + list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def _cli_set(self, key, value):
+        code, out, err = self._cli("config", "set", key, value)
+        self.assertEqual(code, 0, err)
+
+    def _caps(self, *argv):
+        return self._cli("model", "local", "caps", *argv)
+
+    def test_probe_parses_context_length_and_capabilities(self):
+        with _CapabilityServer() as server:
+            server.httpd.show_payload = {
+                "model_info": {
+                    "llama.context_length": 8192,
+                    "other.context_length": 4096,
+                    "general.architecture": "llama",
+                },
+                "capabilities": ["completion", "tools", "vision"],
+            }
+            provider = models.LocalOllamaProvider(
+                server.url, model="configured:1b"
+            )
+            with mock.patch.object(
+                models, "utc_now", return_value="2026-12-18T00:00:00Z"
+            ):
+                explicit = provider.probe_capabilities("requested:2b")
+                configured = provider.probe_capabilities()
+                discovered = models.LocalOllamaProvider(
+                    server.url
+                ).probe_capabilities()
+            server.httpd.show_payload = {
+                "model_info": {"llama.context_length": 8192},
+                "capabilities": ["completion"],
+            }
+            basic = provider.probe_capabilities("basic:1b")
+        self.assertEqual(
+            explicit,
+            {
+                "model": "requested:2b",
+                "context_length": 8192,
+                "streaming": True,
+                "json_mode": True,
+                "tool_calling": True,
+                "checked_at": "2026-12-18T00:00:00Z",
+            },
+        )
+        self.assertEqual(configured["model"], "configured:1b")
+        self.assertEqual(discovered["model"], "llama3.2:1b")
+        self.assertEqual(basic["model"], "basic:1b")
+        self.assertTrue(basic["streaming"])
+        self.assertTrue(basic["json_mode"])
+        self.assertFalse(basic["tool_calling"])
+        self.assertEqual(
+            [item["model"] for item in server.httpd.show_bodies],
+            ["requested:2b", "configured:1b", "llama3.2:1b", "basic:1b"],
+        )
+
+    def test_probe_rejects_unexpected_payload(self):
+        with _CapabilityServer() as server:
+            provider = models.LocalOllamaProvider(server.url)
+            cases = (
+                ([], "unexpected payload"),
+                (
+                    {
+                        "capabilities": "completion",
+                        "model_info": {"llama.context_length": 4096},
+                    },
+                    "capabilities",
+                ),
+                ({"capabilities": ["completion"]}, "context_length"),
+                (
+                    {
+                        "capabilities": ["completion"],
+                        "model_info": {"llama.context_length": 0},
+                    },
+                    "context_length",
+                ),
+                (
+                    {
+                        "capabilities": ["completion"],
+                        "model_info": {"llama.context_length": "8192"},
+                    },
+                    "context_length",
+                ),
+            )
+            for payload, marker in cases:
+                server.httpd.show_payload = payload
+                with self.subTest(payload=payload):
+                    with self.assertRaises(ProviderError) as raised:
+                        provider.probe_capabilities()
+                    self.assertIn(marker, str(raised.exception).lower())
+
+    def test_probe_rejects_remote_under_local_only(self):
+        self.set("model.local.base_url", "http://192.0.2.1:11434")
+        self.set("model.local.allow_remote", "1")
+        self.set("net.allow_hosts", "192.0.2.1")
+        self.set("model.egress", "local_only")
+        with self.assertRaises(ProviderError) as raised:
+            models.local_provider(self.conn)
+        self.assertIn("local_only", str(raised.exception))
+
+    def test_probe_refuses_redirect(self):
+        with _CapabilityServer() as server:
+            server.httpd.show_redirect = True
+            provider = models.LocalOllamaProvider(
+                server.url, model="llama3.2:1b"
+            )
+            with self.assertRaises(ProviderError) as raised:
+                provider.probe_capabilities()
+        self.assertIn("redirect", str(raised.exception).lower())
+        self.assertEqual(len(server.httpd.show_bodies), 1)
+
+    def test_require_capability_names_model_and_capability(self):
+        models.store_capabilities(
+            self.conn,
+            {
+                "model": "llama3.2:1b",
+                "context_length": 32,
+                "streaming": True,
+                "json_mode": True,
+                "tool_calling": False,
+                "checked_at": "2026-12-18T00:00:00Z",
+            },
+        )
+        with self.assertRaises(ProviderError) as raised:
+            models.require_capability(
+                self.conn, "llama3.2:1b", "tool_calling"
+            )
+        message = str(raised.exception)
+        self.assertIn("llama3.2:1b", message)
+        self.assertIn("tool_calling", message)
+        self.assertIn("False", message)
+        with self.assertRaises(ValidationError) as raised:
+            models.require_capability(self.conn, "llama3.2:1b", "vision")
+        for name in (
+            "context_length",
+            "streaming",
+            "json_mode",
+            "tool_calling",
+        ):
+            self.assertIn(name, str(raised.exception))
+        with self.assertRaises(ProviderError) as raised:
+            models.require_capability(self.conn, "missing:1b", "streaming")
+        self.assertIn("missing:1b", str(raised.exception))
+        self.assertIn("streaming", str(raised.exception))
+        with self.assertRaises(ProviderError) as raised:
+            models.require_capability(
+                self.conn, "llama3.2:1b", "context_length", minimum=64
+            )
+        self.assertIn("context_length", str(raised.exception))
+        self.assertIn("32", str(raised.exception))
+
+    def test_context_length_refusal_before_http_call(self):
+        with _CapabilityServer() as server:
+            server.httpd.show_payload = {
+                "model_info": {"llama.context_length": 8},
+                "capabilities": ["completion"],
+            }
+            self.configure(server)
+            self.set("model.fallback", "local.echo")
+            fallback = CountingProvider()
+            gateway = models.ModelGateway(self.conn, {"local.echo": fallback})
+            with self.assertRaises(ProviderError) as raised:
+                gateway.chat(
+                    [{"role": "user", "content": "x" * 200}],
+                    use_cache=False,
+                )
+            message = str(raised.exception)
+            self.assertIn("llama3.2:1b", message)
+            self.assertIn("context_length", message)
+            self.assertIn("8", message)
+            self.assertIn("estimate", message.lower())
+            self.assertEqual(server.httpd.chat_bodies, [])
+            self.assertEqual(fallback.calls, 0)
+
+    def test_missing_tool_calling_refused_without_fallback(self):
+        with _CapabilityServer() as server:
+            server.httpd.show_payload = {
+                "model_info": {"llama.context_length": 8192},
+                "capabilities": ["completion"],
+            }
+            self.configure(server)
+            self.set("model.fallback", "local.echo")
+            fallback = CountingProvider()
+            gateway = models.ModelGateway(self.conn, {"local.echo": fallback})
+            with self.assertRaises(ProviderError) as raised:
+                gateway.chat(
+                    [
+                        {"role": "user", "content": "weather?"},
+                        {"role": "tool", "content": "sunny"},
+                    ],
+                    use_cache=False,
+                )
+            message = str(raised.exception)
+            self.assertIn("llama3.2:1b", message)
+            self.assertIn("tool_calling", message)
+            self.assertEqual(server.httpd.chat_bodies, [])
+            self.assertEqual(fallback.calls, 0)
+
+    def test_capabilities_probed_once_and_cached(self):
+        with _CapabilityServer() as server:
+            self.configure(server)
+            gateway = models.ModelGateway(self.conn, home=self.home)
+            for text in ("one", "one", "two"):
+                response = gateway.chat([{"role": "user", "content": text}])
+                self.assertEqual(response.text, "hi there")
+        self.assertEqual(len(server.httpd.show_bodies), 1)
+        self.assertEqual(len(server.httpd.chat_bodies), 2)
+        rows = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM model_capabilities"
+        ).fetchone()
+        self.assertEqual(rows["n"], 1)
+
+    def test_cli_local_caps_json_and_require(self):
+        with _CapabilityServer() as server:
+            self._cli_set("model.local.base_url", server.url)
+            self._cli_set("model.local.model", "llama3.2:1b")
+            code, out, err = self._caps("--json")
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertEqual(data["model"], "llama3.2:1b")
+            self.assertEqual(data["context_length"], 8192)
+            self.assertTrue(data["streaming"])
+            self.assertTrue(data["json_mode"])
+            self.assertTrue(data["tool_calling"])
+            self.assertIn("checked_at", data)
+            cli_conn = connect(self.home / "daythread.db")
+            try:
+                row = cli_conn.execute(
+                    "SELECT model FROM model_capabilities"
+                ).fetchone()
+            finally:
+                cli_conn.close()
+            self.assertEqual(row["model"], "llama3.2:1b")
+            code, out, err = self._caps("--require", "tool_calling")
+            self.assertEqual(code, 0, err)
+            self.assertIn("tool_calling", out)
+            code, out, err = self._caps("--model", "qwen2.5:0.5b", "--json")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["model"], "qwen2.5:0.5b")
+            server.httpd.show_payload = {
+                "model_info": {"llama.context_length": 8192},
+                "capabilities": ["completion"],
+            }
+            code, out, err = self._caps("--require", "tool_calling")
+            self.assertNotEqual(code, 0)
+            self.assertIn("tool_calling", err)
+            self.assertNotIn("Traceback", err)
+            code, out, err = self._caps("--require", "bogus")
+            self.assertNotEqual(code, 0)
+            for name in (
+                "context_length",
+                "streaming",
+                "json_mode",
+                "tool_calling",
+            ):
+                self.assertIn(name, err)
+            self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":

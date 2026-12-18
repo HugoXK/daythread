@@ -1467,6 +1467,22 @@ def build_parser() -> argparse.ArgumentParser:
     model_local_status.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
+    model_local_caps = model_local_sub.add_parser(
+        "caps", help="probe and show the local model's capabilities"
+    )
+    model_local_caps.add_argument(
+        "--model", default="", help="probe this model (default: configured or first)"
+    )
+    model_local_caps.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    model_local_caps.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        metavar="CAP[,CAP...]",
+        help="fail unless the model reports these capabilities",
+    )
 
     mcp_p = sub.add_parser("mcp", help="manage MCP stdio servers")
     mcp_sub = mcp_p.add_subparsers(dest="mcp_cmd", required=True)
@@ -5053,8 +5069,28 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
 
 
 def _model_local(args: argparse.Namespace, conn) -> None:
-    """`dt model local list|status`: discovery and health of the local runtime."""
+    """`dt model local list|status|caps`: discovery, health and capabilities."""
     provider = models.local_provider(conn)
+    if args.model_local_cmd == "caps":
+        caps = provider.probe_capabilities(args.model)
+        models.store_capabilities(conn, caps)
+        required = [
+            name.strip()
+            for entry in args.require
+            for name in entry.split(",")
+            if name.strip()
+        ]
+        for name in required:
+            models.require_capability(conn, caps["model"], name)
+        if args.as_json:
+            _print_json(caps)
+        else:
+            print("model:          {}".format(caps["model"]))
+            print("context_length: {}".format(caps["context_length"]))
+            for name in ("streaming", "json_mode", "tool_calling"):
+                print("{}: {}".format(name, "yes" if caps[name] else "no"))
+            print("checked_at:     {}".format(caps["checked_at"]))
+        return
     if args.model_local_cmd == "list":
         names = provider.list_local_models()
         if args.as_json:
