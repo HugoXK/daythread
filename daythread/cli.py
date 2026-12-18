@@ -76,6 +76,7 @@ from . import (
     syncops,
     timers,
     tools,
+    updater,
     vectors,
     webhook,
 )
@@ -1514,6 +1515,15 @@ def build_parser() -> argparse.ArgumentParser:
     backup_p.add_argument("--passphrase", default=None)
     backup_p.add_argument("--passphrase-env", default="DAYTHREAD_BACKUP_PASSPHRASE")
 
+    update_p = sub.add_parser("update", help="verify a signed update manifest (offline)")
+    update_sub = update_p.add_subparsers(dest="update_cmd", required=True)
+    update_verify = update_sub.add_parser("verify", help="verify an update manifest")
+    update_verify.add_argument("--manifest", required=True)
+    update_verify.add_argument("--public-key", required=True)
+    update_verify.add_argument("--current", default=None)
+    update_verify.add_argument("--platform", default=None)
+    _json_option(update_verify)
+
     bench_p = sub.add_parser("bench", help="run Daythread Bench in a temp home")
     bench_p.add_argument("--facts", type=int, default=300)
     bench_p.add_argument("--runs", type=int, default=20)
@@ -1875,6 +1885,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _warn_deprecations(args)
+    if args.cmd == "update" and args.update_cmd == "verify":
+        # #108: reading two files and verifying one signature touches no home,
+        # database or socket; stay before the home/database/network boundary.
+        try:
+            return _update_verify(args)
+        except Exception as exc:  # noqa: BLE001 - the CLI boundary never leaks a traceback
+            if getattr(args, "debug", False):
+                traceback.print_exc(file=sys.stderr)
+            return _fail(coerce_error(exc, debug=bool(getattr(args, "debug", False))), args)
     if args.cmd == "restore" and getattr(args, "drill", False):
         # #115: a drill restores into a throwaway home and never opens the live
         # database; keep it before the home/database/network boundary.
@@ -4150,6 +4169,42 @@ def _connector_validate(args: argparse.Namespace) -> int:
                 document["version"],
             )
         )
+    return 0
+
+
+def _update_verify(args: argparse.Namespace) -> int:
+    """`dt update verify`: offline manifest verification and artifact selection (#108)."""
+    if (args.current is None) != (args.platform is None):
+        raise ValidationError("--current and --platform must be given together")
+    try:
+        manifest = json.loads(Path(args.manifest).expanduser().read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValidationError("update manifest cannot be read: {}".format(exc)) from None
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError("update manifest is not valid JSON: {}".format(exc)) from None
+    try:
+        public_key = Path(args.public_key).expanduser().read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValidationError("invalid public key: cannot read: {}".format(exc)) from None
+    except UnicodeDecodeError:
+        raise ValidationError("invalid public key: file is not UTF-8 text") from None
+    if args.current is not None:
+        decision = updater.check_update(args.current, manifest, args.platform, public_key)
+        if args.as_json:
+            _print_json({"ok": True, **decision})
+        elif decision["update_available"]:
+            print("update available: {} -> {} for {}".format(
+                args.current, decision["version"], args.platform))
+        else:
+            print("up to date: {} (manifest {})".format(args.current, decision["version"]))
+        return 0
+    verified = updater.verify_manifest(manifest, public_key)
+    if args.as_json:
+        _print_json({"ok": True, "format": verified["format"], "version": verified["version"],
+                     "artifacts": sorted(verified["artifacts"])})
+    else:
+        print("update manifest OK: version {} ({} artifacts)".format(
+            verified["version"], len(verified["artifacts"])))
     return 0
 
 
