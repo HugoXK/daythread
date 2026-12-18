@@ -1052,6 +1052,10 @@ def build_parser() -> argparse.ArgumentParser:
     proactive = sub.add_parser("proactive", help="score candidates and enforce the interrupt budget")
     proactive.add_argument("--deliver", action="store_true")
     proactive.add_argument(
+        "--channel", choices=proactivity.CHANNELS, default="desktop",
+        help="interrupt budget channel: desktop, email, or im (default desktop)",
+    )
+    proactive.add_argument(
         "action", nargs="?", choices=("report", "weights", "explain"), default=None,
         help="report: weekly digest; weights: show/rollback weights; explain: candidate scoring",
     )
@@ -4110,13 +4114,14 @@ def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             print(proactivity.render_report(report))
         return
-    result = proactivity.proactive(conn, deliver=args.deliver)
+    result = proactivity.proactive(conn, deliver=args.deliver, channel=args.channel)
     if args.as_json:
         _print_json(result)
         return
     budget = result["budget"]
     print(
-        "budget: {}/{}  can_interrupt={}  deferred={}".format(
+        "budget: {} {}/{}  can_interrupt={}  deferred={}".format(
+            budget.get("channel", "desktop"),
             budget["sent"],
             budget["max_sent"],
             result["can_interrupt"],
