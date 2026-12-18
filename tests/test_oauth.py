@@ -997,6 +997,7 @@ class OAuthBindingTest(OAuthHomeCase):
         store = oauth.TokenStore(self.conn, self.home)
         # Write the pre-slice shape directly: save() is the code under test.
         store.vault.set("oauth.google.calendar", json.dumps(token))
+        self.assertEqual(oauth.token_status(self.conn, self.home, "google.calendar")["binding"], "none")
         refreshed = connectors._get_token(
             self.conn, connectors.get_connector("google.calendar"), self.home,
             opener=FakeTokenEndpoint(),
@@ -1216,6 +1217,9 @@ class OAuthDPoPTest(OAuthHomeCase):
         self.assertEqual(
             (stored["binding_kind"], stored["binding"]), ("dpop", thumbprint)
         )
+        set_setting(self.conn, "oauth.google.token_binding", "bogus")
+        with self.assertRaisesRegex(ValidationError, "oauth.google.token_binding"):
+            oauth.token_binding_setting(self.conn, "google")
 
     def test_dpop_refresh_sends_a_fresh_proof(self):
         grant_opener = SequenceOpener(_dpop_response())
