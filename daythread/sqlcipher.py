@@ -1,12 +1,13 @@
-"""Optional whole-database SQLCipher encryption: detection, check and fail-closed open."""
+"""Optional whole-database SQLCipher encryption: detection, check, open and conversion."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import crypto, obs
 from .db import DatabaseEncryptionError, _connect_plain
@@ -16,6 +17,10 @@ SETTING = "db.encryption"
 MODES = ("plaintext", "sqlcipher")
 PLAINTEXT_HEADER = b"SQLite format 3\x00"
 SIDECAR_SUFFIX = ".encryption"
+WARNING = (
+    "keep the verified backup and the home root key; losing both makes a "
+    "SQLCipher database unrecoverable"
+)
 
 
 def validate_mode(value: str) -> str:
@@ -100,6 +105,19 @@ def write_config(db_path: Path, mode: str) -> None:
     """Persist the bootstrap encryption setting beside the database."""
     value = validate_mode(mode)
     _write_text_atomic(sidecar_path(Path(db_path)), value + "\n")
+
+
+def _header_state(path: Path) -> str:
+    if not path.exists() or path.stat().st_size == 0:
+        return "plaintext"
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(16)
+    except OSError:
+        # Let the plaintext opener map a directory or permission failure to the
+        # established DaythreadError with its sqlite3 cause.
+        return "plaintext"
+    return "plaintext" if header == PLAINTEXT_HEADER else "encrypted"
 
 
 def _settings_mode(conn: sqlite3.Connection) -> Optional[str]:
@@ -309,3 +327,330 @@ def check(
         "ok": bool(ok),
     }
 
+
+def _schema_tables(conn: sqlite3.Connection) -> Tuple[List[Tuple[str, str]], set, set]:
+    rows = [
+        (row[0], row[1] or "")
+        for row in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    ]
+    virtual = {name for name, sql in rows if sql.upper().startswith("CREATE VIRTUAL TABLE")}
+    shadows = {
+        name for name, _ in rows if any(name.startswith(v + "_") for v in virtual)
+    }
+    return rows, virtual, shadows
+
+
+def _data_tables(conn: sqlite3.Connection) -> List[str]:
+    rows, virtual, shadows = _schema_tables(conn)
+    return [name for name, _ in rows if name not in virtual and name not in shadows]
+
+
+def _counts(conn: sqlite3.Connection) -> Dict[str, int]:
+    return {
+        name: int(conn.execute('SELECT count(*) FROM "{}"'.format(name)).fetchone()[0])
+        for name in _data_tables(conn)
+    }
+
+
+def _user_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _copy_database(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
+    rows, virtual, shadows = _schema_tables(source)
+    data = [name for name, _ in rows if name not in virtual and name not in shadows]
+    for name, sql in rows:
+        if name in virtual or name in shadows:
+            continue
+        target.execute(sql)
+    for name in data:
+        cols = [row[1] for row in source.execute('PRAGMA table_info("{}")'.format(name))]
+        if not cols:
+            continue
+        qcols = ",".join('"{}"'.format(col) for col in cols)
+        marks = ",".join("?" for _ in cols)
+        data_rows = source.execute('SELECT {} FROM "{}"'.format(qcols, name)).fetchall()
+        if data_rows:
+            target.executemany(
+                'INSERT INTO "{}"({}) VALUES({})'.format(name, qcols, marks),
+                [tuple(row) for row in data_rows],
+            )
+    for name in sorted(virtual):
+        target.execute(next(sql for n, sql in rows if n == name))
+    for row in source.execute(
+        "SELECT sql FROM sqlite_master WHERE type IN ('index', 'trigger', 'view') "
+        "AND sql IS NOT NULL ORDER BY type DESC"
+    ):
+        target.execute(row[0])
+    for name, sql in rows:
+        if name in virtual and "USING fts5" in sql.upper():
+            target.execute('INSERT INTO "{}"("{}") VALUES(\'rebuild\')'.format(name, name))
+    target.execute("PRAGMA user_version = {}".format(_user_version(source)))
+
+
+def _open_new_plain(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _checkpoint_plain(path: Path) -> None:
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.commit()
+    finally:
+        conn.close()
+    _remove_wal(path)
+
+
+def _checkpoint_encrypted(path: Path, drv: _Driver, key: bytes) -> None:
+    conn = _keyed_connect(drv, path, key, 5.0, wal=False)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.commit()
+    finally:
+        conn.close()
+    _remove_wal(path)
+
+
+def _remove_wal(path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        try:
+            Path(str(path) + suffix).unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _verify_file(
+    path: Path,
+    expected_counts: Dict[str, int],
+    expected_version: int,
+    drv: Optional[_Driver],
+    key: Optional[bytes],
+) -> None:
+    if drv is not None and key is not None and _header_state(path) != "plaintext":
+        conn = _keyed_connect(drv, path, key, 5.0, wal=False)
+    else:
+        try:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        except sqlite3.Error as exc:
+            raise DatabaseEncryptionError(
+                "converted database verification failed; original database left unchanged"
+            ) from exc
+        conn.row_factory = sqlite3.Row
+    try:
+        if _user_version(conn) != expected_version or _counts(conn) != expected_counts:
+            raise DatabaseEncryptionError(
+                "converted database verification failed; original database left unchanged"
+            )
+    finally:
+        conn.close()
+
+
+def _emit_change(
+    conn: sqlite3.Connection,
+    from_mode: str,
+    to_mode: str,
+    backup_path: Optional[Path],
+    counts: Dict[str, int],
+    drv: _Driver,
+) -> None:
+    obs.audit(
+        conn,
+        "db.encryption_checked",
+        target="database",
+        detail={
+            "actual": to_mode,
+            "configured": to_mode,
+            "driver": drv.name if drv is not None else "absent",
+        },
+    )
+    obs.audit(
+        conn,
+        "db.encryption_changed",
+        target="database",
+        detail={
+            "from": from_mode,
+            "to": to_mode,
+            "backup": str(backup_path) if backup_path is not None else None,
+            "row_counts": counts,
+        },
+    )
+    obs.set_metrics(
+        conn,
+        {
+            "db.encryption_state": 1.0 if to_mode == "sqlcipher" else 0.0,
+            "db.cipher_available": 1.0 if drv is not None else 0.0,
+        },
+    )
+
+
+def _open_existing_target(
+    target_path: Path, to_mode: str, drv: _Driver, key: bytes
+) -> sqlite3.Connection:
+    if to_mode == "sqlcipher":
+        return _keyed_connect(drv, target_path, key, 5.0, wal=False)
+    conn = sqlite3.connect(str(target_path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _build_target(
+    source: sqlite3.Connection,
+    db_path: Path,
+    from_mode: str,
+    to_mode: str,
+    backup_path: Optional[Path],
+    drv: _Driver,
+    key: bytes,
+) -> Tuple[Path, Dict[str, int]]:
+    counts = _counts(source)
+    version = _user_version(source)
+    fd, name = tempfile.mkstemp(
+        prefix=db_path.name + ".", suffix=".new", dir=str(db_path.parent)
+    )
+    os.close(fd)
+    target_path = Path(name)
+    target: Optional[sqlite3.Connection] = None
+    try:
+        if to_mode == "sqlcipher":
+            target = _keyed_connect(drv, target_path, key, 5.0, wal=False)
+        else:
+            target = _open_new_plain(target_path)
+        _copy_database(source, target)
+        target.commit()
+        target.close()
+        target = None
+        _verify_file(target_path, counts, version, drv, key if to_mode == "sqlcipher" else None)
+        target = _open_existing_target(target_path, to_mode, drv, key)
+        try:
+            target.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
+                (SETTING, to_mode),
+            )
+        except sqlite3.Error:
+            raise DatabaseEncryptionError(
+                "database is missing the settings table; cannot record db.encryption"
+            ) from None
+        _emit_change(target, from_mode, to_mode, backup_path, counts, drv)
+        target.commit()
+        target.close()
+        target = None
+        return target_path, counts
+    except Exception:
+        if target is not None:
+            try:
+                target.close()
+            except Exception:
+                pass
+        target_path.unlink(missing_ok=True)
+        raise
+
+def _replace_database(db_path: Path, target_path: Path, mode: str) -> None:
+    sidecar = sidecar_path(db_path)
+    old_sidecar = sidecar.read_text(encoding="utf-8") if sidecar.exists() else None
+    _write_text_atomic(sidecar, mode + "\n")
+    _remove_wal(db_path)
+    try:
+        os.replace(target_path, db_path)
+    except OSError as exc:
+        if old_sidecar is None:
+            sidecar.unlink(missing_ok=True)
+        else:
+            _write_text_atomic(sidecar, old_sidecar)
+        target_path.unlink(missing_ok=True)
+        raise DatabaseEncryptionError(
+            "could not replace database with converted copy: {}".format(exc)
+        ) from None
+
+
+def convert(
+    db_path: Path,
+    home: Path,
+    to: str,
+    backup: Optional[str] = None,
+    driver: Optional[_Driver] = None,
+) -> Dict[str, Any]:
+    """Convert the whole database between plaintext and SQLCipher explicitly."""
+    to_mode = validate_mode(to)
+    path = Path(db_path)
+    if not path.exists() or path.stat().st_size == 0:
+        raise DatabaseEncryptionError(
+            "database {} does not exist; nothing to convert".format(path)
+        )
+    backup_path = (
+        Path(backup).expanduser().resolve() if backup else None
+    )
+    if backup_path is not None:
+        if backup_path in (path.resolve(), sidecar_path(path).resolve()):
+            raise ValidationError("--backup must name a different file than the database")
+        if backup_path.exists():
+            raise ValidationError("backup path already exists: {}".format(backup_path))
+    drv = driver or default_driver()
+    state = _header_state(path)
+    from_mode = "plaintext" if state == "plaintext" else "sqlcipher"
+    if from_mode == to_mode:
+        raise ValidationError("database is already {}".format(to_mode))
+    if drv is None:
+        raise DatabaseEncryptionError(
+            "SQLCipher driver is unavailable; install daythread[sqlcipher] or use a "
+            "SQLCipher-enabled sqlite3"
+        )
+    if to_mode == "sqlcipher" and backup_path is None:
+        raise ValidationError("--backup PATH is required to convert to sqlcipher")
+    key = _root_key(home) if from_mode == "sqlcipher" or to_mode == "sqlcipher" else None
+    assert key is not None
+    if from_mode == "plaintext":
+        source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        source.row_factory = sqlite3.Row
+    else:
+        source = _keyed_connect(drv, path, key, 5.0, wal=False)
+    target_path: Optional[Path] = None
+    created_backup: Optional[Path] = None
+    try:
+        target_path, counts = _build_target(source, path, from_mode, to_mode, backup_path, drv, key)
+        if to_mode == "sqlcipher":
+            assert backup_path is not None
+            dst = sqlite3.connect(str(backup_path))
+            try:
+                source.backup(dst)
+            finally:
+                dst.close()
+            created_backup = backup_path
+            version = _user_version(source)
+            _verify_file(backup_path, counts, version, None, None)
+            source.close()
+            source = None
+            _checkpoint_plain(path)
+        else:
+            version = _user_version(source)
+            source.close()
+            source = None
+            _checkpoint_encrypted(path, drv, key)
+            if backup_path is not None:
+                shutil.copy2(path, backup_path)
+                created_backup = backup_path
+                _verify_file(backup_path, counts, version, drv, key)
+        _replace_database(path, target_path, to_mode)
+        target_path = None
+    except Exception:
+        if source is not None:
+            try:
+                source.close()
+            except Exception:
+                pass
+        if target_path is not None:
+            target_path.unlink(missing_ok=True)
+        if created_backup is not None:
+            created_backup.unlink(missing_ok=True)
+        raise
+    return {
+        "from": from_mode,
+        "to": to_mode,
+        "backup": str(backup_path) if backup_path is not None else None,
+        "row_counts": counts,
+        "warning": WARNING,
+    }
