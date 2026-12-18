@@ -131,6 +131,7 @@ HTML_CONTENT_SECURITY_POLICY = (
 )
 FRAME_CONTENT_SECURITY_POLICY = "frame-ancestors 'none'"
 STATIC_CONTENT_SECURITY_POLICY = "default-src 'none'; frame-ancestors 'none'"
+WORKER_CONTENT_SECURITY_POLICY = "default-src 'none'; connect-src 'self'; frame-ancestors 'none'"
 
 
 def _html_csp(nonce: str) -> str:
@@ -1775,7 +1776,13 @@ def _make_handler(
             self.end_headers()
             self.wfile.write(encoded)
 
-        def _static(self, content_type: str, body: str, request_id: str) -> None:
+        def _static(
+            self,
+            content_type: str,
+            body: str,
+            request_id: str,
+            content_security_policy: str = STATIC_CONTENT_SECURITY_POLICY,
+        ) -> None:
             """A constant PWA response: no-store, locked-down CSP, no token."""
             encoded = body.encode("utf-8")
             self.send_response(200)
@@ -1783,7 +1790,7 @@ def _make_handler(
                                 ("Content-Length", str(len(encoded))),
                                 ("Cache-Control", "no-store")):
                 self.send_header(name, value)
-            self._send_security_headers(STATIC_CONTENT_SECURITY_POLICY)
+            self._send_security_headers(content_security_policy)
             self.send_header("X-Request-Id", request_id)
             self.end_headers()
             self.wfile.write(encoded)
@@ -1803,7 +1810,16 @@ def _make_handler(
                       "/ui/icon.svg": ("image/svg+xml; charset=utf-8", ui._PWA_ICON),
                       "/ui-sw.js": ("application/javascript; charset=utf-8", ui._UI_SW_JS)}
             if path in static:
-                self._static(*static[path], request_id=request_id)
+                content_security_policy = (
+                    WORKER_CONTENT_SECURITY_POLICY
+                    if path == "/ui-sw.js"
+                    else STATIC_CONTENT_SECURITY_POLICY
+                )
+                self._static(
+                    *static[path],
+                    request_id=request_id,
+                    content_security_policy=content_security_policy,
+                )
                 return
             page_nonce = ui.nonce()
             self._html(200, ui.offline_page(page_nonce), request_id, page_nonce)
