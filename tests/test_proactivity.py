@@ -1615,3 +1615,166 @@ class SignalPipelineTest(unittest.TestCase):
         )
         self.assertEqual(code, 5, err)
         self.assertIn("policy_denied", err)
+
+
+class ProactivityBudgetV2Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.tmp.cleanup()
+
+    def test_channel_budget_allows_two_and_refuses_third(self):
+        set_setting(self.conn, "proactivity.max_per_day.desktop", "2")
+        proactivity.record_interrupt(self.conn, NOON, channel="desktop")
+        proactivity.record_interrupt(self.conn, NOON, channel="desktop")
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.record_interrupt(self.conn, NOON, channel="desktop")
+        message = str(ctx.exception)
+        self.assertIn("budget exhausted", message)
+        self.assertIn("desktop", message)
+        budget = proactivity.ensure_budget(self.conn, NOON, channel="desktop")
+        self.assertEqual(budget["sent"], 2)
+        self.assertEqual(budget["max_sent"], 2)
+        self.assertEqual(budget["channel"], "desktop")
+
+    def test_channel_counters_are_independent(self):
+        set_setting(self.conn, "proactivity.max_per_day.desktop", "0")
+        with self.assertRaises(ValidationError):
+            proactivity.record_interrupt(self.conn, NOON, channel="desktop")
+        set_setting(self.conn, "proactivity.max_per_day.email", "1")
+        self.assertTrue(proactivity.can_interrupt(self.conn, NOON, channel="im"))
+        proactivity.record_interrupt(self.conn, NOON, channel="email")
+        self.assertFalse(proactivity.can_interrupt(self.conn, NOON, channel="email"))
+        with self.assertRaises(ValidationError):
+            proactivity.record_interrupt(self.conn, NOON, channel="email")
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NOON, channel="email")["sent"], 1
+        )
+        self.assertTrue(proactivity.can_interrupt(self.conn, NOON, channel="im"))
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NOON, channel="desktop")["sent"], 0
+        )
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NOON, channel="im")["sent"], 0
+        )
+        self.assertEqual(
+            proactivity.ensure_budget(self.conn, NOON, channel="im")["max_sent"], 3
+        )
+
+    def test_channel_falls_back_to_global_budget(self):
+        set_setting(self.conn, "proactivity.max_per_day", "2")
+        self.assertTrue(proactivity.can_interrupt(self.conn, NOON, channel="email"))
+        budget = proactivity.ensure_budget(self.conn, NOON, channel="email")
+        self.assertEqual(budget["channel"], "email")
+        self.assertEqual(budget["max_sent"], 2)
+        self.conn.execute("DELETE FROM budgets WHERE channel = 'email'")
+        self.conn.commit()
+        set_setting(self.conn, "proactivity.max_per_day.email", "1")
+        proactivity.record_interrupt(self.conn, NOON, channel="email")
+        self.assertFalse(proactivity.can_interrupt(self.conn, NOON, channel="email"))
+        with self.assertRaises(ValidationError):
+            proactivity.record_interrupt(self.conn, NOON, channel="email")
+
+    def test_invalid_channel_budget_value_names_key(self):
+        for raw in ("two", "-1"):
+            set_setting(self.conn, "proactivity.max_per_day.desktop", raw)
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.ensure_budget(self.conn, NOON, channel="desktop")
+            message = str(ctx.exception)
+            self.assertIn("proactivity.max_per_day.desktop", message)
+            self.assertIn(raw, message)
+
+    def test_unknown_channel_is_rejected(self):
+        for call in (
+            lambda: proactivity.ensure_budget(self.conn, NOON, channel="slack"),
+            lambda: proactivity.record_interrupt(self.conn, NOON, channel="slack"),
+            lambda: proactivity.can_interrupt(self.conn, NOON, channel="slack"),
+            lambda: proactivity.proactive(self.conn, now=NOON, channel="slack"),
+        ):
+            with self.assertRaises(ValidationError) as ctx:
+                call()
+            message = str(ctx.exception)
+            self.assertIn("slack", message)
+            for channel in ("desktop", "email", "im"):
+                self.assertIn(channel, message)
+
+    def test_channel_counter_survives_reconnect(self):
+        set_setting(self.conn, "proactivity.max_per_day.desktop", "2")
+        proactivity.record_interrupt(self.conn, NOON, channel="desktop")
+        proactivity.record_interrupt(self.conn, NOON, channel="desktop")
+        self.conn.close()
+        self.conn = connect(self.db_path)
+        budget = proactivity.ensure_budget(self.conn, NOON, channel="desktop")
+        self.assertEqual(budget["sent"], 2)
+        self.assertFalse(proactivity.can_interrupt(self.conn, NOON, channel="desktop"))
+
+    def test_budget_channel_migration_preserves_legacy_row(self):
+        legacy = connect(Path(self.tmp.name) / "legacy.sqlite")
+        try:
+            migrations.migrate(legacy, target=55, snapshot=False)
+            legacy.execute(
+                "INSERT INTO budgets(date, sent, max_sent) VALUES(?, ?, ?)",
+                (NOON.date().isoformat(), 2, 3),
+            )
+            legacy.commit()
+            self.assertEqual(
+                migrations.migrate(legacy, snapshot=False), migrations.LATEST_VERSION
+            )
+            row = legacy.execute(
+                "SELECT * FROM budgets WHERE date = ?", (NOON.date().isoformat(),)
+            ).fetchone()
+            self.assertEqual(row["channel"], "desktop")
+            self.assertEqual(row["sent"], 2)
+            self.assertEqual(row["max_sent"], 3)
+            budget = proactivity.ensure_budget(legacy, NOON, channel="desktop")
+            self.assertEqual(budget["sent"], 2)
+            other = proactivity.ensure_budget(legacy, NOON, channel="email")
+            self.assertEqual(other["sent"], 0)
+        finally:
+            legacy.close()
+
+    def test_cli_proactive_accepts_channel_and_keeps_default(self):
+        home = self.home / "budget-cli-home"
+        code, out, err = _run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        code, out, err = _run_cli(
+            ["--home", str(home), "config", "set", "proactivity.max_per_day.email", "1"]
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = _run_cli(
+            [
+                "--home", str(home), "--json", "signal", "add",
+                "--source", "demo", "--kind", "note",
+                "--payload", '{"title":"Budget channel"}',
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "proactive", "--channel", "email", "--deliver"]
+        )
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["budget"]["channel"], "email")
+        self.assertEqual(result["budget"]["max_sent"], 1)
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "proactive", "--deliver"]
+        )
+        self.assertEqual(code, 0, err)
+        default = json.loads(out)
+        self.assertEqual(default["budget"]["channel"], "desktop")
+        self.assertEqual(default["budget"]["max_sent"], 3)
+        code, out, err = _run_cli(
+            ["--home", str(home), "proactive", "--channel", "im"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("im", out.splitlines()[0])
+        self.assertIn("budget:", out.splitlines()[0])

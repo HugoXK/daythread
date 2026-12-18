@@ -2993,6 +2993,28 @@ def _migrate_v55(conn: sqlite3.Connection) -> None:
     _add_column(conn, "feedback", "reward", "REAL")
 
 
+def _migrate_v56(conn: sqlite3.Connection) -> None:
+    # #629: per-channel interrupt budgets.  Rebuild budgets with a
+    # (date, channel) key; legacy rows become the desktop counter.
+    conn.execute(
+        """
+        CREATE TABLE budgets_v56 (
+            date     TEXT NOT NULL,
+            channel  TEXT NOT NULL DEFAULT 'desktop',
+            sent     INTEGER NOT NULL DEFAULT 0,
+            max_sent INTEGER NOT NULL DEFAULT 3,
+            PRIMARY KEY (date, channel)
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO budgets_v56(date, channel, sent, max_sent) "
+        "SELECT date, 'desktop', sent, max_sent FROM budgets"
+    )
+    conn.execute("DROP TABLE budgets")
+    conn.execute("ALTER TABLE budgets_v56 RENAME TO budgets")
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3213,6 +3235,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         55,
         "proactivity bandit arms, weights, decisions and feedback columns",
         _migrate_v55,
+        destructive=True,
+    ),
+    # v56: per-channel interrupt budgets (#629).  Rebuilds budgets with a
+    # (date, channel) primary key and preserves legacy rows as desktop.
+    Migration(
+        56,
+        "per-channel interrupt budgets",
+        _migrate_v56,
         destructive=True,
     ),
 )
