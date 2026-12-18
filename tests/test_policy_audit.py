@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from daythread import obs, policy, policy_store, runtime
+from daythread import controls, obs, policy, policy_store, runtime
 from daythread.db import connect, get_setting, init_db, set_setting
 from tests.test_policy_store import DOC, DOC_V2
 
@@ -282,6 +282,76 @@ class PolicyGateAuditTest(unittest.TestCase):
         self.assertNotIn("content", detail)
         self.assertNotIn(SECRET, raw)
         self.assertNotIn("private/token.txt", raw)
+
+    def test_safe_mode_denial_writes_policy_denied_row(self):
+        activated = policy_store.activate(self.conn, DOC)
+        controls.enter_safe_mode(self.conn)
+        home = Path(self.tmp.name)
+        with self.assertRaises(runtime.PolicyDeniedError) as caught:
+            runtime.propose(
+                self.conn,
+                home,
+                "note.write",
+                {"path": "a.md", "content": "x"},
+            )
+        self.assertIn("safe mode", str(caught.exception))
+        self.assertIn("note.write", str(caught.exception))
+        rows = self._audits()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["actor"], "agent")
+        self.assertEqual(rows[0]["target"], "s1")
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["risk"], "write")
+        self.assertEqual(detail["decision"], "deny")
+        self.assertIsNone(detail["rule_id"])
+        self.assertIn("safe mode", detail["reason"])
+        self.assertEqual(detail["policy_version"], activated["version"])
+        runs = self.conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+        self.assertEqual(runs, 0)
+        self.assertFalse((home / "notes" / "a.md").exists())
+
+    def test_denied_step_with_trace_records_run_id_and_trace_id(self):
+        policy.set_policy(self.conn, "write", "deny")
+        trace = {
+            "trace_id": "a" * 32,
+            "parent_span_id": "b" * 16,
+            "run_id": "run-trace-test",
+        }
+        items = runtime._decisions(self.conn, [self._step()], trace=trace)
+        self.assertEqual(items[0]["decision"], "deny")
+        rows = self.conn.execute(
+            "SELECT actor, target, detail, trace_id FROM audit "
+            "WHERE action = 'policy.denied' ORDER BY seq"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["trace_id"], trace["trace_id"])
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["run_id"], trace["run_id"])
+
+    def test_control_freeze_denial_writes_policy_denied_row(self):
+        controls.freeze(self.conn, "external", "ops drill")
+        home = Path(self.tmp.name)
+        run = runtime.propose(
+            self.conn,
+            home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": "hello"},
+        )
+        self.assertEqual(run["state"], "denied")
+        step = next(item for item in run["steps"] if item["kind"] == "policy")
+        item = step["payload"]["decisions"][0]
+        self.assertEqual(item["decision"], "deny")
+        self.assertIn("frozen: external scope", item["reason"])
+        rows = self._audits()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["actor"], "agent")
+        self.assertEqual(rows[0]["target"], "s1")
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(detail["decision"], "deny")
+        self.assertEqual(detail["reason"], item["reason"])
+        self.assertIn("frozen: external scope", detail["reason"])
+        self.assertEqual(detail["risk"], item["risk"])
+        self.assertEqual(detail["policy_version"], item["policy_version"])
 
     def test_policy_denied_audit_failure_fails_closed(self):
         policy.set_policy(self.conn, "write", "deny")
