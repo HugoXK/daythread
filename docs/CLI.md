@@ -2094,8 +2094,8 @@ A token whose stored binding no longer matches this home's device key is
 deleted, the connector is disconnected with `token binding mismatch`, and one
 `connector.token_binding_mismatch` audit row records the thumbprint prefix.
 The error names `dt connector auth <id>`; run that command to re-authorize.
-`binding_mismatch` is `true` in status until then. Binding is an integrity
-check: it stops a token copied from another home from being used here, but a
+Status shows `binding_mismatch` only while the mismatched token is still stored.
+Binding is an integrity check: it stops a token copied from another home from
 home's fallback root-key file travels with the home, so a full home copy can
 rebind it. It is not a protection against someone who can read the whole home.
 
