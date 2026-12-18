@@ -13,11 +13,11 @@ import json
 import os
 import sqlite3
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from . import dlp, ledger, obs
 from .db import canonical, get_setting, json_load, set_setting
-from .errors import ValidationError
+from .errors import NotFoundError, ValidationError
 
 # Keys a span may carry.  Free-text payload keys (prompt, message, body, ...)
 # are intentionally absent: those belong in the run ledger, not in telemetry.
@@ -637,3 +637,67 @@ def record_approval_wait(
 def canonical_payload(payload: Dict[str, Any]) -> str:
     """Canonical encoding helper for callers that need the stored shape."""
     return canonical(payload)
+
+
+def trace(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
+    """Return the span tree for one run, ordered by start time."""
+    row = conn.execute(
+        "SELECT id, trace_id FROM runs WHERE id = ?", (run_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFoundError("run {} not found".format(run_id))
+    trace_id = row["trace_id"]
+    spans: List[Dict[str, Any]] = []
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE source = 'otel' AND type = 'span' "
+        "ORDER BY id ASC"
+    ).fetchall()
+    for event_row in rows:
+        try:
+            payload = json_load(event_row["payload"])
+        except Exception:  # noqa: BLE001 - skip a damaged event
+            continue
+        if not isinstance(payload, dict) or payload.get("trace_id") != trace_id:
+            continue
+        spans.append(payload)
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for payload in spans:
+        span_id = payload.get("span_id")
+        if not _valid_span_id(span_id):
+            continue
+        by_id[span_id] = {
+            "name": payload.get("name"),
+            "span_id": span_id,
+            "parent_span_id": payload.get("parent_span_id"),
+            "start_ns": payload.get("start_ns"),
+            "end_ns": payload.get("end_ns"),
+            "status": payload.get("status"),
+            "error_class": payload.get("error_class"),
+            "attributes": payload.get("attributes") or {},
+            "children": [],
+        }
+    roots: List[Dict[str, Any]] = []
+    for node in by_id.values():
+        parent = by_id.get(node["parent_span_id"])
+        if parent is None:
+            roots.append(node)
+        else:
+            parent["children"].append(node)
+
+    def order(node: Dict[str, Any]) -> None:
+        node["children"].sort(
+            key=lambda item: (item.get("start_ns") or 0, item["span_id"])
+        )
+        for child in node["children"]:
+            order(child)
+
+    roots.sort(key=lambda item: (item.get("start_ns") or 0, item["span_id"]))
+    for root in roots:
+        order(root)
+    return {
+        "run_id": run_id,
+        "trace_id": trace_id,
+        "count": sum(1 for _ in by_id),
+        "spans": roots,
+    }

@@ -56,6 +56,7 @@ from . import (
     notify,
     oauth,
     obs,
+    otel,
     outbound,
     perf,
     planner,
@@ -1322,6 +1323,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--check", action="store_true", help="exit 1 when the sink is enabled but misconfigured"
     )
 
+    otel_p = sub.add_parser("otel", help="inspect and toggle local tracing")
+    otel_sub = otel_p.add_subparsers(dest="otel_cmd", required=True)
+    otel_status = otel_sub.add_parser(
+        "status", help="show tracing settings, allowlist and counters"
+    )
+    _json_option(otel_status)
+    otel_enable = otel_sub.add_parser("enable", help="enable local tracing")
+    _json_option(otel_enable)
+    otel_disable = otel_sub.add_parser("disable", help="disable local tracing")
+    _json_option(otel_disable)
+    otel_trace = otel_sub.add_parser(
+        "trace", help="print the span tree recorded for a run"
+    )
+    otel_trace.add_argument("run_id")
+    _json_option(otel_trace)
+
     exp = sub.add_parser("export", help="export memory and local state")
     exp.add_argument("--format", choices=("md", "json"), default="md")
     exp.add_argument("--out", default=None, help="write to a file instead of stdout")
@@ -2214,6 +2231,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _skill(args, conn, home)
     elif cmd == "metrics":
         _print_json(obs.snapshot(conn))
+    elif cmd == "otel":
+        _otel(args, conn)
     elif cmd == "audit":
         if getattr(args, "verify", False):
             _audit_verify(args, conn)
@@ -3492,6 +3511,61 @@ def _verify_ledger_proof(args: argparse.Namespace, conn, anchor_file: Path) -> N
                 "; ".join(result["errors"][:3]) or "unknown error"
             )
         )
+
+
+def _otel(args: argparse.Namespace, conn) -> None:
+    command = args.otel_cmd
+    if command in ("enable", "disable"):
+        if command == "enable":
+            otel.enable(conn)
+        else:
+            otel.disable(conn)
+        if getattr(args, "as_json", False):
+            _print_json(otel.status(conn))
+        else:
+            print("tracing {}".format("enabled" if command == "enable" else "disabled"))
+        return
+    if command == "status":
+        document = otel.status(conn)
+        if getattr(args, "as_json", False):
+            _print_json(document)
+            return
+        print("tracing: {}".format("enabled" if document["enabled"] else "disabled"))
+        print("service: {}".format(document["service_name"]))
+        print("allowlist: {}".format(", ".join(document["allowlist"])))
+        print("max_attributes: {}".format(document["max_attributes"]))
+        print("max_attribute_value: {}".format(document["max_attribute_value"]))
+        for name, value in sorted(document["counters"].items()):
+            print("{}: {}".format(name, value))
+        return
+
+    document = otel.trace(conn, args.run_id)
+    if getattr(args, "as_json", False):
+        _print_json(document)
+        return
+    if not document["count"]:
+        print("no spans recorded for run {}".format(args.run_id))
+        return
+    print("run {} trace {} ({} spans)".format(args.run_id, document["trace_id"], document["count"]))
+
+    def walk(node: Dict[str, Any], depth: int) -> None:
+        start = node.get("start_ns") or 0
+        end = node.get("end_ns") or start
+        print(
+            "{}{} {} {} {:.3f}ms{}".format(
+                "  " * depth,
+                node.get("name"),
+                str(node.get("span_id"))[:8],
+                node.get("status"),
+                max(0.0, (end - start) / 1_000_000.0),
+                " {}".format(node["error_class"]) if node.get("error_class") else "",
+            )
+        )
+        for child in node.get("children") or []:
+            walk(child, depth + 1)
+
+    for root in document["spans"]:
+        walk(root, 0)
 
 
 def _audit_verify(args: argparse.Namespace, conn) -> None:

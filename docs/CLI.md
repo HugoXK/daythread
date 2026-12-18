@@ -2397,6 +2397,32 @@ prints a warning; `dt config set api.ui_embed_token 1` opts in persistently.
 Either way the page says the token is present and may be retained in browser
 history or caches. Set `api.ui_embed_token=0` to return to the default.
 
+## Local tracing
+
+```bash
+dt otel status [--json]
+dt otel enable
+dt otel disable
+dt otel trace <run_id> [--json]
+```
+
+Tracing is off by default. `status` prints the enabled flag, service name,
+attribute allowlist, per-span caps and the `otel.spans_recorded`,
+`otel.spans_dropped` and `otel.attributes_dropped` counters. It never prints
+setting values that are not part of that summary.
+
+`enable` and `disable` write the `otel.enabled` setting and an audit row
+(`otel.enabled` / `otel.disabled`) with actor `user`, then print the new state.
+`trace` reads the run's `trace_id` and the `events` rows with `source="otel"`
+for that trace, and prints the span tree ordered by start time with ids, names,
+durations, status and allowlisted attributes only. A run with no spans exits 0
+and prints `no spans recorded`; an unknown run id exits non-zero. `--json`
+emits the same tree as a JSON document.
+
+No span leaves the machine: slice 1 has no exporter, endpoint, sampling or
+network egress. See [TRACING.md](TRACING.md) for the span model, redaction and
+disabled-mode guarantees.
+
 ## Maintenance
 
 ```bash
