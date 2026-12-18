@@ -30,11 +30,11 @@ Rules that matter during an upgrade:
 | --- | --- | --- | --- | --- | --- |
 | v0.24.0 | 2026-11-27 | — | 8 | 1–8 (pre-registry module) | — |
 | v0.25.0 | 2026-12-04 | 8 | 27 | 9–27 | — |
-| Unreleased | — | 27 | 57 | 28–57 | 32, 34, 37–57 |
+| Unreleased | — | 27 | 58 | 28–58 | 32, 34, 37–58 |
 
 ## Unreleased migrations
 
-Every migration above the last published release, 28–57:
+Every migration above the last published release, 28–58:
 
 | Version | Name | Destructive |
 | --- | --- | --- |
@@ -68,6 +68,7 @@ Every migration above the last published release, 28–57:
 | 55 | proactivity bandit arms, weights, decisions and feedback columns | yes |
 | 56 | per-channel interrupt budgets | yes |
 | 57 | quiet windows and travel periods | yes |
+| 58 | emergency urgency lane interrupt counter | yes |
 
 ## Maintenance rule
 

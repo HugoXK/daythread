@@ -32,9 +32,12 @@ DEFAULTS = {
     "proactivity.signal_batch": "50",
     "proactivity.signal_max_attempts": "3",
     "proactivity.signal_lease_seconds": "300",
+    "proactivity.emergency.allowlist": "approval",
+    "proactivity.emergency.max_per_day": "1",
 }
 
 CHANNELS = ("desktop", "email", "im")
+LANES = ("normal", "high", "emergency")
 BUCKETS = ("morning", "afternoon", "evening")
 WEIGHTS_V1 = {
     "relevance": 0.35,
@@ -103,6 +106,37 @@ def _validate_channel(channel: str) -> str:
             "unknown channel {!r}; allowed channels: {}".format(channel, ", ".join(CHANNELS))
         )
     return channel
+
+
+def _validate_lane(lane: str) -> str:
+    if lane not in LANES:
+        raise ValidationError(
+            "unknown lane {!r}; allowed lanes: {}".format(lane, ", ".join(LANES))
+        )
+    return lane
+
+
+def _emergency_allowlist(conn: sqlite3.Connection) -> set:
+    key = "proactivity.emergency.allowlist"
+    raw = _setting(conn, key)
+    items = [item.strip() for item in raw.split(",")]
+    if not raw.strip() or any(not item for item in items) or len(set(items)) != len(items):
+        raise ValidationError(
+            "setting {} must be a comma-separated list of unique candidate kinds, "
+            "got {!r}".format(key, raw)
+        )
+    return set(items)
+
+
+def _emergency_cap(conn: sqlite3.Connection) -> int:
+    return _int_setting(conn, "proactivity.emergency.max_per_day", 0)
+
+
+def _emergency_sent(conn: sqlite3.Connection, day: str) -> int:
+    row = conn.execute(
+        "SELECT sent FROM emergency_interrupts WHERE date = ?", (day,)
+    ).fetchone()
+    return int(row["sent"]) if row is not None else 0
 
 
 def _validate_bucket(bucket: str) -> str:
@@ -1217,18 +1251,31 @@ def proactive(
     now: Optional[datetime] = None,
     deliver: bool = False,
     channel: str = "desktop",
+    lane: str = "normal",
 ) -> Dict[str, Any]:
+    _validate_lane(lane)
     _validate_channel(channel)
     moment = _now(now)
+    emergency_allowlist = None
+    emergency_cap = None
+    if lane == "emergency":
+        emergency_allowlist = _emergency_allowlist(conn)
+        emergency_cap = _emergency_cap(conn)
     generate_candidates(conn, now=moment)
-    budget = ensure_budget(conn, moment, channel=channel)
     min_score = float(_setting(conn, "proactivity.min_score"))
-    remaining = max(budget["max_sent"] - budget["sent"], 0)
+    budget = None
+    remaining = 0
+    if lane != "emergency":
+        budget = ensure_budget(conn, moment, channel=channel)
+        remaining = max(budget["max_sent"] - budget["sent"], 0)
     candidates = list_candidates(conn, status="new", limit=50)
     eligible = [item for item in candidates if item["score"] >= min_score]
     muted = _muted_kinds(conn)
     safe = [item for item in eligible if item["kind"] not in muted]
-    selected = safe[:remaining]
+    selected = list(safe) if lane == "emergency" else safe[:remaining]
+    emergency_sent = None
+    if lane == "emergency":
+        emergency_sent = _emergency_sent(conn, moment.date().isoformat())
     deferred = False
     deferred_reason = None
     digest_id = None
@@ -1239,6 +1286,38 @@ def proactive(
             selected = []
             deferred = True
             deferred_reason = "frozen"
+        elif lane == "emergency":
+            day = moment.date().isoformat()
+            if emergency_sent >= emergency_cap:
+                raise ValidationError(
+                    "emergency lane cap reached for {}: sent={} cap={}; "
+                    "raise proactivity.emergency.max_per_day to deliver more".format(
+                        day, emergency_sent, emergency_cap
+                    )
+                )
+            bad_kinds = sorted(
+                {
+                    item["kind"]
+                    for item in selected
+                    if item["kind"] not in emergency_allowlist
+                }
+            )
+            if bad_kinds:
+                raise ValidationError(
+                    "emergency lane allowlist {!r} refuses candidate kind(s): {}".format(
+                        ", ".join(sorted(emergency_allowlist)), ", ".join(bad_kinds)
+                    )
+                )
+            if emergency_sent + len(selected) > emergency_cap:
+                raise ValidationError(
+                    "emergency lane cap {} exceeded: sent={} selected={}".format(
+                        emergency_cap, emergency_sent, len(selected)
+                    )
+                )
+            if not selected and eligible and not safe:
+                selected = []
+                deferred = True
+                deferred_reason = "muted"
         elif _is_quiet(conn, moment):
             selected = []
             deferred = True
@@ -1252,12 +1331,32 @@ def proactive(
             deferred = True
             deferred_reason = "muted"
 
+    if budget is None:
+        budget = ensure_budget(conn, moment, channel=channel)
+
     if deliver and not deferred:
+        if lane == "emergency" and selected:
+            day = moment.date().isoformat()
+            conn.execute(
+                "INSERT INTO emergency_interrupts(date, sent) VALUES(?, ?) "
+                "ON CONFLICT(date) DO UPDATE SET sent = sent + ?",
+                (day, len(selected), len(selected)),
+            )
+            emergency_sent += len(selected)
         for item in selected:
             conn.execute(
                 "UPDATE candidates SET status = 'delivered' WHERE id = ?", (item["id"],)
             )
-            record_interrupt(conn, moment, channel=channel)
+            if lane == "emergency":
+                # Emergency delivery is bounded by its own hard cap; the
+                # normal channel budget is recorded but never blocks it.
+                conn.execute(
+                    "UPDATE budgets SET sent = sent + 1 WHERE date = ? AND channel = ?",
+                    (moment.date().isoformat(), channel),
+                )
+                obs.incr(conn, "proactivity.interrupts")
+            else:
+                record_interrupt(conn, moment, channel=channel)
         if selected:
             briefing_id = uuid4().hex
             digest_id = uuid4().hex
@@ -1284,7 +1383,7 @@ def proactive(
             obs.incr(conn, "proactivity.delivered", len(selected))
         budget = ensure_budget(conn, moment, channel=channel)
 
-    return {
+    result = {
         "budget": budget,
         "candidates": candidates,
         "selected": selected,
@@ -1292,8 +1391,11 @@ def proactive(
         "deferred": deferred,
         "deferred_reason": deferred_reason,
         "digest_id": digest_id,
+        "lane": lane,
     }
-
+    if lane == "emergency":
+        result["emergency_remaining"] = max(emergency_cap - emergency_sent, 0)
+    return result
 
 def _num(row: Dict[str, Any], key: str, default: float = 0.0) -> float:
     try:

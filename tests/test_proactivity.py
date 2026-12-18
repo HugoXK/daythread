@@ -298,6 +298,185 @@ class QuietWindowsTest(unittest.TestCase):
         self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 21, 30)))
 
 
+class EmergencyLaneTest(unittest.TestCase):
+    """#631: urgency lanes, allowlisted emergency bypass, and the hard cap."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.night = datetime(2026, 11, 26, 23, 0, tzinfo=timezone.utc)
+        self.next_night = self.night + timedelta(days=1)
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.tmp.cleanup()
+
+    def _cand(self, cid, kind="approval", score=0.9):
+        _candidate(self.conn, cid, kind, cid, "new", self.night.isoformat(), score=score)
+        self.conn.commit()
+
+    def _emergency(self, moment=None):
+        return self.conn.execute(
+            "SELECT sent FROM emergency_interrupts WHERE date = ?",
+            ((moment or self.night).date().isoformat(),),
+        ).fetchone()
+
+    def _status(self, cid):
+        return self.conn.execute(
+            "SELECT status FROM candidates WHERE id = ?", (cid,)
+        ).fetchone()["status"]
+
+    def _proactive(self, now=None, lane="emergency", deliver=True):
+        return proactivity.proactive(
+            self.conn, now=now or self.night, deliver=deliver, lane=lane
+        )
+
+    def test_emergency_bypasses_quiet_hours(self):
+        self._cand("e1")
+        result = self._proactive()
+        self.assertEqual(result["lane"], "emergency")
+        self.assertFalse(result["deferred"])
+        self.assertIsNone(result["deferred_reason"])
+        self.assertEqual([i["id"] for i in result["selected"]], ["e1"])
+        self.assertEqual(self._emergency()["sent"], 1)
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 1)
+        self.assertEqual(self._status("e1"), "delivered")
+        self.conn.execute("UPDATE candidates SET status = 'new'")
+        for table in ("emergency_interrupts", "budgets", "notifications", "briefings"):
+            self.conn.execute("DELETE FROM " + table)
+        self.conn.commit()
+        normal = self._proactive(lane="normal")
+        self.assertTrue(normal["deferred"])
+        self.assertEqual(normal["deferred_reason"], "quiet")
+        self.assertEqual(normal["selected"], [])
+        self.assertEqual(normal["lane"], "normal")
+        self.assertIsNone(self._emergency())
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 0)
+
+    def test_emergency_hard_cap_refuses_cap_plus_one(self):
+        set_setting(self.conn, "proactivity.emergency.max_per_day", "1")
+        self._cand("e1")
+        self.assertEqual([i["id"] for i in self._proactive()["selected"]], ["e1"])
+        self._cand("e2")
+        with self.assertRaises(ValidationError) as ctx:
+            self._proactive(now=datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc))
+        message = str(ctx.exception)
+        self.assertIn("emergency", message)
+        self.assertIn("cap", message)
+        self.assertEqual(self._emergency()["sent"], 1)
+        self.assertEqual(self._status("e2"), "new")
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 1)
+        # With cap 1, two selected candidates in one call are refused whole.
+        self.conn.execute("UPDATE candidates SET status = 'new'")
+        self.conn.execute("DELETE FROM emergency_interrupts")
+        self.conn.execute("DELETE FROM budgets")
+        self._cand("e3")
+        with self.assertRaises(ValidationError):
+            self._proactive()
+        self.assertIsNone(self._emergency())
+
+    def test_emergency_cap_resets_next_utc_date(self):
+        set_setting(self.conn, "proactivity.emergency.max_per_day", "1")
+        self._cand("e1")
+        self._proactive()
+        self._cand("e2")
+        second = self._proactive(now=self.next_night)
+        self.assertEqual([i["id"] for i in second["selected"]], ["e2"])
+        self.assertEqual(self._emergency(self.night)["sent"], 1)
+        self.assertEqual(self._emergency(self.next_night)["sent"], 1)
+
+    def test_emergency_allowlist_refuses_non_allowlisted_kind(self):
+        self._cand("s1", kind="suggestion")
+        with self.assertRaises(ValidationError) as ctx:
+            self._proactive()
+        message = str(ctx.exception)
+        self.assertIn("suggestion", message)
+        self.assertIn("approval", message)
+        self.assertIsNone(self._emergency())
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 0)
+        self.assertEqual(self._status("s1"), "new")
+
+    def test_emergency_allowlist_setting_is_honoured_and_validated(self):
+        set_setting(self.conn, "proactivity.emergency.allowlist", "approval,followup")
+        self._cand("f1", kind="followup")
+        result = self._proactive()
+        self.assertEqual([i["id"] for i in result["selected"]], ["f1"])
+        for raw in ("", "approval,approval", "approval,"):
+            set_setting(self.conn, "proactivity.emergency.allowlist", raw)
+            with self.assertRaises(ValidationError) as ctx:
+                self._proactive()
+            message = str(ctx.exception)
+            self.assertIn("proactivity.emergency.allowlist", message)
+            self.assertIn(repr(raw), message)
+
+    def test_emergency_respects_frozen_kill_switch(self):
+        controls.freeze(self.conn, "proactivity", "test")
+        self._cand("e1")
+        result = self._proactive()
+        self.assertTrue(result["deferred"])
+        self.assertEqual(result["deferred_reason"], "frozen")
+        self.assertEqual(result["selected"], [])
+        self.assertIsNone(self._emergency())
+        self.assertEqual(self._status("e1"), "new")
+
+    def test_emergency_cap_validation_names_key(self):
+        self._cand("e1")
+        for raw in ("one", "-1"):
+            set_setting(self.conn, "proactivity.emergency.max_per_day", raw)
+            with self.assertRaises(ValidationError) as ctx:
+                self._proactive()
+            message = str(ctx.exception)
+            self.assertIn("proactivity.emergency.max_per_day", message)
+            self.assertIn(raw, message)
+
+    def test_cli_proactive_lane_and_unknown_lane_rejected(self):
+        with mock.patch.object(proactivity, "generate_candidates",
+                               side_effect=AssertionError("touched")):
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.proactive(self.conn, lane="pager")
+        message = str(ctx.exception)
+        for word in ("pager", "normal", "high", "emergency"):
+            self.assertIn(word, message)
+        home = self.home / "lane-cli"
+        self.assertEqual(_run_cli(["--home", str(home), "init"])[0], 0)
+        conn = connect(home / "daythread.db")
+        try:
+            _candidate(conn, "c1", "approval", "CLI approval", "new",
+                       self.night.isoformat(), score=0.9)
+            set_setting(conn, "proactivity.quiet_start", "0")
+            set_setting(conn, "proactivity.quiet_end", "24")
+            conn.commit()
+        finally:
+            conn.close()
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            from daythread.cli import main
+
+            main(["--home", str(home), "proactive", "--lane", "pager"])
+        self.assertNotEqual(caught.exception.code, 0)
+        for word in ("normal", "high", "emergency"):
+            self.assertIn(word, err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "proactive", "--lane", "emergency", "--deliver"]
+        )
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["lane"], "emergency")
+        self.assertEqual([i["id"] for i in result["selected"]], ["c1"])
+        code, out, err = _run_cli(["--home", str(home), "--json", "proactive", "--deliver"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["lane"], "normal")
+        code, out, err = _run_cli(["--home", str(home), "proactive", "--lane", "high"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("lane=high", out.splitlines()[0])
+
+
 REPORT_NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
 WEEK_START = "2026-11-30"
 

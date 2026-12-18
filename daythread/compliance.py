@@ -150,6 +150,10 @@ _INVENTORY_REGISTRY: Dict[
         "embedding model metadata", "until replaced or cleared", "operational",
         "model dim created_at source", (), {},
     ),
+    "emergency_interrupts": (
+        "per-UTC-day emergency urgency lane interrupt counts", "until user deletes", "operational",
+        "date sent", (), {},
+    ),
     "entities": (
         "resolved entities (people, orgs, places)", "until user deletes", "personal",
         "id type canonical_name created_at updated_at merged_into name_key", (), {"type": "operational", "merged_into": "operational"},

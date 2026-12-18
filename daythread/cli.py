@@ -1089,6 +1089,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="interrupt budget channel: desktop, email, or im (default desktop)",
     )
     proactive.add_argument(
+        "--lane", choices=proactivity.LANES, default="normal",
+        help="urgency lane: normal, high, or emergency (default normal)",
+    )
+    proactive.add_argument(
         "action", nargs="?", choices=("report", "weights", "explain"), default=None,
         help="report: weekly digest; weights: show/rollback weights; explain: candidate scoring",
     )
@@ -4223,20 +4227,23 @@ def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             print(proactivity.render_report(report))
         return
-    result = proactivity.proactive(conn, deliver=args.deliver, channel=args.channel)
+    result = proactivity.proactive(
+        conn, deliver=args.deliver, channel=args.channel, lane=args.lane
+    )
     if args.as_json:
         _print_json(result)
         return
     budget = result["budget"]
-    print(
-        "budget: {} {}/{}  can_interrupt={}  deferred={}".format(
-            budget.get("channel", "desktop"),
-            budget["sent"],
-            budget["max_sent"],
-            result["can_interrupt"],
-            result.get("deferred", False),
-        )
+    line = "budget: {} {}/{}  can_interrupt={}  deferred={}".format(
+        budget.get("channel", "desktop"),
+        budget["sent"],
+        budget["max_sent"],
+        result["can_interrupt"],
+        result.get("deferred", False),
     )
+    if result["lane"] != "normal":
+        line += " lane={}".format(result["lane"])
+    print(line)
     if not result["candidates"]:
         print("no candidates")
     for item in result["candidates"]:
