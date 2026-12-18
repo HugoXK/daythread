@@ -285,31 +285,79 @@ def list_signals(
     return [_signal_envelope(row) for row in rows]
 
 
-def ensure_budget(conn: sqlite3.Connection, now: Optional[datetime] = None) -> Dict[str, Any]:
+def _channel_max_sent(conn: sqlite3.Connection, channel: str) -> int:
+    _validate_channel(channel)
+    key = "proactivity.max_per_day.{}".format(channel)
+    raw = get_setting(conn, key, None)
+    if raw is None:
+        key = "proactivity.max_per_day"
+        raw = _setting(conn, key)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValidationError(
+            "setting {} must be an integer, got {!r}".format(key, raw)
+        )
+    if value < 0:
+        raise ValidationError(
+            "setting {} must be >= 0, got {!r}".format(key, raw)
+        )
+    return value
+
+
+def ensure_budget(
+    conn: sqlite3.Connection,
+    now: Optional[datetime] = None,
+    channel: str = "desktop",
+) -> Dict[str, Any]:
+    _validate_channel(channel)
     day = _now(now).date().isoformat()
-    max_sent = int(_setting(conn, "proactivity.max_per_day"))
+    max_sent = _channel_max_sent(conn, channel)
     conn.execute(
-        "INSERT OR IGNORE INTO budgets(date, sent, max_sent) VALUES(?, 0, ?)",
-        (day, max_sent),
+        "INSERT OR IGNORE INTO budgets(date, channel, sent, max_sent) VALUES(?, ?, 0, ?)",
+        (day, channel, max_sent),
     )
     conn.commit()
-    row = conn.execute("SELECT * FROM budgets WHERE date = ?", (day,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM budgets WHERE date = ? AND channel = ?", (day, channel)
+    ).fetchone()
     return dict(row)
 
 
-def record_interrupt(conn: sqlite3.Connection, now: Optional[datetime] = None) -> Dict[str, Any]:
-    ensure_budget(conn, now)
+def record_interrupt(
+    conn: sqlite3.Connection,
+    now: Optional[datetime] = None,
+    channel: str = "desktop",
+) -> Dict[str, Any]:
+    _validate_channel(channel)
+    budget = ensure_budget(conn, now, channel=channel)
+    if budget["sent"] >= budget["max_sent"]:
+        raise ValidationError(
+            "budget exhausted for channel {!r}: {}/{} today".format(
+                channel, budget["sent"], budget["max_sent"]
+            )
+        )
     day = _now(now).date().isoformat()
-    conn.execute("UPDATE budgets SET sent = sent + 1 WHERE date = ?", (day,))
+    conn.execute(
+        "UPDATE budgets SET sent = sent + 1 WHERE date = ? AND channel = ?",
+        (day, channel),
+    )
     conn.commit()
     obs.incr(conn, "proactivity.interrupts")
-    row = conn.execute("SELECT * FROM budgets WHERE date = ?", (day,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM budgets WHERE date = ? AND channel = ?", (day, channel)
+    ).fetchone()
     return dict(row)
 
 
-def can_interrupt(conn: sqlite3.Connection, now: Optional[datetime] = None) -> bool:
+def can_interrupt(
+    conn: sqlite3.Connection,
+    now: Optional[datetime] = None,
+    channel: str = "desktop",
+) -> bool:
+    _validate_channel(channel)
     moment = _now(now)
-    budget = ensure_budget(conn, moment)
+    budget = ensure_budget(conn, moment, channel=channel)
     if budget["sent"] >= budget["max_sent"]:
         return False
     return not _is_quiet(conn, moment)
@@ -991,10 +1039,12 @@ def proactive(
     conn: sqlite3.Connection,
     now: Optional[datetime] = None,
     deliver: bool = False,
+    channel: str = "desktop",
 ) -> Dict[str, Any]:
+    _validate_channel(channel)
     moment = _now(now)
     generate_candidates(conn, now=moment)
-    budget = ensure_budget(conn, moment)
+    budget = ensure_budget(conn, moment, channel=channel)
     min_score = float(_setting(conn, "proactivity.min_score"))
     remaining = max(budget["max_sent"] - budget["sent"], 0)
     candidates = list_candidates(conn, status="new", limit=50)
@@ -1029,7 +1079,7 @@ def proactive(
             conn.execute(
                 "UPDATE candidates SET status = 'delivered' WHERE id = ?", (item["id"],)
             )
-            record_interrupt(conn, moment)
+            record_interrupt(conn, moment, channel=channel)
         if selected:
             briefing_id = uuid4().hex
             conn.execute(
@@ -1044,13 +1094,13 @@ def proactive(
             )
             conn.commit()
             obs.incr(conn, "proactivity.delivered", len(selected))
-        budget = ensure_budget(conn, moment)
+        budget = ensure_budget(conn, moment, channel=channel)
 
     return {
         "budget": budget,
         "candidates": candidates,
         "selected": selected,
-        "can_interrupt": can_interrupt(conn, moment),
+        "can_interrupt": can_interrupt(conn, moment, channel=channel),
         "deferred": deferred,
         "deferred_reason": deferred_reason,
     }
@@ -1551,6 +1601,7 @@ def _report_counts(conn: sqlite3.Connection, start: datetime, end: datetime) -> 
             budget.append(
                 {
                     "date": item["date"],
+                    "channel": item.get("channel", "desktop"),
                     "sent": int(item["sent"]),
                     "max_sent": int(item["max_sent"]),
                 }

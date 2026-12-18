@@ -378,7 +378,7 @@ class DryRunTest(MergeTestBase):
 
 class MigrationTest(MergeTestBase):
     def test_v29_is_registered_and_applies_to_a_v28_database(self):
-        self.assertEqual(migrations.LATEST_VERSION, 55)
+        self.assertEqual(migrations.LATEST_VERSION, 56)
         self.assertEqual(migrations.current_version(self.conn), migrations.LATEST_VERSION)
         columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entity_merge_moves)")}
         self.assertEqual(columns, {"merge_id", "kind", "row_id", "from_entity", "to_entity"})
@@ -429,13 +429,28 @@ class MigrationTest(MergeTestBase):
         self.conn.execute("DROP TABLE mcp_sessions")
         # v54 (signal pipeline columns and candidate taint) and v55
         # (proactivity bandit arms, weight versions and decision log) come
-        # after this branch's own entry too.
+        # after this branch's own entry too, as does v56 (per-channel
+        # interrupt budgets, which rebuilt budgets with a (date, channel) key);
+        # the wind-back has to remove them too, or the drift guard sees
+        # schema_migrations ahead of meta.
         self.conn.execute("DROP TABLE proactivity_arms")
         self.conn.execute("DROP TABLE proactivity_weights")
         self.conn.execute("DROP TABLE proactivity_decisions")
         self.conn.execute(
+            "CREATE TABLE budgets_v28 ("
+            "date TEXT PRIMARY KEY, "
+            "sent INTEGER NOT NULL DEFAULT 0, "
+            "max_sent INTEGER NOT NULL DEFAULT 3)"
+        )
+        self.conn.execute(
+            "INSERT INTO budgets_v28(date, sent, max_sent) "
+            "SELECT date, sent, max_sent FROM budgets WHERE channel = 'desktop'"
+        )
+        self.conn.execute("DROP TABLE budgets")
+        self.conn.execute("ALTER TABLE budgets_v28 RENAME TO budgets")
+        self.conn.execute(
             "DELETE FROM schema_migrations WHERE version "
-            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55)"
+            "IN (29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56)"
         )
         self.conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
         self.conn.commit()

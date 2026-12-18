@@ -1990,7 +1990,7 @@ reports undo as unavailable.
 
 ```bash
 dt signal add <--source S --kind K> [--payload JSON] [--dedupe-key KEY] | list [--status pending|processing|processed|dlq] [--unprocessed] [--limit N] [--json] | show <id> [--json] | retry <id> [--json]
-dt proactive [--deliver] [--json]
+dt proactive [--channel desktop|email|im] [--deliver] [--json]
 dt proactive weights [--rollback VERSION] [--json] | explain <candidate-id> [--json]
 dt proactive report [--week current|last|YYYY-Www] [--timezone IANA] [--format text|json|markdown] [--no-deliver]
 dt candidate list [--status S] [--limit N] | feedback <id> accept|ignore|mute
@@ -2096,6 +2096,18 @@ lists feature contributions summing to the stored score within 1e-3, the
 active weights version, the formula used (`cold-start` or `bandit`), the arm,
 sampled value and any `reset_reason`; an id that is not 32 hex characters is
 `NotFoundError` before SQLite is touched, and an unknown id exits non-zero.
+
+`dt proactive` enforces one interrupt budget per UTC date and channel
+(`desktop`, `email`, `im`; `--channel` defaults to `desktop`). The limit is
+`proactivity.max_per_day.<channel>` when that setting row exists, otherwise
+the global `proactivity.max_per_day`, otherwise 3; a value that is not an
+integer >= 0 raises `ValidationError` naming the key and raw value, and an
+unknown channel raises `ValidationError` listing the allowlist. A channel with
+limit 0 sends nothing, a channel at its limit refuses with `budget exhausted`
+and the channel name without incrementing, and exhausting one channel never
+blocks another. The human `budget:` line includes the channel; `--json` carries
+`budget.channel`, `sent` and `max_sent`. Migration v56 rebuilds `budgets` with
+a `(date, channel)` key and keeps a legacy row as the `desktop` counter.
 
 `dt proactive report` builds the weekly transparency digest from the
 `candidates`, `feedback` and `budgets` tables (not from render-time fixtures).
