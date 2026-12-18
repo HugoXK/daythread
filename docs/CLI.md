@@ -87,7 +87,7 @@ A row names:
 | `provider` | a known provider: `local.echo`, `local.ollama`, `openai.compatible`, or a registered provider |
 | `model` | the model id passed to that provider |
 | `priority` | ascending numeric rank; default `0` |
-| `local_only` | when true the row may not select a remote provider; default `false` |
+| `local_only` | when true the row may not select a remote provider (including a non-loopback `local.ollama` endpoint); default `false` |
 | `max_cost` | declared non-negative cost limit; default `0.0` |
 | `max_latency_ms` | declared positive latency limit; default `500` |
 
@@ -98,10 +98,14 @@ the static chain exactly as before.
 
 Selection is deterministic and happens before any provider call. Matching rows
 are filtered first: an unknown task, unknown provider, malformed row, or an
-invalid `max_cost`/`max_latency_ms` is a `ValidationError`; a remote row is
-rejected when the row is `local_only`, when the effective egress is
-`local_only` (including safe mode), or when the sensitivity partition is
-`health` or `secret`. Surviving rows rank by `(priority, provider, model)`,
+invalid `priority`/`max_cost`/`max_latency_ms` (including non-finite or
+out-of-range values) is a `ValidationError`; a remote row is rejected when the
+row is `local_only`, when the effective egress is `local_only` (including safe
+mode), or when the sensitivity partition is `health` or `secret`. A
+`local.ollama` endpoint is local only when the host of `model.local.base_url`
+is a loopback literal: a non-loopback endpoint is treated as remote for these
+controls even when `model.local.allow_remote=1` and `net.allow_hosts` permit it
+for normal traffic. Surviving rows rank by `(priority, provider, model)`,
 and the first is selected. The route object returned by
 `ModelGateway.route(task, sensitivity="normal")` is:
 

@@ -299,6 +299,17 @@ def _validate_local_base_url(base_url: str) -> str:
     return base_url.rstrip("/")
 
 
+def _local_ollama_endpoint_host(config: Dict[str, Any]) -> str:
+    """Return the normalized host of the configured ``local.ollama`` endpoint."""
+    local = config.get("local") or {}
+    base_url = _validate_local_base_url(local.get("base_url", ""))
+    host = urllib.parse.urlsplit(base_url).hostname or ""
+    try:
+        return net.normalize_allowlist_entry(host)
+    except UnicodeError:
+        return host.strip().lower()
+
+
 class LocalOllamaProvider(OpenAICompatibleProvider):
     """The local Ollama runtime as a model provider (#317).
 
@@ -594,10 +605,11 @@ class ModelGateway:
         provider = self.providers.get(provider_name)
         if provider is not None:
             return bool(getattr(provider, "local", False))
-        # local.ollama is the only built-in local provider.  The remote
-        # built-in is classified here without constructing it (which would
-        # need the API key and could have side effects).
-        return provider_name == "local.ollama"
+        # `local.ollama` is classified by its effective endpoint host in
+        # `_route_candidate`, because it can be configured to reach a remote
+        # runtime.  `openai.compatible` is remote and is classified here
+        # without constructing it (it would need the API key).
+        return False
 
     def _route_rows(self) -> List[Dict[str, Any]]:
         raw = _setting(self.conn, "model.routes")
@@ -655,7 +667,13 @@ class ModelGateway:
             raise ValidationError(
                 "{} priority must be a number, got {!r}".format(label, priority)
             )
-        if not math.isfinite(float(priority)):
+        try:
+            priority_value = float(priority)
+        except OverflowError:
+            raise ValidationError(
+                "{} priority must be finite, got {!r}".format(label, priority)
+            )
+        if not math.isfinite(priority_value):
             raise ValidationError(
                 "{} priority must be finite, got {!r}".format(label, priority)
             )
@@ -667,24 +685,42 @@ class ModelGateway:
                 )
             )
         max_cost = row.get("max_cost", 0.0)
-        if (
-            isinstance(max_cost, bool)
-            or not isinstance(max_cost, (int, float))
-            or not math.isfinite(float(max_cost))
-            or float(max_cost) < 0
-        ):
+        if isinstance(max_cost, bool) or not isinstance(max_cost, (int, float)):
+            raise ValidationError(
+                "{} max_cost must be a finite number >= 0, got {!r}".format(
+                    label, max_cost
+                )
+            )
+        try:
+            max_cost_value = float(max_cost)
+        except OverflowError:
+            raise ValidationError(
+                "{} max_cost must be a finite number >= 0, got {!r}".format(
+                    label, max_cost
+                )
+            )
+        if not math.isfinite(max_cost_value) or max_cost_value < 0:
             raise ValidationError(
                 "{} max_cost must be a finite number >= 0, got {!r}".format(
                     label, max_cost
                 )
             )
         max_latency_ms = row.get("max_latency_ms", ROUTE_DEFAULT_MAX_LATENCY_MS)
-        if (
-            isinstance(max_latency_ms, bool)
-            or not isinstance(max_latency_ms, (int, float))
-            or not math.isfinite(float(max_latency_ms))
-            or float(max_latency_ms) <= 0
-        ):
+        if isinstance(max_latency_ms, bool) or not isinstance(max_latency_ms, (int, float)):
+            raise ValidationError(
+                "{} max_latency_ms must be a finite number > 0, got {!r}".format(
+                    label, max_latency_ms
+                )
+            )
+        try:
+            max_latency_value = float(max_latency_ms)
+        except OverflowError:
+            raise ValidationError(
+                "{} max_latency_ms must be a finite number > 0, got {!r}".format(
+                    label, max_latency_ms
+                )
+            )
+        if not math.isfinite(max_latency_value) or max_latency_value <= 0:
             raise ValidationError(
                 "{} max_latency_ms must be a finite number > 0, got {!r}".format(
                     label, max_latency_ms
@@ -697,6 +733,33 @@ class ModelGateway:
             "selected": False,
             "reason": "",
         }
+        if provider_name == "local.ollama":
+            # The built-in local runtime is only local when its configured
+            # endpoint is a loopback literal.  With `model.local.allow_remote=1`
+            # plus a `net.allow_hosts` entry the same provider can reach a
+            # remote machine, so the stricter route controls must classify the
+            # effective endpoint host, not the provider class.
+            host = _local_ollama_endpoint_host(config)
+            if net.is_loopback_host(host):
+                return candidate, True, ""
+            if local_only:
+                return candidate, False, (
+                    "rejected: route row is local_only and local.ollama endpoint "
+                    "host {!r} is not loopback".format(host)
+                )
+            if config.get("egress") == "local_only":
+                return candidate, False, (
+                    "rejected: egress local_only blocks remote provider "
+                    "(local.ollama endpoint host {!r} is not loopback)".format(host)
+                )
+            if partition in SENSITIVE_PARTITIONS:
+                return candidate, False, (
+                    "rejected: sensitive partition {!r} cannot route remote provider "
+                    "(local.ollama endpoint host {!r} is not loopback)".format(
+                        partition, host
+                    )
+                )
+            return candidate, True, ""
         if self._provider_is_local(provider_name):
             return candidate, True, ""
         if local_only:

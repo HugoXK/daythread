@@ -518,7 +518,14 @@ class RouterTest(unittest.TestCase):
 
     def test_invalid_constraints_rejected(self):
         set_setting(self.conn, "model.provider", "test.a")
-        for field, value in (("max_cost", -1), ("max_latency_ms", 0)):
+        huge = 10 ** 400
+        for field, value in (
+            ("priority", huge),
+            ("max_cost", huge),
+            ("max_latency_ms", huge),
+            ("max_cost", -1),
+            ("max_latency_ms", 0),
+        ):
             with self.subTest(field=field):
                 row = self.row()
                 row[field] = value
@@ -561,6 +568,99 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(response.provider, "test.a")
         self.assertEqual(self.remote.calls, 0)
         self.assertEqual(self.a.calls, 2)
+
+    def test_remote_local_ollama_rejected_for_local_only_and_sensitive(self):
+        # A local.ollama runtime may be remote when allow_remote and
+        # net.allow_hosts permit it; the row's local_only flag and the
+        # health/secret partitions must still reject that endpoint.
+        set_setting(self.conn, "model.egress", "allow")
+        set_setting(self.conn, "model.local.allow_remote", "1")
+        set_setting(self.conn, "net.allow_hosts", "192.168.1.10")
+        set_setting(self.conn, "model.local.base_url", "http://192.168.1.10:11434")
+        set_setting(self.conn, "model.provider", "test.a")
+        completed = []
+
+        def record_complete(*args, **kwargs):
+            completed.append((args, kwargs))
+            raise AssertionError("local.ollama.complete must not be called")
+
+        with mock.patch.object(
+            models.LocalOllamaProvider, "complete", record_complete
+        ):
+            # Row-level local_only rejects the remote endpoint.
+            self._routes(
+                self.row(
+                    provider="local.ollama", model="llama3.2:1b",
+                    priority=0, local_only=True,
+                ),
+                self.row(provider="test.a", model="a-1", priority=1),
+            )
+            decision = self.gateway.route("chat")
+            ollama = self._candidate(decision, "local.ollama")
+            self.assertFalse(ollama["selected"])
+            self.assertIn("local_only", ollama["reason"])
+            self.assertIn("not loopback", ollama["reason"])
+            self.assertTrue(self._candidate(decision, "test.a")["selected"])
+            response = self.gateway.chat(self.messages, task="chat", use_cache=False)
+            self.assertEqual(response.provider, "test.a")
+
+            # Sensitive partitions reject the remote endpoint even without
+            # local_only on the row.
+            self._routes(
+                self.row(
+                    provider="local.ollama", model="llama3.2:1b",
+                    priority=0, local_only=False,
+                ),
+                self.row(provider="test.a", model="a-1", priority=1),
+            )
+            for partition in ("health", "secret"):
+                with self.subTest(partition=partition):
+                    decision = self.gateway.route("chat", sensitivity=partition)
+                    ollama = self._candidate(decision, "local.ollama")
+                    local = self._candidate(decision, "test.a")
+                    self.assertFalse(ollama["selected"])
+                    self.assertIn("sensitive", ollama["reason"])
+                    self.assertIn(partition, ollama["reason"])
+                    self.assertIn("not loopback", ollama["reason"])
+                    self.assertTrue(local["selected"])
+                    response = self.gateway.chat(
+                        self.messages, task="chat",
+                        sensitivity=partition, use_cache=False,
+                    )
+                    self.assertEqual(response.provider, "test.a")
+
+            # Normal traffic may still select the remote runtime when the
+            # operator enabled it and the row does not demand local_only.
+            decision = self.gateway.route("chat")
+            self.assertTrue(self._candidate(decision, "local.ollama")["selected"])
+
+            # Effective egress local_only rejects the same endpoint too.
+            set_setting(self.conn, "model.egress", "local_only")
+            decision = self.gateway.route("chat")
+            ollama = self._candidate(decision, "local.ollama")
+            self.assertFalse(ollama["selected"])
+            self.assertIn("egress local_only", ollama["reason"])
+            self.assertIn("not loopback", ollama["reason"])
+        self.assertEqual(completed, [])
+        self.assertEqual(self.remote.calls, 0)
+
+    def test_loopback_local_ollama_stays_local(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        set_setting(self.conn, "model.local.base_url", "http://127.0.0.1:11434")
+        self._routes(
+            self.row(
+                provider="local.ollama", model="llama3.2:1b",
+                priority=0, local_only=True,
+            ),
+            self.row(provider="test.a", model="a-1", priority=1),
+        )
+        for sensitivity in ("normal", "health", "secret"):
+            with self.subTest(sensitivity=sensitivity):
+                decision = self.gateway.route("chat", sensitivity=sensitivity)
+                ollama = self._candidate(decision, "local.ollama")
+                self.assertTrue(ollama["selected"])
+                self.assertEqual(ollama["reason"], "selected")
+                self.assertFalse(self._candidate(decision, "test.a")["selected"])
 
     def test_sensitive_partition_cannot_route_remote(self):
         self._routes(
