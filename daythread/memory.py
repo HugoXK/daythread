@@ -1915,8 +1915,8 @@ def history(conn: sqlite3.Connection, fact_id: str) -> List[Dict[str, Any]]:
     entries = []
     for row in rows:
         item = dict(row)
-        item["before"] = json_load(item["before"]) if item["before"] else None
-        item["after"] = json_load(item["after"]) if item["after"] else None
+        item["before"] = _history_decrypt(conn, fact_id, json_load(item["before"])) if item["before"] else None
+        item["after"] = _history_decrypt(conn, fact_id, json_load(item["after"])) if item["after"] else None
         if not item.get("recorded_at"):
             item["recorded_at"] = item.get("ts")
         entries.append(item)
@@ -2005,7 +2005,7 @@ def _as_of_recorded(
         "SELECT * FROM facts{} ORDER BY updated_at DESC, id DESC".format(where),
         params,
     ).fetchall()
-    snapshots: Dict[str, Dict[str, Any]] = {}
+    snapshots: Dict[str, Optional[Dict[str, Any]]] = {}
     latest_parsed = _parse_ts(latest) if latest else None
     if latest is None or (latest_parsed is not None and target >= latest_parsed):
         known = {
@@ -2034,7 +2034,13 @@ def _as_of_recorded(
             if item["after"]:
                 loaded = json_load(item["after"])
                 if isinstance(loaded, dict):
-                    snapshots[item["fact_id"]] = loaded
+                    if loaded.get("sensitivity") in sensitive_fields.SENSITIVITIES:
+                        snapshots[item["fact_id"]] = (
+                            _history_decrypt(conn, item["fact_id"], loaded)
+                            if include_sensitive else None
+                        )
+                    else:
+                        snapshots[item["fact_id"]] = loaded
     visible: List[Dict[str, Any]] = []
     for row in rows:
         fact_id = row["id"]
@@ -2043,6 +2049,8 @@ def _as_of_recorded(
         if fast_current and fact_id in known:
             state = _row_to_fact(row, conn)
         elif not fast_current and fact_id in snapshots:
+            if snapshots[fact_id] is None:
+                continue
             state = _row_to_fact(cast(Any, snapshots[fact_id]))
             state["id"] = fact_id
         else:
@@ -2977,6 +2985,73 @@ def import_json(
     return count
 
 
+def _history_decrypt(conn: sqlite3.Connection, fact_id: str, snapshot: Any) -> Any:
+    if not isinstance(snapshot, dict):
+        return snapshot
+    sensitivity = snapshot.get("sensitivity") or "normal"
+    if sensitivity not in sensitive_fields.SENSITIVITIES:
+        return snapshot
+    version = snapshot.get("_dt_enc")
+    if not version:
+        # Legacy plaintext sensitive snapshots fail closed; backfill/conversion is PR2.
+        raise sensitive_fields.DecryptionError("cannot decrypt object for row {}".format(fact_id))
+    try:
+        key = sensitive_fields.keyring_for_connection(conn).cached_key(sensitivity, int(version))
+        for column in ("object", "metadata"):
+            raw = snapshot.get(column)
+            if not isinstance(raw, str) or not raw.startswith(sensitive_fields.ENVELOPE_PREFIX):
+                raise sensitive_fields.DecryptionError("cannot decrypt {} for row {}".format(column, fact_id))
+            snapshot[column] = json_load(sensitive_fields.decrypt_field(
+                key, raw, table="fact_history", column=column, row_id=fact_id,
+                sensitivity=sensitivity, version=int(version),
+            ))
+        snapshot.pop("_dt_enc", None)
+        return snapshot
+    except sensitive_fields.DecryptionError:
+        raise
+    except Exception:
+        raise sensitive_fields.DecryptionError("cannot decrypt object for row {}".format(fact_id)) from None
+
+
+def _history_encrypt(conn: sqlite3.Connection, fact_id: str, snapshot: Any, sensitivity: Optional[str] = None) -> Any:
+    if not isinstance(snapshot, dict):
+        return snapshot
+    sensitivity = sensitivity or snapshot.get("sensitivity") or "normal"
+    if sensitivity not in sensitive_fields.SENSITIVITIES or snapshot.get("_dt_enc"):
+        return snapshot
+    try:
+        version = sensitive_fields.keyring_for_connection(conn).ensure_key(sensitivity, commit=False)
+        key = sensitive_fields.keyring_for_connection(conn).cached_key(sensitivity, version)
+        result = dict(snapshot)
+        result["sensitivity"] = sensitivity
+        for column in ("object", "metadata"):
+            value = result.get(column) if column == "object" else (result.get("metadata") or {})
+            result[column] = sensitive_fields.encrypt_field(
+                key, canonical(value), table="fact_history", column=column,
+                row_id=fact_id, sensitivity=sensitivity, version=version,
+            )
+        result["_dt_enc"] = version
+        return result
+    except DaythreadError:
+        raise
+    except Exception:
+        raise KeyUnavailable("sensitive key unavailable for row {}".format(fact_id)) from None
+
+
+def _encrypt_history_rows(conn: sqlite3.Connection, fact_id: str, sensitivity: str) -> None:
+    rows = conn.execute("SELECT rowid, before, after FROM fact_history WHERE fact_id = ?", (fact_id,)).fetchall()
+    for row in rows:
+        out = []
+        for raw in (row["before"], row["after"]):
+            snap = json_load(raw) if raw else None
+            if not isinstance(snap, dict) or snap.get("_dt_enc"):
+                out.append(raw)
+                continue
+            out.append(canonical(_history_encrypt(conn, fact_id, snap, sensitivity=sensitivity)))
+        if out != [row["before"], row["after"]]:
+            conn.execute("UPDATE fact_history SET before = ?, after = ? WHERE rowid = ?", (out[0], out[1], row["rowid"]))
+
+
 def _append_history(
     conn: sqlite3.Connection,
     fact_id: str,
@@ -2987,6 +3062,16 @@ def _append_history(
     recorded_at: Optional[str] = None,
 ) -> None:
     now = recorded_at or utc_now()
+    after_sens = after.get("sensitivity") if isinstance(after, dict) else None
+    before_sens = before.get("sensitivity") if isinstance(before, dict) else None
+    sensitive = (after_sens if after_sens in sensitive_fields.SENSITIVITIES
+                 else before_sens if before_sens in sensitive_fields.SENSITIVITIES else None)
+    if sensitive:
+        _encrypt_history_rows(conn, fact_id, sensitive)
+        if isinstance(before, dict):
+            before = _history_encrypt(conn, fact_id, before, sensitivity=sensitive)
+        if isinstance(after, dict) and after_sens in sensitive_fields.SENSITIVITIES:
+            after = _history_encrypt(conn, fact_id, after)
     conn.execute(
         """
         INSERT INTO fact_history(

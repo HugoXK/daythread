@@ -624,21 +624,8 @@ finishes. `dt memory key status` lists versions and never prints key material.
 The process-local unlock registry enforces a monotonic TTL, zeroizes keys on
 lock, expiry and process exit, and records `memory.unlocked`, `memory.locked`
 and `memory.rotated` audit events plus `memory.unlock_events` and
-`sensitive_locked` metrics. `dt memory unlock` follows in a later slice.
-
-### Field encryption (slice 2)
-
-Sensitive (`secret`/`health`) facts store `object` and `metadata` as a
-`dt.enc.v1:<version>:<nonce>:<ciphertext>` AES-256-GCM envelope whose AAD binds
-table, column, row id, sensitivity and key version, using the partition key from
-`dt memory key rotate/status`. Updates re-encrypt with the current key version;
-changing a sensitive fact to a normal sensitivity stores canonical plaintext and
-sets `enc_version` to 0. Missing crypto, a missing root/partition key, a bad
-version and malformed or swapped ciphertext fail closed with a typed error that
-never includes the value or envelope; hidden and search reads never expose it.
-Legacy rows written before this slice stay plaintext until re-encrypted, and a
-sensitive fact synced to a device without the home root key is locked until
-cross-device key sharing (#79).
+`sensitive_locked` metrics. `dt memory unlock` and field encryption of fact
+rows follow in later #75 slices.
 
 ### Root-key storage (`dt keys`)
 
