@@ -2134,6 +2134,16 @@ blocks another. The human `budget:` line includes the channel; `--json` carries
 `budget.channel`, `sent` and `max_sent`. Migration v56 rebuilds `budgets` with
 a `(date, channel)` key and keeps a legacy row as the `desktop` counter.
 
+A non-deferred `dt proactive --deliver` that selects at least one candidate
+also inserts one queued `notifications` row with `kind = "proactive_digest"`,
+`title = "Proactive digest (N)"` for N delivered candidates, and the N
+delivered candidate ids one per line in selection order as its body; `--json`
+returns its id as `digest_id`. Runs without `--deliver`, deferred runs (frozen,
+quiet, budget-full, muted) and runs with an empty selection insert no digest
+and return `digest_id` null. A later delivery digests only its newly selected
+ids. The native transport delivers the row once; use `--preview` to send the
+stored id list, since the default body stays generic.
+
 `dt proactive report` builds the weekly transparency digest from the
 `candidates`, `feedback` and `budgets` tables (not from render-time fixtures).
 It reports delivery counts per kind, accept/ignore/mute, deferred candidates,

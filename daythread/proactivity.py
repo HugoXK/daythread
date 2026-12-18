@@ -1054,6 +1054,7 @@ def proactive(
     selected = safe[:remaining]
     deferred = False
     deferred_reason = None
+    digest_id = None
     if deliver:
         if controls.frozen(conn, "proactivity"):
             # The kill switch silences delivery; candidates stay `new` and are
@@ -1082,6 +1083,16 @@ def proactive(
             record_interrupt(conn, moment, channel=channel)
         if selected:
             briefing_id = uuid4().hex
+            digest_id = uuid4().hex
+            conn.execute(
+                "INSERT INTO notifications(id, ts, kind, title, body, status, delivered_at) VALUES(?, ?, 'proactive_digest', ?, ?, 'queued', NULL)",
+                (
+                    digest_id,
+                    moment.isoformat(),
+                    "Proactive digest ({})".format(len(selected)),
+                    "\n".join(item["id"] for item in selected),
+                ),
+            )
             conn.execute(
                 "INSERT INTO briefings(id, kind, date, payload, delivered_at, created_at) VALUES(?, 'proactive', ?, ?, ?, ?)",
                 (
@@ -1103,6 +1114,7 @@ def proactive(
         "can_interrupt": can_interrupt(conn, moment, channel=channel),
         "deferred": deferred,
         "deferred_reason": deferred_reason,
+        "digest_id": digest_id,
     }
 
 
