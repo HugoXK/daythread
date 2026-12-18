@@ -827,7 +827,11 @@ def _dlp_gate(
 
 
 def _control_denial(
-    conn: sqlite3.Connection, spec: Any, step: Dict[str, Any]
+    conn: sqlite3.Connection,
+    spec: Any,
+    step: Dict[str, Any],
+    policy_version: Optional[int] = None,
+    trace: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """The safe-mode/kill-switch denial for a step, if one applies.
 
@@ -848,11 +852,23 @@ def _control_denial(
     except (controls.ControlStateUnavailable, sqlite3.Error) as exc:
         return "controls unreadable: {}".format(exc)
     if safe_mode and spec.risk != "read":
-        raise PolicyDeniedError(
+        reason = (
             "safe mode: local-only allows read-only tools only; {} (risk {}) is denied".format(
                 spec.name, spec.risk
             )
         )
+        _audit_policy_denied(
+            conn,
+            step,
+            {
+                "risk": spec.risk,
+                "rule_id": None,
+                "reason": reason,
+                "policy_version": policy_version,
+            },
+            trace,
+        )
+        raise PolicyDeniedError(reason)
     if step.get("tool") not in CONTROL_SCOPED_TOOLS and spec.risk not in (
         "external",
         "destructive",
@@ -925,6 +941,37 @@ def _policy_rules(
     return policy.compile_legacy(policy.load_policy(conn)), None, None
 
 
+def _audit_policy_denied(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    item: Dict[str, Any],
+    trace: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Write one audit row for a denied gate step (#50 S1)."""
+    detail: Dict[str, Any] = {
+        "step_id": step["id"],
+        "tool": step["tool"],
+        "risk": item["risk"],
+        "decision": "deny",
+        "rule_id": item.get("rule_id"),
+        "reason": item.get("reason"),
+        "policy_version": item.get("policy_version"),
+    }
+    trace_id = None
+    if trace is not None:
+        trace_id = trace.get("trace_id")
+        if trace.get("run_id") is not None:
+            detail["run_id"] = trace["run_id"]
+    obs.audit(
+        conn,
+        "policy.denied",
+        actor="agent",
+        target=step["id"],
+        detail=detail,
+        trace_id=trace_id,
+    )
+
+
 def _decisions(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
@@ -961,6 +1008,7 @@ def _decisions(
                 item["taint_sources"] = taint_store.source_ids(step_sources)
                 if step_missing:
                     item["taint_missing"] = step_missing
+            _audit_policy_denied(conn, step, item, trace)
             items.append(item)
             continue
         if trace is None:
@@ -986,7 +1034,9 @@ def _decisions(
         spec = get_tool(step["tool"])
         outbound_effect, outbound_detail = _outbound_gate(conn, step)
         dlp_effect, dlp_detail = _dlp_gate(conn, step)
-        control_reason = _control_denial(conn, spec, step)
+        control_reason = _control_denial(
+            conn, spec, step, policy_version=policy_version, trace=trace
+        )
 
         deny_reason = None
         ask_reason = None
@@ -1076,6 +1126,8 @@ def _decisions(
             item["outbound"] = outbound_detail
         if dlp_detail is not None:
             item["dlp"] = dlp_detail
+        if item["decision"] == "deny":
+            _audit_policy_denied(conn, step, item, trace)
         items.append(item)
     return items
 

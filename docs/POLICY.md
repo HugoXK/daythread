@@ -64,9 +64,16 @@ it did before this engine existed; that equivalence is a test, not a comment.
 ## 6. Every mutation is audited
 
 Activation and rollback each append an event (`policy.activated`, `policy.rollback`) carrying the
-version, document digest and rule count, inside the activation transaction. The runtime policy step
-records the winning rule id and the active version, so a ledger entry can be explained later without
-re-running the engine.
+version, document digest and rule count, inside the activation transaction. They also write matching
+`obs.audit` rows (`policy.activated`, `policy.rollback`) with the same version, document digest, rule
+count and author (rollback adds the previous version); the audit row shares the mutation
+transaction, so if it fails the version switch and the event roll back together. `policy.set_policy`
+writes a `policy.updated` ledger event and audit row in the same transaction as the setting change.
+The runtime policy step records the winning rule id and the active version, so a ledger entry can be
+explained later without re-running the engine. Each gate evaluation that denies a step writes one
+`policy.denied` audit row (actor `agent`, target the step id, with the step id, tool, risk, rule id,
+reason and active policy version); a denying gate evaluation writes one row per denied step, and the
+allow/deny/ask decision itself is unchanged.
 
 ## 7. Explain is a read, not a second mode
 
