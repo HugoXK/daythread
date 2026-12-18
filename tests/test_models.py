@@ -1871,6 +1871,58 @@ class RouterHealthTest(_RouteBase):
         response = self.gateway.chat(self.messages, sensitivity="health", use_cache=False)
         self.assertEqual((response.provider, response.model, self.remote.calls, self.a.calls), ("test.a", "remote-1", 0, before + 1))
 
+    def test_provider_reported_pipe_is_contained_and_rejected(self):
+        self._configure({"model.provider": "test.a", "model.model": "a-1"})
+        self._routes(route_row(provider="test.a", model="a-1", priority=0))
+        provider = mock.Mock()
+        provider.name = "test.a"
+        provider.local = True
+        provider.complete.return_value = models.ModelResponse("ok", "test.a", "a|b")
+        gateway = models.ModelGateway(self.conn, {"test.a": provider})
+        response = gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(response.model, "a|b")
+        self.assertEqual(list(self._stored()), ["chat|test.a|a-1"])
+        self.assertEqual(gateway.config()["route_breaker"]["chat|test.a|a-1"]["failures"], 0)
+        self.assertEqual(gateway.chat(self.messages, use_cache=False).model, "a|b")
+        provider.complete.reset_mock()
+        self._routes(route_row(provider="test.a", model="a|b", priority=0))
+        with self.assertRaises(ValidationError):
+            gateway.route("chat")
+        self.assertEqual(provider.complete.call_count, 0)
+
+    def test_response_model_alias_updates_resolved_breaker_pair(self):
+        self._configure({"model.provider": "test.a", "model.model": "a-1",
+                         "model.retry_attempts": "1", "model.breaker.failures": "2"})
+        self._routes(route_row(provider="test.a", model="a-1", priority=0))
+        alias = models.ModelResponse("ok", "test.a", "a-1-snapshot-2026")
+        provider = mock.Mock()
+        provider.name = "test.a"
+        provider.local = True
+        provider.complete.side_effect = [RuntimeError("boom"), alias, RuntimeError("boom")]
+        gateway = models.ModelGateway(self.conn, {"test.a": provider})
+        with self.assertRaises(ProviderError):
+            gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(gateway.chat(self.messages, use_cache=False).model, "a-1-snapshot-2026")
+        with self.assertRaises(ProviderError):
+            gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(list(self._stored()), ["chat|test.a|a-1"])
+        entry = self._stored()["chat|test.a|a-1"]
+        self.assertEqual((entry["failures"], entry["opened_at"]), (1, None))
+        health = self._health()
+        self.assertEqual((health["breaker"], health["samples"], health["consecutive_failures"]), ("closed", 3, 1))
+
+    def test_breaker_open_stops_retries_within_one_chat(self):
+        self._configure({"model.provider": "test.a", "model.model": "a-1",
+                         "model.retry_attempts": "3", "model.retry_backoff": "0",
+                         "model.breaker.failures": "1"})
+        self._routes(route_row(provider="test.a", model="a-1", priority=0))
+        provider = failing_provider()
+        gateway = models.ModelGateway(self.conn, {"test.a": provider})
+        with self.assertRaises(ProviderError):
+            gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(provider.complete.call_count, 1)
+        self.assertEqual(self._health()["breaker"], "open")
+
     def _cli_home(self, breaker=None, usage=None):
         home = Path(tempfile.mkdtemp(dir=self.tmp.name))
         code, _, err = run_cli(["--home", str(home), "init"])

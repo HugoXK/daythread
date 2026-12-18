@@ -1314,7 +1314,14 @@ class ModelGateway:
             if cacheable:
                 cached = self._get_cache(cache_key, partition)
                 if cached is not None:
-                    self._record_usage(cached, task, ok=True, cached=True)
+                    self._record_usage(
+                        cached,
+                        task,
+                        ok=True,
+                        cached=True,
+                        provider=provider_name,
+                        model=model_name or None,
+                    )
                     self._record_budget(cached, run_id, step_id)
                     obs.incr(self.conn, "model.cache_hits")
                     return cached
@@ -1349,6 +1356,7 @@ class ModelGateway:
                 )
                 continue
             pair_attempts = 1 if breaker_state == "half-open" else attempts
+            recorded = False
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
@@ -1364,7 +1372,14 @@ class ModelGateway:
                             int(max_tokens or config["max_tokens"]),
                         )
                         response.latency_ms = (time.monotonic() - started) * 1000.0
-                        self._record_usage(response, task, ok=True, cached=False)
+                        self._record_usage(
+                            response,
+                            task,
+                            ok=True,
+                            cached=False,
+                            provider=provider_name,
+                            model=model_name or None,
+                        )
                         self._record_budget(
                             response, run_id, step_id, provider=provider_name
                         )
@@ -1392,8 +1407,15 @@ class ModelGateway:
                         return response
                     except _CapabilityRefusal:
                         raise
-                    except Exception:  # noqa: BLE001 - retry/fallback
-                        if attempt + 1 < pair_attempts:
+                    except Exception as exc:  # noqa: BLE001 - retry/fallback
+                        recorded = True
+                        self._record_failure(
+                            provider_name, model_name, task, str(exc)
+                        )
+                        breaker_state, _ = _breaker_state_for(
+                            self.config(), task, provider_name, model_name
+                        )
+                        if attempt + 1 < pair_attempts and breaker_state == "closed":
                             obs.incr(self.conn, "model.retries")
                             time.sleep(config["retry_backoff"] * (2 ** attempt))
                             continue
@@ -1402,7 +1424,8 @@ class ModelGateway:
                 raise
             except Exception as exc:  # noqa: BLE001 - try fallbacks
                 errors.append("{}: {}".format(provider_name, exc))
-                self._record_failure(provider_name, model_name, task, str(exc))
+                if not recorded:
+                    self._record_failure(provider_name, model_name, task, str(exc))
                 obs.incr(self.conn, "model.errors")
         raise ProviderError("all model providers failed: {}".format("; ".join(errors)))
 
@@ -1484,7 +1507,14 @@ class ModelGateway:
                     completion_tokens=_estimate_tokens(text),
                     latency_ms=(time.monotonic() - started) * 1000.0,
                 )
-                self._record_usage(response, task, ok=True, cached=False)
+                self._record_usage(
+                    response,
+                    task,
+                    ok=True,
+                    cached=False,
+                    provider=provider_name,
+                    model=config["model"] or None,
+                )
                 obs.incr(self.conn, "model.calls")
                 obs.incr(self.conn, "model.streams")
                 obs.incr(self.conn, "model.tokens", response.prompt_tokens + response.completion_tokens)
@@ -1758,7 +1788,11 @@ class ModelGateway:
         ok: bool,
         cached: bool,
         error: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> None:
+        provider = provider or response.provider
+        model = model or response.model
         self.conn.execute(
             """
             INSERT INTO model_usage(
@@ -1769,8 +1803,8 @@ class ModelGateway:
             (
                 uuid4().hex,
                 utc_now(),
-                response.provider,
-                response.model,
+                provider,
+                model,
                 task,
                 response.prompt_tokens,
                 response.completion_tokens,
@@ -1782,9 +1816,7 @@ class ModelGateway:
         )
         self.conn.commit()
         if not cached:
-            _update_breaker(
-                self.conn, task, response.provider, response.model, bool(ok)
-            )
+            _update_breaker(self.conn, task, provider, model, bool(ok))
 
 
 def list_models(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -2018,10 +2050,24 @@ def _validate_breaker_entries(
         _breaker_entry_state(key, entry, threshold, now)
 
 
+def _breaker_key(task: str, provider: str, model: str) -> str:
+    if not isinstance(provider, str) or not provider or "|" in provider:
+        raise ValidationError(
+            "breaker provider must be a non-empty string without '|', got {!r}".format(
+                provider
+            )
+        )
+    if not isinstance(model, str) or "|" in model:
+        raise ValidationError(
+            "breaker model must be a string without '|', got {!r}".format(model)
+        )
+    return "{}|{}|{}".format(_route_task(task), provider, model)
+
+
 def _breaker_state_for(
     config: Dict[str, Any], task: str, provider: str, model: str
 ):
-    key = "{}|{}|{}".format(task, provider, model)
+    key = _breaker_key(task, provider, model)
     entry = config.get("route_breaker", {}).get(key)
     return _breaker_entry_state(
         key, entry, config["breaker_failures"], datetime.now(timezone.utc)
@@ -2042,7 +2088,7 @@ def route_health(
         """
         SELECT ok, latency_ms FROM model_usage
         WHERE task = ? AND provider = ? AND model = ? AND cached = 0
-        ORDER BY ts DESC, id DESC LIMIT ?
+        ORDER BY ts DESC, rowid DESC LIMIT ?
         """,
         (normalized_task, provider, model, runtime["window"]),
     ).fetchall()
@@ -2060,7 +2106,7 @@ def route_health(
             consecutive_failures += 1
     else:
         success, latency, consecutive_failures = 1.0, 0.0, 0
-    key = "{}|{}|{}".format(normalized_task, provider, model)
+    key = _breaker_key(normalized_task, provider, model)
     breaker, retry_after = _breaker_entry_state(
         key,
         runtime["breaker"].get(key),
@@ -2081,9 +2127,12 @@ def _update_breaker(
     conn, task: str, provider: str, model: str, ok: bool
 ) -> None:
     normalized_task = _route_task(task)
+    key = _breaker_key(normalized_task, provider, model)
+    if not model:
+        # An auto-discovered local model has no stable pair until it answers.
+        return
     runtime = _route_runtime_settings(conn)
     document = runtime["breaker"]
-    key = "{}|{}|{}".format(normalized_task, provider, model)
     entry = document.get(key) or {
         "failures": 0,
         "opened_at": None,

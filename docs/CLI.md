@@ -143,7 +143,7 @@ Invalid bounds or corrupt/invalid `model.route_breaker` JSON raise
 `ValidationError` naming the key (fail closed; never silently reset).
 
 Health is deterministic EWMA over the last `window` non-cached rows ordered
-newest first by `(ts DESC, id DESC)`, then walked oldest→newest: seed `v` with
+newest first by `(ts DESC, rowid DESC)`, then walked oldest→newest: seed `v` with
 the oldest sample, then `v = 0.2 * s + 0.8 * v` for each later sample.
 `success_rate` applies the formula to `1.0` for `ok=1` and `0.0` for `ok=0`;
 `ewma_latency_ms` applies it to `latency_ms`. Cached hits (`cached=1`) are
@@ -156,8 +156,13 @@ excluded. Empty history returns `success_rate: 1.0`, `ewma_latency_ms: 0.0`,
 breaker entry: success resets `failures=0`, `opened_at=null` and
 `next_probe_at=null`; failure increments `failures`, and when it reaches the
 threshold opens the breaker with `opened_at=now` and
-`next_probe_at=now+cooldown_s`. Cache hits never probe and never write breaker
-state.
+`next_probe_at=now+cooldown_s`. Usage rows and breaker updates use the resolved
+candidate `(task, provider, model)` pair, never provider-reported aliases, so a
+response naming a dated snapshot resets the requested pair. A segment containing
+`|` is rejected with `ValidationError`; a provider-reported model with `|` is
+never written to `model.route_breaker`. Once a failure opens the breaker, no
+further retry is made for that pair in the same call. Cache hits never probe and
+never write breaker state.
 
 The three breaker states are:
 
