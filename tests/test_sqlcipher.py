@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -93,7 +94,7 @@ class SqlCipherTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO facts(id, subject_type, subject_id, predicate, object, "
             "confidence, provenance, created_by, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            ("f1", "person", "p", "likes", '{"x": 1}', 0.5, "user", "user", "2026-01-01"),
+            ("f1", "person", "p", "likes alpha", '{"x": 1}', 0.5, "user", "user", "2026-01-01"),
         )
         conn.execute(
             "INSERT INTO settings(key, value) VALUES(?, ?)", ("sample.setting", "plain")
@@ -132,6 +133,18 @@ class SqlCipherTest(unittest.TestCase):
         conn = sqlite3.connect(str(path))
         try:
             return conn.execute("SELECT count(*) FROM facts").fetchone()[0]
+        finally:
+            conn.close()
+
+    def _match_count(self, conn):
+        return conn.execute(
+            "SELECT count(*) FROM facts_fts WHERE facts_fts MATCH 'alpha'"
+        ).fetchone()[0]
+
+    def _plain_match_count(self, path):
+        conn = sqlite3.connect(str(path))
+        try:
+            return self._match_count(conn)
         finally:
             conn.close()
 
@@ -320,6 +333,7 @@ class SqlCipherTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self._convert(existing)
         self.assertEqual(existing.read_text(), "keep")
+        self.assertEqual(self._plain_match_count(self.db), 1)
         backup = self.home / "verified.db"
         report = self._convert(backup)
         self.assertEqual(report["from"], "plaintext")
@@ -328,11 +342,13 @@ class SqlCipherTest(unittest.TestCase):
         self.assertEqual(report["row_counts"]["facts"], 1)
         self.assertTrue(backup.exists())
         self.assertEqual(self._fact_count(backup), 1)
+        self.assertEqual(self._plain_match_count(backup), 1)
         self.assertEqual(sqlcipher.sidecar_path(self.db).read_text().strip(), "sqlcipher")
         self.assertNotEqual(self.db.read_bytes()[:16], sqlcipher.PLAINTEXT_HEADER)
         conn = sqlcipher.open_database(self.db, self.home, driver=self.driver)
         try:
             self.assertEqual(conn.execute("SELECT object FROM facts").fetchone()[0], '{"x": 1}')
+            self.assertEqual(self._match_count(conn), 1)
             self.assertEqual(
                 conn.execute(
                     "SELECT value FROM settings WHERE key = 'sample.setting'"
@@ -373,6 +389,11 @@ class SqlCipherTest(unittest.TestCase):
     def test_convert_back_to_plaintext_roundtrip_with_backup(self):
         first = self.home / "plain-backup.db"
         self._convert(first)
+        encrypted = sqlcipher.open_database(self.db, self.home, driver=self.driver)
+        try:
+            self.assertEqual(self._match_count(encrypted), 1)
+        finally:
+            encrypted.close()
         second = self.home / "enc-backup.db"
         report = self._convert(second, to="plaintext")
         self.assertEqual(report["from"], "sqlcipher")
@@ -388,6 +409,7 @@ class SqlCipherTest(unittest.TestCase):
                 ).fetchone()[0],
                 "plaintext",
             )
+            self.assertEqual(self._match_count(conn), 1)
         finally:
             conn.close()
         self.assertTrue(second.exists())
@@ -395,8 +417,82 @@ class SqlCipherTest(unittest.TestCase):
         restored = sqlcipher.open_database(second, self.home, driver=self.driver)
         try:
             self.assertEqual(restored.execute("SELECT count(*) FROM facts").fetchone()[0], 1)
+            self.assertEqual(self._match_count(restored), 1)
         finally:
             restored.close()
+
+    def test_convert_backups_are_private_exclusive_and_partial_cleanup(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        link = self.home / "symlink.db"
+        link.symlink_to(self.home / "symlink-target.db")
+        with self.assertRaises(ValidationError):
+            self._convert(link)
+        self.assertFalse((self.home / "symlink-target.db").exists())
+        plain_partial = self.home / "plain-partial.db"
+        with mock.patch("daythread.sqlcipher._verify_private_backup", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self._convert(plain_partial)
+        self.assertFalse(plain_partial.exists())
+        backup = self.home / "private.db"
+        self._convert(backup)
+        self.assertEqual(stat.S_IMODE(os.lstat(backup).st_mode), 0o600)
+        existing = self.home / "exists-rev.db"
+        existing.write_text("keep")
+        with self.assertRaises(ValidationError):
+            self._convert(existing, to="plaintext")
+        self.assertEqual(existing.read_text(), "keep")
+        rev_link = self.home / "rev-link.db"
+        rev_link.symlink_to(self.home / "rev-target.db")
+        with self.assertRaises(ValidationError):
+            self._convert(rev_link, to="plaintext")
+        self.assertFalse((self.home / "rev-target.db").exists())
+        partial = self.home / "partial.db"
+        with mock.patch("daythread.sqlcipher._verify_private_backup", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self._convert(partial, to="plaintext")
+        self.assertFalse(partial.exists())
+        second = self.home / "reverse.db"
+        self._convert(second, to="plaintext")
+        self.assertEqual(stat.S_IMODE(os.lstat(second).st_mode), 0o600)
+
+    def test_wal_refusals(self):
+        wal = Path(str(self.db) + "-wal")
+        wal.write_bytes(b"frames")
+        with self.assertRaises(DatabaseEncryptionError):
+            sqlcipher._remove_wal(self.db)
+        self.assertTrue(wal.exists())
+        wal.unlink()
+        original = self.db.read_bytes()
+        with mock.patch("daythread.sqlcipher._checkpoint_row", return_value=(1, 4, 0)):
+            with self.assertRaises(DatabaseEncryptionError):
+                self._convert(self.home / "failed.db")
+        self.assertEqual(self.db.read_bytes(), original)
+        self.assertFalse(sqlcipher.sidecar_path(self.db).exists())
+        self.assertFalse((self.home / "failed.db").exists())
+
+    def test_finalize_failures_keep_sidecar_and_database(self):
+        self._convert(self.home / "first.db")
+        db_before = self.db.read_bytes()
+        with mock.patch("daythread.sqlcipher._remove_wal", side_effect=OSError("denied")):
+            with self.assertRaises(DatabaseEncryptionError):
+                self._convert(self.home / "second.db", to="plaintext")
+        self.assertEqual(self.db.read_bytes(), db_before)
+        self.assertEqual(sqlcipher.sidecar_path(self.db).read_text().strip(), "sqlcipher")
+        self.assertFalse((self.home / "second.db").exists())
+        real_replace = os.replace
+
+        def fail_db(src, dst, *args, **kwargs):
+            if os.path.abspath(str(dst)) == os.path.abspath(str(self.db)):
+                raise OSError("replace failed")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch("daythread.sqlcipher.os.replace", side_effect=fail_db):
+            with self.assertRaises(DatabaseEncryptionError):
+                self._convert(self.home / "third.db", to="plaintext")
+        self.assertEqual(self.db.read_bytes(), db_before)
+        self.assertEqual(sqlcipher.sidecar_path(self.db).read_text().strip(), "sqlcipher")
+        self.assertFalse((self.home / "third.db").exists())
+        self.assertEqual(list(self.home.glob("*.new")), [])
 
     def test_key_not_in_output_audit_or_errors(self):
         self._make_encrypted()

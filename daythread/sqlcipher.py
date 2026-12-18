@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -105,6 +107,82 @@ def write_config(db_path: Path, mode: str) -> None:
     """Persist the bootstrap encryption setting beside the database."""
     value = validate_mode(mode)
     _write_text_atomic(sidecar_path(Path(db_path)), value + "\n")
+
+
+def _create_private_backup(path: Path) -> Tuple[int, int]:
+    """Create an exclusive, non-symlink backup file at mode 0600."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        raise ValidationError("backup path already exists: {}".format(path)) from None
+    except OSError as exc:
+        raise ValidationError("backup path must be a new private file: {} ({})".format(path, exc)) from None
+    try:
+        os.fchmod(fd, 0o600)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValidationError("backup path must be a private 0600 regular file: {}".format(path))
+    except Exception:
+        os.close(fd)
+        path.unlink(missing_ok=True)
+        raise
+    return fd, info.st_ino
+
+
+def _verify_private_backup(path: Path, inode: int) -> None:
+    """Refuse a backup swapped for a symlink, replaced inode or wider mode."""
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise DatabaseEncryptionError("backup file disappeared during conversion: {}".format(path)) from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ValidationError("backup path must be a regular file: {}".format(path))
+    if info.st_ino != inode:
+        raise ValidationError("backup path changed during conversion: {}".format(path))
+    if stat.S_IMODE(info.st_mode) != 0o600 or stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValidationError("backup file must be mode 0600: {}".format(path))
+
+
+def _backup_plain_database(source: sqlite3.Connection, backup_path: Path) -> None:
+    """Write a private exclusive plaintext backup and clean it up on failure."""
+    fd, inode = _create_private_backup(backup_path)
+    os.close(fd)
+    try:
+        _verify_private_backup(backup_path, inode)
+        dst = sqlite3.connect(str(backup_path))
+        try:
+            source.backup(dst)
+        finally:
+            dst.close()
+        _verify_private_backup(backup_path, inode)
+    except Exception:
+        backup_path.unlink(missing_ok=True)
+        raise
+
+
+def _backup_encrypted_file(path: Path, backup_path: Path) -> None:
+    """Copy the encrypted database to a private exclusive backup atomically."""
+    src_fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    dst_fd = -1
+    try:
+        try:
+            dst_fd, inode = _create_private_backup(backup_path)
+            with os.fdopen(src_fd, "rb") as src:
+                src_fd = -1
+                with os.fdopen(dst_fd, "wb") as dst:
+                    dst_fd = -1
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+        finally:
+            for leftover in (src_fd, dst_fd):
+                if leftover >= 0:
+                    os.close(leftover)
+        _verify_private_backup(backup_path, inode)
+    except Exception:
+        backup_path.unlink(missing_ok=True)
+        raise
 
 
 def _header_state(path: Path) -> str:
@@ -358,6 +436,14 @@ def _user_version(conn: sqlite3.Connection) -> int:
     return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
+_FTS5_CONTENT = re.compile(r"\bcontent\s*=\s*(['\"])([^'\"]+)\1", re.IGNORECASE)
+
+
+def _fts5_external_content(sql: str) -> bool:
+    """Only external-content FTS5 tables can be rebuilt without shadow tables."""
+    return "USING FTS5" in sql.upper() and _FTS5_CONTENT.search(sql) is not None
+
+
 def _copy_database(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
     rows, virtual, shadows = _schema_tables(source)
     data = [name for name, _ in rows if name not in virtual and name not in shadows]
@@ -378,14 +464,19 @@ def _copy_database(source: sqlite3.Connection, target: sqlite3.Connection) -> No
                 [tuple(row) for row in data_rows],
             )
     for name in sorted(virtual):
-        target.execute(next(sql for n, sql in rows if n == name))
+        ddl = next(sql for n, sql in rows if n == name)
+        if not _fts5_external_content(ddl):
+            raise DatabaseEncryptionError(
+                "cannot convert database with unsupported virtual table {}; only external-content FTS5 tables can be rebuilt".format(name)
+            )
+        target.execute(ddl)
     for row in source.execute(
         "SELECT sql FROM sqlite_master WHERE type IN ('index', 'trigger', 'view') "
         "AND sql IS NOT NULL ORDER BY type DESC"
     ):
         target.execute(row[0])
     for name, sql in rows:
-        if name in virtual and "USING fts5" in sql.upper():
+        if name in virtual and _fts5_external_content(sql):
             target.execute('INSERT INTO "{}"("{}") VALUES(\'rebuild\')'.format(name, name))
     target.execute("PRAGMA user_version = {}".format(_user_version(source)))
 
@@ -396,30 +487,67 @@ def _open_new_plain(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _checkpoint_row(conn: sqlite3.Connection) -> Any:
+    row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    conn.commit()
+    return row
+
+
+def _validate_checkpoint(row: Any, path: Path) -> None:
+    if row is None:
+        raise DatabaseEncryptionError("WAL checkpoint returned no result for {}".format(path))
+    busy, log_pages, done = int(row[0]), int(row[1]), int(row[2])
+    if busy != 0 or (log_pages >= 0 and done != log_pages):
+        raise DatabaseEncryptionError(
+            "WAL checkpoint is busy or incomplete for {}; close other connections and retry".format(path)
+        )
+
+
 def _checkpoint_plain(path: Path) -> None:
     conn = sqlite3.connect(str(path), timeout=5.0)
     try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        conn.commit()
+        row = _checkpoint_row(conn)
     finally:
         conn.close()
-    _remove_wal(path)
+    _validate_checkpoint(row, path)
+    _remove_wal_checked(path)
 
 
 def _checkpoint_encrypted(path: Path, drv: _Driver, key: bytes) -> None:
     conn = _keyed_connect(drv, path, key, 5.0, wal=False)
     try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        conn.commit()
+        row = _checkpoint_row(conn)
     finally:
         conn.close()
-    _remove_wal(path)
+    _validate_checkpoint(row, path)
+    _remove_wal_checked(path)
+
+
+def _remove_wal_checked(path: Path) -> None:
+    try:
+        _remove_wal(path)
+    except DatabaseEncryptionError:
+        raise
+    except OSError as exc:
+        raise DatabaseEncryptionError("cannot clean up database WAL for {}: {}".format(path, exc)) from None
 
 
 def _remove_wal(path: Path) -> None:
     for suffix in ("-wal", "-shm"):
+        target = Path(str(path) + suffix)
         try:
-            Path(str(path) + suffix).unlink()
+            info = os.lstat(target)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise DatabaseEncryptionError("cannot inspect database side file {}: {}".format(target, exc)) from None
+        if suffix == "-wal":
+            if stat.S_ISLNK(info.st_mode):
+                raise DatabaseEncryptionError("refusing to remove symlinked WAL for {}".format(path))
+            if info.st_size > 0:
+                raise DatabaseEncryptionError("refusing to remove a non-empty WAL for {}".format(path))
+        try:
+            target.unlink()
         except FileNotFoundError:
             pass
 
@@ -552,16 +680,26 @@ def _build_target(
 def _replace_database(db_path: Path, target_path: Path, mode: str) -> None:
     sidecar = sidecar_path(db_path)
     old_sidecar = sidecar.read_text(encoding="utf-8") if sidecar.exists() else None
-    _write_text_atomic(sidecar, mode + "\n")
-    _remove_wal(db_path)
+    sidecar_written = False
     try:
+        # Remove an empty WAL before touching the sidecar so a cleanup failure
+        # leaves both the original database and its setting untouched.
+        _remove_wal(db_path)
+        _write_text_atomic(sidecar, mode + "\n")
+        sidecar_written = True
         os.replace(target_path, db_path)
-    except OSError as exc:
-        if old_sidecar is None:
-            sidecar.unlink(missing_ok=True)
-        else:
-            _write_text_atomic(sidecar, old_sidecar)
+    except Exception as exc:
+        if sidecar_written:
+            try:
+                if old_sidecar is None:
+                    sidecar.unlink(missing_ok=True)
+                else:
+                    _write_text_atomic(sidecar, old_sidecar)
+            except OSError:
+                pass
         target_path.unlink(missing_ok=True)
+        if isinstance(exc, (DatabaseEncryptionError, ValidationError)):
+            raise
         raise DatabaseEncryptionError(
             "could not replace database with converted copy: {}".format(exc)
         ) from None
@@ -582,12 +720,18 @@ def convert(
             "database {} does not exist; nothing to convert".format(path)
         )
     backup_path = (
-        Path(backup).expanduser().resolve() if backup else None
+        Path(os.path.abspath(os.path.expanduser(backup))) if backup else None
     )
     if backup_path is not None:
-        if backup_path in (path.resolve(), sidecar_path(path).resolve()):
+        db_path_abs = Path(os.path.abspath(str(path)))
+        sidecar_abs = Path(os.path.abspath(str(sidecar_path(path))))
+        if backup_path in (db_path_abs, sidecar_abs):
             raise ValidationError("--backup must name a different file than the database")
-        if backup_path.exists():
+        try:
+            os.lstat(backup_path)
+        except FileNotFoundError:
+            pass
+        else:
             raise ValidationError("backup path already exists: {}".format(backup_path))
     drv = driver or default_driver()
     state = _header_state(path)
@@ -614,13 +758,9 @@ def convert(
         target_path, counts = _build_target(source, path, from_mode, to_mode, backup_path, drv, key)
         if to_mode == "sqlcipher":
             assert backup_path is not None
-            dst = sqlite3.connect(str(backup_path))
-            try:
-                source.backup(dst)
-            finally:
-                dst.close()
-            created_backup = backup_path
             version = _user_version(source)
+            _backup_plain_database(source, backup_path)
+            created_backup = backup_path
             _verify_file(backup_path, counts, version, None, None)
             source.close()
             source = None
@@ -631,7 +771,7 @@ def convert(
             source = None
             _checkpoint_encrypted(path, drv, key)
             if backup_path is not None:
-                shutil.copy2(path, backup_path)
+                _backup_encrypted_file(path, backup_path)
                 created_backup = backup_path
                 _verify_file(backup_path, counts, version, drv, key)
         _replace_database(path, target_path, to_mode)

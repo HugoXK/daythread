@@ -319,12 +319,15 @@ compromised unlocked process.
 
 `dt db encrypt --to sqlcipher --backup PATH [--json]` converts a plaintext database
 explicitly: `--backup PATH` is required, the path must not already exist (and must
-not be the DB or `<db>.encryption`), the plaintext backup is verified read-only,
-and the encrypted target's `user_version` and per-table row counts are compared
-before the target atomically replaces the database. `dt db encrypt --to plaintext
+not be the DB or `<db>.encryption`), the plaintext backup is created exclusively at
+mode `0600` (a private regular file; an existing path or symlink is refused) and
+verified read-only, and the encrypted target's `user_version`, per-table row counts
+and external-content FTS5 index are verified before the target atomically replaces
+the database. Unsupported virtual tables are refused. `dt db encrypt --to plaintext
 [--backup PATH] [--json]` is the reverse roundtrip and requires a keyed open; when
-`--backup` is given the encrypted original is saved and verified first. Any failure
-leaves the original database and its setting unchanged. Conversion updates
+`--backup` is given the encrypted original is saved exclusively at mode `0600` and
+verified first, also restoring the FTS5 index. Any failure removes a partial backup
+and leaves the original database and its setting unchanged. Conversion updates
 `settings` and `<db>.encryption`, emits audit `db.encryption_changed` (`from`, `to`,
 `backup`, `row_counts`) plus `db.encryption_checked`, and applies the same
 `db.encryption_state`/`db.cipher_available` metrics. Key bytes never appear in
