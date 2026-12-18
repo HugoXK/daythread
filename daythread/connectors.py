@@ -79,6 +79,27 @@ def _governed(
         _GOVERNOR_LEASE.reset(token)
 
 
+@dataclass(frozen=True)
+class _OAuthContext:
+    conn: sqlite3.Connection
+    home: Optional[Any]
+
+
+_OAUTH_CONTEXT: ContextVar[Optional[_OAuthContext]] = ContextVar(
+    "daythread_connector_oauth", default=None
+)
+
+
+@contextmanager
+def _oauth_context(conn: sqlite3.Connection, home: Optional[Any]):
+    """Bind the home for DPoP proofs without threading it through every sync."""
+    token = _OAUTH_CONTEXT.set(_OAuthContext(conn, home))
+    try:
+        yield
+    finally:
+        _OAUTH_CONTEXT.reset(token)
+
+
 def _adapter_context(
     connector_id: str,
     moment: datetime,
@@ -110,6 +131,8 @@ def _adapter_context(
             body=body,
             extra_headers=extra_headers,
             want_headers=want_headers,
+            home=home,
+            conn=conn,
         )
 
     return connector_adapter.ConnectorContext(
@@ -453,6 +476,8 @@ def _http_json(
     body: Optional[Dict[str, Any]] = None,
     extra_headers: Optional[Dict[str, str]] = None,
     want_headers: bool = False,
+    home: Optional[Any] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> Any:
     """Parse a provider JSON body, object or array.
 
@@ -463,19 +488,39 @@ def _http_json(
     """
     if not token or not token.get("access_token"):
         raise ValidationError("missing access token")
+    dpop = token.get("binding_kind") == "dpop"
+    if dpop and (home is None or conn is None):
+        context = _OAUTH_CONTEXT.get()
+        if context is not None:
+            home = home or context.home
+            conn = conn or context.conn
+    if dpop and home is None:
+        raise ValidationError("home is required to use a DPoP-bound access token")
     headers = {
-        "Authorization": "Bearer {}".format(token["access_token"]),
         "Accept": "application/json",
         "User-Agent": "daythread",
     }
+    if not dpop:
+        headers["Authorization"] = "Bearer {}".format(token["access_token"])
     headers.update(extra_headers or {})
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
     last_error = None
     for attempt in range(HTTP_RETRIES):
+        request_headers = dict(headers)
+        if dpop:
+            from . import oauth
+
+            request_headers["Authorization"] = "DPoP {}".format(token["access_token"])
+            request_headers["DPoP"] = oauth.dpop_proof(
+                conn, home, method=method, url=url,
+                access_token=token["access_token"],
+            )
+        request = urllib.request.Request(
+            url, data=data, headers=request_headers, method=method
+        )
         # One slot per provider request, including a retry: the request that
         # hits the provider is what a provider rate limit counts.  Raises
         # ``EgressDenied`` from outside the ``try`` so a refusal keeps its type.
@@ -3540,7 +3585,6 @@ def _mark_token_reuse(
 def _mark_token_binding_mismatch(
     conn: sqlite3.Connection, connector_id: str, thumbprint: str
 ) -> None:
-    """Disconnect after a token bound to another device key is found."""
     conn.execute(
         "UPDATE connectors SET status = 'disconnected', token_ref = NULL, "
         "error = ? WHERE id = ?",
@@ -3559,9 +3603,7 @@ def _mark_token_binding_mismatch(
             },
         )
     except Exception:  # noqa: BLE001 - the disconnect already happened
-        logger.warning(
-            "could not audit token binding mismatch for %s", connector_id
-        )
+        logger.warning("could not audit token binding mismatch for %s", connector_id)
 
 
 def _mark_grant_revoked(
@@ -3659,7 +3701,7 @@ def _get_token(
             # vault until the response has parsed. A retired grant is not
             # retried: drop the token, explain why, and name the fix.
             try:
-                token = ensure_token(config, token, opener)
+                token = ensure_token(config, token, opener, conn=conn)
             except GrantRevoked as exc:
                 store.delete(target)
                 _mark_grant_revoked(conn, target, exc.reason)
@@ -3881,7 +3923,7 @@ def call_action(
         raise ValidationError("arguments must be an object")
     with _governed(
         conn, connector_id, action, connector_governor.INTERACTIVE
-    ):
+    ), _oauth_context(conn, home):
         token = _get_token(conn, spec, home, opener, connector_id)
         adapter = connector_adapter.get_adapter(connector_id)
         if adapter is not None:
@@ -4142,7 +4184,7 @@ def sync(
         with _governed(
             conn, connector_id, connector_governor.SYNC_ACTION,
             connector_governor.BACKGROUND,
-        ):
+        ), _oauth_context(conn, home):
             adapter = connector_adapter.get_adapter(connector_id)
             if adapter is not None:
                 listing = adapter.sync(

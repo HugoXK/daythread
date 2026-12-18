@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 try:
     import fcntl
@@ -599,8 +599,7 @@ class TokenBindingMismatch(ValidationError):
     def __init__(self, connector_id: str) -> None:
         self.connector_id = connector_id
         super(TokenBindingMismatch, self).__init__(
-            "connector {} token binding mismatch; re-authorize: "
-            "dt connector auth {}".format(connector_id, connector_id)
+            "connector {} token binding mismatch; re-authorize: dt connector auth {}".format(connector_id, connector_id)
         )
 
 
@@ -620,13 +619,7 @@ def token_version(token: Dict[str, Any], default: int = 1) -> int:
 
 
 def _require_device_crypto() -> None:
-    if (
-        not crypto.HAVE_CRYPTO
-        or ec is None
-        or hashes is None
-        or serialization is None
-        or asym_utils is None
-    ):
+    if not crypto.HAVE_CRYPTO or ec is None or hashes is None or serialization is None or asym_utils is None:
         # ``ensure_crypto`` names the optional extra and, when HAVE_CRYPTO is
         # false, raises before any vault or network operation.
         crypto.ensure_crypto()
@@ -642,19 +635,14 @@ def _b64url(value: bytes) -> str:
 def _public_jwk(public_key: Any) -> Dict[str, str]:
     numbers = public_key.public_numbers()
     size = (public_key.curve.key_size + 7) // 8
-    return {
-        "crv": "P-256",
-        "kty": "EC",
-        "x": _b64url(numbers.x.to_bytes(size, "big")),
-        "y": _b64url(numbers.y.to_bytes(size, "big")),
-    }
+    return {"crv": "P-256", "kty": "EC",
+            "x": _b64url(numbers.x.to_bytes(size, "big")),
+            "y": _b64url(numbers.y.to_bytes(size, "big"))}
 
 
 def _public_thumbprint(public_key: Any) -> str:
     # RFC 7638: the required members in lexicographic order, no whitespace.
-    canonical = json.dumps(
-        _public_jwk(public_key), sort_keys=True, separators=(",", ":")
-    ).encode("ascii")
+    canonical = json.dumps(_public_jwk(public_key), sort_keys=True, separators=(",", ":")).encode("ascii")
     return _b64url(hashlib.sha256(canonical).digest())
 
 
@@ -665,12 +653,9 @@ def _device_key_from_pem(pem: str) -> Any:
         raise ValidationError(
             "stored OAuth device key is unreadable; delete oauth.device_key and re-authorize"
         ) from None
-    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(
-        key.curve, ec.SECP256R1
-    ):
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
         raise ValidationError(
-            "stored OAuth device key is not a P-256 key; "
-            "delete oauth.device_key and re-authorize"
+            "stored OAuth device key is not a P-256 key; delete oauth.device_key and re-authorize"
         )
     return key
 
@@ -709,13 +694,63 @@ def _existing_device_thumbprint(conn, home: Path) -> Optional[str]:
     return _public_thumbprint(_device_key_from_pem(pem).public_key())
 
 
+def _htu(url: str) -> str:
+    parts = urlparse(url)
+    return urlunparse((parts.scheme, parts.netloc, parts.path, parts.params, "", ""))
+
+
+def _jwt_segment(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return _b64url(raw.encode("ascii"))
+
+
+def dpop_proof(
+    conn,
+    home: Optional[Path],
+    *,
+    method: str,
+    url: str,
+    access_token: Optional[str] = None,
+    key: Any = None,
+) -> str:
+    """Sign one RFC 9449 DPoP proof; token proofs omit ``ath``, resource proofs include it."""
+    _require_device_crypto()
+    if key is None:
+        if home is None:
+            raise ValidationError("home is required to sign a DPoP proof")
+        if conn is None:
+            path = Path(home) / "daythread.db"
+            if not path.exists():
+                raise ValidationError("home has no database; authorize a connector first")
+            from .db import connect
+
+            local = connect(path)
+            try:
+                key = _device_private_key(local, home)
+            finally:
+                local.close()
+        else:
+            key = _device_private_key(conn, home)
+    public = key.public_key()
+    header = {"alg": "ES256", "jwk": _public_jwk(public), "typ": "dpop+jwt"}
+    payload: Dict[str, Any] = {
+        "htm": str(method).upper(), "htu": _htu(url),
+        "iat": int(time.time()), "jti": secrets.token_urlsafe(16),
+    }
+    if access_token:
+        payload["ath"] = _b64url(hashlib.sha256(access_token.encode("ascii")).digest())
+    signing_input = "{}.{}".format(_jwt_segment(header), _jwt_segment(payload))
+    signature = key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    r, s = asym_utils.decode_dss_signature(signature)
+    raw = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return "{}.{}".format(signing_input, _b64url(raw))
+
+
 def token_binding_setting(conn, provider: str) -> str:
     key = TOKEN_BINDING_SETTING.format(provider)
     value = get_setting(conn, key, "device")
     if value not in TOKEN_BINDING_VALUES:
-        raise ValidationError(
-            "invalid {} {!r}; expected device or dpop".format(key, value)
-        )
+        raise ValidationError("invalid {} {!r}; expected device or dpop".format(key, value))
     return value
 
 
@@ -762,20 +797,16 @@ class TokenStore:
                     stored[field] = previous[field]
         else:
             stored.setdefault("issued_at", now)
-        if (
-            requested_binding is not None
-            and requested_binding not in TOKEN_BINDING_VALUES
-        ):
+        if requested_binding is not None and requested_binding not in TOKEN_BINDING_VALUES:
             raise ValidationError(
-                "invalid token binding {!r}; expected device or dpop".format(
-                    requested_binding
-                )
+                "invalid token binding {!r}; expected device or dpop".format(requested_binding)
             )
         provider_type = str(stored.get("token_type") or "").strip().lower()
         fallback_bearer = requested_binding == "dpop" and provider_type != "dpop"
         if fallback_bearer:
             # A provider that ignores DPoP still gets the device binding's
             # integrity: the token can only be used where this home's key is.
+            LOG.warning("OAuth DPoP request for %s returned a bearer token", connector_id)
             binding_kind = "device"
         elif provider_type == "dpop":
             binding_kind = "dpop"
@@ -804,9 +835,7 @@ class TokenStore:
                     detail={"reason": "provider_returned_bearer"},
                 )
             except Exception:  # noqa: BLE001 - the grant is already stored
-                LOG.warning(
-                    "could not record OAuth binding fallback for %s", connector_id
-                )
+                LOG.warning("could not record OAuth binding fallback for %s", connector_id)
         return stored
 
     def _load_quiet(self, connector_id: str) -> Optional[Dict[str, Any]]:
@@ -897,6 +926,8 @@ def exchange_code(
     code_verifier: str,
     redirect_uri: str,
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    *,
+    conn=None,
 ) -> Dict[str, Any]:
     data = {
         "grant_type": "authorization_code",
@@ -907,13 +938,22 @@ def exchange_code(
     }
     if config.client_secret:
         data["client_secret"] = config.client_secret
-    return _token_request(config.token_url, data, opener)
+    return _token_request(
+        config.token_url,
+        data,
+        opener,
+        home=config.home,
+        conn=conn,
+        dpop=config.token_binding == "dpop",
+    )
 
 
 def refresh_token(
     config: OAuthConfig,
     token: Dict[str, Any],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    *,
+    conn=None,
 ) -> Dict[str, Any]:
     refresh = token.get("refresh_token")
     if not refresh:
@@ -927,7 +967,14 @@ def refresh_token(
     }
     if config.client_secret:
         data["client_secret"] = config.client_secret
-    refreshed = _token_request(config.token_url, data, opener)
+    refreshed = _token_request(
+        config.token_url,
+        data,
+        opener,
+        home=config.home,
+        conn=conn,
+        dpop=config.token_binding == "dpop",
+    )
     if "refresh_token" not in refreshed:
         refreshed["refresh_token"] = refresh
     return refreshed
@@ -948,9 +995,11 @@ def ensure_token(
     config: OAuthConfig,
     token: Dict[str, Any],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    *,
+    conn=None,
 ) -> Dict[str, Any]:
     if is_expired(token):
-        return refresh_token(config, token, opener)
+        return refresh_token(config, token, opener, conn=conn)
     return token
 
 
@@ -1006,7 +1055,9 @@ def authorize(
         raise DaythreadError("OAuth callback did not include a code")
     if result.get("state") != state:
         raise DaythreadError("OAuth state mismatch")
-    token = exchange_code(config, str(result["code"]), verifier, server.redirect_uri, opener)
+    token = exchange_code(
+        config, str(result["code"]), verifier, server.redirect_uri, opener, conn=conn
+    )
     token = TokenStore(conn, home).save(
         connector_id, token, requested_binding=config.token_binding
     )
@@ -1048,15 +1099,35 @@ def _token_request(
     url: str,
     data: Dict[str, str],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    conn=None,
+    dpop: bool = False,
 ) -> Dict[str, Any]:
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "application/json",
     }
+    dpop_key = None
+    if dpop:
+        if home is None or conn is None:
+            raise ValidationError(
+                "home and an open database connection are required for DPoP"
+            )
+        # This also enforces the crypto prerequisite before any network call.
+        dpop_key = _device_private_key(conn, home)
     last_error = ""
     for attempt in range(1, TOKEN_ATTEMPTS + 1):
+        request_headers = dict(headers)
+        if dpop:
+            request_headers["DPoP"] = dpop_proof(
+                conn, home, method="POST", url=url, key=dpop_key
+            )
         request = urllib.request.Request(
-            url, data=urlencode(data).encode("utf-8"), headers=headers, method="POST"
+            url,
+            data=urlencode(data).encode("utf-8"),
+            headers=request_headers,
+            method="POST",
         )
         try:
             if opener is not None:
@@ -1207,7 +1278,7 @@ def _one_status(conn, home: Path, spec) -> Dict[str, Any]:
             current = _existing_device_thumbprint(conn, home)
         except DaythreadError:
             current = None
-        binding_mismatch = current is None or current != token.get("binding")
+        binding_mismatch = current != token.get("binding")
     return {"id": spec.id, "configured": bool(client_id),
             "has_token": token is not None,
             "expired": bool(token is not None and is_expired(token)),

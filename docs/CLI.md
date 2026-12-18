@@ -2077,6 +2077,28 @@ not OAuth, is `validation_error` and exits `2`, the usage family every bad
 argument uses ([Exit codes](#exit-codes)); `code:` on stderr carries the machine
 name.
 
+`binding` is `device`, `dpop`, or `none`, and `storage` says where the home's
+root key lives. The `oauth.<provider>.token_binding` setting chooses `device`
+(the default) or `dpop`; the device key is a per-home P-256 key kept encrypted
+in the secrets table as `oauth.device_key`. A grant binds each token to the
+current device thumbprint. On refresh, a legacy token without a binding picks
+one up. A DPoP-bound connector signs every token and resource request with a
+fresh RFC 9449 proof (`typ=dpop+jwt`, `alg=ES256`, the public JWK, integer
+`iat`, unique `jti`, and `ath` on resource requests). If the provider answers a
+DPoP token request with a Bearer token, the token is stored as `device` and one
+`oauth.binding.fallback` audit row records
+`reason=provider_returned_bearer`. `invalid_dpop_proof` leaves the stored token
+unchanged and is not retried; `5xx`/`429` retries use fresh proofs.
+
+A token whose stored binding no longer matches this home's device key is
+deleted, the connector is disconnected with `token binding mismatch`, and one
+`connector.token_binding_mismatch` audit row records the thumbprint prefix.
+The error names `dt connector auth <id>`; run that command to re-authorize.
+`binding_mismatch` is `true` in status until then. Binding is an integrity
+check: it stops a token copied from another home from being used here, but a
+home's fallback root-key file travels with the home, so a full home copy can
+rebind it. It is not a protection against someone who can read the whole home.
+
 Every grant, refresh and revoke appends an `oauth.grant` / `oauth.refresh` /
 `oauth.revoke` audit row naming the connector, outcome, token version, granted
 scope count and a request id. Provider errors are redacted at the formatting
