@@ -321,12 +321,15 @@ compromised unlocked process.
 explicitly: `--backup PATH` is required, the path must not already exist (and must
 not be the DB or `<db>.encryption`), the plaintext backup is created exclusively at
 mode `0600` (a private regular file; an existing path or symlink is refused) and
-verified read-only, and the encrypted target's `user_version`, per-table row counts
-and external-content FTS5 index are verified before the target atomically replaces
-the database. Unsupported virtual tables are refused. `dt db encrypt --to plaintext
-[--backup PATH] [--json]` is the reverse roundtrip and requires a keyed open; when
-`--backup` is given the encrypted original is saved exclusively at mode `0600` and
-verified first, also restoring the FTS5 index. Any failure removes a partial backup
+verified read-only, and the encrypted target's `user_version` and per-table row counts
+are verified before the target atomically replaces the database. Unsupported virtual
+tables are refused. External-content FTS5 indexes are rebuilt during the conversion,
+and the conversion tests assert that pre-existing facts stay searchable via `MATCH`;
+the read-only target verification itself checks only `user_version` and row counts.
+`dt db encrypt --to plaintext [--backup PATH] [--json]` is the reverse roundtrip and
+requires a keyed open; when `--backup` is given the encrypted original is saved
+exclusively at mode `0600` and verified first, and the FTS5 index is likewise rebuilt
+and covered by `MATCH` tests. Any failure removes a partial backup
 and leaves the original database and its setting unchanged. Conversion updates
 `settings` and `<db>.encryption`, emits audit `db.encryption_changed` (`from`, `to`,
 `backup`, `row_counts`) plus `db.encryption_checked`, and applies the same
