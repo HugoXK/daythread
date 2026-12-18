@@ -77,14 +77,7 @@ PROVENANCE_QUALITY = {
 CONFLICT_MODES = ("keep", "merge", "time_range")
 
 
-def _decrypt_fact_columns(
-    conn: sqlite3.Connection,
-    fact_id: str,
-    sensitivity: str,
-    enc_version: int,
-    object_text: Any,
-    metadata_text: Any,
-) -> Tuple[Any, Any]:
+def _decrypt_fact_columns(conn: sqlite3.Connection, fact_id: str, sensitivity: str, enc_version: int, object_text: Any, metadata_text: Any) -> Tuple[Any, Any]:
     """Decrypt encrypted object/metadata; legacy enc_version=0 stays plaintext."""
     prefix = sensitive_fields.ENVELOPE_PREFIX
     if enc_version <= 0:
@@ -123,15 +116,7 @@ def _decrypt_fact_columns(
         ) from None
 
 
-def _encrypt_fact_columns(
-    conn: sqlite3.Connection,
-    fact_id: str,
-    sensitivity: str,
-    object_text: str,
-    metadata_text: str,
-    *,
-    commit: bool = True,
-) -> Tuple[int, str, str]:
+def _encrypt_fact_columns(conn: sqlite3.Connection, fact_id: str, sensitivity: str, object_text: str, metadata_text: str, *, commit: bool = True) -> Tuple[int, str, str]:
     """Encrypt facts.object and facts.metadata at the active partition version."""
     try:
         ring = sensitive_fields.keyring_for_connection(conn)
@@ -185,20 +170,21 @@ def decrypt_fact_columns(
     return record
 
 
-def _row_to_fact(
-    row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None
-) -> Dict[str, Any]:
+def _row_to_fact(row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None, plain: Optional[Tuple[Any, Any]] = None) -> Dict[str, Any]:
     fact = row_to_dict(row)
-    if conn is not None:
-        fact["object"], fact["metadata"] = _decrypt_fact_columns(
-            conn,
-            str(fact.get("id")),
-            fact.get("sensitivity") or "normal",
-            int(fact.get("enc_version") or 0),
-            fact.get("object"),
-            fact.get("metadata"),
-        )
-    fact["object"] = json_load(fact["object"])
+    if plain is not None:
+        fact["object"], fact["metadata"] = plain
+    else:
+        if conn is not None:
+            fact["object"], fact["metadata"] = _decrypt_fact_columns(
+                conn,
+                str(fact.get("id")),
+                fact.get("sensitivity") or "normal",
+                int(fact.get("enc_version") or 0),
+                fact.get("object"),
+                fact.get("metadata"),
+            )
+        fact["object"] = json_load(fact["object"])
     fact["provenance"] = json_load(fact["provenance"])
     fact["confidence"] = float(fact["confidence"])
     for key, default in (
@@ -209,6 +195,8 @@ def _row_to_fact(
         ("decay_base", 1.0),
     ):
         if key in fact:
+            if key == "metadata" and plain is not None:
+                continue
             fact[key] = json_load(fact[key]) if key not in ("score", "importance", "decay_base") else float(fact[key])
         else:
             fact[key] = default
@@ -502,10 +490,10 @@ def add_fact(
         if commit:
             conn.commit()
         row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
-        fact = _row_to_fact(row)
         if sensitivity in sensitive_fields.SENSITIVITIES:
-            fact["object"] = value
-            fact["metadata"] = dict(metadata or {})
+            fact = _row_to_fact(row, plain=(value, dict(metadata or {})))
+        else:
+            fact = _row_to_fact(row)
 
         if old is not None:
             assert supersedes is not None

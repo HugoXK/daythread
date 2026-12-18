@@ -84,12 +84,8 @@ def _aad(sensitivity: str, version: int) -> bytes:
     return "daythread.sensitive:{}:v{}".format(sensitivity, version).encode("utf-8")
 
 
-def _field_aad(
-    table: str, column: str, row_id: str, sensitivity: str, version: int
-) -> bytes:
-    return "daythread.enc.v1|{}|{}|{}|{}|v{}".format(
-        table, column, row_id, sensitivity, version
-    ).encode("utf-8")
+def _field_aad(table: str, column: str, row_id: str, sensitivity: str, version: int) -> bytes:
+    return b"daythread.enc.v1|" + table.encode("utf-8") + b"|" + column.encode("utf-8") + b"|" + row_id.encode("utf-8") + b"|" + sensitivity.encode("utf-8") + b"|v" + str(version).encode("ascii")
 
 
 def _b64(value: bytes) -> str:
@@ -110,16 +106,7 @@ def _cipher(key: bytes) -> Any:
     return cipher
 
 
-def encrypt_field(
-    key: bytes,
-    plaintext: str,
-    *,
-    table: str,
-    column: str,
-    row_id: str,
-    sensitivity: str,
-    version: int,
-) -> str:
+def encrypt_field(key: bytes, plaintext: str, *, table: str, column: str, row_id: str, sensitivity: str, version: int) -> str:
     """Encrypt one field with AES-256-GCM; AAD binds the field identity."""
     _require_crypto()
     _check_sensitivity(sensitivity)
@@ -135,16 +122,7 @@ def encrypt_field(
     )
 
 
-def decrypt_field(
-    key: bytes,
-    value: Any,
-    *,
-    table: str,
-    column: str,
-    row_id: str,
-    sensitivity: str,
-    version: Optional[int] = None,
-) -> str:
+def decrypt_field(key: bytes, value: Any, *, table: str, column: str, row_id: str, sensitivity: str, version: Optional[int] = None) -> str:
     """Decrypt one field envelope; failures name only the row and column."""
     _require_crypto()
     try:
@@ -236,6 +214,7 @@ class SensitiveKeyRing:
             else load_or_create_master_key(self.home, self.conn)
         )
         self._fast_keys: Dict[Tuple[str, int], bytes] = {}
+        self._active_versions: Dict[str, int] = {}
 
     def active_version(self, sensitivity: str) -> Optional[int]:
         _check_sensitivity(sensitivity)
@@ -246,9 +225,7 @@ class SensitiveKeyRing:
         ).fetchone()
         return int(row["version"]) if row is not None else None
 
-    def _create_version(
-        self, sensitivity: str, version: int, commit: bool = True
-    ) -> int:
+    def _create_version(self, sensitivity: str, version: int, commit: bool = True) -> int:
         key = derive_sensitivity_key(self._master, sensitivity, version)
         wrapped = _wrap_key(self._master, key, sensitivity, version)
         try:
@@ -273,10 +250,13 @@ class SensitiveKeyRing:
 
     def ensure_key(self, sensitivity: str, commit: bool = True) -> int:
         _check_sensitivity(sensitivity)
-        current = self.active_version(sensitivity)
-        if current is not None:
-            return current
-        return self._create_version(sensitivity, 1, commit=commit)
+        current = self._active_versions.get(sensitivity)
+        if current is None:
+            current = self.active_version(sensitivity)
+            if current is None:
+                current = self._create_version(sensitivity, 1, commit=commit)
+            self._active_versions[sensitivity] = current
+        return current
 
     def rotate(self, sensitivity: str) -> int:
         _check_sensitivity(sensitivity)
@@ -308,6 +288,10 @@ class SensitiveKeyRing:
                 "to_version": new_version,
             },
         )
+        self._fast_keys.clear()
+        self._active_versions[sensitivity] = new_version
+        _KEYRING_CACHE.clear()
+        _CONN_RING_FAST.clear()
         return new_version
 
     def cached_key(self, sensitivity: str, version: Optional[int] = None) -> bytes:
@@ -558,6 +542,7 @@ class UnlockRegistry:
 
 _EPHEMERAL_MASTER_KEYS: Dict[int, bytes] = {}
 _KEYRING_CACHE: Dict[Tuple[Any, ...], Tuple[sqlite3.Connection, SensitiveKeyRing]] = {}
+_CONN_RING_FAST: Dict[int, Tuple[sqlite3.Connection, str, Optional[Tuple[Any, ...]], SensitiveKeyRing, int, float]] = {}
 _HOME_CACHE: Dict[int, Tuple[sqlite3.Connection, Optional[Path], str]] = {}
 
 
@@ -622,6 +607,15 @@ def _resolve_master_key(
 def keyring_for_connection(conn: sqlite3.Connection) -> SensitiveKeyRing:
     """Build (or reuse) the key ring for ``conn``'s home; in-memory DBs get a process key."""
     _require_crypto()
+    fast = _CONN_RING_FAST.get(id(conn))
+    if fast is not None and fast[0] is conn and conn.total_changes == fast[4] and time.monotonic() - fast[5] < 1.0:
+        try:
+            st = os.stat(fast[1])
+            fast_sig: Optional[Tuple[Any, ...]] = (fast[1], st.st_mtime_ns, st.st_ino, st.st_size)
+        except OSError:
+            fast_sig = None
+        if fast_sig == fast[2]:
+            return fast[3]
     home, master_path = _connection_home(conn)
     if home is None:
         cache_key: Tuple[Any, ...] = (id(conn), None)
@@ -649,12 +643,15 @@ def keyring_for_connection(conn: sqlite3.Connection) -> SensitiveKeyRing:
         ring = SensitiveKeyRing(conn, home, master=key)
         try:
             stat = os.stat(master_path)
-            cache_key = (id(conn), str(home), policy, (
-                master_path, stat.st_mtime_ns, stat.st_ino, stat.st_size
-            ))
+            signature = (master_path, stat.st_mtime_ns, stat.st_ino, stat.st_size)
+            cache_key = (id(conn), str(home), policy, signature)
         except OSError:
             pass
     if len(_KEYRING_CACHE) >= 128:
         _KEYRING_CACHE.clear()
     _KEYRING_CACHE[cache_key] = (conn, ring)
+    if home is not None:
+        if len(_CONN_RING_FAST) >= 128:
+            _CONN_RING_FAST.clear()
+        _CONN_RING_FAST[id(conn)] = (conn, master_path, signature, ring, conn.total_changes, time.monotonic())
     return ring
