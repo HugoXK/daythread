@@ -978,6 +978,7 @@ def _decisions(
     taint: str = "trusted",
     consult_consent: bool = True,
     trace: Optional[Dict[str, Any]] = None,
+    count_taint: bool = False,
 ) -> List[Dict[str, Any]]:
     rules, policy_version, policy_error = _policy_rules(conn)
     items = []
@@ -1008,6 +1009,12 @@ def _decisions(
                 item["taint_sources"] = taint_store.source_ids(step_sources)
                 if step_missing:
                     item["taint_missing"] = step_missing
+            if (
+                count_taint
+                and item["decision"] == "deny"
+                and item.get("effective_taint") == taint_store.UNTRUSTED
+            ):
+                obs.incr(conn, "taint.denied")
             _audit_policy_denied(conn, step, item, trace)
             items.append(item)
             continue
@@ -1113,6 +1120,8 @@ def _decisions(
             reason = _join_reasons(reason, "taint untrusted: untrusted input")
             item["decision"] = "ask"
             item["reason"] = reason
+            if count_taint:
+                obs.incr(conn, "taint.forced_approvals")
         if step_sources or step_missing or step_taint != taint_store.TRUSTED:
             # A clean step keeps the decision shape it shipped with; the taint
             # evidence appears only when the join has something to say.
@@ -1128,6 +1137,12 @@ def _decisions(
             item["dlp"] = dlp_detail
         if item["decision"] == "deny":
             _audit_policy_denied(conn, step, item, trace)
+        if (
+            count_taint
+            and item["decision"] == "deny"
+            and item.get("effective_taint") == taint_store.UNTRUSTED
+        ):
+            obs.incr(conn, "taint.denied")
         items.append(item)
     return items
 
@@ -1643,7 +1658,7 @@ def propose_plan(
     trace_id = source.trace_id()
     run_meta = otel.begin_run(conn, trace_id)
     run_trace = otel.trace_from_meta(run_meta, run_id)
-    decisions = _decisions(conn, normalized, taint, trace=run_trace)
+    decisions = _decisions(conn, normalized, taint, trace=run_trace, count_taint=True)
     aggregate = _aggregate(decisions)
     # #373: the approval row must say what the join decided, not what the caller
     # declared. `decisions` already carries the per-step join; collapse it once.
@@ -3836,6 +3851,65 @@ def _execute_step(
         payload["taint_sources"] = taint_store.source_ids(step_sources)
         if step_missing:
             payload["taint_missing"] = step_missing
+        # #53 S2: the final successful execution records its result once, after
+        # any failed or retried attempt, before the step is marked done.  A
+        # write failure is fatal so the step cannot run as trusted.
+        if spec.returns_untrusted:
+            entity_type = taint_store.RESULT_ENTITY_TYPES.get(step["tool"])
+            if entity_type is None:
+                raise RuntimeError(
+                    "tool {} returns untrusted without a result entity type".format(
+                        step["tool"]
+                    )
+                )
+            try:
+                taint_store.record(
+                    conn,
+                    entity_type,
+                    step_key,
+                    taint_store.UNTRUSTED,
+                    source_event_id=step_key,
+                )
+                conn.commit()
+            except sqlite3.Error as exc:
+                append_step(
+                    conn,
+                    run["id"],
+                    "execution_failed" if single else "step.failed",
+                    {
+                        "step_id": step["id"],
+                        "tool": step["tool"],
+                        "attempt": attempt,
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                        "error_class": breakers.NON_RETRYABLE,
+                    },
+                    fencing_token=fencing_token,
+                )
+                obs.incr(conn, "steps.failed")
+                raise
+            payload["result_id"] = step_key
+        final_untrusted = step_taint == taint_store.UNTRUSTED or bool(step_missing)
+        obs.incr(
+            conn,
+            "taint.steps.untrusted" if final_untrusted else "taint.steps.trusted",
+        )
+        if final_untrusted and (step_sources or step_missing):
+            obs.audit(
+                conn,
+                "taint.propagated",
+                actor="agent",
+                target=step_key,
+                detail={
+                    "tool": step["tool"],
+                    "effective_taint": taint_store.UNTRUSTED,
+                    "sources": [
+                        _redact_text(entry) or ""
+                        for entry in taint_store.source_ids(step_sources)
+                    ],
+                    "missing": len(step_missing),
+                },
+            )
         if sandbox_record is not None:
             # Only a step that really ran through a plan carries the block.
             payload["effective_sandbox"] = sandbox_record
