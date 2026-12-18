@@ -105,6 +105,7 @@ class OtelCoreTest(unittest.TestCase):
                 "policy.rule_id": token,
                 "step.kind": "kind-" + "x" * 80,
                 "tool.name": {1, 2, 3},
+                "policy.decision": "AKIAIOSFODNN7EXAMPLE",
                 "run.id": "run-1",
             },
         ) as span:
@@ -112,6 +113,7 @@ class OtelCoreTest(unittest.TestCase):
 
         raw = json.dumps(self._spans())
         self.assertNotIn(token, raw)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", raw)
         attrs = self._spans()[0]["attributes"]
         self.assertLessEqual(len(attrs["step.kind"]), 16)
         self.assertNotIn("tool.name", attrs)
@@ -296,6 +298,37 @@ class OtelRuntimeTest(unittest.TestCase):
             "SELECT payload FROM events WHERE id = ?", (span["id"],)
         ).fetchone()
         self.assertEqual(json.loads(tampered["payload"])["status"], "error")
+
+    def test_tool_arguments_never_reach_span_rows_audit_or_trace(self):
+        token = "ghp_" + "B" * 36
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {
+                "to": "maya@example.com",
+                "subject": "Deck",
+                "body": token,
+                "prompt": token,
+            },
+            intent="send",
+        )
+        runtime.approve(self.conn, self.home, run["id"])
+        span_rows = self.conn.execute(
+            "SELECT payload FROM events WHERE source = 'otel' AND type = 'span'"
+        ).fetchall()
+        self.assertTrue(span_rows)
+        self.assertNotIn(token, " ".join(row["payload"] for row in span_rows))
+        audit = self.conn.execute(
+            "SELECT action, target, detail FROM audit"
+        ).fetchall()
+        self.assertNotIn(
+            token,
+            json.dumps([[row["action"], row["target"], row["detail"]] for row in audit]),
+        )
+        code, out, _ = self._cli("otel", "trace", run["id"], "--json")
+        self.assertEqual(code, 0)
+        self.assertNotIn(token, out)
 
     def test_cli_status_enable_disable_and_trace(self):
         code, out, _ = self._cli("otel", "status")

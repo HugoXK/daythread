@@ -3555,12 +3555,23 @@ def _otel(args: argparse.Namespace, conn) -> None:
             "{}{} {} {} {:.3f}ms{}".format(
                 "  " * depth,
                 node.get("name"),
-                str(node.get("span_id"))[:8],
+                node.get("span_id"),
                 node.get("status"),
                 max(0.0, (end - start) / 1_000_000.0),
                 " {}".format(node["error_class"]) if node.get("error_class") else "",
             )
         )
+        attributes = node.get("attributes") or {}
+        if attributes:
+            print(
+                "{}attrs: {}".format(
+                    "  " * (depth + 1),
+                    ", ".join(
+                        "{}={}".format(key, attributes[key])
+                        for key in sorted(attributes)
+                    ),
+                )
+            )
         for child in node.get("children") or []:
             walk(child, depth + 1)
 
