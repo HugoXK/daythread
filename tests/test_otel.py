@@ -48,7 +48,7 @@ class OtelCoreTest(unittest.TestCase):
             with otel.span(
                 self.conn, "step", parent_span_id=run.span_id,
                 attributes={"step.id": "s1", "step.kind": "note.write", "step.seq": 0},
-            ) as step:
+            ):
                 with otel.span(
                     self.conn, "tool", attributes={"tool.name": "note.write"}
                 ) as tool:
