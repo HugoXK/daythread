@@ -1022,6 +1022,7 @@ class OAuthBindingTest(OAuthHomeCase):
         stored = store.load("google.calendar")
         stored["binding"] = "A" * 43
         store.vault.set("oauth.google.calendar", json.dumps(stored))
+        self.assertTrue(oauth.token_status(self.conn, self.home, "google.calendar")["binding_mismatch"])
         opener = CountingOpener()
         with self.assertRaises(oauth.TokenBindingMismatch) as caught:
             connectors._get_token(
