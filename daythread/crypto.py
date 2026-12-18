@@ -291,7 +291,8 @@ def load_master_key_material(
     ``auto`` prefers a keychain entry, then an existing ``master.key``, then
     creates in the keychain when the mechanism is available and only then falls
     back to a 0600 file with explicit audit and metrics.  ``keychain`` never
-    reads or creates the file; ``fallback`` never touches the keychain.
+    creates the file but reads an existing one for the conflict check;
+    ``fallback`` never touches the keychain.
     """
     home = Path(home)
     policy = key_storage_policy(conn)

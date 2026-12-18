@@ -653,12 +653,15 @@ explicit audited fallback, or creates the key in the keychain when available,
 or creates `master.key` when no mechanism is available. `keychain` uses only
 the OS keychain: an unavailable or locked mechanism or a missing entry raises
 `KeyUnavailable` (`key_unavailable`, HTTP 503) for every operation needing the
-root key, reads/creates no `master.key`, and leaves callers failing closed
-without sensitive plaintext writes. `fallback` uses only `master.key`. If both
-sources exist with different bytes, every load and switch refuses with
-`RootKeyMismatch` (`root_key_mismatch`, HTTP 409). Existing homes keep working
-because the stored bytes are unchanged, so wrapped DEKs in `secrets` and
-`sensitive_keys` stay valid without a migration.
+root key, never creates `master.key`, and leaves callers failing closed without
+sensitive plaintext writes; it does read an existing `master.key` for the
+conflict check. `fallback` uses only `master.key` and never reads the keychain.
+A conflict is refused only where both sources are actually consulted (`auto`
+with a keychain entry, `keychain` with an existing file, and explicit storage
+switches): different bytes raise `RootKeyMismatch` (`root_key_mismatch`, HTTP
+409). A corrupt or short `master.key` fails as an error, not `RootKeyMismatch`.
+Existing homes keep working because the stored bytes are unchanged, so wrapped
+DEKs in `secrets` and `sensitive_keys` stay valid without a migration.
 
 `dt keys status [--json]` is read-only. JSON fields: `root_key` with
 `storage` (`keychain|fallback|missing|conflict`), `mechanism`
