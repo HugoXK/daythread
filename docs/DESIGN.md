@@ -582,6 +582,7 @@ POST   /v1/skills/{id}/invoke
 ### 7.3 密钥与加密
 
 - 本地：OS keychain；SQLCipher（可选）；E2EE 密钥不出设备。
+- SQLCipher（可选，`#114` slice 4 / `#636`）：默认明文；`db.encryption` 只接受 `plaintext|sqlcipher`，存 `settings` 并镜像到 `<db>.encryption` sidecar（`settings` 在被加密库内，开库前需先知道 configured）。驱动仅限两种：stdlib `sqlite3` 且 `PRAGMA cipher_version` 非空，否则 exact-pinned optional extra `sqlcipher = ["pysqlcipher3==1.2.0"]`；`dependencies = []` 不变。key 是 32 字节 home root key（OS keychain 或 `master.key`），先应用 raw-key PRAGMA 并用 `sqlite_master` 验证；无驱动/无 key/错 key/配置与库状态不符都抛 typed `DatabaseEncryptionError` fail closed，绝不退回明文。`dt db encrypt --check` 只读，返回 driver/cipher_version/configured/database/ok；key 字节不进输出、audit、metrics、settings 或错误。keyed open 发 `db.encryption_checked` audit 与 `db.encryption_state`/`db.cipher_available` metrics。保护的是静态文件，不防已解锁进程被攻陷；显式转换/回退与「保留 backup + root key，否则不可恢复」的警告在 stacked 转换 slice 中交付。
 - 云端：KMS 每租户 DEK；字段级加密（pii/health）；密钥轮换。
 - Token：短期、最小 scope、可撤销；refresh token 绑定设备。
 - 供应链：SLSA、SBOM、签名发布、依赖审计、锁文件。

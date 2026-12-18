@@ -11,6 +11,7 @@
 | `dt doctor [--json]` | inspect local state, integrity, keychain, scheduler, and disk |
 | `dt i18n check [--json]` | fail on missing, unused or mismatched message-catalog keys |
 | `dt db status\|verify\|migrate` | schema registry, drift checks, dry-run |
+| `dt db encrypt --check [--json]` | read-only SQLCipher driver/mode/database check |
 | `dt net check <url>` / `net allowlist ls\|add\|rm` | egress policy check and allowlist |
 | `dt outbound check --to\|--url\|--repo\|--connector` | offline outbound-target classification |
 | `dt dlp scan --text\|--file\|-` | offline secret/PII scanning, hashes only |
@@ -277,6 +278,44 @@ read as "not started". `dt db status` reports an interrupted backfill as
 the `interrupted` array in `dt db status --json`.
 
 Policy: never edit, reorder, or reformat a released migration. Add a new one.
+
+## Whole-database encryption (SQLCipher)
+
+The database is plaintext by default; whole-file encryption is opt-in. Core
+stays `dependencies = []`; the driver is exactly Python's `sqlite3` when
+`PRAGMA cipher_version` is non-empty, otherwise the exact-pinned optional extra
+`sqlcipher = ["pysqlcipher3==1.2.0"]` (same pin policy as `crypto`); otherwise
+it is `absent`. `db.encryption` accepts only `plaintext` (default) or
+`sqlcipher`; other values raise `ValidationError`. It is stored in `settings`
+and mirrored in `<db>.encryption`, because the settings table lives inside the
+database and a pre-key reader must know the mode; `dt config set db.encryption`
+updates both.
+
+`dt db encrypt --check [--json]` writes no schema, data, settings or sidecar
+(`<db>.encryption`). SQLite may create/refresh `<db>-shm`; with no writer
+and a pending `-wal`, keyed open may recover/checkpoint it into the DB
+(standard WAL; no data loss/key exposure). JSON fields are exactly `driver`
+(`sqlite3|pysqlcipher3|absent`),
+`cipher_version` (string or null), `configured` (`plaintext|sqlcipher`),
+`database` (`plaintext|sqlcipher|unknown`) and `ok`. A SQLite header means
+plaintext; otherwise `sqlcipher` only when a driver is present and a keyed
+`sqlite_master` read with the root key succeeds, else `unknown`. It
+cross-checks sidecar and settings row (`ok=false` on disagreement), exits 0
+only when actual matches configured with the needed driver, 1 otherwise, and
+never prints the key.
+
+With `db.encryption = sqlcipher`, every open fails closed: absent driver/key,
+wrong key, plaintext DB while `sqlcipher` configured, encrypted DB while
+`plaintext` configured, or sidecar/settings disagreement raises
+`DatabaseEncryptionError`; no plaintext open/write or fallback. Setting it on a plaintext DB fails closed until PR2 conversion. A keyed open
+applies `PRAGMA key = "x'<64 lowercase hex>'"` from the 32-byte home root key
+(keychain or `master.key`; see `dt keys`) before any other statement and
+verifies with `SELECT count(*) FROM sqlite_master`. Key bytes never appear in
+stdout/stderr, argv, logs, audit, metrics, settings, rows or errors. Configured
+opens emit audit `db.encryption_checked` (`actual`, `configured`, `driver`) and
+metrics `db.encryption_state` (0/1) and `db.cipher_available` (1/0); default
+plaintext opens are unchanged. SQLCipher protects the file at rest, not a
+compromised unlocked process. Conversion/undo (`--to`) is not in this slice.
 
 ## Circuit breakers
 

@@ -9,9 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
-from .errors import DaythreadError
+from .errors import DaythreadError, ValidationError
 
 SCHEMA_VERSION = "2"
+
+
+class DatabaseEncryptionError(ValidationError):
+    """The database cannot be opened without violating its encryption mode."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -129,8 +133,8 @@ def _is_transient_open_failure(exc: sqlite3.OperationalError) -> bool:
     return any(fragment in message for fragment in _TRANSIENT_OPEN_FAILURES)
 
 
-def connect(db_path: Path, timeout: float = 5.0) -> sqlite3.Connection:
-    """Open the database, retrying the WAL switch a bounded number of times.
+def _connect_plain(db_path: Path, timeout: float = 5.0) -> sqlite3.Connection:
+    """Open a plaintext database, retrying the WAL switch a bounded number of times.
 
     The first open of a file that is not yet in WAL mode takes the write lock
     for the journal-mode switch, so a concurrent writer can lose the race
@@ -169,11 +173,29 @@ def connect(db_path: Path, timeout: float = 5.0) -> sqlite3.Connection:
                     "retrying cannot help)".format(path, exc)
                 ) from exc
             continue
+        except Exception:
+            if conn is not None:
+                conn.close()
+            raise
         return conn
     raise DaythreadError(
         "cannot open {}: {} (the database is locked by another process; "
         "retry when it exits)".format(path, last_error)
     ) from last_error
+
+
+def connect(
+    db_path: Path, timeout: float = 5.0, home: Optional[Path] = None
+) -> sqlite3.Connection:
+    """Open the database in its configured encryption mode, fail-closed."""
+    path = Path(db_path)
+    if str(path) == ":memory:":
+        return _connect_plain(path, timeout)
+    from . import sqlcipher
+
+    return sqlcipher.open_database(
+        path, Path(home) if home is not None else path.parent, timeout=timeout
+    )
 
 
 def init_db(conn: sqlite3.Connection) -> None:
