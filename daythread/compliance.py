@@ -294,6 +294,10 @@ _INVENTORY_REGISTRY: Dict[
         "versioned proactivity scorer weights", "until user deletes", "operational",
         "version weights_json created_at active", (), {},
     ),
+    "quiet_windows": (
+        "local-time quiet windows for proactive delivery", "until user deletes", "personal",
+        "id start_utc end_utc timezone reason", (), {"reason": "sensitive"},
+    ),
     "run_recordings": (
         "recorded adapter requests/responses for runs", "kept with run until pruned", "operational",
         "id run_id step_id adapter request_hash response_json created_at", (), {"response_json": "sensitive"},
@@ -381,6 +385,10 @@ _INVENTORY_REGISTRY: Dict[
     "tasks": (
         "tracked tasks and due dates", "until user deletes", "personal",
         "id title status due source_run created_at updated_at external_id connector", (), {"title": "sensitive"},
+    ),
+    "travel_periods": (
+        "travel periods selecting the local timezone for quiet hours", "until user deletes", "personal",
+        "id start_date end_date timezone", (), {},
     ),
     "webhook_dlq": (
         "failed webhook deliveries with payloads", "retention window (maintenance.prune)", "operational",

@@ -112,6 +112,192 @@ class ProactivityTest(unittest.TestCase):
         self.assertEqual(result["budget"]["sent"], 0)
 
 
+class QuietWindowsTest(unittest.TestCase):
+    """#630: local-time quiet windows and travel periods, stored as UTC."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        set_setting(self.conn, "proactivity.quiet_start", "22")
+        set_setting(self.conn, "proactivity.quiet_end", "7")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _utc(self, *parts):
+        return datetime(*parts, tzinfo=timezone.utc)
+
+    def _disable_legacy_rule(self):
+        set_setting(self.conn, "proactivity.quiet_start", "0")
+        set_setting(self.conn, "proactivity.quiet_end", "0")
+
+    def test_quiet_window_local_to_utc_and_evaluated_by_instant(self):
+        self._disable_legacy_rule()
+        item = proactivity.add_quiet_window(
+            self.conn,
+            "2026-01-05T22:00:00",
+            "2026-01-06T07:00:00",
+            "America/New_York",
+            "sleep",
+        )
+        self.assertEqual(item["start_utc"], "2026-01-06T03:00:00Z")
+        self.assertEqual(item["end_utc"], "2026-01-06T12:00:00Z")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 3, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 12, 30)))
+        listed = proactivity.list_quiet_windows(self.conn)
+        self.assertEqual([row["id"] for row in listed], [item["id"]])
+        desk = proactivity.add_quiet_window(
+            self.conn,
+            "2026-01-06T08:00:00",
+            "2026-01-06T10:00:00",
+            "America/New_York",
+            "desk",
+        )
+        self.assertEqual(desk["start_utc"], "2026-01-06T13:00:00Z")
+        self.assertEqual(desk["end_utc"], "2026-01-06T15:00:00Z")
+        # Membership is by UTC instant, not by the caller's zone.
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 14, 0)))
+        set_setting(self.conn, "proactivity.timezone", "Europe/Berlin")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 14, 0)))
+        self.assertEqual(
+            [row["id"] for row in proactivity.list_quiet_windows(self.conn)],
+            [item["id"], desk["id"]],
+        )
+
+    def test_dst_spring_forward_no_skip_or_double_fire(self):
+        self._disable_legacy_rule()
+        item = proactivity.add_quiet_window(
+            self.conn,
+            "2026-03-07T22:00:00",
+            "2026-03-08T07:00:00",
+            "America/New_York",
+            "sleep",
+        )
+        self.assertEqual(item["start_utc"], "2026-03-08T03:00:00Z")
+        self.assertEqual(item["end_utc"], "2026-03-08T11:00:00Z")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 3, 8, 10, 59)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 3, 8, 11, 0)))
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-03-08T02:30:00",
+                "2026-03-08T04:00:00",
+                "America/New_York",
+                "gap",
+            )
+        self.assertIn("2026-03-08T02:30:00", str(ctx.exception))
+        # Fall back: the ambiguous 01:30 wall time resolves to fold=0 (EDT).
+        fold = proactivity.add_quiet_window(
+            self.conn,
+            "2026-11-01T01:30:00",
+            "2026-11-01T02:30:00",
+            "America/New_York",
+            "ambiguous",
+        )
+        self.assertEqual(fold["start_utc"], "2026-11-01T05:30:00Z")
+        fall = proactivity.add_quiet_window(
+            self.conn,
+            "2026-10-31T22:00:00",
+            "2026-11-01T07:00:00",
+            "America/New_York",
+            "fall",
+        )
+        self.assertEqual(fall["start_utc"], "2026-11-01T02:00:00Z")
+        self.assertEqual(fall["end_utc"], "2026-11-01T12:00:00Z")
+        start = self._utc(2026, 11, 1, 2, 0)
+        quiet = sum(
+            1
+            for minute in range(10 * 60)
+            if proactivity._is_quiet(self.conn, start + timedelta(minutes=minute))
+        )
+        self.assertEqual(quiet, 600)
+        self.assertFalse(
+            proactivity._is_quiet(self.conn, start - timedelta(minutes=1))
+        )
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 11, 1, 12, 0)))
+
+    def test_travel_period_uses_local_zone_within_dates(self):
+        item = proactivity.add_travel_period(
+            self.conn, "2026-01-10", "2026-01-12", "Europe/Berlin"
+        )
+        self.assertEqual(item["timezone"], "Europe/Berlin")
+        self.assertEqual(
+            [row["id"] for row in proactivity.list_travel_periods(self.conn)],
+            [item["id"]],
+        )
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 10, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 9, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 13, 21, 30)))
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 20, 30)))
+        # The most recently started overlapping row wins.
+        proactivity.add_travel_period(
+            self.conn, "2026-01-11", "2026-01-12", "America/New_York"
+        )
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
+        # Equal start dates break ties by insertion order: the later row wins.
+        proactivity.add_travel_period(
+            self.conn, "2026-01-11", "2026-01-12", "Europe/Berlin"
+        )
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
+
+    def test_quiet_window_validation_names_value(self):
+        cases = [
+            (("2026-01-05T22:00:00", "2026-01-06T07:00:00", "Mars/Phobos", "sleep"), "Mars/Phobos"),
+            (("2026-01-05T22:00:00", "2026-01-05T22:00:00", "UTC", "sleep"), "2026-01-05T22:00:00"),
+            (("2026-01-05T22:00:00", "2026-01-06T07:00:00", "UTC", ""), "''"),
+            (("not-a-date", "2026-01-06T07:00:00", "UTC", "sleep"), "not-a-date"),
+        ]
+        for args, needle in cases:
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.add_quiet_window(self.conn, *args)
+            self.assertIn(needle, str(ctx.exception))
+        for args, needle in [
+            (("2026-01-10", "2026-01-12", "Mars/Phobos"), "Mars/Phobos"),
+            (("2026-01-10", "2026-01-09", "UTC"), "2026-01-09"),
+            (("10/01/2026", "2026-01-12", "UTC"), "10/01/2026"),
+        ]:
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.add_travel_period(self.conn, *args)
+            self.assertIn(needle, str(ctx.exception))
+        set_setting(self.conn, "proactivity.timezone", "Not/AZone")
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 12, 0))
+        message = str(ctx.exception)
+        self.assertIn("proactivity.timezone", message)
+        self.assertIn("Not/AZone", message)
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-01-05T22:00:00",
+                "2026-01-06T07:00:00",
+                None,
+                "sleep",
+            )
+        self.assertIn("None", str(ctx.exception))
+        with self.assertRaises(ValidationError):
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-01-05T22:00:00",
+                "2026-01-06T07:00:00",
+                "UTC",
+                "x" * 501,
+            )
+
+    def test_local_timezone_setting_without_windows_or_travel(self):
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 12, 0)))
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 3, 0)))
+        set_setting(self.conn, "proactivity.timezone", "Europe/Berlin")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 20, 30)))
+        # The legacy rule keeps start == end -> never quiet.
+        set_setting(self.conn, "proactivity.quiet_start", "22")
+        set_setting(self.conn, "proactivity.quiet_end", "22")
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 21, 30)))
+
+
 REPORT_NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
 WEEK_START = "2026-11-30"
 

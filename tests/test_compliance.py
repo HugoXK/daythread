@@ -120,6 +120,29 @@ class InventoryTest(unittest.TestCase):
             self.assertIsInstance(entry["encrypted"], bool)
             self.assertIsInstance(entry["sync_included"], bool)
 
+    def test_inventory_classifies_quiet_windows_and_travel_periods(self):
+        data = compliance.inventory(self.conn)
+        by_table = {}
+        for entry in data["columns"]:
+            by_table.setdefault(entry["table"], {})[entry["column"]] = entry
+        self.assertEqual(
+            set(by_table["quiet_windows"]),
+            {"id", "start_utc", "end_utc", "timezone", "reason"},
+        )
+        self.assertEqual(
+            set(by_table["travel_periods"]),
+            {"id", "start_date", "end_date", "timezone"},
+        )
+        for table in ("quiet_windows", "travel_periods"):
+            for entry in by_table[table].values():
+                self.assertIn(
+                    entry["classification"], compliance.INVENTORY_CLASSIFICATIONS
+                )
+                self.assertTrue(entry["purpose"])
+                self.assertTrue(entry["retention"])
+                self.assertFalse(entry["encrypted"])
+                self.assertFalse(entry["sync_included"])
+
     def test_inventory_excludes_only_documented_tables(self):
         tables = {
             entry["table"]

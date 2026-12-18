@@ -23,6 +23,7 @@ DEFAULTS = {
     "proactivity.min_score": "0.35",
     "proactivity.quiet_start": "22",
     "proactivity.quiet_end": "7",
+    "proactivity.timezone": "UTC",
     "proactivity.bandit.cold_start": "50",
     "proactivity.bandit.safety_kinds": "approval",
     "proactivity.bandit.decay": "0.98",
@@ -137,10 +138,186 @@ def _decay(conn: sqlite3.Connection) -> float:
     return value
 
 
+def _zone_or_validation(name: str, setting: Optional[str] = None) -> Any:
+    if name == "UTC":
+        return timezone.utc
+    if not isinstance(name, str):
+        if setting is not None:
+            raise ValidationError(
+                "setting {} has unknown timezone {!r}".format(setting, name)
+            )
+        raise ValidationError("unknown timezone: {!r}".format(name))
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        if setting is not None:
+            raise ValidationError("setting {} has unknown timezone {!r}".format(setting, name)) from exc
+        raise ValidationError("unknown timezone: {!r}".format(name)) from exc
+
+
+def _utc_stored(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_utc_stored(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _local_instant(
+    raw: Any, zone: Any, zone_name: str, field: str
+) -> datetime:
+    if not isinstance(raw, str):
+        raise ValidationError("{} must be a local ISO-8601 datetime, got {!r}".format(field, raw))
+    try:
+        local = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            "{} must be a local ISO-8601 datetime, got {!r}".format(field, raw)
+        ) from exc
+    if local.tzinfo is not None:
+        raise ValidationError(
+            "{} must be a local ISO-8601 datetime, got {!r}".format(field, raw)
+        )
+    # fold=0 is the default, so an ambiguous wall time resolves to the earlier
+    # instant; a nonexistent wall time fails the round-trip check.
+    utc = local.replace(tzinfo=zone).astimezone(timezone.utc)
+    if utc.astimezone(zone).replace(tzinfo=None) != local:
+        raise ValidationError(
+            "{} does not exist in {}: {!r}".format(field, zone_name, raw)
+        )
+    return utc
+
+
+def _date_or_validation(raw: Any, field: str) -> date:
+    if not isinstance(raw, str):
+        raise ValidationError("{} must be YYYY-MM-DD, got {!r}".format(field, raw))
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            "{} must be YYYY-MM-DD, got {!r}".format(field, raw)
+        ) from exc
+    if parsed.isoformat() != raw:
+        raise ValidationError("{} must be YYYY-MM-DD, got {!r}".format(field, raw))
+    return parsed
+
+
+def add_quiet_window(
+    conn: sqlite3.Connection,
+    local_start: str,
+    local_end: str,
+    timezone: str,
+    reason: str,
+) -> Dict[str, Any]:
+    zone = _zone_or_validation(timezone)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError("quiet window reason must be non-empty, got {!r}".format(reason))
+    if len(reason) > 500:
+        raise ValidationError("quiet window reason must be at most 500 characters")
+    start = _local_instant(local_start, zone, timezone, "local_start")
+    end = _local_instant(local_end, zone, timezone, "local_end")
+    if end <= start:
+        raise ValidationError(
+            "quiet window end must be after start: local_start={!r} "
+            "local_end={!r}".format(local_start, local_end)
+        )
+    item = {
+        "id": uuid4().hex,
+        "start_utc": _utc_stored(start),
+        "end_utc": _utc_stored(end),
+        "timezone": timezone,
+        "reason": reason,
+    }
+    conn.execute(
+        "INSERT INTO quiet_windows(id, start_utc, end_utc, timezone, reason) "
+        "VALUES(?, ?, ?, ?, ?)",
+        (
+            item["id"],
+            item["start_utc"],
+            item["end_utc"],
+            item["timezone"],
+            item["reason"],
+        ),
+    )
+    conn.commit()
+    return item
+
+
+def list_quiet_windows(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM quiet_windows ORDER BY start_utc, id"
+    ).fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+def add_travel_period(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    timezone: str,
+) -> Dict[str, Any]:
+    _zone_or_validation(timezone)
+    start = _date_or_validation(start_date, "start_date")
+    end = _date_or_validation(end_date, "end_date")
+    if end < start:
+        raise ValidationError(
+            "travel period end_date must be on or after start_date: "
+            "start_date={!r} end_date={!r}".format(start_date, end_date)
+        )
+    item = {
+        "id": uuid4().hex,
+        "start_date": start_date,
+        "end_date": end_date,
+        "timezone": timezone,
+    }
+    conn.execute(
+        "INSERT INTO travel_periods(id, start_date, end_date, timezone) "
+        "VALUES(?, ?, ?, ?)",
+        (item["id"], item["start_date"], item["end_date"], item["timezone"]),
+    )
+    conn.commit()
+    return item
+
+
+def list_travel_periods(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM travel_periods ORDER BY start_date, id"
+    ).fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
 def _is_quiet(conn: sqlite3.Connection, moment: datetime) -> bool:
+    instant = _now(moment)
+    for row in conn.execute(
+        "SELECT start_utc, end_utc FROM quiet_windows"
+    ).fetchall():
+        if (
+            _parse_utc_stored(row["start_utc"])
+            <= instant
+            < _parse_utc_stored(row["end_utc"])
+        ):
+            return True
+    # A travel period applies by the local date in its own zone; the most
+    # recently started matching row wins, and equal start dates fall back to
+    # insertion order (rowid) so the tie-break is deterministic.
+    zone = None
+    candidates = []
+    for row in conn.execute("SELECT rowid AS seq, * FROM travel_periods").fetchall():
+        travel_zone = _zone_or_validation(row["timezone"])
+        local_day = instant.astimezone(travel_zone).date()
+        start_day = _date_or_validation(row["start_date"], "start_date")
+        end_day = _date_or_validation(row["end_date"], "end_date")
+        if start_day <= local_day <= end_day:
+            candidates.append((row["start_date"], row["seq"], travel_zone))
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        zone = candidates[-1][2]
+    if zone is None:
+        zone_name = _setting(conn, "proactivity.timezone")
+        zone = _zone_or_validation(zone_name, setting="proactivity.timezone")
     start = _int_setting(conn, "proactivity.quiet_start")
     end = _int_setting(conn, "proactivity.quiet_end")
-    hour = moment.hour
+    hour = instant.astimezone(zone).hour
     if start == end:
         return False
     if start > end:
