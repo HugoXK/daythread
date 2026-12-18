@@ -113,7 +113,7 @@ class McpRegistryTest(unittest.TestCase):
         ).fetchall()
 
     def test_v52_migration_adds_pin_columns_and_history_table(self):
-        self.assertEqual(migrations.LATEST_VERSION, 57)
+        self.assertEqual(migrations.LATEST_VERSION, 58)
         columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(mcp_servers)")
         }

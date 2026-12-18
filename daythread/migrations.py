@@ -3041,6 +3041,19 @@ def _migrate_v57(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v58(conn: sqlite3.Connection) -> None:
+    # #631: per-UTC-day emergency urgency lane interrupt counter.  Additive
+    # only, so a revert needs a restored copy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS emergency_interrupts (
+            date TEXT PRIMARY KEY,
+            sent INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3277,6 +3290,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         57,
         "quiet windows and travel periods",
         _migrate_v57,
+        destructive=True,
+    ),
+    # v58: per-UTC-day emergency urgency lane interrupt counter (#631).
+    # Additive only; a revert needs a restored copy.
+    Migration(
+        58,
+        "emergency urgency lane interrupt counter",
+        _migrate_v58,
         destructive=True,
     ),
 )

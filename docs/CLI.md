@@ -2158,7 +2158,7 @@ reports undo as unavailable.
 
 ```bash
 dt signal add <--source S --kind K> [--payload JSON] [--dedupe-key KEY] | list [--status pending|processing|processed|dlq] [--unprocessed] [--limit N] [--json] | show <id> [--json] | retry <id> [--json]
-dt proactive [--channel desktop|email|im] [--deliver] [--json]
+dt proactive [--channel desktop|email|im] [--lane normal|high|emergency] [--deliver] [--json]
 dt proactive weights [--rollback VERSION] [--json] | explain <candidate-id> [--json]
 dt proactive report [--week current|last|YYYY-Www] [--timezone IANA] [--format text|json|markdown] [--no-deliver]
 dt candidate list [--status S] [--limit N] | feedback <id> accept|ignore|mute
@@ -2276,6 +2276,28 @@ and the channel name without incrementing, and exhausting one channel never
 blocks another. The human `budget:` line includes the channel; `--json` carries
 `budget.channel`, `sent` and `max_sent`. Migration v56 rebuilds `budgets` with
 a `(date, channel)` key and keeps a legacy row as the `desktop` counter.
+
+`--lane` selects `normal` (default), `high` or `emergency`. `high` follows the
+normal budget and quiet-hours rules and writes no emergency counter.
+`emergency` bypasses quiet hours and the normal channel budget cap, bounded by
+the per-UTC-day hard cap `proactivity.emergency.max_per_day` (default `1`,
+integer >= 0; invalid values raise `ValidationError` naming the key and raw
+value), and only delivers kinds in `proactivity.emergency.allowlist`
+(comma-separated, default `approval`; empty, empty-token or duplicate values
+raise `ValidationError` naming the key and raw value). A non-allowlisted kind
+in the selection raises `ValidationError` naming the kind and allowlist before
+any counter, candidate status, interrupt or briefing changes;
+`sent + len(selected) <= cap` is checked before delivery, the
+`emergency_interrupts` counter increments by the number delivered, and a
+refusal at or above the cap names `emergency` and `cap` (cap 0 refuses every
+emergency delivery). Each delivered candidate still increments the channel's
+`budgets.sent`; frozen still defers (`deferred_reason = "frozen"`), and muted
+kinds and `min_score` still apply. Unknown lanes raise `ValidationError`
+listing `normal`, `high`, `emergency` before any DB read or write; `--lane`
+exits 2 listing the choices. `--json` includes `lane` (and
+`emergency_remaining` for emergency); the human `budget:` line is unchanged
+for `normal` and appends ` lane=<lane>` for `high`/`emergency`. Migration v58
+adds `emergency_interrupts(date, sent)`.
 
 A non-deferred `dt proactive --deliver` that selects at least one candidate
 also inserts one queued `notifications` row with `kind = "proactive_digest"`,
