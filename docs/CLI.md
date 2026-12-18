@@ -24,7 +24,7 @@
 | `dt model list\|usage` | model config and usage |
 | `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
 | `dt model route --task T [--sensitivity P] [--explain] [--json]` | resolve and explain the route for a task (see below) |
-| `dt model local list\|status\|caps [--model M] [--require CAP[,CAP...]] [--json]` | local Ollama models, runtime health and model capabilities (see below) |
+| `dt model local list\|status\|caps\|pull [--model M] [--require CAP[,CAP...]] [--sha256 HEX] [--json]` | local Ollama/llama.cpp models, runtime health, model capabilities and explicit checksum-verified pull (see below) |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
 | `dt profile run <scenario> [--json]` | wall/CPU/RSS/allocations + query-plan gate (see [`docs/PERFORMANCE.md`](PERFORMANCE.md)) |
@@ -84,10 +84,10 @@ A row names:
 | Field | Meaning |
 |---|---|
 | `task` | one of `chat`, `brief`, `extract`, `plan`, `classify` |
-| `provider` | a known provider: `local.echo`, `local.ollama`, `openai.compatible`, or a registered provider |
+| `provider` | a known provider: `local.echo`, `local.ollama`, `local.llamacpp`, `openai.compatible`, or a registered provider |
 | `model` | the model id passed to that provider |
 | `priority` | ascending numeric rank; default `0` |
-| `local_only` | when true the row may not select a remote provider (including a non-loopback `local.ollama` endpoint); default `false` |
+| `local_only` | when true the row may not select a remote provider (including a non-loopback `local.ollama`/`local.llamacpp` endpoint); default `false` |
 | `max_cost` | declared non-negative cost limit; default `0.0` |
 | `max_latency_ms` | declared positive latency limit; default `500` |
 
@@ -102,10 +102,10 @@ invalid `priority`/`max_cost`/`max_latency_ms` (including non-finite or
 out-of-range values) is a `ValidationError`; a remote row is rejected when the
 row is `local_only`, when the effective egress is `local_only` (including safe
 mode), or when the sensitivity partition is `health` or `secret`. A
-`local.ollama` endpoint is local only when the host of `model.local.base_url`
-is a loopback literal: a non-loopback endpoint is treated as remote for these
-controls even when `model.local.allow_remote=1` and `net.allow_hosts` permit it
-for normal traffic. Surviving rows rank by `(priority, provider, model)`,
+`local.ollama`/`local.llamacpp` endpoint is local only when the host of its
+effective base URL is a loopback literal: a non-loopback endpoint is treated
+as remote for these controls even when `model.local.allow_remote=1` and
+`net.allow_hosts` permit it for normal traffic. Surviving rows rank by `(priority, provider, model)`,
 and the first is selected. The route object returned by
 `ModelGateway.route(task, sensitivity="normal")` is:
 
@@ -171,37 +171,63 @@ it cannot name a command the parser does not define. CI regenerates it and fails
 on `git diff --exit-code`, and `tests/test_man_page.py` compares the committed
 page with a fresh render. The page lists every command and global option;
 `dt <command> --help` remains the per-command detail page.
-## Local model runtime (Ollama)
+## Local model runtime (Ollama and llama.cpp)
 
-`dt model local list` asks the configured Ollama runtime for its models
-(`GET {base_url}/api/tags`) and prints the names sorted ascending. An empty
-answer is not success: it prints `error: no local models at …; start the
-runtime with 'ollama serve' and pull a model` to stderr and exits 1.
-`dt model local status` reports `base_url`, `reachable`, `version`, `model`,
-and `degraded`; it exits 0 when the runtime answers and 1 when it does not,
-with the same `ollama serve` line instead of a traceback. Both commands accept
-`--json` (the global flag also works: `dt --json model local status`).
+`model.local.kind` selects the local runtime adapter: `ollama` (default) or
+`llamacpp`. Any other value is refused by name together with the supported
+kinds. `dt model local list` asks the configured runtime for its models and
+prints the names sorted ascending: Ollama `GET {base_url}/api/tags`
+(`models[].name`), llama.cpp `GET {base_url}/v1/models` (`data[].id`). An
+empty answer is not success: it prints `error: no local models at …` to stderr
+and exits 1. `dt model local status` reports `base_url`, `kind`, `reachable`,
+`version`, `model`, and `degraded`; it exits 0 when the runtime answers and 1
+when it does not, with a start-the-runtime hint instead of a traceback. Both
+commands accept `--json` (the global flag also works: `dt --json model local
+status`), and `status --json` includes `kind`.
+
+For `llamacpp`, health probes `GET {base_url}/health` and treats only HTTP 200
+with `{"status": "ok"}` as reachable; a 503, another status or an unreachable
+endpoint reports `reachable=false, degraded=true` without raising. Discovery
+and chat use `{base_url}/v1/models` and the OpenAI-compatible
+`{base_url}/chat/completions` payload without `keep_alive`; `version` is empty
+when the health body does not carry one. When `model.local.base_url` still
+holds the default `http://127.0.0.1:11434`, the `llamacpp` adapter uses
+llama.cpp server's default origin `http://127.0.0.1:8080`; any explicit
+non-default base URL is used as-is.
+
+`dt model local pull <model> [--sha256 HEX] [--json]` is the only code path
+that downloads a model. It is Ollama-only (`POST {base_url}/api/pull` with
+`{"name": model, "stream": false}`); another kind is refused by name and exits
+non-zero. `chat`, `stream`, `list`, `status`, health probes and `init` never
+call it. When `--sha256` is given, the response `digest` (`sha256:<hex>` or
+bare hex) must be present and match case-insensitively, otherwise the command
+fails closed with `checksum mismatch`, exits non-zero and reports nothing as
+pulled.
 
 The runtime is configured by six settings, writable with `dt config set`:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `model.local.base_url` | `http://127.0.0.1:11434` | runtime origin; scheme `http`/`https`, no credentials, no path |
-| `model.local.kind` | `ollama` | adapter kind; only `ollama` is accepted and any other value is refused by name |
-| `model.local.model` | empty | model to request; empty resolves the first `/api/tags` name on every call |
+| `model.local.kind` | `ollama` | adapter kind: `ollama` or `llamacpp`; any other value is refused by name |
+| `model.local.model` | empty | model to request; empty resolves the first discovered name on every call |
 | `model.local.timeout_seconds` | `10` | per-request timeout; must be greater than 0 |
-| `model.local.keep_alive` | `5m` | Ollama `keep_alive` sent in the chat body (`5m`, `1h`, `-1`) |
+| `model.local.keep_alive` | `5m` | Ollama `keep_alive` sent in the chat body (`5m`, `1h`, `-1`); not sent to `llamacpp` |
 | `model.local.allow_remote` | `0` | permit a non-loopback base URL (also requires a `net.allow_hosts` entry) |
 
-Select it with `dt config set model.provider local.ollama` (and
+Select Ollama with `dt config set model.provider local.ollama`, or llama.cpp
+with `dt config set model.local.kind llamacpp` and
+`dt config set model.provider local.llamacpp` (and
 `dt config set model.model ""` so the local model is resolved from discovery).
-Every request to the runtime, including discovery and health, goes through one
-transport, `net.fetch_loopback`: a non-loopback host needs both
+The effective base URL for `llamacpp` is `http://127.0.0.1:8080` while
+`model.local.base_url` is untouched; a non-default value is used as given.
+Every request to the runtime, including discovery, health and pull, goes
+through one transport, `net.fetch_loopback`: a non-loopback host needs both
 `model.local.allow_remote=1` and a matching `net.allow_hosts` entry, HTTP 3xx
 is refused rather than followed, the body is capped at 1 MiB, and
 `model.egress=local_only` refuses a remote runtime regardless of those two
-settings. A stopped runtime is never started automatically; the only advice is
-`ollama serve`.
+settings. A stopped runtime is never started automatically; the advice is
+`ollama serve` for Ollama and `llama-server -m <model.gguf>` for llama.cpp.
 
 `dt model local caps [--model M] [--require CAP[,CAP...]] [--json]` probes
 `POST {base_url}/api/show` for the named, configured or first-discovered model
