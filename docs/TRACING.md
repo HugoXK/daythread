@@ -104,7 +104,8 @@ status and allowlisted attributes; a run without spans exits 0 and prints
 ## Limits
 
 - Spans are local and are not exported.
-- Threads spawned by tools do not inherit the tracing context; the synchronous
-  runtime path is instrumented.
-- Span ids and timestamps use `os.urandom` and `time.time_ns`; tests stub clocks
-  only where a duration assertion needs determinism.
+- The runtime's step execution path is instrumented for both sequential and
+  parallel workers. A context does not automatically cross into threads that a
+  tool starts itself.
+- Span ids use `os.urandom` and timestamps use `time.time_ns`; durations are
+  non-negative.
