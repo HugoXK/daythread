@@ -15,6 +15,7 @@ from daythread.server import ApiServer
 TOKEN = "dt-pwa-test-token-0123456789abcdef"
 PWA_ROUTES = ("/ui/manifest.webmanifest", "/ui/icon.svg", "/ui-sw.js", "/ui/offline")
 STATIC_CSP = "default-src 'none'; frame-ancestors 'none'"
+WORKER_CSP = "default-src 'none'; connect-src 'self'; frame-ancestors 'none'"
 KEYS = ("short_name", "start_url", "scope", "display", "background_color", "theme_color",
         "icons")
 
@@ -48,11 +49,11 @@ class PwaTest(unittest.TestCase):
         set_setting(self.conn, key, value)
         self.conn.commit()
 
-    def assert_static(self, headers):
+    def assert_static(self, headers, csp=STATIC_CSP):
         for name, value in (("Cache-Control", "no-store"),
                             ("X-Content-Type-Options", "nosniff"),
                             ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY"),
-                            ("Content-Security-Policy", STATIC_CSP)):
+                            ("Content-Security-Policy", csp)):
             self.assertEqual(headers.get(name), value)
 
     def code(self, body):
@@ -93,7 +94,7 @@ class PwaTest(unittest.TestCase):
         status, headers, body = self.request("/ui-sw.js")
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Type"), "application/javascript; charset=utf-8")
-        self.assert_static(headers)
+        self.assert_static(headers, WORKER_CSP)
         self.assertEqual(body, ui._UI_SW_JS)
         for required in ("daythread-ui-v1", "/ui/offline", "fetch(request)", "caches.match",
                          "caches.open", "clients.claim()",
@@ -106,6 +107,19 @@ class PwaTest(unittest.TestCase):
             self.assertNotIn(forbidden, body)
         for handler in ("push", "sync", "notificationclick"):
             self.assertNotIn("addEventListener('{}'".format(handler), body)
+
+    def test_worker_csp_is_scoped_to_the_service_worker(self):
+        status, headers, _ = self.request("/ui-sw.js")
+        self.assertEqual(status, 200)
+        csp = headers.get("Content-Security-Policy", "")
+        self.assertEqual(csp, WORKER_CSP)
+        for relaxed in ("http:", "https:", "connect-src *", "'unsafe-inline'",
+                        "script-src 'self'"):
+            self.assertNotIn(relaxed, csp)
+        for path in ("/ui/manifest.webmanifest", "/ui/icon.svg"):
+            status, other_headers, _ = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(other_headers.get("Content-Security-Policy"), STATIC_CSP, path)
 
     def test_csp_adds_manifest_and_worker_src_without_relaxing_script_src(self):
         for path in ("/ui", "/ui/system"):
