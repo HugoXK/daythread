@@ -5,8 +5,8 @@ network, environment and resource surface they are allowed to use. The profile i
 the declaration; the platform backend enforces it (Landlock/seccomp on Linux,
 seatbelt on macOS, Job Objects on Windows, bwrap as a configured fallback).
 
-Status: **the run path consumes the profile** (slices `64a`-`64e` of `#64`).
-`dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock>` selects
+Status: **the run path consumes the profile** (slices `64a`-`64f` of `#64`).
+`dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock|job-object>` selects
 the backend; the generators and the precedence rule below are enforced before a
 child exists, and a declaration the backend cannot express refuses the run.
 
@@ -82,7 +82,7 @@ means no egress; nothing is inferred.
 |---|---|---|
 | Linux | Landlock + seccomp; bwrap fallback when configured | `64b` |
 | macOS | generated seatbelt profile (`sandbox-exec`) | `64c` |
-| Windows | Job Object limits, AppContainer/restricted token where available | `64d` |
+| Windows | `job-object` Job Object resource limits (`max_memory_mb`, `max_cpu_seconds`, `max_processes`) and tree kill; AppContainer/restricted token where available stays `64d` | `64f` |
 | Docker | read-only mounts + network policy; never `--privileged`, never the Docker socket | `64e` |
 
 Every backend reads the same resolved profile and refuses what it cannot
@@ -145,7 +145,28 @@ environment, never from the argv.
 | `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
 | `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); a `fs_write` that leaves out `$HOME` is refused by name (harness files, including the run database, are not implied); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
 | `sandbox-exec` | macOS | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write`, plus `(literal …)` harness grants for the run database and its `-wal`/`-shm` siblings (not implied by `fs_write`) | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
-| Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
+| `job-object` | Windows | limits only: any declared `fs_read` or any `fs_write` differing from the default set is refused by name | limits only: any declared `network_hosts` or `allow_network=False` is refused by name | unsupported — refused | not applied | slice `64f` |
+
+`job-object` enforces **resource limits only** — `max_memory_mb`
+(`JOB_OBJECT_LIMIT_JOB_MEMORY`, bytes), `max_cpu_seconds`
+(`JOB_OBJECT_LIMIT_JOB_TIME`, 100 ns ticks) and `max_processes`
+(`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`) — plus `KILL_ON_JOB_CLOSE` for tree kill.
+It does not confine the filesystem, network or environment, so it accepts a
+profile only at the legacy baseline: `fs_read == ()`, `fs_write` equal to
+`DEFAULT_FS_WRITE` (order-insensitive), `env_allow == ()`, `network_hosts is
+None` and `allow_network=True`. Anything else is refused by name before a
+spawn (`job-object cannot enforce fs_write`, etc.). `enforceability()` reports
+that matrix on every host; availability is a `wrap_plan` check — off Windows
+it raises `ValidationError` naming Windows and never falls back to an
+unconfined run. On Windows the launcher is
+`python -m daythread.sandbox_windows --spec <base64url JSON> -- <command...>`:
+it creates the job, applies the limits, starts the child with
+`CREATE_SUSPENDED`, assigns it to the job, resumes it, waits and returns the
+child's exit code. Any Win32 failure kills a created child, closes the job
+handle (killing the tree) and exits non-zero without resuming an unassigned
+child. The call order and failure paths are tested with a fake kernel32 on
+Linux; the native Windows test is skipped on CI (`Not run: native Windows Job
+Object test`).
 
 The Linux `landlock` row is deliberately narrow, and each limit is a refusal
 rather than a silent downgrade:
@@ -219,7 +240,7 @@ Every isolated step that ran through a resolved plan carries one
 
 | key | value |
 |---|---|
-| `backend` | the backend that actually ran: `none` (unwrapped), `sandbox-exec`, `docker`, `bwrap`, `landlock` |
+| `backend` | the backend that actually ran: `none` (unwrapped), `sandbox-exec`, `docker`, `bwrap`, `landlock`, `job-object` |
 | `profile_sha256` | sha256 over canonical `{"backend": ..., "profile": {...}}`, so no two backends or declarations share a hash |
 | `fs_read`, `fs_write` | counts of the resolved declaration — never the paths |
 | `network_hosts` | `null` for undeclared, `0` for a declared no-egress, the count for an allowlist — never the hosts |
