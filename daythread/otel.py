@@ -115,13 +115,17 @@ def _counters(conn: sqlite3.Connection) -> Dict[str, float]:
 def status(conn: sqlite3.Connection) -> Dict[str, Any]:
     """Return the current tracing configuration and local counters."""
     max_attributes, max_attribute_value = _caps(conn)
+    counters = _counters(conn)
     return {
         "enabled": _enabled(conn),
         "service_name": _service_name(conn),
         "allowlist": sorted(ATTRIBUTE_ALLOWLIST),
         "max_attributes": max_attributes,
         "max_attribute_value": max_attribute_value,
-        "counters": _counters(conn),
+        "counters": counters,
+        "otel.spans_recorded": counters[SPANS_RECORDED],
+        "otel.spans_dropped": counters[SPANS_DROPPED],
+        "otel.attributes_dropped": counters[ATTRIBUTES_DROPPED],
     }
 
 
@@ -666,12 +670,18 @@ def trace(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
         span_id = payload.get("span_id")
         if not _valid_span_id(span_id):
             continue
+        start_ns = payload.get("start_ns")
+        end_ns = payload.get("end_ns")
+        duration_ms = None
+        if isinstance(start_ns, int) and isinstance(end_ns, int):
+            duration_ms = round(max(0, end_ns - start_ns) / 1_000_000.0, 3)
         by_id[span_id] = {
             "name": payload.get("name"),
             "span_id": span_id,
             "parent_span_id": payload.get("parent_span_id"),
-            "start_ns": payload.get("start_ns"),
-            "end_ns": payload.get("end_ns"),
+            "start_ns": start_ns,
+            "end_ns": end_ns,
+            "duration_ms": duration_ms,
             "status": payload.get("status"),
             "error_class": payload.get("error_class"),
             "attributes": payload.get("attributes") or {},

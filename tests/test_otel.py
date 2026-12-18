@@ -251,7 +251,13 @@ class OtelRuntimeTest(unittest.TestCase):
         tree = otel.trace(self.conn, run["id"])
         self.assertEqual(tree["count"], len(spans))
         self.assertEqual(tree["spans"][0]["name"], "run")
+        self.assertIsNone(tree["spans"][0]["parent_span_id"])
+        self.assertGreaterEqual(tree["spans"][0]["duration_ms"], 0)
         self.assertEqual(tree["spans"][0]["children"][0]["name"], "approval.wait")
+        self.assertEqual(
+            tree["spans"][0]["children"][0]["parent_span_id"],
+            tree["spans"][0]["span_id"],
+        )
 
     def test_disabled_run_has_no_events_ids_or_correlation(self):
         otel.set_enabled(self.conn, False)
@@ -340,6 +346,16 @@ class OtelRuntimeTest(unittest.TestCase):
         self.assertIn("max_attributes: 32", out)
         self.assertIn("otel.spans_recorded", out)
         self.assertNotIn("api_key", out)
+        code, out, _ = self._cli("otel", "status", "--json")
+        self.assertEqual(code, 0)
+        document = json.loads(out)
+        self.assertTrue(document["enabled"])
+        self.assertEqual(document["service_name"], "daythread")
+        self.assertEqual(document["max_attributes"], 32)
+        self.assertIn("run.id", document["allowlist"])
+        self.assertIn("otel.spans_recorded", document)
+        self.assertIn("otel.attributes_dropped", document)
+        self.assertIn("otel.spans_recorded", document["counters"])
 
         code, out, _ = self._cli("otel", "disable")
         self.assertEqual(code, 0)
@@ -354,10 +370,15 @@ class OtelRuntimeTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("approval.wait", out)
         self.assertIn("tool", out)
+        self.assertIn("span_id=", out)
+        self.assertIn("parent_span_id=", out)
+        self.assertIn("duration_ms=", out)
         code, out, _ = self._cli("otel", "trace", run["id"], "--json")
         self.assertEqual(code, 0)
         document = json.loads(out)
         self.assertEqual(document["spans"][0]["name"], "run")
+        self.assertIsNone(document["spans"][0]["parent_span_id"])
+        self.assertGreaterEqual(document["spans"][0]["duration_ms"], 0)
 
         code, out, _ = self._cli("otel", "trace", "missing-run")
         self.assertNotEqual(code, 0)

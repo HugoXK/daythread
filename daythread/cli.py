@@ -3551,14 +3551,20 @@ def _otel(args: argparse.Namespace, conn) -> None:
     def walk(node: Dict[str, Any], depth: int) -> None:
         start = node.get("start_ns") or 0
         end = node.get("end_ns") or start
+        duration_ms = node.get("duration_ms")
+        if duration_ms is None:
+            duration_ms = max(0.0, (end - start) / 1_000_000.0)
         print(
-            "{}{} {} {} {:.3f}ms{}".format(
+            "{}{} span_id={} parent_span_id={} status={} duration_ms={:.3f}{}".format(
                 "  " * depth,
                 node.get("name"),
                 node.get("span_id"),
+                node.get("parent_span_id") or "-",
                 node.get("status"),
-                max(0.0, (end - start) / 1_000_000.0),
-                " {}".format(node["error_class"]) if node.get("error_class") else "",
+                duration_ms,
+                " error_class={}".format(node["error_class"])
+                if node.get("error_class")
+                else "",
             )
         )
         attributes = node.get("attributes") or {}
