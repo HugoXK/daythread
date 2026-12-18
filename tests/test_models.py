@@ -1928,6 +1928,8 @@ class RouterHealthTest(_RouteBase):
             ("model.route_breaker", "[]"),
             ("model.route_breaker", '{"bad": []}'),
             ("model.route_breaker", '{"chat|test.a|a-1": {"failures": "x"}}'),
+            ("model.route_breaker", '{"chat|test.a|a-1": {"failures": 1}}'),
+            ("model.route_breaker", '{"chat|test.a|a-1": {"failures": 3, "opened_at": null, "next_probe_at": "2999-01-01T00:00:00+00:00"}}'),
         ]
         for key, value in cases:
             with self.subTest(key=key, value=value):

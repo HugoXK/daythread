@@ -1914,10 +1914,11 @@ def _parse_breaker_doc(raw: Any) -> Dict[str, Dict[str, Any]]:
             raise ValidationError(
                 "model.route_breaker[{!r}] must be an object".format(key)
             )
-        if "failures" not in entry:
-            raise ValidationError(
-                "model.route_breaker[{!r}] has no failures".format(key)
-            )
+        for required in ("failures", "opened_at", "next_probe_at"):
+            if required not in entry:
+                raise ValidationError(
+                    "model.route_breaker[{!r}] has no {}".format(key, required)
+                )
         failures = entry.get("failures")
         if isinstance(failures, bool) or not isinstance(failures, int) or failures < 0:
             raise ValidationError(
@@ -1940,13 +1941,16 @@ def _breaker_document(conn) -> Dict[str, Dict[str, Any]]:
 
 
 def _route_runtime_settings(conn) -> Dict[str, Any]:
+    window = _route_int_setting(conn, "model.route_health.window", 1, 500)
+    failures = _route_int_setting(conn, "model.breaker.failures", 1, 100)
+    cooldown_s = _route_int_setting(conn, "model.breaker.cooldown_s", 0, 86400)
+    breaker = _breaker_document(conn)
+    _validate_breaker_entries(breaker, failures)
     return {
-        "window": _route_int_setting(conn, "model.route_health.window", 1, 500),
-        "failures": _route_int_setting(conn, "model.breaker.failures", 1, 100),
-        "cooldown_s": _route_int_setting(
-            conn, "model.breaker.cooldown_s", 0, 86400
-        ),
-        "breaker": _breaker_document(conn),
+        "window": window,
+        "failures": failures,
+        "cooldown_s": cooldown_s,
+        "breaker": breaker,
     }
 
 
@@ -1977,6 +1981,7 @@ def _runtime_config(conn, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         breaker = _parse_breaker_doc(config["breaker"])
     else:
         breaker = _breaker_document(conn)
+    _validate_breaker_entries(breaker, failures)
     return {
         "window": window,
         "failures": failures,
@@ -1994,15 +1999,23 @@ def _breaker_entry_state(
     if entry is None or entry["failures"] < threshold:
         return "closed", None
     next_iso = entry.get("next_probe_at")
-    if next_iso is None:
+    if entry.get("opened_at") is None or next_iso is None:
         raise ValidationError(
             "model.route_breaker[{!r}] has failures at/above threshold "
-            "without next_probe_at".format(key)
+            "without opened_at/next_probe_at".format(key)
         )
     next_at = _parse_breaker_ts(key, next_iso)
-    if now < next_at:
+    if next_at is not None and now < next_at:
         return "open", next_iso
     return "half-open", None
+
+
+def _validate_breaker_entries(
+    breaker: Dict[str, Dict[str, Any]], threshold: int
+) -> None:
+    now = datetime.now(timezone.utc)
+    for key, entry in breaker.items():
+        _breaker_entry_state(key, entry, threshold, now)
 
 
 def _breaker_state_for(
