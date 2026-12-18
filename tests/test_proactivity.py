@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import entities, memory, migrations, proactivity
+from daythread import controls, entities, memory, migrations, proactivity
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import NotFoundError, PolicyDeniedError, ValidationError
 
@@ -1778,3 +1778,252 @@ class ProactivityBudgetV2Test(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("im", out.splitlines()[0])
         self.assertIn("budget:", out.splitlines()[0])
+
+
+class DigestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.tmp.cleanup()
+
+    def _fresh(self, name):
+        conn = connect(self.home / (name + ".sqlite"))
+        init_db(conn)
+        self.addCleanup(conn.close)
+        return conn
+
+    def _add(self, conn, cid, score):
+        _candidate(
+            conn, cid, "note", "Candidate " + cid[0], "new", NOON.isoformat(), score=score
+        )
+
+    def _digests(self, conn=None):
+        conn = conn or self.conn
+        return [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM notifications WHERE kind = 'proactive_digest' ORDER BY ts"
+            ).fetchall()
+        ]
+
+    def _assert_deferred_no_digest(self, conn, cid, result, reason):
+        self.assertTrue(result["deferred"])
+        self.assertEqual(result["deferred_reason"], reason)
+        self.assertIsNone(result["digest_id"])
+        self.assertEqual(self._digests(conn), [])
+        self.assertEqual(
+            conn.execute(
+                "SELECT status FROM candidates WHERE id = ?", (cid,)
+            ).fetchone()["status"],
+            "new",
+        )
+
+    def test_three_candidates_one_digest_lists_exactly_three_ids(self):
+        ids = [ch * 32 for ch in "abc"]
+        for cid, score in zip(ids, (0.9, 0.8, 0.7)):
+            self._add(self.conn, cid, score)
+        self.conn.commit()
+        result = proactivity.proactive(self.conn, now=NOON, deliver=True)
+        rows = self._digests()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["kind"], "proactive_digest")
+        self.assertEqual(row["status"], "queued")
+        self.assertIsNone(row["delivered_at"])
+        self.assertEqual(row["ts"], NOON.isoformat())
+        self.assertEqual(row["title"], "Proactive digest (3)")
+        self.assertEqual(row["body"].splitlines(), ids)
+        self.assertEqual(result["digest_id"], row["id"])
+        self.assertEqual([item["id"] for item in result["selected"]], ids)
+        self.assertEqual(result["budget"]["sent"], 3)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM briefings WHERE kind = 'proactive'"
+            ).fetchone()[0],
+            1,
+        )
+        statuses = {
+            item["id"]: item["status"]
+            for item in self.conn.execute("SELECT id, status FROM candidates")
+        }
+        self.assertEqual({statuses[cid] for cid in ids}, {"delivered"})
+
+    def test_digest_is_single_notification(self):
+        ids = [ch * 32 for ch in "abc"]
+        for cid, score in zip(ids, (0.9, 0.8, 0.7)):
+            self._add(self.conn, cid, score)
+        self.conn.commit()
+        proactivity.proactive(self.conn, now=NOON, deliver=True)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0], 1
+        )
+        self.assertEqual(len(self._digests()), 1)
+
+    def test_single_candidate_digest(self):
+        cid = "a" * 32
+        self._add(self.conn, cid, 0.9)
+        self.conn.commit()
+        result = proactivity.proactive(self.conn, now=NOON, deliver=True)
+        rows = self._digests()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "Proactive digest (1)")
+        self.assertEqual(rows[0]["body"], cid)
+        self.assertEqual(result["digest_id"], rows[0]["id"])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM candidates WHERE id = ?", (cid,)
+            ).fetchone()[0],
+            "delivered",
+        )
+
+    def test_second_window_digest_lists_only_new_ids(self):
+        set_setting(self.conn, "proactivity.max_per_day", "5")
+        ids = [ch * 32 for ch in "abc"]
+        for cid, score in zip(ids, (0.9, 0.8, 0.7)):
+            self._add(self.conn, cid, score)
+        self.conn.commit()
+        first = proactivity.proactive(self.conn, now=NOON, deliver=True)
+        first_row = self.conn.execute(
+            "SELECT * FROM notifications WHERE id = ?", (first["digest_id"],)
+        ).fetchone()
+        self.assertEqual(first_row["body"].splitlines(), ids)
+        new_id = "d" * 32
+        self._add(self.conn, new_id, 0.6)
+        self.conn.commit()
+        second = proactivity.proactive(
+            self.conn, now=NOON + timedelta(hours=1), deliver=True
+        )
+        self.assertEqual([item["id"] for item in second["selected"]], [new_id])
+        second_row = self.conn.execute(
+            "SELECT * FROM notifications WHERE id = ?", (second["digest_id"],)
+        ).fetchone()
+        self.assertEqual(second_row["title"], "Proactive digest (1)")
+        self.assertEqual(second_row["body"].splitlines(), [new_id])
+        for cid in ids:
+            self.assertNotIn(cid, second_row["body"])
+        self.assertEqual(len(self._digests()), 2)
+        statuses = {
+            item["id"]: item["status"]
+            for item in self.conn.execute(
+                "SELECT id, status FROM candidates WHERE id IN (?, ?, ?, ?)",
+                (*ids, new_id),
+            )
+        }
+        self.assertEqual({statuses[cid] for cid in ids}, {"delivered"})
+        self.assertEqual(statuses[new_id], "delivered")
+
+    def test_deferred_and_empty_delivery_create_no_digest(self):
+        conn = self._fresh("quiet")
+        cid = "a" * 32
+        self._add(conn, cid, 0.9)
+        conn.commit()
+        result = proactivity.proactive(conn, now=NIGHT, deliver=True)
+        self._assert_deferred_no_digest(conn, cid, result, "quiet")
+
+        conn = self._fresh("frozen")
+        cid = "b" * 32
+        self._add(conn, cid, 0.9)
+        conn.commit()
+        controls.freeze(conn, "proactivity", "digest test")
+        conn.commit()
+        result = proactivity.proactive(conn, now=NOON, deliver=True)
+        self._assert_deferred_no_digest(conn, cid, result, "frozen")
+
+        conn = self._fresh("budget")
+        cid = "c" * 32
+        self._add(conn, cid, 0.9)
+        set_setting(conn, "proactivity.max_per_day", "1")
+        proactivity.record_interrupt(conn, NOON, channel="desktop")
+        conn.commit()
+        result = proactivity.proactive(conn, now=NOON, deliver=True)
+        self._assert_deferred_no_digest(conn, cid, result, "budget-full")
+
+        conn = self._fresh("muted")
+        muted = "d" * 32
+        self._add(conn, muted, 0.9)
+        conn.commit()
+        proactivity.feedback(conn, muted, "mute")
+        cid = "e" * 32
+        self._add(conn, cid, 0.8)
+        conn.commit()
+        result = proactivity.proactive(conn, now=NOON, deliver=True)
+        self._assert_deferred_no_digest(conn, cid, result, "muted")
+
+        conn = self._fresh("empty")
+        result = proactivity.proactive(conn, now=NOON, deliver=True)
+        self.assertFalse(result["deferred"])
+        self.assertEqual(result["selected"], [])
+        self.assertIsNone(result["digest_id"])
+        self.assertEqual(self._digests(conn), [])
+
+    def test_digest_delivered_once_by_notifications_flush(self):
+        ids = [ch * 32 for ch in "abc"]
+        for cid, score in zip(ids, (0.9, 0.8, 0.7)):
+            self._add(self.conn, cid, score)
+        self.conn.commit()
+        result = proactivity.proactive(self.conn, now=NOON, deliver=True)
+        digest_id = result["digest_id"]
+        code, out, err = _run_cli(
+            ["--home", str(self.home), "notifications", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        listed = [item for item in json.loads(out) if item["id"] == digest_id]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["kind"], "proactive_digest")
+        self.assertEqual(listed[0]["title"], "Proactive digest (3)")
+        self.assertEqual(listed[0]["body"].splitlines(), ids)
+
+        count_path = self.home / "count.txt"
+        title_path = self.home / "title.txt"
+        body_path = self.home / "body.txt"
+        runs_path = self.home / "runs.txt"
+        script = self.home / "notify.sh"
+        script.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$#\" > '{}'\n"
+            "printf '%s' \"$1\" > '{}'\n"
+            "printf '%s' \"$2\" > '{}'\n"
+            "printf x >> '{}'\n"
+            "exit 0\n".format(count_path, title_path, body_path, runs_path),
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        command = [
+            "--home", str(self.home), "notifications", "flush",
+            "--adapter", "command", "--command", str(script),
+            "--preview", "--json",
+        ]
+        code, out, err = _run_cli(command)
+        self.assertEqual(code, 0, err)
+        flushed = json.loads(out)
+        self.assertEqual(
+            (flushed["attempted"], flushed["delivered"], flushed["failed"]),
+            (1, 1, 0),
+        )
+        self.assertEqual(count_path.read_text(encoding="utf-8").strip(), "2")
+        self.assertEqual(title_path.read_text(encoding="utf-8"), "Proactive digest (3)")
+        self.assertEqual(body_path.read_text(encoding="utf-8").split(), ids)
+        self.assertEqual(runs_path.read_text(encoding="utf-8"), "x")
+        row = self.conn.execute(
+            "SELECT status, delivered_at FROM notifications WHERE id = ?",
+            (digest_id,),
+        ).fetchone()
+        self.assertEqual(row["status"], "delivered")
+        self.assertIsNotNone(row["delivered_at"])
+
+        code, out, err = _run_cli(command)
+        self.assertEqual(code, 0, err)
+        again = json.loads(out)
+        self.assertEqual((again["attempted"], again["delivered"]), (0, 0))
+        self.assertEqual(runs_path.read_text(encoding="utf-8"), "x")
