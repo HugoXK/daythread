@@ -200,9 +200,11 @@ def build_parser() -> argparse.ArgumentParser:
         "verify", help="verify migration checksums and database integrity"
     )
     db_encrypt = db_sub.add_parser(
-        "encrypt", help="inspect whole-database SQLCipher encryption state"
+        "encrypt", help="inspect or convert whole-database SQLCipher encryption"
     )
     db_encrypt.add_argument("--check", action="store_true", dest="encrypt_check")
+    db_encrypt.add_argument("--to", default=None, dest="encrypt_to")
+    db_encrypt.add_argument("--backup", default=None, dest="encrypt_backup")
     for db_command in (db_migrate, db_status, db_verify, db_encrypt):
         db_command.add_argument("--json", action="store_true", dest="as_json",
                                 default=argparse.SUPPRESS)
@@ -5513,25 +5515,42 @@ def _controls(args: argparse.Namespace, conn) -> None:
 def _db_encrypt(args: argparse.Namespace) -> int:
     home = Path(args.home).expanduser().resolve()
     db_path = Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
-    if not getattr(args, "encrypt_check", False):
-        raise ValidationError("use --check to inspect db.encryption")
-    payload = sqlcipher.check(db_path, home)
+    check = bool(getattr(args, "encrypt_check", False))
+    to = getattr(args, "encrypt_to", None)
+    backup = getattr(args, "encrypt_backup", None)
+    if check and to:
+        raise ValidationError("--check and --to cannot be combined")
+    if not check and not to:
+        raise ValidationError("use --check or --to sqlcipher|plaintext")
+    if check:
+        if backup:
+            raise ValidationError("--backup is only valid with --to")
+        payload = sqlcipher.check(db_path, home)
+        if args.as_json:
+            _print_json(payload)
+        else:
+            print("driver:     {}".format(payload["driver"]))
+            print("cipher:     {}".format(payload["cipher_version"] or "unavailable"))
+            print("configured: {}".format(payload["configured"]))
+            print("database:   {}".format(payload["database"]))
+            print("ok:         {}".format("yes" if payload["ok"] else "no"))
+        if not payload["ok"]:
+            print(
+                "error: db.encryption check failed: configured={} database={} driver={}".format(
+                    payload["configured"], payload["database"], payload["driver"]
+                ),
+                file=sys.stderr,
+            )
+        return 0 if payload["ok"] else 1
+    payload = sqlcipher.convert(db_path, home, to, backup)
     if args.as_json:
         _print_json(payload)
     else:
-        print("driver:     {}".format(payload["driver"]))
-        print("cipher:     {}".format(payload["cipher_version"] or "unavailable"))
-        print("configured: {}".format(payload["configured"]))
-        print("database:   {}".format(payload["database"]))
-        print("ok:         {}".format("yes" if payload["ok"] else "no"))
-    if not payload["ok"]:
-        print(
-            "error: db.encryption check failed: configured={} database={} driver={}".format(
-                payload["configured"], payload["database"], payload["driver"]
-            ),
-            file=sys.stderr,
-        )
-    return 0 if payload["ok"] else 1
+        print("database encryption: {} -> {}".format(payload["from"], payload["to"]))
+        if payload["backup"]:
+            print("verified backup: {}".format(payload["backup"]))
+        print("warning: {}".format(payload["warning"]))
+    return 0
 
 
 def _db(args: argparse.Namespace, conn) -> None:
