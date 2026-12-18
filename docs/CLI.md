@@ -539,6 +539,7 @@ does not enforce the findings on the runtime path.
 | `dt memory key status [--json]` | list per-sensitivity key versions and state (never key material) |
 | `dt memory key rotate --sensitivity <health\|secret> [--json]` | create the next key version and retire the old one; retired versions stay readable for rollback |
 | `dt keys status [--json]` | report root-key storage/mechanism/home id and per-sensitivity key versions (never key material) |
+| `dt keys storage --to <keychain\|fallback> [--remove-source] [--json]` | copy the root key to another store with readback verification; `--remove-source` deletes the old copy only after verification (irreversible when it is the last copy) |
 
 `dt fact list --json` and `dt fact search "<query>" --json` emit the machine
 forms; `--explain --json` on `dt fact search` returns the ranking payload.
@@ -630,41 +631,65 @@ rows follow in later #75 slices.
 
 The home root key is 32 random bytes. One fixed OS mechanism is used per
 platform; no setting or environment variable names a command or binary.
-`<home-hash>` is the first 16 lowercase hex of
-`sha256(str(resolved_home).encode())`, so homes never collide; the stored
-value is base64 of the 32-byte key.
+Account/target names include `<home-hash>` = first 16 lowercase hex of
+`sha256(str(resolved_home).encode())`, so two homes never collide, and the
+stored value is base64 of the 32-byte key.
 
 - **macOS**: `/usr/bin/security` generic password, service `daythread`,
   account `master:<home-hash>` (`add-generic-password -U ... -w <base64>`,
   `find-generic-password ... -w`, `delete-generic-password ...`). `security`
   has no stdin password form; the transient `-w` argv exposure is the only
   accepted argv exposure.
-- **Linux**: `secret-tool` (libsecret), attributes
-  `service=daythread account=master:<home-hash>`; `store` reads base64 from
-  stdin, `lookup` returns it, `clear` deletes it.
+- **Linux**: `secret-tool` (libsecret/Secret Service), attributes
+  `service=daythread account=master:<home-hash>`; `store` reads the base64 key
+  from stdin, `lookup` returns it, `clear` deletes it.
 - **Windows**: stdlib `ctypes` Credential Manager (`CredReadW`/`CredWriteW`/
   `CredDeleteW`), generic credential target `Daythread:master:<home-hash>`.
 
-`key.storage` accepts `auto` (default), `keychain` and `fallback`; any other
-value raises `ValidationError`. `auto` uses a keychain entry when present;
-with no entry it uses an existing `0600` `master.key` as explicit fallback, or
-creates the key in the keychain when available, or creates `master.key` when
-no mechanism is available. `keychain` uses only the OS keychain: an unavailable
-or locked mechanism or a missing entry raises `KeyUnavailable`
-(`key_unavailable`, HTTP 503), reads/creates no `master.key`, and leaves the
-loader and `SecretVault` failing closed. `fallback` uses only `master.key`. If
-both sources exist with different bytes, every load refuses with
-`RootKeyMismatch` (`root_key_mismatch`, HTTP 409). Existing homes keep working
-because the bytes are unchanged, so wrapped DEKs in `secrets` and
-`sensitive_keys` stay valid without a migration.
+Setting `key.storage` accepts `auto` (default), `keychain` and `fallback`;
+any other value raises `ValidationError`. `auto` uses a keychain entry when
+present; with no entry it uses an existing `0600` `master.key` and records an
+explicit audited fallback, or creates the key in the keychain when available,
+or creates `master.key` when no mechanism is available. `keychain` uses only
+the OS keychain: an unavailable or locked mechanism or a missing entry raises
+`KeyUnavailable` (`key_unavailable`, HTTP 503) for every operation needing the
+root key, never creates `master.key`, and leaves callers failing closed without
+sensitive plaintext writes; it does read an existing `master.key` for the
+conflict check. `fallback` uses only `master.key` and never reads the keychain.
+A conflict is refused only where both sources are actually consulted (`auto`
+with a keychain entry, `keychain` with an existing file, and explicit storage
+switches): different bytes raise `RootKeyMismatch` (`root_key_mismatch`, HTTP
+409). A corrupt or short `master.key` fails as an error, not `RootKeyMismatch`.
+Existing homes keep working because the stored bytes are unchanged, so wrapped
+DEKs in `secrets` and `sensitive_keys` stay valid without a migration.
 
-`dt keys status [--json]` is read-only. JSON fields: `root_key` with `storage`
-(`keychain|fallback|missing|conflict`), `mechanism`
+`dt keys status [--json]` is read-only. JSON fields: `root_key` with
+`storage` (`keychain|fallback|missing|conflict`), `mechanism`
 (`macos-security|linux-secret-tool|windows-credential-manager|file|none`),
 `home_key_id` and `fallback_file_present`; plus `versions` for `health` and
-`secret` (same data as `dt memory key status --json`). Exit code is 0,
-including `missing`. Key bytes never appear in stdout/stderr, settings,
-database rows or exception text. `dt doctor` keeps its `keychain` field.
+`secret` (the same `active_version`/`versions` data as `dt memory key status
+--json`). Exit code is 0, including `missing`.
+
+`dt keys storage --to keychain|fallback [--remove-source] [--json]` reads the
+existing key (refusing on mismatch), writes the same 32 bytes to the target,
+reads them back and compares byte-for-byte, and only then records audit
+`keys.storage_changed` (`from`, `to`, `mechanism`). A failed readback rolls
+back any fresh target entry/file and leaves status and sources unchanged.
+Neither command deletes the other copy unless `--remove-source` is passed, and
+that flag runs only after the destination readback verified. Running `--to`
+with the original storage writes the same bytes back and preserves wrapped
+DEKs. **Irreversible step:** deleting the last remaining copy with
+`--remove-source` (or later losing the destination) makes every ciphertext
+wrapped under that key — `secrets`, `sensitive_keys`, future field ciphertext
+and backups — unrecoverable; `--remove-source` help and `dt keys storage
+--help` state this.
+
+Observability: auto fallback emits audit `keys.fallback_used` (detail
+`mechanism` and `reason`, never key bytes) and increments metric
+`keys.fallback_used`; metric `keys.keychain_status` is 1 when available and 0
+otherwise. Key bytes never appear in stdout/stderr, audit detail, metrics,
+settings, database rows or exception text. `dt doctor` keeps its existing
+`keychain` availability field.
 
 ### Connector bundle signatures (slice 1)
 

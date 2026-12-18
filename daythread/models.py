@@ -793,7 +793,7 @@ class ModelGateway:
         stored = json_load(row["response"])
         if not isinstance(stored, dict) or not stored.get("encrypted"):
             return None
-        key_bytes = crypto.load_or_create_master_key(self.home)
+        key_bytes = crypto.load_or_create_master_key(self.home, self.conn)
         try:
             plaintext = crypto.decrypt_with_key(
                 key_bytes, stored["nonce"], stored["ciphertext"]
@@ -824,7 +824,7 @@ class ModelGateway:
         if ttl_hours <= 0:
             return
         expires = (datetime.now(timezone.utc) + timedelta(hours=ttl_hours)).isoformat()
-        key_bytes = crypto.load_or_create_master_key(self.home)
+        key_bytes = crypto.load_or_create_master_key(self.home, self.conn)
         plaintext = canonical(response.to_dict() | {"raw": response.raw}).encode("utf-8")
         envelope = crypto.encrypt_with_key(key_bytes, plaintext)
         stored = {
