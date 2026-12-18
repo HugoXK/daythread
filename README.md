@@ -100,7 +100,8 @@ coverage, 75% gate), not feature breadth.
 - **Release**: wheel build, SHA256SUMS, CycloneDX-style SBOM, HMAC/Ed25519
   manifest, and a signed DSSE/in-toto attestation covering artifacts + SBOM.
 - **Compliance evidence**: `dt compliance evidence` exports controls, settings,
-  stats, and known gaps for audits.
+  stats, and known gaps for audits; `dt compliance inventory` writes a
+  schema-derived 0600 data inventory that fails closed on registry drift.
 - **Sidecar**: `make sidecar` builds a standalone `dt` binary for Tauri.
 
 No telemetry. Network access only happens if you explicitly configure an
@@ -197,6 +198,7 @@ dt metrics | audit | export [--format md|json] [--include-sensitive]
 dt maintenance stats|prune [--older-than N] [--keep-runs N] [--vacuum]
 dt privacy export|forget|purge
 dt compliance evidence [--out FILE]
+dt compliance inventory [--out FILE]
 dt fact list|search ... [--include-sensitive]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
 dt restore <file> [--verify | --drill] [--replace] [--trust] [--passphrase-env ...]

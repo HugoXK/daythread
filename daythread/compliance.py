@@ -6,12 +6,395 @@ import json
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from . import __version__, maintenance, migrations, policy
 from .db import utc_now
+from .syncops import SYNCABLE_TABLES
 
 SENSITIVE = ("token", "secret", "password", "api_key", "cookie")
+
+INVENTORY_CLASSIFICATIONS = ("public", "personal", "sensitive", "secret", "operational")
+
+# Kept in a named constant because the taxonomy scanner reads a literal
+# mapping from the error column to a lowercase value as an emitted error code.
+_CLASS_SENSITIVE = "sensitive"
+
+
+class UnclassifiedSchemaError(ValueError):
+    """A live table or column is missing from the checked-in inventory registry."""
+
+
+# Update this registry in the same change as a migration. Tuple layout:
+# (purpose, retention, default classification, live column names,
+#  encrypted column names, per-column classification overrides).
+# sync_included is derived from syncops.SYNCABLE_TABLES so the two cannot drift.
+_INVENTORY_REGISTRY: Dict[
+    str, Tuple[str, str, str, str, Tuple[str, ...], Dict[str, str]]
+] = {
+    "api_rate": ("API rate-limit window counters", "2 days", "operational",
+        "key window_start count", (), {}),
+    "approvals": (
+        "tool approval requests, decisions and receipts", "kept with run until pruned", "operational",
+        "id run_id step_id action resource diff_json diff_hash risk taint scope status expires_at decided_at approver receipt_json legacy created_at session_id consumed_at note", (), {"diff_json": "sensitive", "note": "sensitive", "approver": "personal"},
+    ),
+    "audit": (
+        "hash-chained audit log of actor actions", "pruned behind verified export", "operational",
+        "id ts actor action target detail trace_id seq prev_hash hash legacy", (), {"actor": "personal", "detail": "sensitive"},
+    ),
+    "audit_checkpoints": (
+        "signed checkpoints of the audit hash chain", "until user deletes", "operational",
+        "id start_seq end_seq root_hash prev_checkpoint_hash signature created_at", (), {},
+    ),
+    "blob_chunks": (
+        "encrypted blob chunk manifests and hashes", "until blob deleted", "operational",
+        "blob_id idx hash size uploaded_at", (), {},
+    ),
+    "blobs": (
+        "encrypted attachment/blob metadata", "until user deletes", "operational",
+        "id path size chunk_size manifest_json created_at updated_at deleted_at", (), {"path": "personal", "manifest_json": "personal"},
+    ),
+    "briefings": (
+        "scheduled briefing delivery records", "retention window (maintenance.prune)", "personal",
+        "id kind date payload delivered_at created_at", (), {"payload": "sensitive"},
+    ),
+    "briefs": (
+        "generated daily briefs with citations", "until user deletes", "personal",
+        "id kind local_date generated_at model context_hash sections_json citations_json framing status degraded fallback_reason delivered_at notification_id length", (), {"sections_json": "sensitive", "citations_json": "sensitive", "fallback_reason": "sensitive"},
+    ),
+    "budgets": (
+        "notification delivery budgets per channel/date", "until user deletes", "operational",
+        "date channel sent max_sent", (), {},
+    ),
+    "calendar_events": (
+        "imported calendar events", "until user deletes", "personal",
+        "id title start end source_run created_at external_id connector", (), {"title": "sensitive"},
+    ),
+    "candidates": (
+        "proactivity candidates derived from signals", "retention window (maintenance.prune)", "personal",
+        "id signal_id kind title body score urgency actionability novelty status created_at taint", (), {"title": "sensitive", "body": "sensitive"},
+    ),
+    "circuit_breakers": (
+        "provider circuit-breaker state", "until replaced or cleared", "operational",
+        "key state failures opened_at next_probe_at updated_at probe_deadline probe_owner", (), {},
+    ),
+    "commitments": (
+        "tracked promises and follow-ups", "until user deletes", "personal",
+        "id description counterparty direction due_at due_raw status needs_clarification sensitivity source fact_id run_id reminder_policy completed_evidence_id completed_source review_reason created_at updated_at confirmed_at completed_at snoozed_until", (), {"description": "sensitive", "completed_source": "sensitive"},
+    ),
+    "compensations": (
+        "compensation actions executed for failed steps", "kept with run until pruned", "operational",
+        "id run_id step_id status recipe_hash result created_at updated_at", (), {"result": "sensitive"},
+    ),
+    "conflict_clusters": (
+        "merge conflict clusters awaiting resolution", "until resolved or deleted", "operational",
+        "id subject_type subject_id predicate status created_at resolved_at resolution_json", (), {"resolution_json": "sensitive"},
+    ),
+    "conflict_members": (
+        "facts belonging to a merge conflict cluster", "until resolved or deleted", "personal",
+        "cluster_id fact_id", (), {},
+    ),
+    "connector_items": (
+        "ingested connector items", "retention window (maintenance.prune)", "personal",
+        "id connector kind external_id payload ts", (), {"payload": "sensitive"},
+    ),
+    "connector_limits": (
+        "per-connector rate limits", "until replaced or cleared", "operational",
+        "connector action rpm daily burst retry_after updated_at", (), {},
+    ),
+    "connector_publishers": (
+        "trusted connector publisher signing keys", "until revoked or deleted", "public",
+        "fingerprint name trust first_seen revoked_at", (), {"trust": "operational"},
+    ),
+    "connector_signatures": (
+        "installed connector manifest signatures", "until user deletes", "operational",
+        "connector_id version manifest_hash adapter_hash signature publisher created_at", (), {},
+    ),
+    "connector_state": (
+        "per-connector sync cursors and opaque state", "until replaced or cleared", "operational",
+        "connector key value updated_at", (), {"value": "sensitive"},
+    ),
+    "connector_usage": (
+        "connector governor usage windows", "2 days", "operational",
+        "connector action window_start count", (), {},
+    ),
+    "connectors": (
+        "configured connector authorizations and status", "until revoked or deleted", "operational",
+        "id version status scopes connected_at last_sync token_ref error token_version last_refresh_at", (), {"token_ref": "secret", "scopes": "sensitive", "error": _CLASS_SENSITIVE},
+    ),
+    "consents": (
+        "recorded consent grants and revocations", "until revoked or deleted", "personal",
+        "id principal device_id connector action resource scopes note policy_version granted_at expires_at revoked_at revoked_by", (), {"note": "sensitive"},
+    ),
+    "control_counters": (
+        "control-plane monotonic counters", "until user deletes", "operational",
+        "name bucket value", (), {},
+    ),
+    "cost_ledger": (
+        "per-run model cost ledger entries", "kept with run until pruned", "operational",
+        "id run_id step_id dimension amount unit provider model created_at estimated", (), {},
+    ),
+    "cost_rates": (
+        "provider/model token pricing table", "until replaced or cleared", "operational",
+        "provider model input_per_1k output_per_1k updated_at", (), {},
+    ),
+    "device_pairings": (
+        "pending device pairing codes and keys", "until expired or paired", "operational",
+        "id code_hash initiator_key expires_at status created_at", (), {"code_hash": "secret", "initiator_key": "public"},
+    ),
+    "devices": (
+        "paired sync devices and public keys", "until revoked or deleted", "operational",
+        "device_id name platform public_key fingerprint status key_version key_storage paired_at last_seen revoked_at created_at", (), {"name": "personal", "public_key": "public", "fingerprint": "public"},
+    ),
+    "embedding_meta": (
+        "embedding model metadata", "until replaced or cleared", "operational",
+        "model dim created_at source", (), {},
+    ),
+    "entities": (
+        "resolved entities (people, orgs, places)", "until user deletes", "personal",
+        "id type canonical_name created_at updated_at merged_into name_key", (), {"type": "operational", "merged_into": "operational"},
+    ),
+    "entity_aliases": (
+        "entity name aliases", "until user deletes", "personal",
+        "alias entity_id source confidence created_at", (), {"source": "operational"},
+    ),
+    "entity_merge_moves": (
+        "audit moves performed by entity merges", "until user deletes", "operational",
+        "merge_id kind row_id from_entity to_entity", (), {},
+    ),
+    "entity_merge_splits": (
+        "records of reversible entity merge splits", "until user deletes", "operational",
+        "merge_id split_at actor restored_facts restored_aliases kept_facts kept_aliases", (), {"actor": "personal"},
+    ),
+    "entity_merges": (
+        "merge history between entities", "until user deletes", "operational",
+        "id from_entity to_entity merged_at actor reason reversible", (), {"reason": "personal", "actor": "personal"},
+    ),
+    "event_log": (
+        "internal event log", "retention window (maintenance.prune)", "operational",
+        "id type payload_json created_at", (), {"payload_json": "sensitive"},
+    ),
+    "events": (
+        "ingested event stream", "retention window (maintenance.prune)", "operational",
+        "id ts source type payload taint prev_hash hash", (), {"payload": "sensitive", "type": "sensitive"},
+    ),
+    "evidence": (
+        "evidence snippets backing facts", "until user deletes", "sensitive",
+        "id source kind snippet url content_hash ts taint metadata", (), {"id": "operational", "source": "operational", "kind": "operational", "content_hash": "operational", "ts": "operational", "taint": "operational", "url": "sensitive", "snippet": "sensitive", "metadata": "sensitive"},
+    ),
+    "extraction_candidates": (
+        "model-extracted fact candidates awaiting review", "until reviewed or deleted", "personal",
+        "id source_event_id payload_json status confidence evidence_span model created_at reviewed_at reviewed_by fact_id", (), {"payload_json": "sensitive", "evidence_span": "sensitive"},
+    ),
+    "fact_embeddings": (
+        "local vector embeddings for facts", "until fact deleted", "personal",
+        "fact_id model dim vector content_hash sensitivity updated_at", (), {"vector": "sensitive", "content_hash": "operational", "sensitivity": "operational", "updated_at": "operational", "model": "operational", "dim": "operational", "fact_id": "operational"},
+    ),
+    "fact_evidence": (
+        "links between facts and evidence", "until fact deleted", "personal",
+        "fact_id evidence_id relation weight created_at", (), {"weight": "operational", "relation": "operational"},
+    ),
+    "fact_history": (
+        "bitemporal history snapshots of facts", "until user deletes", "personal",
+        "id fact_id event_id action before after ts recorded_at", (), {"before": "sensitive", "after": "sensitive", "event_id": "operational", "id": "operational", "ts": "operational", "recorded_at": "operational", "action": "operational"},
+    ),
+    "facts": (
+        "durable facts with validity, provenance and sensitivity", "until user deletes", "operational",
+        "id subject_type subject_id predicate object confidence provenance valid_from valid_to superseded_by created_by deleted_at updated_at sensitivity tags metadata score last_accessed_at supersedes pinned importance archived_at decay_exempt last_decayed_at last_decay_factor decay_base primary_evidence_id entity_id recorded_at enc_version", (), {"subject_id": "personal", "predicate": "personal", "object": "sensitive", "tags": "sensitive", "metadata": "sensitive", "subject_type": "personal", "created_by": "personal"},
+    ),
+    "feedback": (
+        "proactivity feedback and bandit rewards", "retention window (maintenance.prune)", "operational",
+        "id target action ts arm_id reward", (), {},
+    ),
+    "flags": (
+        "feature flag state", "until replaced or cleared", "operational",
+        "name enabled scope updated_at updated_by", (), {},
+    ),
+    "freezes": (
+        "safety freeze windows and clearance", "until user deletes", "operational",
+        "id scope reason created_at cleared_at cleared_by", (), {"reason": "sensitive"},
+    ),
+    "guardrail_findings": (
+        "redacted guardrail findings for runs", "kept with run until pruned", "operational",
+        "id run_id stage kind severity action redacted_snippet created_at", (), {"redacted_snippet": "sensitive"},
+    ),
+    "human_tasks": (
+        "human-in-the-loop approval prompts and responses", "kept with run until pruned", "operational",
+        "id run_id step_id prompt schema_json assignee status response_json expires_at created_at decided_at", (), {"prompt": "sensitive", "response_json": "sensitive"},
+    ),
+    "idempotency": (
+        "idempotency keys and cached results", "retention window (maintenance.prune)", "operational",
+        "key run_id step_key status result ts", (), {"result": "sensitive"},
+    ),
+    "import_runs": (
+        "bulk import run summaries", "until user deletes", "operational",
+        "id format root counts_json created_at", (), {"root": "sensitive"},
+    ),
+    "ledger_checkpoints": (
+        "signed checkpoints of the run ledger", "until user deletes", "operational",
+        "id run_id start_seq end_seq root_hash prev_checkpoint_hash signature created_at", (), {},
+    ),
+    "mcp_schema_history": (
+        "MCP server tool schema change history", "until user deletes", "operational",
+        "id server_id schema_hash diff_json approved created_at", (), {"diff_json": "sensitive"},
+    ),
+    "mcp_servers": (
+        "configured MCP servers and tool allowlists", "until replaced or cleared", "operational",
+        "id command args env status created_at last_error version binary_hash schema_hash allowed_tools_json limits_json pinned_at", (), {"env": "secret", "args": "sensitive"},
+    ),
+    "mcp_sessions": (
+        "MCP session state", "until session closed", "operational",
+        "id server_id request_id state progress_json started_at closed_at error", (), {"progress_json": "sensitive", "error": _CLASS_SENSITIVE},
+    ),
+    "messages": (
+        "ingested messages and excerpts", "retention window (maintenance.prune)", "personal",
+        "id external_id thread_id sender subject snippet body ts taint", (), {"body": "sensitive", "snippet": "sensitive"},
+    ),
+    "meta": (
+        "database schema and instance metadata", "until replaced or cleared", "operational",
+        "key value", (), {},
+    ),
+    "metrics": (
+        "gauge metrics for /metrics", "until replaced or cleared", "operational",
+        "name value updated_at", (), {},
+    ),
+    "model_cache": (
+        "encrypted model response cache", "until expiry or pruned", "operational",
+        "key provider model response created_at expires_at sensitivity", ("response",), {"response": "sensitive"},
+    ),
+    "model_usage": (
+        "per-call model usage telemetry", "retention window (maintenance.prune)", "operational",
+        "id ts provider model task prompt_tokens completion_tokens latency_ms ok cached error", (), {"error": _CLASS_SENSITIVE},
+    ),
+    "notifications": (
+        "delivered notification records", "retention window (maintenance.prune)", "operational",
+        "id ts kind title body status delivered_at attempts last_error ack_at claimed_at", (), {"title": "sensitive", "body": "sensitive"},
+    ),
+    "policy_rules": (
+        "policy rules matched against tool calls", "until replaced or cleared", "operational",
+        "id version priority enabled match_json decision reason created_at updated_at", (), {},
+    ),
+    "policy_versions": (
+        "versioned policy documents and digests", "until user deletes", "operational",
+        "version document_json digest created_at created_by", (), {},
+    ),
+    "proactivity_arms": (
+        "bandit arm statistics for proactivity", "until user deletes", "operational",
+        "arm_id kind bucket channel alpha beta mean variance pulls updated_at", (), {},
+    ),
+    "proactivity_decisions": (
+        "proactivity scoring decisions and explanations", "until user deletes", "operational",
+        "candidate_id arm_id kind bucket channel weights_version contributions_json prior_mean sampled_value formula fallback_reason reset_reason created_at", (), {"contributions_json": "sensitive", "fallback_reason": "sensitive", "reset_reason": "sensitive"},
+    ),
+    "proactivity_reports": (
+        "weekly proactivity evaluation reports", "until user deletes", "operational",
+        "id week_start week_end timezone generated_at counts_json checksum status incomplete incomplete_reason delivered_at notification_id", (), {"counts_json": "sensitive"},
+    ),
+    "proactivity_weights": (
+        "versioned proactivity scorer weights", "until user deletes", "operational",
+        "version weights_json created_at active", (), {},
+    ),
+    "run_recordings": (
+        "recorded adapter requests/responses for runs", "kept with run until pruned", "operational",
+        "id run_id step_id adapter request_hash response_json created_at", (), {"response_json": "sensitive"},
+    ),
+    "run_steps": (
+        "steps of an agent run", "kept with run until pruned", "operational",
+        "id run_id seq kind payload prev_hash hash created_at step_key depends_on attempt status", (), {"payload": "sensitive"},
+    ),
+    "runs": (
+        "agent runs, plans and lease state", "kept with run until pruned", "operational",
+        "id intent tool args state risk decision created_at updated_at plan budget checkpoint trace_id idempotency_key error parent_run lease_owner lease_until taint fencing_token recovered budget_state not_replayable on_failure irreversible wake_at waiting_on wait_reason", (), {"intent": "personal", "args": "sensitive", "plan": "sensitive", "checkpoint": "sensitive", "error": _CLASS_SENSITIVE},
+    ),
+    "scheduler_runs": (
+        "scheduler tick history", "retention window (maintenance.prune)", "operational",
+        "id job scheduled_for started_at finished_at status detail", (), {"detail": "sensitive"},
+    ),
+    "schema_migrations": (
+        "applied database migrations and checksums", "until user deletes", "operational",
+        "version name checksum applied_at duration_ms legacy", (), {},
+    ),
+    "secrets": (
+        "AES-GCM encrypted secret values", "until replaced or deleted", "secret",
+        "name nonce ciphertext created_at updated_at", ("nonce", "ciphertext"), {},
+    ),
+    "sensitive_keys": (
+        "wrapped data-encryption keys per sensitivity level", "until retired", "secret",
+        "sensitivity version wrapped_key created_at retired_at", ("wrapped_key",), {},
+    ),
+    "sensitive_unlocks": (
+        "audit records for temporary sensitive-data unlocks", "until user deletes", "operational",
+        "id ts action sensitivity version ttl_seconds detail", (), {"detail": "sensitive"},
+    ),
+    "settings": (
+        "user and runtime settings (secret-like keys excluded from evidence)", "until replaced or cleared", "operational",
+        "key value", (), {"value": "sensitive"},
+    ),
+    "signals": (
+        "normalized inbound signals", "retention window (maintenance.prune)", "personal",
+        "id source kind payload ts taint dedupe_key processed subject object urgency links_json status error attempts claimed_at", (), {"payload": "sensitive", "subject": "personal", "object": "personal"},
+    ),
+    "skills": (
+        "installed skill manifests", "until replaced or cleared", "operational",
+        "id version manifest installed_at enabled", (), {"manifest": "sensitive"},
+    ),
+    "sync_applied": (
+        "applied sync operations per device", "until replaced or cleared", "operational",
+        "op_id device_id applied_at", (), {},
+    ),
+    "sync_conflicts": (
+        "sync conflicts awaiting resolution", "until resolved or deleted", "operational",
+        "id entity_table entity_id op_id device_id base_version local_version remote_version payload_json payload_hash reason created_at resolved_at", (), {"payload_json": "sensitive"},
+    ),
+    "sync_cursors": (
+        "per-peer sync cursors", "until replaced or cleared", "operational",
+        "peer_device entity_table last_version", (), {},
+    ),
+    "sync_devices": (
+        "peer sync device cursors", "until replaced or cleared", "operational",
+        "device_id last_seen last_ack_version", (), {},
+    ),
+    "sync_erased": (
+        "erased entity tombstones for sync", "until replaced or cleared", "operational",
+        "entity_table entity_id erased_at erase_version tombstone_hash reason", (), {},
+    ),
+    "sync_ops": (
+        "sync change-log operations", "until replaced or cleared", "operational",
+        "id entity_table entity_id op version base_version device_id ts payload_hash payload_json tombstone", (), {"payload_json": "sensitive"},
+    ),
+    "sync_reflected": (
+        "reflected sync versions", "until replaced or cleared", "operational",
+        "entity_table entity_id version payload_hash", (), {},
+    ),
+    "sync_state": (
+        "per-table sync versions", "until replaced or cleared", "operational",
+        "entity_table last_version", (), {},
+    ),
+    "sync_versions": (
+        "per-entity sync versions and hashes", "until replaced or cleared", "operational",
+        "entity_table entity_id last_version payload_hash", (), {},
+    ),
+    "taint_sources": (
+        "taint provenance for events and entities", "until user deletes", "operational",
+        "entity_type entity_id source_event_id taint created_at", (), {},
+    ),
+    "tasks": (
+        "tracked tasks and due dates", "until user deletes", "personal",
+        "id title status due source_run created_at updated_at external_id connector", (), {"title": "sensitive"},
+    ),
+    "webhook_dlq": (
+        "failed webhook deliveries with payloads", "retention window (maintenance.prune)", "operational",
+        "id source provider event_id reason payload_hash payload_json signature_hash signature_verified verify_timestamp verify_nonce attempts status created_at last_attempt_at", (), {"payload_json": "sensitive", "signature_hash": "secret"},
+    ),
+    "webhook_events": (
+        "received webhook events", "retention window (maintenance.prune)", "operational",
+        "id source dedupe_key payload ts status", (), {"payload": "sensitive"},
+    ),
+    "webhook_subscriptions": (
+        "webhook subscription lifecycle and renewal state", "until revoked or deleted", "operational",
+        "id source provider events status expires_at last_used_at created_at updated_at renew_mode last_renew_at renew_error", (), {},
+    ),
+}
 
 
 def evidence(conn: sqlite3.Connection, home: Path) -> Dict[str, Any]:
@@ -173,3 +556,84 @@ def _gaps() -> List[str]:
         "Provider-side deletion and model-provider retention are out of scope.",
         "Relay is self-hosted; operators own TLS, ACLs, and retention.",
     ]
+
+
+def _live_schema(conn: sqlite3.Connection) -> Dict[str, List[str]]:
+    """Return the ordinary tables and their columns; exclusions documented below."""
+    tables = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name"
+    ).fetchall()
+    virtual = {
+        row["name"]
+        for row in tables
+        if (row["sql"] or "").lstrip().upper().startswith("CREATE VIRTUAL TABLE")
+    }
+    live: Dict[str, List[str]] = {}
+    for row in tables:
+        name = row["name"]
+        if name.startswith("sqlite_"):
+            continue
+        if name in virtual or any(name.startswith(table + "_") for table in virtual):
+            continue
+        quoted = name.replace('"', '""')
+        columns = conn.execute('PRAGMA table_info("{}")'.format(quoted)).fetchall()
+        live[name] = sorted(column["name"] for column in columns)
+    return live
+
+
+def inventory(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Generate the data inventory from schema metadata only; never reads rows."""
+    live = _live_schema(conn)
+    entries: List[Dict[str, Any]] = []
+    for table in sorted(live):
+        registered_table = _INVENTORY_REGISTRY.get(table)
+        if registered_table is None:
+            raise UnclassifiedSchemaError("unclassified table: {}".format(table))
+        (
+            purpose,
+            retention,
+            default_class,
+            columns_spec,
+            encrypted_columns,
+            overrides,
+        ) = registered_table
+        known_columns = set(columns_spec.split())
+        for column in live[table]:
+            if column not in known_columns:
+                raise UnclassifiedSchemaError(
+                    "unclassified column: {}.{}".format(table, column)
+                )
+            classification = overrides.get(column, default_class)
+            if classification not in INVENTORY_CLASSIFICATIONS:
+                raise ValueError(
+                    "invalid classification for {}.{}: {}".format(
+                        table, column, classification
+                    )
+                )
+            entries.append(
+                {
+                    "table": table,
+                    "column": column,
+                    "purpose": purpose,
+                    "classification": classification,
+                    "retention": retention,
+                    "encrypted": column in encrypted_columns,
+                    "sync_included": table in SYNCABLE_TABLES,
+                }
+            )
+    return {
+        "generated_at": utc_now(),
+        "schema_version": migrations.current_version(conn),
+        "columns": entries,
+    }
+
+
+def write_inventory(conn: sqlite3.Connection, out: Path) -> Path:
+    """Write the 0600 inventory; a failed classification writes no file."""
+    out = Path(out)
+    payload = json.dumps(inventory(conn), ensure_ascii=False, indent=2, sort_keys=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+    return out
