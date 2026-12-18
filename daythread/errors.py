@@ -52,6 +52,9 @@ _TAXONOMY = {
     "recording_error": (500, "internal", False, "Inspect the run step named in the detail; the response could not be redacted or stored, so replay reports a missing recording instead of using it.", "Recording failed"),
     "token_permission": (500, "internal", False, "Fix the token file mode or path named in the detail, then restart the API.", "Token permission"),
     "crypto_unavailable": (501, "usage", False, "Install the optional dependency: pip install 'daythread[crypto]'.", "Encryption unavailable"),
+    "key_unavailable": (503, "internal", True, "Unlock the OS keychain or fix the keychain helper named in the detail, then retry.", "Root key unavailable"),
+    "keychain_error": (500, "internal", False, "Inspect the OS keychain helper named in the detail; no key bytes were read or written.", "Keychain failed"),
+    "root_key_mismatch": (409, "conflict", False, "The OS keychain entry and `master.key` hold different root keys; reconcile them before any encryption or decryption.", "Root key mismatch"),
     "breaker_open": (503, "network", True, "Wait for the probe window or `dt breaker reset <key>` after the upstream recovers.", "Circuit breaker open"),
     # boundary-only codes (HTTP payloads and connector paths)
     "unauthorized": (401, "auth", False, "Send the bearer token printed by `dt serve` and retry.", "Unauthorized"),
@@ -499,6 +502,24 @@ class RecordingError(DaythreadError):
     """An external response could not be redacted, bounded, or stored."""
 
     code = "recording_error"
+
+
+class KeyUnavailable(DaythreadError):
+    """The root key cannot be resolved from the configured storage."""
+
+    code = "key_unavailable"
+
+
+class KeychainError(DaythreadError):
+    """An OS keychain helper failed or returned malformed root-key material."""
+
+    code = "keychain_error"
+
+
+class RootKeyMismatch(DaythreadError):
+    """The OS keychain entry and ``master.key`` hold different root keys."""
+
+    code = "root_key_mismatch"
 
 
 class EgressDenied(DaythreadError):

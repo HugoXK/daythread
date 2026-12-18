@@ -570,6 +570,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
 
+    keys_p = sub.add_parser(
+        "keys", help="inspect root-key storage and per-sensitivity key versions"
+    )
+    keys_sub = keys_p.add_subparsers(dest="keys_cmd", required=True)
+    keys_status = keys_sub.add_parser(
+        "status", help="show root-key storage and per-sensitivity key versions"
+    )
+    _json_option(keys_status)
+
     entity_p = sub.add_parser(
         "entity", help="inspect, merge, and split the entity graph"
     )
@@ -2117,6 +2126,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _fact(args, conn)
     elif cmd == "memory":
         _memory(args, conn, home)
+    elif cmd == "keys":
+        _keys(args, conn, home)
     elif cmd == "entity":
         _entity(args, conn)
     elif cmd == "task":
@@ -2579,6 +2590,35 @@ def _entity(args: argparse.Namespace, conn) -> None:
                 _print_json({"alias": normalized, "removed": True})
             else:
                 print("removed alias {!r}".format(normalized))
+
+
+def _keys(args: argparse.Namespace, conn, home) -> None:
+    if args.keys_cmd != "status":  # pragma: no cover - the parser pins it
+        raise ValidationError("unknown keys command: {}".format(args.keys_cmd))
+    versions = {}
+    for item in sensitivity.SENSITIVITIES:
+        rows = conn.execute(
+            "SELECT version, created_at, retired_at FROM sensitive_keys "
+            "WHERE sensitivity = ? ORDER BY version",
+            (item,),
+        ).fetchall()
+        entries = [
+            {"version": int(r["version"]), "created_at": r["created_at"],
+             "retired_at": r["retired_at"], "active": r["retired_at"] is None}
+            for r in rows
+        ]
+        active = next((e["version"] for e in reversed(entries) if e["active"]), None)
+        versions[item] = {"active_version": active, "versions": entries}
+    payload = {"root_key": crypto.inspect_root_key(home), "versions": versions}
+    if args.as_json:
+        _print_json(payload)
+        return
+    root = payload["root_key"]
+    print("root key:    {} ({})".format(root["storage"], root["mechanism"]))
+    print("home key id: {}  fallback file: {}".format(
+        root["home_key_id"], "yes" if root["fallback_file_present"] else "no"))
+    for item, data in versions.items():
+        print("{}: active v{} ({} version(s))".format(item, data["active_version"], len(data["versions"])))
 
 
 def _memory_key(args: argparse.Namespace, conn, home) -> None:

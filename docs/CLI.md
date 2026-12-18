@@ -538,6 +538,7 @@ does not enforce the findings on the runtime path.
 | `dt memory reindex [--model --batch --limit --restart]` | rebuild the local embedding index; resumable at the last committed batch, idempotent, zero network |
 | `dt memory key status [--json]` | list per-sensitivity key versions and state (never key material) |
 | `dt memory key rotate --sensitivity <health\|secret> [--json]` | create the next key version and retire the old one; retired versions stay readable for rollback |
+| `dt keys status [--json]` | report root-key storage/mechanism/home id and per-sensitivity key versions (never key material) |
 
 `dt fact list --json` and `dt fact search "<query>" --json` emit the machine
 forms; `--explain --json` on `dt fact search` returns the ranking payload.
@@ -624,6 +625,46 @@ lock, expiry and process exit, and records `memory.unlocked`, `memory.locked`
 and `memory.rotated` audit events plus `memory.unlock_events` and
 `sensitive_locked` metrics. `dt memory unlock` and field encryption of fact
 rows follow in later #75 slices.
+
+### Root-key storage (`dt keys`)
+
+The home root key is 32 random bytes. One fixed OS mechanism is used per
+platform; no setting or environment variable names a command or binary.
+`<home-hash>` is the first 16 lowercase hex of
+`sha256(str(resolved_home).encode())`, so homes never collide; the stored
+value is base64 of the 32-byte key.
+
+- **macOS**: `/usr/bin/security` generic password, service `daythread`,
+  account `master:<home-hash>` (`add-generic-password -U ... -w <base64>`,
+  `find-generic-password ... -w`, `delete-generic-password ...`). `security`
+  has no stdin password form; the transient `-w` argv exposure is the only
+  accepted argv exposure.
+- **Linux**: `secret-tool` (libsecret), attributes
+  `service=daythread account=master:<home-hash>`; `store` reads base64 from
+  stdin, `lookup` returns it, `clear` deletes it.
+- **Windows**: stdlib `ctypes` Credential Manager (`CredReadW`/`CredWriteW`/
+  `CredDeleteW`), generic credential target `Daythread:master:<home-hash>`.
+
+`key.storage` accepts `auto` (default), `keychain` and `fallback`; any other
+value raises `ValidationError`. `auto` uses a keychain entry when present;
+with no entry it uses an existing `0600` `master.key` as explicit fallback, or
+creates the key in the keychain when available, or creates `master.key` when
+no mechanism is available. `keychain` uses only the OS keychain: an unavailable
+or locked mechanism or a missing entry raises `KeyUnavailable`
+(`key_unavailable`, HTTP 503), reads/creates no `master.key`, and leaves the
+loader and `SecretVault` failing closed. `fallback` uses only `master.key`. If
+both sources exist with different bytes, every load refuses with
+`RootKeyMismatch` (`root_key_mismatch`, HTTP 409). Existing homes keep working
+because the bytes are unchanged, so wrapped DEKs in `secrets` and
+`sensitive_keys` stay valid without a migration.
+
+`dt keys status [--json]` is read-only. JSON fields: `root_key` with `storage`
+(`keychain|fallback|missing|conflict`), `mechanism`
+(`macos-security|linux-secret-tool|windows-credential-manager|file|none`),
+`home_key_id` and `fallback_file_present`; plus `versions` for `health` and
+`secret` (same data as `dt memory key status --json`). Exit code is 0,
+including `missing`. Key bytes never appear in stdout/stderr, settings,
+database rows or exception text. `dt doctor` keeps its `keychain` field.
 
 ### Connector bundle signatures (slice 1)
 
