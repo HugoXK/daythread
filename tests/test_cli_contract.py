@@ -82,6 +82,7 @@ DOCUMENTED_JSON_ARGV = [
     ["guardrail", "status"],
     ["memory", "key", "status"],
     ["memory", "key", "rotate", "--sensitivity", "health"],
+    ["keys", "status"],
     ["flags", "reset", "flag"],
     ["flags", "set", "flag", "on"],
     ["model", "local", "list"],
