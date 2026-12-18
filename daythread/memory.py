@@ -15,7 +15,9 @@ from uuid import uuid4
 
 from . import entities, obs, syncops
 from . import evidence as evidence_graph
+from . import sensitivity as sensitive_fields
 from .db import canonical, get_setting, json_load, row_to_dict, transaction, utc_now
+from .errors import DaythreadError, KeyUnavailable
 from .ledger import append_event, event_append_lock
 
 SUBJECT_TYPES = ("self", "person", "project", "org", "routine", "goal")
@@ -75,8 +77,127 @@ PROVENANCE_QUALITY = {
 CONFLICT_MODES = ("keep", "merge", "time_range")
 
 
-def _row_to_fact(row: sqlite3.Row) -> Dict[str, Any]:
+def _decrypt_fact_columns(
+    conn: sqlite3.Connection,
+    fact_id: str,
+    sensitivity: str,
+    enc_version: int,
+    object_text: Any,
+    metadata_text: Any,
+) -> Tuple[Any, Any]:
+    """Decrypt encrypted object/metadata; legacy enc_version=0 stays plaintext."""
+    prefix = sensitive_fields.ENVELOPE_PREFIX
+    if enc_version <= 0:
+        for column, raw in (("object", object_text), ("metadata", metadata_text)):
+            if isinstance(raw, str) and raw.startswith(prefix):
+                raise sensitive_fields.DecryptionError(
+                    "cannot decrypt {} for row {}".format(column, fact_id)
+                )
+        return object_text, metadata_text
+    try:
+        ring = sensitive_fields.keyring_for_connection(conn)
+        key = ring.cached_key(sensitivity, enc_version)
+        decrypted = []
+        for column, raw in (("object", object_text), ("metadata", metadata_text)):
+            if not isinstance(raw, str) or not raw.startswith(prefix):
+                raise sensitive_fields.DecryptionError(
+                    "cannot decrypt {} for row {}".format(column, fact_id)
+                )
+            decrypted.append(
+                sensitive_fields.decrypt_field(
+                    key,
+                    raw,
+                    table="facts",
+                    column=column,
+                    row_id=fact_id,
+                    sensitivity=sensitivity,
+                    version=enc_version,
+                )
+            )
+        return decrypted[0], decrypted[1]
+    except sensitive_fields.DecryptionError:
+        raise
+    except Exception:  # noqa: BLE001 - crypto/key failures fail closed
+        raise sensitive_fields.DecryptionError(
+            "cannot decrypt object for row {}".format(fact_id)
+        ) from None
+
+
+def _encrypt_fact_columns(
+    conn: sqlite3.Connection,
+    fact_id: str,
+    sensitivity: str,
+    object_text: str,
+    metadata_text: str,
+    *,
+    commit: bool = True,
+) -> Tuple[int, str, str]:
+    """Encrypt facts.object and facts.metadata at the active partition version."""
+    try:
+        ring = sensitive_fields.keyring_for_connection(conn)
+        version = ring.ensure_key(sensitivity, commit=commit)
+        key = ring.cached_key(sensitivity, version)
+        return (
+            version,
+            sensitive_fields.encrypt_field(
+                key,
+                object_text,
+                table="facts",
+                column="object",
+                row_id=fact_id,
+                sensitivity=sensitivity,
+                version=version,
+            ),
+            sensitive_fields.encrypt_field(
+                key,
+                metadata_text,
+                table="facts",
+                column="metadata",
+                row_id=fact_id,
+                sensitivity=sensitivity,
+                version=version,
+            ),
+        )
+    except DaythreadError:
+        raise
+    except Exception:  # noqa: BLE001 - key failures never fall back to plaintext
+        raise KeyUnavailable(
+            "sensitive key unavailable for row {}".format(fact_id)
+        ) from None
+
+
+def decrypt_fact_columns(
+    conn: sqlite3.Connection, record: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Decrypt raw stored object/metadata fields in a fact row dict (export)."""
+    enc_version = int(record.get("enc_version") or 0)
+    prefix = sensitive_fields.ENVELOPE_PREFIX
+    if enc_version <= 0 and not any(
+        isinstance(record.get(column), str)
+        and record.get(column, "").startswith(prefix)
+        for column in ("object", "metadata")
+    ):
+        return record
+    record["object"], record["metadata"] = _decrypt_fact_columns(
+        conn, str(record.get("id")), record.get("sensitivity") or "normal",
+        enc_version, record.get("object"), record.get("metadata"),
+    )
+    return record
+
+
+def _row_to_fact(
+    row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None
+) -> Dict[str, Any]:
     fact = row_to_dict(row)
+    if conn is not None:
+        fact["object"], fact["metadata"] = _decrypt_fact_columns(
+            conn,
+            str(fact.get("id")),
+            fact.get("sensitivity") or "normal",
+            int(fact.get("enc_version") or 0),
+            fact.get("object"),
+            fact.get("metadata"),
+        )
     fact["object"] = json_load(fact["object"])
     fact["provenance"] = json_load(fact["provenance"])
     fact["confidence"] = float(fact["confidence"])
@@ -278,6 +399,16 @@ def add_fact(
         if old["deleted_at"] or old["superseded_by"]:
             raise ValueError("cannot supersede an inactive fact: {}".format(supersedes))
 
+    fact_id = uuid4().hex
+    stored_object = canonical(value)
+    stored_metadata = canonical(dict(metadata or {}))
+    enc_version = 0
+    if sensitivity in sensitive_fields.SENSITIVITIES:
+        enc_version, stored_object, stored_metadata = _encrypt_fact_columns(
+            conn, fact_id, sensitivity, stored_object, stored_metadata,
+            commit=commit,
+        )
+
     with event_append_lock():
         event = append_event(
             conn,
@@ -294,7 +425,6 @@ def add_fact(
             taint=taint,
             commit=commit,
         )
-        fact_id = uuid4().hex
         now = utc_now()
         # Resolve the subject to its entity in the same transaction as the fact
         # (#69 slice B). Exact normalized match only: a new spelling creates a new
@@ -308,10 +438,10 @@ def add_fact(
             INSERT INTO facts(
                 id, subject_type, subject_id, entity_id, predicate, object, confidence,
                 provenance, valid_from, valid_to, superseded_by, created_by,
-                deleted_at, updated_at, recorded_at, sensitivity, tags, metadata, score,
-                last_accessed_at, supersedes, pinned, importance, archived_at,
-                decay_exempt, last_decayed_at, last_decay_factor, decay_base
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
+                deleted_at, updated_at, recorded_at, sensitivity, tags, metadata,
+                enc_version, score, last_accessed_at, supersedes, pinned, importance,
+                archived_at, decay_exempt, last_decayed_at, last_decay_factor, decay_base
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?)
             """,
             (
                 fact_id,
@@ -319,7 +449,7 @@ def add_fact(
                 subject_id,
                 entity["id"],
                 predicate,
-                canonical(value),
+                stored_object,
                 float(confidence),
                 canonical([event["id"]]),
                 valid_from or now,
@@ -328,7 +458,8 @@ def add_fact(
                 now,
                 sensitivity,
                 canonical(list(tags or [])),
-                canonical(dict(metadata or {})),
+                stored_metadata,
+                enc_version,
                 _score_for(1.0, None, 1.0, importance),
                 None,
                 supersedes,
@@ -370,7 +501,11 @@ def add_fact(
         syncops.record_row(conn, "facts", fact_id, "add", base_version=0)
         if commit:
             conn.commit()
-        fact = get_fact(conn, fact_id)
+        row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+        fact = _row_to_fact(row)
+        if sensitivity in sensitive_fields.SENSITIVITIES:
+            fact["object"] = value
+            fact["metadata"] = dict(metadata or {})
 
         if old is not None:
             assert supersedes is not None
@@ -394,14 +529,14 @@ def add_fact(
         # After a merge (#306) that is the difference between landing on the
         # joined entity and silently creating a second one for the old spelling,
         # so the caller gets it without a second query.
-        return dict(get_fact(conn, fact_id), resolved_by=entity["resolved_by"])
+        return dict(fact, resolved_by=entity["resolved_by"])
 
 
 def get_fact(conn: sqlite3.Connection, fact_id: str) -> Dict[str, Any]:
     row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
     if row is None:
         raise KeyError("fact not found: {}".format(fact_id))
-    return _row_to_fact(row)
+    return _row_to_fact(row, conn)
 
 
 def list_facts(
@@ -443,7 +578,7 @@ def list_facts(
         sql += " LIMIT ? OFFSET ?"
         params = list(params) + [max(int(limit), 0), max(int(offset), 0)]
     rows = conn.execute(sql, params).fetchall()
-    return [_row_to_fact(row) for row in rows]
+    return [_row_to_fact(row, conn) for row in rows]
 
 
 def edit_fact(
@@ -486,14 +621,11 @@ def edit_fact(
         metadata = dict(metadata) if metadata is not None else dict(before.get("metadata") or {})
         metadata["taint"] = taint
 
-    updates = []
-    params: List[Any] = []
+    explicit: List[Tuple[str, Any]] = []
     if value is not None:
-        updates.append("object = ?")
-        params.append(canonical(value))
+        explicit.append(("object", canonical(value)))
     if predicate is not None:
-        updates.append("predicate = ?")
-        params.append(predicate.strip())
+        explicit.append(("predicate", predicate.strip()))
     if confidence is not None:
         if isinstance(confidence, bool):
             raise ValueError("confidence must be between 0 and 1")
@@ -503,31 +635,56 @@ def edit_fact(
             raise ValueError("confidence must be between 0 and 1")
         if not math.isfinite(new_confidence) or not (0.0 <= new_confidence <= 1.0):
             raise ValueError("confidence must be between 0 and 1")
-        updates.append("confidence = ?")
-        params.append(new_confidence)
+        explicit.append(("confidence", new_confidence))
     if tags is not None:
         if not isinstance(tags, list) or not all(
             isinstance(tag, str) for tag in tags
         ):
             raise ValueError("tags must be a list of strings")
-        updates.append("tags = ?")
-        params.append(canonical(tags))
+        explicit.append(("tags", canonical(tags)))
     if sensitivity is not None:
-        updates.append("sensitivity = ?")
-        params.append(sensitivity)
+        explicit.append(("sensitivity", sensitivity))
     if metadata is not None:
         if not isinstance(metadata, dict):
             raise ValueError("metadata must be an object")
-        updates.append("metadata = ?")
-        params.append(canonical(metadata))
+        explicit.append(("metadata", canonical(metadata)))
+
+    final_sensitivity = sensitivity if sensitivity is not None else before["sensitivity"]
+    stored: Dict[str, Any] = {}
+    if final_sensitivity in sensitive_fields.SENSITIVITIES:
+        final_metadata = metadata if metadata is not None else dict(before.get("metadata") or {})
+        version, enc_obj, enc_meta = _encrypt_fact_columns(
+            conn, fact_id, final_sensitivity,
+            canonical(value if value is not None else before["object"]),
+            canonical(dict(final_metadata)),
+        )
+        stored = {"object": enc_obj, "metadata": enc_meta, "enc_version": version}
+    elif before["sensitivity"] in sensitive_fields.SENSITIVITIES:
+        plain_obj = canonical(value) if value is not None else canonical(before["object"])
+        plain_meta = (
+            canonical(metadata) if metadata is not None
+            else canonical(dict(before.get("metadata") or {}))
+        )
+        stored = {"object": plain_obj, "metadata": plain_meta, "enc_version": 0}
 
     event = append_event(
         conn,
         source="user",
         kind="fact.updated",
-        payload={"fact_id": fact_id, "fields": [item.split(" = ")[0] for item in updates]},
+        payload={"fact_id": fact_id, "fields": [column for column, _ in explicit]},
         taint=taint or (metadata or before.get("metadata") or {}).get("taint", "trusted"),
     )
+    updates: List[str] = []
+    params: List[Any] = []
+    order = [column for column, _ in explicit]
+    values = {column: item for column, item in explicit}
+    for column, item in stored.items():
+        values[column] = item
+        if column not in order:
+            order.append(column)
+    for column in order:
+        updates.append("{} = ?".format(column))
+        params.append(values[column])
     now = utc_now()
     updates.append("updated_at = ?")
     params.append(now)
@@ -538,6 +695,16 @@ def edit_fact(
     conn.execute(
         "UPDATE facts SET {} WHERE id = ?".format(", ".join(updates)), params
     )
+    if (
+        final_sensitivity in sensitive_fields.SENSITIVITIES
+        and before["sensitivity"] != final_sensitivity
+    ):
+        placeholder = "[redacted: sensitivity={}]".format(final_sensitivity)
+        conn.execute(
+            "UPDATE evidence SET snippet = ? WHERE id IN "
+            "(SELECT evidence_id FROM fact_evidence WHERE fact_id = ?) AND snippet != ?",
+            (placeholder, fact_id, placeholder),
+        )
     syncops.record_row(conn, "facts", fact_id, "update", previous=before)
     conn.commit()
     after = get_fact(conn, fact_id)
@@ -790,7 +957,7 @@ def decay(
     for row in conn.execute(
         "SELECT * FROM facts WHERE deleted_at IS NULL"
     ).fetchall():
-        fact = _row_to_fact(row)
+        fact = _row_to_fact(row, conn)
         if fact["archived_at"]:
             # The archive tier is a stable snapshot; restoring resets its clock.
             continue
@@ -884,7 +1051,7 @@ def archive_stale(
     held = 0
     stamp = moment.replace(microsecond=0).isoformat()
     for row in candidates:
-        fact = _row_to_fact(row)
+        fact = _row_to_fact(row, conn)
         age = _age_days(_decay_anchor(fact), moment)
         if age is None or age < min_age:
             continue
@@ -1356,7 +1523,7 @@ def list_conflict_clusters(
     ).fetchall()
     groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
     for row in rows:
-        fact = _row_to_fact(row)
+        fact = _row_to_fact(row, conn)
         key = (fact["subject_type"], fact["subject_id"], fact["predicate"])
         groups.setdefault(key, []).append(fact)
 
@@ -1402,7 +1569,7 @@ def list_conflict_clusters(
                 "SELECT * FROM facts WHERE id = ?", (member_id,)
             ).fetchone()
             if member_row is not None:
-                members.append(_row_to_fact(member_row))
+                members.append(_row_to_fact(member_row, conn))
         resolution = json_load(stored["resolution_json"])
         if (
             not include_sensitive
@@ -1823,7 +1990,7 @@ def _as_of_valid(
         ),
         params,
     ).fetchall()
-    return [_row_to_fact(row) for row in rows]
+    return [_row_to_fact(row, conn) for row in rows]
 
 
 def _as_of_recorded(
@@ -1886,7 +2053,7 @@ def _as_of_recorded(
         incomplete = False
         state: Optional[Dict[str, Any]] = None
         if fast_current and fact_id in known:
-            state = _row_to_fact(row)
+            state = _row_to_fact(row, conn)
         elif not fast_current and fact_id in snapshots:
             state = _row_to_fact(cast(Any, snapshots[fact_id]))
             state["id"] = fact_id
@@ -1901,7 +2068,7 @@ def _as_of_recorded(
                 continue
             incomplete = True
         if state is None:
-            state = _row_to_fact(row)
+            state = _row_to_fact(row, conn)
             incomplete = True
         if incomplete:
             state["history_incomplete"] = True
@@ -2253,7 +2420,7 @@ def _fetch_fact_rows(
     ids: List[str] = []
     for row in conn.execute(sql, list(params)).fetchall():
         try:
-            fact = _row_to_fact(row)
+            fact = _row_to_fact(row, conn)
         except (TypeError, ValueError, KeyError):
             row_id = row["id"] if "id" in row.keys() else None
             if row_id is not None:
@@ -2712,7 +2879,7 @@ def recent_facts(
         ),
         (limit,),
     ).fetchall()
-    return [_row_to_fact(row) for row in rows]
+    return [_row_to_fact(row, conn) for row in rows]
 
 
 def touch(conn: sqlite3.Connection, fact_id: str) -> None:

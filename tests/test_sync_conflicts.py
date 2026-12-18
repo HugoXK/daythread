@@ -18,7 +18,7 @@ import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from daythread import crypto, identity, memory, privacy, relay, sync, syncops
+from daythread import crypto, identity, memory, privacy, relay, sensitivity, sync, syncops
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import SyncConflictTombstoned
@@ -44,6 +44,22 @@ def stored_row(conn, table, entity_id):
         "SELECT * FROM {} WHERE id = ?".format(table), (entity_id,)
     ).fetchone()
     return {key: row[key] for key in row.keys()} if row is not None else None
+
+
+def seed_sensitive_conflict(conn, fact_id, payload):
+    """Record a gated facts conflict; peers without the root key (#79) fail closed."""
+    cid = "conflict-" + fact_id[:12]
+    local_version = syncops.latest_version(conn, "facts", fact_id)
+    conn.execute(
+        "INSERT INTO sync_conflicts(id, entity_table, entity_id, op_id, device_id, "
+        "base_version, local_version, remote_version, payload_json, payload_hash, "
+        "reason, created_at) VALUES(?, 'facts', ?, ?, 'device-b', 0, ?, ?, ?, ?, "
+        "'rival_live', ?)",
+        (cid, fact_id, "op-" + cid, local_version, local_version + 1,
+         json.dumps(payload), "hash-" + cid, syncops.utc_now()),
+    )
+    conn.commit()
+    return cid
 
 
 # facts keeps these columns as JSON text, and a conflict row reports the stored
@@ -370,9 +386,27 @@ class SyncConflictResolveTest(unittest.TestCase):
     def test_secret_payload_locked_until_unlock(self):
         secret_a = "sk-live-aaaaaaaaaaaaaaaa"
         secret_b = "sk-live-bbbbbbbbbbbbbbbb"
-        fact_id = self.rival_fact(
-            sensitivity="secret", value_a=secret_a, value_b=secret_b
+        fact = memory.add_fact(
+            self.conn_a, "self", "self", "token", secret_a, sensitivity="secret"
         )
+        fact_id = fact["id"]
+        self.push(self.conn_a, self.home_a)
+        self.pull(self.conn_b, self.home_b)
+        row_a = stored_row(self.conn_a, "facts", fact_id)
+        row_b = stored_row(self.conn_b, "facts", fact_id)
+        self.assertTrue(row_b["object"].startswith("dt.enc.v1:"))
+        self.assertEqual(row_b["object"], row_a["object"])
+        self.assertEqual(row_b["enc_version"], row_a["enc_version"])
+        with self.assertRaises(sensitivity.DecryptionError):
+            memory.get_fact(self.conn_b, fact_id)
+        with self.assertRaises(sensitivity.DecryptionError):
+            memory.edit_fact(self.conn_b, fact_id, value=secret_b)
+        self.assertNotIn(secret_a, json.dumps(row_b))
+        self.assertNotIn(secret_b, json.dumps(row_b))
+        self.assertEqual(syncops.status(self.conn_b)["conflicts"], 0)
+        seed_sensitive_conflict(self.conn_a, fact_id, {
+            "id": fact_id, "sensitivity": "secret",
+        })
         conflict = self.open_conflict(self.conn_a)
         code, out, err = run_cli(
             self.base_argv(self.home_a) + ["sync", "conflicts", "--json"]
@@ -574,7 +608,16 @@ class SyncConflictResolveTest(unittest.TestCase):
         self.assertIn("sync conflicts resolve", docs)
 
     def test_list_route_reports_locked_sensitive_rows(self):
-        self.rival_fact(sensitivity="secret", value_a="sk-a-1111", value_b="sk-b-2222")
+        fact = memory.add_fact(
+            self.conn_a, "person", "maya3", "token", "sk-a-1111", sensitivity="secret"
+        )
+        self.push(self.conn_a, self.home_a)
+        self.pull(self.conn_b, self.home_b)
+        with self.assertRaises(sensitivity.DecryptionError):
+            memory.edit_fact(self.conn_b, fact["id"], value="sk-b-2222")
+        seed_sensitive_conflict(self.conn_a, fact["id"], {
+            "id": fact["id"], "sensitivity": "secret",
+        })
         status, body = self.api_request("GET", "/v1/sync/conflicts")
         self.assertEqual(status, 200, body)
         self.assertEqual(len(body), 1)
