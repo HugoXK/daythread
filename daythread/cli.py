@@ -73,6 +73,7 @@ from . import (
     scheduler,
     sensitivity,
     skills,
+    sqlcipher,
     sync,
     syncops,
     timers,
@@ -198,7 +199,11 @@ def build_parser() -> argparse.ArgumentParser:
     db_verify = db_sub.add_parser(
         "verify", help="verify migration checksums and database integrity"
     )
-    for db_command in (db_migrate, db_status, db_verify):
+    db_encrypt = db_sub.add_parser(
+        "encrypt", help="inspect whole-database SQLCipher encryption state"
+    )
+    db_encrypt.add_argument("--check", action="store_true", dest="encrypt_check")
+    for db_command in (db_migrate, db_status, db_verify, db_encrypt):
         db_command.add_argument("--json", action="store_true", dest="as_json",
                                 default=argparse.SUPPRESS)
     breaker_p = sub.add_parser("breaker", help="inspect and reset per-tool circuit breakers")
@@ -2025,6 +2030,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     conn = None
     try:
+        if args.cmd == "db" and args.db_cmd == "encrypt":
+            return _db_encrypt(args)
         # Preparing --home/--db is part of the boundary as well: an unwritable
         # home used to escape as a traceback from before this handler (#244).
         if args.cmd in ("serve", "ui"):
@@ -2049,7 +2056,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Inside the handler on purpose: `connect()` maps its own failures to
         # `DaythreadError`, and this is the only place that turns one into an
         # `error:` line instead of a traceback (#205).
-        conn = connect(Path(":memory:")) if ephemeral else connect(db_path)
+        conn = connect(Path(":memory:")) if ephemeral else connect(db_path, home=home)
         # `dt db ...` reports on the database and must not create or migrate it.
         if args.cmd != "db":
             init_db(conn)
@@ -2140,7 +2147,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "doctor":
         _doctor(conn, home, db_path, as_json=getattr(args, "as_json", False))
     elif cmd == "config":
-        _config(args, conn)
+        _config(args, conn, db_path)
     elif cmd == "demo":
         _demo(conn, home, args)
     elif cmd == "fact":
@@ -5219,7 +5226,7 @@ def _is_secret_setting(key: str) -> bool:
     )
 
 
-def _config(args: argparse.Namespace, conn) -> None:
+def _config(args: argparse.Namespace, conn, db_path: Optional[Path] = None) -> None:
     if args.config_cmd == "show":
         rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
         settings = {row["key"]: row["value"] for row in rows}
@@ -5236,7 +5243,24 @@ def _config(args: argparse.Namespace, conn) -> None:
             for key, value in settings.items():
                 print("{:<32} {}".format(key, value))
     elif args.config_cmd == "set":
-        set_setting(conn, args.key, args.value)
+        if args.key == sqlcipher.SETTING:
+            value = sqlcipher.validate_mode(args.value)
+            if db_path is not None:
+                sidecar = sqlcipher.sidecar_path(db_path)
+                previous = sidecar.read_text(encoding="utf-8") if sidecar.exists() else None
+                sqlcipher.write_config(db_path, value)
+                try:
+                    set_setting(conn, args.key, value)
+                except Exception:
+                    if previous is None:
+                        sidecar.unlink()
+                    else:
+                        sidecar.write_text(previous, encoding="utf-8")
+                    raise
+            else:
+                set_setting(conn, args.key, value)
+        else:
+            set_setting(conn, args.key, args.value)
         shown = "[REDACTED]" if _is_secret_setting(args.key) else args.value
         print("{} = {}".format(args.key, shown))
 
@@ -5484,6 +5508,30 @@ def _controls(args: argparse.Namespace, conn) -> None:
     print("frozen: {}".format(", ".join(document["frozen"]) or "nothing"))
     flags_on = ", ".join(sorted(document["flags"])) or "none"
     print("flags on: {}".format(flags_on))
+
+
+def _db_encrypt(args: argparse.Namespace) -> int:
+    home = Path(args.home).expanduser().resolve()
+    db_path = Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
+    if not getattr(args, "encrypt_check", False):
+        raise ValidationError("use --check to inspect db.encryption")
+    payload = sqlcipher.check(db_path, home)
+    if args.as_json:
+        _print_json(payload)
+    else:
+        print("driver:     {}".format(payload["driver"]))
+        print("cipher:     {}".format(payload["cipher_version"] or "unavailable"))
+        print("configured: {}".format(payload["configured"]))
+        print("database:   {}".format(payload["database"]))
+        print("ok:         {}".format("yes" if payload["ok"] else "no"))
+    if not payload["ok"]:
+        print(
+            "error: db.encryption check failed: configured={} database={} driver={}".format(
+                payload["configured"], payload["database"], payload["driver"]
+            ),
+            file=sys.stderr,
+        )
+    return 0 if payload["ok"] else 1
 
 
 def _db(args: argparse.Namespace, conn) -> None:

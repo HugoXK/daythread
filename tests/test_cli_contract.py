@@ -36,6 +36,7 @@ DOCUMENTED_JSON_ARGV = [
     ["i18n", "check"],
     ["db", "status"],
     ["db", "verify"],
+    ["db", "encrypt"],
     ["fact", "list"],
     ["fact", "search", "needle"],
     ["fact", "candidates"],

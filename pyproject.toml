@@ -23,6 +23,9 @@ dependencies = []
 # the pin is exact.  Bump it with requirements-release.txt and
 # scripts/crypto_pin.py in the same change; docs/RELEASE.md has the steps.
 crypto = ["cryptography==51.0.1"]
+# Optional whole-database encryption (#636); core stays stdlib-only. Exact pin
+# like crypto; bump both the extra and docs/DESIGN.md in one change.
+sqlcipher = ["pysqlcipher3==1.2.0"]
 dev = ["coverage==7.10.7", "mypy==1.19.1", "ruff==0.17.6"]
 sidecar = ["pyinstaller>=6"]
 # Nothing in the core imports this: V1 of the memory embeddings (#68) keeps its
