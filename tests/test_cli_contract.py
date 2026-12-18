@@ -91,6 +91,7 @@ DOCUMENTED_JSON_ARGV = [
     ["model", "local", "list"],
     ["model", "local", "status"],
     ["model", "local", "caps"],
+    ["model", "local", "pull", "llama3.2:1b"],
     ["net", "allowlist", "add", "host.example"],
     ["net", "allowlist", "ls"],
     ["net", "allowlist", "rm", "host.example"],
