@@ -1,13 +1,43 @@
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from daythread import controls, crypto, models
+from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import BudgetExceededError, ProviderError, ValidationError
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+def route_row(
+    task="chat",
+    provider="test.a",
+    model="a-1",
+    priority=1,
+    local_only=False,
+    max_cost=0.0,
+    max_latency_ms=500,
+):
+    return {
+        "task": task,
+        "provider": provider,
+        "model": model,
+        "priority": priority,
+        "local_only": local_only,
+        "max_cost": max_cost,
+        "max_latency_ms": max_latency_ms,
+    }
 
 
 class FailingProvider:
@@ -348,6 +378,450 @@ class CachePartitionTest(unittest.TestCase):
             for row in self.conn.execute("SELECT action FROM audit ORDER BY seq")
         ]
         self.assertIn("model.cache_cleared", actions)
+
+
+class RouteProvider:
+    """A local/remote fake whose answer names the provider and model used."""
+
+    def __init__(self, name, local=True):
+        self.name = name
+        self.local = local
+        self.calls = 0
+
+    def complete(self, model, messages, temperature, max_tokens):
+        self.calls += 1
+        return models.ModelResponse(
+            "{}:{}".format(self.name, model), self.name, model
+        )
+
+
+class RouterTest(unittest.TestCase):
+    """#650: settings-backed, explainable task routing over the static chain."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        self.a = RouteProvider("test.a")
+        self.b = RouteProvider("test.b")
+        self.c = RouteProvider("test.c")
+        self.remote = RouteProvider("test.remote", local=False)
+        self.row = route_row
+        self.messages = [{"role": "user", "content": "hello"}]
+        self.gateway = models.ModelGateway(
+            self.conn,
+            {
+                "test.a": self.a,
+                "test.b": self.b,
+                "test.c": self.c,
+                "test.remote": self.remote,
+            },
+        )
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _routes(self, *rows):
+        set_setting(self.conn, "model.routes", json.dumps({"routes": list(rows)}))
+
+    def _candidate(self, decision, provider):
+        return next(
+            item for item in decision["candidates"] if item["provider"] == provider
+        )
+
+    def _cli_home(self, routes, egress="allow"):
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        code, _, err = run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        conn = connect(home / "daythread.db")
+        try:
+            set_setting(conn, "model.egress", egress)
+            set_setting(conn, "model.routes", json.dumps({"routes": list(routes)}))
+        finally:
+            conn.close()
+        return home
+
+    def test_filter_then_rank(self):
+        # The remote row has the best priority but fails the row's local_only
+        # constraint.  The remaining rows rank by (priority, provider, model).
+        self._routes(
+            self.row(
+                provider="test.remote", model="remote-1", priority=0, local_only=True
+            ),
+            self.row(provider="test.a", model="a-1", priority=2),
+            self.row(provider="test.c", model="c-1", priority=1),
+            self.row(provider="test.b", model="b-1", priority=1),
+        )
+        decision = self.gateway.route("chat")
+        by_provider = {item["provider"]: item for item in decision["candidates"]}
+        self.assertEqual(decision["task"], "chat")
+        self.assertIsNone(decision["fallback"])
+        self.assertTrue(by_provider["test.b"]["selected"])
+        self.assertFalse(by_provider["test.c"]["selected"])
+        self.assertFalse(by_provider["test.a"]["selected"])
+        self.assertFalse(by_provider["test.remote"]["selected"])
+        self.assertIn("local_only", by_provider["test.remote"]["reason"])
+        accepted = [
+            item["provider"]
+            for item in decision["candidates"]
+            if item["selected"] or item["reason"].startswith("accepted")
+        ]
+        self.assertEqual(accepted, ["test.b", "test.c", "test.a"])
+        response = self.gateway.chat(self.messages, task="chat", use_cache=False)
+        self.assertEqual(response.provider, "test.b")
+        self.assertEqual((self.a.calls, self.b.calls, self.c.calls), (0, 1, 0))
+        self.assertEqual(self.remote.calls, 0)
+
+    def test_no_routes_keeps_static_chain(self):
+        set_setting(self.conn, "model.provider", "test.fail")
+        set_setting(self.conn, "model.fallback", "test.a")
+        set_setting(self.conn, "model.retry_attempts", "1")
+        gateway = models.ModelGateway(
+            self.conn,
+            {"test.fail": FailingProvider(), "test.a": self.a},
+        )
+        decision = gateway.route("chat")
+        self.assertEqual(decision["candidates"], [])
+        self.assertEqual(decision["fallback"], "static-chain")
+        response = gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(response.provider, "test.a")
+        self.assertEqual(self.a.calls, 1)
+        set_setting(self.conn, "model.routes", "")
+        self.assertEqual(gateway.route("chat")["fallback"], "static-chain")
+        self.assertEqual(gateway.chat(self.messages, use_cache=False).provider, "test.a")
+        self.assertEqual(self.a.calls, 2)
+
+    def test_unknown_task_rejected(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        with self.assertRaises(ValidationError) as caught:
+            self.gateway.route("bogus")
+        message = str(caught.exception)
+        self.assertIn("bogus", message)
+        for task in ("chat", "brief", "extract", "plan", "classify"):
+            self.assertIn(task, message)
+        with self.assertRaises(ValidationError):
+            self.gateway.chat(self.messages, task="bogus", use_cache=False)
+        self.assertEqual(self.a.calls, 0)
+
+    def test_unknown_provider_rejected_before_call(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        self._routes(self.row(provider="test.missing", model="m-1"))
+        with self.assertRaises(ValidationError) as caught:
+            self.gateway.route("chat")
+        message = str(caught.exception)
+        self.assertIn("test.missing", message)
+        self.assertIn("known providers", message)
+        with self.assertRaises(ValidationError):
+            self.gateway.chat(self.messages, task="chat", use_cache=False)
+        self.assertEqual(self.a.calls, 0)
+
+    def test_invalid_constraints_rejected(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        huge = 10 ** 400
+        for field, value in (
+            ("priority", huge),
+            ("max_cost", huge),
+            ("max_latency_ms", huge),
+            ("max_cost", -1),
+            ("max_latency_ms", 0),
+        ):
+            with self.subTest(field=field):
+                row = self.row()
+                row[field] = value
+                self._routes(row)
+                with self.assertRaises(ValidationError) as caught:
+                    self.gateway.route("chat")
+                message = str(caught.exception)
+                self.assertIn("model.routes[0]", message)
+                self.assertIn(field, message)
+                with self.assertRaises(ValidationError):
+                    self.gateway.chat(self.messages, task="chat", use_cache=False)
+        self.assertEqual(self.a.calls, 0)
+
+    def test_local_only_rejects_remote_candidate_without_call(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        self._routes(
+            self.row(provider="test.remote", model="remote-1", priority=0),
+            self.row(provider="test.a", model="a-1", priority=1),
+        )
+        # Stored local_only.
+        set_setting(self.conn, "model.egress", "local_only")
+        decision = self.gateway.route("chat")
+        remote = self._candidate(decision, "test.remote")
+        local = self._candidate(decision, "test.a")
+        self.assertFalse(remote["selected"])
+        self.assertIn("local_only", remote["reason"])
+        self.assertTrue(local["selected"])
+        response = self.gateway.chat(self.messages, task="chat", use_cache=False)
+        self.assertEqual(response.provider, "test.a")
+        self.assertEqual(self.remote.calls, 0)
+        # Safe mode forces local_only even if the stored egress setting is
+        # widened afterwards.
+        controls.enter_safe_mode(self.conn)
+        set_setting(self.conn, "model.egress", "allow")
+        decision = self.gateway.route("chat")
+        remote = self._candidate(decision, "test.remote")
+        self.assertFalse(remote["selected"])
+        self.assertIn("local_only", remote["reason"])
+        response = self.gateway.chat(self.messages, task="chat", use_cache=False)
+        self.assertEqual(response.provider, "test.a")
+        self.assertEqual(self.remote.calls, 0)
+        self.assertEqual(self.a.calls, 2)
+
+    def test_remote_local_ollama_rejected_for_local_only_and_sensitive(self):
+        # A local.ollama runtime may be remote when allow_remote and
+        # net.allow_hosts permit it; the row's local_only flag and the
+        # health/secret partitions must still reject that endpoint.
+        set_setting(self.conn, "model.egress", "allow")
+        set_setting(self.conn, "model.local.allow_remote", "1")
+        set_setting(self.conn, "net.allow_hosts", "192.168.1.10")
+        set_setting(self.conn, "model.local.base_url", "http://192.168.1.10:11434")
+        set_setting(self.conn, "model.provider", "test.a")
+        completed = []
+
+        def record_complete(*args, **kwargs):
+            completed.append((args, kwargs))
+            raise AssertionError("local.ollama.complete must not be called")
+
+        with mock.patch.object(
+            models.LocalOllamaProvider, "complete", record_complete
+        ):
+            # Row-level local_only rejects the remote endpoint.
+            self._routes(
+                self.row(
+                    provider="local.ollama", model="llama3.2:1b",
+                    priority=0, local_only=True,
+                ),
+                self.row(provider="test.a", model="a-1", priority=1),
+            )
+            decision = self.gateway.route("chat")
+            ollama = self._candidate(decision, "local.ollama")
+            self.assertFalse(ollama["selected"])
+            self.assertIn("local_only", ollama["reason"])
+            self.assertIn("not loopback", ollama["reason"])
+            self.assertTrue(self._candidate(decision, "test.a")["selected"])
+            response = self.gateway.chat(self.messages, task="chat", use_cache=False)
+            self.assertEqual(response.provider, "test.a")
+
+            # Sensitive partitions reject the remote endpoint even without
+            # local_only on the row.
+            self._routes(
+                self.row(
+                    provider="local.ollama", model="llama3.2:1b",
+                    priority=0, local_only=False,
+                ),
+                self.row(provider="test.a", model="a-1", priority=1),
+            )
+            for partition in ("health", "secret"):
+                with self.subTest(partition=partition):
+                    decision = self.gateway.route("chat", sensitivity=partition)
+                    ollama = self._candidate(decision, "local.ollama")
+                    local = self._candidate(decision, "test.a")
+                    self.assertFalse(ollama["selected"])
+                    self.assertIn("sensitive", ollama["reason"])
+                    self.assertIn(partition, ollama["reason"])
+                    self.assertIn("not loopback", ollama["reason"])
+                    self.assertTrue(local["selected"])
+                    response = self.gateway.chat(
+                        self.messages, task="chat",
+                        sensitivity=partition, use_cache=False,
+                    )
+                    self.assertEqual(response.provider, "test.a")
+
+            # Normal traffic may still select the remote runtime when the
+            # operator enabled it and the row does not demand local_only.
+            decision = self.gateway.route("chat")
+            self.assertTrue(self._candidate(decision, "local.ollama")["selected"])
+
+            # Effective egress local_only rejects the same endpoint too.
+            set_setting(self.conn, "model.egress", "local_only")
+            decision = self.gateway.route("chat")
+            ollama = self._candidate(decision, "local.ollama")
+            self.assertFalse(ollama["selected"])
+            self.assertIn("egress local_only", ollama["reason"])
+            self.assertIn("not loopback", ollama["reason"])
+        self.assertEqual(completed, [])
+        self.assertEqual(self.remote.calls, 0)
+
+    def test_loopback_local_ollama_stays_local(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        set_setting(self.conn, "model.local.base_url", "http://127.0.0.1:11434")
+        self._routes(
+            self.row(
+                provider="local.ollama", model="llama3.2:1b",
+                priority=0, local_only=True,
+            ),
+            self.row(provider="test.a", model="a-1", priority=1),
+        )
+        for sensitivity in ("normal", "health", "secret"):
+            with self.subTest(sensitivity=sensitivity):
+                decision = self.gateway.route("chat", sensitivity=sensitivity)
+                ollama = self._candidate(decision, "local.ollama")
+                self.assertTrue(ollama["selected"])
+                self.assertEqual(ollama["reason"], "selected")
+                self.assertFalse(self._candidate(decision, "test.a")["selected"])
+
+    def test_sensitive_partition_cannot_route_remote(self):
+        self._routes(
+            self.row(provider="test.remote", model="remote-1", priority=0),
+            self.row(provider="test.a", model="a-1", priority=1),
+        )
+        # Remote routing is allowed for normal traffic under egress=allow.
+        self.assertTrue(
+            self._candidate(self.gateway.route("chat"), "test.remote")["selected"]
+        )
+        for partition in ("health", "secret"):
+            with self.subTest(partition=partition):
+                decision = self.gateway.route("chat", sensitivity=partition)
+                remote = self._candidate(decision, "test.remote")
+                local = self._candidate(decision, "test.a")
+                self.assertFalse(remote["selected"])
+                self.assertIn("sensitive", remote["reason"])
+                self.assertIn(partition, remote["reason"])
+                self.assertTrue(local["selected"])
+                response = self.gateway.chat(
+                    self.messages, task="chat", sensitivity=partition, use_cache=False
+                )
+                self.assertEqual(response.provider, "test.a")
+        self.assertEqual(self.remote.calls, 0)
+
+    def test_explain_names_rejection_reasons(self):
+        self._routes(
+            self.row(provider="test.remote", model="remote-1", priority=0),
+            self.row(provider="test.a", model="a-1", priority=1),
+        )
+        set_setting(self.conn, "model.egress", "local_only")
+        decision = self.gateway.route("chat")
+        self.assertTrue(all(item["reason"] for item in decision["candidates"]))
+        self.assertEqual(
+            {item["provider"]: item["selected"] for item in decision["candidates"]},
+            {"test.remote": False, "test.a": True},
+        )
+        self.assertIn("local_only", self._candidate(decision, "test.remote")["reason"])
+        home = self._cli_home(
+            [
+                self.row(task="brief", provider="openai.compatible", model="gpt-4.1"),
+                self.row(task="brief", provider="local.echo", model="echo-1"),
+            ],
+            egress="local_only",
+        )
+        code, out, err = run_cli(
+            ["--home", str(home), "model", "route", "--task", "brief", "--explain"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("selected: local.echo/echo-1", out)
+        self.assertIn("openai.compatible/gpt-4.1", out)
+        self.assertIn("local_only", out)
+        self.assertIn("selected", out)
+
+    def test_all_filtered_reports_static_chain(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        self._routes(
+            self.row(provider="test.remote", model="remote-1", priority=0),
+            self.row(provider="test.remote", model="remote-2", priority=1),
+        )
+        set_setting(self.conn, "model.egress", "local_only")
+        decision = self.gateway.route("chat")
+        self.assertEqual(decision["fallback"], "static-chain")
+        self.assertEqual(len(decision["candidates"]), 2)
+        self.assertTrue(
+            all(
+                not item["selected"] and "local_only" in item["reason"]
+                for item in decision["candidates"]
+            )
+        )
+        response = self.gateway.chat(self.messages, task="chat", use_cache=False)
+        self.assertEqual(response.provider, "test.a")
+        self.assertEqual(self.remote.calls, 0)
+        self.assertEqual(self.a.calls, 1)
+
+    def test_chat_uses_task_route_and_records_provider(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        self._routes(self.row(task="extract", provider="test.b", model="b-route"))
+        response = self.gateway.chat(self.messages, task="extract", use_cache=False)
+        self.assertEqual(response.provider, "test.b")
+        self.assertEqual(response.model, "b-route")
+        self.assertEqual(response.text, "test.b:b-route")
+        self.assertEqual((self.a.calls, self.b.calls), (0, 1))
+        usage = self.conn.execute(
+            "SELECT provider, model, task FROM model_usage ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(tuple(usage), ("test.b", "b-route", "extract"))
+        audit = self.conn.execute(
+            "SELECT target, detail FROM audit WHERE action = 'model.completed'"
+        ).fetchone()
+        self.assertEqual(audit["target"], "test.b")
+        self.assertEqual(json.loads(audit["detail"])["task"], "extract")
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_cache_key_uses_resolved_provider(self):
+        set_setting(self.conn, "model.provider", "test.a")
+        self._routes(
+            self.row(task="extract", provider="test.b", model="b-route"),
+            self.row(task="chat", provider="test.a", model="a-route"),
+        )
+        gateway = models.ModelGateway(
+            self.conn,
+            {
+                "test.a": self.a,
+                "test.b": self.b,
+            },
+            home=Path(self.tmp.name),
+        )
+        first = gateway.chat(self.messages, task="extract", use_cache=True)
+        self.assertEqual(first.provider, "test.b")
+        self.assertFalse(first.cached)
+        expected = models._cache_key(
+            "test.b", "b-route", self.messages,
+            gateway.config()["temperature"], None, "normal",
+        )
+        rows = self.conn.execute("SELECT key, sensitivity FROM model_cache").fetchall()
+        self.assertEqual(
+            [(row["key"], row["sensitivity"]) for row in rows],
+            [(expected, "normal")],
+        )
+        second = gateway.chat(self.messages, task="chat", use_cache=True)
+        self.assertEqual(second.provider, "test.a")
+        self.assertFalse(second.cached)
+        self.assertEqual((self.a.calls, self.b.calls), (1, 1))
+        third = gateway.chat(self.messages, task="extract", use_cache=True)
+        self.assertTrue(third.cached)
+        self.assertEqual(third.provider, "test.b")
+        self.assertEqual((self.a.calls, self.b.calls), (1, 1))
+
+    def test_cli_model_route_explain_and_json(self):
+        home = self._cli_home(
+            [
+                self.row(task="brief", provider="openai.compatible", model="gpt-4.1"),
+                self.row(task="brief", provider="local.echo", model="echo-1"),
+            ],
+            egress="local_only",
+        )
+        code, out, err = run_cli(
+            ["--home", str(home), "model", "route", "--task", "brief", "--explain"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("selected: local.echo/echo-1", out)
+        self.assertIn("openai.compatible", out)
+        self.assertIn("local.echo", out)
+        self.assertIn("local_only", out)
+        self.assertIn("selected", out)
+        code, out, err = run_cli(
+            ["--home", str(home), "model", "route", "--task", "brief", "--json"])
+        self.assertEqual(code, 0, err)
+        document = json.loads(out)
+        self.assertEqual(set(document), {"task", "candidates", "fallback"})
+        self.assertEqual(document["task"], "brief")
+        self.assertIsNone(document["fallback"])
+        self.assertEqual(
+            {item["provider"]: item["selected"] for item in document["candidates"]},
+            {"openai.compatible": False, "local.echo": True},
+        )
+        code, out, err = run_cli(
+            ["--home", str(home), "model", "route", "--task", "bogus"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("bogus", err)
+        for task in ("chat", "brief", "extract", "plan", "classify"):
+            self.assertIn(task, err)
 
 
 if __name__ == "__main__":

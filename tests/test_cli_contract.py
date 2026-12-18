@@ -61,6 +61,7 @@ DOCUMENTED_JSON_ARGV = [
     ["config", "show"],
     ["policy", "lint", "policy.json"],
     ["model", "cache", "stats"],
+    ["model", "route", "--task", "chat"],
     ["show", "1"],
     ["ledger", "1"],
     ["breaker", "list"],
