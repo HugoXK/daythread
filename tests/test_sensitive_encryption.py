@@ -93,7 +93,7 @@ class SensitiveEncryptionTest(unittest.TestCase):
         fact = self.add_secret("history-no-key")
         memory.edit_fact(self.conn, fact["id"], value="history-no-key-2")
         row = self.conn.execute(
-            "SELECT id FROM fact_history WHERE fact_id = ? AND action = 'update'", (fact["id"],)
+            "SELECT id FROM fact_history WHERE fact_id = ? AND action = 'add'", (fact["id"],)
         ).fetchone()
         self.conn.execute("UPDATE fact_history SET after = ? WHERE id = ?",
             (json.dumps({"sensitivity": "secret", "object": "legacy-marker", "metadata": {}}), row["id"]))
