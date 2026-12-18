@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -1248,6 +1249,375 @@ class LocalCapabilitiesTest(unittest.TestCase):
             ):
                 self.assertIn(name, err)
             self.assertNotIn("Traceback", err)
+
+
+class _LocalRuntimeHandler(BaseHTTPRequestHandler):
+    def _record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        self.server.requests.append(
+            {"method": self.command, "path": self.path, "body": body})
+        return body
+
+    def _send(self, data, status=200, content_type="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _json(self, payload, status=200):
+        self._send(json.dumps(payload).encode("utf-8"), status)
+
+    def do_GET(self):
+        self._record()
+        server = self.server
+        if self.path == "/health":
+            if server.health_status == 200:
+                self._json({"status": server.health_status_text})
+            else:
+                self._json({"error": "unavailable"}, server.health_status)
+        elif self.path == "/v1/models":
+            raw = server.v1_raw
+            if raw is None:
+                raw = json.dumps(
+                    {"data": [{"id": name} for name in server.models]}
+                ).encode("utf-8")
+            self._send(raw)
+        elif self.path == "/api/tags":
+            self._json({"models": [{"name": n} for n in server.models]})
+        elif self.path == "/api/version":
+            self._json({"version": server.ollama_version})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        body = self._record()
+        server = self.server
+        if self.path == "/api/pull":
+            server.pull_bodies.append(json.loads(body.decode("utf-8")))
+            payload = {"status": "success"}
+            if server.pull_digest is not None:
+                payload["digest"] = server.pull_digest
+            self._json(payload)
+        elif self.path == "/chat/completions":
+            payload = json.loads(body.decode("utf-8"))
+            server.chat_bodies.append(payload)
+            if server.stream:
+                chunk = (
+                    'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'
+                    'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode("utf-8")
+                self._send(chunk, content_type="text/event-stream")
+            else:
+                self._json({
+                    "model": payload.get("model", ""),
+                    "choices": [{"message": {"content": "hi there"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 7},
+                })
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def log_message(self, *args):
+        return None
+
+
+class FakeLocalRuntime:
+    """A fake Ollama/llama.cpp loopback server for #654 tests."""
+
+    def __init__(self):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _LocalRuntimeHandler)
+        server = self.httpd
+        server.requests, server.chat_bodies, server.pull_bodies = [], [], []
+        server.models = ["zed:1b", "alpha:1b", "mike:2b"]
+        server.health_status, server.health_status_text = 200, "ok"
+        server.v1_raw = None
+        server.ollama_version = "0.5.4"
+        server.pull_digest = "sha256:" + "ab" * 32
+        server.stream = False
+        self.thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:{}".format(self.httpd.server_address[1])
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+def _closed_local_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+class LocalLlamaCppTest(unittest.TestCase):
+    """#654: local.llamacpp runtime + explicit checksum-verified pull."""
+
+    DIGEST = "ab" * 32
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        self.addCleanup(self.conn.close)
+        init_db(self.conn)
+
+    def set(self, key, value):
+        set_setting(self.conn, key, value)
+
+    def configure(self, base_url=None, kind="llamacpp",
+                  provider="local.llamacpp", **extra):
+        self.set("model.provider", provider)
+        self.set("model.model", "")
+        self.set("model.retry_attempts", "1")
+        self.set("model.local.kind", kind)
+        if base_url is not None:
+            self.set("model.local.base_url", base_url)
+        for key, value in extra.items():
+            self.set(key, value)
+
+    def gateway(self):
+        return models.ModelGateway(self.conn)
+
+    def _cli(self, *argv):
+        return run_cli(["--home", str(self.home)] + list(argv))
+
+    def test_kind_llamacpp_defaults_to_8080_and_honors_explicit_base_url(self):
+        self.configure()
+        provider = models.local_provider(self.conn)
+        self.assertIsInstance(provider, models.LocalLlamaCppProvider)
+        self.assertEqual(provider.name, "local.llamacpp")
+        self.assertEqual(provider.base_url, "http://127.0.0.1:8080")
+        with FakeLocalRuntime() as server:
+            self.set("model.local.base_url", server.url)
+            provider = models.local_provider(self.conn)
+            self.assertEqual(provider.base_url, server.url)
+            response = self.gateway().chat(
+                [{"role": "user", "content": "hi"}], use_cache=False)
+            self.assertEqual(response.text, "hi there")
+            self.assertEqual(server.httpd.chat_bodies[0]["model"], "alpha:1b")
+
+    def test_kind_llamacpp_rejects_remote_under_local_only(self):
+        self.configure(base_url="http://192.168.1.10:8080",
+                       **{"model.egress": "local_only"})
+        for _ in range(2):
+            with self.assertRaises(ProviderError) as raised:
+                if _ == 0:
+                    models.local_provider(self.conn)
+                else:
+                    self.gateway().chat(
+                        [{"role": "user", "content": "hi"}], use_cache=False)
+            self.assertIn("local_only", str(raised.exception))
+            self.assertIn("not loopback", str(raised.exception))
+        self.set("model.local.allow_remote", "1")
+        self.set("net.allow_hosts", "192.168.1.10")
+        with self.assertRaises(ProviderError) as raised:
+            models.local_provider(self.conn)
+        self.assertIn("local_only", str(raised.exception))
+
+    def test_unknown_kind_rejected(self):
+        self.set("model.local.kind", "lmstudio")
+        with self.assertRaises(ProviderError) as raised:
+            models.local_provider(self.conn)
+        message = str(raised.exception)
+        for text in ("lmstudio", "ollama", "llamacpp"):
+            self.assertIn(text, message)
+
+    def test_list_local_models_parses_v1_models_and_sorts(self):
+        with FakeLocalRuntime() as server:
+            self.configure(server.url)
+            provider = models.local_provider(self.conn)
+            self.assertEqual(provider.list_local_models(),
+                             ["alpha:1b", "mike:2b", "zed:1b"])
+            for raw in (b"not json", b'{"data": "nope"}', b'{"data": ["x"]}',
+                        b'{"data": [{"x": 1}]}', b'{"data": [{"id": ""}]}',
+                        b'{"data": [{"id": 5}]}'):
+                with self.subTest(raw=raw):
+                    server.httpd.v1_raw = raw
+                    with self.assertRaises(ProviderError) as raised:
+                        provider.list_local_models()
+                    self.assertIn("/v1/models", str(raised.exception))
+
+    def test_local_health_ok_and_503_degraded(self):
+        with FakeLocalRuntime() as server:
+            self.configure(server.url)
+            health = models.local_provider(self.conn).local_health()
+            self.assertEqual(health, {
+                "base_url": server.url, "reachable": True, "version": "",
+                "model": "alpha:1b", "degraded": False, "kind": "llamacpp"})
+            server.httpd.health_status = 503
+            health = models.local_provider(self.conn).local_health()
+            self.assertEqual(health, {
+                "base_url": server.url, "reachable": False, "version": "",
+                "model": "", "degraded": True, "kind": "llamacpp"})
+            server.httpd.health_status = 200
+            server.httpd.health_status_text = "loading"
+            health = models.local_provider(self.conn).local_health()
+            self.assertFalse(health["reachable"])
+            self.assertTrue(health["degraded"])
+        dead = "http://127.0.0.1:{}".format(_closed_local_port())
+        self.set("model.local.base_url", dead)
+        health = models.local_provider(self.conn).local_health()
+        self.assertFalse(health["reachable"])
+        self.assertTrue(health["degraded"])
+
+    def test_cli_local_status_json_has_kind(self):
+        with FakeLocalRuntime() as server:
+            code, _, err = self._cli(
+                "config", "set", "model.local.base_url", server.url)
+            self.assertEqual(code, 0, err)
+            code, out, err = self._cli("model", "local", "status", "--json")
+            self.assertEqual(code, 0, err)
+            status = json.loads(out)
+            self.assertEqual((status["kind"], status["reachable"]),
+                             ("ollama", True))
+            code, out, err = self._cli("model", "local", "list")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.splitlines(), ["alpha:1b", "mike:2b", "zed:1b"])
+            code, _, err = self._cli(
+                "config", "set", "model.local.kind", "llamacpp")
+            self.assertEqual(code, 0, err)
+            code, out, err = self._cli("model", "local", "status", "--json")
+            self.assertEqual(code, 0, err)
+            status = json.loads(out)
+            self.assertEqual(
+                (status["kind"], status["reachable"], status["version"],
+                 status["degraded"], status["model"]),
+                ("llamacpp", True, "", False, "alpha:1b"))
+            code, out, err = self._cli("model", "local", "list")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.splitlines(), ["alpha:1b", "mike:2b", "zed:1b"])
+
+    def test_chat_against_fake_llamacpp_records_provider_and_no_keep_alive(self):
+        with FakeLocalRuntime() as server:
+            self.configure(server.url, **{"model.local.keep_alive": "10m"})
+            response = self.gateway().chat(
+                [{"role": "user", "content": "hi"}], use_cache=False)
+            self.assertEqual(response.text, "hi there")
+            self.assertEqual(response.provider, "local.llamacpp")
+            self.assertEqual(response.model, "alpha:1b")
+            self.assertNotIn("keep_alive", server.httpd.chat_bodies[0])
+            row = self.conn.execute(
+                "SELECT provider, model FROM model_usage").fetchone()
+            self.assertEqual(tuple(row), ("local.llamacpp", "alpha:1b"))
+            audit = self.conn.execute(
+                "SELECT target FROM audit WHERE action = 'model.completed'"
+            ).fetchall()
+            self.assertEqual([item["target"] for item in audit],
+                             ["local.llamacpp"])
+
+    def test_stream_against_fake_llamacpp(self):
+        with FakeLocalRuntime() as server:
+            server.httpd.stream = True
+            self.configure(server.url)
+            chunks = list(
+                self.gateway().stream([{"role": "user", "content": "hi"}]))
+            self.assertEqual("".join(chunks), "hello")
+            request = server.httpd.chat_bodies[0]
+            self.assertTrue(request["stream"])
+            self.assertNotIn("keep_alive", request)
+            row = self.conn.execute(
+                "SELECT provider, cached FROM model_usage").fetchone()
+            self.assertEqual(tuple(row), ("local.llamacpp", 0))
+
+    def test_pull_not_called_by_chat_or_probe(self):
+        with FakeLocalRuntime() as server:
+            self.configure(server.url)
+            self.gateway().chat(
+                [{"role": "user", "content": "hi"}], use_cache=False)
+            provider = models.local_provider(self.conn)
+            provider.list_local_models()
+            provider.local_health()
+            self.set("model.local.kind", "ollama")
+            self.set("model.provider", "local.ollama")
+            ollama = models.local_provider(self.conn)
+            ollama.list_local_models()
+            ollama.local_health()
+            self.gateway().chat(
+                [{"role": "user", "content": "hi"}], use_cache=False)
+            code, _, err = self._cli("model", "local", "status", "--json")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(
+                [r for r in server.httpd.requests if r["path"] == "/api/pull"],
+                [])
+
+    def test_cli_local_pull_checksum_match_and_mismatch(self):
+        with FakeLocalRuntime() as server:
+            code, _, err = self._cli(
+                "config", "set", "model.local.base_url", server.url)
+            self.assertEqual(code, 0, err)
+            digest = "sha256:" + self.DIGEST
+            server.httpd.pull_digest = digest
+            code, out, err = self._cli(
+                "model", "local", "pull", "llama3.2:1b",
+                "--sha256", self.DIGEST.upper())
+            self.assertEqual(code, 0, err)
+            self.assertIn(digest, out)
+            self.assertEqual(server.httpd.pull_bodies[-1],
+                             {"name": "llama3.2:1b", "stream": False})
+            server.httpd.pull_digest = self.DIGEST
+            code, out, err = self._cli(
+                "model", "local", "pull", "llama3.2:1b",
+                "--sha256", "sha256:" + self.DIGEST.upper(), "--json")
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertEqual((data["model"], data["digest"]),
+                             ("llama3.2:1b", self.DIGEST))
+            code, out, err = self._cli(
+                "model", "local", "pull", "llama3.2:1b",
+                "--sha256", "cd" * 32)
+            self.assertNotEqual(code, 0)
+            self.assertIn("checksum mismatch", err)
+            self.assertEqual(out, "")
+            server.httpd.pull_digest = None
+            code, out, err = self._cli(
+                "model", "local", "pull", "llama3.2:1b",
+                "--sha256", self.DIGEST)
+            self.assertNotEqual(code, 0)
+            self.assertIn("checksum mismatch", err)
+            self.assertEqual(out, "")
+            server.httpd.pull_digest = "sha256:" + "ef" * 32
+            code, out, err = self._cli(
+                "model", "local", "pull", "llama3.2:1b")
+            self.assertEqual(code, 0, err)
+            self.assertIn("sha256:" + "ef" * 32, out)
+
+    def test_pull_rejected_for_llamacpp_kind(self):
+        with FakeLocalRuntime() as server:
+            code, _, err = self._cli(
+                "config", "set", "model.local.base_url", server.url)
+            self.assertEqual(code, 0, err)
+            code, _, err = self._cli(
+                "config", "set", "model.local.kind", "llamacpp")
+            self.assertEqual(code, 0, err)
+            code, out, err = self._cli(
+                "model", "local", "pull", "llama3.2:1b",
+                "--sha256", self.DIGEST)
+            self.assertNotEqual(code, 0)
+            self.assertIn("llamacpp", err)
+            self.assertIn("ollama", err)
+            self.assertEqual(out, "")
+            self.assertEqual(
+                [r for r in server.httpd.requests if r["path"] == "/api/pull"],
+                [])
+            self.configure(server.url)
+            with self.assertRaises(ProviderError) as raised:
+                models.local_provider(self.conn).pull("llama3.2:1b")
+            self.assertIn("llamacpp", str(raised.exception))
 
 
 if __name__ == "__main__":

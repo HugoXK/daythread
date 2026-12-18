@@ -1453,7 +1453,9 @@ def build_parser() -> argparse.ArgumentParser:
     model_route.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
-    model_local = model_sub.add_parser("local", help="local Ollama runtime (discovery and health)")
+    model_local = model_sub.add_parser(
+        "local", help="local Ollama/llama.cpp runtime (discovery, health, capabilities and pull)"
+    )
     model_local_sub = model_local.add_subparsers(dest="model_local_cmd", required=True)
     model_local_list = model_local_sub.add_parser(
         "list", help="list models served by the local runtime"
@@ -1482,6 +1484,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="CAP[,CAP...]",
         help="fail unless the model reports these capabilities",
+    )
+    model_local_pull = model_local_sub.add_parser(
+        "pull",
+        help="explicitly pull a model into the Ollama runtime (checksum-verified "
+        "when --sha256 is given)",
+    )
+    model_local_pull.add_argument("model")
+    model_local_pull.add_argument(
+        "--sha256",
+        dest="sha256",
+        default=None,
+        metavar="HEX",
+        help="expected digest (bare hex or sha256:<hex>); fail closed on mismatch",
+    )
+    model_local_pull.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
 
     mcp_p = sub.add_parser("mcp", help="manage MCP stdio servers")
@@ -5069,7 +5087,7 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
 
 
 def _model_local(args: argparse.Namespace, conn) -> None:
-    """`dt model local list|status|caps`: discovery, health and capabilities."""
+    """`dt model local list|status|caps|pull`: discovery, health, capabilities and pull."""
     provider = models.local_provider(conn)
     if args.model_local_cmd == "caps":
         caps = provider.probe_capabilities(args.model)
@@ -5091,6 +5109,15 @@ def _model_local(args: argparse.Namespace, conn) -> None:
                 print("{}: {}".format(name, "yes" if caps[name] else "no"))
             print("checked_at:     {}".format(caps["checked_at"]))
         return
+    if args.model_local_cmd == "pull":
+        result = provider.pull(args.model, sha256_hex=getattr(args, "sha256", None))
+        if args.as_json:
+            _print_json(result)
+        else:
+            print("model:  {}".format(result["model"]))
+            print("digest: {}".format(result.get("digest") or "-"))
+            print("status: {}".format(result.get("status") or "pulled"))
+        return
     if args.model_local_cmd == "list":
         names = provider.list_local_models()
         if args.as_json:
@@ -5099,9 +5126,15 @@ def _model_local(args: argparse.Namespace, conn) -> None:
             for name in names:
                 print(name)
         if not names:
+            if getattr(provider, "kind", "ollama") == "llamacpp":
+                hint = (
+                    "start the runtime with `llama-server -m <model.gguf>` and "
+                    "load a model"
+                )
+            else:
+                hint = "start the runtime with `ollama serve` and pull a model"
             print(
-                "error: no local models at {}; start the runtime with `ollama serve` "
-                "and pull a model".format(provider.base_url),
+                "error: no local models at {}; {}".format(provider.base_url, hint),
                 file=sys.stderr,
             )
             args.exit_code = 1
@@ -5111,14 +5144,20 @@ def _model_local(args: argparse.Namespace, conn) -> None:
         _print_json(health)
     else:
         print("base_url:   {}".format(health["base_url"]))
+        print("kind:       {}".format(health.get("kind", "ollama")))
         print("reachable:  {}".format("yes" if health["reachable"] else "no"))
         print("version:    {}".format(health["version"] or "-"))
         print("model:      {}".format(health["model"] or "-"))
         print("degraded:   {}".format("yes" if health["degraded"] else "no"))
     if not health["reachable"]:
+        hint = (
+            "`llama-server -m <model.gguf>`"
+            if health.get("kind") == "llamacpp"
+            else "`ollama serve`"
+        )
         print(
             "error: local runtime at {} is unreachable; start it with "
-            "`ollama serve`".format(health["base_url"]),
+            "{}".format(health["base_url"], hint),
             file=sys.stderr,
         )
         args.exit_code = 1

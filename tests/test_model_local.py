@@ -240,14 +240,14 @@ class ModelLocalTest(unittest.TestCase):
         self.assertEqual(
             health,
             {"base_url": server.url, "reachable": True, "version": "0.5.4",
-             "model": "llama3.2:1b", "degraded": False},
+             "model": "llama3.2:1b", "degraded": False, "kind": "ollama"},
         )
         dead = "http://127.0.0.1:{}".format(_closed_port())
         down = self.provider(dead).local_health()
         self.assertEqual(
             down,
             {"base_url": dead, "reachable": False, "version": "", "model": "",
-             "degraded": True},
+             "degraded": True, "kind": "ollama"},
         )
 
     def test_local_base_url_must_be_loopback(self):
@@ -313,11 +313,12 @@ class ModelLocalTest(unittest.TestCase):
 
     def test_local_kind_unknown_is_refused(self):
         with FakeOllama() as server:
-            self.configure(server.url, **{"model.local.kind": "llamacpp"})
+            self.configure(server.url, **{"model.local.kind": "vllm"})
             with self.assertRaises(ProviderError) as raised:
                 self.gateway().chat([{"role": "user", "content": "hi"}], use_cache=False)
-        self.assertIn("llamacpp", str(raised.exception))
+        self.assertIn("vllm", str(raised.exception))
         self.assertIn("ollama", str(raised.exception))
+        self.assertIn("llamacpp", str(raised.exception))
 
     def test_local_malformed_payload_is_provider_error(self):
         with FakeOllama() as server:

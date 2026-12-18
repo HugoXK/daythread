@@ -51,7 +51,8 @@ DEFAULTS = {
     # #650: optional JSON route table.  Empty means "no task routes"; the
     # static provider/fallback chain stays in charge.
     "model.routes": "",
-    # #317: local Ollama runtime. Inert until model.provider=local.ollama.
+    # #317/#654: local runtime (Ollama or llama.cpp). Inert until
+    # model.provider=local.ollama|local.llamacpp.
     "model.local.base_url": "http://127.0.0.1:11434",
     "model.local.kind": "ollama",
     "model.local.model": "",
@@ -59,6 +60,12 @@ DEFAULTS = {
     "model.local.keep_alive": "5m",
     "model.local.allow_remote": "0",
 }
+
+#: Local runtime adapters accepted by ``model.local.kind``.
+LOCAL_KINDS = ("ollama", "llamacpp")
+#: llama.cpp server's own default origin, used when model.local.base_url is
+#: still the Ollama default (http://127.0.0.1:11434).
+LOCAL_LLAMACPP_DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 
 #: Tasks a route row may name, and the tasks ``route()``/``chat()`` accept.
 ROUTE_TASKS = ("chat", "brief", "extract", "plan", "classify")
@@ -299,10 +306,26 @@ def _validate_local_base_url(base_url: str) -> str:
     return base_url.rstrip("/")
 
 
-def _local_ollama_endpoint_host(config: Dict[str, Any]) -> str:
-    """Return the normalized host of the configured ``local.ollama`` endpoint."""
+def _local_effective_base_url(local: Dict[str, Any]) -> str:
+    """Return the base URL a local provider will actually contact.
+
+    For ``llamacpp`` the configured ``model.local.base_url`` is ignored only
+    while it still holds the untouched Ollama default; an explicit non-default
+    origin is always used as-is (and validated by the provider constructor).
+    """
+    base_url = local.get("base_url", "")
+    kind = local.get("kind", "ollama")
+    if kind == "llamacpp" and isinstance(base_url, str) and (
+        base_url.rstrip("/") == DEFAULTS["model.local.base_url"]
+    ):
+        return LOCAL_LLAMACPP_DEFAULT_BASE_URL
+    return base_url
+
+
+def _local_endpoint_host(config: Dict[str, Any]) -> str:
+    """Return the normalized host of the effective local runtime endpoint."""
     local = config.get("local") or {}
-    base_url = _validate_local_base_url(local.get("base_url", ""))
+    base_url = _validate_local_base_url(_local_effective_base_url(local))
     host = urllib.parse.urlsplit(base_url).hostname or ""
     try:
         return net.normalize_allowlist_entry(host)
@@ -322,6 +345,7 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
     """
 
     name = "local.ollama"
+    kind = "ollama"
     local = True
 
     def __init__(
@@ -468,6 +492,7 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
             "version": "",
             "model": "",
             "degraded": True,
+            "kind": self.kind,
         }
         try:
             data = self._get_json(self.base_url + "/api/version")
@@ -560,6 +585,63 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
             "checked_at": utc_now(),
         }
 
+    def pull(self, model: str, sha256_hex: Optional[str] = None) -> Dict[str, Any]:
+        """Explicitly pull ``model`` into the Ollama runtime (#654).
+
+        Nothing else calls this: chat, stream, list, status, probe and init
+        never trigger a download.  With ``sha256_hex`` (``sha256:<hex>`` or
+        bare hex) the response digest must be present and match
+        case-insensitively; otherwise this fails closed with
+        ``ProviderError`` and nothing is reported as pulled.
+        """
+        name = str(model or "").strip()
+        if not name:
+            raise ValidationError("model name must be non-empty")
+        request = urllib.request.Request(
+            self.base_url + "/api/pull",
+            data=json.dumps({"name": name, "stream": False}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "daythread/{}".format(__version__),
+            },
+            method="POST",
+        )
+        response = self._fetch(request)
+        try:
+            data = json.loads(response.read().decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ProviderError(
+                "local model endpoint {}/api/pull did not return JSON".format(
+                    self.base_url
+                )
+            )
+        if not isinstance(data, dict):
+            raise ProviderError(
+                "local model endpoint {}/api/pull returned an unexpected payload".format(
+                    self.base_url
+                )
+            )
+        digest = data.get("digest")
+        if sha256_hex is not None:
+            expected = str(sha256_hex).strip().lower()
+            if expected.startswith("sha256:"):
+                expected = expected[len("sha256:"):]
+            actual = digest.strip().lower() if isinstance(digest, str) else ""
+            if actual.startswith("sha256:"):
+                actual = actual[len("sha256:"):]
+            if not expected or not actual or actual != expected:
+                raise ProviderError(
+                    "checksum mismatch for {}: expected sha256 {}, got {!r}".format(
+                        name, expected or "<empty>", digest
+                    )
+                )
+        result: Dict[str, Any] = {
+            "model": name,
+            "status": str(data.get("status") or "pulled"),
+            "digest": digest if isinstance(digest, str) else "",
+        }
+        return result
+
     def _get_json(self, url: str) -> Dict[str, Any]:
         request = urllib.request.Request(
             url, headers={"User-Agent": "daythread/{}".format(__version__)}, method="GET"
@@ -576,26 +658,150 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
         return data
 
 
-def local_provider(
-    conn: sqlite3.Connection, config: Optional[Dict[str, Any]] = None
-) -> LocalOllamaProvider:
-    """Build the local provider from settings, refusing an unknown kind."""
-    config = config or ModelGateway(conn).config()
-    local = config["local"]
-    if local["kind"] != "ollama":
+class LocalLlamaCppProvider(LocalOllamaProvider):
+    """The local llama.cpp server runtime as a model provider (#654).
+
+    Reuses the Ollama adapter's validated base URL, loopback transport, host
+    guard, timeouts and redirect refusal, but speaks llama.cpp server's wire
+    shape: discovery on ``/v1/models``, health on ``/health``, and an
+    OpenAI-compatible ``/chat/completions`` body without ``keep_alive``.
+    """
+
+    name = "local.llamacpp"
+    kind = "llamacpp"
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        model: str = "",
+        timeout: float = 10.0,
+        allow_remote: bool = False,
+        allow_hosts: Any = (),
+        egress: str = "allow",
+    ) -> None:
+        super().__init__(
+            base_url,
+            model=model,
+            timeout=timeout,
+            keep_alive="5m",
+            allow_remote=allow_remote,
+            allow_hosts=allow_hosts,
+            egress=egress,
+        )
+        self.api_key = "llamacpp"
+
+    def _request_model(self, model: str) -> str:
+        if self.model:
+            return self.model
+        names = self.list_local_models()
+        if not names:
+            raise ProviderError(
+                "model.local.model is empty and {}/v1/models lists no models; "
+                "start the runtime with `llama-server -m <model.gguf>`".format(
+                    self.base_url
+                )
+            )
+        return names[0]
+
+    def _payload_extra(self) -> Dict[str, Any]:
+        # llama.cpp server rejects keep_alive.
+        return {}
+
+    def pull(self, model: str, sha256_hex: Optional[str] = None) -> Dict[str, Any]:
         raise ProviderError(
-            "unknown model.local.kind: {!r}; supported kinds: ollama".format(
-                local["kind"]
+            "model.local.kind {!r} does not support explicit pull; only ollama "
+            "supports pull".format(self.kind)
+        )
+
+    def list_local_models(self) -> List[str]:
+        url = self.base_url + "/v1/models"
+        data = self._get_json(url)
+        models = data.get("data")
+        if not isinstance(models, list):
+            raise ProviderError(
+                "local model endpoint {} returned an unexpected payload".format(url)
+            )
+        names: List[str] = []
+        for item in models:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("id"), str)
+                or not item.get("id")
+            ):
+                raise ProviderError(
+                    "local model endpoint {} returned an unexpected payload".format(
+                        url
+                    )
+                )
+            names.append(item["id"])
+        return sorted(names)
+
+    def local_health(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {
+            "base_url": self.base_url,
+            "reachable": False,
+            "version": "",
+            "model": "",
+            "degraded": True,
+            "kind": self.kind,
+        }
+        try:
+            data = self._get_json(self.base_url + "/health")
+        except ProviderError:
+            return result
+        if str(data.get("status") or "").lower() != "ok":
+            return result
+        result["reachable"] = True
+        result["version"] = str(data.get("version") or "")
+        try:
+            names = self.list_local_models()
+        except ProviderError:
+            names = []
+            discovery_ok = False
+        else:
+            discovery_ok = True
+        result["model"] = self.model or (names[0] if names else "")
+        result["degraded"] = (
+            not discovery_ok
+            or not names
+            or bool(self.model and self.model not in names)
+        )
+        return result
+
+
+def _local_provider_for_kind(
+    conn: sqlite3.Connection,
+    config: Dict[str, Any],
+    kind: str,
+) -> LocalOllamaProvider:
+    if kind not in LOCAL_KINDS:
+        raise ProviderError(
+            "unknown model.local.kind: {!r}; supported kinds: {}".format(
+                kind, ", ".join(LOCAL_KINDS)
             )
         )
+    local = config["local"]
     raw_hosts = get_setting(conn, "net.allow_hosts", "") or ""
     hosts = frozenset(
         net.normalize_allowlist_entry(item)
         for item in raw_hosts.split(",")
         if item.strip()
     )
+    effective_local = dict(local)
+    effective_local["kind"] = kind
+    base_url = _local_effective_base_url(effective_local)
+    if kind == "llamacpp":
+        return LocalLlamaCppProvider(
+            base_url,
+            model=local["model"],
+            timeout=local["timeout_seconds"],
+            allow_remote=local["allow_remote"],
+            allow_hosts=hosts,
+            egress=config["egress"],
+        )
     return LocalOllamaProvider(
-        local["base_url"],
+        base_url,
         model=local["model"],
         timeout=local["timeout_seconds"],
         keep_alive=local["keep_alive"],
@@ -603,6 +809,14 @@ def local_provider(
         allow_hosts=hosts,
         egress=config["egress"],
     )
+
+
+def local_provider(
+    conn: sqlite3.Connection, config: Optional[Dict[str, Any]] = None
+) -> LocalOllamaProvider:
+    """Build the local provider from settings, refusing an unknown kind."""
+    config = config or ModelGateway(conn).config()
+    return _local_provider_for_kind(conn, config, config["local"]["kind"])
 
 
 _CAPABILITY_NAMES = ("context_length", "streaming", "json_mode", "tool_calling")
@@ -783,16 +997,20 @@ class ModelGateway:
         return decision
 
     def _known_provider_names(self) -> List[str]:
-        return sorted(set(self.providers) | {"local.ollama", "openai.compatible"})
+        return sorted(
+            set(self.providers)
+            | {"local.ollama", "local.llamacpp", "openai.compatible"}
+        )
 
     def _provider_is_local(self, provider_name: str) -> bool:
         provider = self.providers.get(provider_name)
         if provider is not None:
             return bool(getattr(provider, "local", False))
-        # `local.ollama` is classified by its effective endpoint host in
-        # `_route_candidate`, because it can be configured to reach a remote
-        # runtime.  `openai.compatible` is remote and is classified here
-        # without constructing it (it would need the API key).
+        # `local.ollama` and `local.llamacpp` are classified by their
+        # effective endpoint host in `_route_candidate`, because they can be
+        # configured to reach a remote runtime.  `openai.compatible` is remote
+        # and is classified here without constructing it (it would need the
+        # API key).
         return False
 
     def _route_rows(self) -> List[Dict[str, Any]]:
@@ -917,30 +1135,32 @@ class ModelGateway:
             "selected": False,
             "reason": "",
         }
-        if provider_name == "local.ollama":
-            # The built-in local runtime is only local when its configured
+        if provider_name in ("local.ollama", "local.llamacpp"):
+            # The built-in local runtimes are only local when their effective
             # endpoint is a loopback literal.  With `model.local.allow_remote=1`
             # plus a `net.allow_hosts` entry the same provider can reach a
             # remote machine, so the stricter route controls must classify the
             # effective endpoint host, not the provider class.
-            host = _local_ollama_endpoint_host(config)
+            host = _local_endpoint_host(config)
             if net.is_loopback_host(host):
                 return candidate, True, ""
             if local_only:
                 return candidate, False, (
-                    "rejected: route row is local_only and local.ollama endpoint "
-                    "host {!r} is not loopback".format(host)
+                    "rejected: route row is local_only and {} endpoint "
+                    "host {!r} is not loopback".format(provider_name, host)
                 )
             if config.get("egress") == "local_only":
                 return candidate, False, (
                     "rejected: egress local_only blocks remote provider "
-                    "(local.ollama endpoint host {!r} is not loopback)".format(host)
+                    "({} endpoint host {!r} is not loopback)".format(
+                        provider_name, host
+                    )
                 )
             if partition in SENSITIVE_PARTITIONS:
                 return candidate, False, (
                     "rejected: sensitive partition {!r} cannot route remote provider "
-                    "(local.ollama endpoint host {!r} is not loopback)".format(
-                        partition, host
+                    "({} endpoint host {!r} is not loopback)".format(
+                        partition, provider_name, host
                     )
                 )
             return candidate, True, ""
@@ -1266,10 +1486,15 @@ class ModelGateway:
     def _provider(self, name: str, config: Dict[str, Any]):
         if name in self.providers:
             return self.providers[name]
-        if name == "local.ollama":
+        if name in ("local.ollama", "local.llamacpp"):
             # Not cached: an empty model.local.model resolves from discovery on
             # every call, and settings are re-read on every construction.
-            return local_provider(self.conn, config)
+            # An explicit `local.llamacpp` provider selects the llama.cpp
+            # adapter even if `model.local.kind` was left at its default.
+            kind = config["local"]["kind"]
+            if name == "local.llamacpp":
+                kind = "llamacpp"
+            return _local_provider_for_kind(self.conn, config, kind)
         if name == "openai.compatible":
             api_key = os.environ.get(config["api_key_ref"], "")
             if not api_key:
@@ -1492,7 +1717,12 @@ def list_models(conn: sqlite3.Connection) -> Dict[str, Any]:
     gateway = ModelGateway(conn)
     config = gateway.config()
     usage = gateway.usage_today()
-    providers = ["local.echo", "openai.compatible", "local.ollama"]
+    providers = [
+        "local.echo",
+        "openai.compatible",
+        "local.ollama",
+        "local.llamacpp",
+    ]
     return {"config": config, "providers": providers, "usage_today": usage}
 
 
