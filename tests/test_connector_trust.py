@@ -413,7 +413,7 @@ class TrustRegistryTest(TrustBase):
         self.assertIn(self.fingerprint, err)
 
     def test_v51_migration_tables_and_trust_states(self):
-        self.assertEqual(migrations.LATEST_VERSION, 58)
+        self.assertEqual(migrations.LATEST_VERSION, 59)
         tables = {
             row["name"]
             for row in self.conn.execute(

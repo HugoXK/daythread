@@ -3054,6 +3054,21 @@ def _migrate_v58(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v59(conn: sqlite3.Connection) -> None:
+    # #653: the capabilities a local runtime reports for one model.  The
+    # store is a cache of the last probe, never a substitute for warming the
+    # model; the gateway refuses a prompt it cannot satisfy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS model_capabilities (
+            model      TEXT PRIMARY KEY,
+            caps_json  TEXT NOT NULL,
+            checked_at TEXT NOT NULL
+        )
+        """
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3298,6 +3313,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         58,
         "emergency urgency lane interrupt counter",
         _migrate_v58,
+        destructive=True,
+    ),
+    # v59: per-model local runtime capabilities (#653).  Additive table; an
+    # older binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        59,
+        "model capabilities",
+        _migrate_v59,
         destructive=True,
     ),
 )

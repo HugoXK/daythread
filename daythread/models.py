@@ -490,6 +490,76 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
         )
         return result
 
+    def _probe_model(self, model: str) -> str:
+        # Unlike /chat/completions, a probe honours the explicit request first,
+        # then the configured model, then the first discovered model.
+        explicit = str(model or "")
+        if explicit:
+            return explicit
+        return self._request_model("")
+
+    def probe_capabilities(self, model: str = "") -> Dict[str, Any]:
+        """Ask Ollama's /api/show what this model can do (#653)."""
+        name = self._probe_model(model)
+        url = self.base_url + "/api/show"
+        request = urllib.request.Request(
+            url,
+            data=json.dumps({"model": name}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "daythread/{}".format(__version__),
+            },
+            method="POST",
+        )
+        try:
+            response = self._fetch(request)
+        except ProviderError as exc:
+            if "returned HTTP 404" in str(exc):
+                raise _CapabilityProbeUnavailable(str(exc))
+            raise
+        try:
+            data = json.loads(response.read().decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ProviderError(
+                "local model endpoint {} did not return JSON for {!r}".format(url, name)
+            )
+        if not isinstance(data, dict):
+            raise ProviderError(
+                "local model endpoint {} returned an unexpected payload for {!r}".format(
+                    url, name
+                )
+            )
+        capabilities = data.get("capabilities")
+        if not isinstance(capabilities, list):
+            raise ProviderError(
+                "local model endpoint {} did not report a capabilities list for {!r}".format(
+                    url, name
+                )
+            )
+        context_length = 0
+        info = data.get("model_info")
+        if isinstance(info, dict):
+            for key, value in info.items():
+                if not str(key).endswith(".context_length"):
+                    continue
+                if isinstance(value, bool) or not isinstance(value, int):
+                    continue
+                if value > context_length:
+                    context_length = value
+        if context_length <= 0:
+            raise ProviderError(
+                "local model endpoint {} did not report a positive context_length "
+                "for {!r}".format(url, name)
+            )
+        return {
+            "model": name,
+            "context_length": context_length,
+            "streaming": "completion" in capabilities,
+            "json_mode": "completion" in capabilities,
+            "tool_calling": "tools" in capabilities,
+            "checked_at": utc_now(),
+        }
+
     def _get_json(self, url: str) -> Dict[str, Any]:
         request = urllib.request.Request(
             url, headers={"User-Agent": "daythread/{}".format(__version__)}, method="GET"
@@ -533,6 +603,120 @@ def local_provider(
         allow_hosts=hosts,
         egress=config["egress"],
     )
+
+
+_CAPABILITY_NAMES = ("context_length", "streaming", "json_mode", "tool_calling")
+
+
+class _CapabilityRefusal(ProviderError):
+    """A local capability refusal: never downgraded to another provider (#653)."""
+
+
+class _CapabilityProbeUnavailable(ProviderError):
+    """The runtime does not implement /api/show (older Ollama)."""
+
+
+def store_capabilities(
+    conn: sqlite3.Connection, caps: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Upsert one model's probed capabilities and return the stored object."""
+    model = str(caps["model"])
+    stored = dict(caps)
+    checked_at = str(stored.get("checked_at") or utc_now())
+    stored["checked_at"] = checked_at
+    conn.execute(
+        "INSERT INTO model_capabilities(model, caps_json, checked_at) "
+        "VALUES(?, ?, ?) "
+        "ON CONFLICT(model) DO UPDATE SET "
+        "caps_json = excluded.caps_json, checked_at = excluded.checked_at",
+        (model, json.dumps(stored, sort_keys=True), checked_at),
+    )
+    conn.commit()
+    return stored
+
+
+def get_capabilities(
+    conn: sqlite3.Connection, model: str
+) -> Optional[Dict[str, Any]]:
+    """Return the last stored capabilities for one model, or ``None``."""
+    row = conn.execute(
+        "SELECT caps_json, checked_at FROM model_capabilities WHERE model = ?",
+        (str(model),),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        caps = json.loads(row["caps_json"])
+    except (TypeError, ValueError):
+        raise _CapabilityRefusal(
+            "stored capabilities for local model {!r} are not valid JSON".format(model)
+        )
+    if not isinstance(caps, dict):
+        raise _CapabilityRefusal(
+            "stored capabilities for local model {!r} are not a JSON object".format(
+                model
+            )
+        )
+    caps = dict(caps)
+    caps.setdefault("model", str(model))
+    caps.setdefault("checked_at", str(row["checked_at"]))
+    return caps
+
+
+def require_capability(
+    conn: sqlite3.Connection,
+    model: str,
+    capability: str,
+    *,
+    minimum: Optional[int] = None,
+) -> None:
+    """Fail closed unless ``model`` has the required local capability (#653)."""
+    name = str(capability)
+    if name not in _CAPABILITY_NAMES:
+        raise ValidationError(
+            "unknown local model capability {!r}; allowed capabilities: {}".format(
+                name, ", ".join(_CAPABILITY_NAMES)
+            )
+        )
+    if minimum is not None and name != "context_length":
+        raise ValidationError("minimum is only allowed for context_length")
+    try:
+        caps = get_capabilities(conn, model)
+    except ProviderError as exc:
+        raise _CapabilityRefusal(
+            "cannot verify {} for local model {!r}: {}".format(name, model, exc)
+        )
+    if caps is None:
+        raise _CapabilityRefusal(
+            "no stored capabilities for local model {!r}; cannot require {}".format(
+                model, name
+            )
+        )
+    stored = caps.get(name)
+    if name == "context_length":
+        if isinstance(stored, bool) or not isinstance(stored, int) or stored <= 0:
+            raise _CapabilityRefusal(
+                "local model {!r} has no positive context_length (stored value {!r})".format(
+                    model, stored
+                )
+            )
+        if minimum is not None:
+            try:
+                wanted = int(minimum)
+            except (TypeError, ValueError):
+                raise ValidationError("minimum must be an integer")
+            if stored < wanted:
+                raise _CapabilityRefusal(
+                    "local model {!r} context_length {} is below the required "
+                    "minimum {} (the prompt estimate)".format(model, stored, wanted)
+                )
+        return
+    if stored is not True:
+        raise _CapabilityRefusal(
+            "local model {!r} does not support {} (stored value {!r})".format(
+                model, name, stored
+            )
+        )
 
 
 class ModelGateway:
@@ -890,6 +1074,8 @@ class ModelGateway:
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
+                if provider_name == "local.ollama":
+                    self._ensure_local_capabilities(provider, normalized)
                 for attempt in range(attempts):
                     try:
                         started = time.monotonic()
@@ -926,12 +1112,16 @@ class ModelGateway:
                             },
                         )
                         return response
+                    except _CapabilityRefusal:
+                        raise
                     except Exception:  # noqa: BLE001 - retry/fallback
                         if attempt + 1 < attempts:
                             obs.incr(self.conn, "model.retries")
                             time.sleep(config["retry_backoff"] * (2 ** attempt))
                             continue
                         raise
+            except _CapabilityRefusal:
+                raise
             except Exception as exc:  # noqa: BLE001 - try fallbacks
                 errors.append("{}: {}".format(provider_name, exc))
                 self._record_failure(provider_name, model_name, task, str(exc))
@@ -970,6 +1160,8 @@ class ModelGateway:
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
+                if provider_name == "local.ollama":
+                    self._ensure_local_capabilities(provider, normalized)
                 collected: List[str] = []
                 if hasattr(provider, "stream"):
                     iterator = provider.stream(
@@ -1008,6 +1200,8 @@ class ModelGateway:
                 obs.incr(self.conn, "model.streams")
                 obs.incr(self.conn, "model.tokens", response.prompt_tokens + response.completion_tokens)
                 return
+            except _CapabilityRefusal:
+                raise
             except Exception as exc:  # noqa: BLE001
                 if yielded:
                     raise ProviderError("model stream failed: {}".format(exc))
@@ -1026,6 +1220,48 @@ class ModelGateway:
             (day,),
         ).fetchone()
         return int(row["total"] or 0)
+
+    def _ensure_local_capabilities(self, provider, normalized) -> Optional[Dict[str, Any]]:
+        model = provider._request_model("")
+        caps = get_capabilities(self.conn, model)
+        if caps is None:
+            try:
+                caps = provider.probe_capabilities(model)
+            except _CapabilityProbeUnavailable:
+                # Older Ollama builds have no /api/show.  Plain prompts keep the
+                # pre-#653 behavior, but a tool-bearing prompt still fails closed
+                # rather than guessing that tool calling is available.
+                if any(item.get("role") == "tool" for item in normalized):
+                    raise _CapabilityRefusal(
+                        "local runtime at {} does not implement /api/show; cannot "
+                        "verify tool_calling for model {!r}".format(
+                            provider.base_url, model
+                        )
+                    )
+                return None
+            store_capabilities(self.conn, caps)
+        estimate = _estimate_tokens(json.dumps(normalized))
+        context_length = caps.get("context_length")
+        if (
+            isinstance(context_length, bool)
+            or not isinstance(context_length, int)
+            or context_length <= 0
+        ):
+            raise _CapabilityRefusal(
+                "local model {!r} has no positive context_length (stored value {!r})".format(
+                    model, context_length
+                )
+            )
+        if estimate > context_length:
+            raise _CapabilityRefusal(
+                "local model {!r} context_length {} is smaller than the prompt "
+                "estimate {}; refusing before calling /chat/completions".format(
+                    model, context_length, estimate
+                )
+            )
+        if any(item.get("role") == "tool" for item in normalized):
+            require_capability(self.conn, model, "tool_calling")
+        return caps
 
     def _provider(self, name: str, config: Dict[str, Any]):
         if name in self.providers:
@@ -1324,9 +1560,18 @@ def _validate_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 
 def _enforce_egress(provider_name: str, provider, config: Dict[str, Any]) -> None:
-    if config.get("egress") == "local_only" and not getattr(provider, "local", False):
+    if config.get("egress") != "local_only":
+        return
+    if not getattr(provider, "local", False):
         raise ProviderError(
             "egress policy local_only blocks provider {}".format(provider_name)
+        )
+    host = getattr(provider, "host", "")
+    if host and not net.is_loopback_host(host):
+        raise ProviderError(
+            "egress policy local_only blocks remote local runtime host {}".format(
+                host
+            )
         )
 
 

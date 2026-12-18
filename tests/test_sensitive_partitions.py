@@ -234,7 +234,7 @@ class SensitivityMigrationTest(unittest.TestCase):
             " '2026-12-16T00:00:00Z', 'health', '[]', '{}')"
         )
         conn.commit()
-        self.assertEqual(migrations.migrate(conn, migrations.LATEST_VERSION), 58)
+        self.assertEqual(migrations.migrate(conn, migrations.LATEST_VERSION), 59)
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(facts)")}
         self.assertIn("enc_version", columns)
         row = conn.execute("SELECT object, enc_version FROM facts WHERE id = 'f1'").fetchone()
@@ -246,7 +246,7 @@ class SensitivityMigrationTest(unittest.TestCase):
         self.assertIn("sensitive_keys", tables)
         self.assertIn("sensitive_unlocks", tables)
         # Re-applying leaves the explicit plaintext row and version untouched.
-        self.assertEqual(migrations.migrate(conn), 58)
+        self.assertEqual(migrations.migrate(conn), 59)
         row = conn.execute("SELECT object, enc_version FROM facts WHERE id = 'f1'").fetchone()
         self.assertEqual(row["object"], "plain-secret-value")
         self.assertEqual(row["enc_version"], 0)
