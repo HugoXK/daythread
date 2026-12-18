@@ -31,12 +31,17 @@ _KNOWN_FLAGS = (JOB_OBJECT_LIMIT_JOB_TIME | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
 
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 CREATE_SUSPENDED = 0x4
+STARTF_USESTDHANDLES = 0x100
+STD_INPUT_HANDLE = -10
+STD_OUTPUT_HANDLE = -11
+STD_ERROR_HANDLE = -12
 INFINITE = 0xFFFFFFFF
 WAIT_OBJECT_0 = 0
 _DWORD_MAX = 0xFFFFFFFF
 _I64_MAX = 0x7FFFFFFFFFFFFFFF
 _U64_MAX = 0xFFFFFFFFFFFFFFFF
 _FAILED_DWORD = 0xFFFFFFFF
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _LAUNCH_FAILED = 125
 
 _DWORD = ctypes.c_uint32
@@ -222,6 +227,8 @@ def _load_libraries():
     k = kernel32
     k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     k.CreateJobObjectW.restype = ctypes.c_void_p
+    k.GetStdHandle.argtypes = [ctypes.c_int]
+    k.GetStdHandle.restype = ctypes.c_void_p
     k.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                           ctypes.c_void_p, _DWORD]
     k.SetInformationJobObject.restype = ctypes.c_int
@@ -338,11 +345,21 @@ def launch(
         return _report("SetInformationJobObject", code)
     startup = STARTUPINFOW()
     startup.cb = ctypes.sizeof(STARTUPINFOW)
+    handles = []
+    for which in (STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
+        handle = _handle(kernel32.GetStdHandle(which))
+        if not handle or handle in (-1, _INVALID_HANDLE_VALUE):
+            code = int(get_last_error())
+            _close(kernel32, job)
+            return _report("GetStdHandle", code)
+        handles.append(handle)
+    startup.dwFlags = STARTF_USESTDHANDLES
+    startup.hStdInput, startup.hStdOutput, startup.hStdError = handles
     process_info = PROCESS_INFORMATION()
     buffer = ctypes.create_unicode_buffer(_command_line(argv))
     command_arg = buffer if not real else ctypes.cast(buffer, ctypes.c_wchar_p)
     if not kernel32.CreateProcessW(
-        None, command_arg, None, None, False, CREATE_SUSPENDED, None, None,
+        None, command_arg, None, None, True, CREATE_SUSPENDED, None, None,
         ctypes.byref(startup), ctypes.byref(process_info),
     ):
         code = int(get_last_error())

@@ -162,9 +162,12 @@ unconfined run. On Windows the launcher is
 `python -m daythread.sandbox_windows --spec <base64url JSON> -- <command...>`:
 it creates the job, applies the limits, starts the child with
 `CREATE_SUSPENDED`, assigns it to the job, resumes it, waits and returns the
-child's exit code. Any Win32 failure kills a created child, closes the job
-handle (killing the tree) and exits non-zero without resuming an unassigned
-child. The call order and failure paths are tested with a fake kernel32 on
+child's exit code. The launcher passes its own stdin/stdout/stderr handles
+through to the child (`GetStdHandle`, `STARTF_USESTDHANDLES`,
+`bInheritHandles=TRUE`) and fails closed when a standard handle is missing or
+invalid, so `tool_runner` output reaches the parent pipe. Any Win32 failure
+kills a created child, closes the job handle (killing the tree) and exits
+non-zero without resuming an unassigned child. The call order and failure paths are tested with a fake kernel32 on
 Linux; the native Windows test is skipped on CI (`Not run: native Windows Job
 Object test`).
 

@@ -23,11 +23,14 @@ PROCESSES = sandbox_windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
 class FakeKernel32:
     """A recording fake for the job launcher's Win32 calls."""
 
-    def __init__(self, fail=(), exit_code=7):
+    def __init__(self, fail=(), exit_code=7, std_handles=None):
         self.calls = []
         self.fail = set(fail)
         self.exit_code = exit_code
         self.captured = {}
+        self.std_handles = {-10: 10, -11: 11, -12: 12}
+        if std_handles:
+            self.std_handles.update(std_handles)
 
     def _result(self, name, ok=1):
         self.calls.append((name,))
@@ -40,6 +43,12 @@ class FakeKernel32:
         self.calls.append(("SetInformationJobObject", job, info_class, info, size))
         return 0 if "SetInformationJobObject" in self.fail else 1
 
+    def GetStdHandle(self, which):
+        self.calls.append(("GetStdHandle", which))
+        if "GetStdHandle" in self.fail:
+            return 0
+        return self.std_handles.get(which, 0)
+
     def CreateProcessW(self, app, cmdline, proc_attrs, thread_attrs, inherit,
                        flags, env, cwd, startup, process_info):
         self.calls.append(("CreateProcessW", app, cmdline, flags, env))
@@ -47,6 +56,16 @@ class FakeKernel32:
             return 0
         self.captured["command_line"] = cmdline.value
         self.captured["flags"] = flags
+        self.captured["inherit"] = inherit
+        started = ctypes.cast(
+            startup, ctypes.POINTER(sandbox_windows.STARTUPINFOW)
+        ).contents
+        self.captured["startup"] = {
+            "dwFlags": started.dwFlags,
+            "hStdInput": started.hStdInput,
+            "hStdOutput": started.hStdOutput,
+            "hStdError": started.hStdError,
+        }
         proc = ctypes.cast(
             process_info, ctypes.POINTER(sandbox_windows.PROCESS_INFORMATION)
         ).contents
@@ -172,16 +191,32 @@ class JobObjectSpecTest(unittest.TestCase):
             )
         self.assertEqual(code, 7)
         self.assertEqual(err.getvalue(), "")
-        expected = [
+        self.assertEqual(fake.names(), [
             "CreateJobObjectW",
             "SetInformationJobObject",
+            "GetStdHandle",
+            "GetStdHandle",
+            "GetStdHandle",
             "CreateProcessW",
             "AssignProcessToJobObject",
             "ResumeThread",
             "WaitForSingleObject",
             "GetExitCodeProcess",
-        ]
-        self.assertEqual([n for n in fake.names() if n in expected], expected)
+            "CloseHandle",
+            "CloseHandle",
+            "CloseHandle",
+        ])
+        self.assertEqual(
+            [c for c in fake.calls if c[0] == "GetStdHandle"],
+            [("GetStdHandle", -10), ("GetStdHandle", -11), ("GetStdHandle", -12)],
+        )
+        self.assertTrue(fake.captured["inherit"])
+        self.assertEqual(fake.captured["startup"], {
+            "dwFlags": sandbox_windows.STARTF_USESTDHANDLES,
+            "hStdInput": 10,
+            "hStdOutput": 11,
+            "hStdError": 12,
+        })
         self.assertEqual(fake.names()[-3:], ["CloseHandle"] * 3)
         self.assertEqual(
             {call[1] for call in fake.calls if call[0] == "CloseHandle"},
@@ -206,10 +241,9 @@ class JobObjectSpecTest(unittest.TestCase):
             fake.captured["command_line"],
             'C:\\Python312\\python.exe -c "print(\\"hi there\\")"',
         )
-        for api, child_created in (
-            ("SetInformationJobObject", False),
-            ("AssignProcessToJobObject", True),
-        ):
+        for api in ("SetInformationJobObject", "GetStdHandle",
+                    "AssignProcessToJobObject"):
+            child_created = api == "AssignProcessToJobObject"
             with self.subTest(api=api):
                 fake = FakeKernel32(fail={api})
                 err = io.StringIO()
@@ -232,6 +266,29 @@ class JobObjectSpecTest(unittest.TestCase):
                 else:
                     self.assertNotIn("CreateProcessW", fake.names())
                     self.assertNotIn("TerminateProcess", fake.names())
+        for which in (-10, -11, -12):
+            for bad in (0, -1, ctypes.c_void_p(-1).value):
+                with self.subTest(which=which, bad=bad):
+                    fake = FakeKernel32(std_handles={which: bad})
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        code = sandbox_windows.launch(
+                            ["python", "-c", "print(1)"],
+                            spec,
+                            kernel32=fake,
+                            advapi32=object(),
+                            get_last_error=lambda: 5,
+                        )
+                    self.assertEqual(code, sandbox_windows._LAUNCH_FAILED)
+                    self.assertIn("sandbox_windows: GetStdHandle failed "
+                                  "(Win32 error 5)", err.getvalue())
+                    self.assertNotIn("CreateProcessW", fake.names())
+                    self.assertNotIn("TerminateProcess", fake.names())
+                    self.assertIn(("CloseHandle", 100), fake.calls)
+                    self.assertEqual(
+                        fake.names().count("GetStdHandle"),
+                        { -10: 1, -11: 2, -12: 3 }[which],
+                    )
 
 
 class JobObjectPlanTest(unittest.TestCase):
