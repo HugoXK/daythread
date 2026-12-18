@@ -10,6 +10,7 @@ partition is part of the cache key and of every read.  ``secret`` and
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -47,6 +48,9 @@ DEFAULTS = {
     "model.retry_attempts": "2",
     "model.retry_backoff": "0.2",
     "model.egress": "allow",
+    # #650: optional JSON route table.  Empty means "no task routes"; the
+    # static provider/fallback chain stays in charge.
+    "model.routes": "",
     # #317: local Ollama runtime. Inert until model.provider=local.ollama.
     "model.local.base_url": "http://127.0.0.1:11434",
     "model.local.kind": "ollama",
@@ -55,6 +59,10 @@ DEFAULTS = {
     "model.local.keep_alive": "5m",
     "model.local.allow_remote": "0",
 }
+
+#: Tasks a route row may name, and the tasks ``route()``/``chat()`` accept.
+ROUTE_TASKS = ("chat", "brief", "extract", "plan", "classify")
+ROUTE_DEFAULT_MAX_LATENCY_MS = 500.0
 
 
 @dataclass
@@ -567,6 +575,190 @@ class ModelGateway:
             },
         }
 
+    def route(self, task: str, sensitivity: str = "normal") -> Dict[str, Any]:
+        """Resolve a task route without calling any provider.
+
+        Rows are filtered first (task, known provider, egress/sensitivity and
+        static constraints) and ranked second by ``(priority, provider,
+        model)``.  The result is a plain object the CLI can print: ``task``,
+        every matching row as a candidate with its verdict/reason, and
+        ``fallback`` set to ``"static-chain"`` when no row survived.
+        """
+        decision, _pairs = self._routing_decision(task, sensitivity)
+        return decision
+
+    def _known_provider_names(self) -> List[str]:
+        return sorted(set(self.providers) | {"local.ollama", "openai.compatible"})
+
+    def _provider_is_local(self, provider_name: str) -> bool:
+        provider = self.providers.get(provider_name)
+        if provider is not None:
+            return bool(getattr(provider, "local", False))
+        # local.ollama is the only built-in local provider.  The remote
+        # built-in is classified here without constructing it (which would
+        # need the API key and could have side effects).
+        return provider_name == "local.ollama"
+
+    def _route_rows(self) -> List[Dict[str, Any]]:
+        raw = _setting(self.conn, "model.routes")
+        if not raw.strip():
+            return []
+        try:
+            document = json.loads(raw)
+        except ValueError as exc:
+            raise ValidationError(
+                "model.routes is not valid JSON: {}".format(exc)
+            ) from exc
+        if not isinstance(document, dict) or not isinstance(
+            document.get("routes"), list
+        ):
+            raise ValidationError(
+                "model.routes must be a JSON object with a 'routes' list"
+            )
+        rows = document["routes"]
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise ValidationError(
+                    "model.routes[{}] must be an object".format(index)
+                )
+            try:
+                _route_task(row.get("task"))
+            except ValidationError as exc:
+                raise ValidationError(
+                    "model.routes[{}]: {}".format(index, exc)
+                ) from exc
+        return rows
+
+    def _route_candidate(
+        self,
+        index: int,
+        row: Dict[str, Any],
+        config: Dict[str, Any],
+        partition: str,
+    ):
+        label = "model.routes[{}]".format(index)
+        provider_name = row.get("provider")
+        if not isinstance(provider_name, str) or not provider_name.strip():
+            raise ValidationError("{} has no provider".format(label))
+        known = self._known_provider_names()
+        if provider_name not in known:
+            raise ValidationError(
+                "{} names unknown provider {!r}; known providers: {}".format(
+                    label, provider_name, ", ".join(known)
+                )
+            )
+        model_name = row.get("model")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValidationError("{} has no model".format(label))
+        priority = row.get("priority", 0)
+        if isinstance(priority, bool) or not isinstance(priority, (int, float)):
+            raise ValidationError(
+                "{} priority must be a number, got {!r}".format(label, priority)
+            )
+        if not math.isfinite(float(priority)):
+            raise ValidationError(
+                "{} priority must be finite, got {!r}".format(label, priority)
+            )
+        local_only = row.get("local_only", False)
+        if not isinstance(local_only, bool):
+            raise ValidationError(
+                "{} local_only must be true or false, got {!r}".format(
+                    label, local_only
+                )
+            )
+        max_cost = row.get("max_cost", 0.0)
+        if (
+            isinstance(max_cost, bool)
+            or not isinstance(max_cost, (int, float))
+            or not math.isfinite(float(max_cost))
+            or float(max_cost) < 0
+        ):
+            raise ValidationError(
+                "{} max_cost must be a finite number >= 0, got {!r}".format(
+                    label, max_cost
+                )
+            )
+        max_latency_ms = row.get("max_latency_ms", ROUTE_DEFAULT_MAX_LATENCY_MS)
+        if (
+            isinstance(max_latency_ms, bool)
+            or not isinstance(max_latency_ms, (int, float))
+            or not math.isfinite(float(max_latency_ms))
+            or float(max_latency_ms) <= 0
+        ):
+            raise ValidationError(
+                "{} max_latency_ms must be a finite number > 0, got {!r}".format(
+                    label, max_latency_ms
+                )
+            )
+        candidate = {
+            "provider": provider_name,
+            "model": model_name,
+            "priority": priority,
+            "selected": False,
+            "reason": "",
+        }
+        if self._provider_is_local(provider_name):
+            return candidate, True, ""
+        if local_only:
+            return candidate, False, "rejected: route row is local_only"
+        if config.get("egress") == "local_only":
+            return candidate, False, (
+                "rejected: egress local_only blocks remote provider"
+            )
+        if partition in SENSITIVE_PARTITIONS:
+            return candidate, False, (
+                "rejected: sensitive partition {!r} cannot route remote provider".format(
+                    partition
+                )
+            )
+        return candidate, True, ""
+
+    def _routing_decision(
+        self,
+        task: Any,
+        sensitivity: str = "normal",
+        config: Optional[Dict[str, Any]] = None,
+    ):
+        normalized_task = _route_task(task)
+        partition = cache_partition(sensitivity)
+        config = config or self.config()
+        rows = self._route_rows()
+        accepted: List[Dict[str, Any]] = []
+        rejected: List[Dict[str, Any]] = []
+        for index, row in enumerate(rows):
+            if row.get("task") != normalized_task:
+                continue
+            candidate, ok, reason = self._route_candidate(
+                index, row, config, partition
+            )
+            if ok:
+                accepted.append(candidate)
+            else:
+                candidate["selected"] = False
+                candidate["reason"] = reason
+                rejected.append(candidate)
+        accepted.sort(
+            key=lambda item: (item["priority"], item["provider"], item["model"])
+        )
+        for index, candidate in enumerate(accepted):
+            candidate["selected"] = index == 0
+            if index == 0:
+                candidate["reason"] = "selected"
+            else:
+                candidate["reason"] = "accepted; ranked after {}/{}".format(
+                    accepted[0]["provider"], accepted[0]["model"]
+                )
+        decision = {
+            "task": normalized_task,
+            "candidates": accepted + rejected,
+            "fallback": None if accepted else "static-chain",
+        }
+        pairs = [
+            (candidate["provider"], candidate["model"])
+            for candidate in accepted
+        ]
+        return decision, pairs
+
     def chat(
         self,
         messages: List[Dict[str, str]],
@@ -591,35 +783,47 @@ class ModelGateway:
             and (partition not in SENSITIVE_PARTITIONS
                  or _as_bool(config["cache_allow_sensitive"]))
         )
-        cache_key = _cache_key(
-            config["provider"],
-            config["model"],
-            normalized,
-            config["temperature"],
-            max_tokens,
-            partition,
-        )
-        if cacheable:
-            cached = self._get_cache(cache_key, partition)
-            if cached is not None:
-                self._record_usage(cached, task, ok=True, cached=True)
-                self._record_budget(cached, run_id, step_id)
-                obs.incr(self.conn, "model.cache_hits")
-                return cached
-
-        budget = config["daily_token_budget"]
-        used = self.usage_today()
-        if budget > 0 and used >= budget:
-            raise BudgetExceededError(
-                "daily token budget exhausted ({}/{}); raise model.daily_token_budget".format(used, budget)
-            )
-
-        chain = [config["provider"]]
-        if config["fallback"] and config["fallback"] not in chain:
-            chain.append(config["fallback"])
+        decision, route_pairs = self._routing_decision(task, sensitivity, config)
+        task = decision["task"]
+        chain = []
+        for pair in route_pairs:
+            if pair not in chain:
+                chain.append(pair)
+        static_pairs = [(config["provider"], config["model"])]
+        if config["fallback"]:
+            static_pairs.append((config["fallback"], config["model"]))
+        for pair in static_pairs:
+            if pair not in chain:
+                chain.append(pair)
         errors: List[str] = []
         attempts = max(1, int(config["retry_attempts"]))
-        for provider_name in chain:
+        budget_checked = False
+        for provider_name, model_name in chain:
+            cache_key = _cache_key(
+                provider_name,
+                model_name,
+                normalized,
+                config["temperature"],
+                max_tokens,
+                partition,
+            )
+            if cacheable:
+                cached = self._get_cache(cache_key, partition)
+                if cached is not None:
+                    self._record_usage(cached, task, ok=True, cached=True)
+                    self._record_budget(cached, run_id, step_id)
+                    obs.incr(self.conn, "model.cache_hits")
+                    return cached
+            if not budget_checked:
+                budget = config["daily_token_budget"]
+                used = self.usage_today()
+                if budget > 0 and used >= budget:
+                    raise BudgetExceededError(
+                        "daily token budget exhausted ({}/{}); raise model.daily_token_budget".format(
+                            used, budget
+                        )
+                    )
+                budget_checked = True
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
@@ -627,7 +831,7 @@ class ModelGateway:
                     try:
                         started = time.monotonic()
                         response = provider.complete(
-                            config["model"],
+                            model_name,
                             normalized,
                             config["temperature"],
                             int(max_tokens or config["max_tokens"]),
@@ -667,7 +871,7 @@ class ModelGateway:
                         raise
             except Exception as exc:  # noqa: BLE001 - try fallbacks
                 errors.append("{}: {}".format(provider_name, exc))
-                self._record_failure(provider_name, config["model"], task, str(exc))
+                self._record_failure(provider_name, model_name, task, str(exc))
                 obs.incr(self.conn, "model.errors")
         raise ProviderError("all model providers failed: {}".format("; ".join(errors)))
 
@@ -1026,6 +1230,17 @@ def ask_stream(
 
 def _setting(conn, key: str) -> str:
     return str(get_setting(conn, key, DEFAULTS[key]))
+
+
+def _route_task(task: Any) -> str:
+    value = str(task)
+    if value not in ROUTE_TASKS:
+        raise ValidationError(
+            "task must be one of {}, got {!r}".format(
+                ", ".join(ROUTE_TASKS), value
+            )
+        )
+    return value
 
 
 def _validate_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:

@@ -23,6 +23,7 @@
 | `dt task list [--json]` | list local tasks |
 | `dt model list\|usage` | model config and usage |
 | `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
+| `dt model route --task T [--sensitivity P] [--explain] [--json]` | resolve and explain the route for a task (see below) |
 | `dt model local list\|status [--json]` | local Ollama models and runtime health (see below) |
 | `dt bench [--facts N] [--runs N]` | Daythread Bench v0 |
 | `dt bench --suite S --repeat N --warmup N [--baseline]` | suite gate (see below) |
@@ -63,6 +64,85 @@ dt model cache clear --expired-only  # drop only cold rows
 so a cleared entry is re-fetched on the next identical prompt; nothing
 canonical is deleted. A full clear is audited as `model.cache_cleared` with the
 removed count, and the partition is recorded when one was named.
+
+## Task model routing
+
+`model.provider` plus `model.fallback` remain the static chain. The optional
+`model.routes` setting adds a task-to-candidate route table. It is JSON in the
+existing settings key/value store, so it needs no migration:
+
+```json
+{"routes": [
+  {"task": "extract", "provider": "local.echo", "model": "echo-1",
+   "priority": 1, "local_only": true, "max_cost": 0.0,
+   "max_latency_ms": 500}
+]}
+```
+
+A row names:
+
+| Field | Meaning |
+|---|---|
+| `task` | one of `chat`, `brief`, `extract`, `plan`, `classify` |
+| `provider` | a known provider: `local.echo`, `local.ollama`, `openai.compatible`, or a registered provider |
+| `model` | the model id passed to that provider |
+| `priority` | ascending numeric rank; default `0` |
+| `local_only` | when true the row may not select a remote provider; default `false` |
+| `max_cost` | declared non-negative cost limit; default `0.0` |
+| `max_latency_ms` | declared positive latency limit; default `500` |
+
+`max_cost` and `max_latency_ms` are validated declarations in this slice; cost
+and latency telemetry that could enforce or score them arrives with slice 2.
+The key is absent or empty by default, and a task with no matching rows uses
+the static chain exactly as before.
+
+Selection is deterministic and happens before any provider call. Matching rows
+are filtered first: an unknown task, unknown provider, malformed row, or an
+invalid `max_cost`/`max_latency_ms` is a `ValidationError`; a remote row is
+rejected when the row is `local_only`, when the effective egress is
+`local_only` (including safe mode), or when the sensitivity partition is
+`health` or `secret`. Surviving rows rank by `(priority, provider, model)`,
+and the first is selected. The route object returned by
+`ModelGateway.route(task, sensitivity="normal")` is:
+
+```json
+{"task": "chat", "candidates": [
+  {"provider": "local.echo", "model": "echo-1", "priority": 1,
+   "selected": true, "reason": "selected"}
+], "fallback": null}
+```
+
+`candidates` contains every matching row with its verdict; `selected` marks
+the first survivor only. If routes exist for the task but every row is
+filtered out, `fallback` is `"static-chain"` and the rejection reasons stay on
+the candidates. `chat()` calls accepted candidates in ranked order and then the
+existing static fallback, and computes the cache key for the resolved
+provider/model actually used so one route cannot read or write another
+provider's cache row. Response, usage and audit rows name the resolved
+provider/model and the task.
+
+```sh
+dt config set model.routes '{"routes":[{"task":"brief","provider":"local.echo","model":"echo-1","priority":1,"local_only":true,"max_cost":0.0,"max_latency_ms":500}]}'
+dt model route --task brief
+dt model route --task brief --explain
+dt model route --task brief --sensitivity health --json
+```
+
+`dt model route` prints the selected provider/model. `--explain` adds one line
+per candidate with its priority, selected flag and reason:
+
+```
+selected: local.echo/echo-1
+candidate 1: local.echo/echo-1 priority=1 selected=yes reason=selected
+candidate 2: openai.compatible/gpt-4.1 priority=0 selected=no reason=rejected: egress local_only blocks remote provider
+```
+
+When no row survives, the first line is
+`selected: <provider>/<model> (static chain)` and `fallback: static-chain`
+follows. `--json` prints the route object instead of the human lines, and an
+unknown task exits non-zero with the `ValidationError` message. The table is
+read at request time; deleting the `model.routes` setting restores the static
+chain without a migration or data rollback.
 
 ## Deprecation policy
 

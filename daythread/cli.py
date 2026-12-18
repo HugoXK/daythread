@@ -1432,6 +1432,23 @@ def build_parser() -> argparse.ArgumentParser:
     cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
     cache_clear.add_argument("--partition", default=None, help="only this partition")
     cache_clear.add_argument("--expired-only", action="store_true")
+    model_route = model_sub.add_parser(
+        "route", help="resolve the configured route for a task"
+    )
+    model_route.add_argument("--task", required=True, help="task to resolve")
+    model_route.add_argument(
+        "--sensitivity",
+        default="normal",
+        help="sensitivity partition the task belongs to (default: normal)",
+    )
+    model_route.add_argument(
+        "--explain",
+        action="store_true",
+        help="print every matching candidate and its accepted/rejected reason",
+    )
+    model_route.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     model_local = model_sub.add_parser("local", help="local Ollama runtime (discovery and health)")
     model_local_sub = model_local.add_subparsers(dest="model_local_cmd", required=True)
     model_local_list = model_local_sub.add_parser(
@@ -4951,6 +4968,42 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
                 ", expired only" if args.expired_only else "",
             )
         )
+    elif args.model_cmd == "route":
+        gateway = models.ModelGateway(conn, home=home)
+        decision = gateway.route(args.task, sensitivity=args.sensitivity)
+        if args.as_json:
+            _print_json(decision)
+            return
+        selected = next(
+            (item for item in decision["candidates"] if item["selected"]), None
+        )
+        if selected is None:
+            config = gateway.config()
+            print(
+                "selected: {}/{} (static chain)".format(
+                    config["provider"], config["model"]
+                )
+            )
+        else:
+            print(
+                "selected: {}/{}".format(
+                    selected["provider"], selected["model"]
+                )
+            )
+        if decision["fallback"]:
+            print("fallback: {}".format(decision["fallback"]))
+        if args.explain:
+            for index, item in enumerate(decision["candidates"], 1):
+                print(
+                    "candidate {}: {}/{} priority={} selected={} reason={}".format(
+                        index,
+                        item["provider"],
+                        item["model"],
+                        item["priority"],
+                        "yes" if item["selected"] else "no",
+                        item["reason"],
+                    )
+                )
     elif args.model_cmd == "local":
         _model_local(args, conn)
     elif args.model_cmd == "list":
