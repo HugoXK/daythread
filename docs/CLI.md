@@ -291,8 +291,11 @@ and mirrored in `<db>.encryption`, because the settings table lives inside the
 database and a pre-key reader must know the mode; `dt config set db.encryption`
 updates both.
 
-`dt db encrypt --check [--json]` is read-only (no home, DB, WAL or sidecar
-writes). JSON fields are exactly `driver` (`sqlite3|pysqlcipher3|absent`),
+`dt db encrypt --check [--json]` writes no schema, data, settings or sidecar
+(`<db>.encryption`). SQLite may create/refresh `<db>-shm`; with no writer
+and a pending `-wal`, keyed open may recover/checkpoint it into the DB
+(standard WAL; no data loss/key exposure). JSON fields are exactly `driver`
+(`sqlite3|pysqlcipher3|absent`),
 `cipher_version` (string or null), `configured` (`plaintext|sqlcipher`),
 `database` (`plaintext|sqlcipher|unknown`) and `ok`. A SQLite header means
 plaintext; otherwise `sqlcipher` only when a driver is present and a keyed
@@ -304,7 +307,7 @@ never prints the key.
 With `db.encryption = sqlcipher`, every open fails closed: absent driver/key,
 wrong key, plaintext DB while `sqlcipher` configured, encrypted DB while
 `plaintext` configured, or sidecar/settings disagreement raises
-`DatabaseEncryptionError`; no plaintext open/write or fallback. A keyed open
+`DatabaseEncryptionError`; no plaintext open/write or fallback. Setting it on a plaintext DB fails closed until PR2 conversion. A keyed open
 applies `PRAGMA key = "x'<64 lowercase hex>'"` from the 32-byte home root key
 (keychain or `master.key`; see `dt keys`) before any other statement and
 verifies with `SELECT count(*) FROM sqlite_master`. Key bytes never appear in

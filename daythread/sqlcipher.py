@@ -118,7 +118,8 @@ def _probe_plaintext(path: Path) -> Tuple[bool, Optional[str]]:
     Opening the database file directly in Python would close an unrelated file
     descriptor to the same inode and, under POSIX record locking, drop the
     locks held by live SQLite connections in this process.  SQLite's read-only
-    opener keeps WAL coordination intact and creates no side files.
+    opener keeps WAL coordination intact (it may create/refresh `-shm`); a keyed
+    open may recover a pending `-wal` into the DB (standard SQLite WAL behaviour).
     """
     if not path.exists() or path.stat().st_size == 0:
         return True, None
