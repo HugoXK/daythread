@@ -117,9 +117,7 @@ def encrypt_field(key: bytes, plaintext: str, *, table: str, column: str, row_id
         str(plaintext).encode("utf-8"),
         _field_aad(table, column, row_id, sensitivity, version),
     )
-    return "{}{}:{}:{}".format(
-        ENVELOPE_PREFIX, version, _b64(nonce), _b64(ciphertext)
-    )
+    return "{}{}:{}:{}".format(ENVELOPE_PREFIX, version, _b64(nonce), _b64(ciphertext))
 
 
 def decrypt_field(key: bytes, value: Any, *, table: str, column: str, row_id: str, sensitivity: str, version: Optional[int] = None) -> str:
