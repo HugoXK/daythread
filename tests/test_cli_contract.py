@@ -83,6 +83,7 @@ DOCUMENTED_JSON_ARGV = [
     ["memory", "key", "status"],
     ["memory", "key", "rotate", "--sensitivity", "health"],
     ["keys", "status"],
+    ["keys", "storage", "--to", "fallback"],
     ["flags", "reset", "flag"],
     ["flags", "set", "flag", "on"],
     ["model", "local", "list"],

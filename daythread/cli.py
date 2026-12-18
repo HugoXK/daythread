@@ -570,13 +570,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     keys_p = sub.add_parser(
-        "keys", help="inspect root-key storage and per-sensitivity key versions"
+        "keys", help="inspect and switch root-key storage (keychain or fallback file)"
     )
     keys_sub = keys_p.add_subparsers(dest="keys_cmd", required=True)
     keys_status = keys_sub.add_parser(
         "status", help="show root-key storage and per-sensitivity key versions"
     )
     _json_option(keys_status)
+    keys_storage = keys_sub.add_parser(
+        "storage",
+        help="copy the existing root key to keychain or master.key (verified readback)",
+        description=(
+            "Copy the existing 32-byte root key to the chosen storage and verify the "
+            "readback. --remove-source deletes the other copy only after verification; "
+            "deleting the last root-key copy is irreversible and makes wrapped secrets "
+            "and sensitivity keys unrecoverable."
+        ),
+    )
+    keys_storage.add_argument("--to", required=True, choices=("keychain", "fallback"))
+    keys_storage.add_argument(
+        "--remove-source",
+        action="store_true",
+        help="delete the other copy after verified readback (irreversible if it was the last copy)",
+    )
+    _json_option(keys_storage)
 
     entity_p = sub.add_parser(
         "entity", help="inspect, merge, and split the entity graph"
@@ -2405,7 +2422,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         path = Path(args.path).expanduser()
         if args.verify:
             info = backup.verify_backup(
-                path, home=home, passphrase=_backup_passphrase(args)
+                path, home=home, passphrase=_backup_passphrase(args), conn=conn
             )
             _print_json(info) if args.as_json else print(
                 "backup OK: {} ({} fact(s), schema v{})".format(
@@ -2573,35 +2590,6 @@ def _entity(args: argparse.Namespace, conn) -> None:
                 print("removed alias {!r}".format(normalized))
 
 
-def _keys(args: argparse.Namespace, conn, home) -> None:
-    if args.keys_cmd != "status":  # pragma: no cover - the parser pins it
-        raise ValidationError("unknown keys command: {}".format(args.keys_cmd))
-    versions = {}
-    for item in sensitivity.SENSITIVITIES:
-        rows = conn.execute(
-            "SELECT version, created_at, retired_at FROM sensitive_keys "
-            "WHERE sensitivity = ? ORDER BY version",
-            (item,),
-        ).fetchall()
-        entries = [
-            {"version": int(r["version"]), "created_at": r["created_at"],
-             "retired_at": r["retired_at"], "active": r["retired_at"] is None}
-            for r in rows
-        ]
-        active = next((e["version"] for e in reversed(entries) if e["active"]), None)
-        versions[item] = {"active_version": active, "versions": entries}
-    payload = {"root_key": crypto.inspect_root_key(home), "versions": versions}
-    if args.as_json:
-        _print_json(payload)
-        return
-    root = payload["root_key"]
-    print("root key:    {} ({})".format(root["storage"], root["mechanism"]))
-    print("home key id: {}  fallback file: {}".format(
-        root["home_key_id"], "yes" if root["fallback_file_present"] else "no"))
-    for item, data in versions.items():
-        print("{}: active v{} ({} version(s))".format(item, data["active_version"], len(data["versions"])))
-
-
 def _memory_key(args: argparse.Namespace, conn, home) -> None:
     ring = sensitivity.SensitiveKeyRing(conn, home)
     if args.key_cmd == "rotate":
@@ -2640,6 +2628,65 @@ def _memory_key(args: argparse.Namespace, conn, home) -> None:
         for row in data["versions"]:
             state = "active" if row["active"] else "retired"
             print("{} v{} {}".format(item, row["version"], state))
+
+
+def _keys(args: argparse.Namespace, conn, home) -> None:
+    if args.keys_cmd == "status":
+        versions = {}
+        for item in sensitivity.SENSITIVITIES:
+            rows = conn.execute(
+                "SELECT version, created_at, retired_at FROM sensitive_keys "
+                "WHERE sensitivity = ? ORDER BY version",
+                (item,),
+            ).fetchall()
+            entries = [
+                {
+                    "version": int(row["version"]),
+                    "created_at": row["created_at"],
+                    "retired_at": row["retired_at"],
+                    "active": row["retired_at"] is None,
+                }
+                for row in rows
+            ]
+            active = next(
+                (entry["version"] for entry in reversed(entries) if entry["active"]),
+                None,
+            )
+            versions[item] = {"active_version": active, "versions": entries}
+        payload = {"root_key": crypto.inspect_root_key(home), "versions": versions}
+        if args.as_json:
+            _print_json(payload)
+            return
+        root = payload["root_key"]
+        print("root key:    {} ({})".format(root["storage"], root["mechanism"]))
+        print(
+            "home key id: {}  fallback file: {}".format(
+                root["home_key_id"], "yes" if root["fallback_file_present"] else "no"
+            )
+        )
+        for item, data in versions.items():
+            print(
+                "{}: active v{} ({} version(s))".format(
+                    item, data["active_version"], len(data["versions"])
+                )
+            )
+        return
+    if args.keys_cmd != "storage":  # pragma: no cover - the parser pins it
+        raise ValidationError("unknown keys command: {}".format(args.keys_cmd))
+    report = crypto.switch_root_key_storage(
+        home, args.to, conn, remove_source=args.remove_source
+    )
+    if args.as_json:
+        _print_json(report)
+        return
+    print(
+        "root key moved from {} to {} ({}), readback verified{}".format(
+            report["from"],
+            report["to"],
+            report["mechanism"],
+            "; source removed" if report["remove_source"] else "",
+        )
+    )
 
 
 def _memory(args: argparse.Namespace, conn, home) -> None:
@@ -3673,7 +3720,7 @@ def _receipt(args: argparse.Namespace, conn) -> None:
         # A signed document is always JSON: Markdown would have to re-serialise
         # it, and the verifier only reads the JSON form.
         data = receipt.build_approval_receipt(
-            conn, args.run_id, _approval_receipt_key(args)
+            conn, args.run_id, _approval_receipt_key(args, conn)
         )
         text = receipt.to_json(data)
     else:
@@ -3687,10 +3734,10 @@ def _receipt(args: argparse.Namespace, conn) -> None:
             raise ValueError("cannot write receipt: {}".format(exc))
 
 
-def _approval_receipt_key(args: argparse.Namespace) -> bytes:
+def _approval_receipt_key(args: argparse.Namespace, conn=None) -> bytes:
     """The HMAC key for approval receipts, derived from the device master key."""
     home = Path(args.home).expanduser().resolve()
-    return receipt.approval_receipt_key(crypto.load_or_create_master_key(home))
+    return receipt.approval_receipt_key(crypto.load_or_create_master_key(home, conn))
 
 
 def _verify_receipt(args: argparse.Namespace, conn) -> None:
@@ -3713,7 +3760,7 @@ def _verify_receipt(args: argparse.Namespace, conn) -> None:
             raise ValueError("receipt is not valid JSON: {}".format(exc))
         if isinstance(data, dict) and data.get("kind") == "approval-receipt":
             result = receipt.verify_approval_receipt(
-                data, _approval_receipt_key(args)
+                data, _approval_receipt_key(args, conn)
             )
         else:
             result = receipt.verify_receipt(data)
@@ -6046,12 +6093,39 @@ def _restore_drill(args: argparse.Namespace) -> int:
         # The signed-bundle check reads the home's master key; keep the same
         # home resolution as the normal restore path, but never open the DB.
         home.mkdir(parents=True, exist_ok=True)
-    report = backup.drill_backup(
-        Path(args.path).expanduser(),
-        home=home,
-        passphrase=_backup_passphrase(args),
-        verify_signature=not args.trust,
-    )
+    mem = connect(Path(":memory:"))
+    init_db(mem)
+    live_db = home / "daythread.db"
+    setting = None
+    if live_db.exists():
+        try:
+            ro = sqlite3.connect(live_db.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                row = ro.execute(
+                    "SELECT value FROM settings WHERE key = ?",
+                    (crypto.KEY_STORAGE_SETTING,),
+                ).fetchone()
+                setting = row[0] if row is not None else None
+            finally:
+                ro.close()
+        except sqlite3.Error:
+            setting = None
+    if setting is not None:
+        mem.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
+            (crypto.KEY_STORAGE_SETTING, setting),
+        )
+        mem.commit()
+    try:
+        report = backup.drill_backup(
+            Path(args.path).expanduser(),
+            home=home,
+            passphrase=_backup_passphrase(args),
+            verify_signature=not args.trust,
+            conn=mem,
+        )
+    finally:
+        mem.close()
     if args.as_json:
         _print_json(report)
     else:

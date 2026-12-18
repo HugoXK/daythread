@@ -9,7 +9,7 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import keychain
+from . import keychain, obs
 from .db import get_setting, utc_now
 from .errors import (
     DaythreadError,
@@ -264,6 +264,25 @@ def _create_master_file(home: Path, key: bytes) -> bytes:
     return key
 
 
+def _set_keychain_metric(conn: Optional[sqlite3.Connection], available: bool) -> None:
+    if conn is not None:
+        obs.set_metric(conn, "keys.keychain_status", 1.0 if available else 0.0)
+
+
+def _record_fallback(
+    conn: Optional[sqlite3.Connection], mechanism: str, reason: str
+) -> None:
+    if conn is None:
+        return
+    obs.audit(
+        conn,
+        "keys.fallback_used",
+        target="root_key",
+        detail={"mechanism": mechanism, "reason": reason},
+    )
+    obs.incr(conn, "keys.fallback_used", 1.0)
+
+
 def load_master_key_material(
     home: Path, conn: Optional[sqlite3.Connection] = None
 ) -> bytes:
@@ -271,7 +290,7 @@ def load_master_key_material(
 
     ``auto`` prefers a keychain entry, then an existing ``master.key``, then
     creates in the keychain when the mechanism is available and only then falls
-    back to a 0600 file.  ``keychain`` never
+    back to a 0600 file with explicit audit and metrics.  ``keychain`` never
     reads or creates the file; ``fallback`` never touches the keychain.
     """
     home = Path(home)
@@ -283,6 +302,7 @@ def load_master_key_material(
         return _create_master_file(home, random_bytes(KEY_LENGTH))
     backend = keychain.default_backend(home)
     available = bool(backend is not None and backend.available())
+    _set_keychain_metric(conn, available)
     if policy == "keychain":
         if not available:
             raise KeyUnavailable(
@@ -308,6 +328,7 @@ def load_master_key_material(
             return entry
         file_key = _read_master_file(home)
         if file_key is not None:
+            _record_fallback(conn, backend.mechanism, "file_present_without_keychain_entry")
             return file_key
         key = random_bytes(KEY_LENGTH)
         backend.set(key)
@@ -323,8 +344,10 @@ def load_master_key_material(
         return key
     file_key = _read_master_file(home)
     if file_key is not None:
+        _record_fallback(conn, "none", "keychain_unavailable")
         return file_key
     key = _create_master_file(home, random_bytes(KEY_LENGTH))
+    _record_fallback(conn, "none", "keychain_unavailable")
     return key
 
 
@@ -355,6 +378,82 @@ def inspect_root_key(home: Path) -> Dict[str, object]:
         "mechanism": mechanism,
         "home_key_id": keychain.home_key_id(home),
         "fallback_file_present": (home / "master.key").exists(),
+    }
+
+
+def switch_root_key_storage(
+    home: Path,
+    to: str,
+    conn: Optional[sqlite3.Connection] = None,
+    remove_source: bool = False,
+) -> Dict[str, object]:
+    """Move the existing root key to ``keychain`` or ``fallback`` with readback."""
+    home = Path(home)
+    if to not in ("keychain", "fallback"):
+        raise ValidationError("keys storage target must be keychain or fallback")
+    backend = keychain.default_backend(home)
+    available = bool(backend is not None and backend.available())
+    entry = backend.get() if available else None
+    file_key = _read_master_file(home)
+    if entry is not None and file_key is not None and not hmac.compare_digest(entry, file_key):
+        raise RootKeyMismatch("root key mismatch between the OS keychain and master.key")
+    key = entry if entry is not None else file_key
+    if key is None:
+        raise ValidationError("no root key exists for this home; nothing to store")
+    if entry is not None and file_key is not None:
+        source = "keychain+fallback"
+    elif entry is not None:
+        source = "keychain"
+    else:
+        source = "fallback"
+    if to == "keychain":
+        if not available:
+            raise KeyUnavailable(
+                "root key storage target keychain is unavailable on this platform"
+            )
+        if entry is None:
+            backend.set(key)
+        readback = backend.get()
+        if readback is None or not hmac.compare_digest(readback, key):
+            if entry is None:
+                try:
+                    backend.delete()
+                except Exception:  # noqa: BLE001 - best-effort rollback of a fresh entry
+                    pass
+            raise KeychainError(
+                "{} readback failed; storage unchanged".format(backend.mechanism)
+            )
+        if remove_source and file_key is not None:
+            (home / "master.key").unlink()
+        mechanism = backend.mechanism
+    else:
+        created = file_key is None
+        if created:
+            _create_master_file(home, key)
+        readback = _read_master_file(home)
+        if readback is None or not hmac.compare_digest(readback, key):
+            if created:
+                try:
+                    (home / "master.key").unlink()
+                except OSError:
+                    pass
+            raise KeychainError("master.key readback failed; storage unchanged")
+        if remove_source and entry is not None:
+            backend.delete()
+        mechanism = "file"
+    if conn is not None:
+        obs.audit(
+            conn,
+            "keys.storage_changed",
+            target="root_key",
+            detail={"from": source, "to": to, "mechanism": mechanism},
+        )
+    return {
+        "from": source,
+        "to": to,
+        "mechanism": mechanism,
+        "verified": True,
+        "remove_source": bool(remove_source),
     }
 
 

@@ -117,7 +117,7 @@ class SensitiveKeyRing:
     def __init__(self, conn: sqlite3.Connection, home: Path) -> None:
         self.conn = conn
         self.home = Path(home)
-        self._master = load_or_create_master_key(self.home)
+        self._master = load_or_create_master_key(self.home, self.conn)
 
     def active_version(self, sensitivity: str) -> Optional[int]:
         _check_sensitivity(sensitivity)

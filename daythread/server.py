@@ -930,6 +930,7 @@ def _make_handler(
                         fact_filters,
                         cursor,
                         key_arity=4 if q else 2,
+                        conn=conn,
                     )
                     if cursor
                     else None
@@ -982,6 +983,7 @@ def _make_handler(
                                 entry["fact_id"],
                             ],
                             as_of=moment.isoformat(),
+                            conn=conn,
                         )
                     return _paged_result(page, next_cursor, cursor is not None)
                 before = (cursor_payload or {}).get("k")
@@ -999,7 +1001,7 @@ def _make_handler(
                 if len(rows) > limit and limit:
                     last = rows[limit - 1]
                     next_cursor = paging.encode(
-                        home, "facts", fact_filters, [last["updated_at"], last["id"]]
+                        home, "facts", fact_filters, [last["updated_at"], last["id"]], conn=conn
                     )
                 return _paged_result(rows[:limit], next_cursor, cursor is not None)
             if method == "POST" and path == "/v1/facts":
@@ -1270,7 +1272,7 @@ def _make_handler(
                 stale = query.get("stale", ["0"])[0] in ("1", "true", "yes")
                 run_filters = {"stale": stale}
                 cursor_payload = (
-                    paging.decode(home, "runs", run_filters, cursor)
+                    paging.decode(home, "runs", run_filters, cursor, conn=conn)
                     if cursor
                     else None
                 )
@@ -1289,6 +1291,7 @@ def _make_handler(
                                 "runs",
                                 run_filters,
                                 [rows[limit - 1]["updated_at"], rows[limit - 1]["id"]],
+                                conn=conn,
                             )
                         return _paged_result(
                             [runtime.display_run(item) for item in rows[:limit]],
@@ -1308,7 +1311,7 @@ def _make_handler(
                 if len(rows) > limit and limit:
                     last = rows[limit - 1]
                     next_cursor = paging.encode(
-                        home, "runs", run_filters, [last["created_at"], last["id"]]
+                        home, "runs", run_filters, [last["created_at"], last["id"]], conn=conn
                     )
                 return _paged_result(
                     [runtime.display_run(item) for item in rows[:limit]],
@@ -1600,7 +1603,7 @@ def _make_handler(
                     )
                 notification_filters: Dict[str, Any] = {}
                 cursor_payload = (
-                    paging.decode(home, "notifications", notification_filters, cursor)
+                    paging.decode(home, "notifications", notification_filters, cursor, conn=conn)
                     if cursor
                     else None
                 )
@@ -1618,6 +1621,7 @@ def _make_handler(
                         "notifications",
                         notification_filters,
                         [last["ts"], last["id"]],
+                        conn=conn,
                     )
                 return _paged_result(rows[:limit], next_cursor, cursor is not None)
             if method == "POST" and path == "/v1/tick":

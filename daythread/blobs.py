@@ -292,7 +292,7 @@ def add_bytes(
     payload = bytes(data)
     if len(payload) > MAX_MANIFEST_CHUNKS * MAX_CHUNK_SIZE:
         raise ValidationError("blob is larger than the manifest entry cap allows")
-    master_key = crypto.load_master_key_material(home)
+    master_key = crypto.load_master_key_material(home, conn)
     blob_id = _blob_id(master_key, payload, size)
     existing = conn.execute("SELECT * FROM blobs WHERE id = ?", (blob_id,)).fetchone()
     if existing is not None and existing["deleted_at"] is None:
@@ -417,7 +417,7 @@ def restore(
     dest = base / relative
     if not dest.resolve().is_relative_to(base_resolved):
         raise ValidationError("blob restore path escapes the blob root")
-    master_key = crypto.load_master_key_material(home)
+    master_key = crypto.load_master_key_material(home, conn)
     plaintext = _decrypt_manifest(conn, home, manifest, master_key)
     if not hmac.compare_digest(
         _blob_id(master_key, plaintext, int(manifest["chunk_size"])),

@@ -130,7 +130,7 @@ def create_backup(
         bundle = {"format": FORMAT, "checksum": checksum, "data": data}
         if crypto.HAVE_CRYPTO:
             bundle["signature_alg"] = "hmac-sha256"
-            bundle["signature"] = _signature(data, home)
+            bundle["signature"] = _signature(data, home, conn)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = directory / "daythread-{}.json".format(stamp)
     path.write_text(
@@ -146,6 +146,7 @@ def load_backup(
     home: Optional[Path] = None,
     verify_signature: bool = True,
     passphrase: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> Dict[str, Any]:
     path = Path(path)
     try:
@@ -174,7 +175,7 @@ def load_backup(
             raise BackupError("backup is signed but cryptography is not installed")
         if home is None:
             raise BackupError("backup is signed; provide the daythread home to verify")
-        if not hmac.compare_digest(signature, _signature(data, Path(home))):
+        if not hmac.compare_digest(signature, _signature(data, Path(home), conn)):
             raise BackupError("backup signature mismatch")
     if int(data.get("schema_version", 0)) > migrations.LATEST_VERSION:
         raise BackupError("backup was created by a newer schema")
@@ -197,6 +198,7 @@ def restore_backup(
             home=home,
             verify_signature=verify_signature,
             passphrase=passphrase,
+            conn=conn,
         ),
         replace=replace,
         report=report,
@@ -277,8 +279,9 @@ def verify_backup(
     path: Path,
     home: Optional[Path] = None,
     passphrase: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> Dict[str, Any]:
-    data = load_backup(path, home=home, passphrase=passphrase)
+    data = load_backup(path, home=home, passphrase=passphrase, conn=conn)
     return {
         "format": data["format"],
         "schema_version": data["schema_version"],
@@ -294,6 +297,7 @@ def drill_backup(
     passphrase: Optional[str] = None,
     verify_signature: bool = True,
     now: Optional[datetime] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> Dict[str, Any]:
     """Restore a backup into an isolated temporary home and verify it (#115).
 
@@ -304,7 +308,7 @@ def drill_backup(
     started = time.monotonic()
     path = Path(path)
     data = load_backup(
-        path, home=home, passphrase=passphrase, verify_signature=verify_signature
+        path, home=home, passphrase=passphrase, verify_signature=verify_signature, conn=conn
     )
     try:
         created_at = _utc_timestamp(data.get("created_at"))
@@ -600,8 +604,10 @@ def _checksum(data: Dict[str, Any]) -> str:
     return sha256(canonical(data).encode("utf-8")).hexdigest()
 
 
-def _signature(data: Dict[str, Any], home: Path) -> str:
-    key = crypto.load_or_create_master_key(Path(home))
+def _signature(
+    data: Dict[str, Any], home: Path, conn: Optional[sqlite3.Connection] = None
+) -> str:
+    key = crypto.load_or_create_master_key(Path(home), conn)
     return hmac.new(
         key, canonical(data).encode("utf-8"), hashlib.sha256
     ).hexdigest()

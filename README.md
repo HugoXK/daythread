@@ -64,7 +64,9 @@ coverage, 75% gate), not feature breadth.
   merge or replace restore, and an isolated verified drill (`restore --drill`).
 - **Secrets**: optional AES-256-GCM + scrypt vault with a `0600` master key,
   and `secret:` references for MCP environment variables. The root key can live
-  in the OS keychain with explicit fallback; `dt keys status` reports storage.
+  in the OS keychain (macOS `security`, Linux `secret-tool`, Windows Credential
+  Manager) with an explicit audited fallback to `master.key`; `dt keys status`
+  reports storage and `dt keys storage --to` copies it with readback.
 - **E2EE sync**: passphrase-encrypted bundles, verify/import, plus a
   self-hosted relay (`dt relay serve`) for multi-device push/pull; secrets stay
   device-local and the relay only sees ciphertext.
@@ -525,9 +527,9 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
 - **API**: Host allowlist, persistent rate limits, no internal error details.
 - **MCP**: executable allowlist plus a scoped child environment.
 - **Secrets**: encrypted with AES-GCM; the master key is `0600` and never
-  leaves the device. It can live in the OS keychain; `key.storage=keychain`
-  fails closed instead of falling back. `secret:` references keep literals out
-  of MCP configs.
+  leaves the device. It can be stored in the OS keychain; auto fallback to the
+  `0600` file is audited, and `key.storage=keychain` fails closed instead of
+  falling back. `secret:` references keep literals out of MCP configs.
 - **E2EE sync**: bundles are authenticated with AES-GCM; secrets are excluded
   from sync by design.
 - **OAuth**: authorization-code + PKCE, `state` validation, loopback-only
