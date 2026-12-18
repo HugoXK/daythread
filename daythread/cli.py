@@ -5035,14 +5035,24 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
             print("fallback: {}".format(decision["fallback"]))
         if args.explain:
             for index, item in enumerate(decision["candidates"], 1):
+                health = item["health"]
                 print(
-                    "candidate {}: {}/{} priority={} selected={} reason={}".format(
+                    "candidate {}: {}/{} priority={} selected={} reason={} "
+                    "breaker={} state={} success_rate={:.3f} latency_ms={:.1f} "
+                    "samples={} consecutive_failures={} retry_after={}".format(
                         index,
                         item["provider"],
                         item["model"],
                         item["priority"],
                         "yes" if item["selected"] else "no",
                         item["reason"],
+                        health["breaker"],
+                        health["breaker"],
+                        health["success_rate"],
+                        health["ewma_latency_ms"],
+                        health["samples"],
+                        health["consecutive_failures"],
+                        health["retry_after"] or "-",
                     )
                 )
     elif args.model_cmd == "local":
