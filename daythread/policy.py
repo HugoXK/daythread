@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
+from . import ledger, obs
+
 RISKS = ("read", "write", "external", "destructive")
 DECISIONS = ("allow", "ask", "deny")
 
@@ -38,11 +40,30 @@ def set_policy(conn: sqlite3.Connection, risk: str, decision: str) -> None:
         raise ValueError(
             "unknown decision: {} (expected one of {})".format(decision, ", ".join(DECISIONS))
         )
-    conn.execute(
-        "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
-        ("policy.{}".format(risk), decision),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
+            ("policy.{}".format(risk), decision),
+        )
+        ledger.append_event(
+            conn,
+            "policy",
+            "policy.updated",
+            {"risk": risk, "decision": decision},
+            commit=False,
+        )
+        obs.audit(
+            conn,
+            "policy.updated",
+            actor="user",
+            target="policy.{}".format(risk),
+            detail={"risk": risk, "decision": decision},
+            commit=False,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def decide(conn: sqlite3.Connection, risk: str) -> str:

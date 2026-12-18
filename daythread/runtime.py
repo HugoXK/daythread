@@ -925,6 +925,37 @@ def _policy_rules(
     return policy.compile_legacy(policy.load_policy(conn)), None, None
 
 
+def _audit_policy_denied(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    item: Dict[str, Any],
+    trace: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Write one audit row for a denied gate step (#50 S1)."""
+    detail: Dict[str, Any] = {
+        "step_id": step["id"],
+        "tool": step["tool"],
+        "risk": item["risk"],
+        "decision": "deny",
+        "rule_id": item.get("rule_id"),
+        "reason": item.get("reason"),
+        "policy_version": item.get("policy_version"),
+    }
+    trace_id = None
+    if trace is not None:
+        trace_id = trace.get("trace_id")
+        if trace.get("run_id") is not None:
+            detail["run_id"] = trace["run_id"]
+    obs.audit(
+        conn,
+        "policy.denied",
+        actor="agent",
+        target=step["id"],
+        detail=detail,
+        trace_id=trace_id,
+    )
+
+
 def _decisions(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
@@ -961,6 +992,7 @@ def _decisions(
                 item["taint_sources"] = taint_store.source_ids(step_sources)
                 if step_missing:
                     item["taint_missing"] = step_missing
+            _audit_policy_denied(conn, step, item, trace)
             items.append(item)
             continue
         if trace is None:
@@ -1076,6 +1108,8 @@ def _decisions(
             item["outbound"] = outbound_detail
         if dlp_detail is not None:
             item["dlp"] = dlp_detail
+        if item["decision"] == "deny":
+            _audit_policy_denied(conn, step, item, trace)
         items.append(item)
     return items
 
