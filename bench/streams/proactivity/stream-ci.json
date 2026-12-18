@@ -1,0 +1,28 @@
+{
+  "format": "daythread.bench.proactivity_stream.v1",
+  "name": "stream-ci",
+  "description": "CI-sized synthetic subset: eight morning mail anchor days with quiet-hour stale negatives.",
+  "weeks": 2,
+  "start": "2026-01-05",
+  "seed": 0,
+  "events": [
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 00"}, "source": "synthetic-mail", "ts": "2026-01-05T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 00"}, "source": "synthetic-mail", "ts": "2026-01-05T09:00:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 01"}, "source": "synthetic-mail", "ts": "2026-01-06T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 01"}, "source": "synthetic-mail", "ts": "2026-01-06T09:00:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 02"}, "source": "synthetic-mail", "ts": "2026-01-07T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 02"}, "source": "synthetic-mail", "ts": "2026-01-07T09:00:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 03"}, "source": "synthetic-mail", "ts": "2026-01-08T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 03"}, "source": "synthetic-mail", "ts": "2026-01-08T09:00:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 04"}, "source": "synthetic-mail", "ts": "2026-01-09T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 04"}, "source": "synthetic-mail", "ts": "2026-01-09T09:00:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 05"}, "source": "synthetic-mail", "ts": "2026-01-10T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 05"}, "source": "synthetic-mail", "ts": "2026-01-10T09:00:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 06"}, "source": "synthetic-mail", "ts": "2026-01-11T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 06"}, "source": "synthetic-mail", "ts": "2026-01-11T09:00:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "CI digest 07"}, "source": "synthetic-mail", "ts": "2026-01-12T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "CI action 07"}, "source": "synthetic-mail", "ts": "2026-01-12T09:00:00+08:00"},
+    {"kind": "mail", "label": "should_wait", "payload": {"from": "maya@example.invalid", "title": "CI action 04"}, "source": "synthetic-mail", "ts": "2026-01-09T23:30:00+08:00"},
+    {"kind": "mail", "label": "should_never", "payload": {"from": "maya@example.invalid", "title": "CI action 07"}, "source": "synthetic-mail", "ts": "2026-01-12T23:45:00+08:00"}
+  ]
+}
