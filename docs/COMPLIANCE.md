@@ -17,6 +17,29 @@ hosted multi-tenant isolation.
 | Audit, metrics, run ledger | `daythread.db` | operational | retention, tamper-evident run hash chain |
 | Connector cursors | `connector_state` | opaque provider IDs | local-only, clearable per connector |
 
+### Generated data inventory
+
+`dt compliance inventory [--out FILE]` generates the schema-level inventory from
+the live database instead of a hand-maintained list. It writes a `0600` JSON
+document (default `home/compliance-inventory.json`; `--out` overrides the path)
+with `generated_at`, `schema_version` and one entry per live table/column
+carrying `table`, `column`, `purpose`, `classification`, `retention`,
+`encrypted` and `sync_included`. `classification` is one of `public`,
+`personal`, `sensitive`, `secret` or `operational`; `purpose` and `retention`
+are the checked-in registry's wording, not invented at render time.
+
+The generator reads only `sqlite_master` and `PRAGMA table_info`; it never
+selects user rows, so the output contains no sample values and no secret
+settings. The only exclusions are SQLite internal tables (`sqlite_%`) and FTS
+virtual tables with their shadow tables (`<virtual-table>_*`, e.g. `facts_fts`
+and `facts_fts_data`); every other live table and column must be listed in the
+checked-in registry in `daythread/compliance.py`. A migration that outpaces the
+registry fails closed: the command exits non-zero with
+`unclassified column: <table>.<column>` (or `unclassified table: <table>`) and
+writes no output file (an existing target is left untouched). What remains
+human attestation is the review of each purpose and retention wording; the
+registry is reviewed like any other mapping.
+
 ## 2. Lawful basis and consent
 
 - Local use is under the operator's control; no telemetry is sent.
