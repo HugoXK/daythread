@@ -993,6 +993,52 @@ dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | 
 
 `taint=untrusted` forces approval for every non-read step.
 
+### Taint result references and telemetry
+
+Besides the webhook, message and connector-item ids it already joined, the
+taint store recognises three result references: `mcp_result_id` →
+`mcp_result`, `connector_result_id` → `connector_result` and `model_output_id`
+→ `model_output`. Each can be a scalar id, a list/tuple of ids, or sit under
+an `arguments` payload, and is joined exactly like the older references: an
+unknown id or an empty/broken container keeps the step `untrusted` (fail
+closed), and mixing trusted and untrusted references never downgrades the
+untrusted one. The untrusted non-read steps it joins to still require approval
+(`taint untrusted: untrusted input`).
+
+`ToolSpec.returns_untrusted` (default `False`) declares that a tool's result
+crosses an external adapter. `mcp.call`, `connector.call`, `connector.sync`
+and `brief.generate` declare `True`; local tools such as `note.write` and
+`message.send` stay `False`. `tools._check_returns_untrusted()` runs when
+`TOOLS` is built and fails import, naming the tool, when an external-adapter
+tool leaves the flag `False` (or a local tool claims `True`). On the final
+successful execution of a `returns_untrusted=True` step, the runtime records
+one untrusted result row before marking the step done: `entity_id` and
+`source_event_id` are both `result_id = "<run_id>:<step_id>"`, and the entity
+type is `mcp_result` for `mcp.call`, `connector_result` for `connector.call`
+and `connector.sync`, and `model_output` for `brief.generate`. The executed
+step's payload gains `"result_id": result_id`; payloads of `False` tools are
+unchanged. A failed or retried attempt records nothing (only the final
+success records once), and a failure to write the row fails the step instead
+of marking it done. A later step can reference that id (`model_output_id`,
+etc.) and joins it as untrusted like a webhook-tainted id.
+
+Taint telemetry is counted once per proposal or executed step:
+`taint.steps.trusted` / `taint.steps.untrusted` increment at the payload write
+of every executed step according to its final `effective_taint` (a step with
+`taint_missing` counts as untrusted); `taint.forced_approvals` increments when
+the taint rule turns an `allow` into `ask` for a non-read step (a step the
+policy already asked for is not counted); `taint.denied` increments for each
+step of the proposal whose final decision is `deny` with
+`effective_taint == "untrusted"`. Proposal counters are written only by
+`propose_plan`'s decision pass — an approval recheck, replay or dry-run does
+not count, and a re-proposal counts again as a new proposal. When an executed
+step's `effective_taint` is `untrusted` and its `taint_sources` or
+`taint_missing` witness is non-empty, one audit row is appended with
+`action="taint.propagated"`, `actor="agent"`, `target="<run_id>:<step_id>"` and
+`detail={"tool": ..., "effective_taint": "untrusted", "sources":
+["<entity_type>:<entity_id>", ...], "missing": <count>}`; the sources are
+redacted and the detail never carries tool arguments, payload text or secrets.
+
 `dt show <id>` and `dt run show <id>` print one `approval:` line per approval
 record: the record id, its `status` (`pending`, `approved` or `stale`) and the
 sha256 `diff_hash` of the canonical plan the approver was shown. The record is

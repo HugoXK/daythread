@@ -25,6 +25,18 @@ REFERENCE_KEYS = {
     "event_id": "webhook",
     "connector_item_id": "connector_item",
     "item_id": "connector_item",
+    "mcp_result_id": "mcp_result",
+    "connector_result_id": "connector_result",
+    "model_output_id": "model_output",
+}
+
+# Tools whose result crosses an external boundary record an untrusted result
+# entity of this type under ``result_id = "<run_id>:<step_id>"`` (#53 S2).
+RESULT_ENTITY_TYPES = {
+    "mcp.call": "mcp_result",
+    "connector.call": "connector_result",
+    "connector.sync": "connector_result",
+    "brief.generate": "model_output",
 }
 
 
