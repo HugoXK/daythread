@@ -318,6 +318,10 @@ _INVENTORY_REGISTRY: Dict[
         "agent runs, plans and lease state", "kept with run until pruned", "operational",
         "id intent tool args state risk decision created_at updated_at plan budget checkpoint trace_id idempotency_key error parent_run lease_owner lease_until taint fencing_token recovered budget_state not_replayable on_failure irreversible wake_at waiting_on wait_reason", (), {"intent": "personal", "args": "sensitive", "plan": "sensitive", "checkpoint": "sensitive", "error": _CLASS_SENSITIVE},
     ),
+    "sandbox_violations": (
+        "sandbox enforcement denials reported by the platform backend", "until user deletes", "operational",
+        "id run_id step_id kind detail created_at", (), {"detail": "sensitive"},
+    ),
     "scheduler_runs": (
         "scheduler tick history", "retention window (maintenance.prune)", "operational",
         "id job scheduled_for started_at finished_at status detail", (), {"detail": "sensitive"},

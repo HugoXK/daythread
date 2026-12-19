@@ -1,17 +1,57 @@
+import contextlib
 import hashlib
 import io
 import json
+import signal
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-from daythread import runtime, sandbox
+from daythread import obs, runtime, sandbox
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
+from daythread.errors import ValidationError
 from daythread.sandbox_profile import DEFAULT_PROFILE
 
 BLOCK_KEYS = {"backend", "profile_sha256", "fs_read", "fs_write", "network_hosts", "limits"}
+
+
+class _FakePlan:
+    """The two things _run_isolated reads from a wrapped plan."""
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.argv = ("true",)
+
+    def environment(self):
+        return {}
+
+
+class _FakeProc:
+    """A Popen stand-in that returns fixed streams and one exit code."""
+
+    def __init__(self, returncode, stdout="", stderr="", timeout_first=False):
+        self.returncode = returncode
+        self.stdout = io.StringIO(stdout)
+        self.stderr = io.StringIO(stderr)
+        self.pid = 1
+        self.timeout_first = timeout_first
+        self.terminated = False
+
+    def wait(self, timeout=None):
+        if self.timeout_first:
+            self.timeout_first = False
+            raise subprocess.TimeoutExpired(cmd=("true",), timeout=timeout)
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.terminated = True
 
 
 def run_cli(argv):
@@ -127,6 +167,177 @@ class SandboxAuditTest(unittest.TestCase):
 
     def test_wrap_still_returns_the_argv_it_always_did(self):
         self.assertEqual(sandbox.wrap(["echo", "hi"], self.conn, self.home), ["echo", "hi"])
+
+    def _violation_rows(self):
+        return self.conn.execute(
+            "SELECT id, run_id, step_id, kind, detail, created_at "
+            "FROM sandbox_violations ORDER BY id"
+        ).fetchall()
+
+    def _violation_audit_rows(self):
+        return self.conn.execute(
+            "SELECT actor, target, detail FROM audit "
+            "WHERE action = 'sandbox.violation' ORDER BY rowid"
+        ).fetchall()
+
+    def _denial_metrics(self):
+        rows = self.conn.execute(
+            "SELECT name, value FROM metrics WHERE name LIKE 'sandbox.denials.%' "
+            "ORDER BY name"
+        ).fetchall()
+        return {row["name"]: row["value"] for row in rows}
+
+    def _invoke_fake(self, *, run_id="run-680", step=None, backend="landlock",
+                     returncode=0, stdout="", stderr="", timeout=False,
+                     patch_wrap=True):
+        step = step or {"id": "s1", "tool": "echo", "args": {}}
+        set_setting(self.conn, "sandbox.backend", backend)
+        plan = _FakePlan(backend)
+        proc = _FakeProc(returncode, stdout=stdout, stderr=stderr,
+                         timeout_first=timeout)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                runtime.subprocess, "Popen", return_value=proc))
+            stack.enter_context(mock.patch.object(
+                runtime, "_terminate_isolated", lambda p: p.terminate()))
+            if patch_wrap:
+                stack.enter_context(mock.patch.object(
+                    runtime.sandbox, "wrap_plan", return_value=plan))
+            try:
+                runtime._run_isolated(self.conn, self.home, run_id, step, 5.0)
+            except Exception as exc:  # noqa: BLE001 - the test inspects the shape
+                return exc, proc
+        return None, proc
+
+    def test_landlock_sigsys_records_syscall_violation(self):
+        sigsys = getattr(signal, "SIGSYS", None)
+        if sigsys is None:
+            self.skipTest("SIGSYS is not available on this platform")
+        exc, _proc = self._invoke_fake(backend="landlock", returncode=-sigsys)
+        self.assertIsInstance(exc, RuntimeError)
+        rows = self._violation_rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["run_id"], "run-680")
+        self.assertEqual(row["step_id"], "s1")
+        self.assertEqual(row["kind"], "syscall")
+        expected = {"backend": "landlock", "tool": "echo", "signal": "SIGSYS"}
+        self.assertEqual(json.loads(row["detail"]), expected)
+        self.assertTrue(row["created_at"])
+        audits = self._violation_audit_rows()
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["actor"], "agent")
+        self.assertEqual(audits[0]["target"], "run-680:s1")
+        self.assertEqual(json.loads(audits[0]["detail"]), expected)
+        self.assertEqual(self._denial_metrics(), {"sandbox.denials.syscall": 1.0})
+
+    def test_windows_launcher_failure_records_launcher_violation(self):
+        exc, _proc = self._invoke_fake(
+            backend="job-object",
+            returncode=125,
+            stderr="sandbox_windows: CreateJobObjectW failed (Win32 error 5)\n",
+        )
+        self.assertIsInstance(exc, RuntimeError)
+        rows = self._violation_rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["kind"], "launcher")
+        expected = {
+            "backend": "job-object",
+            "tool": "echo",
+            "api": "CreateJobObjectW",
+            "win32_error": 5,
+        }
+        self.assertEqual(json.loads(row["detail"]), expected)
+        audits = self._violation_audit_rows()
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["target"], "run-680:s1")
+        self.assertEqual(json.loads(audits[0]["detail"]), expected)
+        self.assertEqual(self._denial_metrics(), {"sandbox.denials.launcher": 1.0})
+
+    def test_non_denial_failures_write_no_violation(self):
+        cases = (
+            ("landlock-nonzero",
+             dict(backend="landlock", returncode=1, stderr="boom\n"),
+             "isolated tool produced no output: boom"),
+            ("job-object-other-exit",
+             dict(backend="job-object", returncode=7,
+                  stderr="sandbox_windows: CreateProcessW failed (Win32 error 5)\n"),
+             "isolated tool produced no output: sandbox_windows: CreateProcessW failed (Win32 error 5)"),
+            ("job-object-substring",
+             dict(backend="job-object", returncode=125,
+                  stderr="warning: sandbox_windows: X failed (Win32 error 5) tail\n"),
+             "isolated tool produced no output: warning: sandbox_windows: X failed (Win32 error 5) tail"),
+            ("ok-false-json",
+             dict(backend="none", returncode=1,
+                  stdout='{"ok": false, "error": "tool said no"}\n'),
+             "tool said no"),
+            ("none-failure",
+             dict(backend="none", returncode=1, stderr="boom\n"),
+             "isolated tool produced no output: boom"),
+        )
+        for label, kwargs, message in cases:
+            with self.subTest(case=label):
+                exc, _proc = self._invoke_fake(**kwargs)
+                self.assertIsInstance(exc, RuntimeError)
+                self.assertEqual(str(exc), message)
+                self.assertEqual(self._violation_rows(), [])
+                self.assertEqual(self._violation_audit_rows(), [])
+                self.assertEqual(self._denial_metrics(), {})
+        with self.subTest(case="sandbox-unsupported"):
+            exc, _proc = self._invoke_fake(backend="bogus", patch_wrap=False)
+            self.assertIsInstance(exc, ValidationError)
+            self.assertIn("unknown sandbox backend", str(exc))
+            self.assertEqual(self._violation_rows(), [])
+            self.assertEqual(self._violation_audit_rows(), [])
+            self.assertEqual(
+                self._denial_metrics(), {"sandbox.denials.unsupported": 1.0})
+
+    def test_timeout_is_not_a_syscall_violation(self):
+        sigsys = getattr(signal, "SIGSYS", None)
+        if sigsys is None:
+            self.skipTest("SIGSYS is not available on this platform")
+        exc, proc = self._invoke_fake(
+            backend="landlock", returncode=-sigsys, timeout=True)
+        self.assertIsInstance(exc, runtime._TimerFired)
+        self.assertTrue(proc.terminated)
+        self.assertEqual(self._violation_rows(), [])
+        self.assertEqual(self._violation_audit_rows(), [])
+        self.assertNotIn("sandbox.denials.syscall", self._denial_metrics())
+
+    def test_each_attempt_gets_its_own_row_and_cli_lists_action(self):
+        sigsys = getattr(signal, "SIGSYS", None)
+        if sigsys is None:
+            self.skipTest("SIGSYS is not available on this platform")
+        first, _ = self._invoke_fake(run_id="run-680-a", backend="landlock",
+                                     returncode=-sigsys)
+        second, _ = self._invoke_fake(run_id="run-680-b", backend="landlock",
+                                      returncode=-sigsys)
+        self.assertIsInstance(first, RuntimeError)
+        self.assertIsInstance(second, RuntimeError)
+        rows = self._violation_rows()
+        self.assertEqual([row["run_id"] for row in rows], ["run-680-a", "run-680-b"])
+        self.assertEqual([row["step_id"] for row in rows], ["s1", "s1"])
+        self.assertLess(rows[0]["id"], rows[1]["id"])
+        # The table is queryable by (run_id, step_id).
+        one = self.conn.execute(
+            "SELECT kind FROM sandbox_violations WHERE run_id = ? AND step_id = ?",
+            ("run-680-a", "s1"),
+        ).fetchall()
+        self.assertEqual([row["kind"] for row in one], ["syscall"])
+        # A row with another action must not leak into the filtered listing.
+        obs.audit(self.conn, "sandbox.unsupported", actor="agent",
+                  target="run-680-x:s9", detail={})
+        code, out, err = run_cli(
+            ["--home", str(self.home), "audit", "--action", "sandbox.violation"])
+        self.assertEqual(code, 0, err)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(out.count("sandbox.violation"), 2)
+        self.assertIn("run-680-a:s1", out)
+        self.assertIn("run-680-b:s1", out)
+        self.assertNotIn("run-680-x:s9", out)
+        self.assertNotIn("sandbox.unsupported", out)
 
 
 if __name__ == "__main__":

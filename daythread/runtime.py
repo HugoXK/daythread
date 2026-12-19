@@ -454,6 +454,75 @@ def _drop_step_temp(step_temp: Optional[Path]) -> None:
         shutil.rmtree(str(step_temp), ignore_errors=True)
 
 
+_WINDOWS_LAUNCHER_FAILURE = re.compile(
+    r"sandbox_windows: (\S+) failed \(Win32 error (\d+)\)"
+)
+_LAUNCH_FAILED = 125  # daythread.sandbox_windows._LAUNCH_FAILED
+
+
+def _sandbox_violation(
+    backend: str, tool: str, returncode: int, stderr: str
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Classify only the two backend-reported denial shapes.
+
+    A normal non-zero exit, timeout, empty output, invalid JSON, ``ok:false``,
+    a wrap refusal, or the ``none`` backend is a tool failure, never a
+    violation.
+    """
+    if (
+        backend == "landlock"
+        and hasattr(signal, "SIGSYS")
+        and returncode == -signal.SIGSYS
+    ):
+        return "syscall", {"backend": "landlock", "tool": tool, "signal": "SIGSYS"}
+    if backend == "job-object" and returncode == _LAUNCH_FAILED:
+        for line in stderr.splitlines():
+            match = _WINDOWS_LAUNCHER_FAILURE.fullmatch(line)
+            if match:
+                return "launcher", {
+                    "backend": "job-object",
+                    "tool": tool,
+                    "api": match.group(1),
+                    "win32_error": int(match.group(2)),
+                }
+    return None
+
+
+def _record_sandbox_violation(
+    conn: sqlite3.Connection,
+    run_id: str,
+    step: Dict[str, Any],
+    backend: str,
+    returncode: int,
+    stderr: str,
+) -> None:
+    violation = _sandbox_violation(backend, step["tool"], returncode, stderr)
+    if violation is None:
+        return
+    kind, detail = violation
+    step_key = "{}:{}".format(run_id, step["id"])
+    conn.execute(
+        "INSERT INTO sandbox_violations(run_id, step_id, kind, detail, created_at) "
+        "VALUES(?, ?, ?, ?, ?)",
+        (
+            run_id,
+            step["id"],
+            kind,
+            json.dumps(detail, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+            utc_now(),
+        ),
+    )
+    conn.commit()
+    obs.audit(
+        conn,
+        "sandbox.violation",
+        actor="agent",
+        target=step_key,
+        detail=obs.redact(dict(detail)),
+    )
+    obs.incr(conn, "sandbox.denials.{}".format(kind))
+
+
 def _parse_progress_event(line: str) -> Optional[Dict[str, Any]]:
     try:
         payload = json.loads(line)
@@ -615,6 +684,9 @@ def _run_isolated(
         raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
     stdout = "\n".join(stdout_lines)
     stderr = "".join(stderr_chunks)
+    _record_sandbox_violation(
+        conn, run_id, step, plan.backend, proc.returncode, stderr
+    )
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError(
