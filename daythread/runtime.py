@@ -28,6 +28,7 @@ from . import (
     approvals,
     breakers,
     budgets,
+    canary,
     consent,
     controls,
     dlp,
@@ -1083,6 +1084,27 @@ def _guardrail_gate(
     return None, detail
 
 
+def _canary_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any], spec: Any, run_id: Optional[str] = None
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    if spec.risk != "external":
+        return None, None
+    try:
+        if canary.mode(conn) == "off":
+            return None, None
+        text = _payload_text(step)
+        findings = canary.find(conn, text)
+    except Exception:
+        return "deny", {"error": "canary check failed"}
+    if not findings:
+        return None, None
+    try:
+        guardrails.record(conn, findings, "output", "block", run_id=run_id, text=text)
+    except Exception:
+        return "deny", {"error": "canary record failed"}
+    return "deny", {"count": len(findings)}
+
+
 def _control_denial(
     conn: sqlite3.Connection,
     spec: Any,
@@ -1320,6 +1342,7 @@ def _decisions(
         dlp_effect, dlp_detail = _dlp_gate(conn, step)
         guardrail_run_id = (trace or {}).get("run_id") or run_id
         guardrail_effect, guardrail_detail = _guardrail_gate(conn, step, spec, guardrail_run_id)
+        canary_effect, canary_detail = _canary_gate(conn, step, spec, guardrail_run_id)
         control_reason = _control_denial(
             conn, spec, step, policy_version=policy_version, trace=trace
         )
@@ -1361,6 +1384,9 @@ def _decisions(
                     gr_info.get("error") or "{} finding(s)".format(gr_info.get("count", 0))
                 ),
             )
+        if canary_effect == "deny":
+            info = canary_detail or {}
+            deny_reason = "canary block: {}".format(info.get("error") or "{} finding(s)".format(info.get("count", 0)))
         if control_reason:
             deny_reason = str(control_reason)
 
@@ -1430,6 +1456,8 @@ def _decisions(
             item["dlp"] = dlp_detail
         if guardrail_detail is not None:
             item["guardrail"] = guardrail_detail
+        if canary_detail is not None:
+            item["canary"] = canary_detail
         if item["decision"] == "deny":
             _audit_policy_denied(conn, step, item, trace)
         if (
