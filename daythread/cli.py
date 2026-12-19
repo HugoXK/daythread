@@ -5803,9 +5803,20 @@ _ROUTE_SETTINGS = frozenset(
     }
 )
 
+#: Proactivity budget settings whose changes append a
+#: ``proactivity.budget.updated`` audit row.
+_BUDGET_SETTINGS = frozenset(
+    {
+        "proactivity.max_per_day",
+        "proactivity.max_per_day.desktop",
+        "proactivity.max_per_day.email",
+        "proactivity.max_per_day.im",
+    }
+)
 
-def _route_value_sha256(value: str) -> str:
-    """Lowercase hex SHA-256 of a raw routing setting value."""
+
+def _config_value_sha256(value: str) -> str:
+    """Lowercase hex SHA-256 of a raw setting value."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -5856,9 +5867,25 @@ def _config(args: argparse.Namespace, conn, db_path: Optional[Path] = None) -> N
                         "old_sha256": (
                             None
                             if previous is None
-                            else _route_value_sha256(previous)
+                            else _config_value_sha256(previous)
                         ),
-                        "new_sha256": _route_value_sha256(args.value),
+                        "new_sha256": _config_value_sha256(args.value),
+                    },
+                )
+            if args.key in _BUDGET_SETTINGS and previous != args.value:
+                obs.audit(
+                    conn,
+                    "proactivity.budget.updated",
+                    actor="user",
+                    target=args.key,
+                    detail={
+                        "changed": True,
+                        "old_sha256": (
+                            None
+                            if previous is None
+                            else _config_value_sha256(previous)
+                        ),
+                        "new_sha256": _config_value_sha256(args.value),
                     },
                 )
         shown = "[REDACTED]" if _is_secret_setting(args.key) else args.value

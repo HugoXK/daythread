@@ -3227,6 +3227,18 @@ values never appear in the audit row. Setting the same value again, writing
 any other key (including `db.encryption`), or a failed write appends no
 `model.route.updated` row.
 
+`config set` also audits changes to the proactivity budget settings
+`proactivity.max_per_day`, `proactivity.max_per_day.desktop`,
+`proactivity.max_per_day.email` and `proactivity.max_per_day.im`. A
+successful write that changes the stored value appends one audit row with
+action `proactivity.budget.updated`, actor `user`, target the setting key, and
+detail `{"changed": true, "old_sha256": <hex|null>, "new_sha256": <hex>}`.
+The hashes are lowercase hex SHA-256 of the previous and new raw values and
+the raw values never appear in the audit row; the setting itself still stores
+the value. Setting the same value again, writing any other key (including
+other proactivity keys, routing keys and `db.encryption`), or a failed write
+appends no `proactivity.budget.updated` row.
+
 ## Audit chain
 
 Migration v21 gives every `audit` row a `seq`, `prev_hash` and `hash`
