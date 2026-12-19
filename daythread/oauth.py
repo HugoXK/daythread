@@ -711,6 +711,7 @@ def dpop_proof(
     url: str,
     access_token: Optional[str] = None,
     key: Any = None,
+    nonce: Optional[str] = None,
 ) -> str:
     """Sign one RFC 9449 DPoP proof; token proofs omit ``ath``, resource proofs include it."""
     _require_device_crypto()
@@ -738,6 +739,8 @@ def dpop_proof(
     }
     if access_token:
         payload["ath"] = _b64url(hashlib.sha256(access_token.encode("ascii")).digest())
+    if isinstance(nonce, str) and nonce:
+        payload["nonce"] = nonce
     signing_input = "{}.{}".format(_jwt_segment(header), _jwt_segment(payload))
     signature = key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
     r, s = asym_utils.decode_dss_signature(signature)
@@ -1084,14 +1087,44 @@ def _retry_delay(attempt: int) -> float:
     return base + random.uniform(0, base / 2)
 
 
-def _grant_error(body: str) -> Optional[str]:
-    """The provider's grant-revoked error code in a token response body."""
+def _provider_error(body: str) -> Optional[str]:
+    """The provider's JSON error code in a token response body, if any."""
     try:
         payload = json.loads(body)
     except ValueError:
         return None
     code = payload.get("error") if isinstance(payload, dict) else None
-    return code if isinstance(code, str) and code in GRANT_REVOKED_ERRORS else None
+    return code if isinstance(code, str) else None
+
+
+def _grant_error(body: str) -> Optional[str]:
+    """The provider's grant-revoked error code in a token response body."""
+    code = _provider_error(body)
+    return code if code is not None and code in GRANT_REVOKED_ERRORS else None
+
+
+def _dpop_nonce_header(exc: urllib.error.HTTPError) -> Optional[str]:
+    """The trimmed ``DPoP-Nonce`` response header (case-insensitive), or None."""
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        return None
+    value = None
+    getter = getattr(headers, "get", None)
+    if getter is not None:
+        value = getter("DPoP-Nonce")
+        if value is None:
+            value = getter("dpop-nonce")
+    if value is None:
+        items = getattr(headers, "items", None)
+        if items is not None:
+            for name, candidate in items():
+                if str(name).lower() == "dpop-nonce":
+                    value = candidate
+                    break
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
 
 
 def _token_request(
@@ -1116,11 +1149,14 @@ def _token_request(
         # This also enforces the crypto prerequisite before any network call.
         dpop_key = _device_private_key(conn, home)
     last_error = ""
-    for attempt in range(1, TOKEN_ATTEMPTS + 1):
+    nonce: Optional[str] = None
+    nonce_retried = False
+    attempt = 0
+    while True:
         request_headers = dict(headers)
         if dpop:
             request_headers["DPoP"] = dpop_proof(
-                conn, home, method="POST", url=url, key=dpop_key
+                conn, home, method="POST", url=url, key=dpop_key, nonce=nonce
             )
         request = urllib.request.Request(
             url,
@@ -1145,6 +1181,17 @@ def _token_request(
             if reason:
                 # Transient retries cannot repair a grant the provider retired.
                 raise GrantRevoked(reason)
+            if (
+                dpop
+                and exc.code == 400
+                and not nonce_retried
+                and _provider_error(detail) == "use_dpop_nonce"
+            ):
+                challenge_nonce = _dpop_nonce_header(exc)
+                if challenge_nonce is not None:
+                    nonce = challenge_nonce
+                    nonce_retried = True
+                    continue
             if exc.code >= 500 or exc.code == 429:
                 last_error = "OAuth token HTTP {}: {}".format(
                     exc.code, redact_secret_like(detail[:200])
@@ -1163,6 +1210,7 @@ def _token_request(
             raise ProviderError(
                 "OAuth token request failed: {}".format(redact_secret_like(str(exc)))
             )
+        attempt += 1
         if attempt < TOKEN_ATTEMPTS:
             time.sleep(_retry_delay(attempt))
             continue
