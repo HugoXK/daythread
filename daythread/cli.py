@@ -5247,12 +5247,25 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
         if decision["fallback"]:
             print("fallback: {}".format(decision["fallback"]))
         if args.explain:
+            print(
+                "degraded={} reason={} spent_today_tokens={} budget_tokens={}".format(
+                    "true" if decision["degraded"] else "false",
+                    decision["degraded_reason"] or "-",
+                    decision["spent_today_tokens"],
+                    decision["budget_tokens"],
+                )
+            )
             for index, item in enumerate(decision["candidates"], 1):
                 health = item["health"]
+                cost_known = bool(item["cost"]["known"])
+                cost_display = (
+                    item["cost"]["ewma_cost_per_call_usd"] if cost_known else "unknown"
+                )
                 print(
                     "candidate {}: {}/{} priority={} selected={} reason={} "
                     "breaker={} state={} success_rate={:.3f} latency_ms={:.1f} "
-                    "samples={} consecutive_failures={} retry_after={}".format(
+                    "samples={} consecutive_failures={} retry_after={} "
+                    "score={} cost_usd={} known={}".format(
                         index,
                         item["provider"],
                         item["model"],
@@ -5266,6 +5279,9 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
                         health["samples"],
                         health["consecutive_failures"],
                         health["retry_after"] or "-",
+                        item["score"],
+                        cost_display,
+                        "true" if cost_known else "false",
                     )
                 )
     elif args.model_cmd == "local":

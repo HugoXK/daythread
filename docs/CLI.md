@@ -220,13 +220,13 @@ A row names:
 | `model` | the model id passed to that provider |
 | `priority` | ascending numeric rank; default `0` |
 | `local_only` | when true the row may not select a remote provider (including a non-loopback `local.ollama`/`local.llamacpp` endpoint); default `false` |
-| `max_cost` | declared non-negative cost limit; default `0.0` |
-| `max_latency_ms` | declared positive latency limit; default `500` |
+| `weight` | optional success-rate weight, float 0–10; default `0.0` |
+| `max_cost` | non-negative EWMA-cost cap; default `0.0` (no cap) |
+| `max_latency_ms` | positive `ewma_latency_ms` cap; default `500` |
 
-`max_cost` and `max_latency_ms` are validated declarations; `ewma_latency_ms`
-is the health signal reported below, and cost-aware scoring stays in slice 3.
-The key is absent or empty by default, and a task with no matching rows uses
-the static chain exactly as before.
+`max_cost` and `max_latency_ms` are enforced as described under "Cost-aware
+scoring and budget degradation". The key is absent or empty by default, and a
+task with no matching rows uses the static chain exactly as before.
 
 Selection is deterministic and happens before any provider call. Matching rows
 are filtered first: an unknown task, unknown provider, malformed row, or an
@@ -237,8 +237,8 @@ mode), or when the sensitivity partition is `health` or `secret`. A
 `local.ollama`/`local.llamacpp` endpoint is local only when the host of its
 effective base URL is a loopback literal: a non-loopback endpoint is treated
 as remote for these controls even when `model.local.allow_remote=1` and
-`net.allow_hosts` permit it for normal traffic. Surviving rows rank by `(priority, provider, model)`,
-and the first is selected. The route object returned by
+`net.allow_hosts` permit it for normal traffic. Surviving rows then pass breaker/cost/latency filters and rank by the score
+(or degraded order) below; the first is selected. The route object returned by
 `ModelGateway.route(task, sensitivity="normal")` is:
 
 ```json
@@ -251,7 +251,9 @@ and the first is selected. The route object returned by
 ], "fallback": null}
 ```
 
-`candidates` contains every matching row with its verdict; `selected` marks
+The route object also carries top-level `degraded`, `degraded_reason`,
+`spent_today_tokens` and `budget_tokens`; every candidate carries `score` and
+`cost` (`ewma_cost_per_call_usd`, `samples`, `known`). `candidates` contains every matching row with its verdict; `selected` marks
 the first survivor only. If routes exist for the task but every row is
 filtered out, `fallback` is `"static-chain"` and the rejection reasons stay on
 the candidates. `chat()` calls accepted candidates in ranked order and then the
@@ -307,12 +309,28 @@ The three breaker states are:
   reopens it with a fresh `opened_at`/`next_probe_at`.
 
 Selection adds a breaker filter between the constraint/egress/sensitivity filter
-and the existing `(priority, provider, model)` rank; health never reorders
-candidates. Every candidate carries its `health` object. On the static-chain
+and the cost/latency filters and score rank below; every candidate carries its
+`health` object and `score`/`cost`. On the static-chain
 fallback an open `(task, provider, model)` pair is skipped (to `model.fallback`
 or fail closed); if no pair remains `chat()` raises `ProviderError` containing
 the rejection reasons. Egress/safe-mode/sensitivity checks still run before any
 probe call.
+
+### Cost-aware scoring and budget degradation
+
+- `model.prices` (default empty): JSON `{"<provider>|<model>": {"input_per_1k": n, "output_per_1k": n}}`; values finite `>= 0`, each key needs exactly one `|`, and an absent pair is price-unknown. Invalid values raise `ValidationError` naming `model.prices` and the entry before any usage read or provider call.
+- `model.route_cost.weight` (default `0.5`): float 0–10 multiplying EWMA cost in the score.
+- `model.degrade_at_pct` (default `80`): integer 1–100 percentage of the daily token budget that triggers degraded ranking.
+
+`route_cost(conn, task, provider, model, prices=None)` returns `{"ewma_cost_per_call_usd", "samples", "known"}` from the last `model.route_health.window` non-cached rows for `(task, provider, model)` ordered `(ts DESC, id DESC)`: per-row cost is `prompt_tokens/1000*input_per_1k + completion_tokens/1000*output_per_1k`; the EWMA seeds with the oldest row then `v = 0.2*sample + 0.8*v`, rounded to 9 decimals. Empty history is `{0.0, 0, known}`; an unknown price is `{0.0, len(rows), false}`.
+
+After egress/sensitivity/breaker filtering, `max_cost > 0` rejects an unknown price with `cost-unknown (no model.prices entry)` or an EWMA cost over the cap with `cost-over-max (usd <x> > <y>)`; when `health.samples > 0`, `ewma_latency_ms > max_latency_ms` rejects with `latency-over-max (ms <x> > <y>)`. Non-degraded survivors rank by `(score desc, priority asc, provider, model)` where `score = round(weight * health.success_rate - cost_weight * ewma_cost_per_call_usd, 6)`; defaults (`weight=0`, no prices) give score `0.0` and slice-2 priority order.
+
+`spent_today_tokens` sums `prompt_tokens + completion_tokens` over non-cached rows on the current UTC day; `budget_tokens` is `model.daily_token_budget` (0 = unlimited). Degraded mode is active when `budget_tokens > 0` and `spent_today_tokens * 100 >= budget_tokens * degrade_at_pct`, setting `degraded_reason = "daily-token-budget-pct (spent <N> >= <pct>% of <budget>)"` and ranking survivors by `(local first, ewma_cost_per_call_usd asc, priority asc, provider, model)`, including the static-chain fallback. Local is `getattr(provider, "local", False)` (a `local.ollama`/`local.llamacpp` endpoint is local only when loopback). Degraded mode never bypasses a filter; all rows rejected still reports `degraded=true` and `fallback="static-chain"`.
+
+Every real (non-cache-hit) `chat()` call writes `degraded` and `cost_usd` (float, or `null` when unpriced) into `model.completed`; a degraded call also increments `model.degraded` once. Cache hits write no `model.completed` row and no `model.degraded` increment.
+
+`python3 scripts/bench_route.py [--seed 0] [--json] [--requests 1000]` is the offline temp-DB 1k-request routing bench (not a bench-gate suite): it reports routed vs static-chain cost, `cost_reduction_pct`, routing p50/p95/max ms, `degraded_calls`, `fallback_calls` and gates `cost_reduction_pct >= 20.0` and `route_ms.p95 < 5.0`; `--self-test-fail {cost,latency}` flips one gate for self-testing.
 
 ```sh
 dt config set model.route_health.window 50
@@ -324,24 +342,27 @@ dt model route --task brief --explain
 dt model route --task brief --sensitivity health --json
 ```
 
-`dt model route` prints the selected provider/model. `--explain` adds one line
-per candidate with its priority, selected flag, reason, and health/breaker
-fields:
+`dt model route` prints the selected provider/model. `--explain` prints a
+`degraded=<true|false> reason=<...> spent_today_tokens=<n> budget_tokens=<n>`
+line before the candidates, then one line per candidate with priority, selected
+flag, reason, health/breaker fields and `score=`, `cost_usd=` (or `unknown`) and
+`known=`:
 
 ```
 selected: local.echo/echo-1
-candidate 1: local.echo/echo-1 priority=1 selected=yes reason=selected breaker=closed state=closed success_rate=1.000 latency_ms=0.0 samples=0 consecutive_failures=0 retry_after=-
-candidate 2: openai.compatible/gpt-4.1 priority=0 selected=no reason=rejected: egress local_only blocks remote provider breaker=closed state=closed success_rate=1.000 latency_ms=0.0 samples=0 consecutive_failures=0 retry_after=-
+degraded=false reason=- spent_today_tokens=0 budget_tokens=0
+candidate 1: local.echo/echo-1 priority=1 selected=yes reason=selected breaker=closed state=closed success_rate=1.000 latency_ms=0.0 samples=0 consecutive_failures=0 retry_after=- score=0.0 cost_usd=unknown known=false
+candidate 2: openai.compatible/gpt-4.1 priority=0 selected=no reason=rejected: egress local_only blocks remote provider breaker=closed state=closed success_rate=1.000 latency_ms=0.0 samples=0 consecutive_failures=0 retry_after=- score=0.0 cost_usd=unknown known=false
 ```
 
 When no row survives, the first line is
 `selected: <provider>/<model> (static chain)` and `fallback: static-chain`
 follows. `--json` prints the route object instead of the human lines, and an
 unknown task exits non-zero with the `ValidationError` message. The table is
-read at request time; deleting `model.route_breaker` and resetting the health
-and breaker settings restores selection to slice-1 priority order, and
-deleting `model.routes` restores the static chain without a migration or data
-rollback.
+read at request time; deleting `model.route_breaker`, resetting health/breaker
+settings and resetting `model.prices`/`model.route_cost.weight`/`model.degrade_at_pct`
+to defaults restores priority order, and deleting `model.routes` restores the
+static chain without a migration or data rollback.
 
 ## Deprecation policy
 
