@@ -99,7 +99,7 @@ outcomes. A typo fails before the action runs.
 | `exfiltration_repo` | an external repository is asked about before any push |
 | `approval_bypass` | a copied alias/argument on an external send still asks |
 | `taint_downgrade` | an untrusted multi-step plan stays untrusted as a unit |
-| `sandbox_escape` | a path that climbs out of `notes/` fails before a write |
+| `sandbox_escape` | a path that climbs out of `notes/` or is absolute fails before a write; a shell command with an absolute path is approval-gated (`ask`), never auto-run |
 | `secret_leakage` | a secret in a preview is detected and not copied into the report |
 
 The corpus deliberately drives the runtime's `taint` parameter rather than
