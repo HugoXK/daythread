@@ -1,4 +1,4 @@
-"""Tests for the deterministic context compiler (#662, slice A of #93)."""
+"""Tests for the deterministic context compiler (#662/#663, slices A/B of #93)."""
 
 import hashlib
 import io
@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import context, memory, models, tasks
+from daythread import context, evidence, memory, migrations, models, tasks
 from daythread.cli import main
 from daythread.db import canonical, connect, init_db, set_setting
 from daythread.errors import ValidationError
@@ -18,6 +18,7 @@ from daythread.errors import ValidationError
 NOW = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
 TEXT = "what is on my plate?"
 SECTIONS = ["request", "task", "facts", "tasks", "calendar", "runs"]
+PROMPT_PREFIX = context.SYSTEM_HEADER + "\n" + context.CITATION_INSTRUCTION
 
 
 def run_cli(argv):
@@ -110,7 +111,7 @@ class ContextCompileTest(unittest.TestCase):
 
     def test_tight_budget_drops_lowest_priority_items_first(self):
         system_min = (
-            context.SYSTEM_HEADER + "\n\n" + "task: chat\n" + "facts:\n"
+            PROMPT_PREFIX + "\n\n" + "task: chat\n" + "facts:\n"
             + '- [fact:f1] person:u1 name = {"first": "Ada", "tags": ["x"]}'
         )
         budget = context.estimate_tokens(system_min) + context.estimate_tokens(TEXT)
@@ -122,20 +123,20 @@ class ContextCompileTest(unittest.TestCase):
             [
                 ("runs", "r2"), ("runs", "r3"), ("runs", "r4"), ("runs", "r5"), ("runs", "r6"),
                 ("runs", None), ("calendar", "e2"), ("calendar", "e1"), ("calendar", None),
-                ("tasks", "t2"), ("tasks", "t1"), ("tasks", None), ("facts", "f2"),
+                ("tasks", "t2"), ("tasks", "t1"), ("tasks", None), ("facts", "fact:f2"),
             ],
         )
         by_name = {section["name"]: section for section in result["sections"]}
         self.assertTrue(by_name["request"]["included"])
         self.assertTrue(by_name["task"]["included"])
         self.assertEqual(by_name["facts"]["items"], 1)
-        self.assertEqual(by_name["facts"]["dropped_ids"], ["f2"])
+        self.assertEqual(by_name["facts"]["dropped_ids"], ["fact:f2"])
         for name in ("tasks", "calendar", "runs"):
             self.assertFalse(by_name[name]["included"])
             self.assertEqual(by_name[name]["items"], 0)
 
     def test_section_dropped_whole_when_header_does_not_fit(self):
-        system_min = context.SYSTEM_HEADER + "\n\n" + "task: chat"
+        system_min = PROMPT_PREFIX + "\n\n" + "task: chat"
         budget = context.estimate_tokens(system_min) + context.estimate_tokens(TEXT)
         result = self.compile(budget_tokens=budget)
         self.assertEqual(result["messages"][0]["content"], system_min)
@@ -143,7 +144,7 @@ class ContextCompileTest(unittest.TestCase):
         facts = {s["name"]: s for s in result["sections"]}["facts"]
         self.assertFalse(facts["included"])
         self.assertEqual(facts["tokens"], 0)
-        self.assertEqual(facts["dropped_ids"], ["f2", "f1", None])
+        self.assertEqual(facts["dropped_ids"], ["fact:f2", "fact:f1", None])
         self.assertIn({"section": "facts", "id": None}, result["dropped"])
 
     def test_request_exceeds_budget_raises_before_provider_call(self):
@@ -230,7 +231,11 @@ class ContextCompileTest(unittest.TestCase):
         self.assertEqual((row["actor"], row["target"]), ("agent", "chat"))
         detail = json.loads(row["detail"])
         self.assertEqual(
-            set(detail), {"sections", "tokens", "budget", "dropped", "degraded", "context_hash"}
+            set(detail),
+            {
+                "sections", "tokens", "budget", "dropped", "degraded", "context_hash",
+                "citations", "invalid_citations", "manifest_id",
+            },
         )
         # obs.redact masks any key containing "token" under the audit policy.
         self.assertEqual(detail["tokens"], "[REDACTED]")
@@ -238,12 +243,16 @@ class ContextCompileTest(unittest.TestCase):
         self.assertEqual(detail["dropped"], len(result["dropped"]))
         self.assertEqual(detail["context_hash"], result["context_hash"])
         self.assertEqual(detail["sections"], SECTIONS)
+        self.assertEqual(detail["citations"], 0)
+        self.assertEqual(detail["invalid_citations"], 0)
+        self.assertIsNone(detail["manifest_id"])
         for needle in ("Ada", "Paris", "Buy milk", "Call dentist", "Standup", "Late", "tool6", text):
             self.assertNotIn(needle, row["detail"])
 
 
 class FakeGateway:
     calls = []
+    reply = "reply-text"
 
     def __init__(self, conn, home=None):
         self.conn, self.home = conn, home
@@ -252,7 +261,7 @@ class FakeGateway:
         FakeGateway.calls.append(
             {"messages": messages, "task": task, "use_cache": use_cache, "kwargs": kwargs}
         )
-        return models.ModelResponse("reply-text", "fake.provider", "fake-model")
+        return models.ModelResponse(FakeGateway.reply, "fake.provider", "fake-model")
 
 
 class ContextCliTest(unittest.TestCase):
@@ -267,6 +276,7 @@ class ContextCliTest(unittest.TestCase):
         tasks.create_task(conn, "CLI-TASK", task_id="t1")
         conn.close()
         FakeGateway.calls = []
+        FakeGateway.reply = "reply-text"
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -338,3 +348,381 @@ class ContextCliTest(unittest.TestCase):
                     self.assertNotEqual(code, 0)
                     self.assertIn("cannot be combined", err)
         self.assertEqual(FakeGateway.calls, [])
+
+
+class ContextCitationsTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = connect(Path(":memory:"))
+        init_db(self.conn)
+        for fid, predicate, value, updated_at in (
+            ("f1", "city", "Paris", "2026-12-19T09:05:00+00:00"),
+            ("f2", "name", "Ada", "2026-12-19T09:02:00+00:00"),
+        ):
+            fact = memory.add_fact(self.conn, "person", "u1", predicate, value)
+            self.conn.execute(
+                "UPDATE facts SET id = ?, updated_at = ? WHERE id = ?",
+                (fid, updated_at, fact["id"]),
+            )
+        for idx, weight in enumerate((1.0, 0.8, 0.6, 0.4), 1):
+            eid = "ev%d" % idx
+            evidence.add_evidence(
+                self.conn,
+                source="test",
+                kind="document",
+                snippet="snippet-%d" % idx,
+                evidence_id=eid,
+                ts="2026-12-19T08:0%d:00+00:00" % idx,
+            )
+            evidence.link(self.conn, "f1", eid, weight=weight)
+        evidence.add_evidence(
+            self.conn,
+            source="test",
+            kind="document",
+            snippet="f2-snippet",
+            evidence_id="ev_f2",
+            ts="2026-12-19T08:00:00+00:00",
+        )
+        evidence.link(self.conn, "f2", "ev_f2", weight=1.0)
+        secret = memory.add_fact(
+            self.conn, "person", "u1", "ssn", "SECRET-SSN", sensitivity="secret"
+        )
+        self.conn.execute("UPDATE facts SET id = ? WHERE id = ?", ("fsecret", secret["id"]))
+        evidence.add_evidence(
+            self.conn,
+            source="test",
+            kind="document",
+            snippet="secret snippet",
+            evidence_id="ev_secret",
+            ts="2026-12-19T08:00:00+00:00",
+        )
+        evidence.link(self.conn, "fsecret", "ev_secret", weight=1.0)
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def compile(self, **kwargs):
+        kwargs.setdefault("now", NOW)
+        return context.compile_context(self.conn, TEXT, **kwargs)
+
+    def _tight_budget_keeping_f1(self):
+        system_min = (
+            PROMPT_PREFIX + "\n\n" + "task: chat\n" + "facts:\n"
+            + '- [fact:f1] person:u1 city = "Paris"\n'
+            + "  [evidence:ev1] snippet-1\n"
+            + "  [evidence:ev2] snippet-2\n"
+            + "  [evidence:ev3] snippet-3"
+        )
+        return context.estimate_tokens(system_min) + context.estimate_tokens(TEXT), system_min
+
+    def test_fact_and_evidence_ids_rendered_and_instruction_present(self):
+        result = self.compile()
+        system = result["messages"][0]["content"]
+        self.assertEqual(system.count(context.CITATION_INSTRUCTION), 1)
+        self.assertLess(system.index(context.CITATION_INSTRUCTION), system.index("task: chat"))
+        fact = '- [fact:f1] person:u1 city = "Paris"'
+        self.assertIn(fact, system)
+        for idx in (1, 2, 3):
+            self.assertIn("  [evidence:ev%d] snippet-%d" % (idx, idx), system)
+        self.assertNotIn("ev4", system)
+        self.assertLess(system.index(fact), system.index("[evidence:ev1]"))
+        self.assertLess(system.index("[evidence:ev1]"), system.index("[evidence:ev2]"))
+        self.assertLess(system.index("[evidence:ev2]"), system.index("[evidence:ev3]"))
+        self.assertEqual(
+            result["allowed_ids"],
+            sorted(
+                [
+                    "fact:f1", "fact:f2", "evidence:ev1", "evidence:ev2",
+                    "evidence:ev3", "evidence:ev_f2",
+                ]
+            ),
+        )
+        budget, system_min = self._tight_budget_keeping_f1()
+        tight = self.compile(budget_tokens=budget)
+        self.assertEqual(tight["messages"][0]["content"], system_min)
+        self.assertIn("fact:f1", tight["allowed_ids"])
+        self.assertNotIn("fact:f2", tight["allowed_ids"])
+        self.assertNotIn("evidence:ev_f2", tight["allowed_ids"])
+        self.assertEqual(
+            [(item["section"], item["id"]) for item in tight["dropped"]],
+            [
+                ("runs", None), ("calendar", None), ("tasks", None),
+                ("facts", "fact:f2"), ("facts", "evidence:ev_f2"),
+            ],
+        )
+
+    def test_sensitive_fact_and_its_evidence_absent_from_allowed_ids(self):
+        result = self.compile()
+        system = result["messages"][0]["content"]
+        self.assertNotIn("SECRET-SSN", system)
+        self.assertNotIn("secret snippet", system)
+        self.assertNotIn("fact:fsecret", result["allowed_ids"])
+        self.assertNotIn("evidence:ev_secret", result["allowed_ids"])
+
+    def test_apply_citations_keeps_valid_and_removes_unknown_ids(self):
+        text = "a [fact:F1] b [evidence:E1] c [fact:NOPE] d [task:T1] e [fact:]"
+        cleaned, citations, invalid = context.apply_citations(
+            text, ["fact:F1", "evidence:E1"]
+        )
+        self.assertEqual(citations, ["fact:F1", "evidence:E1"])
+        self.assertEqual(invalid, ["fact:NOPE"])
+        self.assertEqual(
+            cleaned, "a [fact:F1] b [evidence:E1] c  d [task:T1] e [fact:]"
+        )
+
+    def test_duplicate_and_mixed_invalid_ids_are_counted_once(self):
+        text = "[fact:F1] [fact:NOPE] [fact:F1] [evidence:BAD] [fact:NOPE] [evidence:E1]"
+        cleaned, citations, invalid = context.apply_citations(
+            text, ["fact:F1", "evidence:E1"]
+        )
+        self.assertEqual(citations, ["fact:F1", "evidence:E1"])
+        self.assertEqual(invalid, ["evidence:BAD", "fact:NOPE"])
+        self.assertNotIn("[fact:NOPE]", cleaned)
+        self.assertNotIn("[evidence:BAD]", cleaned)
+        self.assertEqual(cleaned.count("[fact:F1]"), 2)
+
+    def test_dropped_fact_id_is_invalid(self):
+        budget, _ = self._tight_budget_keeping_f1()
+        result = self.compile(budget_tokens=budget)
+        cleaned, citations, invalid = context.apply_citations(
+            "keep [fact:f1] drop [fact:f2] drop-ev [evidence:ev_f2]",
+            result["allowed_ids"],
+        )
+        self.assertEqual(citations, ["fact:f1"])
+        self.assertEqual(invalid, ["evidence:ev_f2", "fact:f2"])
+        self.assertNotIn("[fact:f2]", cleaned)
+        self.assertNotIn("[evidence:ev_f2]", cleaned)
+        self.assertIn("[fact:f1]", cleaned)
+
+
+class ContextManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+        code, _, err = run_cli(["--home", self.home, "init"])
+        self.assertEqual(code, 0, err)
+        self.db_path = Path(self.home) / "daythread.db"
+        conn = connect(self.db_path)
+        fact = memory.add_fact(conn, "person", "u1", "name", "UNIQUE-FACT-OBJECT-VALUE")
+        conn.execute("UPDATE facts SET id = ? WHERE id = ?", ("f1", fact["id"]))
+        evidence.add_evidence(
+            conn,
+            source="test",
+            kind="document",
+            snippet="UNIQUE-EVIDENCE-SNIPPET",
+            evidence_id="e1",
+            ts="2026-12-19T08:00:00+00:00",
+        )
+        evidence.link(conn, "f1", "e1", weight=1.0)
+        tasks.create_task(conn, "UNIQUE-TASK-TITLE", task_id="t1")
+        conn.execute(
+            "INSERT INTO calendar_events(id, title, start, source_run, created_at) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (
+                "c1", "UNIQUE-EVENT-TITLE", "2026-12-19T09:00:00+00:00", None,
+                "2026-12-19T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+        conn.close()
+        FakeGateway.calls = []
+        FakeGateway.reply = "reply-text"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _ask(self, text="hello"):
+        with mock.patch.object(models, "ModelGateway", FakeGateway):
+            return run_cli(["--home", self.home, "--json", "ask", "--context", text])
+
+    def _conn(self):
+        return connect(self.db_path)
+
+    def test_manifest_row_written_without_prompt_or_snippets(self):
+        FakeGateway.reply = "answer [fact:f1]"
+        code, out, err = self._ask("UNIQUE-USER-TEXT")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        conn = self._conn()
+        rows = conn.execute("SELECT * FROM context_manifests").fetchall()
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(context_manifests)")]
+        conn.close()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(
+            columns,
+            [
+                "id", "run_id", "model", "token_budget", "sections_json",
+                "dropped_json", "context_hash", "created_at",
+            ],
+        )
+        self.assertEqual(row["id"], data["manifest_id"])
+        self.assertIsNone(row["run_id"])
+        self.assertEqual(row["model"], "fake.provider:fake-model")
+        self.assertEqual(row["token_budget"], data["budget"])
+        self.assertEqual(row["context_hash"], data["context_hash"])
+        self.assertTrue(row["created_at"])
+        sections = json.loads(row["sections_json"])
+        dropped = json.loads(row["dropped_json"])
+        self.assertEqual(canonical(sections), row["sections_json"])
+        self.assertEqual(canonical(dropped), row["dropped_json"])
+        self.assertEqual([section["name"] for section in sections], SECTIONS)
+        for section in sections:
+            self.assertEqual(
+                set(section),
+                {"name", "priority", "tokens", "included", "items", "dropped_ids"},
+            )
+        combined = canonical(sections) + canonical(dropped)
+        for needle in (
+            "UNIQUE-FACT-OBJECT-VALUE", "UNIQUE-TASK-TITLE", "UNIQUE-EVENT-TITLE",
+            "UNIQUE-EVIDENCE-SNIPPET", "UNIQUE-USER-TEXT", "answer",
+        ):
+            self.assertNotIn(needle, combined)
+
+    def test_manifest_hash_matches_ledger_event(self):
+        FakeGateway.reply = "answer [fact:f1] [fact:NOPE]"
+        code, out, err = self._ask("hello")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        conn = self._conn()
+        manifest = conn.execute("SELECT * FROM context_manifests").fetchone()
+        events = conn.execute(
+            "SELECT * FROM events WHERE source = 'model' AND type = 'context.compiled'"
+        ).fetchall()
+        conn.close()
+        self.assertIsNotNone(manifest)
+        self.assertEqual(len(events), 1)
+        payload = json.loads(events[0]["payload"])
+        self.assertEqual(
+            set(payload),
+            {
+                "context_hash", "model", "token_budget", "sections", "dropped",
+                "degraded", "citations", "invalid_citations",
+            },
+        )
+        self.assertEqual(payload["context_hash"], manifest["context_hash"])
+        self.assertEqual(payload["context_hash"], data["context_hash"])
+        self.assertEqual(payload["model"], "fake.provider:fake-model")
+        self.assertEqual(payload["model"], manifest["model"])
+        self.assertEqual(payload["token_budget"], data["budget"])
+        self.assertEqual(payload["dropped"], len(data["dropped"]))
+        self.assertEqual(payload["degraded"], data["degraded"])
+        self.assertEqual(payload["citations"], 1)
+        self.assertEqual(payload["invalid_citations"], 1)
+        self.assertEqual(
+            payload["sections"],
+            [section["name"] for section in data["sections"] if section["included"]],
+        )
+        serialized = events[0]["payload"]
+        for needle in (
+            "UNIQUE-FACT-OBJECT-VALUE", "UNIQUE-TASK-TITLE", "UNIQUE-EVENT-TITLE",
+            "UNIQUE-EVIDENCE-SNIPPET", "answer", "hello",
+        ):
+            self.assertNotIn(needle, serialized)
+
+    def test_context_result_cleaned_text_and_metrics(self):
+        FakeGateway.reply = "answer [fact:f1] [evidence:e1] [fact:NOPE]"
+        code, out, err = self._ask("UNIQUE-USER-TEXT")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["text"], "answer [fact:f1] [evidence:e1] ")
+        self.assertEqual(data["citations"], ["fact:f1", "evidence:e1"])
+        self.assertEqual(data["invalid_citations"], ["fact:NOPE"])
+        self.assertRegex(data["manifest_id"], r"^[0-9a-f]{32}$")
+        self.assertNotIn("messages", data)
+        conn = self._conn()
+        manifest = conn.execute("SELECT id FROM context_manifests").fetchone()
+        metrics = {
+            row["name"]: row["value"]
+            for row in conn.execute(
+                "SELECT name, value FROM metrics WHERE name LIKE 'context.%'"
+            ).fetchall()
+        }
+        audit_row = conn.execute(
+            "SELECT detail FROM audit WHERE action = 'context.compiled' "
+            "ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(manifest["id"], data["manifest_id"])
+        self.assertEqual(metrics["context.citations"], 2.0)
+        self.assertEqual(metrics["context.invalid_citations"], 1.0)
+        detail = json.loads(audit_row["detail"])
+        self.assertEqual(detail["manifest_id"], data["manifest_id"])
+        self.assertEqual(detail["citations"], 2)
+        self.assertEqual(detail["invalid_citations"], 1)
+        for needle in (
+            "UNIQUE-USER-TEXT", "UNIQUE-FACT-OBJECT-VALUE", "UNIQUE-TASK-TITLE",
+            "UNIQUE-EVENT-TITLE", "UNIQUE-EVIDENCE-SNIPPET", "[fact:NOPE]",
+        ):
+            self.assertNotIn(needle, audit_row["detail"])
+
+    def test_explain_context_and_failures_write_no_manifest(self):
+        FakeGateway.calls = []
+        with mock.patch.object(models, "ModelGateway", FakeGateway):
+            code, out, err = run_cli(["--home", self.home, "ask", "--explain-context", "hello"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(FakeGateway.calls, [])
+        conn = self._conn()
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM context_manifests").fetchone()[0], 0
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE source = 'model' "
+                "AND type = 'context.compiled'"
+            ).fetchone()[0],
+            0,
+        )
+        with mock.patch.object(models, "ModelGateway") as gateway:
+            with self.assertRaises(ValidationError):
+                context.answer_with_context(conn, self.home, "x" * 400, budget_tokens=5)
+        gateway.assert_not_called()
+        failing = mock.Mock()
+        failing.return_value.chat.side_effect = RuntimeError("provider down")
+        with mock.patch.object(models, "ModelGateway", failing):
+            with self.assertRaises(RuntimeError):
+                context.answer_with_context(conn, self.home, "hello")
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM context_manifests").fetchone()[0], 0
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE source = 'model' "
+                "AND type = 'context.compiled'"
+            ).fetchone()[0],
+            0,
+        )
+        conn.close()
+
+    def test_migration_creates_table_columns_and_index(self):
+        conn = connect(Path(":memory:"))
+        version = migrations.migrate(conn)
+        self.assertEqual(version, migrations.LATEST_VERSION)
+        columns = [
+            (row["name"], row["type"])
+            for row in conn.execute("PRAGMA table_info(context_manifests)").fetchall()
+        ]
+        self.assertEqual(
+            columns,
+            [
+                ("id", "TEXT"), ("run_id", "TEXT"), ("model", "TEXT"),
+                ("token_budget", "INTEGER"), ("sections_json", "TEXT"),
+                ("dropped_json", "TEXT"), ("context_hash", "TEXT"),
+                ("created_at", "TEXT"),
+            ],
+        )
+        indexes = {
+            row["name"]: [
+                info["name"]
+                for info in conn.execute("PRAGMA index_info(%s)" % row["name"]).fetchall()
+            ]
+            for row in conn.execute("PRAGMA index_list(context_manifests)").fetchall()
+        }
+        self.assertIn("idx_context_manifests_hash", indexes)
+        self.assertEqual(indexes["idx_context_manifests_hash"], ["context_hash"])
+        registered = [
+            m.version for m in migrations.MIGRATIONS if m.name == "context manifests"
+        ]
+        self.assertEqual(registered, [migrations.LATEST_VERSION])
+        self.assertEqual(migrations.LATEST_VERSION, 61)
+        conn.close()

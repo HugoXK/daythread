@@ -74,10 +74,18 @@ events and the five most recent runs. The fixed section order and priority is
 Facts are ordered by `updated_at DESC, id DESC` and exclude sensitive
 (`secret`/`health`) entries; tasks use the open-task order; calendar events must
 start within `[UTC day start, UTC day start + 2 days)` and are ordered by
-`start, id`; runs are ordered by `created_at DESC, id DESC`. Rendering is
+`start, id`; runs are ordered by `created_at DESC, id DESC`. The system prompt
+starts with the fixed safety header and one fixed citation instruction line
+(`Cite supporting items with their bracketed id, for example [fact:<id>] or
+[evidence:<id>]. Only cite ids that appear in the context.`), then the context.
+Rendering is
 `- [fact:<id>] <subject_type>:<subject_id> <predicate> = <canonical object>`,
 `- [task:<id>] <title> (due: <due|none>)`, `- [event:<id>] <start> <title>` and
-`- [run:<id>] <tool> <state> <created_at>` under their section header.
+`- [run:<id>] <tool> <state> <created_at>` under their section header. For each
+included fact the compiler appends up to three linked evidence rows from
+`evidence.for_fact(conn, fact_id)` (in that function's order) as
+`  [evidence:<id>] <evidence.clip(snippet)>` directly under the fact line; only
+evidence actually rendered is citable, and snippets stay in the prompt only.
 
 The output budget defaults to `model.context_window - model.max_tokens`.
 `model.context_window` defaults to `8192` and must be an integer `>= 256`;
@@ -90,16 +98,47 @@ first: items in `runs`, then `calendar`, then `tasks`, then `facts` (last item
 in returned order within a section), then the `task` line. The `request` — the
 fixed safety header plus the user text — is never dropped; if it alone exceeds
 the budget the call fails before any provider call. Each dropped item is
-recorded as `<section>:<item id>`; exhausting a section's items and still
-needing room drops that section's header as `<section>:null`. Empty or
+recorded as `<section>:<item id>`; facts use the citable ids `fact:<id>` and
+`evidence:<id>`, with a dropped fact item recorded as `fact:<id>` followed by
+its rendered `evidence:<id>` entries (the evidence lines share the fact item's
+budget accounting and are dropped with it). Exhausting a section's items and
+still needing room drops that section's header as `<section>:null`. Empty or
 header-only sections still render their header line (no `none` placeholder)
 and count toward the budget until the whole section is dropped. `facts`,
 `tasks`, `calendar` and `runs` are each read inside a table-error guard: a
 failed read marks the compile `degraded` with `{"section": ..., "error":
 "unavailable"}`, leaves the other sections intact and still audits the compile.
 Audit detail and metrics record section names, token/budget counts, drop count,
-degraded flag and `context_hash`, never fact objects, task/event titles, run
-arguments or the user text.
+degraded flag, `context_hash`, `citations`, `invalid_citations` and
+`manifest_id`, never fact objects, task/event titles, run arguments or the user
+text.
+
+Every included fact carries `[fact:<id>]` and each rendered evidence line
+`[evidence:<id>]`; `compile_context` returns `allowed_ids`, the sorted list of
+those ids (`fact:<id>` / `evidence:<id>`). `context.apply_citations(text,
+allowed_ids)` post-processes a reply: `[fact:<id>]` or `[evidence:<id>]` tokens
+whose id is in `allowed_ids` are kept and their unique ids returned in order of
+first appearance as `citations`; tokens whose id is not allowed are removed
+from the text and their unique ids returned sorted as `invalid_citations`;
+`[task:...]`, `[fact:]` and other brackets are not citations and stay untouched.
+
+After a successful `--context` reply (`answer_with_context`), the returned
+`text` is the cleaned text, and the result adds `citations`,
+`invalid_citations` and `manifest_id` (no `messages`). One `context_manifests`
+row is written with columns `id`, `run_id`, `model` (`<provider>:<model>`),
+`token_budget`, `sections_json` (name, priority, tokens, included, item counts
+and dropped ids), `dropped_json`, `context_hash` and `created_at`; `run_id` is
+`NULL` for a standalone `dt ask --context`, and API callers may pass it. No
+prompt text, fact objects, task/event titles or snippets are stored in the
+manifest. The manifest insert and ledger append share one transaction: one
+ledger event `source="model"`, `type="context.compiled"` with `context_hash`,
+`model`, `token_budget`, included `sections`, `dropped`, `degraded`,
+`citations` and `invalid_citations` (counts only, no content). After commit,
+`context.citations` and `context.invalid_citations` are incremented.
+`--explain-context`, a
+validation failure and a provider error write no manifest row and no ledger
+event; a manifest or ledger write failure fails closed (non-zero exit, no
+answer printed).
 
 `dt ask --context` bypasses the model response cache (stale facts are never
 served) and prints only the reply; with root `--json` it prints the result

@@ -3089,6 +3089,28 @@ def _migrate_v60(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v61(conn: sqlite3.Connection) -> None:
+    # #663: persisted context manifests (#93-B).  Additive table only; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS context_manifests (
+            id            TEXT PRIMARY KEY,
+            run_id        TEXT,
+            model         TEXT NOT NULL,
+            token_budget  INTEGER NOT NULL,
+            sections_json TEXT NOT NULL,
+            dropped_json  TEXT NOT NULL,
+            context_hash  TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_context_manifests_hash
+            ON context_manifests(context_hash);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3349,6 +3371,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         60,
         "sandbox violations",
         _migrate_v60,
+        destructive=True,
+    ),
+    # v61: persisted context manifests (#663, #93-B).  Additive table; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        61,
+        "context manifests",
+        _migrate_v61,
         destructive=True,
     ),
 )

@@ -30,11 +30,11 @@ Rules that matter during an upgrade:
 | --- | --- | --- | --- | --- | --- |
 | v0.24.0 | 2026-11-27 | — | 8 | 1–8 (pre-registry module) | — |
 | v0.25.0 | 2026-12-04 | 8 | 27 | 9–27 | — |
-| Unreleased | — | 27 | 60 | 28–60 | 32, 34, 37–60 |
+| Unreleased | — | 27 | 61 | 28–61 | 32, 34, 37–61 |
 
 ## Unreleased migrations
 
-Every migration above the last published release, 28–60:
+Every migration above the last published release, 28–61:
 
 | Version | Name | Destructive |
 | --- | --- | --- |
@@ -71,6 +71,7 @@ Every migration above the last published release, 28–60:
 | 58 | emergency urgency lane interrupt counter | yes |
 | 59 | model capabilities | yes |
 | 60 | sandbox violations | yes |
+| 61 | context manifests | yes |
 
 ## Maintenance rule
 
