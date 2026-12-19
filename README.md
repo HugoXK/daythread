@@ -266,7 +266,7 @@ dt skill run inbox.triage
 # Real Google connectors (requires the crypto extra).
 python3 -m pip install -e ".[crypto]"
 dt config set oauth.google.client_id "<client-id>"
-dt config set oauth.google.client_secret_ref "env:GOOGLE_CLIENT_SECRET"
+dt connector secret set google        # paste the secret as one stdin line
 dt connector auth google.calendar --no-browser   # open the printed URL
 dt connector auth google.gmail --no-browser
 dt connector sync google.calendar
@@ -283,7 +283,7 @@ dt approve <run-id>
 
 # Microsoft 365 OAuth.
 dt config set oauth.microsoft.client_id "<client-id>"
-dt config set oauth.microsoft.client_secret_ref "env:MS_CLIENT_SECRET"
+dt connector secret set microsoft     # paste the secret as one stdin line
 dt connector auth microsoft.calendar --no-browser
 dt connector auth microsoft.mail --no-browser
 dt connector sync microsoft.calendar
@@ -292,7 +292,7 @@ dt connector call microsoft.mail create_draft \
 
 # GitHub notifications (read-only).
 dt config set oauth.github.client_id "<client-id>"
-dt config set oauth.github.client_secret_ref "env:GITHUB_CLIENT_SECRET"
+dt connector secret set github        # paste the secret as one stdin line
 dt connector auth github.notifications --no-browser
 dt connector sync github.notifications
 dt connector state github.notifications
@@ -334,7 +334,7 @@ dt connector call local.git list_commits
 
 # Feishu / Lark.
 dt config set oauth.feishu.client_id "<app-id>"
-dt config set oauth.feishu.client_secret_ref "env:FEISHU_APP_SECRET"
+dt connector secret set feishu        # paste the secret as one stdin line
 dt connector auth feishu.calendar --no-browser
 dt connector sync feishu.tasks
 dt connector call feishu.tasks create_task --arg title="Review deck" --arg due=2026-11-27T10:00:00Z
@@ -535,9 +535,12 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
 - **E2EE sync**: bundles are authenticated with AES-GCM; secrets are excluded
   from sync by design.
 - **OAuth**: authorization-code + PKCE, `state` validation, loopback-only
-  callback, encrypted tokens, and refresh-on-expiry. Client secrets come from
-  `env:` or `secret:` references, never the command line. Google, Microsoft 365,
-  GitHub, Feishu, and Lark are supported.
+  callback, encrypted tokens, and refresh-on-expiry. Client secrets live in the
+  encrypted vault and are resolved only from `secret:` references; `env:` and
+  plaintext references are refused fail-closed. Store one with
+  `dt connector secret set <provider>` (one line on stdin), never on the command
+  line or in the process environment. Google, Microsoft 365, GitHub, Feishu,
+  and Lark are supported.
 - **Network egress**: calls made through `daythread.net` use one guard whose address
   policy is deny-by-default; `net.allow_private=1` / `net.allow_hosts` are the explicit
   opt-in for LAN connectors, and link-local metadata (`169.254.169.254`) and
