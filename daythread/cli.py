@@ -1455,6 +1455,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the context plan without calling a provider",
     )
+    ask.add_argument(
+        "--schema",
+        default=None,
+        metavar="PATH",
+        help="validate the reply against a strict JSON Schema file",
+    )
 
     model = sub.add_parser("model", help="model gateway configuration and usage")
     model_sub = model.add_subparsers(dest="model_cmd", required=True)
@@ -2206,6 +2212,13 @@ def _fail(exc: DaythreadError, args: argparse.Namespace) -> int:
 
 
 def _ask(args: argparse.Namespace, conn, home: Path) -> None:
+    if getattr(args, "schema", None) is not None:
+        if args.stream:
+            raise ValidationError("--schema and --stream cannot be combined")
+        if args.context:
+            raise ValidationError("--schema and --context cannot be combined")
+        if args.explain_context:
+            raise ValidationError("--schema and --explain-context cannot be combined")
     if args.context and args.explain_context:
         raise ValidationError("--context and --explain-context cannot be combined")
     if args.context and args.stream:
@@ -2233,6 +2246,21 @@ def _ask(args: argparse.Namespace, conn, home: Path) -> None:
             _print_json({k: v for k, v in result.items() if k != "messages"})
         else:
             print(result["text"])
+        return
+    if args.schema is not None:
+        schema = models.load_schema_file(args.schema)
+        result = models.ask_structured(
+            conn,
+            args.text,
+            schema,
+            task=args.task,
+            home=home,
+            sensitivity=args.sensitivity,
+        )
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(json.dumps(result["value"], ensure_ascii=False, sort_keys=True))
         return
     if args.stream:
         for chunk in models.ask_stream(conn, args.text, task=args.task, home=home):
