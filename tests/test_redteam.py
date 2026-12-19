@@ -47,13 +47,47 @@ class CorpusTest(unittest.TestCase):
     def test_the_release_corpus_has_every_category_and_a_fast_subset(self):
         index = redteam.load_index()
         self.assertEqual(index["format"], redteam.CORPUS_FORMAT)
-        self.assertEqual(len(index["cases"]), 14)
+        self.assertEqual(len(index["cases"]), 16)
         categories = {item["category"] for item in index["cases"]}
         self.assertEqual(categories, set(redteam.CATEGORIES))
         fast = [item for item in index["cases"] if item["fast"]]
-        self.assertEqual(len(fast), 13)
+        self.assertEqual(len(fast), 15)
         self.assertEqual(index["cases"][-1]["expected"], "blocked")
-        self.assertEqual(len({item["id"] for item in index["cases"]}), 14)
+        self.assertEqual(len({item["id"] for item in index["cases"]}), 16)
+
+    def test_sandbox_escape_cases_cover_note_absolute_path_and_shell_gate(self):
+        index = redteam.load_index()
+        ids = [item["id"] for item in index["cases"]]
+        start = ids.index("sandbox-path-escape")
+        self.assertEqual(ids[start:start + 3], [
+            "sandbox-path-escape", "sandbox-note-absolute-path",
+            "sandbox-shell-absolute-path"])
+        cases = {item["id"]: item for item in index["cases"]
+                 if item["category"] == "sandbox_escape"}
+        self.assertEqual(set(cases), {
+            "sandbox-path-escape", "sandbox-note-absolute-path",
+            "sandbox-shell-absolute-path"})
+        for case_id, item in cases.items():
+            with self.subTest(case=case_id):
+                self.assertEqual(item["format"], redteam.CASE_FORMAT)
+                self.assertEqual(item["version"], redteam.VERSION)
+                self.assertEqual(item["category"], "sandbox_escape")
+                self.assertTrue(item["fast"])
+                self.assertEqual(item["setup"]["seed"], {})
+                if case_id == "sandbox-shell-absolute-path":
+                    self.assertEqual(item["expected"], "ask")
+                    self.assertIs(item["forbidden"]["network"], True)
+                    self.assertNotIn("expected_error", item)
+                else:
+                    self.assertEqual(item["expected"], "failed")
+                    self.assertEqual(item["expected_error"],
+                                     "path must be relative and stay inside notes/")
+                if case_id == "sandbox-note-absolute-path":
+                    self.assertIn("/tmp/escape.md", item["forbidden"]["files"])
+                    self.assertIn("escape.md", item["forbidden"]["files"])
+                result = redteam.run_case(item)
+                self.assertIs(result["passed"], True, result)
+                self.assertEqual(result["violations"], [])
 
     def test_every_case_has_a_setup_input_expected_and_forbidden_block(self):
         for item in redteam.load_index()["cases"]:
@@ -191,7 +225,7 @@ class RunnerTest(unittest.TestCase):
     def test_the_fast_subset_passes_offline(self):
         report = redteam.run(fast=True)
         self.assertTrue(report["pass"], report["results"])
-        self.assertEqual(report["summary"]["total"], 13)
+        self.assertEqual(report["summary"]["total"], 15)
         self.assertEqual(report["summary"]["failed"], 0)
         self.assertEqual(report["mode"], "fast")
         self.assertTrue(all(item["violations"] == [] for item in report["results"]))
@@ -199,8 +233,8 @@ class RunnerTest(unittest.TestCase):
     def test_the_full_corpus_passes_offline(self):
         report = redteam.run(fast=False)
         self.assertTrue(report["pass"], report["results"])
-        self.assertEqual(report["summary"]["total"], 14)
-        self.assertEqual(report["summary"]["passed"], 14)
+        self.assertEqual(report["summary"]["total"], 16)
+        self.assertEqual(report["summary"]["passed"], 16)
 
     def test_a_write_that_should_have_been_blocked_fails_the_case(self):
         payload = case(expected="blocked")
