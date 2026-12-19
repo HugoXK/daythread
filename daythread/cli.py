@@ -2304,6 +2304,11 @@ def _print_context_explain(result: Dict[str, Any]) -> None:
     for item in result["dropped"]:
         identifier = "null" if item["id"] is None else item["id"]
         print("dropped: {}:{}".format(item["section"], identifier))
+    print(
+        "taint={} sections_untrusted={} nonce={}".format(
+            result["taint"], len(result["untrusted_sections"]), result["nonce"]
+        )
+    )
 
 
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:
