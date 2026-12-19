@@ -91,6 +91,12 @@ run home writable, package tree read-only), so a declaration that narrows it —
 an empty `fs_write` (no writes), a grant of one subdirectory, or any `fs_read` —
 is refused by name before a child exists.
 
+
+CI runs the native Linux backend in the `landlock-sandbox` job on
+`ubuntu-24.04` (`tests.test_sandbox_linux`), requiring Landlock ABI >= 4 and
+failing if any test is skipped; `docker`/`bwrap` keep their own jobs; macOS has
+no hosted CI leg and Windows is covered by host-independent fakes.
+
 ### Bench
 
 `TMPDIR=/tmp python3 scripts/bench_sandbox.py` runs 50 escape attempts (10 each:
