@@ -1044,6 +1044,24 @@ def _audit_policy_denied(
     )
 
 
+def _taint_chain(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """#53 S5: the source event behind each joined source, in reference order.
+
+    Only the stored source rows name where the taint came from; payload text,
+    message bodies and tool arguments never enter the chain. Missing
+    references are not sources and stay visible only through ``taint_missing``.
+    """
+    return [
+        {
+            "entity_type": row.get("entity_type"),
+            "entity_id": row.get("entity_id"),
+            "taint": taint_store.normalize(row.get("taint")),
+            "source_event_id": row.get("source_event_id"),
+        }
+        for row in sources
+    ]
+
+
 def _decisions(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
@@ -1079,6 +1097,7 @@ def _decisions(
             if step_sources or step_missing or step_taint != taint_store.TRUSTED:
                 item["effective_taint"] = step_taint
                 item["taint_sources"] = taint_store.source_ids(step_sources)
+                item["taint_chain"] = _taint_chain(step_sources)
                 if step_missing:
                     item["taint_missing"] = step_missing
             if (
@@ -1199,6 +1218,7 @@ def _decisions(
             # evidence appears only when the join has something to say.
             item["effective_taint"] = step_taint
             item["taint_sources"] = taint_store.source_ids(step_sources)
+            item["taint_chain"] = _taint_chain(step_sources)
             if step_missing:
                 item["taint_missing"] = step_missing
         if consent_id:
@@ -3923,6 +3943,8 @@ def _execute_step(
         payload["taint_sources"] = taint_store.source_ids(step_sources)
         if step_missing:
             payload["taint_missing"] = step_missing
+        if step_sources or step_missing or step_taint != taint_store.TRUSTED:
+            payload["taint_chain"] = _taint_chain(step_sources)
         # #53 S2: the final successful execution records its result once, after
         # any failed or retried attempt, before the step is marked done.  A
         # write failure is fatal so the step cannot run as trusted.
