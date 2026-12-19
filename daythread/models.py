@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 from uuid import uuid4
 
-from . import __version__, controls, crypto, net, obs
+from . import __version__, controls, crypto, ledger, net, obs
 from .db import canonical, get_setting, json_load, set_setting, utc_now
 from .errors import BudgetExceededError, EgressDenied, ProviderError, ValidationError
 
@@ -1605,6 +1605,44 @@ class ModelGateway:
                 chain.append(pair)
         return normalized_task, chain, decision
 
+    def _record_route_selected(
+        self,
+        task: str,
+        chain: List[tuple],
+        decision: Dict[str, Any],
+        sensitivity: str,
+    ) -> None:
+        selected = next(
+            (
+                candidate
+                for candidate in decision.get("candidates", ())
+                if candidate.get("selected") is True
+            ),
+            None,
+        )
+        if selected is not None:
+            provider = selected["provider"]
+            model = selected["model"]
+            reason = selected["reason"]
+        else:
+            provider, model = chain[0]
+            reason = decision["fallback"]
+        ledger.append_event(
+            self.conn,
+            "model",
+            "model.route.selected",
+            {
+                "task": task,
+                "provider": provider,
+                "model": model,
+                "reason": reason,
+                "fallback": decision["fallback"],
+                "degraded": bool(decision["degraded"]),
+                "degraded_reason": decision["degraded_reason"],
+                "sensitivity": sensitivity,
+            },
+        )
+
     def chat(
         self,
         messages: List[Dict[str, str]],
@@ -1631,6 +1669,8 @@ class ModelGateway:
                  or _as_bool(config["cache_allow_sensitive"]))
         )
         task, chain, decision = self._chat_chain(task, sensitivity, config)
+        if chain:
+            self._record_route_selected(task, chain, decision, partition)
         degraded_call = bool(decision["degraded"])
         primary_local = _is_local_runtime_provider(
             config["provider"], self.providers
