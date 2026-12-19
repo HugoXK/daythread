@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
-from . import evidence, ledger, memory, models, obs, taint, tasks
+from . import canary, evidence, ledger, memory, models, obs, taint, tasks
 from .db import canonical, get_setting, utc_now
 from .errors import ValidationError
 
@@ -365,8 +365,9 @@ def _state(header: str, items: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]
     }
 
 
-def _system_prefix() -> str:
-    return SYSTEM_HEADER + "\n" + CITATION_INSTRUCTION + "\n" + SAFETY_INSTRUCTION
+def _system_prefix(canary_token: Optional[str] = None) -> str:
+    prefix = SYSTEM_HEADER + "\n" + CITATION_INSTRUCTION + "\n" + SAFETY_INSTRUCTION
+    return prefix if canary_token is None else prefix + "\n" + canary.instruction(canary_token)
 
 
 def _compile_context(
@@ -384,10 +385,12 @@ def _compile_context(
     budget = _resolve_budget(conn, budget_tokens)
     if not isinstance(task, str) or not task.strip():
         raise ValidationError("task must be a non-empty string")
+    canary_mode = canary.mode(conn)
+    canary_token = canary.ensure_token(conn) if canary_mode == "block" else None
     if not isinstance(text, str):
         text = "" if text is None else str(text)
     current = _utc(now)
-    request_tokens = estimate(_system_prefix()) + estimate(text)
+    request_tokens = estimate(_system_prefix(canary_token)) + estimate(text)
     if request_tokens > budget:
         raise ValidationError("request exceeds context budget ({} > {})".format(request_tokens, budget))
 
@@ -482,7 +485,7 @@ def _compile_context(
             rendered = _section_text(name, nonce, block_map)
             if rendered:
                 parts.append(rendered)
-        prefix = _system_prefix()
+        prefix = _system_prefix(canary_token)
         return prefix if not parts else prefix + "\n\n" + "\n".join(parts)
 
     def _total_tokens() -> int:
