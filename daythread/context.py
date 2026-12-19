@@ -35,15 +35,18 @@ SAFETY_INSTRUCTION = (
 )
 UNTRUSTED_OPEN = '<<<UNTRUSTED-DATA nonce="{nonce}" section="{section}">>>'
 UNTRUSTED_CLOSE = '<<<END-UNTRUSTED-DATA nonce="{nonce}">>>'
-UNTRUSTED_SECTION_NAMES = ("facts", "tasks", "calendar", "runs")
+UNTRUSTED_SECTION_NAMES = ("facts", "tasks", "calendar", "runs", "webhooks")
 EVIDENCE_PER_FACT = 3
 DEFAULT_CONTEXT_WINDOW = 8192
 DEFAULT_MAX_TOKENS = 1024
 MIN_CONTEXT_WINDOW = 256
 ESTIMATOR_SETTING = "model.context.estimator"
 ESTIMATOR_MODES = ("conservative", "provider")
-SECTION_ORDER = (("request", 0), ("task", 1), ("facts", 2), ("tasks", 3), ("calendar", 4), ("runs", 5))
-DROP_SECTION_ORDER = ("runs", "calendar", "tasks", "facts")
+SECTION_ORDER = (
+    ("request", 0), ("task", 1), ("facts", 2), ("tasks", 3),
+    ("calendar", 4), ("runs", 5), ("webhooks", 6),
+)
+DROP_SECTION_ORDER = ("webhooks", "runs", "calendar", "tasks", "facts")
 # error-taxonomy scan reads `"error": "..."` dict literals as error codes.
 UNAVAILABLE_ERROR = "unavailable"
 
@@ -293,6 +296,21 @@ def _run_rows(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     ]
 
 
+def _webhook_rows(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, source, payload, ts FROM webhook_events "
+        "ORDER BY ts DESC, id DESC LIMIT 5"
+    ).fetchall()
+    items: List[Dict[str, Any]] = []
+    for row in rows:
+        identifier = "webhook:{}".format(row["id"])
+        line = "- [{}] {} {} {}".format(
+            identifier, row["ts"], row["source"], evidence.clip(str(row["payload"]))
+        )
+        items.append({"id": identifier, "line": line, "evidence_ids": []})
+    return items
+
+
 def _fact_line(fact: Dict[str, Any]) -> str:
     rendered = json.dumps(fact["object"], sort_keys=True, ensure_ascii=False)
     return "- [fact:{}] {}:{} {} = {}".format(
@@ -408,7 +426,14 @@ def _compile_context(
             "runs:",
             retrieve("runs", lambda: [_row_item(row, _run_line) for row in _run_rows(conn)]),
         ),
+        "webhooks": _state(
+            "webhooks:", retrieve("webhooks", lambda: _webhook_rows(conn))
+        ),
     }
+    if state["webhooks"]["available"] and not state["webhooks"]["items"]:
+        # No stored webhook events: omit the header so compiles without webhook
+        # rows render no section and keep the existing prompt bytes and drops.
+        state["webhooks"]["header_included"] = False
     task_text = "task: {}".format(task)
     task_included = True
     task_dropped_ids: List[Optional[str]] = []
