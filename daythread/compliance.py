@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
+import stat
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import __version__, maintenance, migrations, policy
+from . import __version__, connector_trust, crypto, maintenance, migrations, policy
 from .db import utc_now
+from .errors import ValidationError
 from .syncops import SYNCABLE_TABLES
 
 SENSITIVE = ("token", "secret", "password", "api_key", "cookie")
 
 INVENTORY_CLASSIFICATIONS = ("public", "personal", "sensitive", "secret", "operational")
+
+BUNDLE_FORMAT = "daythread.compliance.bundle.v1"
+BUNDLE_EVIDENCE = "evidence.json"
+BUNDLE_MANIFEST = "manifest.json"
+BUNDLE_SIGNATURE = "manifest.sig"
+_BUNDLE_NAMES = (BUNDLE_EVIDENCE, BUNDLE_MANIFEST, BUNDLE_SIGNATURE)
 
 # Kept in a named constant because the taxonomy scanner reads a literal
 # mapping from the error column to a lowercase value as an emitted error code.
@@ -454,6 +463,225 @@ def write_evidence(conn: sqlite3.Connection, home: Path, out: Path) -> Path:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(payload)
     return out
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_lower_hex(value: Any, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def _read_regular(path: Path) -> Optional[bytes]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _parse_manifest(manifest_bytes: bytes) -> Dict[str, Any]:
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValidationError("bundle manifest is malformed") from None
+    if not isinstance(manifest, dict) or set(manifest) != {
+        "format", "generated_at", "files", "signature_alg",
+    }:
+        raise ValidationError("bundle manifest is malformed")
+    if (
+        manifest["format"] != BUNDLE_FORMAT
+        or manifest["signature_alg"] != "ed25519"
+        or not isinstance(manifest["generated_at"], str)
+        or not manifest["generated_at"]
+    ):
+        raise ValidationError("bundle manifest is malformed")
+    files = manifest["files"]
+    if not isinstance(files, list) or len(files) != 1:
+        raise ValidationError("bundle manifest file list mismatch")
+    entry = files[0]
+    if not isinstance(entry, dict) or set(entry) != {"path", "size", "sha256"}:
+        raise ValidationError("bundle manifest file list mismatch")
+    size = entry["size"]
+    if (
+        entry["path"] != BUNDLE_EVIDENCE
+        or not isinstance(size, int)
+        or isinstance(size, bool)
+        or size < 0
+        or not _is_lower_hex(entry["sha256"], 64)
+    ):
+        raise ValidationError("bundle manifest file list mismatch")
+    return manifest
+
+
+def build_bundle(
+    conn: sqlite3.Connection, home: Path, out_dir: Any, key_path: Any
+) -> Dict[str, Any]:
+    """Write a signed evidence bundle (evidence.json, manifest.json, manifest.sig)."""
+    out = Path(out_dir).expanduser()
+    key = Path(key_path).expanduser()
+    out_abs = Path(os.path.realpath(os.path.abspath(str(out))))
+    key_abs = Path(os.path.realpath(os.path.abspath(str(key))))
+    if key_abs == out_abs or out_abs in key_abs.parents:
+        raise ValidationError("signing key must be outside the bundle")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValidationError(
+            "bundle directory must not already exist or must be empty: {}".format(out)
+        )
+    seed = connector_trust.load_seed_file(key)
+    evidence_bytes = json.dumps(
+        evidence(conn, home), ensure_ascii=False, indent=2, sort_keys=True
+    ).encode("utf-8")
+    manifest = {
+        "format": BUNDLE_FORMAT,
+        "generated_at": utc_now(),
+        "files": [
+            {
+                "path": BUNDLE_EVIDENCE,
+                "size": len(evidence_bytes),
+                "sha256": _sha256_hex(evidence_bytes),
+            }
+        ],
+        "signature_alg": "ed25519",
+    }
+    manifest_bytes = json.dumps(
+        manifest, ensure_ascii=False, indent=2, sort_keys=True
+    ).encode("utf-8")
+    signature_bytes = crypto.sign_ed25519(seed, manifest_bytes).hex().encode("ascii")
+    created: List[Path] = []
+    try:
+        os.makedirs(str(out), mode=0o700, exist_ok=True)
+        for name, data in (
+            (BUNDLE_EVIDENCE, evidence_bytes),
+            (BUNDLE_MANIFEST, manifest_bytes),
+            (BUNDLE_SIGNATURE, signature_bytes),
+        ):
+            target = out / name
+            created.append(target)
+            _write_private(target, data)
+    except OSError:
+        for target in created:
+            try:
+                os.unlink(str(target))
+            except OSError:
+                pass
+        raise
+    return {
+        "ok": True,
+        "bundle": str(out),
+        "manifest_sha256": _sha256_hex(manifest_bytes),
+        "signature": str(out / BUNDLE_SIGNATURE),
+        "files": manifest["files"],
+    }
+
+
+def verify_bundle(bundle_dir: Any, public_key_hex: str) -> Dict[str, Any]:
+    """Verify a signed evidence bundle offline (no home, database or socket)."""
+    if not _is_lower_hex(public_key_hex, 64):
+        raise ValidationError("public key must be 64 lowercase hex characters")
+    public_key = bytes.fromhex(public_key_hex)
+    bundle_text = str(bundle_dir)
+    path = Path(bundle_dir)
+    if os.path.islink(str(path)) or not os.path.isdir(str(path)):
+        raise ValidationError("bundle directory is not a directory: {}".format(bundle_text))
+    try:
+        names = os.listdir(str(path))
+    except OSError:
+        raise ValidationError(
+            "bundle directory is not a directory: {}".format(bundle_text)
+        ) from None
+    if BUNDLE_MANIFEST not in names:
+        raise ValidationError("bundle manifest missing or unreadable")
+    if BUNDLE_SIGNATURE not in names:
+        raise ValidationError("bundle signature missing")
+    if BUNDLE_EVIDENCE not in names:
+        raise ValidationError("bundle file missing: {}".format(BUNDLE_EVIDENCE))
+    unexpected = sorted(name for name in names if name not in _BUNDLE_NAMES)
+    if unexpected:
+        raise ValidationError("unexpected file in bundle: {}".format(unexpected[0]))
+    for name in sorted(_BUNDLE_NAMES):
+        try:
+            info = os.lstat(str(path / name))
+        except OSError:
+            raise ValidationError("bundle file missing: {}".format(name)) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValidationError(
+                "bundle file is not a regular file: {}".format(name)
+            )
+    manifest_bytes = _read_regular(path / BUNDLE_MANIFEST)
+    if manifest_bytes is None:
+        raise ValidationError("bundle manifest is malformed")
+    manifest = _parse_manifest(manifest_bytes)
+    signature_raw = _read_regular(path / BUNDLE_SIGNATURE)
+    if signature_raw is None:
+        raise ValidationError("bundle signature malformed")
+    try:
+        signature_text = signature_raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise ValidationError("bundle signature malformed") from None
+    if not _is_lower_hex(signature_text, 128):
+        raise ValidationError("bundle signature malformed")
+    signature = bytes.fromhex(signature_text)
+    if not crypto.verify_ed25519(public_key, manifest_bytes, signature):
+        raise ValidationError("bundle signature mismatch")
+    evidence_bytes = _read_regular(path / BUNDLE_EVIDENCE)
+    if evidence_bytes is None:
+        raise ValidationError(
+            "bundle file unreadable: {}".format(BUNDLE_EVIDENCE)
+        )
+    entry = manifest["files"][0]
+    if (
+        len(evidence_bytes) != entry["size"]
+        or _sha256_hex(evidence_bytes) != entry["sha256"]
+    ):
+        raise ValidationError(
+            "bundle file digest mismatch: {}".format(BUNDLE_EVIDENCE)
+        )
+    try:
+        evidence_doc = json.loads(evidence_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValidationError("bundle evidence is not valid JSON") from None
+    if not isinstance(evidence_doc, dict):
+        raise ValidationError("bundle evidence is not valid JSON")
+    return {
+        "ok": True,
+        "bundle": bundle_text,
+        "manifest_sha256": _sha256_hex(manifest_bytes),
+        "format": BUNDLE_FORMAT,
+        "generated_at": manifest["generated_at"],
+        "files": [
+            {
+                "path": BUNDLE_EVIDENCE,
+                "size": entry["size"],
+                "sha256": entry["sha256"],
+            }
+        ],
+    }
 
 
 def _controls() -> List[Dict[str, Any]]:

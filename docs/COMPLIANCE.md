@@ -93,6 +93,50 @@ pruned. Facts are user data and are not pruned automatically.
 - Key loss means encrypted secrets/backups cannot be recovered. Back up
   `master.key` separately, or use passphrase-encrypted backups.
 
+### Signed evidence bundle
+
+```bash
+dt --home ~/.daythread compliance bundle --out ~/evidence-bundle --key ~/.daythread/signing.seed
+dt --home /tmp/does-not-exist compliance verify ~/evidence-bundle --public-key <64-lowercase-hex>
+```
+
+`compliance bundle --out DIR --key SEED_FILE` snapshots the same evidence as
+`dt compliance evidence` into a new (or empty) directory with three files:
+`evidence.json` (plaintext `0600`, not encrypted), `manifest.json` (`0600`) and
+`manifest.sig` (`0600`). `manifest.json` has exactly the keys `format`
+(`daythread.compliance.bundle.v1`), `generated_at`, `signature_alg` (`ed25519`)
+and `files` (one entry for `evidence.json` with `path`, `size` and `sha256`).
+`manifest.sig` holds exactly 128 lowercase hex characters: the Ed25519
+signature over the raw `manifest.json` bytes, written with no trailing newline.
+The signing key is an operator-held 32-byte seed file following the connector
+signing contract: exactly 64 hex characters, a regular file, mode no wider than
+`0600`, symlinks refused, and the key must sit outside the bundle directory. No
+seed, public key, key id or key path is copied into the manifest or any bundle
+file.
+
+`compliance verify BUNDLE --public-key <hex>` receives the public key out of
+band (64 lowercase hex characters) and checks the bundle offline: it needs no
+home directory, database, network or socket, and writes nothing. It checks, in
+order: the public-key format (`public key must be 64 lowercase hex
+characters`); the real bundle directory (`bundle directory is not a directory:
+<path>`); the exact three-file layout (`bundle manifest missing or unreadable`,
+`bundle signature missing`, `bundle file missing: evidence.json`, `unexpected
+file in bundle: <name>`, `bundle file is not a regular file: <name>`); the
+manifest shape (`bundle manifest is malformed`, `bundle manifest file list
+mismatch`); the signature encoding and value (`bundle signature malformed`,
+`bundle signature mismatch`); the evidence digest (`bundle file unreadable:
+evidence.json`, `bundle file digest mismatch: evidence.json`); and finally that
+`evidence.json` decodes as a JSON object (`bundle evidence is not valid JSON`).
+
+Limits: this is integrity and key possession, not a legal certificate or an
+external timestamp — there is no TSA, transparency log, key distribution,
+revocation or identity attestation, and the verifier must trust the public key
+it was given. The signature proves the bundle bytes are intact and were signed
+by the holder of the matching seed; it does not prove the truth of the evidence
+content or legal compliance. Only `evidence.json` is bundled; inventory, DPIA,
+DSAR and retention proofs are not. Verification checks the bundle layout and
+digests; it does not inspect or vouch for the evidence content.
+
 ## 6. Access control
 
 - Local API: bearer token in `api_token` (0600), Host allowlist, persistent

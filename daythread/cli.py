@@ -1673,6 +1673,18 @@ def build_parser() -> argparse.ArgumentParser:
     compliance_export.add_argument("--out", default=None)
     compliance_inventory = compliance_sub.add_parser("inventory")
     compliance_inventory.add_argument("--out", default=None)
+    compliance_bundle = compliance_sub.add_parser(
+        "bundle", help="write a signed evidence bundle"
+    )
+    compliance_bundle.add_argument("--out", required=True)
+    compliance_bundle.add_argument("--key", required=True)
+    _json_option(compliance_bundle)
+    compliance_verify = compliance_sub.add_parser(
+        "verify", help="verify a signed evidence bundle offline"
+    )
+    compliance_verify.add_argument("bundle_dir", metavar="BUNDLE")
+    compliance_verify.add_argument("--public-key", required=True)
+    _json_option(compliance_verify)
 
     maint = sub.add_parser("maintenance", help="retention and database housekeeping")
     maint_sub = maint.add_subparsers(dest="maintenance_cmd", required=True)
@@ -2071,6 +2083,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             if getattr(args, "debug", False):
                 traceback.print_exc(file=sys.stderr)
             return _fail(coerce_error(exc, debug=bool(getattr(args, "debug", False))), args)
+    if args.cmd == "compliance" and args.compliance_cmd == "verify":
+        # #752: verifying a signed evidence bundle reads files and checks a
+        # signature; it touches no home, database or socket.
+        try:
+            result = compliance.verify_bundle(args.bundle_dir, args.public_key)
+            if args.as_json:
+                _print_json(result)
+            else:
+                print(
+                    "bundle verified: {} (evidence.json sha256 {})".format(
+                        result["bundle"], result["files"][0]["sha256"]
+                    )
+                )
+            return 0
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
+        except Exception as exc:  # noqa: BLE001 - the CLI boundary never leaks a traceback
+            if getattr(args, "debug", False):
+                traceback.print_exc(file=sys.stderr)
+            return _fail(
+                coerce_error(exc, debug=bool(getattr(args, "debug", False))), args
+            )
     if args.cmd == "restore" and getattr(args, "drill", False):
         # #115: a drill restores into a throwaway home and never opens the live
         # database; keep it before the home/database/network boundary.
@@ -2668,7 +2704,13 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "privacy":
         _privacy(args, conn)
     elif cmd == "compliance":
-        if args.compliance_cmd == "inventory":
+        if args.compliance_cmd == "bundle":
+            result = compliance.build_bundle(conn, home, args.out, args.key)
+            if args.as_json:
+                _print_json(result)
+            else:
+                print("compliance bundle written to {}".format(result["bundle"]))
+        elif args.compliance_cmd == "inventory":
             out = (
                 Path(args.out).expanduser()
                 if args.out
