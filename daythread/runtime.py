@@ -788,6 +788,69 @@ def _join_reasons(*parts: Optional[str]) -> str:
     return "; ".join(part for part in parts if part)
 
 
+def _audit_outbound_blocked(
+    conn: sqlite3.Connection, step: Dict[str, Any], detail: Dict[str, Any]
+) -> None:
+    """Append one hash-only audit row for a denied outbound target."""
+    value = detail.get("value")
+    value_sha256 = (
+        hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+        if value is not None
+        else None
+    )
+    obs.audit(
+        conn,
+        "outbound.blocked",
+        actor="agent",
+        target=step["id"],
+        detail={
+            "step_id": step["id"],
+            "tool": step["tool"],
+            "kind": detail.get("kind"),
+            "decision": "deny",
+            "reason": detail.get("reason") or detail.get("error"),
+            "matched": detail.get("matched"),
+            "value_sha256": value_sha256,
+        },
+    )
+
+
+def _outbound_decided(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    effect: Optional[str],
+    detail: Optional[Dict[str, Any]],
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Emit the counter (and deny audit) for one gate decision.
+
+    A telemetry fault fails closed to deny; earlier committed telemetry stays.
+    """
+    if effect is None and detail is None:
+        return None, None
+    decision = "deny" if effect == "deny" else ("ask" if effect == "ask" else "allow")
+    info = detail or {}
+    try:
+        obs.incr(
+            conn,
+            {
+                "allow": "outbound.allowed",
+                "ask": "outbound.asked",
+                "deny": "outbound.blocked",
+            }[decision],
+        )
+        if decision == "deny":
+            _audit_outbound_blocked(conn, step, info)
+    except Exception:
+        return "deny", {
+            "kind": info.get("kind") or None,
+            "value": info.get("value") or None,
+            "decision": "deny",
+            "reason": "outbound telemetry failed",
+            "matched": None,
+        }
+    return effect, detail
+
+
 def _outbound_gate(
     conn: sqlite3.Connection, step: Dict[str, Any]
 ) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
@@ -799,7 +862,9 @@ def _outbound_gate(
             str(step.get("tool") or ""), step.get("args") or {}
         )
     except Exception:
-        return "deny", {"error": "outbound target extraction failed"}
+        return _outbound_decided(
+            conn, step, "deny", {"error": "outbound target extraction failed"}
+        )
     if not target:
         args = step.get("args") or {}
         tool = str(step.get("tool") or "")
@@ -808,31 +873,46 @@ def _outbound_gate(
         # therefore at most ask. `declared_target` reads the same shape
         # `extract_target` does, including `mcp.call`'s nested `arguments`.
         if outbound.declared_target(tool, args):
-            return "ask", {
+            return _outbound_decided(
+                conn,
+                step,
+                "ask",
+                {
+                    "kind": None,
+                    "value": None,
+                    "decision": "ask",
+                    "reason": "unparsable target",
+                    "matched": None,
+                },
+            )
+        return None, None
+    if not isinstance(target, dict):
+        return _outbound_decided(
+            conn,
+            step,
+            "ask",
+            {
                 "kind": None,
                 "value": None,
                 "decision": "ask",
                 "reason": "unparsable target",
                 "matched": None,
-            }
-        return None, None
-    if not isinstance(target, dict):
-        return "ask", {
-            "kind": None,
-            "value": None,
-            "decision": "ask",
-            "reason": "unparsable target",
-            "matched": None,
-        }
+            },
+        )
     kind, value = target.get("kind"), target.get("value")
     if kind is None or value is None:
-        return "ask", {
-            "kind": None,
-            "value": None,
-            "decision": "ask",
-            "reason": "unparsable target",
-            "matched": None,
-        }
+        return _outbound_decided(
+            conn,
+            step,
+            "ask",
+            {
+                "kind": None,
+                "value": None,
+                "decision": "ask",
+                "reason": "unparsable target",
+                "matched": None,
+            },
+        )
     try:
         result = outbound.classify(conn, str(kind), str(value))
     except Exception:
@@ -857,7 +937,57 @@ def _outbound_gate(
         "matched": matched,
     }
     effect = "deny" if decision == "deny" else ("ask" if decision == "ask" else None)
-    return effect, detail
+    return _outbound_decided(conn, step, effect, detail)
+
+
+def _audit_dlp_finding(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    mode: str,
+    finding: Dict[str, Any],
+) -> None:
+    """Append one hash-only audit row for a DLP finding."""
+    obs.audit(
+        conn,
+        "dlp.finding",
+        actor="agent",
+        target=step["id"],
+        detail={
+            "step_id": step["id"],
+            "tool": step["tool"],
+            "mode": mode,
+            "kind": finding.get("kind"),
+            "severity": finding.get("severity"),
+            "span": finding.get("span"),
+            "sha256": finding.get("sha256"),
+            "detector": finding.get("detector"),
+        },
+    )
+
+
+def _dlp_telemetry(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    mode: str,
+    findings: List[Dict[str, Any]],
+) -> bool:
+    """Emit the scan counter and per-finding counters/rows for one gate call.
+
+    Returns False when a telemetry write raised; the caller fails closed.
+    Earlier committed writes are left in place.
+    """
+    try:
+        obs.incr(conn, "dlp.scans")
+        for finding in findings:
+            severity = finding.get("severity")
+            if severity == dlp.SEVERITY_SECRET:
+                obs.incr(conn, "dlp.findings.secret")
+            elif severity == dlp.SEVERITY_PII:
+                obs.incr(conn, "dlp.findings.pii")
+            _audit_dlp_finding(conn, step, mode, finding)
+    except Exception:
+        return False
+    return True
 
 
 def _dlp_gate(
@@ -875,21 +1005,32 @@ def _dlp_gate(
         found = dlp.scan(text)
     except Exception:
         return "deny", {"mode": mode, "error": "dlp scan failed"}
-    if not found["count"]:
+    findings = found["findings"]
+    count = found["count"]
+    if not _dlp_telemetry(conn, step, mode, findings):
+        if findings:
+            return "deny", {
+                "mode": mode,
+                "count": count,
+                "findings": findings,
+                "error": "dlp telemetry failed",
+            }
+        return "deny", {"mode": mode, "error": "dlp telemetry failed"}
+    if not count:
         return None, None
     try:
-        preview = dlp.redact(text, found["findings"])
+        preview = dlp.redact(text, findings)
     except Exception:
         return "deny", {
             "mode": mode,
-            "count": found["count"],
-            "findings": found["findings"],
+            "count": count,
+            "findings": findings,
             "error": "dlp redaction failed",
         }
     detail = {
         "mode": mode,
-        "count": found["count"],
-        "findings": found["findings"],
+        "count": count,
+        "findings": findings,
         "preview": preview,
     }
     if mode == "block":

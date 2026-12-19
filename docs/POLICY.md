@@ -112,6 +112,28 @@ preview, and the proposed-step ledger payload is redacted too. Raw arguments sta
 `runs.plan` because execution and resume need them; they are never copied into the decision item or
 the approval summary.
 
+Both gates emit observability from the same evaluation. `_outbound_gate()` increments exactly one
+of `outbound.allowed`, `outbound.asked` or `outbound.blocked` for every non-`(None, None)` outcome
+(a step with no declared target increments none), and every `deny` appends one `outbound.blocked`
+audit row with `actor="agent"`, `target=<step id>`, no `trace_id`, and detail keys exactly
+`{step_id, tool, kind, decision, reason, matched, value_sha256}`. `_dlp_gate()` increments
+`dlp.scans` once per completed `dlp.scan()` (clean or with findings) and, per finding, increments
+`dlp.findings.secret` or `dlp.findings.pii` when the finding carries that `dlp.SEVERITY_*` value and
+appends one `dlp.finding` audit row (`actor="agent"`, `target=<step id>`, no `trace_id`, detail keys
+exactly `{step_id, tool, mode, kind, severity, span, sha256, detector}`). Neither gate puts raw
+targets, arguments, scanned text or the DLP preview into an audit row: the blocked target is
+represented only by the first 16 lowercase hex characters of SHA-256 of its UTF-8 value
+(`value_sha256`). A setting read failure, an invalid `dlp.mode` or a `dlp.scan()` exception does
+not increment `dlp.scans`.
+
+Each gate evaluation writes its own counters and rows; the gates are not deduplicated. A run that
+is proposed and then approved is evaluated twice, so its outbound counter and `dlp.scans` are
+incremented once per evaluation and findings are audited once per evaluation. Telemetry is
+fail-closed: if `obs.incr` or `obs.audit` raises inside either gate, the gate returns `deny` (never
+`allow`, `ask` or `(None, None)`) with `reason="outbound telemetry failed"` or
+`error="dlp telemetry failed"`; a write that committed before the fault stays in place and is not
+rolled back.
+
 ## 9. Automatic freezes are observable, and their labels are bounded
 
 A freeze the system applied itself must be distinguishable from one a human
