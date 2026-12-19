@@ -278,13 +278,6 @@ def add_fact(
         if old["deleted_at"] or old["superseded_by"]:
             raise ValueError("cannot supersede an inactive fact: {}".format(supersedes))
 
-    # New fact.added events store the same placeholder the evidence snippet uses
-    # for sensitive facts; the fact row keeps the raw object. Historical events
-    # are not rewritten (parent #114 tracks the ledger scan/redaction follow-up).
-    if sensitivity in ("secret", "health"):
-        event_value: Any = "[redacted: sensitivity={}]".format(sensitivity)
-    else:
-        event_value = value
     with event_append_lock():
         event = append_event(
             conn,
@@ -294,7 +287,7 @@ def add_fact(
                 "subject_type": subject_type,
                 "subject_id": subject_id,
                 "predicate": predicate,
-                "value": event_value,
+                "value": _event_value(value, sensitivity),
                 "sensitivity": sensitivity,
                 "supersedes": supersedes,
             },
@@ -2857,3 +2850,16 @@ def _append_history(
             now,
         ),
     )
+
+
+def _event_value(value: Any, sensitivity: str) -> Any:
+    """Redact the value written to new ``fact.added`` event payloads (#714).
+
+    ``health``/``secret`` facts store the same placeholder the evidence snippet
+    uses; the fact row keeps the raw object and historical events are untouched
+    (parent #114 tracks the historical ledger scan/redaction follow-up).  Kept
+    at the end of the module so existing baseline line numbers do not move.
+    """
+    if sensitivity in ("secret", "health"):
+        return "[redacted: sensitivity={}]".format(sensitivity)
+    return value
