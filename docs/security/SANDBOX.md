@@ -91,6 +91,19 @@ run home writable, package tree read-only), so a declaration that narrows it —
 an empty `fs_write` (no writes), a grant of one subdirectory, or any `fs_read` —
 is refused by name before a child exists.
 
+### Bench
+
+`TMPDIR=/tmp python3 scripts/bench_sandbox.py` runs 50 escape attempts (10 each:
+`fs_read`, `fs_write`, `fs_rename`, `network`, `syscall`) through the Linux
+Landlock + seccomp backend, then measures paired `shell.run` overhead between
+the `landlock` and `none` backends. The budgets are 0 successful escapes,
+setup p95 < 50 ms (nearest-rank over the 50 `setup_ms` samples) and
+`shell.run` overhead < 100 ms (median paired delta over 7 runs).
+
+`denials_by_kind` is the bench's own per-vector denial count; runtime-recorded
+denials are `sandbox_violations`/`sandbox.denials.*` from slice `64i`. Non-Linux
+or Landlock ABI < 4 hosts print `supported=false` with a reason and exit 2.
+
 `sandbox-exec` enforces a narrowed declaration instead: the seatbelt policy is
 `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a
 write grant is readable) and over `fs_write`. The two blocks are not symmetric:
