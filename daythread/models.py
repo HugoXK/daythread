@@ -50,6 +50,8 @@ DEFAULTS = {
     # #660: structured output repair budget and provider-native mode.
     "model.repair_attempts": "2",
     "model.structured_mode": "instruct",
+    # #661: JSON array of tool names the model may propose; empty accepts none.
+    "model.tool_allowlist": "[]",
     "model.egress": "allow",
     # #650: optional JSON route table.  Empty means "no task routes"; the
     # static provider/fallback chain stays in charge.
@@ -265,6 +267,7 @@ class ModelResponse:
     cached: bool = False
     raw: Dict[str, Any] = field(default_factory=dict)
     degraded: bool = False
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -276,6 +279,7 @@ class ModelResponse:
             "latency_ms": self.latency_ms,
             "cached": self.cached,
             "degraded": self.degraded,
+            "tool_calls": [dict(item) for item in self.tool_calls],
         }
 
 
@@ -292,6 +296,7 @@ class EchoProvider:
         max_tokens: int,
         *,
         response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> ModelResponse:
         if response_format is not None:
             raise ValidationError("provider {} does not support response_format".format(self.name))
@@ -322,6 +327,8 @@ class OpenAICompatibleProvider:
     name = "openai.compatible"
     local = False
     supports_response_format = True
+    supports_tools = True
+    parses_tool_calls = True
 
     def __init__(
         self,
@@ -329,11 +336,14 @@ class OpenAICompatibleProvider:
         api_key: str,
         timeout: float = 30.0,
         opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+        *,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self.opener = opener
+        self._conn = conn
 
     def complete(
         self,
@@ -343,6 +353,7 @@ class OpenAICompatibleProvider:
         max_tokens: int,
         *,
         response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> ModelResponse:
         if response_format is not None and not self.supports_response_format:
             raise ValidationError("provider {} does not support response_format".format(self.name))
@@ -357,6 +368,8 @@ class OpenAICompatibleProvider:
         payload.update(self._payload_extra())
         if response_format is not None:
             payload["response_format"] = response_format
+        if tools is not None and getattr(self, "supports_tools", True):
+            payload["tools"] = tools
         request = urllib.request.Request(
             "{}/chat/completions".format(self.base_url),
             data=json.dumps(payload).encode("utf-8"),
@@ -382,18 +395,75 @@ class OpenAICompatibleProvider:
         except Exception as exc:  # noqa: BLE001 - normalized to provider error
             raise ProviderError("provider request failed: {}".format(exc))
         try:
-            text = data["choices"][0]["message"]["content"]
+            message = data["choices"][0]["message"]
+            if not isinstance(message, dict):
+                raise TypeError("message is not an object")
+            raw_text = message.get("content")
         except (KeyError, IndexError, TypeError):
             raise ProviderError("provider returned an unexpected payload")
+        text = "" if raw_text is None else str(raw_text)
+        tool_calls, malformed = self._parse_tool_calls(message)
         usage = data.get("usage") or {}
-        return ModelResponse(
-            text=str(text),
+        response = ModelResponse(
+            text=text,
             provider=self.name,
             model=str(data.get("model", model)),
             prompt_tokens=int(usage.get("prompt_tokens") or _estimate_tokens(json.dumps(messages))),
-            completion_tokens=int(usage.get("completion_tokens") or _estimate_tokens(str(text))),
+            completion_tokens=int(usage.get("completion_tokens") or _estimate_tokens(text)),
             raw=data,
+            tool_calls=tool_calls,
         )
+        if malformed:
+            conn = getattr(self, "_conn", None)
+            if conn is not None:
+                obs.incr(conn, "model.tool_call_malformed", malformed)
+                setattr(response, "_malformed_tool_calls_counted", True)
+            else:
+                setattr(response, "_malformed_tool_calls", malformed)
+        return response
+
+    def _parse_tool_calls(self, message: Dict[str, Any]) -> tuple:
+        """Normalize provider tool calls; malformed entries drop with a count."""
+        if not getattr(self, "parses_tool_calls", True):
+            return [], 0
+        raw_calls = message.get("tool_calls")
+        if raw_calls is None:
+            return [], 0
+        if not isinstance(raw_calls, list):
+            return [], 1
+        calls: List[Dict[str, Any]] = []
+        malformed = 0
+        for entry in raw_calls:
+            if not isinstance(entry, dict):
+                malformed += 1
+                continue
+            function = entry.get("function")
+            if not isinstance(function, dict):
+                malformed += 1
+                continue
+            name = function.get("name")
+            if not isinstance(name, str) or not name.strip():
+                malformed += 1
+                continue
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except ValueError:
+                    malformed += 1
+                    continue
+            if not isinstance(arguments, dict):
+                malformed += 1
+                continue
+            raw_id = entry.get("id")
+            if isinstance(raw_id, str):
+                call_id = raw_id
+            elif raw_id is None:
+                call_id = ""
+            else:
+                call_id = str(raw_id)
+            calls.append({"id": call_id, "name": name, "arguments": arguments})
+        return calls, malformed
 
     def stream(
         self,
@@ -570,6 +640,8 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
     kind = "ollama"
     local = True
     supports_response_format = False
+    supports_tools = False
+    parses_tool_calls = False
 
     def __init__(
         self,
@@ -1653,6 +1725,7 @@ class ModelGateway:
         step_id: Optional[str] = None,
         sensitivity: str = "normal",
         response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> ModelResponse:
         normalized = _validate_messages(messages)
         config = self.config()
@@ -1664,6 +1737,7 @@ class ModelGateway:
             )
         cacheable = (
             use_cache
+            and tools is None
             and config["cache_ttl_hours"] > 0
             and (partition not in SENSITIVE_PARTITIONS
                  or _as_bool(config["cache_allow_sensitive"]))
@@ -1757,21 +1831,21 @@ class ModelGateway:
                 for attempt in range(pair_attempts):
                     try:
                         started = time.monotonic()
-                        if response_format is None:
-                            response = provider.complete(
-                                model_name,
-                                normalized,
-                                config["temperature"],
-                                int(max_tokens or config["max_tokens"]),
-                            )
-                        else:
-                            response = provider.complete(
-                                model_name,
-                                normalized,
-                                config["temperature"],
-                                int(max_tokens or config["max_tokens"]),
-                                response_format=response_format,
-                            )
+                        complete_kwargs: Dict[str, Any] = {}
+                        if response_format is not None:
+                            complete_kwargs["response_format"] = response_format
+                        if tools is not None:
+                            complete_kwargs["tools"] = tools
+                        response = provider.complete(
+                            model_name,
+                            normalized,
+                            config["temperature"],
+                            int(max_tokens or config["max_tokens"]),
+                            **complete_kwargs,
+                        )
+                        malformed_calls = int(getattr(response, "_malformed_tool_calls", 0) or 0)
+                        if malformed_calls and not getattr(response, "_malformed_tool_calls_counted", False):
+                            obs.incr(self.conn, "model.tool_call_malformed", malformed_calls)
                         response.latency_ms = (time.monotonic() - started) * 1000.0
                         degraded = bool(
                             config["fallback"]
@@ -2170,7 +2244,7 @@ class ModelGateway:
                     "environment variable {} is not set".format(config["api_key_ref"])
                 )
             provider = OpenAICompatibleProvider(
-                config["base_url"], api_key, config["timeout_seconds"]
+                config["base_url"], api_key, config["timeout_seconds"], conn=self.conn
             )
             self.providers[name] = provider
             return provider
@@ -2206,6 +2280,7 @@ class ModelGateway:
             latency_ms=0.0,
             cached=True,
             raw=payload.get("raw", {}),
+            tool_calls=list(payload.get("tool_calls") or []),
         )
 
     def _set_cache(
@@ -2445,6 +2520,118 @@ def ask_structured(
     return gateway.ask_structured(
         text, schema, task=task, sensitivity=sensitivity
     )
+
+
+def _tool_registry() -> Dict[str, Any]:
+    from . import tools
+
+    return tools.TOOLS
+
+
+def _validate_tool_allowlist_value(value: Any) -> List[str]:
+    """Validate one model.tool_allowlist value without calling a provider."""
+    if not isinstance(value, list):
+        raise ValidationError(
+            "model.tool_allowlist must be a JSON array of registered tool names "
+            "(got {!r})".format(value)
+        )
+    registry = _tool_registry()
+    names: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValidationError(
+                "model.tool_allowlist entries must be tool name strings (got {!r})".format(
+                    item
+                )
+            )
+        if item not in registry:
+            raise ValidationError(
+                "model.tool_allowlist names an unknown tool: {!r}".format(item)
+            )
+        names.append(item)
+    return names
+
+
+def _effective_tool_allowlist(
+    conn: sqlite3.Connection, allowlist: Optional[List[str]]
+) -> List[str]:
+    if allowlist is not None:
+        return _validate_tool_allowlist_value(allowlist)
+    raw = _setting(conn, "model.tool_allowlist")
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        raise ValidationError(
+            "model.tool_allowlist must be valid JSON (got {!r})".format(raw)
+        )
+    return _validate_tool_allowlist_value(value)
+
+
+def model_tool_definitions(allowlist: List[str]) -> List[Dict[str, Any]]:
+    """Build provider tool definitions in allowlist order, deduplicated (#661)."""
+    names = _validate_tool_allowlist_value(allowlist)
+    registry = _tool_registry()
+    seen = set()
+    definitions: List[Dict[str, Any]] = []
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        spec = registry[name]
+        definitions.append({
+            "type": "function",
+            "function": {
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": {"type": "object", "additionalProperties": True},
+            },
+        })
+    return definitions
+
+
+def ask_tool_call(
+    conn: sqlite3.Connection,
+    home: Path,
+    text: str,
+    *,
+    task: str = "chat",
+    allowlist: Optional[List[str]] = None,
+    intent: Optional[str] = None,
+) -> Dict[str, Any]:
+    """One provider call that may propose one runtime tool call (#661).
+
+    The effective allowlist is validated before any provider call.  This is a
+    one-call contract: one provider reply yields at most one runtime proposal
+    (the first parsed call), and extra calls are recorded as ignored.  Caching
+    is disabled so a model-chosen call is never replayed from cache.  The
+    returned ``run`` is None when no call was proposed; ``calls`` holds the
+    recorded rows in provider order.
+    """
+    effective = _effective_tool_allowlist(conn, allowlist)
+    definitions = model_tool_definitions(effective)
+    gateway = ModelGateway(conn, home=home)
+    response = gateway.chat(
+        [{"role": "user", "content": text}],
+        task=task,
+        use_cache=False,
+        tools=definitions,
+    )
+    from . import runtime
+
+    routed = runtime.propose_tool_call(
+        conn,
+        home,
+        list(getattr(response, "tool_calls", None) or []),
+        model=response.model,
+        allowlist=effective,
+        intent=intent,
+    )
+    return {
+        "run": routed["run"],
+        "calls": routed["calls"],
+        "text": response.text,
+        "model": response.model,
+    }
 
 
 def _setting(conn, key: str) -> str:

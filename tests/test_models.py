@@ -945,11 +945,11 @@ class CapabilitiesMigrationTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_model_capabilities_table_upsert_and_pins(self):
-        self.assertEqual(migrations.LATEST_VERSION, 61)
+        self.assertEqual(migrations.LATEST_VERSION, 62)
         entry = migrations.MIGRATIONS[-1]
         self.assertEqual(
             (entry.version, entry.name, entry.destructive),
-            (61, "context manifests", True),
+            (62, "model tool calls", True),
         )
         columns = {
             row["name"]: row

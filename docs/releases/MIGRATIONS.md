@@ -30,11 +30,11 @@ Rules that matter during an upgrade:
 | --- | --- | --- | --- | --- | --- |
 | v0.24.0 | 2026-11-27 | — | 8 | 1–8 (pre-registry module) | — |
 | v0.25.0 | 2026-12-04 | 8 | 27 | 9–27 | — |
-| Unreleased | — | 27 | 61 | 28–61 | 32, 34, 37–61 |
+| Unreleased | — | 27 | 62 | 28–62 | 32, 34, 37–62 |
 
 ## Unreleased migrations
 
-Every migration above the last published release, 28–61:
+Every migration above the last published release, 28–62:
 
 | Version | Name | Destructive |
 | --- | --- | --- |
@@ -72,6 +72,7 @@ Every migration above the last published release, 28–61:
 | 59 | model capabilities | yes |
 | 60 | sandbox violations | yes |
 | 61 | context manifests | yes |
+| 62 | model tool calls | yes |
 
 ## Maintenance rule
 

@@ -3111,6 +3111,27 @@ def _migrate_v61(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v62(conn: sqlite3.Connection) -> None:
+    # #661: model tool-call routing records (#92-B).  Additive table only; an
+    # older binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS model_tool_calls (
+            id         TEXT PRIMARY KEY,
+            run_id     TEXT,
+            model      TEXT NOT NULL,
+            tool       TEXT NOT NULL,
+            args_hash  TEXT NOT NULL,
+            status     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_tool_calls_run
+            ON model_tool_calls(run_id);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3379,6 +3400,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         61,
         "context manifests",
         _migrate_v61,
+        destructive=True,
+    ),
+    # v62: model tool-call records and run index (#661, #92-B).  Additive table;
+    # an older binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        62,
+        "model tool calls",
+        _migrate_v62,
         destructive=True,
     ),
 )
