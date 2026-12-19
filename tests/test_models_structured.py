@@ -2,6 +2,9 @@
 
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -208,7 +211,7 @@ class StructuredOutputTest(unittest.TestCase):
         self.assertEqual((metrics["model.structured_requests"], metrics["model.schema_failures"], metrics.get("model.repairs", 0)), (1, 1, 0))
 
     def test_invalid_repair_attempts_and_mode_rejected_before_call(self):
-        cases = [("model.repair_attempts", v) for v in ("-1", "3", "abc")] + [("model.structured_mode", "auto")]
+        cases = [("model.repair_attempts", v) for v in ("-1", "3", "abc")] + [("model.structured_mode", "bogus")]
         for key, value in cases:
             with self.subTest(key=key, value=value):
                 conn = connect(Path(":memory:"))
@@ -359,6 +362,190 @@ class StructuredCliTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual((out, len(failing.calls)), ("", 2))
         self.assertIn("structured output failed after 2 attempt(s)", err)
+
+    def test_cli_ask_schema_auto_fallback_warns_on_stderr(self):
+        conn = connect(self.db_path)
+        set_setting(conn, "model.structured_mode", "auto")
+        conn.close()
+        fake = ScriptedProvider(['{"answer": "ok"}'])
+        code, out, err = self._run(fake, ["--home", self.home, "ask", "--schema", str(self.schema_path), "hello"])
+        self.assertEqual((code, out), (0, '{"answer": "ok"}\n'), err)
+        self.assertEqual(err, "warning: provider test.fake does not support response_format; using instruct fallback\n")
+        self.assertNotIn("response_format", fake.calls[0]["kwargs"])
+
+
+class StructuredCapabilitiesTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = connect(Path(":memory:"))
+        init_db(self.conn)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        set_setting(self.conn, "model.provider", "test.fake")
+        set_setting(self.conn, "model.model", "fake-1")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _ask(self, fake, provider="test.fake"):
+        real = models.ModelGateway
+
+        def factory(conn, home=None):
+            return real(conn, {provider: fake}, home=home)
+
+        with mock.patch.object(models, "ModelGateway", factory):
+            return models.ask_structured(self.conn, "hello", SCHEMA, home=self.home)
+
+    def test_capabilities_of_builtin_and_unknown_providers(self):
+        expected = {
+            "local.echo": {"response_format": False, "tools": False, "streaming": True},
+            "openai.compatible": {"response_format": True, "tools": True, "streaming": True},
+            "local.ollama": {"response_format": False, "tools": False, "streaming": True},
+        }
+        gateway = models.ModelGateway(self.conn)
+        self.assertEqual(gateway.provider_capabilities(), expected)
+        for name, caps in expected.items():
+            self.assertEqual(gateway.provider_capabilities(name), caps)
+
+        class Flagless:
+            name = "flagless"
+
+        caps = models.ModelGateway(self.conn, {"flagless": Flagless()}).provider_capabilities()
+        self.assertEqual(caps["flagless"], {"response_format": False, "tools": False, "streaming": False})
+        with self.assertRaises(ValidationError) as caught:
+            gateway.provider_capabilities("nope")
+        self.assertIn("nope", str(caught.exception))
+
+    def test_list_models_includes_capabilities(self):
+        data = models.list_models(self.conn)
+        self.assertEqual(set(data["capabilities"]), {"local.echo", "openai.compatible", "local.ollama"})
+        self.assertEqual(data["capabilities"]["openai.compatible"], {"response_format": True, "tools": True, "streaming": True})
+        self.assertEqual(data["capabilities"]["local.echo"], {"response_format": False, "tools": False, "streaming": True})
+
+    def test_cli_model_list_prints_capability_lines(self):
+        home = self.home
+        code, _, err = run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        code, out, err = run_cli(["--home", str(home), "model", "list"])
+        self.assertEqual(code, 0, err)
+        for line in (
+            "capabilities=local.echo response_format=false tools=false streaming=true",
+            "capabilities=openai.compatible response_format=true tools=true streaming=true",
+            "capabilities=local.ollama response_format=false tools=false streaming=true",
+        ):
+            self.assertIn(line, out.splitlines())
+        code, out, err = run_cli(["--home", str(home), "--json", "model", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(json.loads(out)["capabilities"]), {"local.echo", "openai.compatible", "local.ollama"})
+
+    def test_auto_mode_falls_back_with_warning_metric_audit(self):
+        set_setting(self.conn, "model.structured_mode", "auto")
+        set_setting(self.conn, "model.provider", "local.echo")
+        fake = ScriptedProvider(['{"answer": "ok"}'])
+        fake.name = "local.echo"
+        result = self._ask(fake, provider="local.echo")
+        self.assertEqual(result["value"], {"answer": "ok"})
+        self.assertEqual((result["mode_used"], result["degraded"], result["provider"]), ("instruct", ["response_format"], "local.echo"))
+        self.assertNotIn("response_format", fake.calls[0]["kwargs"])
+        self.assertEqual(obs.snapshot(self.conn).get("model.degraded", 0), 1)
+        rows = self.conn.execute("SELECT action, target, detail FROM audit WHERE action = 'model.degraded'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "local.echo")
+        self.assertEqual(json.loads(rows[0]["detail"]), {"feature": "response_format", "provider": "local.echo", "setting": "model.structured_mode", "fallback": "instruct"})
+
+    def test_instruct_mode_has_no_degraded_entry(self):
+        fake = ScriptedProvider(['{"answer": "ok"}'])
+        result = self._ask(fake)
+        self.assertEqual((result["mode_used"], result["degraded"]), ("instruct", []))
+        self.assertEqual(obs.snapshot(self.conn).get("model.degraded", 0), 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'model.degraded'").fetchone()[0], 0)
+
+    def test_response_format_mode_unsupported_still_raises_before_call(self):
+        set_setting(self.conn, "model.structured_mode", "response_format")
+        fake = ScriptedProvider(['{"answer": "ok"}'])
+        with self.assertRaises(ValidationError) as caught:
+            self._ask(fake)
+        self.assertIn("test.fake", str(caught.exception))
+        self.assertIn("model.structured_mode", str(caught.exception))
+        self.assertEqual(fake.calls, [])
+
+    def test_auto_mode_supported_provider_uses_response_format_payload(self):
+        set_setting(self.conn, "model.structured_mode", "auto")
+        fake = ScriptedProvider(['{"answer": "ok"}'], supports=True)
+        result = self._ask(fake)
+        expected = {"type": "json_schema", "json_schema": {"name": "daythread_structured", "strict": True, "schema": SCHEMA}}
+        self.assertEqual((result["mode_used"], result["degraded"]), ("response_format", []))
+        self.assertEqual(fake.calls[0]["kwargs"]["response_format"], expected)
+        self.assertEqual(obs.snapshot(self.conn).get("model.degraded", 0), 0)
+
+    def test_tools_and_streaming_capability_refusals(self):
+        fake = ScriptedProvider(["never"])
+        fake.supports_tools = False
+        real = models.ModelGateway
+
+        def factory(conn, home=None):
+            return real(conn, {fake.name: fake}, home=home)
+
+        with mock.patch.object(models, "ModelGateway", factory):
+            with self.assertRaises(ValidationError) as caught:
+                models.ask_tool_call(self.conn, self.home, "hello", allowlist=["task.list"])
+            self.assertIn("test.fake", str(caught.exception))
+            self.assertIn("tools", str(caught.exception))
+            with self.assertRaises(ValidationError) as caught:
+                models.ask_tool_loop(self.conn, self.home, "hello", tool_names=["task.list"])
+            self.assertIn("test.fake", str(caught.exception))
+            self.assertIn("tools", str(caught.exception))
+        self.assertEqual(fake.calls, [])
+        code, out, err = run_cli(["--home", str(self.home), "init"])
+        self.assertEqual(code, 0, err)
+        stream_fake = ScriptedProvider(["never"])
+        stream_fake.supports_streaming = False
+
+        def stream_factory(conn, home=None):
+            return real(conn, {stream_fake.name: stream_fake}, home=home)
+
+        conn = connect(Path(self.home) / "daythread.db")
+        set_setting(conn, "model.provider", "test.fake")
+        set_setting(conn, "model.model", "fake-1")
+        conn.close()
+        with mock.patch.object(models, "ModelGateway", stream_factory):
+            code, out, err = run_cli(["--home", str(self.home), "ask", "--stream", "hello"])
+        self.assertNotEqual(code, 0)
+        self.assertEqual((out, stream_fake.calls), ("", []))
+        self.assertIn("test.fake", err)
+        self.assertIn("streaming", err)
+
+
+class StructuredBenchTest(unittest.TestCase):
+    def _run(self, *args, env=None):
+        script = Path(__file__).resolve().parent.parent / "scripts" / "bench_structured.py"
+        run_env = dict(os.environ)
+        run_env.pop("DAYTHREAD_BENCH_TEST_BYPASS_ROUTING", None)
+        if env:
+            run_env.update(env)
+        return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, timeout=60, env=run_env)
+
+    def test_bench_runs_offline_and_gates_zero_unvalidated(self):
+        first, second = self._run("--json"), self._run("--json")
+        self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr)
+        one, two = json.loads(first.stdout), json.loads(second.stdout)
+        self.assertEqual(one["prompts"], 200)
+        self.assertEqual(one["unvalidated_executions"], 0)
+        self.assertTrue(one["gate"]["zero_unvalidated"])
+        counts = one["counts"]
+        self.assertEqual((counts["valid"], counts["repair"], counts["invalid"], counts["tool_cases"]), (160, 25, 15, 20))
+        self.assertEqual(counts["valid"] + counts["repair"] + counts["invalid"], 200)
+        self.assertGreaterEqual(one["loop_latency_ms"]["p95"], 0)
+        def strip(report):
+            return {k: v for k, v in report.items() if k != "loop_latency_ms"}
+        self.assertEqual(strip(one), strip(two))
+
+    def test_bench_exits_nonzero_when_a_tool_bypasses_routing(self):
+        proc = self._run("--json", env={"DAYTHREAD_BENCH_TEST_BYPASS_ROUTING": "1"})
+        self.assertNotEqual(proc.returncode, 0)
+        report = json.loads(proc.stdout)
+        self.assertGreater(report["unvalidated_executions"], 0)
+        self.assertFalse(report["gate"]["zero_unvalidated"])
 
 
 if __name__ == "__main__":

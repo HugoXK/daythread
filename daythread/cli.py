@@ -2335,6 +2335,13 @@ def _ask(args: argparse.Namespace, conn, home: Path) -> None:
             home=home,
             sensitivity=args.sensitivity,
         )
+        if "response_format" in (result.get("degraded") or []):
+            print(
+                "warning: provider {} does not support response_format; using instruct fallback".format(
+                    result.get("mode_provider") or result.get("provider")
+                ),
+                file=sys.stderr,
+            )
         if args.as_json:
             _print_json(result)
         else:
@@ -5466,6 +5473,15 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
         print("daily_budget:  {}".format(config["daily_token_budget"] or "unlimited"))
         print("usage_today:   {} token(s)".format(data["usage_today"]))
         print("providers:     {}".format(", ".join(data["providers"])))
+        for name, caps in data["capabilities"].items():
+            print(
+                "capabilities={} response_format={} tools={} streaming={}".format(
+                    name,
+                    str(caps["response_format"]).lower(),
+                    str(caps["tools"]).lower(),
+                    str(caps["streaming"]).lower(),
+                )
+            )
     elif args.model_cmd == "usage":
         rows = conn.execute(
             "SELECT * FROM model_usage ORDER BY ts DESC LIMIT ?", (args.limit,)

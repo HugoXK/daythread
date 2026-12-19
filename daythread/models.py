@@ -89,7 +89,7 @@ ROUTE_DEFAULT_MAX_LATENCY_MS = 500.0
 _STRUCTURED_SCHEMA_KEYWORDS = frozenset({"type", "properties", "required", "items", "enum", "additionalProperties", "title", "description", "$schema"})
 _SCHEMA_TYPES = ("object", "array", "string", "integer", "number", "boolean", "null")
 SCHEMA_MAX_BYTES = 256 * 1024
-STRUCTURED_MODES = ("instruct", "response_format")
+STRUCTURED_MODES = ("instruct", "response_format", "auto")
 STRUCTURED_SYSTEM_INSTRUCTION = "Reply with only a JSON value that validates against this JSON Schema. Do not add prose, markdown fences or comments. Schema: "
 
 
@@ -108,6 +108,14 @@ class StructuredOutputError(ValidationError):
 
 class _StructuredRefusal(ValidationError):
     """An explicit refusal of provider-native response_format."""
+
+
+class _ToolsRefusal(ValidationError):
+    """An explicit refusal of a provider that does not advertise tools."""
+
+
+class _StreamingRefusal(ValidationError):
+    """An explicit refusal of a provider that does not advertise streaming."""
 
 
 def _schema_keyword_error(keyword: str, source: Optional[str] = None) -> SchemaUnsupported:
@@ -310,6 +318,8 @@ class EchoProvider:
     name = "local.echo"
     local = True
     supports_response_format = False
+    supports_tools = False
+    supports_streaming = True
 
     def complete(
         self,
@@ -351,6 +361,7 @@ class OpenAICompatibleProvider:
     local = False
     supports_response_format = True
     supports_tools = True
+    supports_streaming = True
     parses_tool_calls = True
 
     def __init__(
@@ -664,6 +675,7 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
     local = True
     supports_response_format = False
     supports_tools = False
+    supports_streaming = True
     parses_tool_calls = False
 
     def __init__(
@@ -1289,6 +1301,37 @@ def require_capability(
         )
 
 
+#: Built-in providers covered by ``ModelGateway.provider_capabilities``.
+_BUILTIN_PROVIDER_CLASSES = {
+    "local.echo": EchoProvider,
+    "openai.compatible": OpenAICompatibleProvider,
+    "local.ollama": LocalOllamaProvider,
+}
+_CAPABILITY_FLAGS = (
+    ("response_format", "supports_response_format"),
+    ("tools", "supports_tools"),
+    ("streaming", "supports_streaming"),
+)
+
+
+def _capability_map(source: Any) -> Dict[str, bool]:
+    """Read a provider's capability map; a missing flag is conservatively False."""
+    return {
+        feature: bool(getattr(source, attr, False))
+        for feature, attr in _CAPABILITY_FLAGS
+    }
+
+
+def _declared_unsupported(provider: Any, attr: str) -> bool:
+    """True only when *provider* explicitly declares the capability False.
+
+    Custom in-process providers that predate the capability flags keep their
+    legacy behaviour; the built-in classes all declare the flags.
+    """
+    value = getattr(provider, attr, None)
+    return value is not None and not bool(value)
+
+
 class ModelGateway:
     def __init__(
         self,
@@ -1347,6 +1390,29 @@ class ModelGateway:
                     _setting(self.conn, "model.local.allow_remote")
                 ),
             },
+        }
+
+    def provider_capabilities(
+        self, provider_name: Optional[str] = None
+    ) -> Dict[str, Dict[str, bool]]:
+        """Static capability map for the built-ins or one named provider."""
+        if provider_name is not None:
+            if provider_name in self.providers:
+                return _capability_map(self.providers[provider_name])
+            cls = _BUILTIN_PROVIDER_CLASSES.get(provider_name)
+            if cls is None:
+                raise ValidationError(
+                    "unknown model provider: {!r}".format(provider_name)
+                )
+            return _capability_map(cls)
+        names = list(_BUILTIN_PROVIDER_CLASSES) + sorted(
+            name for name in self.providers if name not in _BUILTIN_PROVIDER_CLASSES
+        )
+        return {
+            name: _capability_map(
+                self.providers.get(name) or _BUILTIN_PROVIDER_CLASSES[name]
+            )
+            for name in names
         }
 
     def route(
@@ -1863,6 +1929,10 @@ class ModelGateway:
                     getattr(provider, "supports_response_format", False)
                 ):
                     raise _StructuredRefusal("provider {} does not support model.structured_mode=response_format".format(provider_name))
+                if tools is not None and _declared_unsupported(provider, "supports_tools"):
+                    raise _ToolsRefusal(
+                        "provider {} does not support tools".format(provider_name)
+                    )
                 if provider_name == "local.ollama":
                     self._ensure_local_capabilities(provider, normalized)
                 for attempt in range(pair_attempts):
@@ -1971,6 +2041,8 @@ class ModelGateway:
                         raise
             except _StructuredRefusal:
                 raise
+            except _ToolsRefusal:
+                raise
             except _CapabilityRefusal:
                 raise
             except Exception as exc:  # noqa: BLE001 - try fallbacks
@@ -1983,6 +2055,32 @@ class ModelGateway:
                     failure_reason = _failure_reason(exc)
                 obs.incr(self.conn, "model.errors")
         raise ProviderError("all model providers failed: {}".format("; ".join(errors)))
+
+    def _first_structured_candidate(
+        self, task: str, sensitivity: str, config: Dict[str, Any]
+    ) -> Optional[str]:
+        partition = cache_partition(sensitivity)
+        normalized_task, chain, _decision = self._chat_chain(task, sensitivity, config)
+        for provider_name, model_name in chain:
+            if partition in SENSITIVE_PARTITIONS and not self._provider_is_local_for_config(
+                provider_name, config
+            ):
+                continue
+            breaker_state, _ = _breaker_state_for(
+                config, normalized_task, provider_name, model_name
+            )
+            if breaker_state == "open":
+                continue
+            return provider_name
+        return None
+
+    def _provider_supports(self, provider_name: str, feature: str) -> bool:
+        source = self.providers.get(provider_name)
+        if source is None:
+            source = _BUILTIN_PROVIDER_CLASSES.get(provider_name)
+        if source is None:
+            return False
+        return bool(getattr(source, "supports_" + feature, False))
 
     def _check_structured_provider(self, task: str, sensitivity: str, config: Dict[str, Any]) -> None:
         partition = cache_partition(sensitivity)
@@ -2014,9 +2112,31 @@ class ModelGateway:
         schema_text = canonical(schema)
         schema_sha = sha256(schema_text.encode("utf-8")).hexdigest()[:16]
         response_format = None
-        if mode == "response_format":
-            response_format = {"type": "json_schema", "json_schema": {"name": "daythread_structured", "strict": True, "schema": schema}}
-            self._check_structured_provider(normalized_task, sensitivity, config)
+        mode_used = "instruct"
+        degraded: List[str] = []
+        mode_provider = config["provider"]
+        if mode in ("response_format", "auto"):
+            candidate = self._first_structured_candidate(normalized_task, sensitivity, config)
+            mode_provider = candidate or config["provider"]
+            if mode == "response_format":
+                response_format = {"type": "json_schema", "json_schema": {"name": "daythread_structured", "strict": True, "schema": schema}}
+                self._check_structured_provider(normalized_task, sensitivity, config)
+                mode_used = "response_format"
+            elif self._provider_supports(mode_provider, "response_format"):
+                response_format = {"type": "json_schema", "json_schema": {"name": "daythread_structured", "strict": True, "schema": schema}}
+                mode_used = "response_format"
+            else:
+                degraded = ["response_format"]
+                obs.incr(self.conn, "model.degraded")
+                obs.audit(
+                    self.conn, "model.degraded", actor="agent", target=mode_provider,
+                    detail={
+                        "feature": "response_format",
+                        "provider": mode_provider,
+                        "setting": "model.structured_mode",
+                        "fallback": "instruct",
+                    },
+                )
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": STRUCTURED_SYSTEM_INSTRUCTION + schema_text},
             {"role": "user", "content": text},
@@ -2073,6 +2193,9 @@ class ModelGateway:
                 "provider": response.provider,
                 "model": response.model,
                 "repair_attempts": repair_attempts,
+                "mode_used": mode_used,
+                "degraded": list(degraded),
+                "mode_provider": mode_provider,
             }
         raise StructuredOutputError(
             "structured output failed after {} attempt(s)".format(attempts),
@@ -2134,6 +2257,10 @@ class ModelGateway:
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
+                if _declared_unsupported(provider, "supports_streaming"):
+                    raise _StreamingRefusal(
+                        "provider {} does not support streaming".format(provider_name)
+                    )
                 if provider_name == "local.ollama":
                     self._ensure_local_capabilities(provider, normalized)
                 collected: List[str] = []
@@ -2200,6 +2327,8 @@ class ModelGateway:
                         },
                     )
                 return
+            except _StreamingRefusal:
+                raise
             except _CapabilityRefusal:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -2515,7 +2644,12 @@ def list_models(conn: sqlite3.Connection) -> Dict[str, Any]:
         "local.ollama",
         "local.llamacpp",
     ]
-    return {"config": config, "providers": providers, "usage_today": usage}
+    return {
+        "config": config,
+        "providers": providers,
+        "usage_today": usage,
+        "capabilities": gateway.provider_capabilities(),
+    }
 
 
 def ask(
