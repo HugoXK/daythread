@@ -287,7 +287,7 @@ def add_fact(
                 "subject_type": subject_type,
                 "subject_id": subject_id,
                 "predicate": predicate,
-                "value": value,
+                "value": _event_value(value, sensitivity),
                 "sensitivity": sensitivity,
                 "supersedes": supersedes,
             },
@@ -2850,3 +2850,16 @@ def _append_history(
             now,
         ),
     )
+
+
+def _event_value(value: Any, sensitivity: str) -> Any:
+    """Redact the value written to new ``fact.added`` event payloads (#714).
+
+    ``health``/``secret`` facts store the same placeholder the evidence snippet
+    uses; the fact row keeps the raw object and historical events are untouched
+    (parent #114 tracks the historical ledger scan/redaction follow-up).  Kept
+    at the end of the module so existing baseline line numbers do not move.
+    """
+    if sensitivity in ("secret", "health"):
+        return "[redacted: sensitivity={}]".format(sensitivity)
+    return value
