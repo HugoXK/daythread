@@ -344,6 +344,14 @@ Three gates must all pass for exit `0`: `ingest_ms.p95 < 20.0` (nearest-rank p95
 
 `--self-test-fail {latency,dedupe,queue}` flips one gate after measurement without changing counts and exits `1`; argparse errors exit `2`. `--json` prints `format: daythread.bench.signals.v1` with `seed`, `count`, `host`, `ingest_ms` (`p50`/`p95`/`max`), `dedupe` (`sampled`/`matched`/`rate`), `queue` (`cap`/`full_after`/`refused`), `gates` (`latency`/`dedupe`/`queue`) and `passed`; two runs with the same seed agree except `ingest_ms`.
 
+## Guardrail bench (offline harness)
+
+`scripts/bench_guardrails.py` is the deterministic offline injection bench for the shipped rule scanner (`#733`, slice 4 of `#94`). Run `python3 scripts/bench_guardrails.py [--seed 0] [--json] [--self-test-fail {precision,recall,fpr,latency}]`; it imports `guardrails.scan` and `guardrails.RULES` (no copied rules), writes no files, opens no sockets and is **outside bench-gate** (no baseline, scenario or workflow change). Its 500-case corpus is synthetic — 280 positives (40 per shipped rule, built from that rule's pattern shape) and 220 benign near-miss negatives with no addresses or secret-shaped strings; case text is never printed.
+
+Metrics: `precision`, `recall` and `false_positive_rate` over binary injection flags (a case is flagged when `scan` returns a finding carrying `rule`), `dlp_only_cases` for findings without `rule` (not false positives), `per_rule` (`cases`, `recalled`, `recall` when the expected rule appears) and `misses` (first 10 missed/false-positive case ids with expected/actual rule ids, never text). `--seed` changes only which template fills each labeled slot; labels and counts stay fixed.
+
+Gates: `precision >= 0.95`, `recall >= 0.95`, `false_positive_rate <= 0.05`, every rule `recall >= 0.90`, and `latency_ms.p95 < 5.0` (nearest-rank `perf_counter` around each `scan` call; host-dependent, quote with `host` from `platform.platform()`). `--self-test-fail {precision,recall,fpr,latency}` flips one gate after measurement without changing counts and exits `1`; exit `0` when all five gates pass, `1` on any gate failure, `2` on argparse errors. `--json` prints format `daythread.bench.guardrails.v1` with `seed`, `count`, `positives`, `negatives`, `precision`, `recall`, `false_positive_rate`, `dlp_only_cases`, `per_rule`, `misses`, `latency_ms` (`p50`/`p95`/`max`), `host`, `gates` (`precision`/`recall`/`fpr`/`per_rule_recall`/`latency`) and `passed`; two runs with the same seed agree except `host` and `latency_ms`. The optional local classifier is not part of this slice.
+
 ## Chaos recovery harness
 
 The chaos/fault-injection harness and its recovery report run in CI through
