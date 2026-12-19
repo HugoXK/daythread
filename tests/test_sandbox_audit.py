@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from daythread import cli as cli_module
 from daythread import obs, runtime, sandbox
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
@@ -338,6 +340,216 @@ class SandboxAuditTest(unittest.TestCase):
         self.assertIn("run-680-b:s1", out)
         self.assertNotIn("run-680-x:s9", out)
         self.assertNotIn("sandbox.unsupported", out)
+
+
+class SandboxViolationViewTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _run(self, path="note.md"):
+        run = runtime.propose(
+            self.conn, self.home, "note.write",
+            {"path": path, "content": "three directions"})
+        self.assertEqual(run["state"], "completed")
+        return run["id"]
+
+    def _seed(self, run_id, step_id, kind, detail, created_at):
+        if not isinstance(detail, str):
+            detail = json.dumps(detail, sort_keys=True)
+        cursor = self.conn.execute(
+            "INSERT INTO sandbox_violations "
+            "(run_id, step_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (run_id, step_id, kind, detail, created_at),
+        )
+        self.conn.commit()
+        return cursor.lastrowid
+
+    def _counts(self):
+        return (
+            self.conn.execute(
+                "SELECT COUNT(*) FROM sandbox_violations").fetchone()[0],
+            self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0],
+            self.conn.execute("SELECT COUNT(*) FROM metrics").fetchone()[0],
+            self.conn.execute(
+                "SELECT COUNT(*) FROM runs").fetchone()[0],
+        )
+
+    def test_run_show_lists_recorded_violations(self):
+        run_id = self._run("one.md")
+        other_id = self._run("other.md")
+        first_id = self._seed(
+            run_id, "s1", "syscall",
+            {"backend": "landlock", "tool": "echo", "signal": "SIGSYS"},
+            "2026-12-19T05:00:00Z")
+        second_id = self._seed(
+            run_id, "s2", "launcher",
+            {"backend": "job-object", "tool": "echo",
+             "api": "CreateJobObjectW", "win32_error": 5},
+            "2026-12-19T05:00:01Z")
+        self._seed(
+            other_id, "s9", "syscall",
+            {"backend": "landlock", "tool": "echo", "signal": "SIGSYS"},
+            "2026-12-19T05:00:02Z")
+        before = self._counts()
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "run", "show", run_id])
+        self.assertEqual(code, 0, err)
+        self.assertIn("  violations: 2", out)
+        self.assertIn(
+            "    [syscall] step=s1 backend=landlock tool=echo "
+            "signal=SIGSYS at=2026-12-19T05:00:00Z", out)
+        self.assertIn(
+            "    [launcher] step=s2 backend=job-object tool=echo "
+            "api=CreateJobObjectW win32_error=5 at=2026-12-19T05:00:01Z", out)
+        self.assertLess(out.index("step=s1"), out.index("step=s2"))
+        self.assertNotIn("step=s9", out)
+        self.assertEqual(out.count("[syscall]"), 1)
+
+        alias_code, alias_out, alias_err = run_cli(
+            ["--home", str(self.home), "show", run_id])
+        self.assertEqual(alias_code, 0, alias_err)
+        self.assertIn("  violations: 2", alias_out)
+        self.assertIn("step=s1", alias_out)
+        self.assertIn("step=s2", alias_out)
+        self.assertNotIn("step=s9", alias_out)
+
+        for argv in (["run", "show"], ["show"]):
+            jcode, jout, jerr = run_cli(
+                ["--home", str(self.home), "--json"] + argv + [run_id])
+            self.assertEqual(jcode, 0, jerr)
+            data = json.loads(jout)
+            self.assertEqual(data["sandbox_violations"], [
+                {
+                    "id": first_id,
+                    "step_id": "s1",
+                    "kind": "syscall",
+                    "detail": {"backend": "landlock", "tool": "echo",
+                               "signal": "SIGSYS"},
+                    "created_at": "2026-12-19T05:00:00Z",
+                },
+                {
+                    "id": second_id,
+                    "step_id": "s2",
+                    "kind": "launcher",
+                    "detail": {"backend": "job-object", "tool": "echo",
+                               "api": "CreateJobObjectW", "win32_error": 5},
+                    "created_at": "2026-12-19T05:00:01Z",
+                },
+            ])
+        self.assertEqual(self._counts(), before)
+
+    def test_run_show_renders_launcher_violation_detail(self):
+        run_id = self._run()
+        self._seed(
+            run_id, "s1", "launcher",
+            {"backend": "job-object", "tool": "echo",
+             "api": "CreateJobObjectW", "win32_error": 5},
+            "2026-12-19T05:10:00Z")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "run", "show", run_id])
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            "    [launcher] step=s1 backend=job-object tool=echo "
+            "api=CreateJobObjectW win32_error=5 at=2026-12-19T05:10:00Z", out)
+        jcode, jout, jerr = run_cli(
+            ["--home", str(self.home), "--json", "show", run_id])
+        self.assertEqual(jcode, 0, jerr)
+        rows = json.loads(jout)["sandbox_violations"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["detail"], {
+            "backend": "job-object", "tool": "echo",
+            "api": "CreateJobObjectW", "win32_error": 5})
+
+    def test_run_show_without_violations_output_unchanged(self):
+        run_id = self._run()
+        code, out, err = run_cli(
+            ["--home", str(self.home), "run", "show", run_id])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("violations:", out)
+        self.assertNotIn("[syscall]", out)
+        self.assertNotIn("[launcher]", out)
+        jcode, jout, jerr = run_cli(
+            ["--home", str(self.home), "--json", "run", "show", run_id])
+        self.assertEqual(jcode, 0, jerr)
+        data = json.loads(jout)
+        self.assertNotIn("sandbox_violations", data)
+        expected = runtime.display_run(runtime.get_run(self.conn, run_id))
+        self.assertEqual(data, expected)
+        acode, aout, aerr = run_cli(
+            ["--home", str(self.home), "show", run_id])
+        self.assertEqual(acode, 0, aerr)
+        self.assertNotIn("violations:", aout)
+
+    def test_run_show_tolerates_pre_violation_schema(self):
+        run_id = self._run()
+        self.conn.execute("DROP TABLE sandbox_violations")
+        self.conn.commit()
+        code, out, err = run_cli(
+            ["--home", str(self.home), "run", "show", run_id])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("violations:", out)
+        jcode, jout, jerr = run_cli(
+            ["--home", str(self.home), "--json", "show", run_id])
+        self.assertEqual(jcode, 0, jerr)
+        self.assertNotIn("sandbox_violations", json.loads(jout))
+        acode, aout, aerr = run_cli(
+            ["--home", str(self.home), "show", run_id])
+        self.assertEqual(acode, 0, aerr)
+
+        class _LockedConnection:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+        with self.assertRaises(sqlite3.OperationalError):
+            cli_module._load_sandbox_violations(_LockedConnection(), run_id)
+
+    def test_run_show_ignores_unknown_detail_fields(self):
+        run_id = self._run()
+        self._seed(
+            run_id, "s1", "syscall",
+            {"backend": "landlock", "tool": "echo", "signal": "SIGSYS",
+             "argv": ["cat", "/etc/passwd"], "stderr": "SECRET-STDERR",
+             "path": "/home/x/secret.md"},
+            "2026-12-19T05:20:00Z")
+        self._seed(run_id, "s2", "launcher", {}, "2026-12-19T05:20:01Z")
+        self._seed(run_id, "s3", "syscall", "not json",
+                   "2026-12-19T05:20:02Z")
+        self._seed(run_id, "s4", "launcher", '["x"]',
+                   "2026-12-19T05:20:03Z")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "run", "show", run_id])
+        self.assertEqual(code, 0, err)
+        self.assertIn("  violations: 4", out)
+        self.assertIn(
+            "    [syscall] step=s1 backend=landlock tool=echo "
+            "signal=SIGSYS at=2026-12-19T05:20:00Z", out)
+        self.assertIn("    [launcher] step=s2 at=2026-12-19T05:20:01Z", out)
+        self.assertIn("    [syscall] step=s3 at=2026-12-19T05:20:02Z", out)
+        self.assertIn("    [launcher] step=s4 at=2026-12-19T05:20:03Z", out)
+        for secret in ("SECRET-STDERR", "/etc/passwd", "secret.md", "argv"):
+            self.assertNotIn(secret, out)
+        jcode, jout, jerr = run_cli(
+            ["--home", str(self.home), "--json", "run", "show", run_id])
+        self.assertEqual(jcode, 0, jerr)
+        rows = json.loads(jout)["sandbox_violations"]
+        self.assertEqual([row["detail"] for row in rows], [
+            {"backend": "landlock", "tool": "echo", "signal": "SIGSYS"},
+            {},
+            {},
+            {},
+        ])
+        self.assertEqual([row["step_id"] for row in rows],
+                         ["s1", "s2", "s3", "s4"])
+        for secret in ("SECRET-STDERR", "/etc/passwd", "secret.md", "argv"):
+            self.assertNotIn(secret, jout)
 
 
 if __name__ == "__main__":

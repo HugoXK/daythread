@@ -2358,7 +2358,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "run":
         _run_lease_command(args, conn, home)
     elif cmd == "show":
-        _print_run(runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True)
+        _show_run(conn, args.run_id, args.as_json)
     elif cmd == "approve":
         standing = None
         if args.standing:
@@ -7399,9 +7399,7 @@ def _run_lease_command(args: argparse.Namespace, conn, home) -> None:
         )
         return
     if args.run_cmd == "show":
-        _print_run(
-            runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True
-        )
+        _show_run(conn, args.run_id, args.as_json)
         return
     recovered = runtime.recover_stale_runs(
         conn, run_id=args.run_id, dry_run=args.dry_run
@@ -7465,15 +7463,95 @@ def _progress_printer(entry: Dict[str, Any]) -> None:
     print(text, file=sys.stderr, flush=True)
 
 
+_SANDBOX_VIOLATION_DETAIL_FIELDS = (
+    "backend", "tool", "signal", "api", "win32_error",
+)
+
+
+def _violation_detail(raw: Any) -> Dict[str, Any]:
+    """Only the allowlisted scalar detail fields; malformed is an empty map."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        key: parsed[key]
+        for key in _SANDBOX_VIOLATION_DETAIL_FIELDS
+        if key in parsed and isinstance(parsed[key], (str, int, float, bool))
+    }
+
+
+def _load_sandbox_violations(conn, run_id: str) -> List[Dict[str, Any]]:
+    """Read a run's recorded sandbox denials for the run view; never writes."""
+    try:
+        rows = conn.execute(
+            "SELECT id, step_id, kind, detail, created_at "
+            "FROM sandbox_violations WHERE run_id = ? ORDER BY id",
+            (run_id,),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        # A pre-v60 database has no such table: show the run as clean. Any
+        # other database error must propagate instead of reading as zero rows.
+        if "no such table: sandbox_violations" in str(exc):
+            return []
+        raise
+    return [
+        {
+            "id": row["id"],
+            "step_id": row["step_id"],
+            "kind": row["kind"],
+            "detail": _violation_detail(row["detail"]),
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+def _render_violation(row: Dict[str, Any]) -> str:
+    detail = row.get("detail") or {}
+    parts = [
+        "[{}]".format(row.get("kind", "")),
+        "step={}".format(row.get("step_id", "")),
+    ]
+    for key in ("backend", "tool"):
+        if key in detail:
+            parts.append("{}={}".format(key, detail[key]))
+    if row.get("kind") == "syscall":
+        if "signal" in detail:
+            parts.append("signal={}".format(detail["signal"]))
+    elif row.get("kind") == "launcher":
+        for key in ("api", "win32_error"):
+            if key in detail:
+                parts.append("{}={}".format(key, detail[key]))
+    parts.append("at={}".format(row.get("created_at", "")))
+    return " ".join(parts)
+
+
+def _show_run(conn, run_id: str, as_json: bool) -> None:
+    """Render one run for `dt show`/`dt run show` with its recorded violations."""
+    _print_run(
+        runtime.get_run(conn, run_id),
+        as_json,
+        steps=True,
+        verbose=True,
+        sandbox_violations=_load_sandbox_violations(conn, run_id),
+    )
+
+
 def _print_run(
     run: Dict[str, Any],
     as_json: bool,
     steps: bool = False,
     verbose: bool = False,
+    sandbox_violations: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     # Every shape this renders comes from the display copy: the human path
     # printed the raw intent and the stored summary, which `--json` masks.
     shown = runtime.display_run(run)
+    if sandbox_violations:
+        shown["sandbox_violations"] = sandbox_violations
     if as_json:
         _print_json(shown)
         return
@@ -7587,6 +7665,11 @@ def _print_run(
                         ),
                     )
                 print("        taint: {} sources={}".format(payload["effective_taint"], detail))
+    violations = run.get("sandbox_violations") or []
+    if violations:
+        print("  violations: {}".format(len(violations)))
+        for row in violations:
+            print("    {}".format(_render_violation(row)))
 
 
 def _render_sandbox(record: Dict[str, Any]) -> str:

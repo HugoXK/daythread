@@ -1272,6 +1272,21 @@ instead of committing a late result. The lease renews at `lease_ttl/3` from a
 heartbeat thread; if a renewal fails the executor stops before its next step
 with `409 lease_lost`.
 
+`dt run show <id>` and `dt show <id>` also list the run's recorded sandbox
+violations when `sandbox_violations` holds any row for that run: a
+`violations: N` line followed, in row-id order, by one line per row,
+`[<kind>] step=<step_id> backend=<backend> tool=<tool>` plus
+`signal=<signal>` for a `syscall` row or `api=<api> win32_error=<n>` for a
+`launcher` row, then `at=<created_at>`; absent or unknown fields are omitted.
+`--json` carries the same rows under the top-level `sandbox_violations` key as
+`{id, step_id, kind, detail, created_at}` objects, where `detail` keeps only
+the known scalar fields (`backend`, `tool`, `signal`, `api`, `win32_error`) so
+an unknown key, malformed JSON or a non-object never reaches the output. A
+clean run gains no `violations:` line and no `sandbox_violations` key. A
+pre-v60 database without the table renders the run unchanged; any other
+database error still fails the command. Showing a run only reads: no
+violation, audit, metric or run row is written.
+
 `runtime.max_parallel` (default 1, clamped to 1-8) runs independent steps
 concurrently: the executor starts up to that many ready steps and commits their
 ledger rows on the owning connection in topological order, with the step id
