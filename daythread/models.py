@@ -47,6 +47,9 @@ DEFAULTS = {
     "model.timeout_seconds": "30",
     "model.retry_attempts": "2",
     "model.retry_backoff": "0.2",
+    # #660: structured output repair budget and provider-native mode.
+    "model.repair_attempts": "2",
+    "model.structured_mode": "instruct",
     "model.egress": "allow",
     # #650: optional JSON route table.  Empty means "no task routes"; the
     # static provider/fallback chain stays in charge.
@@ -77,6 +80,176 @@ LOCAL_LLAMACPP_DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 ROUTE_TASKS = ("chat", "brief", "extract", "plan", "classify")
 ROUTE_DEFAULT_MAX_LATENCY_MS = 500.0
 
+#: Strict structured-output schema keywords; anything else is refused.
+_STRUCTURED_SCHEMA_KEYWORDS = frozenset({"type", "properties", "required", "items", "enum", "additionalProperties", "title", "description", "$schema"})
+_SCHEMA_TYPES = ("object", "array", "string", "integer", "number", "boolean", "null")
+SCHEMA_MAX_BYTES = 256 * 1024
+STRUCTURED_MODES = ("instruct", "response_format")
+STRUCTURED_SYSTEM_INSTRUCTION = "Reply with only a JSON value that validates against this JSON Schema. Do not add prose, markdown fences or comments. Schema: "
+
+
+class SchemaUnsupported(ValidationError):
+    """A structured-output schema keyword outside the strict subset."""
+
+
+class StructuredOutputError(ValidationError):
+    """A structured reply that did not validate within the repair budget."""
+
+    def __init__(self, message: str = "", *, attempts: int = 0, errors: tuple = ()) -> None:
+        super().__init__(message)
+        self.attempts = int(attempts)
+        self.errors = tuple(errors)
+
+
+class _StructuredRefusal(ValidationError):
+    """An explicit refusal of provider-native response_format."""
+
+
+def _schema_keyword_error(keyword: str, source: Optional[str] = None) -> SchemaUnsupported:
+    if source:
+        return SchemaUnsupported("schema file {}: unsupported keyword '{}'".format(source, keyword))
+    return SchemaUnsupported("unsupported keyword '{}' in schema".format(keyword))
+
+
+def _check_schema(schema: Any, source: Optional[str] = None, path: str = "$") -> None:
+    if not isinstance(schema, dict):
+        raise ValidationError("{}: schema must be a JSON object".format(path))
+    for key in schema:
+        if key not in _STRUCTURED_SCHEMA_KEYWORDS:
+            raise _schema_keyword_error(str(key), source)
+    if "type" in schema and (not isinstance(schema["type"], str) or schema["type"] not in _SCHEMA_TYPES):
+        raise ValidationError("{}: invalid schema type".format(path))
+    if "properties" in schema:
+        if not isinstance(schema["properties"], dict):
+            raise ValidationError("{}: properties must be an object".format(path))
+        for name, subschema in schema["properties"].items():
+            _check_schema(subschema, source, "{}.{}".format(path, name))
+    if "items" in schema:
+        _check_schema(schema["items"], source, "{}[]".format(path))
+    if "required" in schema and (not isinstance(schema["required"], list) or any(not isinstance(name, str) for name in schema["required"])):
+        raise ValidationError("{}: required must be a list of strings".format(path))
+    if "enum" in schema and not isinstance(schema["enum"], list):
+        raise ValidationError("{}: enum must be a list".format(path))
+    if "additionalProperties" in schema and not isinstance(schema["additionalProperties"], bool):
+        _check_schema(schema["additionalProperties"], source, "{}.additionalProperties".format(path))
+    for key in ("title", "description", "$schema"):
+        if key in schema and not isinstance(schema[key], str):
+            raise ValidationError("{}: {} must be a string".format(path, key))
+
+
+def load_schema_file(path: Any) -> Dict[str, Any]:
+    """Read a strict structured-output schema from *path* or refuse it."""
+    source = str(path)
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise SchemaUnsupported("schema file {}: cannot be read".format(source)) from exc
+    if len(raw) > SCHEMA_MAX_BYTES:
+        raise SchemaUnsupported("schema file {}: exceeds {} KiB".format(source, SCHEMA_MAX_BYTES // 1024))
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SchemaUnsupported("schema file {}: invalid JSON".format(source)) from exc
+    if not isinstance(document, dict):
+        raise SchemaUnsupported("schema file {}: root must be a JSON object".format(source))
+    _check_schema(document, source)
+    if _non_finite_errors(document):
+        raise SchemaUnsupported("schema file {}: non-finite number in schema".format(source))
+    return document
+
+
+def _non_finite_errors(value: Any, path: str = "$") -> List[str]:
+    if isinstance(value, float) and not math.isfinite(value):
+        return ["{}: expected finite number".format(path)]
+    errors: List[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            errors.extend(_non_finite_errors(item, "{}.{}".format(path, key)))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            errors.extend(_non_finite_errors(item, "{}[{}]".format(path, index)))
+    return errors
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    return type(left) is type(right) and left == right
+
+
+_TYPES = {
+    "object": lambda value: isinstance(value, dict),
+    "array": lambda value: isinstance(value, list),
+    "string": lambda value: isinstance(value, str),
+    "boolean": lambda value: isinstance(value, bool),
+    "null": lambda value: value is None,
+    "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+    "number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+}
+
+
+def _validation_problems(value: Any, schema: Dict[str, Any], path: str, errors: List[str]) -> None:
+    expected = schema.get("type")
+    if expected is not None and not _TYPES[expected](value):
+        errors.append("{}: expected {}".format(path, expected))
+        return
+    if "enum" in schema and not any(_json_equal(value, item) for item in schema["enum"]):
+        errors.append("{}: expected one of the allowed enum values".format(path))
+    if isinstance(value, dict):
+        properties = schema.get("properties") or {}
+        for name, subschema in properties.items():
+            if name in value:
+                _validation_problems(value[name], subschema, "{}.{}".format(path, name), errors)
+        for name in schema.get("required") or []:
+            if name not in value:
+                errors.append("{}.{}: expected required property".format(path, name))
+        extra_schema = schema.get("additionalProperties", False)
+        for name in value:
+            if name in properties:
+                continue
+            extra_path = "{}.{}".format(path, name)
+            if extra_schema is False:
+                errors.append("{}: expected not present (additionalProperties is false)".format(extra_path))
+            elif isinstance(extra_schema, dict):
+                _validation_problems(value[name], extra_schema, extra_path, errors)
+    elif any(key in schema for key in ("properties", "required", "additionalProperties")) and expected is None:
+        errors.append("{}: expected object".format(path))
+    if isinstance(value, list):
+        if "items" in schema:
+            for index, item in enumerate(value):
+                _validation_problems(item, schema["items"], "{}[{}]".format(path, index), errors)
+    elif "items" in schema and expected is None:
+        errors.append("{}: expected array".format(path))
+
+
+def validate_structured(text: str, schema: Dict[str, Any]) -> Any:
+    """Parse *text* as one JSON document and validate it against *schema*."""
+    if not isinstance(schema, dict):
+        raise ValidationError("schema must be a JSON object")
+    _check_schema(schema)
+    if not isinstance(text, str):
+        raise ValidationError("$: expected JSON text")
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError) as exc:
+        failure = ValidationError("$: expected complete JSON document")
+        failure.errors = ("$: expected complete JSON document",)
+        raise failure from exc
+    errors = _non_finite_errors(value)
+    if not errors:
+        _validation_problems(value, schema, "$", errors)
+    if errors:
+        failure = ValidationError("; ".join(errors))
+        failure.errors = tuple(errors)
+        raise failure
+    return value
+
 
 @dataclass
 class ModelResponse:
@@ -104,6 +277,7 @@ class ModelResponse:
 class EchoProvider:
     name = "local.echo"
     local = True
+    supports_response_format = False
 
     def complete(
         self,
@@ -111,7 +285,11 @@ class EchoProvider:
         messages: List[Dict[str, str]],
         temperature: float,
         max_tokens: int,
+        *,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> ModelResponse:
+        if response_format is not None:
+            raise ValidationError("provider {} does not support response_format".format(self.name))
         last = messages[-1]["content"] if messages else ""
         text = "echo: {}".format(last)
         return ModelResponse(
@@ -138,6 +316,7 @@ class EchoProvider:
 class OpenAICompatibleProvider:
     name = "openai.compatible"
     local = False
+    supports_response_format = True
 
     def __init__(
         self,
@@ -157,7 +336,11 @@ class OpenAICompatibleProvider:
         messages: List[Dict[str, str]],
         temperature: float,
         max_tokens: int,
+        *,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> ModelResponse:
+        if response_format is not None and not self.supports_response_format:
+            raise ValidationError("provider {} does not support response_format".format(self.name))
         model = self._request_model(model)
         payload = {
             "model": model,
@@ -167,6 +350,8 @@ class OpenAICompatibleProvider:
             "stream": False,
         }
         payload.update(self._payload_extra())
+        if response_format is not None:
+            payload["response_format"] = response_format
         request = urllib.request.Request(
             "{}/chat/completions".format(self.base_url),
             data=json.dumps(payload).encode("utf-8"),
@@ -353,6 +538,7 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
     name = "local.ollama"
     kind = "ollama"
     local = True
+    supports_response_format = False
 
     def __init__(
         self,
@@ -1263,6 +1449,21 @@ class ModelGateway:
         ]
         return decision, pairs
 
+    def _chat_chain(self, task: Any, sensitivity: str, config: Dict[str, Any]):
+        decision, route_pairs = self._routing_decision(task, sensitivity, config)
+        normalized_task = decision["task"]
+        chain = []
+        for pair in route_pairs:
+            if pair not in chain:
+                chain.append(pair)
+        static_pairs = [(config["provider"], config["model"])]
+        if config["fallback"]:
+            static_pairs.append((config["fallback"], config["model"]))
+        for pair in static_pairs:
+            if pair not in chain:
+                chain.append(pair)
+        return normalized_task, chain
+
     def chat(
         self,
         messages: List[Dict[str, str]],
@@ -1272,6 +1473,7 @@ class ModelGateway:
         run_id: Optional[str] = None,
         step_id: Optional[str] = None,
         sensitivity: str = "normal",
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> ModelResponse:
         normalized = _validate_messages(messages)
         config = self.config()
@@ -1287,18 +1489,7 @@ class ModelGateway:
             and (partition not in SENSITIVE_PARTITIONS
                  or _as_bool(config["cache_allow_sensitive"]))
         )
-        decision, route_pairs = self._routing_decision(task, sensitivity, config)
-        task = decision["task"]
-        chain = []
-        for pair in route_pairs:
-            if pair not in chain:
-                chain.append(pair)
-        static_pairs = [(config["provider"], config["model"])]
-        if config["fallback"]:
-            static_pairs.append((config["fallback"], config["model"]))
-        for pair in static_pairs:
-            if pair not in chain:
-                chain.append(pair)
+        task, chain = self._chat_chain(task, sensitivity, config)
         errors: List[str] = []
         attempts = max(1, int(config["retry_attempts"]))
         budget_checked = False
@@ -1360,17 +1551,30 @@ class ModelGateway:
             try:
                 provider = self._provider(provider_name, config)
                 _enforce_egress(provider_name, provider, config)
+                if response_format is not None and not bool(
+                    getattr(provider, "supports_response_format", False)
+                ):
+                    raise _StructuredRefusal("provider {} does not support model.structured_mode=response_format".format(provider_name))
                 if provider_name == "local.ollama":
                     self._ensure_local_capabilities(provider, normalized)
                 for attempt in range(pair_attempts):
                     try:
                         started = time.monotonic()
-                        response = provider.complete(
-                            model_name,
-                            normalized,
-                            config["temperature"],
-                            int(max_tokens or config["max_tokens"]),
-                        )
+                        if response_format is None:
+                            response = provider.complete(
+                                model_name,
+                                normalized,
+                                config["temperature"],
+                                int(max_tokens or config["max_tokens"]),
+                            )
+                        else:
+                            response = provider.complete(
+                                model_name,
+                                normalized,
+                                config["temperature"],
+                                int(max_tokens or config["max_tokens"]),
+                                response_format=response_format,
+                            )
                         response.latency_ms = (time.monotonic() - started) * 1000.0
                         self._record_usage(
                             response,
@@ -1405,6 +1609,8 @@ class ModelGateway:
                             },
                         )
                         return response
+                    except _StructuredRefusal:
+                        raise
                     except _CapabilityRefusal:
                         raise
                     except Exception as exc:  # noqa: BLE001 - retry/fallback
@@ -1420,6 +1626,8 @@ class ModelGateway:
                             time.sleep(config["retry_backoff"] * (2 ** attempt))
                             continue
                         raise
+            except _StructuredRefusal:
+                raise
             except _CapabilityRefusal:
                 raise
             except Exception as exc:  # noqa: BLE001 - try fallbacks
@@ -1428,6 +1636,101 @@ class ModelGateway:
                     self._record_failure(provider_name, model_name, task, str(exc))
                 obs.incr(self.conn, "model.errors")
         raise ProviderError("all model providers failed: {}".format("; ".join(errors)))
+
+    def _check_structured_provider(self, task: str, sensitivity: str, config: Dict[str, Any]) -> None:
+        partition = cache_partition(sensitivity)
+        normalized_task, chain = self._chat_chain(task, sensitivity, config)
+        for provider_name, model_name in chain:
+            if partition in SENSITIVE_PARTITIONS and not self._provider_is_local_for_config(
+                provider_name, config
+            ):
+                continue
+            breaker_state, _ = _breaker_state_for(
+                config, normalized_task, provider_name, model_name
+            )
+            if breaker_state == "open":
+                continue
+            provider = self._provider(provider_name, config)
+            _enforce_egress(provider_name, provider, config)
+            if not bool(getattr(provider, "supports_response_format", False)):
+                raise ValidationError("provider {} does not support model.structured_mode=response_format".format(provider_name))
+            return
+        raise ProviderError("no model provider is available for structured output")
+
+    def ask_structured(self, text: str, schema: Dict[str, Any], *, task: str = "chat", sensitivity: str = "normal") -> Dict[str, Any]:
+        repair_attempts, mode = _structured_settings(self.conn)
+        normalized_task = _route_task(task)
+        if not isinstance(schema, dict):
+            raise ValidationError("schema must be a JSON object")
+        _check_schema(schema)
+        config = self.config()
+        schema_text = canonical(schema)
+        schema_sha = sha256(schema_text.encode("utf-8")).hexdigest()[:16]
+        response_format = None
+        if mode == "response_format":
+            response_format = {"type": "json_schema", "json_schema": {"name": "daythread_structured", "strict": True, "schema": schema}}
+            self._check_structured_provider(normalized_task, sensitivity, config)
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": STRUCTURED_SYSTEM_INSTRUCTION + schema_text},
+            {"role": "user", "content": text},
+        ]
+        max_attempts = 1 + repair_attempts
+        attempts = 0
+        errors: tuple = ()
+        while attempts < max_attempts:
+            attempts += 1
+            obs.incr(self.conn, "model.structured_requests")
+            try:
+                response = self.chat(messages, task=normalized_task, use_cache=False, sensitivity=sensitivity, response_format=response_format)
+            except ProviderError as exc:
+                obs.audit(
+                    self.conn, "model.structured.failed", actor="agent",
+                    target=config["provider"],
+                    detail={
+                        "model": config["model"], "task": normalized_task,
+                        "attempts": attempts, "error_count": len(errors),
+                    },
+                )
+                raise StructuredOutputError("structured output failed after {} attempt(s): {}".format(attempts, "; ".join(errors) if errors else "provider error"), attempts=attempts, errors=errors) from exc
+            try:
+                value = validate_structured(response.text, schema)
+            except ValidationError as exc:
+                obs.incr(self.conn, "model.schema_failures")
+                errors = tuple(getattr(exc, "errors", (str(exc),)))
+                if attempts < max_attempts:
+                    messages.append({"role": "assistant", "content": response.text})
+                    messages.append({"role": "user", "content": "Your previous reply did not validate: {}. Reply with corrected JSON only.".format("; ".join(errors))})
+                    obs.incr(self.conn, "model.repairs")
+                    continue
+                obs.audit(
+                    self.conn, "model.structured.failed", actor="agent",
+                    target=response.provider,
+                    detail={
+                        "model": response.model, "task": normalized_task,
+                        "attempts": attempts, "error_count": len(errors),
+                    },
+                )
+                raise StructuredOutputError("structured output failed after {} attempt(s): {}".format(attempts, "; ".join(errors)), attempts=attempts, errors=errors)
+            obs.audit(
+                self.conn, "model.structured.completed", actor="agent",
+                target=response.provider,
+                detail={
+                    "model": response.model, "task": normalized_task,
+                    "attempts": attempts, "schema_sha256": schema_sha,
+                },
+            )
+            return {
+                "value": value,
+                "text": response.text,
+                "attempts": attempts,
+                "provider": response.provider,
+                "model": response.model,
+                "repair_attempts": repair_attempts,
+            }
+        raise StructuredOutputError(
+            "structured output failed after {} attempt(s)".format(attempts),
+            attempts=attempts, errors=errors,
+        )
 
     def stream(
         self,
@@ -1863,8 +2166,31 @@ def ask_stream(
     return gateway.stream([{"role": "user", "content": text}], task=task)
 
 
+def ask_structured(
+    conn: sqlite3.Connection,
+    text: str,
+    schema: Dict[str, Any],
+    *,
+    task: str = "chat",
+    home: Optional[Path] = None,
+    sensitivity: str = "normal",
+) -> Dict[str, Any]:
+    gateway = ModelGateway(conn, home=home)
+    return gateway.ask_structured(
+        text, schema, task=task, sensitivity=sensitivity
+    )
+
+
 def _setting(conn, key: str) -> str:
     return str(get_setting(conn, key, DEFAULTS[key]))
+
+
+def _structured_settings(conn) -> tuple:
+    repair_attempts = _coerce_route_int(_setting(conn, "model.repair_attempts"), "model.repair_attempts", 0, 2)
+    mode = _setting(conn, "model.structured_mode")
+    if mode not in STRUCTURED_MODES:
+        raise ValidationError("model.structured_mode must be one of {} (got {!r})".format(", ".join(STRUCTURED_MODES), mode))
+    return repair_attempts, mode
 
 
 def _coerce_route_int(value: Any, key: str, low: int, high: int) -> int:

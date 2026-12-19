@@ -19,7 +19,7 @@
 | `dt guardrail status [--limit N] [--json]` | counts and recent recorded guardrail findings (redacted) |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--kind morning\|evening] [--length short\|standard\|long] [--deliver]` | structured, cited brief |
-| `dt ask <text> [--stream] [--sensitivity P] [--context] [--explain-context]` | model gateway (local echo by default); `--context` adds budgeted local context (see below) |
+| `dt ask <text> [--stream] [--sensitivity P] [--context] [--explain-context] [--schema PATH]` | model gateway (local echo by default); `--context` adds budgeted local context, `--schema` validates a structured reply (see below) |
 | `dt task list [--json]` | list local tasks |
 | `dt model list\|usage` | model config and usage |
 | `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
@@ -115,6 +115,48 @@ provider: `budget=<n> tokens=<n> degraded=<true|false> context_hash=<hex>`, one
 in priority order, then `dropped: <section>:<id>` per dropped item (`null` for
 a dropped header; `<id>` for an item). With `--json` it prints the compile
 result object with `messages` omitted.
+
+## Structured output (`dt ask --schema`)
+
+`dt ask <text> --schema <path>` validates the reply against a strict JSON
+Schema file (UTF-8 object, ≤256 KiB). Invalid JSON, a non-object root or an
+unsupported keyword raises `SchemaUnsupported` naming file (and keyword where
+given). Allowed keywords: `type` (`object`, `array`, `string`, `integer`,
+`number`, `boolean`, `null`), `properties`, `required`, `items`, `enum`,
+`additionalProperties` (bool or schema), plus docs-only `title`, `description`,
+`$schema`; everything else is refused, never ignored. Absent
+`additionalProperties` means `false` (extras refused); `true` allows extras and
+a schema validates them. `bool` is not `integer`; `number` accepts int/float,
+not bool. Errors are `path: expected ...`, never echoing values; non-finite
+numbers and trailing junk are refused.
+
+`model.repair_attempts` defaults to `2` (`0-2`; other values fail before any
+provider call). Each invalid reply costs one attempt (total
+`1 + model.repair_attempts`); the raw invalid reply becomes an `assistant`
+message and the next user message is
+`Your previous reply did not validate: <errors>. Reply with corrected JSON only.`
+The schema is sent once in the system message, never in repair messages.
+Structured calls bypass `model_cache`; `--no-cache` is a no-op and
+`--task`/`--sensitivity` pass through.
+
+`model.structured_mode` defaults to `instruct`. `response_format` sends
+`{"type": "json_schema", "json_schema": {"name": "daythread_structured", "strict": true, "schema": <schema>}}`
+only to providers with `supports_response_format` (`OpenAICompatibleProvider`);
+`EchoProvider` and local Ollama/llama.cpp refuse with `ValidationError` naming
+provider and setting before any call, never downgrading. `instruct` sends no
+`response_format`. Success prints the validated JSON only (`sort_keys=True`),
+exit 0; root `--json` prints
+`{"value", "text", "attempts", "provider", "model", "repair_attempts"}`.
+`StructuredOutputError` (`attempts`, `errors`), `SchemaUnsupported` and
+`ValidationError` exit non-zero with stderr and empty stdout. `--schema`
+conflicts with `--stream`, `--context` and `--explain-context` before any call.
+`model.structured_requests`, `model.schema_failures`, `model.repairs` and the
+`model.structured.completed`/`model.structured.failed` audit rows carry counts,
+provider/model, task and `schema_sha256`, never prompt, reply or schema text.
+
+**Risk tier:** T2 (validator or repair-loop bugs could pass unvalidated output
+or multiply provider calls). **Undo:** revert, or set `model.repair_attempts=0`
+and `model.structured_mode=instruct` and stop using `--schema`.
 
 ## Task model routing
 
