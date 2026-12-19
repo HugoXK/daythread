@@ -1394,7 +1394,7 @@ class ModelGateway:
 
     def provider_capabilities(
         self, provider_name: Optional[str] = None
-    ) -> Dict[str, Dict[str, bool]]:
+    ) -> Dict[str, Any]:
         """Static capability map for the built-ins or one named provider."""
         if provider_name is not None:
             if provider_name in self.providers:
