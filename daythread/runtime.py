@@ -32,6 +32,7 @@ from . import (
     controls,
     dlp,
     events,
+    guardrails,
     obs,
     otel,
     outbound,
@@ -1049,6 +1050,39 @@ def _dlp_gate(
     return None, detail
 
 
+def _guardrail_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any], spec: Any, run_id: Optional[str] = None
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Apply the guardrail output policy to external steps; fail closed."""
+    if spec.risk != "external":
+        return None, None
+    try:
+        text = _payload_text(step)
+        result = guardrails.policy(conn, text)
+        findings, allowlisted = result["findings"], result["allowlisted"]
+        action, mode = result["action"], result["mode"]
+    except Exception:
+        return "deny", {"error": "guardrail policy failed"}
+    if not findings and not allowlisted:
+        return None, None
+    try:
+        record_action = "warn" if action == "allow" else action
+        guardrails.record(
+            conn,
+            list(findings) + list(allowlisted),
+            "output",
+            record_action,
+            run_id=run_id,
+            text=text,
+        )
+    except Exception:
+        return "deny", {"error": "guardrail record failed"}
+    detail = {"mode": mode, "count": len(findings), "allowlisted": len(allowlisted)}
+    if action in ("block", "ask"):
+        return ("deny" if action == "block" else "ask"), detail
+    return None, detail
+
+
 def _control_denial(
     conn: sqlite3.Connection,
     spec: Any,
@@ -1220,6 +1254,7 @@ def _decisions(
     consult_consent: bool = True,
     trace: Optional[Dict[str, Any]] = None,
     count_taint: bool = False,
+    run_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     rules, policy_version, policy_error = _policy_rules(conn)
     items = []
@@ -1283,6 +1318,8 @@ def _decisions(
         spec = get_tool(step["tool"])
         outbound_effect, outbound_detail = _outbound_gate(conn, step)
         dlp_effect, dlp_detail = _dlp_gate(conn, step)
+        guardrail_run_id = (trace or {}).get("run_id") or run_id
+        guardrail_effect, guardrail_detail = _guardrail_gate(conn, step, spec, guardrail_run_id)
         control_reason = _control_denial(
             conn, spec, step, policy_version=policy_version, trace=trace
         )
@@ -1309,6 +1346,19 @@ def _decisions(
                 "dlp ask: {}".format(
                     (dlp_detail or {}).get("error")
                     or "{} finding(s)".format((dlp_detail or {}).get("count", 0))
+                ),
+            )
+        if guardrail_effect == "deny":
+            gr_info = guardrail_detail or {}
+            deny_reason = "guardrail block: {}".format(
+                gr_info.get("error") or "{} finding(s)".format(gr_info.get("count", 0))
+            )
+        elif guardrail_effect == "ask":
+            gr_info = guardrail_detail or {}
+            ask_reason = _join_reasons(
+                ask_reason,
+                "guardrail ask: {}".format(
+                    gr_info.get("error") or "{} finding(s)".format(gr_info.get("count", 0))
                 ),
             )
         if control_reason:
@@ -1378,6 +1428,8 @@ def _decisions(
             item["outbound"] = outbound_detail
         if dlp_detail is not None:
             item["dlp"] = dlp_detail
+        if guardrail_detail is not None:
+            item["guardrail"] = guardrail_detail
         if item["decision"] == "deny":
             _audit_policy_denied(conn, step, item, trace)
         if (
@@ -1901,7 +1953,7 @@ def propose_plan(
     trace_id = source.trace_id()
     run_meta = otel.begin_run(conn, trace_id)
     run_trace = otel.trace_from_meta(run_meta, run_id)
-    decisions = _decisions(conn, normalized, taint, trace=run_trace, count_taint=True)
+    decisions = _decisions(conn, normalized, taint, trace=run_trace, count_taint=True, run_id=run_id)
     aggregate = _aggregate(decisions)
     # #373: the approval row must say what the join decided, not what the caller
     # declared. `decisions` already carries the per-step join; collapse it once.
@@ -2358,6 +2410,7 @@ def approve(
         run.get("taint") or "trusted",
         consult_consent=False,
         trace=otel.trace_for_run(conn, run_id),
+        run_id=run_id,
     )
     denied = next((item for item in rechecked if item["decision"] == "deny"), None)
     if denied is not None:
