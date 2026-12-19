@@ -240,9 +240,10 @@ The host injects `ConnectorContext`:
 
 Adapters are trusted in-process code for this slice: `ctx.http` attaches the
 connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
-expose host storage. Four first-party adapters are registered today:
-`github.notifications` and the local-folder `local.ics`, `local.maildir` and
-`local.files`. The GitHub adapter calls hardcoded `api.github.com` URLs plus the
+expose host storage. Seven first-party adapters are registered today:
+`github.notifications` and the six local adapters `local.ics`, `local.maildir`,
+`local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
+calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
 configured in `connector.<id>.path` and never call `ctx.http`. Before slice C
 loads third-party adapter code the seam needs a per-connector host allowlist (or
@@ -254,15 +255,16 @@ its manifest, sync items, action result (`list_notifications`) and pass flags
 are byte-identical to the pre-protocol behaviour, and `connectors.sync` /
 `connectors.call_action` dispatch through the registered adapter (so swapping in
 a stub adapter is enough to observe the call). The local adapters follow the same
-dispatch for `local.ics` (`list_events`), `local.maildir` (`list_messages`) and
-`local.files` (`list_documents`): their items, `complete`/`capped`/`cap_reason`/
-`cap_limit` flags, path-preserving cursor, action results and stored message
-taint are byte-identical to the pre-protocol implementation. A local adapter
-refuses a configured path containing `..` before any reader runs, and the
-existing connect/sync symlink and special-file checks still run before a read.
-The remaining 13 built-ins keep their current dispatch until later slices.
-Adapter lookup happens at dispatch time and an adapter that cannot be loaded is
-refused before any provider request.
+dispatch for `local.ics` (`list_events`), `local.maildir` (`list_messages`),
+`local.files` (`list_documents`), `local.rss` (`list_entries`), `local.weather`
+(`list_forecast`) and `local.git` (`list_commits`): their items,
+`complete`/`capped`/`cap_reason`/`cap_limit` flags, path-preserving cursor,
+action results and stored message taint are byte-identical to the pre-protocol
+implementation. A local adapter refuses a configured path containing `..` before
+any reader runs, and the existing connect/sync symlink and special-file checks
+still run before a read. The remaining 10 of 17 registry built-ins keep their
+current dispatch until later slices. Adapter lookup happens at dispatch time and
+an adapter that cannot be loaded is refused before any provider request.
 
 ## Conformance harness and `dt connector test`
 
@@ -294,10 +296,11 @@ current cases are:
   and the HTTP stub records zero calls;
 - `input_validation` — non-object arguments are refused with
   `validation_error`;
-- `sync_local` — local adapters only: a minimal file, Maildir or notes fixture
-  is written in a temporary directory, the adapter runs one pass with the
-  injected clock and no HTTP call, and the result must carry items, the saved
-  path cursor and (for Maildir) its unread ids;
+- `sync_local` — local adapters only: a minimal file, Maildir, notes, RSS,
+  weather or one-commit Git fixture is written in a temporary directory, the
+  adapter runs one pass with the injected clock and no HTTP call, and the result
+  must carry items, the saved path cursor and (for Maildir) its unread ids; a
+  missing `git` binary is a named failure here, never a pass or skip;
 - `sync_pagination` — a two-page stub is walked, the second request carries the
   provider `next_cursor` value, all items are returned, `pages` is 2 and the
   final cursor is reported (`next_cursor` is `null`);
@@ -467,14 +470,15 @@ home writes, every harness case's details, the manifest/action mutation
 failures, manifest digest drift, sync/action parity through the adapter, host
 dispatch through a swapped stub adapter, cursor persistence, quota refusal
 before the stub, webhook clock/refusal, and unchanged `dt connector validate`
-output. `tests/test_local_connector_adapters.py` covers the three local
-adapters: manifest and action parity, mutation failures through the CLI,
-swap-observable dispatch, offline items/cursor/actions/taint, the files caps,
-symlink and `..` refusal before a read, and `dt connector test` without a
-socket or a home write.
+output. `tests/test_local_connector_adapters.py` covers the six local adapters:
+manifest and action parity, mutation failures through the CLI, swap-observable
+dispatch, offline items/cursor/actions/taint, legacy parity for RSS/weather/Git,
+the files caps, symlink and `..` refusal before a read, and `dt connector test`
+without a socket or a home write.
 
 Out of scope for slice B: the cassette recording/replay harness, the example
 third-party connector's code, install-from-path and `connector_versions`, and
-the migration of the remaining built-ins. The three local-folder built-ins
-(`local.ics`, `local.maildir`, `local.files`) moved in `#87` slice 1; the other
-13 stay in `#83` slices C and D.
+the migration of the remaining built-ins. The six local built-ins
+(`local.ics`, `local.maildir`, `local.files`, `local.rss`, `local.weather`,
+`local.git`) moved in `#87` slices 1 and 2; the remaining 10 of 17 registry
+built-ins stay in `#83` slices C and D.
