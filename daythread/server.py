@@ -1492,27 +1492,27 @@ def _make_handler(
             if method == "GET" and path == "/v1/proactivity/quiet_windows":
                 return 200, proactivity.list_quiet_windows(conn)
             if method == "POST" and path == "/v1/proactivity/quiet_windows":
-                start = _required_body_field(body, "start")
-                end = _required_body_field(body, "end")
-                timezone_name = _required_body_field(body, "timezone")
-                reason = _required_body_field(body, "reason")
+                quiet_start = _required_body_field(body, "start")
+                quiet_end = _required_body_field(body, "end")
+                quiet_timezone = _required_body_field(body, "timezone")
+                quiet_reason = _required_body_field(body, "reason")
                 try:
-                    item = proactivity.add_quiet_window(
-                        conn, start, end, timezone_name, reason
+                    quiet_item = proactivity.add_quiet_window(
+                        conn, quiet_start, quiet_end, quiet_timezone, quiet_reason
                     )
                 except ValidationError as exc:
                     raise _renamed_validation_error(
                         exc, {"local_start": "start", "local_end": "end"}
                     ) from exc
-                return 201, item
+                return 201, quiet_item
             if method == "GET" and path == "/v1/proactivity/travel_periods":
                 return 200, proactivity.list_travel_periods(conn)
             if method == "POST" and path == "/v1/proactivity/travel_periods":
-                start_date = _required_body_field(body, "start_date")
-                end_date = _required_body_field(body, "end_date")
-                timezone_name = _required_body_field(body, "timezone")
+                travel_start = _required_body_field(body, "start_date")
+                travel_end = _required_body_field(body, "end_date")
+                travel_timezone = _required_body_field(body, "timezone")
                 return 201, proactivity.add_travel_period(
-                    conn, start_date, end_date, timezone_name
+                    conn, travel_start, travel_end, travel_timezone
                 )
             if method == "GET" and path == "/v1/commitments":
                 return 200, commitments.list_commitments(
