@@ -334,5 +334,237 @@ class RouteConfigAuditTest(unittest.TestCase):
             conn.close()
 
 
+class ProactivityBudgetConfigAuditTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _set(self, key, value):
+        return run_cli(["--home", str(self.home), "config", "set", key, value])
+
+    def _conn(self):
+        return connect(self.home / "daythread.db")
+
+    def _rows(self, conn, action="proactivity.budget.updated"):
+        return conn.execute(
+            "SELECT * FROM audit WHERE action = ? ORDER BY seq", (action,)
+        ).fetchall()
+
+    def _detail(self, row):
+        return json.loads(row["detail"])
+
+    def test_config_set_budget_key_audits_hashes_not_value(self):
+        code, out, err = self._set("proactivity.max_per_day", "5")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "proactivity.max_per_day = 5\n")
+        conn = self._conn()
+        try:
+            rows = self._rows(conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["actor"], "user")
+            self.assertEqual(rows[0]["target"], "proactivity.max_per_day")
+            self.assertEqual(
+                self._detail(rows[0]),
+                {
+                    "changed": True,
+                    "old_sha256": None,
+                    "new_sha256": hashlib.sha256(b"5").hexdigest(),
+                },
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT value FROM settings WHERE key = 'proactivity.max_per_day'"
+                ).fetchone()["value"],
+                "5",
+            )
+            self.assertEqual(self._rows(conn, "model.route.updated"), [])
+            self.assertTrue(obs.verify_audit(conn)["ok"])
+        finally:
+            conn.close()
+
+    def test_channel_budget_key_audits_hashes(self):
+        old_hash = hashlib.sha256(b"2").hexdigest()
+        new_hash = hashlib.sha256(b"4").hexdigest()
+        targets = []
+        for channel in ("desktop", "email", "im"):
+            key = "proactivity.max_per_day.{}".format(channel)
+            targets.append(key)
+            for value in ("2", "4"):
+                code, out, err = self._set(key, value)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, "{} = {}\n".format(key, value))
+        conn = self._conn()
+        try:
+            rows = self._rows(conn)
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(
+                [row["target"] for row in rows],
+                [key for key in targets for _ in range(2)],
+            )
+            for index, row in enumerate(rows):
+                self.assertEqual(row["actor"], "user")
+                self.assertEqual(
+                    self._detail(row),
+                    {
+                        "changed": True,
+                        "old_sha256": None if index % 2 == 0 else old_hash,
+                        "new_sha256": old_hash if index % 2 == 0 else new_hash,
+                    },
+                )
+            for channel in ("desktop", "email", "im"):
+                key = "proactivity.max_per_day.{}".format(channel)
+                stored = conn.execute(
+                    "SELECT value FROM settings WHERE key = ?", (key,)
+                ).fetchone()["value"]
+                self.assertEqual(stored, "4")
+            self.assertTrue(obs.verify_audit(conn)["ok"])
+        finally:
+            conn.close()
+
+    def test_budget_canary_never_in_audit_detail(self):
+        canary = "BUDGET-CANARY-7d2f"
+        key = "proactivity.max_per_day.email"
+        code, out, err = self._set(key, "1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "{} = 1\n".format(key))
+        conn = self._conn()
+        try:
+            before = conn.execute(
+                "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        code, out, err = self._set(key, canary)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "{} = {}\n".format(key, canary))
+        self.assertNotIn(canary, err)
+        conn = self._conn()
+        try:
+            rows = self._rows(conn)
+            self.assertEqual(len(rows), 2)
+            detail = self._detail(rows[-1])
+            self.assertEqual(set(detail), {"changed", "old_sha256", "new_sha256"})
+            self.assertIs(detail["changed"], True)
+            self.assertEqual(
+                detail["old_sha256"], hashlib.sha256(b"1").hexdigest()
+            )
+            self.assertEqual(
+                detail["new_sha256"],
+                hashlib.sha256(canary.encode("utf-8")).hexdigest(),
+            )
+            self.assertEqual(rows[-1]["seq"], before["seq"] + 1)
+            self.assertEqual(rows[-1]["prev_hash"], before["hash"])
+            for row in conn.execute("SELECT * FROM audit").fetchall():
+                for column in row.keys():
+                    self.assertNotIn(canary, str(row[column]))
+            stored = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()["value"]
+            self.assertEqual(stored, canary)
+            self.assertTrue(obs.verify_audit(conn)["ok"])
+        finally:
+            conn.close()
+
+    def test_repeated_budget_value_writes_no_audit(self):
+        key = "proactivity.max_per_day.desktop"
+        for _ in range(2):
+            code, out, err = self._set(key, "2")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "{} = 2\n".format(key))
+        with mock.patch(
+            "daythread.cli.set_setting", side_effect=sqlite3.OperationalError("disk full")
+        ):
+            code, _, _ = self._set(key, "3")
+        self.assertNotEqual(code, 0)
+        conn = self._conn()
+        try:
+            rows = self._rows(conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["target"], key)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT value FROM settings WHERE key = ?", (key,)
+                ).fetchone()["value"],
+                "2",
+            )
+            self.assertTrue(obs.verify_audit(conn)["ok"])
+        finally:
+            conn.close()
+
+    def test_budget_audit_failure_surfaces_as_cli_error(self):
+        key = "proactivity.max_per_day"
+        code, _, err = self._set(key, "1")
+        self.assertEqual(code, 0, err)
+        with mock.patch(
+            "daythread.cli.obs.audit", side_effect=RuntimeError("budget audit down")
+        ):
+            code, _, err = self._set(key, "5")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(err.strip())
+        conn = self._conn()
+        try:
+            rows = self._rows(conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(
+                self._detail(rows[0]),
+                {
+                    "changed": True,
+                    "old_sha256": None,
+                    "new_sha256": hashlib.sha256(b"1").hexdigest(),
+                },
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT value FROM settings WHERE key = ?", (key,)
+                ).fetchone()["value"],
+                "5",
+            )
+        finally:
+            conn.close()
+
+    def test_non_budget_keys_write_no_proactivity_audit(self):
+        writes = {
+            "proactivity.quiet_start": "21",
+            "proactivity.bandit.cold_start": "10",
+            "proactivity.signal_queue_max": "2000",
+            "proactivity.emergency.max_per_day": "2",
+            "budget.max_steps": "9",
+            "db.encryption": "plaintext",
+        }
+        for key, value in writes.items():
+            code, out, err = self._set(key, value)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "{} = {}\n".format(key, value))
+        code, out, err = self._set("model.degrade_at_pct", "70")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "model.degrade_at_pct = 70\n")
+        code, out, err = self._set("proactivity.max_per_day", "5")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "proactivity.max_per_day = 5\n")
+        conn = self._conn()
+        try:
+            rows = self._rows(conn)
+            self.assertEqual(
+                [row["target"] for row in rows], ["proactivity.max_per_day"]
+            )
+            route_rows = self._rows(conn, "model.route.updated")
+            self.assertEqual(
+                [row["target"] for row in route_rows], ["model.degrade_at_pct"]
+            )
+            for key, value in writes.items():
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT value FROM settings WHERE key = ?", (key,)
+                    ).fetchone()["value"],
+                    value,
+                )
+            self.assertTrue(obs.verify_audit(conn)["ok"])
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
