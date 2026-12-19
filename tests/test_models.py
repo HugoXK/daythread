@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import socket
 import sqlite3
 import subprocess
@@ -2615,6 +2616,203 @@ class LocalDegradedTest(unittest.TestCase):
             status = json.loads(out)
             self.assertTrue(status["degraded"])
             self.assertIn("discovery", status["degraded_reason"].lower())
+
+
+class RouteLedgerTest(unittest.TestCase):
+    """#712: ModelGateway.chat records one model.route.selected ledger event."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        self.a = RouteProvider("test.a")
+        self.b = RouteProvider("test.b")
+        self.remote = RouteProvider("test.remote", local=False)
+        self.gateway = models.ModelGateway(
+            self.conn,
+            {"test.a": self.a, "test.b": self.b, "test.remote": self.remote},
+        )
+        self.messages = [{"role": "user", "content": "hello"}]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _routes(self, *rows):
+        set_setting(self.conn, "model.routes", json.dumps({"routes": list(rows)}))
+
+    def _route_events(self, conn=None):
+        conn = conn or self.conn
+        rows = conn.execute(
+            "SELECT payload, taint FROM events "
+            "WHERE source = 'model' AND type = 'model.route.selected' "
+            "ORDER BY rowid"
+        ).fetchall()
+        return [(json.loads(row["payload"]), row["taint"]) for row in rows]
+
+    def test_chat_appends_model_route_selected_event(self):
+        gateway = models.ModelGateway(self.conn)
+        response = gateway.chat(
+            [{"role": "user", "content": "hello"}], task="brief")
+        self.assertEqual((response.provider, response.model), ("local.echo", "echo-1"))
+        events = self._route_events()
+        self.assertEqual(len(events), 1)
+        payload, taint = events[0]
+        self.assertEqual(taint, "trusted")
+        self.assertEqual(
+            set(payload),
+            {"task", "provider", "model", "reason", "fallback",
+             "degraded", "degraded_reason", "sensitivity"},
+        )
+        self.assertEqual(payload, {
+            "task": "brief",
+            "provider": "local.echo",
+            "model": "echo-1",
+            "reason": "static-chain",
+            "fallback": "static-chain",
+            "degraded": False,
+            "degraded_reason": None,
+            "sensitivity": "normal",
+        })
+
+    def test_chat_route_event_uses_selected_candidate_and_reason(self):
+        self._routes(
+            route_row(task="brief", provider="local.echo", model="echo-1",
+                      priority=1, weight=10.0),
+            route_row(task="brief", provider="local.echo", model="echo-2",
+                      priority=5, weight=0.0),
+        )
+        response = self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual((response.provider, response.model), ("local.echo", "echo-1"))
+        events = self._route_events()
+        self.assertEqual(len(events), 1)
+        payload, _ = events[0]
+        self.assertEqual(payload, {
+            "task": "brief",
+            "provider": "local.echo",
+            "model": "echo-1",
+            "reason": "selected",
+            "fallback": None,
+            "degraded": False,
+            "degraded_reason": None,
+            "sensitivity": "normal",
+        })
+        self.assertNotIn("echo-2", json.dumps(payload))
+
+    def test_chat_route_event_on_static_chain_fallback(self):
+        set_setting(self.conn, "model.provider", "test.b")
+        set_setting(self.conn, "model.model", "b-static")
+        self._routes(
+            route_row(task="brief", provider="test.remote", model="remote-1",
+                      local_only=True),
+        )
+        response = self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual((response.provider, response.model), ("test.b", "b-static"))
+        events = self._route_events()
+        self.assertEqual(len(events), 1)
+        payload, _ = events[0]
+        self.assertEqual(payload, {
+            "task": "brief",
+            "provider": "test.b",
+            "model": "b-static",
+            "reason": "static-chain",
+            "fallback": "static-chain",
+            "degraded": False,
+            "degraded_reason": None,
+            "sensitivity": "normal",
+        })
+
+    def test_chat_route_event_has_no_prompt_or_secret_canary(self):
+        canary = "PROMPT-CANARY-7f3a"
+        api_key = "sk-route-canary-9f2e"
+        messages = [{"role": "user", "content": canary + " please keep this secret"}]
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": api_key}):
+            response = self.gateway.chat(
+                messages, task="brief", sensitivity="secret")
+        self.assertEqual(response.provider, "local.echo")
+        events = self._route_events()
+        self.assertEqual(len(events), 1)
+        payload, _ = events[0]
+        self.assertEqual(len(payload), 8)
+        self.assertEqual(payload["sensitivity"], "secret")
+        self.assertEqual(payload["task"], "brief")
+        serialized = json.dumps(payload)
+        for needle in (canary, api_key, "Authorization", "Bearer",
+                       "please keep this secret", "echo:"):
+            self.assertNotIn(needle, serialized)
+
+    def test_chat_route_event_once_per_call_and_never_on_route_or_explain(self):
+        gateway = models.ModelGateway(
+            self.conn,
+            {"test.a": self.a, "test.b": self.b},
+            home=Path(self.tmp.name),
+        )
+        first = gateway.chat(self.messages, task="brief", use_cache=True)
+        second = gateway.chat(self.messages, task="brief", use_cache=True)
+        self.assertFalse(first.cached)
+        self.assertTrue(second.cached)
+        self.assertEqual(len(self._route_events()), 2)
+        decision = gateway.route("brief")
+        self.assertEqual(decision["task"], "brief")
+        self.assertEqual(len(self._route_events()), 2)
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        code, _, err = run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        cli_conn = connect(home / "daythread.db")
+        try:
+            set_setting(cli_conn, "model.provider", "local.echo")
+            set_setting(cli_conn, "model.routes", json.dumps({"routes": [
+                route_row(task="brief", provider="local.echo", model="echo-1",
+                          priority=1, weight=1.0),
+            ]}))
+        finally:
+            cli_conn.close()
+        for flag in ("--json", "--explain"):
+            code, out, err = run_cli(
+                ["--home", str(home), "model", "route", "--task", "brief", flag])
+            self.assertEqual(code, 0, err)
+            cli_conn = connect(home / "daythread.db")
+            try:
+                self.assertEqual(self._route_events(cli_conn), [])
+            finally:
+                cli_conn.close()
+
+    def test_chat_route_event_written_before_provider_failure(self):
+        set_setting(self.conn, "model.provider", "test.fail")
+        set_setting(self.conn, "model.model", "fail-1")
+        set_setting(self.conn, "model.retry_attempts", "1")
+        gateway = models.ModelGateway(self.conn, {"test.fail": FailingProvider()})
+        with self.assertRaises(ProviderError):
+            gateway.chat(self.messages, task="brief", use_cache=False)
+        events = self._route_events()
+        self.assertEqual(len(events), 1)
+        payload, _ = events[0]
+        self.assertEqual(payload["provider"], "test.fail")
+        self.assertEqual(payload["model"], "fail-1")
+        self.assertEqual(payload["reason"], "static-chain")
+        self.assertEqual(payload["fallback"], "static-chain")
+        set_setting(self.conn, "model.max_input_chars", "3")
+        with self.assertRaises(ValidationError):
+            gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual(len(self._route_events()), 1)
+
+    def test_chat_route_event_carries_degraded_metadata(self):
+        self.gateway.chat(self.messages, task="brief", use_cache=False)
+        spent = models.spent_today_tokens(self.conn)
+        self.assertGreater(spent, 0)
+        budget = spent + 1
+        pct = spent * 100 // budget
+        set_setting(self.conn, "model.daily_token_budget", str(budget))
+        set_setting(self.conn, "model.degrade_at_pct", str(pct))
+        response = self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual(response.provider, "local.echo")
+        payload, _ = self._route_events()[-1]
+        self.assertTrue(payload["degraded"])
+        self.assertEqual(
+            payload["degraded_reason"],
+            "daily-token-budget-pct (spent {} >= {}% of {})".format(
+                spent, pct, budget),
+        )
 
 
 if __name__ == "__main__":
