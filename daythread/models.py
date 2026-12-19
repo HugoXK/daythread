@@ -239,14 +239,14 @@ def validate_structured(text: str, schema: Dict[str, Any]) -> Any:
         value = json.loads(text)
     except (ValueError, TypeError) as exc:
         failure = ValidationError("$: expected complete JSON document")
-        failure.errors = ("$: expected complete JSON document",)
+        setattr(failure, "errors", ("$: expected complete JSON document",))
         raise failure from exc
     errors = _non_finite_errors(value)
     if not errors:
         _validation_problems(value, schema, "$", errors)
     if errors:
         failure = ValidationError("; ".join(errors))
-        failure.errors = tuple(errors)
+        setattr(failure, "errors", tuple(errors))
         raise failure
     return value
 
