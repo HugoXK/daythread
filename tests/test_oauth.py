@@ -1159,8 +1159,10 @@ class SequenceOpener:
         return json.dumps(response).encode()
 
 
-def _http_error(url, status, body):
-    return urllib.error.HTTPError(url, status, "error", {}, io.BytesIO(json.dumps(body).encode()))
+def _http_error(url, status, body, headers=None):
+    return urllib.error.HTTPError(
+        url, status, "error", headers or {}, io.BytesIO(json.dumps(body).encode())
+    )
 
 
 def _dpop_response(access="dpop-access", refresh="dpop-refresh"):
@@ -1323,6 +1325,155 @@ class OAuthDPoPTest(OAuthHomeCase):
         self.assertNotEqual(first["jti"], second["jti"])
         self.assertGreaterEqual(second["iat"], first["iat"])
         self.assertEqual(refreshed["access_token"], "access-2")
+
+    def test_dpop_nonce_challenge_retries_once_with_nonce_claim(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            ),
+            _dpop_response("access-2", "refresh-2"),
+        )
+        refreshed = self._get_token(opener)
+        self.assertEqual(len(opener.requests), 2)
+        first = self.proof(opener.requests[0])
+        second = self.proof(opener.requests[1])
+        self.assertNotIn("nonce", first)
+        self.assertEqual(second["nonce"], "nonce-1")
+        self.assertNotEqual(first["jti"], second["jti"])
+        self.assertEqual(refreshed["access_token"], "access-2")
+        stored = self.stored()
+        self.assertEqual(stored["access_token"], "access-2")
+        self.assertEqual(stored["refresh_token"], "refresh-2")
+
+    def test_dpop_nonce_header_lookup_is_case_insensitive(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"dpop-nonce": "nonce-2"},
+            ),
+            _dpop_response("access-2", "refresh-2"),
+        )
+        refreshed = self._get_token(opener)
+        self.assertEqual(len(opener.requests), 2)
+        self.assertEqual(self.proof(opener.requests[1])["nonce"], "nonce-2")
+        self.assertEqual(refreshed["access_token"], "access-2")
+
+    def test_dpop_nonce_without_header_fails_without_retry(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        before = self.stored()
+        for headers in (None, {"DPoP-Nonce": "   "}):
+            opener = SequenceOpener(
+                _http_error(
+                    "https://example.invalid/token",
+                    400,
+                    {"error": "use_dpop_nonce"},
+                    headers=headers,
+                )
+            )
+            with self.assertRaises(ProviderError):
+                self._get_token(opener)
+            self.assertEqual(len(opener.requests), 1)
+            after = self.stored()
+            self.assertEqual(_stored_version(after), _stored_version(before))
+            self.assertEqual(after["access_token"], before["access_token"])
+            self.assertEqual(after["refresh_token"], before["refresh_token"])
+
+    def test_dpop_nonce_retry_is_bounded_to_one(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        before = self.stored()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            ),
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-2"},
+            ),
+        )
+        with mock.patch("daythread.oauth.time.sleep", return_value=None) as sleep:
+            with self.assertRaises(ProviderError):
+                self._get_token(opener)
+        sleep.assert_not_called()
+        self.assertEqual(len(opener.requests), 2)
+        self.assertNotIn("nonce", self.proof(opener.requests[0]))
+        self.assertEqual(self.proof(opener.requests[1])["nonce"], "nonce-1")
+        after = self.stored()
+        self.assertEqual(_stored_version(after), _stored_version(before))
+        self.assertEqual(after["access_token"], before["access_token"])
+        self.assertEqual(after["refresh_token"], before["refresh_token"])
+
+    def test_dpop_nonce_retry_keeps_transient_attempt_budget(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            ),
+            _http_error(
+                "https://example.invalid/token", 503, {"error": "temporarily_unavailable"}
+            ),
+            _dpop_response("access-2", "refresh-2"),
+        )
+        with mock.patch("daythread.oauth.time.sleep", return_value=None) as sleep:
+            refreshed = self._get_token(opener)
+        self.assertEqual(len(opener.requests), 3)
+        second = self.proof(opener.requests[1])
+        third = self.proof(opener.requests[2])
+        self.assertEqual(second["nonce"], "nonce-1")
+        self.assertEqual(third["nonce"], "nonce-1")
+        self.assertNotEqual(second["jti"], third["jti"])
+        sleep.assert_called_once()
+        self.assertEqual(refreshed["access_token"], "access-2")
+
+    def test_dpop_nonce_challenge_is_ignored_for_device_binding(self):
+        set_setting(self.conn, "oauth.google.token_binding", "device")
+        self.grant(
+            SequenceOpener(
+                {
+                    "access_token": "device-access",
+                    "refresh_token": "device-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+            )
+        )
+        self.expire()
+        before = self.stored()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            )
+        )
+        with self.assertRaises(ProviderError):
+            self._get_token(opener)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertNotIn("dpop", _request_headers(opener.requests[0]))
+        after = self.stored()
+        self.assertEqual(_stored_version(after), _stored_version(before))
+        self.assertEqual(after["access_token"], before["access_token"])
+        self.assertEqual(after["refresh_token"], before["refresh_token"])
 
 
 @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
