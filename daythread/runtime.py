@@ -88,6 +88,15 @@ FINAL_STATES = (
     "compensation_failed",
     "timed_out",
 )
+TOOL_CALL_STATUSES = (
+    "proposed",
+    "pending_approval",
+    "denied",
+    "completed",
+    "refused",
+    "malformed",
+    "ignored",
+)
 # A claim that races another writer is retried a bounded number of times with
 # exponential backoff; after that the caller gets a typed conflict, never a
 # spin on "database is locked".
@@ -2066,6 +2075,113 @@ def propose(
         taint=taint,
         on_progress=on_progress,
     )
+
+
+def propose_tool_call(
+    conn: sqlite3.Connection,
+    home: Path,
+    call: Any,
+    *,
+    model: str,
+    allowlist: Any,
+    intent: Optional[str] = None,
+    taint: str = "untrusted",
+) -> Dict[str, Any]:
+    """Record model-returned tool calls and propose at most the first (#661).
+
+    One provider reply may contain several parsed calls.  Every call gets one
+    ``model_tool_calls`` row in provider order; calls after the first are
+    recorded as ``ignored`` and never reach policy.  The first call is routed
+    only through :func:`propose`, so approval and execution stay inside the
+    runtime.  Model output is untrusted by default.  ``proposed`` is written
+    only between row insert and :func:`propose`; a normal return never leaves
+    it behind.
+    """
+    from . import tools as tool_registry
+
+    if isinstance(call, dict):
+        calls = [call]
+    elif isinstance(call, (list, tuple)):
+        calls = list(call)
+    else:
+        calls = []
+    allowed = set()
+    if isinstance(allowlist, (list, tuple)):
+        allowed = {name for name in allowlist if isinstance(name, str)}
+
+    entries: List[Dict[str, Any]] = []
+    first_arguments: Any = None
+    extra = 0
+    for index, item in enumerate(calls):
+        parsed = item if isinstance(item, dict) else {}
+        raw_name = parsed.get("name")
+        name = raw_name if isinstance(raw_name, str) else ""
+        arguments = parsed.get("arguments")
+        if isinstance(arguments, dict):
+            args_hash = hashlib.sha256(
+                canonical(arguments).encode("utf-8")
+            ).hexdigest()
+        else:
+            args_hash = hashlib.sha256(
+                canonical(str(arguments)).encode("utf-8")
+            ).hexdigest()
+        call_id = uuid4().hex
+        created_at = utc_now()
+        if index == 0:
+            first_arguments = arguments
+            if name not in allowed or name not in tool_registry.TOOLS:
+                status = "refused"
+            elif not isinstance(arguments, dict):
+                status = "malformed"
+            else:
+                status = "proposed"
+        else:
+            status = "ignored"
+            extra += 1
+        conn.execute(
+            "INSERT INTO model_tool_calls("
+            "id, run_id, model, tool, args_hash, status, created_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (call_id, None, str(model), name, args_hash, status, created_at),
+        )
+        entries.append({
+            "id": call_id,
+            "run_id": None,
+            "model": str(model),
+            "tool": name,
+            "args_hash": args_hash,
+            "status": status,
+            "created_at": created_at,
+        })
+    conn.commit()
+
+    if entries and entries[0]["status"] == "refused":
+        obs.incr(conn, "model.tool_denials")
+    elif entries and entries[0]["status"] == "malformed":
+        obs.incr(conn, "model.tool_call_malformed")
+    if extra:
+        obs.incr(conn, "model.tool_call_ignored", extra)
+
+    run: Optional[Dict[str, Any]] = None
+    if entries and entries[0]["status"] == "proposed":
+        first = entries[0]
+        run = propose(
+            conn,
+            home,
+            first["tool"],
+            first_arguments,
+            intent=intent or "model tool call: {}".format(first["tool"]),
+            taint=taint,
+        )
+        first["run_id"] = run["id"]
+        first["status"] = run["state"]
+        conn.execute(
+            "UPDATE model_tool_calls SET run_id = ?, status = ? WHERE id = ?",
+            (run["id"], run["state"], first["id"]),
+        )
+        conn.commit()
+        obs.incr(conn, "model.tool_calls")
+    return {"run": run, "calls": entries}
 
 
 def get_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:

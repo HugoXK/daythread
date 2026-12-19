@@ -274,6 +274,10 @@ _INVENTORY_REGISTRY: Dict[
         "probed capabilities for local models", "until replaced or cleared", "operational",
         "model caps_json checked_at", (), {},
     ),
+    "model_tool_calls": (
+        "model-requested tool call records", "until user deletes", "operational",
+        "id run_id model tool args_hash status created_at", (), {},
+    ),
     "model_usage": (
         "per-call model usage telemetry", "retention window (maintenance.prune)", "operational",
         "id ts provider model task prompt_tokens completion_tokens latency_ms ok cached error", (), {"error": _CLASS_SENSITIVE},
