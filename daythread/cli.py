@@ -1244,6 +1244,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
+    connector_secret = connector_sub.add_parser(
+        "secret", help="store, inspect, or clear an OAuth client secret in the vault"
+    )
+    connector_secret_sub = connector_secret.add_subparsers(
+        dest="secret_cmd", required=True
+    )
+    connector_secret_set = connector_secret_sub.add_parser(
+        "set", help="read one client-secret line from stdin and store it in the vault"
+    )
+    connector_secret_set.add_argument("provider")
+    connector_secret_status = connector_secret_sub.add_parser(
+        "status", help="report configured, has_secret and ref_kind without printing secrets"
+    )
+    connector_secret_status.add_argument("provider")
+    connector_secret_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_secret_clear = connector_secret_sub.add_parser(
+        "clear", help="remove the canonical vault entry and clear the secret ref"
+    )
+    connector_secret_clear.add_argument("provider")
     connector_governor_parser = connector_sub.add_parser(
         "governor", help="explain the rate governor's decision for one connector action"
     )
@@ -4816,6 +4838,89 @@ def _connector_token(args: argparse.Namespace, conn, home: Path) -> None:
             print("  disconnected:    {}".format(item["disconnected_reason"]))
 
 
+def _oauth_provider_arg(provider: str) -> str:
+    if provider not in oauth.PROVIDERS:
+        raise ValidationError("unknown OAuth provider: {}".format(provider))
+    return provider
+
+
+def _connector_secret(args: argparse.Namespace, conn, home: Path) -> None:
+    provider = _oauth_provider_arg(args.provider)
+    canonical = "oauth.{}.client_secret".format(provider)
+    ref_key = "oauth.{}.client_secret_ref".format(provider)
+    if args.secret_cmd == "set":
+        # One stdin line only, trimmed of its line ending but not whitespace;
+        # the value is never accepted from argv/environment and never echoed.
+        value = sys.stdin.readline().rstrip("\r\n")
+        if not value.strip():
+            raise ValidationError(
+                "client secret for {} is empty; pipe one non-empty line on stdin".format(
+                    provider
+                )
+            )
+        if len(value.encode("utf-8")) > 4096:
+            raise ValidationError(
+                "client secret for {} is longer than 4096 bytes".format(provider)
+            )
+        vault = SecretVault(conn, home)
+        vault.set(canonical, value)
+        set_setting(conn, ref_key, "secret:" + canonical)
+        obs.audit(
+            conn,
+            "oauth.client_secret.stored",
+            actor="user",
+            target=provider,
+            detail={"provider": provider},
+        )
+        print("stored client secret for {}".format(provider))
+    elif args.secret_cmd == "status":
+        vault = SecretVault(conn, home)
+        ref = get_setting(conn, ref_key, "") or ""
+        if not ref.strip():
+            ref_kind = "missing"
+        elif ref == "secret:" + canonical:
+            ref_kind = "vault"
+        elif ref.startswith("secret:"):
+            ref_kind = "vault_other"
+        elif ref.startswith("env:"):
+            ref_kind = "legacy_env"
+        else:
+            ref_kind = "legacy_plaintext"
+        result = {
+            "provider": provider,
+            "configured": bool(
+                get_setting(conn, "oauth.{}.client_id".format(provider), "") or ""
+            ),
+            "has_secret": canonical in vault.names(),
+            "ref_kind": ref_kind,
+        }
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(
+                "{}  configured={}  has_secret={}  ref_kind={}".format(
+                    provider,
+                    result["configured"],
+                    result["has_secret"],
+                    ref_kind,
+                )
+            )
+    elif args.secret_cmd == "clear":
+        vault = SecretVault(conn, home)
+        present = canonical in vault.names()
+        if present:
+            vault.delete(canonical)
+        set_setting(conn, ref_key, "")
+        obs.audit(
+            conn,
+            "oauth.client_secret.cleared",
+            actor="user",
+            target=provider,
+            detail={"provider": provider, "deleted": present},
+        )
+        print("cleared client secret for {}".format(provider))
+
+
 def _connector(args: argparse.Namespace, conn, home: Path) -> None:
     if args.connector_cmd == "list":
         items = connectors.list_connectors(conn)
@@ -4864,6 +4969,8 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         print("authorized {} ({} scope(s))".format(args.id, len(requested)))
     elif args.connector_cmd == "token":
         _connector_token(args, conn, home)
+    elif args.connector_cmd == "secret":
+        _connector_secret(args, conn, home)
     elif args.connector_cmd == "revoke":
         result = connectors.revoke(conn, home, args.id)
         if args.as_json:

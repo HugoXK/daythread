@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from daythread import connectors, crypto, oauth
 from daythread.cli import main as cli_main
-from daythread.db import connect, init_db, set_setting
+from daythread.db import connect, get_setting, init_db, set_setting
 from daythread.errors import ProviderError, ValidationError
 
 
@@ -1322,6 +1323,203 @@ class OAuthDPoPTest(OAuthHomeCase):
         self.assertNotEqual(first["jti"], second["jti"])
         self.assertGreaterEqual(second["iat"], first["iat"])
         self.assertEqual(refreshed["access_token"], "access-2")
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class OAuthClientSecretTest(OAuthHomeCase):
+    CANONICAL = "oauth.google.client_secret"
+    REF_KEY = "oauth.google.client_secret_ref"
+
+    def _vault(self):
+        return crypto.SecretVault(self.conn, self.home)
+
+    def _set_ref(self, ref):
+        set_setting(self.conn, self.REF_KEY, ref)
+
+    def _secret_audit(self, action):
+        return [
+            (row["target"], row["detail"])
+            for row in self.conn.execute(
+                "SELECT target, detail FROM audit WHERE action = ? ORDER BY seq",
+                (action,),
+            )
+        ]
+
+    def test_get_oauth_config_accepts_only_vault_secret_ref(self):
+        # No ref (and a whitespace-only ref) is a public client.
+        self.assertIsNone(
+            oauth.get_oauth_config(self.conn, "google", [], self.home).client_secret
+        )
+        self._set_ref("   ")
+        self.assertIsNone(
+            oauth.get_oauth_config(self.conn, "google", [], self.home).client_secret
+        )
+        self._vault().set(self.CANONICAL, "vault-secret-value")
+        self._set_ref("secret:" + self.CANONICAL)
+        config = oauth.get_oauth_config(self.conn, "google", [], self.home)
+        self.assertEqual(config.client_secret, "vault-secret-value")
+
+    def test_env_and_plaintext_refs_are_refused_without_echo(self):
+        plaintext = "plaintext-client-secret-abc123"
+        with mock.patch.dict(os.environ, {"GOOGLE_CLIENT_SECRET": "env-secret-value"}):
+            for ref in ("env:GOOGLE_CLIENT_SECRET", plaintext):
+                self._set_ref(ref)
+                with self.assertRaises(ValidationError) as caught:
+                    oauth.get_oauth_config(self.conn, "google", [], self.home)
+                message = str(caught.exception)
+                self.assertIn("google", message)
+                self.assertIn("dt connector secret set google", message)
+                self.assertNotIn(ref, message)
+                self.assertNotIn("env-secret-value", message)
+                self.assertNotIn(plaintext, message)
+
+    def test_missing_vault_secret_refuses_with_migration_hint(self):
+        ref = "secret:" + self.CANONICAL
+        self._set_ref(ref)
+        with self.assertRaises(ValidationError) as caught:
+            oauth.get_oauth_config(self.conn, "google", [], self.home)
+        message = str(caught.exception)
+        self.assertIn("google", message)
+        self.assertIn("dt connector secret set google", message)
+        self.assertNotIn(ref, message)
+        self.assertNotIn(self.CANONICAL, message)
+
+    def test_connector_secret_set_reads_stdin_stores_vault_and_sets_ref(self):
+        value = "  vault client secret  "
+        stream = io.StringIO(value + "\r\nsecond line\n")
+        with mock.patch.dict(os.environ, {"GOOGLE_CLIENT_SECRET": "env-secret-value"}), \
+                mock.patch("sys.stdin", stream):
+            code, out, err = run_cli(
+                ["--home", str(self.home), "connector", "secret", "set", "google"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "stored client secret for google\n")
+        # Exactly one stdin line is consumed; only the trailing CR/LF is stripped.
+        self.assertEqual(stream.readline(), "second line\n")
+        self.assertNotIn(value.strip(), out + err)
+        self.assertNotIn("env-secret-value", out + err)
+        self.assertEqual(self._vault().get(self.CANONICAL), value)
+        self.assertEqual(
+            get_setting(self.conn, self.REF_KEY, ""), "secret:" + self.CANONICAL
+        )
+        rows = self._secret_audit("oauth.client_secret.stored")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "google")
+        self.assertNotIn(value.strip(), rows[0][1])
+        self.assertNotIn("env-secret-value", rows[0][1])
+
+    def test_connector_secret_status_never_prints_secret_or_legacy_ref(self):
+        vault = self._vault()
+        vault.set(self.CANONICAL, "vault-secret-value")
+        vault.set("oauth.google.other_secret", "other-secret-value")
+        cases = (
+            ("", "missing"),
+            ("secret:" + self.CANONICAL, "vault"),
+            ("secret:oauth.google.other_secret", "vault_other"),
+            ("env:GOOGLE_CLIENT_SECRET", "legacy_env"),
+            ("plaintext-ref-secret-value", "legacy_plaintext"),
+        )
+        for ref, expected_kind in cases:
+            self._set_ref(ref)
+            code, out, err = run_cli(
+                ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+            )
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["provider"], "google")
+            self.assertTrue(payload["configured"])
+            self.assertTrue(payload["has_secret"])
+            self.assertEqual(payload["ref_kind"], expected_kind)
+            code, text, err = run_cli(
+                ["--home", str(self.home), "connector", "secret", "status", "google"]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("ref_kind={}".format(expected_kind), text)
+            combined = out + text + err
+            self.assertNotIn("vault-secret-value", combined)
+            self.assertNotIn("other-secret-value", combined)
+            self.assertNotIn("GOOGLE_CLIENT_SECRET", combined)
+            self.assertNotIn("plaintext-ref-secret-value", combined)
+            if ref:
+                self.assertNotIn(ref, combined)
+        vault.delete(self.CANONICAL)
+        self._set_ref("")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertFalse(payload["has_secret"])
+        self.assertEqual(payload["ref_kind"], "missing")
+
+    def test_connector_secret_clear_removes_canonical_entry_and_ref(self):
+        vault = self._vault()
+        vault.set("oauth.google.other_secret", "other-secret-value")
+        vault.set(self.CANONICAL, "vault-secret-value")
+        self._set_ref("secret:oauth.google.other_secret")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["ref_kind"], "vault_other")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "connector", "secret", "clear", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "cleared client secret for google\n")
+        self.assertNotIn("vault-secret-value", out + err)
+        self.assertNotIn("other-secret-value", out + err)
+        self.assertEqual(get_setting(self.conn, self.REF_KEY, ""), "")
+        self.assertNotIn(self.CANONICAL, self._vault().names())
+        self.assertIn("oauth.google.other_secret", self._vault().names())
+        rows = self._secret_audit("oauth.client_secret.cleared")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "google")
+        self.assertNotIn("vault-secret-value", rows[0][1])
+        self.assertNotIn("other-secret-value", rows[0][1])
+        # Second clear is idempotent and still audits the call.
+        code, out, err = run_cli(
+            ["--home", str(self.home), "connector", "secret", "clear", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        rows = self._secret_audit("oauth.client_secret.cleared")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][0], "google")
+        self.assertIn("oauth.google.other_secret", self._vault().names())
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["ref_kind"], "missing")
+
+    def test_connector_secret_rejects_unknown_provider_and_empty_stdin(self):
+        for cmd in ("set", "status", "clear"):
+            with mock.patch("sys.stdin", io.StringIO("some-secret\n")):
+                code, out, err = run_cli(
+                    ["--home", str(self.home), "connector", "secret", cmd, "unknown"]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("unknown OAuth provider: unknown", err)
+            self.assertNotIn("some-secret", out + err)
+        for raw in ("", "\n", "   \n", "x" * 4097 + "\n"):
+            with mock.patch("sys.stdin", io.StringIO(raw)):
+                code, out, err = run_cli(
+                    ["--home", str(self.home), "connector", "secret", "set", "google"]
+                )
+            self.assertEqual(code, 2)
+            self.assertNotIn("x" * 32, out + err)
+            self.assertEqual(get_setting(self.conn, self.REF_KEY, "") or "", "")
+            self.assertNotIn(self.CANONICAL, self._vault().names())
+            self.assertEqual(self._secret_audit("oauth.client_secret.stored"), [])
+        # Exactly 4096 bytes is the accepted boundary.
+        boundary = "y" * 4096
+        with mock.patch("sys.stdin", io.StringIO(boundary + "\n")):
+            code, out, err = run_cli(
+                ["--home", str(self.home), "connector", "secret", "set", "google"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("y" * 32, out + err)
+        self.assertEqual(self._vault().get(self.CANONICAL), boundary)
 
 
 def _stored_version(token):

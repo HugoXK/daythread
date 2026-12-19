@@ -2024,6 +2024,9 @@ version re-activate that version instead of duplicating it.
 dt connector list [--json] | auth <id> | revoke <id> | connect <id> | disconnect <id>
 dt connector sync <id> [--reset] | state <id> | reset <id>
 dt connector token status [<id>] [--json]
+dt connector secret set <provider>
+dt connector secret status <provider> [--json]
+dt connector secret clear <provider>
 dt connector call <id> <action> --arg k=v
 dt connector items <id>
 dt connector validate <path> [--json]
@@ -2229,6 +2232,40 @@ longer lists. A full page at the cap, or an advertised next link on any host
 other than `api.github.com`, leaves the pass incomplete so the extra threads are
 read on the next sync instead of being deleted now. Each page spends its own
 governor slot.
+
+### OAuth client secrets
+
+OAuth client secrets come from the encrypted vault only: an empty or
+whitespace-only `oauth.<provider>.client_secret_ref` is a public client, and a
+`secret:<name>` ref resolves only when that entry exists in the vault. Legacy
+`env:` refs and bare plaintext refs are refused fail-closed with
+`validation_error` (exit `2`) naming the provider and the migration hint
+`dt connector secret set <provider>`; the refusal never echoes the ref because a
+plaintext ref is the secret itself. `dt config set oauth.<provider>.client_secret_ref`
+still stores a legacy ref so it can be inspected, but OAuth resolution refuses it
+until migrated.
+
+`dt connector secret set <provider>` reads exactly one line from stdin (never
+argv or the environment), strips only a trailing CR/LF, and refuses an empty,
+whitespace-only or over-4096-byte value without writing. It stores the value in
+the vault as `oauth.<provider>.client_secret`, sets
+`oauth.<provider>.client_secret_ref` to `secret:oauth.<provider>.client_secret`,
+appends one `oauth.client_secret.stored` audit row with target `<provider>` and
+prints `stored client secret for <provider>`; the value never appears in output,
+audit detail or errors.
+
+`dt connector secret status <provider> [--json]` reports `provider`,
+`configured` (whether the client id is set), `has_secret` (canonical vault entry
+present) and `ref_kind`: `missing` (empty ref), `vault` (the canonical ref),
+`vault_other` (`secret:` naming another key), `legacy_env` (`env:...`) or
+`legacy_plaintext` (any other non-empty ref). It never prints the raw ref or any
+secret value. An unknown provider is `validation_error` (exit `2`).
+
+`dt connector secret clear <provider>` deletes the canonical vault entry when
+present, sets the ref to `""`, appends one `oauth.client_secret.cleared` audit
+row with target `<provider>`, and exits `0` idempotently; a second call still
+audits. A non-canonical `secret:` entry is not deleted, and `status` keeps
+showing `vault_other` until the ref is cleared, then `missing`.
 
 ### OAuth token status
 

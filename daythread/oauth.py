@@ -8,7 +8,6 @@ import hashlib
 import html as html_module
 import json
 import logging
-import os
 import random
 import re
 import secrets
@@ -902,7 +901,7 @@ def get_oauth_config(
             )
         )
     secret_ref = get_setting(conn, "oauth.{}.client_secret_ref".format(provider), "") or ""
-    client_secret = _resolve_ref(conn, home, secret_ref)
+    client_secret = _resolve_ref(conn, home, secret_ref, provider=provider)
     redirect_host = get_setting(conn, "oauth.redirect_host", "127.0.0.1") or "127.0.0.1"
     redirect_port = int(get_setting(conn, "oauth.redirect_port", "0") or 0)
     binding = token_binding_setting(conn, provider)
@@ -1217,17 +1216,32 @@ def revoke_token(
     return "provider"
 
 
-def _resolve_ref(conn, home: Path, ref: str) -> Optional[str]:
-    if not ref:
+def _resolve_ref(
+    conn, home: Path, ref: str, provider: Optional[str] = None
+) -> Optional[str]:
+    """Resolve an OAuth client secret from the encrypted vault only.
+
+    Empty or whitespace-only refs mean a public client. Only a ``secret:``
+    reference naming a stored vault entry resolves; ``env:`` refs and bare
+    plaintext values are refused fail-closed with a migration hint, and the
+    reference text is never echoed because a plaintext ref is the secret.
+    """
+    label = provider or "provider"
+    if not ref or not ref.strip():
         return None
-    if ref.startswith("env:"):
-        value = os.environ.get(ref[len("env:"):])
-        if not value:
-            raise DaythreadError("environment variable {} is not set".format(ref[len("env:"):]))
-        return value
     if ref.startswith("secret:"):
-        return SecretVault(conn, home).get(ref[len("secret:"):])
-    return ref
+        try:
+            return SecretVault(conn, home).get(ref[len("secret:"):])
+        except KeyError:
+            raise ValidationError(
+                "OAuth client secret for {} is missing from the encrypted vault; "
+                "run: dt connector secret set {}".format(label, label)
+            )
+    raise ValidationError(
+        "OAuth client secret for {} must come from the encrypted vault "
+        "(legacy env: and plaintext refs are refused); run: "
+        "dt connector secret set {}".format(label, label)
+    )
 
 
 def token_status(conn, home: Path, connector_id: Optional[str] = None) -> Any:
