@@ -7772,6 +7772,16 @@ def _print_run(
                         ),
                     )
                 print("        taint: {} sources={}".format(payload["effective_taint"], detail))
+                for entry in payload.get("taint_chain") or []:
+                    event_id = entry.get("source_event_id")
+                    print(
+                        "        chain: {}:{} event={} taint={}".format(
+                            entry.get("entity_type"),
+                            entry.get("entity_id"),
+                            "-" if event_id is None else event_id,
+                            entry.get("taint"),
+                        )
+                    )
     violations = run.get("sandbox_violations") or []
     if violations:
         print("  violations: {}".format(len(violations)))

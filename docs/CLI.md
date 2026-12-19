@@ -1256,6 +1256,18 @@ line, `--json` carries the same two keys, and the approvals page repeats the
 list in its `data-dlp-findings` attribute. The stored row keeps the raw payload:
 execution still reads it through `runtime.get_run`.
 
+Each executed step payload and proposal decision that carries taint evidence
+also exposes `taint_chain`: one ordered entry per joined source with
+`entity_type`, `entity_id`, `taint` and `source_event_id` (`null` when the
+source row has none). References the store cannot answer never enter the chain
+and stay visible only through `taint_missing`; a clean step or clean decision
+gains no `taint_chain` key. `dt run show <id>` and `dt show <id>` print one
+line per entry after the step's `taint:` line:
+`        chain: <entity_type>:<entity_id> event=<source_event_id or -> taint=<taint>`
+(`event=-` when the source event id is null), and `--json` exposes the stored
+list as-is. The chain holds only ids, taint levels and event ids, never payload
+text, message bodies or tool arguments.
+
 `dt run show` adds the lease to the run view: `lease_owner`, `lease_until` and
 `fencing_token`. An isolated step that ran through a resolved sandbox plan adds
 one `sandbox:` line (backend, profile hash prefix, capability counts) under its
