@@ -923,11 +923,11 @@ class CapabilitiesMigrationTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_model_capabilities_table_upsert_and_pins(self):
-        self.assertEqual(migrations.LATEST_VERSION, 60)
+        self.assertEqual(migrations.LATEST_VERSION, 61)
         entry = migrations.MIGRATIONS[-1]
         self.assertEqual(
             (entry.version, entry.name, entry.destructive),
-            (60, "sandbox violations", True),
+            (61, "context manifests", True),
         )
         columns = {
             row["name"]: row

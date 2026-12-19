@@ -126,6 +126,10 @@ _INVENTORY_REGISTRY: Dict[
         "recorded consent grants and revocations", "until revoked or deleted", "personal",
         "id principal device_id connector action resource scopes note policy_version granted_at expires_at revoked_at revoked_by", (), {"note": "sensitive"},
     ),
+    "context_manifests": (
+        "persisted context compilation manifests for answered requests", "until user deletes", "personal",
+        "id run_id model token_budget sections_json dropped_json context_hash created_at", (), {"sections_json": "sensitive", "dropped_json": "sensitive"},
+    ),
     "control_counters": (
         "control-plane monotonic counters", "until user deletes", "operational",
         "name bucket value", (), {},
