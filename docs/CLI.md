@@ -1247,6 +1247,23 @@ closed), and mixing trusted and untrusted references never downgrades the
 untrusted one. The untrusted non-read steps it joins to still require approval
 (`taint untrusted: untrusted input`).
 
+A connector sync also records taint evidence for what it ingests (#697). After
+a `connector_items` row is written, the pass upserts a `taint_sources` row with
+`entity_type="connector_item"`, `entity_id` equal to the stored item id,
+`taint="untrusted"` and `source_event_id` equal to the provider `external_id`
+(not the internal row id). A `message` item additionally records
+`entity_type="message"`, `entity_id` equal to the stored message row id,
+`taint="untrusted"` and the same `source_event_id`; other kinds (`weather`,
+`calendar`, `task`, `file`, ...) get only their `connector_item` row. A
+reconcile pass records every listed item (so a migrated row whose
+`source_event_id` was `NULL` is refreshed), while an append-only pass records
+only rows it actually inserts and leaves already-stored items untouched. The
+item, message and taint rows and the sync state share one transaction: a
+failed taint write propagates and, after rollback, leaves no rows or cursor
+advance from that pass. A reconcile deletion removes the item and matching
+message rows but keeps their `taint_sources` rows as untrusted evidence, and
+no sync path downgrades an existing untrusted row.
+
 `ToolSpec.returns_untrusted` (default `False`) declares that a tool's result
 crosses an external adapter. `mcp.call`, `connector.call`, `connector.sync`
 and `brief.generate` declare `True`; local tools such as `note.write` and
