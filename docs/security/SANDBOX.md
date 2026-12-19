@@ -7,8 +7,10 @@ seatbelt on macOS, Job Objects on Windows, bwrap as a configured fallback).
 
 Status: **the run path consumes the profile** (slices `64a`-`64f` of `#64`).
 `dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock|job-object>` selects
-the backend; the generators and the precedence rule below are enforced before a
-child exists, and a declaration the backend cannot express refuses the run.
+the backend; `dt config set sandbox.fallback <none|bwrap>` (default `none`)
+enables the documented bwrap fallback for an unavailable Landlock backend; the
+generators and the precedence rule below are enforced before a child exists,
+and a declaration the backend cannot express refuses the run.
 
 ## Shape
 
@@ -60,6 +62,31 @@ profile can narrow it, never widen it.
 `DEFAULT_PROFILE` therefore declares nothing, so every tool that exists today
 runs the command it always ran. `network_hosts=[]` is the only spelling that
 means no egress; nothing is inferred.
+
+## Configured fallback
+
+`sandbox.fallback` accepts `none` (default, also `off` or unset) and `bwrap`;
+any other value is refused with `validation_error` naming the value before a
+plan is built, whatever `sandbox.backend` is.
+
+The fallback applies **only** when `sandbox.backend=landlock` and the kernel's
+Landlock ABI is unavailable for the resolved network mode: ABI < 1 (no
+Landlock at all), or a declared no-egress profile (`network_hosts=[]`, mode
+`deny`) below ABI 4. With `sandbox.fallback=bwrap` the plan is built through
+the `bwrap` backend (`backend="bwrap"`, `--unshare-net` for a declared
+no-egress profile) and its digest/env describe the backend that actually runs.
+
+bwrap must accept the very same profile: if bwrap is not installed, or refuses
+a narrowed `fs_write`/`fs_read`, resource limits or `env_allow`, that refusal
+propagates unchanged and the run fails closed — it is never unwrapped to
+`none`. When Landlock **is** available for the mode but refuses the profile
+(for example a narrowed `fs_write`, resource limits or a host allowlist), there
+is no fallback: the Landlock `sandbox_unsupported` refusal propagates. With
+the setting unset, an unavailable Landlock raises the same error as before.
+
+`dt doctor` still reports the configured backend and whether each declared
+profile is enforceable on it; a configured fallback does not make an
+unsupported profile enforceable.
 
 ## Contract
 
@@ -161,7 +188,7 @@ environment, never from the argv.
 | backend | platform | fs read/write | network | hosts allowlist | seccomp | status |
 |---|---|---|---|---|---|---|
 | `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced**; a `fs_write` that leaves out `$HOME` is refused by name (the run database cannot be hosted by a directory grant) | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
-| `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
+| `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | configured fallback when `sandbox.fallback=bwrap` (below) |
 | `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); a `fs_write` that leaves out `$HOME` is refused by name (harness files, including the run database, are not implied); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
 | `sandbox-exec` | macOS | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write`, plus `(literal …)` harness grants for the run database and its `-wal`/`-shm` siblings (not implied by `fs_write`) | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
 | `job-object` | Windows | limits only: any declared `fs_read` or any `fs_write` differing from the default set is refused by name | limits only: any declared `network_hosts` or `allow_network=False` is refused by name | unsupported — refused | not applied | slice `64f` |
@@ -275,6 +302,15 @@ never reaches this block — it refuses the spawn, and the refusal is audited as
 `sandbox.unsupported`. `run_confined()` still returns the landlock profile it
 applied plus `setup_ms`.
 
+A plan that ran through a configured fallback adds two optional keys — absent
+on every non-fallback plan, so the six-key block above stays byte-identical:
+`fallback_from` (`landlock`) and `fallback_reason` (a deterministic ABI
+sentence such as `landlock ABI 0 (<1)` or `landlock ABI 3 (<4 for declared no
+egress)`). A fallback that ran increments `sandbox.fallbacks` and writes one
+`sandbox.fallback` audit row whose detail names `requested`, `backend`, `tool`
+and `reason`; `sandbox.starts.<backend>` counts the backend that actually ran
+(`bwrap`), with no `sandbox.starts.landlock` and no `sandbox.unsupported` audit.
+
 `dt run show <id>` prints one `sandbox:` line per step carrying the block, and
 `--json` exposes it verbatim; a non-isolated step has no key at all (absence, not
 `null`), and an in-process fallback does not get one either.
@@ -283,5 +319,9 @@ applied plus `setup_ms`.
 fail-closed refusal (unknown or unavailable backend) increments
 `sandbox.denials.unsupported` and writes one chained `sandbox.unsupported` audit
 row naming the backend, tool and refusal — never a start, and no executed step.
-Backends do not classify their own denials yet, so no `sandbox.violation` row is
-written today: a child they stop surfaces as a failed step with their error.
+Backends classify two denial shapes: a Landlock child killed by `SIGSYS`
+records a `sandbox_violations` row with `kind="syscall"`, and a Windows
+`job-object` launcher failure records `kind="launcher"`; timeouts, wrap
+refusals and ordinary non-zero exits write none. Each recorded row also writes
+one chained `sandbox.violation` audit row and increments
+`sandbox.denials.<kind>`.

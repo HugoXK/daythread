@@ -1,3 +1,6 @@
+import hashlib
+import io
+import json
 import os
 import platform
 import shutil
@@ -8,8 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from daythread import runtime, sandbox
+from daythread import runtime, sandbox, sandbox_profile
 from daythread.db import connect, init_db, set_setting
+from daythread.errors import SandboxUnsupported, ValidationError
+from daythread.sandbox_profile import DEFAULT_PROFILE
 
 HAS_SANDBOX = platform.system() == "Darwin" and shutil.which("sandbox-exec")
 HAS_DOCKER = bool(shutil.which("docker"))
@@ -264,6 +269,204 @@ class SandboxEnforceabilityTest(unittest.TestCase):
                         sandbox_windows.refusal(
                             profile, allow_network=allow_network),
                     )
+
+
+class SandboxFallbackTest(unittest.TestCase):
+    STEP = ["echo", "hi"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        set_setting(self.conn, "sandbox.backend", "landlock")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _fallback_plan(self, profile=None, *, abi=0):
+        set_setting(self.conn, "sandbox.fallback", "bwrap")
+        with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=abi), \
+                mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/bwrap"):
+            return sandbox.wrap_plan(
+                list(self.STEP), self.conn, self.home, profile=profile)
+
+    def test_landlock_unavailable_falls_back_to_bwrap_only_when_configured(self):
+        with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=0), \
+                mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/bwrap"):
+            with self.assertRaises(SandboxUnsupported) as caught:
+                sandbox.wrap_plan(self.STEP, self.conn, self.home)
+            self.assertIn("ABI", str(caught.exception))
+            for value in ("none", "off", ""):
+                set_setting(self.conn, "sandbox.fallback", value)
+                with self.assertRaises(SandboxUnsupported):
+                    sandbox.wrap_plan(self.STEP, self.conn, self.home)
+            set_setting(self.conn, "sandbox.fallback", "bwrap")
+            plan = sandbox.wrap_plan(self.STEP, self.conn, self.home)
+        self.assertEqual(plan.backend, "bwrap")
+        self.assertEqual(plan.argv[0], "/usr/bin/bwrap")
+        self.assertEqual(plan.fallback_from, "landlock")
+        self.assertIn("ABI", plan.fallback_reason)
+        resolved = sandbox_profile.effective(None)
+        expected = hashlib.sha256(json.dumps(
+            {"backend": "bwrap", "profile": resolved.to_dict()},
+            sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        self.assertEqual(plan.profile_sha256, expected)
+        self.assertNotEqual(plan.profile_sha256,
+                            sandbox._profile_sha256("landlock", resolved))
+
+    def test_fallback_respects_abi_four_for_declared_no_egress(self):
+        profile = sandbox_profile.SandboxProfile(network_hosts=())
+        set_setting(self.conn, "sandbox.fallback", "bwrap")
+        with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/bwrap"):
+            with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=3):
+                plan = sandbox.wrap_plan(self.STEP, self.conn, self.home,
+                                         profile=profile, allow_network=True)
+            self.assertEqual(plan.backend, "bwrap")
+            self.assertIn("--unshare-net", plan.argv)
+            self.assertEqual(plan.fallback_from, "landlock")
+            with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=4), \
+                    mock.patch("daythread.sandbox_linux.confine_argv",
+                               return_value=["/usr/bin/landlock-runner"]) as confined:
+                kept = sandbox.wrap_plan(self.STEP, self.conn, self.home,
+                                         profile=profile, allow_network=True)
+            self.assertEqual(kept.backend, "landlock")
+            self.assertIsNone(kept.fallback_from)
+            self.assertEqual(kept.argv[0], "/usr/bin/landlock-runner")
+            confined.assert_called_once()
+            set_setting(self.conn, "sandbox.fallback", "")
+            with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=3):
+                with self.assertRaises(SandboxUnsupported) as caught:
+                    sandbox.wrap_plan(self.STEP, self.conn, self.home,
+                                      profile=profile, allow_network=True)
+            self.assertIn("ABI 4", str(caught.exception))
+
+    def test_fallback_refuses_when_bwrap_cannot_express_the_profile(self):
+        set_setting(self.conn, "sandbox.fallback", "bwrap")
+        for profile in (
+            sandbox_profile.SandboxProfile(fs_write=("$HOME/out",)),
+            sandbox_profile.SandboxProfile(max_memory_mb=512),
+        ):
+            with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=0), \
+                    mock.patch("daythread.sandbox.shutil.which",
+                               return_value="/usr/bin/bwrap"):
+                with self.assertRaises(SandboxUnsupported):
+                    sandbox.wrap_plan(self.STEP, self.conn, self.home, profile=profile)
+        with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=0), \
+                mock.patch("daythread.sandbox.shutil.which", return_value=None):
+            with self.assertRaises(ValidationError) as caught:
+                sandbox.wrap_plan(self.STEP, self.conn, self.home)
+        self.assertEqual(str(caught.exception), "bubblewrap (bwrap) is not installed")
+
+    def test_available_landlock_refusal_does_not_fall_back(self):
+        set_setting(self.conn, "sandbox.fallback", "bwrap")
+        profile = sandbox_profile.SandboxProfile(fs_write=("$HOME/out",))
+        with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=4), \
+                mock.patch("daythread.sandbox.shutil.which",
+                           return_value="/usr/bin/bwrap") as which:
+            with self.assertRaises(SandboxUnsupported) as caught:
+                sandbox.wrap_plan(self.STEP, self.conn, self.home, profile=profile)
+        self.assertIn("landlock", str(caught.exception))
+        which.assert_not_called()
+
+    def test_unknown_fallback_value_is_refused_before_a_plan(self):
+        set_setting(self.conn, "sandbox.fallback", "docker")
+        for backend_name in ("landlock", "none", "bwrap", "docker"):
+            with self.subTest(backend=backend_name):
+                set_setting(self.conn, "sandbox.backend", backend_name)
+                with mock.patch("daythread.sandbox.shutil.which",
+                                side_effect=AssertionError("argv must not be built")) as which:
+                    with self.assertRaises(ValidationError) as caught:
+                        sandbox.wrap_plan(self.STEP, self.conn, self.home)
+                self.assertEqual(str(caught.exception),
+                                 "unknown sandbox fallback: docker")
+                which.assert_not_called()
+
+    def test_fallback_plan_records_bwrap_hash_and_optional_keys(self):
+        plan = self._fallback_plan()
+        record = plan.record()
+        self.assertEqual(set(record), {
+            "backend", "profile_sha256", "fs_read", "fs_write",
+            "network_hosts", "limits", "fallback_from", "fallback_reason"})
+        self.assertEqual(record["backend"], "bwrap")
+        self.assertEqual(record["fallback_from"], "landlock")
+        self.assertIn("ABI", record["fallback_reason"])
+        self.assertEqual(record["profile_sha256"], plan.profile_sha256)
+        plain = sandbox.SandboxPlan(
+            backend="none", argv=("echo", "hi"), profile=DEFAULT_PROFILE,
+            profile_sha256="0" * 64)
+        self.assertEqual(set(plain.record()), {
+            "backend", "profile_sha256", "fs_read", "fs_write",
+            "network_hosts", "limits"})
+
+    def test_note_fallback_records_audit_and_metric_and_is_a_noop_otherwise(self):
+        plan = self._fallback_plan()
+        sandbox.note_fallback(self.conn, plan, "run-fb:s1", "shell.run")
+        rows = self.conn.execute(
+            "SELECT actor, target, detail FROM audit "
+            "WHERE action = 'sandbox.fallback'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["actor"], "agent")
+        self.assertEqual(rows[0]["target"], "run-fb:s1")
+        self.assertEqual(json.loads(rows[0]["detail"]), {
+            "requested": "landlock", "backend": "bwrap",
+            "tool": "shell.run", "reason": plan.fallback_reason})
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'sandbox.fallbacks'").fetchone()
+        self.assertEqual(metric["value"], 1.0)
+        plain = sandbox.SandboxPlan(
+            backend="none", argv=("echo", "hi"), profile=DEFAULT_PROFILE,
+            profile_sha256="0" * 64)
+        sandbox.note_fallback(self.conn, plain, "run-fb:s2", "echo")
+        count = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit "
+            "WHERE action = 'sandbox.fallback'").fetchone()["n"]
+        self.assertEqual(count, 1)
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'sandbox.fallbacks'").fetchone()
+        self.assertEqual(metric["value"], 1.0)
+
+    def test_run_isolated_notes_fallback_before_spawn_and_counts_bwrap(self):
+        plan = self._fallback_plan()
+
+        class _Proc:
+            returncode = 0
+            stdout = io.StringIO(json.dumps({"ok": True, "result": {"summary": "hi"}}))
+            stderr = io.StringIO("")
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        step = {"id": "s1", "tool": "echo", "args": {"text": "hi"}}
+        with mock.patch.object(runtime.sandbox, "wrap_plan", return_value=plan), \
+                mock.patch.object(runtime.subprocess, "Popen", return_value=_Proc()):
+            isolated = runtime._run_isolated(
+                self.conn, self.home, "run-fb", step, 5.0)
+        self.assertEqual(isolated.record["backend"], "bwrap")
+        self.assertEqual(isolated.record["fallback_from"], "landlock")
+        rows = self.conn.execute(
+            "SELECT target, detail FROM audit "
+            "WHERE action = 'sandbox.fallback'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target"], "run-fb:s1")
+        self.assertEqual(json.loads(rows[0]["detail"])["tool"], "echo")
+        metrics = dict(self.conn.execute(
+            "SELECT name, value FROM metrics "
+            "WHERE name LIKE 'sandbox.%'").fetchall())
+        self.assertEqual(metrics.get("sandbox.fallbacks"), 1.0)
+        self.assertEqual(metrics.get("sandbox.starts.bwrap"), 1.0)
+        self.assertNotIn("sandbox.starts.landlock", metrics)
+        unsupported = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit "
+            "WHERE action = 'sandbox.unsupported'").fetchone()["n"]
+        self.assertEqual(unsupported, 0)
 
 
 if __name__ == "__main__":
