@@ -1,13 +1,19 @@
+import hashlib
 import io
 import json
+import os
+import socket
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from daythread import cli as cli_module
-from daythread import compliance, migrations
+from daythread import compliance, crypto, migrations
 from daythread.db import connect, init_db, set_setting
+from daythread.errors import NotFoundError, PolicyDeniedError, ValidationError
 
 
 def run_cli(argv):
@@ -293,6 +299,454 @@ class InventoryTest(unittest.TestCase):
         evidence = json.loads(evidence_out.read_text(encoding="utf-8"))
         self.assertIn("controls", evidence)
         self.assertIn("soc2", evidence)
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class BundleTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "model.api_key_ref", "SHOULD_NOT_APPEAR")
+        self.seed, self.public = crypto.generate_ed25519_keypair()
+        self.seed_hex = self.seed.hex()
+        self.public_hex = self.public.hex()
+        self.seed_path = self.home / "signing.seed"
+        self.seed_path.write_text(self.seed_hex, encoding="utf-8")
+        os.chmod(self.seed_path, 0o600)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _build(self, name):
+        out = self.home / name
+        return out, compliance.build_bundle(
+            self.conn, self.home, out, self.seed_path
+        )
+
+    def _assert_verify_error(self, out, message, public_hex=None):
+        if public_hex is None:
+            public_hex = self.public_hex
+        with self.assertRaises(ValidationError) as caught:
+            compliance.verify_bundle(out, public_hex)
+        self.assertEqual(str(caught.exception), message)
+
+    def test_bundle_build_and_verify_roundtrip(self):
+        out = self.home / "bundle"
+        result = compliance.build_bundle(self.conn, self.home, out, self.seed_path)
+        self.assertEqual(
+            set(result),
+            {"ok", "bundle", "manifest_sha256", "signature", "files"},
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["bundle"], str(out))
+        self.assertEqual(result["signature"], str(out / "manifest.sig"))
+        self.assertEqual(
+            sorted(p.name for p in out.iterdir()),
+            ["evidence.json", "manifest.json", "manifest.sig"],
+        )
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+        for name in ("evidence.json", "manifest.json", "manifest.sig"):
+            self.assertEqual(stat.S_IMODE((out / name).stat().st_mode), 0o600)
+        evidence_bytes = (out / "evidence.json").read_bytes()
+        manifest_bytes = (out / "manifest.json").read_bytes()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        self.assertEqual(
+            set(manifest), {"format", "generated_at", "files", "signature_alg"}
+        )
+        self.assertEqual(manifest["format"], compliance.BUNDLE_FORMAT)
+        self.assertEqual(manifest["signature_alg"], "ed25519")
+        self.assertEqual(
+            manifest["files"],
+            [
+                {
+                    "path": "evidence.json",
+                    "size": len(evidence_bytes),
+                    "sha256": hashlib.sha256(evidence_bytes).hexdigest(),
+                }
+            ],
+        )
+        self.assertEqual(
+            result["manifest_sha256"], hashlib.sha256(manifest_bytes).hexdigest()
+        )
+        self.assertEqual(result["files"], manifest["files"])
+        verified = compliance.verify_bundle(out, self.public_hex)
+        self.assertEqual(
+            set(verified),
+            {"ok", "bundle", "manifest_sha256", "format", "generated_at", "files"},
+        )
+        self.assertTrue(verified["ok"])
+        self.assertEqual(verified["bundle"], str(out))
+        self.assertEqual(verified["manifest_sha256"], result["manifest_sha256"])
+        self.assertEqual(verified["format"], compliance.BUNDLE_FORMAT)
+        self.assertEqual(verified["generated_at"], manifest["generated_at"])
+        self.assertEqual(verified["files"], manifest["files"])
+        evidence_doc = json.loads(evidence_bytes.decode("utf-8"))
+        self.assertIsInstance(evidence_doc, dict)
+        for key in ("controls", "soc2", "gaps"):
+            self.assertIn(key, evidence_doc)
+        self.assertNotIn("SHOULD_NOT_APPEAR", evidence_bytes.decode("utf-8"))
+
+    def test_bundle_contains_no_key_material(self):
+        out, _ = self._build("bundle_no_keys")
+        for name in ("evidence.json", "manifest.json", "manifest.sig"):
+            raw = (out / name).read_bytes()
+            self.assertNotIn(self.seed, raw)
+            self.assertNotIn(self.seed_hex.encode("ascii"), raw)
+            self.assertNotIn(self.public_hex.encode("ascii"), raw)
+            self.assertNotIn(b"PRIVATE KEY", raw)
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        for forbidden in ("key", "seed", "public_key", "key_path"):
+            self.assertNotIn(forbidden, manifest)
+        self.assertNotIn(
+            out.resolve(), self.seed_path.resolve().parents
+        )
+        self.assertNotEqual(self.seed_path.resolve(), out.resolve())
+
+    def test_tampered_evidence_one_byte_fails_with_named_reason(self):
+        out, _ = self._build("bundle_tamper_evidence")
+        original = (out / "evidence.json").read_bytes()
+        message = "bundle file digest mismatch: evidence.json"
+        (out / "evidence.json").write_bytes(original + b"x")
+        self._assert_verify_error(out, message)
+        (out / "evidence.json").write_bytes(original)
+        self.assertTrue(compliance.verify_bundle(out, self.public_hex)["ok"])
+        same_size_invalid = b"{" + b" " * (len(original) - 1)
+        self.assertEqual(len(same_size_invalid), len(original))
+        (out / "evidence.json").write_bytes(same_size_invalid)
+        self._assert_verify_error(out, message)
+
+    def test_tampered_manifest_and_signature_fail(self):
+        out, _ = self._build("bundle_tamper_manifest")
+        manifest_path = out / "manifest.json"
+        sig_path = out / "manifest.sig"
+        original_manifest = manifest_path.read_bytes()
+        original_sig = sig_path.read_bytes()
+        manifest = json.loads(original_manifest.decode("utf-8"))
+        changed = dict(manifest)
+        changed["generated_at"] = manifest["generated_at"] + "-changed"
+        manifest_path.write_bytes(
+            json.dumps(
+                changed, ensure_ascii=False, indent=2, sort_keys=True
+            ).encode("utf-8")
+        )
+        self._assert_verify_error(out, "bundle signature mismatch")
+        manifest_path.write_bytes(b"not-json")
+        self._assert_verify_error(out, "bundle manifest is malformed")
+        manifest_path.write_bytes(original_manifest)
+        sig_path.write_bytes(b"0" * 10)
+        self._assert_verify_error(out, "bundle signature malformed")
+        sig_path.write_bytes(b"z" * 128)
+        self._assert_verify_error(out, "bundle signature malformed")
+        sig_path.unlink()
+        self._assert_verify_error(out, "bundle signature missing")
+        sig_path.write_bytes(original_sig)
+        self.assertTrue(compliance.verify_bundle(out, self.public_hex)["ok"])
+
+        bad_empty = dict(manifest)
+        bad_empty["files"] = []
+        bad_path = json.loads(json.dumps(manifest))
+        bad_path["files"][0]["path"] = "other.json"
+        bad_sha = json.loads(json.dumps(manifest))
+        bad_sha["files"][0]["sha256"] = manifest["files"][0]["sha256"][:-1]
+        bad_format = json.loads(json.dumps(manifest))
+        bad_format["format"] = "other"
+        for doc, message in (
+            (bad_empty, "bundle manifest file list mismatch"),
+            (bad_path, "bundle manifest file list mismatch"),
+            (bad_sha, "bundle manifest file list mismatch"),
+            (bad_format, "bundle manifest is malformed"),
+        ):
+            raw = json.dumps(
+                doc, ensure_ascii=False, indent=2, sort_keys=True
+            ).encode("utf-8")
+            manifest_path.write_bytes(raw)
+            sig_path.write_bytes(
+                crypto.sign_ed25519(self.seed, raw).hex().encode("ascii")
+            )
+            self._assert_verify_error(out, message)
+
+    def test_wrong_public_key_fails(self):
+        out, _ = self._build("bundle_wrong_key")
+        _, other_public = crypto.generate_ed25519_keypair()
+        self._assert_verify_error(
+            out, "bundle signature mismatch", other_public.hex()
+        )
+        bad_upper = "A" + self.public_hex[1:]
+        for bad in (
+            self.public_hex[:-1],
+            bad_upper,
+            self.public_hex[:-1] + "g",
+            "not-hex",
+        ):
+            self._assert_verify_error(
+                out, "public key must be 64 lowercase hex characters", bad
+            )
+        self.assertTrue(compliance.verify_bundle(out, self.public_hex)["ok"])
+
+    def test_missing_extra_and_nonregular_entries_refused(self):
+        out, _ = self._build("layout_missing_evidence")
+        (out / "evidence.json").unlink()
+        self._assert_verify_error(out, "bundle file missing: evidence.json")
+        out, _ = self._build("layout_missing_manifest")
+        (out / "manifest.json").unlink()
+        self._assert_verify_error(out, "bundle manifest missing or unreadable")
+        for index, extra in enumerate(("notes.txt", ".extra")):
+            out, _ = self._build("layout_extra_{}".format(index))
+            (out / extra).write_text("x", encoding="utf-8")
+            self._assert_verify_error(
+                out, "unexpected file in bundle: {}".format(extra)
+            )
+        target = self.home / "outside.txt"
+        target.write_text("outside", encoding="utf-8")
+        for entry in ("evidence.json", "manifest.json", "manifest.sig"):
+            for kind in ("symlink", "dir"):
+                out, _ = self._build(
+                    "layout_nonregular_{}_{}".format(kind, entry.replace(".", "_"))
+                )
+                path = out / entry
+                path.unlink()
+                if kind == "symlink":
+                    os.symlink(str(target), str(path))
+                else:
+                    path.mkdir()
+                self._assert_verify_error(
+                    out,
+                    "bundle file is not a regular file: {}".format(entry),
+                )
+        missing = self.home / "no-such-bundle"
+        self._assert_verify_error(
+            missing, "bundle directory is not a directory: {}".format(missing)
+        )
+        plain = self.home / "plain.txt"
+        plain.write_text("not a directory", encoding="utf-8")
+        self._assert_verify_error(
+            plain, "bundle directory is not a directory: {}".format(plain)
+        )
+
+    def test_key_inside_bundle_and_nonempty_outdir_refused(self):
+        out = self.home / "bundle_with_key"
+        with self.assertRaises(ValidationError) as caught:
+            compliance.build_bundle(
+                self.conn, self.home, out, out / "signing.seed"
+            )
+        self.assertEqual(
+            str(caught.exception), "signing key must be outside the bundle"
+        )
+        self.assertFalse(out.exists())
+        out_existing = self.home / "existing_with_key"
+        out_existing.mkdir()
+        key_in_existing = out_existing / "signing.seed"
+        key_in_existing.write_text(self.seed_hex, encoding="utf-8")
+        os.chmod(key_in_existing, 0o600)
+        with self.assertRaises(ValidationError) as caught:
+            compliance.build_bundle(
+                self.conn, self.home, out_existing, key_in_existing
+            )
+        self.assertEqual(
+            str(caught.exception), "signing key must be outside the bundle"
+        )
+        self.assertEqual(
+            sorted(p.name for p in out_existing.iterdir()), ["signing.seed"]
+        )
+        for index, (name, data) in enumerate(
+            (("keep.txt", b"keep"), (".hidden", b"hidden"))
+        ):
+            out = self.home / "nonempty_{}".format(index)
+            out.mkdir()
+            (out / name).write_bytes(data)
+            with self.assertRaises(ValidationError) as caught:
+                compliance.build_bundle(self.conn, self.home, out, self.seed_path)
+            self.assertEqual(
+                str(caught.exception),
+                "bundle directory must not already exist or must be empty: {}".format(
+                    out
+                ),
+            )
+            self.assertEqual((out / name).read_bytes(), data)
+            self.assertEqual(sorted(p.name for p in out.iterdir()), [name])
+        out_file = self.home / "regular-out"
+        out_file.write_bytes(b"keep-me")
+        with self.assertRaises(ValidationError) as caught:
+            compliance.build_bundle(
+                self.conn, self.home, out_file, self.seed_path
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "bundle directory must not already exist or must be empty: {}".format(
+                out_file
+            ),
+        )
+        self.assertEqual(out_file.read_bytes(), b"keep-me")
+        out_empty = self.home / "empty-out"
+        out_empty.mkdir()
+        result = compliance.build_bundle(
+            self.conn, self.home, out_empty, self.seed_path
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            sorted(p.name for p in out_empty.iterdir()),
+            ["evidence.json", "manifest.json", "manifest.sig"],
+        )
+        wide = self.home / "wide.seed"
+        wide.write_text(self.seed_hex, encoding="utf-8")
+        os.chmod(wide, 0o644)
+        out_wide = self.home / "bundle_wide"
+        with self.assertRaises(PolicyDeniedError) as caught:
+            compliance.build_bundle(self.conn, self.home, out_wide, wide)
+        self.assertIn("0600", str(caught.exception))
+        self.assertFalse(out_wide.exists())
+        link = self.home / "link.seed"
+        os.symlink(str(self.seed_path), str(link))
+        out_link = self.home / "bundle_link"
+        with self.assertRaises(ValidationError) as caught:
+            compliance.build_bundle(self.conn, self.home, out_link, link)
+        self.assertIn("symlink", str(caught.exception).lower())
+        self.assertFalse(out_link.exists())
+        out_missing = self.home / "bundle_missing_seed"
+        with self.assertRaises(NotFoundError):
+            compliance.build_bundle(
+                self.conn, self.home, out_missing, self.home / "absent.seed"
+            )
+        self.assertFalse(out_missing.exists())
+
+    def test_crypto_unavailable_refuses_build_and_verify(self):
+        out, _ = self._build("bundle_crypto")
+        with mock.patch.object(crypto, "HAVE_CRYPTO", False):
+            unbuilt = self.home / "bundle_crypto_unbuilt"
+            with self.assertRaises(crypto.CryptoUnavailable) as caught:
+                compliance.build_bundle(
+                    self.conn, self.home, unbuilt, self.seed_path
+                )
+            self.assertEqual(caught.exception.code, "crypto_unavailable")
+            self.assertFalse(unbuilt.exists())
+            with self.assertRaises(crypto.CryptoUnavailable) as caught:
+                compliance.verify_bundle(out, self.public_hex)
+            self.assertEqual(caught.exception.code, "crypto_unavailable")
+        rebuilt = self.home / "bundle_crypto_rebuilt"
+        self.assertTrue(
+            compliance.build_bundle(
+                self.conn, self.home, rebuilt, self.seed_path
+            )["ok"]
+        )
+        self.assertTrue(compliance.verify_bundle(out, self.public_hex)["ok"])
+
+    def test_cli_bundle_and_verify_contract(self):
+        out = self.home / "cli-bundle"
+        code, stdout, stderr = run_cli(
+            [
+                "--home",
+                str(self.home),
+                "compliance",
+                "bundle",
+                "--out",
+                str(out),
+                "--key",
+                str(self.seed_path),
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            stdout.strip(), "compliance bundle written to {}".format(out)
+        )
+        for name in ("evidence.json", "manifest.json", "manifest.sig"):
+            self.assertTrue((out / name).is_file())
+        evidence_sha = hashlib.sha256(
+            (out / "evidence.json").read_bytes()
+        ).hexdigest()
+        fresh = self.home / "fresh-nonexistent-home"
+        code, stdout, stderr = run_cli(
+            [
+                "--home",
+                str(fresh),
+                "compliance",
+                "verify",
+                str(out),
+                "--public-key",
+                self.public_hex,
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            stdout.strip(),
+            "bundle verified: {} (evidence.json sha256 {})".format(
+                out, evidence_sha
+            ),
+        )
+        self.assertFalse(fresh.exists())
+        code, stdout, stderr = run_cli(
+            [
+                "--home",
+                str(self.home),
+                "--json",
+                "compliance",
+                "verify",
+                str(out),
+                "--public-key",
+                self.public_hex,
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            payload["manifest_sha256"],
+            hashlib.sha256((out / "manifest.json").read_bytes()).hexdigest(),
+        )
+        self.assertEqual(payload["files"][0]["sha256"], evidence_sha)
+        with mock.patch.object(
+            socket, "socket", side_effect=AssertionError("socket opened")
+        ):
+            code, stdout, stderr = run_cli(
+                [
+                    "--home",
+                    str(fresh),
+                    "compliance",
+                    "verify",
+                    str(out),
+                    "--public-key",
+                    self.public_hex,
+                ]
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("bundle verified:", stdout)
+        _, other_public = crypto.generate_ed25519_keypair()
+        code, _, stderr = run_cli(
+            [
+                "--home",
+                str(fresh),
+                "compliance",
+                "verify",
+                str(out),
+                "--public-key",
+                other_public.hex(),
+            ]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("error: bundle signature mismatch", stderr)
+        (out / "evidence.json").write_bytes(
+            (out / "evidence.json").read_bytes() + b"x"
+        )
+        code, _, stderr = run_cli(
+            [
+                "--home",
+                str(fresh),
+                "compliance",
+                "verify",
+                str(out),
+                "--public-key",
+                self.public_hex,
+            ]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("error: bundle file digest mismatch: evidence.json", stderr)
+        self.assertFalse(fresh.exists())
+        docs = Path(__file__).resolve().parents[1] / "docs" / "COMPLIANCE.md"
+        self.assertIn(
+            "### Signed evidence bundle", docs.read_text(encoding="utf-8")
+        )
 
 
 if __name__ == "__main__":
