@@ -284,6 +284,20 @@ def list_quiet_windows(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     return [row_to_dict(row) for row in rows]
 
 
+def remove_quiet_window(conn: sqlite3.Connection, window_id: Any) -> Dict[str, Any]:
+    if not isinstance(window_id, str) or not window_id:
+        raise ValidationError("no quiet window with id {!r}".format(window_id))
+    row = conn.execute(
+        "SELECT * FROM quiet_windows WHERE id = ?", (window_id,)
+    ).fetchone()
+    if row is None:
+        raise ValidationError("no quiet window with id {!r}".format(window_id))
+    item = row_to_dict(row)
+    conn.execute("DELETE FROM quiet_windows WHERE id = ?", (window_id,))
+    conn.commit()
+    return item
+
+
 def add_travel_period(
     conn: sqlite3.Connection,
     start_date: str,
@@ -318,6 +332,20 @@ def list_travel_periods(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
         "SELECT * FROM travel_periods ORDER BY start_date, id"
     ).fetchall()
     return [row_to_dict(row) for row in rows]
+
+
+def remove_travel_period(conn: sqlite3.Connection, period_id: Any) -> Dict[str, Any]:
+    if not isinstance(period_id, str) or not period_id:
+        raise ValidationError("no travel period with id {!r}".format(period_id))
+    row = conn.execute(
+        "SELECT * FROM travel_periods WHERE id = ?", (period_id,)
+    ).fetchone()
+    if row is None:
+        raise ValidationError("no travel period with id {!r}".format(period_id))
+    item = row_to_dict(row)
+    conn.execute("DELETE FROM travel_periods WHERE id = ?", (period_id,))
+    conn.commit()
+    return item
 
 
 def _is_quiet(conn: sqlite3.Connection, moment: datetime) -> bool:

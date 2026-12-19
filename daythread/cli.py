@@ -1095,16 +1095,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="urgency lane: normal, high, or emergency (default normal)",
     )
     proactive.add_argument(
-        "action", nargs="?", choices=("report", "weights", "explain"), default=None,
-        help="report: weekly digest; weights: show/rollback weights; explain: candidate scoring",
+        "action", nargs="?", choices=("report", "weights", "explain", "quiet", "travel"),
+        default=None,
+        help=(
+            "report: weekly digest; weights: show/rollback weights; explain: candidate "
+            "scoring; quiet/travel: manage quiet windows or travel periods"
+        ),
     )
     proactive.add_argument(
         "target", nargs="?", default=None,
-        help="candidate id for `explain`",
+        help="candidate id for `explain`, or list|add|remove for `quiet`/`travel`",
     )
     proactive.add_argument(
         "--rollback", type=int, default=None, metavar="VERSION",
         help="with `weights`: make VERSION the active weights version",
+    )
+    proactive.add_argument("--local-start", default=None, help="`quiet add` local ISO start")
+    proactive.add_argument("--local-end", default=None, help="`quiet add` local ISO end")
+    proactive.add_argument("--start-date", default=None, help="`travel add` start YYYY-MM-DD")
+    proactive.add_argument("--end-date", default=None, help="`travel add` end YYYY-MM-DD")
+    proactive.add_argument("--reason", default=None, help="`quiet add` non-empty reason")
+    proactive.add_argument(
+        "--id", dest="item_id", default=None, help="`quiet`/`travel remove` entry id"
     )
     proactive.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
@@ -4348,7 +4360,95 @@ def _signal(args: argparse.Namespace, conn) -> None:
             )
 
 
+def _print_quiet_window(item: Dict[str, Any]) -> None:
+    print(
+        "{}  start={}  end={}  timezone={}  reason={}".format(
+            item["id"], item["start_utc"], item["end_utc"],
+            item["timezone"], item["reason"],
+        )
+    )
+
+
+def _print_travel_period(item: Dict[str, Any]) -> None:
+    print(
+        "{}  start_date={}  end_date={}  timezone={}".format(
+            item["id"], item["start_date"], item["end_date"], item["timezone"]
+        )
+    )
+
+
+def _proactive_quiet_travel(args: argparse.Namespace, conn) -> None:
+    command = args.target
+    if command not in ("list", "add", "remove"):
+        if command is None:
+            raise ValidationError(
+                "`proactive {}` requires a subcommand: list, add, or remove".format(
+                    args.action
+                )
+            )
+        raise ValidationError(
+            "unknown subcommand for `proactive {}`: {!r} "
+            "(expected list, add, or remove)".format(args.action, command)
+        )
+    if args.action == "quiet":
+        if command == "list":
+            items = proactivity.list_quiet_windows(conn)
+        elif command == "add":
+            for flag in ("local_start", "local_end", "reason"):
+                if getattr(args, flag) is None:
+                    raise ValidationError(
+                        "`proactive quiet add` requires --{}".format(
+                            flag.replace("_", "-")
+                        )
+                    )
+            if not args.reason.strip():
+                raise ValidationError("--reason must be non-empty")
+            items = proactivity.add_quiet_window(
+                conn, args.local_start, args.local_end, args.timezone_name,
+                args.reason,
+            )
+        else:
+            if args.item_id is None:
+                raise ValidationError("`proactive quiet remove` requires --id")
+            items = proactivity.remove_quiet_window(conn, args.item_id)
+        if args.as_json:
+            _print_json(items)
+        elif command == "list":
+            for item in items:
+                _print_quiet_window(item)
+        else:
+            _print_quiet_window(items)
+        return
+    if command == "list":
+        items = proactivity.list_travel_periods(conn)
+        if args.as_json:
+            _print_json(items)
+        else:
+            for item in items:
+                _print_travel_period(item)
+        return
+    if command == "add":
+        if args.start_date is None:
+            raise ValidationError("`proactive travel add` requires --start-date")
+        if args.end_date is None:
+            raise ValidationError("`proactive travel add` requires --end-date")
+        item = proactivity.add_travel_period(
+            conn, args.start_date, args.end_date, args.timezone_name
+        )
+    else:
+        if args.item_id is None:
+            raise ValidationError("`proactive travel remove` requires --id")
+        item = proactivity.remove_travel_period(conn, args.item_id)
+    if args.as_json:
+        _print_json(item)
+    else:
+        _print_travel_period(item)
+
+
 def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.action in ("quiet", "travel"):
+        _proactive_quiet_travel(args, conn)
+        return
     if args.action == "weights":
         if args.rollback is not None:
             result = proactivity.rollback_weights(conn, args.rollback)

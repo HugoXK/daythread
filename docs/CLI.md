@@ -2597,6 +2597,8 @@ dt signal add <--source S --kind K> [--payload JSON] [--dedupe-key KEY] | list [
 dt proactive [--channel desktop|email|im] [--lane normal|high|emergency] [--deliver] [--json]
 dt proactive weights [--rollback VERSION] [--json] | explain <candidate-id> [--json]
 dt proactive report [--week current|last|YYYY-Www] [--timezone IANA] [--format text|json|markdown] [--no-deliver]
+dt proactive quiet list [--json] | add --local-start ISO --local-end ISO [--timezone IANA] --reason TEXT [--json] | remove --id ID [--json]
+dt proactive travel list [--json] | add --start-date YYYY-MM-DD --end-date YYYY-MM-DD [--timezone IANA] [--json] | remove --id ID [--json]
 dt candidate list [--status S] [--limit N] | feedback <id> accept|ignore|mute
 dt commitment create|add <description> [--counterparty C] [--due ISO]
                  [--direction outbound|inbound] [--sensitivity normal|sensitive|secret|health]
@@ -2700,6 +2702,22 @@ lists feature contributions summing to the stored score within 1e-3, the
 active weights version, the formula used (`cold-start` or `bandit`), the arm,
 sampled value and any `reset_reason`; an id that is not 32 hex characters is
 `NotFoundError` before SQLite is touched, and an unknown id exits non-zero.
+
+`dt proactive quiet ...` and `dt proactive travel ...` manage the local
+`quiet_windows` and `travel_periods` rows used by quiet-hours evaluation; the
+`list|add|remove` subcommand is the second positional after `quiet`/`travel`.
+`quiet add` validates the IANA timezone (`--timezone`, default `UTC`),
+non-empty `--reason` (at most 500 chars), local ISO-8601 `--local-start`/
+`--local-end`, and `end` after `start`; `travel add` validates the timezone and
+`YYYY-MM-DD` dates with `end_date >= start_date`. Bad flags, a blank reason, an
+unknown subcommand, bad timezone/date or reversed bounds raise
+`ValidationError` (non-zero exit, `validation_error`) naming the flag or value
+and write no row. `remove` hard-deletes exactly the `--id` row and returns it;
+an empty, `None` or unknown id raises `ValidationError`. `--json` prints a
+list for `list` or the created/removed dict (`quiet`: `id`, `start_utc`,
+`end_utc`, `timezone`, `reason`; `travel`: `id`, `start_date`, `end_date`,
+`timezone`); human output prints the same fields per line. No schema,
+migration, network, soft-delete or audit record is added.
 
 `dt proactive` enforces one interrupt budget per UTC date and channel
 (`desktop`, `email`, `im`; `--channel` defaults to `desktop`). The limit is
