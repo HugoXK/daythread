@@ -67,6 +67,7 @@ DOCUMENTED_JSON_ARGV = [
     ["breaker", "list"],
     ["budget", "set", "--run", "max_tokens=1000"],
     ["connector", "token", "status"],
+    ["connector", "secret", "status", "google"],
     ["connector", "validate", "connector.json"],
     ["connector", "test", "github.notifications"],
     ["connector", "verify", "bundle.json"],

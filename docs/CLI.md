@@ -1992,7 +1992,9 @@ version re-activate that version instead of duplicating it.
 dt connector list [--json] | auth <id> | revoke <id> | connect <id> | disconnect <id>
 dt connector sync <id> [--reset] | state <id> | reset <id>
 dt connector token status [<id>] [--json]
-dt connector secret set <provider> | status <provider> [--json] | clear <provider>
+dt connector secret set <provider>
+dt connector secret status <provider> [--json]
+dt connector secret clear <provider>
 dt connector call <id> <action> --arg k=v
 dt connector items <id>
 dt connector validate <path> [--json]
