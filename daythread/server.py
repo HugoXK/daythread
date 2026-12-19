@@ -1489,6 +1489,31 @@ def _make_handler(
                     deliver=str(source.get("deliver", "0")).lower()
                     in ("1", "true", "yes"),
                 )
+            if method == "GET" and path == "/v1/proactivity/quiet_windows":
+                return 200, proactivity.list_quiet_windows(conn)
+            if method == "POST" and path == "/v1/proactivity/quiet_windows":
+                quiet_start = _required_body_field(body, "start")
+                quiet_end = _required_body_field(body, "end")
+                quiet_timezone = _required_body_field(body, "timezone")
+                quiet_reason = _required_body_field(body, "reason")
+                try:
+                    quiet_item = proactivity.add_quiet_window(
+                        conn, quiet_start, quiet_end, quiet_timezone, quiet_reason
+                    )
+                except ValidationError as exc:
+                    raise _renamed_validation_error(
+                        exc, {"local_start": "start", "local_end": "end"}
+                    ) from exc
+                return 201, quiet_item
+            if method == "GET" and path == "/v1/proactivity/travel_periods":
+                return 200, proactivity.list_travel_periods(conn)
+            if method == "POST" and path == "/v1/proactivity/travel_periods":
+                travel_start = _required_body_field(body, "start_date")
+                travel_end = _required_body_field(body, "end_date")
+                travel_timezone = _required_body_field(body, "timezone")
+                return 201, proactivity.add_travel_period(
+                    conn, travel_start, travel_end, travel_timezone
+                )
             if method == "GET" and path == "/v1/commitments":
                 return 200, commitments.list_commitments(
                     conn, status=query.get("status", [None])[0]
@@ -3011,6 +3036,24 @@ def _paged_result(
     return _Tagged(200, page, headers)
 
 
+def _required_body_field(body: Dict[str, Any], field: str) -> str:
+    """Return a required non-empty string API field, naming it on failure."""
+    value = body.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError("{} must be a non-empty string".format(field))
+    return value
+
+
+def _renamed_validation_error(
+    exc: ValidationError, names: Dict[str, str]
+) -> ValidationError:
+    """Re-raise a helper ValidationError with API field names in its detail."""
+    message = exc.message
+    for internal, api_name in names.items():
+        message = message.replace(internal, api_name)
+    return ValidationError(message)
+
+
 def _dlp_scan(body: Dict[str, Any]) -> Dict[str, Any]:
     """Scan request text and answer findings only: kinds, spans and digests.
 
@@ -3398,6 +3441,14 @@ def _openapi() -> Dict[str, Any]:
             "/v1/proactivity/report": {
                 "get": {"summary": "Weekly proactivity transparency report"},
                 "post": {"summary": "Build and optionally deliver the weekly report"},
+            },
+            "/v1/proactivity/quiet_windows": {
+                "get": {"summary": "List quiet windows"},
+                "post": {"summary": "Add a quiet window"},
+            },
+            "/v1/proactivity/travel_periods": {
+                "get": {"summary": "List travel periods"},
+                "post": {"summary": "Add a travel period"},
             },
             "/v1/commitments": {
                 "get": {"summary": "List commitments"},
