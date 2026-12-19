@@ -1474,6 +1474,18 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="validate the reply against a strict JSON Schema file",
     )
+    ask.add_argument(
+        "--tools",
+        default=None,
+        metavar="NAMES",
+        help="comma-separated registered tools for a bounded tool loop",
+    )
+    ask.add_argument(
+        "--max-turns",
+        default=None,
+        metavar="N",
+        help="maximum model turns for --tools (default: 4, max: 8)",
+    )
 
     model = sub.add_parser("model", help="model gateway configuration and usage")
     model_sub = model.add_subparsers(dest="model_cmd", required=True)
@@ -2225,6 +2237,19 @@ def _fail(exc: DaythreadError, args: argparse.Namespace) -> int:
 
 
 def _ask(args: argparse.Namespace, conn, home: Path) -> None:
+    tools_requested = getattr(args, "tools", None) is not None
+    max_turns_raw = getattr(args, "max_turns", None)
+    if max_turns_raw is not None and not tools_requested:
+        raise ValidationError("--max-turns requires --tools")
+    if tools_requested:
+        if args.stream:
+            raise ValidationError("--tools and --stream cannot be combined")
+        if args.context:
+            raise ValidationError("--tools and --context cannot be combined")
+        if args.explain_context:
+            raise ValidationError("--tools and --explain-context cannot be combined")
+        if getattr(args, "schema", None) is not None:
+            raise ValidationError("--tools and --schema cannot be combined")
     if getattr(args, "schema", None) is not None:
         if args.stream:
             raise ValidationError("--schema and --stream cannot be combined")
@@ -2240,6 +2265,46 @@ def _ask(args: argparse.Namespace, conn, home: Path) -> None:
         raise ValidationError("--explain-context and --stream cannot be combined")
     if args.context and getattr(args, "schema", None):
         raise ValidationError("--context and --schema cannot be combined")
+    if tools_requested:
+        tool_names = [part.strip() for part in args.tools.split(",")]
+        if max_turns_raw is None:
+            max_turns = models.TOOL_LOOP_DEFAULT_MAX_TURNS
+        else:
+            try:
+                max_turns = int(max_turns_raw)
+            except (TypeError, ValueError):
+                raise ValidationError(
+                    "--max-turns must be an integer between 1 and {} (got {!r})".format(
+                        models.TOOL_LOOP_MAX_TURNS, max_turns_raw
+                    )
+                )
+        result = models.ask_tool_loop(
+            conn,
+            home,
+            args.text,
+            tool_names=tool_names,
+            max_turns=max_turns,
+            task=args.task,
+            sensitivity=args.sensitivity,
+        )
+        state = result["state"]
+        if state in ("completed", "pending_approval"):
+            if args.as_json:
+                _print_json(result)
+            elif state == "completed":
+                print(result["text"])
+            else:
+                print("pending approval: run {}".format(result["run_id"]))
+            return
+        if args.as_json:
+            _print_json(result)
+        else:
+            detail = "tool loop ended with state {}".format(state)
+            if result.get("run_id"):
+                detail += " (run {})".format(result["run_id"])
+            print("error: {}".format(detail), file=sys.stderr)
+        args.exit_code = 1
+        return
     if args.explain_context:
         result = context.compile_context(conn, args.text, task=args.task)
         if args.as_json:
