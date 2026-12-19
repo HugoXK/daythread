@@ -338,7 +338,3 @@ class ContextCliTest(unittest.TestCase):
                     self.assertNotEqual(code, 0)
                     self.assertIn("cannot be combined", err)
         self.assertEqual(FakeGateway.calls, [])
-
-
-if __name__ == "__main__":
-    unittest.main()

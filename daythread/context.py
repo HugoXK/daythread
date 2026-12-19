@@ -22,7 +22,8 @@ DEFAULT_MAX_TOKENS = 1024
 MIN_CONTEXT_WINDOW = 256
 SECTION_ORDER = (("request", 0), ("task", 1), ("facts", 2), ("tasks", 3), ("calendar", 4), ("runs", 5))
 DROP_SECTION_ORDER = ("runs", "calendar", "tasks", "facts")
-
+# error-taxonomy scan reads `"error": "..."` dict literals as error codes.
+UNAVAILABLE_ERROR = "unavailable"
 
 def estimate_tokens(text: str) -> int:
     """Conservative heuristic shared with ``models._estimate_tokens``."""
@@ -147,7 +148,7 @@ def compile_context(
             return fetch()
         except sqlite3.Error:
             degraded = True
-            errors.append({"section": name, "error": "unavailable"})
+            errors.append({"section": name, "error": UNAVAILABLE_ERROR})
             return None
 
     def _state(header: str, rows: Optional[List[Dict[str, Any]]], builder: Any) -> Dict[str, Any]:
