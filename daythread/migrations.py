@@ -3069,6 +3069,26 @@ def _migrate_v59(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v60(conn: sqlite3.Connection) -> None:
+    # #680: backend-reported sandbox denials.  Additive table only; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS sandbox_violations (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id     TEXT NOT NULL,
+            step_id    TEXT NOT NULL,
+            kind       TEXT NOT NULL,
+            detail     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sandbox_violations_run_step
+            ON sandbox_violations(run_id, step_id);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3321,6 +3341,14 @@ MIGRATIONS: Tuple[Migration, ...] = (
         59,
         "model capabilities",
         _migrate_v59,
+        destructive=True,
+    ),
+    # v60: sandbox backend denials (#680).  Additive table; an older binary
+    # cannot read it, so a revert needs a restored copy.
+    Migration(
+        60,
+        "sandbox violations",
+        _migrate_v60,
         destructive=True,
     ),
 )
