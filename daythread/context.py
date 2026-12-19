@@ -13,8 +13,9 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from . import evidence, ledger, memory, models, obs, taint, tasks
@@ -39,6 +40,8 @@ EVIDENCE_PER_FACT = 3
 DEFAULT_CONTEXT_WINDOW = 8192
 DEFAULT_MAX_TOKENS = 1024
 MIN_CONTEXT_WINDOW = 256
+ESTIMATOR_SETTING = "model.context.estimator"
+ESTIMATOR_MODES = ("conservative", "provider")
 SECTION_ORDER = (("request", 0), ("task", 1), ("facts", 2), ("tasks", 3), ("calendar", 4), ("runs", 5))
 DROP_SECTION_ORDER = ("runs", "calendar", "tasks", "facts")
 # error-taxonomy scan reads `"error": "..."` dict literals as error codes.
@@ -48,6 +51,133 @@ UNAVAILABLE_ERROR = "unavailable"
 def estimate_tokens(text: str) -> int:
     """Conservative heuristic shared with ``models._estimate_tokens``."""
     return max(1, len(text) // 4) if text else 0
+
+
+def _custom_estimator(estimator: Callable[[str], int]) -> Callable[[str], int]:
+    def estimate(text: str) -> int:
+        try:
+            value = estimator(text)
+        except Exception as exc:
+            raise ValidationError("estimator must return a non-negative integer") from exc
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValidationError("estimator must return a non-negative integer")
+        return value
+
+    return estimate
+
+
+def _provider_hook_estimator(
+    provider_name: str, hook: Callable[[str], Any]
+) -> Callable[[str], int]:
+    def estimate(text: str) -> int:
+        try:
+            value = hook(text)
+        except Exception as exc:
+            raise ValidationError(
+                "provider {} estimate_tokens raised {!r}".format(provider_name, exc)
+            ) from exc
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValidationError(
+                "provider {} estimate_tokens returned {!r}; expected a non-negative integer".format(
+                    provider_name, value
+                )
+            )
+        if text:
+            if value < 1:
+                raise ValidationError(
+                    "provider {} estimate_tokens returned {!r} for non-empty text; "
+                    "expected an integer >= 1".format(provider_name, value)
+                )
+        elif value != 0:
+            raise ValidationError(
+                "provider {} estimate_tokens returned {!r} for empty text; expected 0".format(
+                    provider_name, value
+                )
+            )
+        return value
+
+    return estimate
+
+
+def _estimator_fallback(
+    conn: sqlite3.Connection, provider_name: str, reason: str
+) -> Tuple[Callable[[str], int], str, bool]:
+    obs.incr(conn, "context.estimator_fallback")
+    obs.audit(
+        conn,
+        "context.estimator_fallback",
+        actor="agent",
+        target=provider_name,
+        detail={
+            "provider": provider_name,
+            "configured": "provider",
+            "used": "conservative",
+            "reason": reason,
+        },
+    )
+    print(
+        "warning: provider {} has no estimate_tokens; using conservative estimator".format(
+            provider_name
+        ),
+        file=sys.stderr,
+    )
+    return estimate_tokens, "conservative_fallback", True
+
+
+def _resolve_estimator(
+    conn: sqlite3.Connection,
+    home: Optional[Any],
+    estimator: Optional[Callable[[str], int]],
+) -> Tuple[Callable[[str], int], str, bool]:
+    if estimator is not None:
+        if not callable(estimator):
+            raise ValidationError("estimator must be callable")
+        wrapped = _custom_estimator(estimator)
+        # Reject an invalid callable before any content table is read.
+        wrapped("")
+        wrapped("probe")
+        return wrapped, "custom", False
+    raw = get_setting(conn, ESTIMATOR_SETTING, "conservative")
+    mode = "conservative" if raw is None else str(raw).strip()
+    if mode not in ESTIMATOR_MODES:
+        raise ValidationError(
+            "{} must be one of {} (got {!r})".format(
+                ESTIMATOR_SETTING, ", ".join(ESTIMATOR_MODES), raw
+            )
+        )
+    if mode == "conservative":
+        return estimate_tokens, "conservative", False
+    provider_name = str(get_setting(conn, "model.provider", models.DEFAULTS["model.provider"]))
+    try:
+        gateway = models.ModelGateway(conn, home=home)
+        raw_config = getattr(gateway, "config", None)
+        config = raw_config() if callable(raw_config) else raw_config
+        if not isinstance(config, dict):
+            config = {"provider": provider_name}
+        provider_name = str(config.get("provider") or provider_name)
+        try:
+            provider = gateway._provider(provider_name, config)
+        except TypeError as exc:
+            if not hasattr(gateway, "_provider"):
+                raise
+            try:
+                provider = gateway._provider(provider_name)
+            except Exception:
+                raise exc
+    except Exception:
+        return _estimator_fallback(conn, provider_name, "provider-unavailable")
+    hook = getattr(provider, "estimate_tokens", None)
+    if hook is None:
+        return _estimator_fallback(conn, provider_name, "missing-hook")
+    if not callable(hook):
+        raise ValidationError(
+            "provider {} estimate_tokens is not callable: {!r}".format(provider_name, hook)
+        )
+    wrapped = _provider_hook_estimator(provider_name, hook)
+    # Validate both ends of the hook contract before any content table is read.
+    wrapped("")
+    wrapped("probe")
+    return wrapped, "provider", False
 
 
 def apply_citations(
@@ -229,14 +359,17 @@ def _compile_context(
     now: Optional[Any] = None,
     budget_tokens: Optional[int] = None,
     include_sensitive: bool = False,
+    home: Optional[Any] = None,
+    estimator: Optional[Callable[[str], int]] = None,
 ) -> Dict[str, Any]:
+    estimate, estimator_name, estimator_degraded = _resolve_estimator(conn, home, estimator)
     budget = _resolve_budget(conn, budget_tokens)
     if not isinstance(task, str) or not task.strip():
         raise ValidationError("task must be a non-empty string")
     if not isinstance(text, str):
         text = "" if text is None else str(text)
     current = _utc(now)
-    request_tokens = estimate_tokens(_system_prefix()) + estimate_tokens(text)
+    request_tokens = estimate(_system_prefix()) + estimate(text)
     if request_tokens > budget:
         raise ValidationError("request exceeds context budget ({} > {})".format(request_tokens, budget))
 
@@ -328,7 +461,7 @@ def _compile_context(
         return prefix if not parts else prefix + "\n\n" + "\n".join(parts)
 
     def _total_tokens() -> int:
-        return estimate_tokens(_system_content()) + estimate_tokens(text)
+        return estimate(_system_content()) + estimate(text)
 
     dropped: List[Dict[str, Optional[str]]] = []
     for name in DROP_SECTION_ORDER:
@@ -357,7 +490,7 @@ def _compile_context(
     nonce = _compile_nonce(text, task, block_list)
     block_map = {block["name"]: block["lines"] for block in block_list}
     system_content = _system_content(nonce, block_list)
-    tokens = estimate_tokens(system_content) + estimate_tokens(text)
+    tokens = estimate(system_content) + estimate(text)
     allowed_ids = sorted(
         identifier
         for item in state["facts"]["items"]
@@ -375,7 +508,7 @@ def _compile_context(
         {
             "name": "task",
             "priority": 1,
-            "tokens": estimate_tokens(task_text) if task_included else 0,
+            "tokens": estimate(task_text) if task_included else 0,
             "included": task_included,
             "items": 1 if task_included else 0,
             "dropped_ids": list(task_dropped_ids),
@@ -388,7 +521,7 @@ def _compile_context(
             {
                 "name": name,
                 "priority": priority,
-                "tokens": estimate_tokens(rendered),
+                "tokens": estimate(rendered),
                 "included": bool(rendered),
                 "items": len(data["items"]),
                 "dropped_ids": list(data["dropped_ids"]),
@@ -412,6 +545,8 @@ def _compile_context(
         "nonce": nonce,
         "untrusted_sections": untrusted_sections,
         "taint": context_taint,
+        "estimator": estimator_name,
+        "estimator_degraded": estimator_degraded,
     }
 
 
@@ -454,6 +589,8 @@ def compile_context(
     now: Optional[Any] = None,
     budget_tokens: Optional[int] = None,
     include_sensitive: bool = False,
+    home: Optional[Any] = None,
+    estimator: Optional[Callable[[str], int]] = None,
 ) -> Dict[str, Any]:
     """Compile a deterministic, budgeted context for one request.
 
@@ -467,6 +604,8 @@ def compile_context(
         now=now,
         budget_tokens=budget_tokens,
         include_sensitive=include_sensitive,
+        home=home,
+        estimator=estimator,
     )
     _record_observability(
         conn, result, task, citations=None, invalid_citations=0, manifest_id=None
@@ -484,6 +623,7 @@ def answer_with_context(
     now: Optional[Any] = None,
     budget_tokens: Optional[int] = None,
     run_id: Optional[str] = None,
+    estimator: Optional[Callable[[str], int]] = None,
 ) -> Dict[str, Any]:
     """Compile context and answer through the gateway without response cache.
 
@@ -493,7 +633,8 @@ def answer_with_context(
     ``invalid_citations`` and ``manifest_id``.
     """
     compiled = _compile_context(
-        conn, text, task=task, now=now, budget_tokens=budget_tokens
+        conn, text, task=task, now=now, budget_tokens=budget_tokens,
+        home=home, estimator=estimator,
     )
     try:
         response = models.ModelGateway(conn, home=home).chat(
@@ -557,7 +698,7 @@ def answer_with_context(
     }
     for key in (
         "sections", "dropped", "tokens", "budget", "context_hash", "degraded", "errors",
-        "nonce", "untrusted_sections", "taint",
+        "nonce", "untrusted_sections", "taint", "estimator", "estimator_degraded",
     ):
         result[key] = compiled[key]
     return result

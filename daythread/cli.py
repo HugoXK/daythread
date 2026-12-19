@@ -2309,6 +2309,11 @@ def _print_context_explain(result: Dict[str, Any]) -> None:
             result["taint"], len(result["untrusted_sections"]), result["nonce"]
         )
     )
+    print(
+        "estimator={} estimator_degraded={}".format(
+            result["estimator"], str(bool(result["estimator_degraded"])).lower()
+        )
+    )
 
 
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:
