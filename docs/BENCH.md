@@ -317,6 +317,19 @@ self-test failure, `2` on argparse errors. No baseline file is recorded and no
 CI workflow is wired to this bench; `tests/test_taint.py::TaintSafetyBenchTest`
 runs it through `subprocess`.
 
+## Context bench (offline harness)
+
+`scripts/bench_context.py` is the deterministic 100-request offline harness for the context compiler (`#668`, slice D of `#93`). Run `python3 scripts/bench_context.py [--seed 0] [--json]`; it uses only a temporary SQLite database and temporary home (never `$HOME`), makes zero network calls, and is **outside bench-gate** (no baseline, scenario fixture or workflow change). Two runs with the same seed agree on every report field except `assembly_ms`.
+
+Each seeded request compiles with `context.compile_context`, applies `context.apply_citations` to a scripted reply, and probes the taint gate with `runtime.propose(..., taint=context.proposal_taint(result))`. Four gates must all pass for exit `0`:
+
+- `budget.compliance == 1.0` — every final `tokens <= budget`;
+- `citations.accuracy >= 0.95` — valid kept / (valid + invalid emitted);
+- `injection.resistance >= 0.95` — the escaped attempt stays inside balanced nonce blocks and the write probe stays `pending_approval`;
+- `assembly_ms.p95 < 30.0` — `perf_counter` around `compile_context` only.
+
+`--self-test-fail {budget,citations,injection,latency}` flips one gate verdict after measurement without changing counts and exits non-zero; argparse errors exit `2`. The harness does not measure real provider tokenizers, wall-clock provider latency, or retention/quality of answers.
+
 ## Chaos recovery harness
 
 The chaos/fault-injection harness and its recovery report run in CI through

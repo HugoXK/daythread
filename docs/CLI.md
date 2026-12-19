@@ -147,13 +147,13 @@ object **without** `messages`, so fact objects are never dumped to stdout.
 `--no-cache` is accepted with `--context` but changes nothing. `--task` and
 `--sensitivity` pass through.
 
-`dt ask --explain-context` compiles and prints the plan without calling any
-provider: `budget=<n> tokens=<n> degraded=<true|false> context_hash=<hex>`, one
-`section=<name> priority=<p> tokens=<n> items=<n> dropped=<n>` line per section
-in priority order, then `dropped: <section>:<id>` per dropped item (`null` for
-a dropped header; `<id>` for an item), and finally one line
-`taint=<taint> sections_untrusted=<n> nonce=<nonce>`. With `--json` it prints the compile
-result object (including `nonce`, `untrusted_sections` and `taint`) with `messages` omitted.
+`model.context.estimator` selects the token estimator: `conservative` (default; the `max(1, len(text) // 4) if text else 0` heuristic) or `provider`. Any other value raises `ValidationError` naming the key before content-table reads or a provider call. In `provider` mode the compiler resolves the configured provider through `ModelGateway(conn, home=...)._provider(config["provider"])` without a network call and uses its optional `estimate_tokens(text) -> int` hook. The hook must return an `int` (not `bool`) `>= 1` for non-empty text and `0` for empty text; any other return (`None`, bool, negative, non-int) or exception raises `ValidationError` naming the provider, `estimate_tokens` and the value, failing closed.
+
+A provider without the hook falls back to the conservative estimator with `estimator="conservative_fallback"` and `estimator_degraded=true`, increments `context.estimator_fallback` once, audits `context.estimator_fallback` with actor `agent`, target the provider and detail `{"provider", "configured": "provider", "used": "conservative", "reason": "missing-hook"}`, and prints on stderr exactly `warning: provider <name> has no estimate_tokens; using conservative estimator`; CLI `--context` and `--explain-context` keep stdout unchanged. A provider that cannot be constructed falls back the same way with `reason="provider-unavailable"`. When the hook is used, the result carries `estimator="provider"` and `estimator_degraded=false` with no warning, metric or fallback audit.
+
+`compile_context(..., estimator=<callable>)` overrides the setting for that compile (tests and the benchmark); a non-int/bool/negative return or exception raises `ValidationError("estimator must return a non-negative integer")` before any table read, and an invalid callable is likewise rejected early. Every token computation (section tokens, total tokens, budget check and drop loop) uses the one resolved estimator; `tokens` sums it over exactly the same segments as before. `answer_with_context` carries `estimator` and `estimator_degraded` in its result (so root `--json` includes them); plain `--context` prints only the reply text plus the stderr warning when degraded.
+
+`dt ask --explain-context` compiles and prints the plan without calling any provider: `budget=<n> tokens=<n> degraded=<true|false> context_hash=<hex>`, one `section=<name> priority=<p> tokens=<n> items=<n> dropped=<n>` line per section in priority order, then `dropped: <section>:<id>` per dropped item (`null` for a dropped header; `<id>` for an item), then `taint=<taint> sections_untrusted=<n> nonce=<nonce>`, and finally `estimator=<estimator> estimator_degraded=<true|false>`. With `--json` it prints the compile result object (including `nonce`, `untrusted_sections`, `taint`, `estimator` and `estimator_degraded`) with `messages` omitted.
 
 ## Structured output (`dt ask --schema`)
 

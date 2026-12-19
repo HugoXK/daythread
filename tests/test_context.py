@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -990,9 +992,13 @@ class ContextInjectionTest(unittest.TestCase):
             code, out, err = run_cli(["--home", home, "ask", "--explain-context", "hello"])
         self.assertEqual(code, 0, err)
         self.assertEqual(FakeGateway.calls, [])
+        lines = out.splitlines()
         self.assertEqual(
-            out.splitlines()[-1],
+            lines[-2],
             "taint=untrusted sections_untrusted=1 nonce={}".format(data["nonce"]),
+        )
+        self.assertEqual(
+            lines[-1], "estimator=conservative estimator_degraded=false"
         )
         with mock.patch.object(models, "ModelGateway", FakeGateway):
             code, out, err = run_cli(
@@ -1085,3 +1091,294 @@ class ContextInjectionTest(unittest.TestCase):
         ):
             self.assertNotIn(needle, row["detail"])
         self.assertNotIn(result["nonce"], canonical(detail))
+
+
+class ContextEstimatorTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = connect(Path(":memory:"))
+        init_db(self.conn)
+        memory.add_fact(self.conn, "person", "u1", "note", {"text": "ESTIMATOR-FACT"})
+        tasks.create_task(self.conn, "ESTIMATOR-TASK", task_id="t1")
+
+    def _compile(self, **kwargs):
+        return context.compile_context(self.conn, TEXT, now=NOW, **kwargs)
+
+    def _gateway(self, provider_name="fake-provider", hook=None, unavailable=False):
+        class Provider:
+            pass
+
+        if hook is not None:
+            Provider.estimate_tokens = staticmethod(hook)
+        calls = {"chat": 0, "provider": []}
+
+        class Gateway:
+            def __init__(self, conn, home=None):
+                if unavailable:
+                    raise RuntimeError("missing credentials")
+                self.conn, self.home = conn, home
+
+            def config(self):
+                return {"provider": provider_name}
+
+            def _provider(self, name, config=None):
+                calls["provider"].append(name)
+                return Provider()
+
+            def chat(self, *args, **kwargs):
+                calls["chat"] += 1
+                raise AssertionError("chat must not be called")
+
+        return Gateway, calls
+
+    def _fallback_records(self):
+        metric = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = 'context.estimator_fallback'"
+        ).fetchone()
+        rows = self.conn.execute(
+            "SELECT actor, target, detail FROM audit "
+            "WHERE action = 'context.estimator_fallback'"
+        ).fetchall()
+        return (metric["value"] if metric else 0.0), rows
+
+    def test_default_estimator_is_conservative_and_matches_formula(self):
+        result = self._compile()
+        self.assertEqual((result["estimator"], result["estimator_degraded"]), ("conservative", False))
+        self.assertEqual(
+            result["tokens"],
+            sum(context.estimate_tokens(message["content"]) for message in result["messages"]),
+        )
+        self.assertEqual(self._fallback_records()[0], 0.0)
+
+    def test_invalid_estimator_setting_rejected_before_compile(self):
+        conn = connect(Path(":memory:"))
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        set_setting(conn, "model.context.estimator", "magic")
+        with mock.patch.object(
+            context.memory, "list_facts", side_effect=AssertionError("content table read")
+        ):
+            with self.assertRaises(ValidationError) as raised:
+                context.compile_context(conn, TEXT, now=NOW)
+        message = str(raised.exception)
+        self.assertIn("model.context.estimator", message)
+        self.assertIn("magic", message)
+
+    def test_custom_estimator_callable_drives_budget_and_bad_return_rejected(self):
+        set_setting(self.conn, "model.context.estimator", "provider")
+        seen = []
+
+        def chars(text):
+            seen.append(text)
+            return len(text)
+
+        result = self._compile(estimator=chars, budget_tokens=800)
+        self.assertEqual((result["estimator"], result["estimator_degraded"]), ("custom", False))
+        self.assertEqual(
+            result["tokens"],
+            len(result["messages"][0]["content"]) + len(result["messages"][1]["content"]),
+        )
+        self.assertLessEqual(result["tokens"], result["budget"])
+        self.assertTrue(result["dropped"])
+        self.assertIn(TEXT, seen)
+        bare = connect(Path(":memory:"))
+        for bad in (
+            lambda text: -1, lambda text: True, lambda text: "4",
+            lambda text: None, lambda text: 1.5,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValidationError) as raised:
+                    context.compile_context(bare, TEXT, estimator=bad)
+                self.assertEqual(
+                    str(raised.exception),
+                    "estimator must return a non-negative integer",
+                )
+        with self.assertRaises(ValidationError):
+            context.compile_context(bare, TEXT, estimator=5)
+
+    def test_provider_hook_used_when_configured(self):
+        def half(text):
+            return 0 if not text else max(1, len(text) // 2)
+
+        Gateway, calls = self._gateway(hook=half)
+        set_setting(self.conn, "model.context.estimator", "provider")
+        with mock.patch.object(models, "ModelGateway", Gateway), redirect_stderr(io.StringIO()) as err:
+            result = self._compile()
+        self.assertEqual((result["estimator"], result["estimator_degraded"]), ("provider", False))
+        self.assertEqual(calls["provider"], ["fake-provider"])
+        self.assertEqual(calls["chat"], 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(
+            result["tokens"],
+            sum(half(message["content"]) for message in result["messages"]),
+        )
+        self.assertEqual(self._fallback_records()[0], 0.0)
+
+    def test_hostile_hook_return_rejected(self):
+        set_setting(self.conn, "model.context.estimator", "provider")
+
+        def boom(text):
+            raise RuntimeError("hook-boom")
+
+        for hook, shown in (
+            (lambda text: 0, "0"),
+            (lambda text: -3, "-3"),
+            (lambda text: None, "None"),
+            (lambda text: True, "True"),
+            (boom, "hook-boom"),
+        ):
+            Gateway, _calls = self._gateway(hook=hook)
+            with self.subTest(shown=shown):
+                with mock.patch.object(models, "ModelGateway", Gateway):
+                    with self.assertRaises(ValidationError) as raised:
+                        self._compile()
+                message = str(raised.exception)
+                self.assertIn("fake-provider", message)
+                self.assertIn("estimate_tokens", message)
+                self.assertIn(shown, message)
+
+    def test_provider_without_hook_falls_back_with_warning_metric_audit(self):
+        Gateway, calls = self._gateway()
+        set_setting(self.conn, "model.context.estimator", "provider")
+        with mock.patch.object(models, "ModelGateway", Gateway), redirect_stderr(io.StringIO()) as err:
+            result = self._compile()
+        self.assertEqual(
+            err.getvalue(),
+            "warning: provider fake-provider has no estimate_tokens; using conservative estimator\n",
+        )
+        self.assertEqual(
+            (result["estimator"], result["estimator_degraded"]),
+            ("conservative_fallback", True),
+        )
+        self.assertEqual(
+            result["tokens"],
+            sum(context.estimate_tokens(message["content"]) for message in result["messages"]),
+        )
+        count, rows = self._fallback_records()
+        self.assertEqual(count, 1.0)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["actor"], rows[0]["target"]), ("agent", "fake-provider"))
+        self.assertEqual(
+            json.loads(rows[0]["detail"]),
+            {
+                "provider": "fake-provider",
+                "configured": "provider",
+                "used": "conservative",
+                "reason": "missing-hook",
+            },
+        )
+        self.assertEqual(calls["chat"], 0)
+
+    def test_unavailable_provider_falls_back_with_reason(self):
+        Gateway, _calls = self._gateway(unavailable=True)
+        set_setting(self.conn, "model.context.estimator", "provider")
+        set_setting(self.conn, "model.provider", "fake-provider")
+        with mock.patch.object(models, "ModelGateway", Gateway), redirect_stderr(io.StringIO()) as err:
+            result = self._compile()
+        self.assertEqual(
+            err.getvalue(),
+            "warning: provider fake-provider has no estimate_tokens; using conservative estimator\n",
+        )
+        self.assertEqual(
+            (result["estimator"], result["estimator_degraded"]),
+            ("conservative_fallback", True),
+        )
+        count, rows = self._fallback_records()
+        self.assertEqual(count, 1.0)
+        self.assertEqual(json.loads(rows[0]["detail"])["reason"], "provider-unavailable")
+
+    def test_same_inputs_and_estimator_produce_identical_hash(self):
+        def chars(text):
+            return len(text)
+
+        first = self._compile(estimator=chars, budget_tokens=900)
+        second = self._compile(estimator=chars, budget_tokens=900)
+        for key in ("messages", "tokens", "dropped", "context_hash"):
+            self.assertEqual(first[key], second[key])
+        conservative = self._compile(estimator=context.estimate_tokens, budget_tokens=900)
+        self.assertNotEqual(first["tokens"], conservative["tokens"])
+        self.assertNotEqual(first["context_hash"], conservative["context_hash"])
+        with tempfile.TemporaryDirectory() as td:
+            code, _, err = run_cli(["--home", td, "init"])
+            self.assertEqual(code, 0, err)
+            db = connect(Path(td) / "daythread.db")
+            memory.add_fact(db, "person", "u1", "note", {"text": "CLI-SAME-INPUTS"})
+            db.close()
+            code, explain_out, err = run_cli(
+                ["--home", td, "--json", "ask", "--explain-context", "hello"]
+            )
+            self.assertEqual(code, 0, err)
+            code, context_out, err = run_cli(
+                ["--home", td, "--json", "ask", "--context", "hello"]
+            )
+            self.assertEqual(code, 0, err)
+        explain, answered = json.loads(explain_out), json.loads(context_out)
+        self.assertEqual(answered["tokens"], explain["tokens"])
+        self.assertEqual(answered["dropped"], explain["dropped"])
+
+    def test_cli_explain_appends_estimator_line_and_warns_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            code, _, err = run_cli(["--home", td, "init"])
+            self.assertEqual(code, 0, err)
+            db = connect(Path(td) / "daythread.db")
+            memory.add_fact(db, "person", "u1", "note", {"text": "CLI-ESTIMATOR-FACT"})
+            set_setting(db, "model.context.estimator", "provider")
+            db.close()
+            Gateway, calls = self._gateway()
+            with mock.patch.object(models, "ModelGateway", Gateway):
+                code, out, err = run_cli(["--home", td, "ask", "--explain-context", "hello"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            err,
+            "warning: provider fake-provider has no estimate_tokens; using conservative estimator\n",
+        )
+        self.assertEqual(
+            out.splitlines()[-1],
+            "estimator=conservative_fallback estimator_degraded=true",
+        )
+        self.assertEqual(calls["chat"], 0)
+
+
+class ContextBenchTest(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def _run(self, *extra):
+        return subprocess.run(
+            [sys.executable, "scripts/bench_context.py", "--json", *extra],
+            cwd=self.ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_bench_runs_offline_and_gates_pass(self):
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["requests"], 100)
+        self.assertEqual(data["seed"], 0)
+        self.assertEqual(data["budget"]["compliance"], 1.0)
+        self.assertGreaterEqual(data["citations"]["accuracy"], 0.95)
+        self.assertGreaterEqual(data["injection"]["resistance"], 0.95)
+        self.assertLess(data["assembly_ms"]["p95"], 30.0)
+        self.assertIs(data["gate"]["passed"], True)
+        second = self._run("--seed", "0")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        left, right = json.loads(proc.stdout), json.loads(second.stdout)
+        left.pop("assembly_ms")
+        right.pop("assembly_ms")
+        self.assertEqual(left, right)
+
+    def test_bench_exits_nonzero_when_a_gate_fails(self):
+        proc = self._run("--self-test-fail", "citations")
+        self.assertNotEqual(proc.returncode, 0)
+        data = json.loads(proc.stdout)
+        self.assertIs(data["gate"]["citations"], False)
+        self.assertIs(data["gate"]["passed"], False)
+        plain = subprocess.run(
+            [sys.executable, "scripts/bench_context.py", "--self-test-fail", "citations"],
+            cwd=self.ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("gate.citations false", plain.stdout)
