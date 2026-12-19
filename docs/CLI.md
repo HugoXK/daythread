@@ -330,6 +330,12 @@ After egress/sensitivity/breaker filtering, `max_cost > 0` rejects an unknown pr
 
 Every real (non-cache-hit) `chat()` call writes `degraded` and `cost_usd` (float, or `null` when unpriced) into `model.completed`; a degraded call also increments `model.degraded` once. Cache hits write no `model.completed` row and no `model.degraded` increment.
 
+### Local fallback degradation
+
+When the primary is a local runtime (`model.provider` or the first chain provider is `local.ollama`/`local.llamacpp`, or a registered local provider other than `local.echo`) and it fails, `chat()` still walks the explicit `model.fallback`. A response returned by that explicit fallback (with a different provider than `model.provider`) carries `degraded=true` in the response and in `to_dict()`; a successful primary response and a cache hit always carry `degraded=false`. The fallback `model_usage` row stays `ok=1` with the fallback provider, the primary failure is recorded by the existing failure path, and one audit row `model.degraded` (actor `agent`, target the fallback provider) is written with `{"provider_from", "provider_to", "reason"}`. `reason` is the error class and message, never prompt text; when an open local breaker skips the primary it records `breaker-open (retry after <iso>)`. When `model.fallback` is empty the existing `ProviderError` is raised; a degraded response is never returned as a silent success and is never written to the response cache, so an identical next call probes the primary again.
+
+In `stream()`, a local-primary failure before the first chunk with an explicit fallback yields the fallback stream and writes the same `model.degraded` audit row (there is no response object, so the audit row is the marker). Once any chunk has been yielded, a failure raises the existing `model stream failed` error and never splices two providers mid-stream.
+
 `python3 scripts/bench_route.py [--seed 0] [--json] [--requests 1000]` is the offline temp-DB 1k-request routing bench (not a bench-gate suite): it reports routed vs static-chain cost, `cost_reduction_pct`, routing p50/p95/max ms, `degraded_calls`, `fallback_calls` and gates `cost_reduction_pct >= 20.0` and `route_ms.p95 < 5.0`; `--self-test-fail {cost,latency}` flips one gate for self-testing.
 
 ```sh
@@ -399,7 +405,15 @@ and exits 1. `dt model local status` reports `base_url`, `kind`, `reachable`,
 `version`, `model`, and `degraded`; it exits 0 when the runtime answers and 1
 when it does not, with a start-the-runtime hint instead of a traceback. Both
 commands accept `--json` (the global flag also works: `dt --json model local
-status`), and `status --json` includes `kind`.
+status`), and `status --json` includes `kind` and `degraded_reason` (string or
+`null`). `degraded_reason` is `null` when the runtime is healthy; an unreachable
+runtime names the failure class and base URL (`unreachable: <class> at
+<base_url>`, or `unreachable: unhealthy at <base_url>` for a non-ok llama.cpp
+health body); a reachable runtime whose discovery fails reports `discovery
+failed: <class> at <base_url>`; no discovered models and a configured model
+missing from discovery each name that cause. Plain-text `status` prints the
+existing lines and appends `degraded_reason: <reason>` only when the reason is
+non-null (the JSON output always carries the key).
 
 For `llamacpp`, health probes `GET {base_url}/health` and treats only HTTP 200
 with `{"status": "ok"}` as reachable; a 503, another status or an unreachable

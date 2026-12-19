@@ -2341,5 +2341,281 @@ class RouteBenchTest(unittest.TestCase):
             self.assertEqual(measured, baseline)
 
 
+class _CountingLocalProvider:
+    name = "local.ollama"
+    local = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, model, messages, temperature, max_tokens):
+        self.calls += 1
+        return models.ModelResponse("local answer", self.name, model)
+
+
+class _FailBeforeChunkProvider:
+    name = "local.llamacpp"
+    local = True
+
+    def stream(self, model, messages, temperature, max_tokens):
+        raise ProviderError("connect_failed before first chunk")
+        yield  # pragma: no cover
+
+    def complete(self, model, messages, temperature, max_tokens):
+        raise ProviderError("unreachable")
+
+
+class _MidStreamFailureProvider:
+    name = "local.llamacpp"
+    local = True
+
+    def stream(self, model, messages, temperature, max_tokens):
+        yield "partial "
+        raise ProviderError("stream read failed")
+
+    def complete(self, model, messages, temperature, max_tokens):
+        raise ProviderError("unreachable")
+
+
+class LocalDegradedTest(unittest.TestCase):
+    """#655: explicit degraded fallback, audit marker, status reason and bench."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        self.messages = [{"role": "user", "content": "hello"}]
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def set(self, key, value):
+        set_setting(self.conn, key, value)
+
+    def configure(self, values):
+        for key, value in values.items():
+            self.set(key, value)
+
+    def _cli(self, *argv):
+        return run_cli(["--home", str(self.home)] + list(argv))
+
+    def _degraded_audit(self):
+        rows = self.conn.execute(
+            "SELECT target, detail FROM audit WHERE action = 'model.degraded'"
+        ).fetchall()
+        return [(row["target"], json.loads(row["detail"])) for row in rows]
+
+    def test_local_failure_explicit_fallback_marks_degraded(self):
+        dead = "http://127.0.0.1:{}".format(_closed_local_port())
+        self.configure({
+            "model.provider": "local.ollama", "model.model": "m1",
+            "model.local.model": "m1", "model.local.base_url": dead,
+            "model.fallback": "local.echo", "model.retry_attempts": "1",
+            "model.breaker.failures": "10",
+        })
+        gateway = models.ModelGateway(self.conn, home=self.home)
+        response = gateway.chat(
+            [{"role": "user", "content": "secret-prompt-body"}], use_cache=False)
+        self.assertEqual(response.provider, "local.echo")
+        self.assertTrue(response.degraded)
+        self.assertTrue(response.to_dict()["degraded"])
+        audit = self._degraded_audit()
+        self.assertEqual(len(audit), 1)
+        target, detail = audit[0]
+        self.assertEqual(target, "local.echo")
+        self.assertEqual(
+            (detail["provider_from"], detail["provider_to"]),
+            ("local.ollama", "local.echo"))
+        self.assertIn("ProviderError", detail["reason"])
+        self.assertIn(dead, detail["reason"])
+        self.assertNotIn("secret-prompt-body", json.dumps(detail))
+        usage = [
+            tuple(row) for row in self.conn.execute(
+                "SELECT provider, ok FROM model_usage ORDER BY rowid")
+        ]
+        self.assertIn(("local.ollama", 0), usage)
+        self.assertIn(("local.echo", 1), usage)
+
+    def test_no_fallback_raises_and_never_returns_echo(self):
+        dead = "http://127.0.0.1:{}".format(_closed_local_port())
+        self.configure({
+            "model.provider": "local.ollama", "model.model": "m1",
+            "model.local.model": "m1", "model.local.base_url": dead,
+            "model.fallback": "", "model.retry_attempts": "1",
+        })
+        gateway = models.ModelGateway(self.conn, home=self.home)
+        with self.assertRaises(ProviderError) as caught:
+            gateway.chat(
+                [{"role": "user", "content": "hi"}], use_cache=False)
+        self.assertIn("local.ollama", str(caught.exception))
+        succeeded = [
+            row["provider"] for row in self.conn.execute(
+                "SELECT provider FROM model_usage WHERE ok = 1")
+        ]
+        self.assertNotIn("local.echo", succeeded)
+        self.assertEqual(self._degraded_audit(), [])
+
+    def test_successful_hit_and_cache_hit_not_degraded(self):
+        with FakeLocalRuntime() as server:
+            self.configure({
+                "model.provider": "local.ollama", "model.model": "alpha:1b",
+                "model.local.model": "alpha:1b",
+                "model.local.base_url": server.url,
+                "model.fallback": "local.echo",
+            })
+            gateway = models.ModelGateway(self.conn, home=self.home)
+            first = gateway.chat(self.messages)
+            second = gateway.chat(self.messages)
+        self.assertEqual((first.provider, first.degraded), ("local.ollama", False))
+        self.assertFalse(first.cached)
+        self.assertEqual((second.provider, second.degraded), ("local.ollama", False))
+        if crypto.HAVE_CRYPTO:
+            self.assertTrue(second.cached)
+        self.assertEqual(self._degraded_audit(), [])
+
+    def test_degraded_response_not_cached(self):
+        dead = "http://127.0.0.1:{}".format(_closed_local_port())
+        self.configure({
+            "model.provider": "local.ollama", "model.model": "m1",
+            "model.local.model": "m1", "model.local.base_url": dead,
+            "model.fallback": "local.echo", "model.retry_attempts": "1",
+            "model.breaker.failures": "50",
+        })
+        gateway = models.ModelGateway(self.conn, home=self.home)
+        messages = [{"role": "user", "content": "degraded-sample"}]
+        first = gateway.chat(messages)
+        second = gateway.chat(messages)
+        self.assertTrue(first.degraded and second.degraded)
+        primaries = self.conn.execute(
+            "SELECT COUNT(*) FROM model_usage "
+            "WHERE provider = 'local.ollama' AND ok = 0").fetchone()[0]
+        fallbacks = self.conn.execute(
+            "SELECT COUNT(*) FROM model_usage "
+            "WHERE provider = 'local.echo' AND ok = 1").fetchone()[0]
+        self.assertEqual((primaries, fallbacks), (2, 2))
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM model_cache").fetchone()[0], 0)
+
+    def test_stream_failure_before_first_chunk_falls_back_with_audit_row(self):
+        self.configure({
+            "model.provider": "local.llamacpp", "model.model": "fake-1",
+            "model.fallback": "local.echo", "model.retry_attempts": "1",
+        })
+        gateway = models.ModelGateway(
+            self.conn, {"local.llamacpp": _FailBeforeChunkProvider()})
+        chunks = list(gateway.stream([{"role": "user", "content": "hi"}]))
+        self.assertEqual("".join(chunks), "echo: hi ")
+        audit = self._degraded_audit()
+        self.assertEqual(len(audit), 1)
+        target, detail = audit[0]
+        self.assertEqual(target, "local.echo")
+        self.assertEqual(
+            (detail["provider_from"], detail["provider_to"]),
+            ("local.llamacpp", "local.echo"))
+        self.assertIn("ProviderError", detail["reason"])
+
+    def test_stream_failure_after_first_chunk_raises_no_splice(self):
+        self.configure({
+            "model.provider": "local.llamacpp", "model.model": "fake-1",
+            "model.fallback": "local.echo", "model.retry_attempts": "1",
+        })
+        gateway = models.ModelGateway(
+            self.conn, {"local.llamacpp": _MidStreamFailureProvider()})
+        iterator = gateway.stream([{"role": "user", "content": "hi"}])
+        self.assertEqual(next(iterator), "partial ")
+        with self.assertRaises(ProviderError) as caught:
+            next(iterator)
+        self.assertIn("model stream failed", str(caught.exception))
+        self.assertEqual(self._degraded_audit(), [])
+
+    def test_open_route_breaker_skips_local_and_marks_degraded(self):
+        self.configure({
+            "model.provider": "local.ollama", "model.model": "llama",
+            "model.local.model": "llama", "model.fallback": "local.echo",
+            "model.retry_attempts": "1",
+        })
+        local = _CountingLocalProvider()
+        gateway = models.ModelGateway(self.conn, {"local.ollama": local})
+        self.set("model.routes", json.dumps(
+            {"routes": [route_row(provider="local.ollama", model="llama", priority=0)]}))
+        self.set("model.route_breaker", json.dumps(
+            breaker_doc("chat|local.ollama|llama")))
+        response = gateway.chat(self.messages, use_cache=False)
+        self.assertEqual(local.calls, 0)
+        self.assertEqual((response.provider, response.degraded), ("local.echo", True))
+        audit = self._degraded_audit()
+        self.assertEqual(len(audit), 1)
+        _, detail = audit[0]
+        self.assertEqual(
+            (detail["provider_from"], detail["provider_to"]),
+            ("local.ollama", "local.echo"))
+        self.assertIn("breaker-open", detail["reason"])
+
+    def test_all_open_no_fallback_raises_with_reasons(self):
+        self.configure({
+            "model.provider": "local.ollama", "model.model": "llama",
+            "model.local.model": "llama", "model.fallback": "",
+            "model.retry_attempts": "1",
+        })
+        local = _CountingLocalProvider()
+        gateway = models.ModelGateway(self.conn, {"local.ollama": local})
+        self.set("model.routes", json.dumps(
+            {"routes": [route_row(provider="local.ollama", model="llama", priority=0)]}))
+        self.set("model.route_breaker", json.dumps(
+            breaker_doc("chat|local.ollama|llama")))
+        with self.assertRaises(ProviderError) as caught:
+            gateway.chat(self.messages, use_cache=False)
+        message = str(caught.exception)
+        self.assertIn("breaker-open", message)
+        self.assertIn("local.ollama", message)
+        self.assertEqual(local.calls, 0)
+        self.assertEqual(self._degraded_audit(), [])
+
+    def test_cli_local_status_json_degraded_reason(self):
+        dead = "http://127.0.0.1:{}".format(_closed_local_port())
+        code, _, err = self._cli("config", "set", "model.local.base_url", dead)
+        self.assertEqual(code, 0, err)
+        code, out, err = self._cli("model", "local", "status", "--json")
+        self.assertEqual(code, 1)
+        status = json.loads(out)
+        self.assertEqual((status["reachable"], status["degraded"]), (False, True))
+        self.assertIn("connect_failed", status["degraded_reason"])
+        self.assertIn(dead, status["degraded_reason"])
+        code, out, err = self._cli("model", "local", "status")
+        self.assertEqual(code, 1)
+        for line in ("base_url:", "kind:", "reachable:", "version:",
+                     "model:", "degraded:", "degraded_reason:"):
+            self.assertIn(line, out)
+        with FakeLocalRuntime() as server:
+            code, _, err = self._cli(
+                "config", "set", "model.local.base_url", server.url)
+            self.assertEqual(code, 0, err)
+            code, _, err = self._cli(
+                "config", "set", "model.local.model", "alpha:1b")
+            self.assertEqual(code, 0, err)
+            code, out, err = self._cli("model", "local", "status", "--json")
+            self.assertEqual(code, 0, err)
+            status = json.loads(out)
+            self.assertEqual((status["degraded"], status["degraded_reason"]),
+                             (False, None))
+            code, _, err = self._cli(
+                "config", "set", "model.local.model", "missing:9b")
+            self.assertEqual(code, 0, err)
+            code, out, err = self._cli("model", "local", "status", "--json")
+            self.assertEqual(code, 0, err)
+            self.assertIn("missing:9b", json.loads(out)["degraded_reason"])
+            code, _, err = self._cli(
+                "config", "set", "model.local.kind", "llamacpp")
+            self.assertEqual(code, 0, err)
+            server.httpd.v1_raw = b"not json"
+            code, out, err = self._cli("model", "local", "status", "--json")
+            self.assertEqual(code, 0, err)
+            status = json.loads(out)
+            self.assertTrue(status["degraded"])
+            self.assertIn("discovery", status["degraded_reason"].lower())
+
+
 if __name__ == "__main__":
     unittest.main()
