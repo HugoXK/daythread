@@ -66,6 +66,8 @@ written.
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |
 | GET/POST | `/v1/proactivity/report` | weekly transparency report (`week`, `timezone`, `deliver`) |
+| GET/POST | `/v1/proactivity/quiet_windows` | list/add quiet windows: POST body `{"start": "<local ISO>", "end": "<local ISO>", "timezone": "<IANA>", "reason": "<text>"}` returns `201` with the created `{id, start_utc, end_utc, timezone, reason}`; invalid or blank fields answer `400 validation_error` |
+| GET/POST | `/v1/proactivity/travel_periods` | list/add travel periods: POST body `{"start_date": "YYYY-MM-DD", "end_date": "YYYY-MM-DD", "timezone": "<IANA>"}` returns `201` with the created `{id, start_date, end_date, timezone}`; invalid or blank fields answer `400 validation_error` |
 | GET/POST | `/v1/commitments` | list/propose commitments (`sensitivity` on create) |
 | GET | `/v1/commitments/{id}` | one commitment |
 | POST | `/v1/commitments/{id}/confirm\|snooze\|drop\|complete\|followup` | commitment actions (`source` on complete: `user` or `connector`; `system` is internal) |
