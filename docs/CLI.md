@@ -248,6 +248,57 @@ audit. `dt ask` without `--tools` is unchanged.
 or execute without approval). **Undo:** revert the change or stop passing
 `--tools`; any pending runs remain normal runs for `dt approve`/`dt deny`.
 
+## Provider capabilities, `structured_mode=auto`, and the structured bench
+
+`ModelGateway.provider_capabilities(provider_name=None)` reports the static
+capability map `{"response_format": bool, "tools": bool, "streaming": bool}`
+from the provider class flags `supports_response_format`, `supports_tools` and
+`supports_streaming`; a missing flag is conservatively `false`. With no name
+it covers `local.echo` (`false, false, true`), `openai.compatible` (`true, true,
+true`) and `local.ollama` (`false, false, true`) plus any injected provider;
+a named unknown provider raises `ValidationError` naming it.
+`models.list_models(conn)["capabilities"]` and root `--json model list` carry
+that object for the three built-ins, and plain `model list` appends one
+`capabilities=<provider> response_format=<t> tools=<t> streaming=<t>` line per
+built-in.
+
+`model.structured_mode` also accepts `auto`: the first usable provider in the
+chain is checked for `response_format`; when it is `true` the payload matches
+`response_format` mode, and when `false` the call falls back to `instruct` with
+no `response_format` payload. Every `ask_structured` result gains
+`mode_used` (`instruct` or `response_format`), `degraded` (a list; `[]` when
+nothing was degraded) and `mode_provider` (the provider checked). An `auto`
+fallback increments `model.degraded` once, writes one audit row with
+`action="model.degraded"`, `actor="agent"`, target and detail `{"feature":
+"response_format", "provider": <name>, "setting": "model.structured_mode",
+"fallback": "instruct"}`, and `dt ask --schema` prints
+`warning: provider <name> does not support response_format; using instruct
+fallback` to stderr while stdout stays the validated JSON only. In `instruct`
+mode there is no warning or degraded entry; in `response_format` mode an
+unsupported provider still raises `ValidationError` before any call.
+
+Tool calls (`ask_tool_call`/`ask_tool_loop`) refuse a provider that declares
+`supports_tools=False` with `ValidationError` naming the provider and `tools`
+before any call, and `dt ask --stream` refuses a provider that declares
+`supports_streaming=False` with `ValidationError` naming the provider and
+`streaming` before any call; neither silently falls back. Built-in providers
+declare the flags explicitly; custom providers that omit a flag keep their
+legacy behaviour.
+
+`python3 scripts/bench_structured.py [--seed 0] [--json]` is a deterministic
+offline benchmark (in-memory DB, temp home, zero network, no real provider):
+200 structured prompts (160 valid, 25 repaired, 15 permanently invalid) through
+the real validator/repair path plus 20 tool-call prompts (read, write, denied,
+unknown tool) through the real routing path. It reports `prompts`,
+`valid_json_rate`, `repair_rate`, `tool_call_correctness`,
+`unvalidated_executions`, `loop_latency_ms` (`p50`, `p95`, `max`), `counts`,
+`seed` and `gate.zero_unvalidated`, exiting 0 only when
+`unvalidated_executions == 0` (every tool run has a matching
+`model_tool_calls` row). It is not a bench-gate timing suite: no baseline file,
+no workflow change, no `.gitignore` or dependency change. The test-only env
+hook `DAYTHREAD_BENCH_TEST_BYPASS_ROUTING=1` executes one unrouted tool run so
+tests can prove the non-zero exit.
+
 ## Task model routing
 
 `model.provider` plus `model.fallback` remain the static chain. The optional
