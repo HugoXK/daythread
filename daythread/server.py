@@ -1633,6 +1633,19 @@ def _make_handler(
                 return 200, result
             if method == "GET" and path == "/v1/models":
                 return 200, models.list_models(conn)
+            if method == "GET" and path == "/v1/models/route":
+                task = (query.get("task") or [""])[0]
+                if not task:
+                    raise ValidationError(
+                        "task is required; must be one of {}".format(
+                            ", ".join(models.ROUTE_TASKS)
+                        )
+                    )
+                sensitivity = (query.get("sensitivity") or ["normal"])[0]
+                decision = models.ModelGateway(conn, home=home).route(
+                    task, sensitivity=sensitivity
+                )
+                return 200, decision
             if method == "POST" and path == "/v1/dlp/scan":
                 return 200, _dlp_scan(body)
             if method == "POST" and path == "/v1/ask":
@@ -3409,6 +3422,40 @@ def _openapi() -> Dict[str, Any]:
             },
             "/v1/tick": {"post": {"summary": "Run a scheduler job"}},
             "/v1/models": {"get": {"summary": "Model gateway config and usage"}},
+            "/v1/models/route": {
+                "get": {
+                    "summary": "Explain the model route a task would select",
+                    "description": (
+                        "Read-only route decision: the same object as "
+                        "`dt model route --json`. It resolves the configured "
+                        "`model.routes` rows and the static chain without calling "
+                        "a provider or writing any event or audit row. A missing "
+                        "or empty `task` and an unknown `task` or `sensitivity` "
+                        "answer 400 validation_error naming the accepted values."
+                    ),
+                    "parameters": [
+                        {
+                            "name": "task",
+                            "in": "query",
+                            "required": True,
+                            "schema": {
+                                "type": "string",
+                                "enum": list(models.ROUTE_TASKS),
+                            },
+                        },
+                        {
+                            "name": "sensitivity",
+                            "in": "query",
+                            "required": False,
+                            "schema": {
+                                "type": "string",
+                                "enum": list(memory.SENSITIVITIES),
+                                "default": "normal",
+                            },
+                        },
+                    ],
+                }
+            },
             "/v1/dlp/scan": {
                 "post": {
                     "summary": "DLP preflight: scan text for secrets and PII",

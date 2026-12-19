@@ -75,6 +75,7 @@ written.
 | GET | `/v1/notifications` | scheduler notifications |
 | POST | `/v1/tick` | run a scheduler job |
 | GET | `/v1/models` | model config/usage |
+| GET | `/v1/models/route?task=<task>&sensitivity=<partition>` | read-only route decision (same JSON as `dt model route --json`); `task` required (`chat\|brief\|extract\|plan\|classify`), `sensitivity` optional (`normal\|pii\|health\|secret`, default `normal`); missing/unknown values answer `400 validation_error` naming accepted values; no provider call or event/audit write |
 | POST | `/v1/dlp/scan` | DLP preflight for `{"text": "..."}` (at most 65536 characters): findings carry `kind`, `severity`, `span` and a match digest, never the matched text (see below) |
 | POST | `/v1/ask` | model call (`text`, `task`, `use_cache`) |
 | GET | `/v1/metrics` | JSON metrics |
@@ -123,6 +124,23 @@ anything to a third party - authenticity and remote trust are out of scope.
 Unknown runs return `404`,
 unfinished runs `400`, and error bodies carry no home path or traceback.
 `X-Request-Id` is echoed.
+
+### Model route decision (`/v1/models/route`)
+
+`GET /v1/models/route?task=<task>&sensitivity=<partition>` is the read-only HTTP
+form of `dt model route --task <task> --sensitivity <partition> --json` and
+returns the same decision object. `task` is required and must be one of
+`chat`, `brief`, `extract`, `plan`, `classify`; `sensitivity` defaults to
+`normal` and must be one of `normal`, `pii`, `health`, `secret`. A missing or
+empty `task`, or an unknown `task` or `sensitivity`, answers
+`400 validation_error` naming the accepted values.
+
+The response carries `task`, `candidates` (each with `selected`, `reason`,
+`health`, `cost`, `score`), `fallback`, `degraded`, `degraded_reason`,
+`spent_today_tokens` and `budget_tokens`; with no `model.routes` rows for the
+task, `fallback` is `static-chain`. The handler only builds the gateway and
+computes the decision: it makes no provider or network call and writes no
+event, ledger or `model.completed` audit row.
 
 ### DLP preflight (`/v1/dlp/scan`)
 
