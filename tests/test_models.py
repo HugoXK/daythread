@@ -3,10 +3,13 @@ import io
 import json
 import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -15,6 +18,8 @@ from daythread import cli, controls, crypto, migrations, models
 from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import BudgetExceededError, ProviderError, ValidationError
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def run_cli(argv):
@@ -32,8 +37,9 @@ def route_row(
     local_only=False,
     max_cost=0.0,
     max_latency_ms=500,
+    weight=None,
 ):
-    return {
+    row = {
         "task": task,
         "provider": provider,
         "model": model,
@@ -42,6 +48,9 @@ def route_row(
         "max_cost": max_cost,
         "max_latency_ms": max_latency_ms,
     }
+    if weight is not None:
+        row["weight"] = weight
+    return row
 
 
 class FailingProvider:
@@ -471,15 +480,21 @@ class CachePartitionTest(unittest.TestCase):
 class RouteProvider:
     """A local/remote fake whose answer names the provider and model used."""
 
-    def __init__(self, name, local=True):
+    def __init__(self, name, local=True, prompt_tokens=0, completion_tokens=0):
         self.name = name
         self.local = local
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
         self.calls = 0
 
     def complete(self, model, messages, temperature, max_tokens):
         self.calls += 1
         return models.ModelResponse(
-            "{}:{}".format(self.name, model), self.name, model
+            "{}:{}".format(self.name, model),
+            self.name,
+            model,
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
         )
 
 
@@ -897,7 +912,13 @@ class RouterTest(unittest.TestCase):
             ["--home", str(home), "model", "route", "--task", "brief", "--json"])
         self.assertEqual(code, 0, err)
         document = json.loads(out)
-        self.assertEqual(set(document), {"task", "candidates", "fallback"})
+        self.assertEqual(
+            set(document),
+            {
+                "task", "candidates", "fallback", "degraded",
+                "degraded_reason", "spent_today_tokens", "budget_tokens",
+            },
+        )
         self.assertEqual(document["task"], "brief")
         self.assertIsNone(document["fallback"])
         self.assertEqual(
@@ -1631,6 +1652,18 @@ def seed_usage(conn, rows, task="chat", provider="test.a", model="a-1"):
     conn.commit()
 
 
+def _today_ts(seconds=1, day_offset=0):
+    return (datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=day_offset, seconds=seconds)).isoformat()
+
+
+def insert_usage(conn, rows, task="chat", provider="test.a", model="a-1"):
+    conn.executemany(
+        "INSERT INTO model_usage(id, ts, provider, model, task, prompt_tokens, completion_tokens, latency_ms, ok, cached, error) VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)",
+        [(ident, ts, provider, model, task, prompt, completion, ok, cached) for ident, ts, prompt, completion, ok, cached in rows],
+    )
+    conn.commit()
+
+
 def breaker_doc(*keys, failures=3, next_probe="2999-01-01T00:00:00+00:00"):
     entry = {"failures": failures, "opened_at": "2026-01-01T00:00:00+00:00", "next_probe_at": next_probe}
     return {key: entry for key in keys}
@@ -1959,7 +1992,13 @@ class RouterHealthTest(_RouteBase):
         code, out, err = run_cli(["--home", str(home), "model", "route", "--task", "brief", "--json"])
         self.assertEqual(code, 0, err)
         document = json.loads(out)
-        self.assertEqual(set(document), {"task", "candidates", "fallback"})
+        self.assertEqual(
+            set(document),
+            {
+                "task", "candidates", "fallback", "degraded",
+                "degraded_reason", "spent_today_tokens", "budget_tokens",
+            },
+        )
         by = {item["provider"]: item for item in document["candidates"]}
         self.assertEqual(set(by["openai.compatible"]["health"]), {"success_rate", "ewma_latency_ms", "consecutive_failures", "samples", "breaker", "retry_after"})
         self.assertEqual(by["openai.compatible"]["health"]["breaker"], "open")
@@ -1998,6 +2037,308 @@ class RouterHealthTest(_RouteBase):
                     self.conn.execute("DELETE FROM settings WHERE key = ?", (key,))
                     self.conn.commit()
         self.assertEqual(self.a.calls, 0)
+
+
+class RouteCostTest(_RouteBase):
+    def setUp(self):
+        super().setUp()
+        self.a, self.b, self.c, self.d, self.remote = (RouteProvider(n, local=n != "test.remote") for n in ("test.a", "test.b", "test.c", "test.d", "test.remote"))
+        self.gateway = models.ModelGateway(self.conn, {p.name: p for p in (self.a, self.b, self.c, self.d, self.remote)})
+
+    def test_prices_setting_validated(self):
+        bad = ["{not-json", "[]",
+               json.dumps({"test.a|a-1": {"input_per_1k": -1, "output_per_1k": 0}}),
+               json.dumps({"test.a|a-1": {"input_per_1k": "x", "output_per_1k": 0}}),
+               json.dumps({"test.a|a-1": {"input_per_1k": 1}}),
+               json.dumps({"test.a": {"input_per_1k": 1, "output_per_1k": 1}}),
+               json.dumps({"test.a|a|1": {"input_per_1k": 1, "output_per_1k": 1}})]
+        entries = [None, None, "test.a|a-1", "test.a|a-1", "test.a|a-1", "test.a", "test.a|a|1"]
+        for value, entry in zip(bad, entries):
+            set_setting(self.conn, "model.prices", value)
+            for call in (lambda: self.gateway.route("chat"),
+                         lambda: self.gateway.chat(self.messages, use_cache=False),
+                         lambda: models.route_cost(self.conn, "chat", "test.a", "a-1")):
+                with self.assertRaises(ValidationError) as caught:
+                    call()
+                self.assertIn("model.prices", str(caught.exception))
+                if entry:
+                    self.assertIn(entry, str(caught.exception))
+        set_setting(self.conn, "model.prices", "")
+        self.assertEqual((self.a.calls, self.b.calls, self.remote.calls), (0, 0, 0))
+
+    def test_cost_ewma_formula_and_cached_exclusion(self):
+        self._configure({"model.prices": json.dumps({"test.a|a-1": {"input_per_1k": 2.0, "output_per_1k": 4.0}, "test.a|no-history": {"input_per_1k": 1.0, "output_per_1k": 1.0}})})
+        insert_usage(self.conn, [("u1", _today_ts(1, -1), 1000, 0, 1, 0), ("u2", _today_ts(2, -1), 1000, 500, 1, 0), ("u3", _today_ts(3, -1), 500, 0, 0, 0), ("u4", _today_ts(4, -1), 100000, 100000, 1, 1)])
+        self.assertEqual(models.route_cost(self.conn, "chat", "test.a", "a-1"), {"ewma_cost_per_call_usd": 2.12, "samples": 3, "known": True})
+        self.assertEqual(models.route_cost(self.conn, "chat", "test.a", "no-history"), {"ewma_cost_per_call_usd": 0.0, "samples": 0, "known": True})
+        insert_usage(self.conn, [("u5", _today_ts(5, -1), 10, 10, 1, 0), ("u6", _today_ts(6, -1), 20, 0, 1, 0)], model="unpriced")
+        self.assertEqual(models.route_cost(self.conn, "chat", "test.a", "unpriced"), {"ewma_cost_per_call_usd": 0.0, "samples": 2, "known": False})
+
+    def test_route_cost_window_follows_health_window(self):
+        self._configure({"model.route_health.window": "2"})
+        self._configure({"model.prices": json.dumps({"test.a|a-1": {"input_per_1k": 1.0, "output_per_1k": 0.0}})})
+        insert_usage(self.conn, [("u1", _today_ts(1, -1), 10000, 0, 1, 0), ("u2", _today_ts(2, -1), 1000, 0, 1, 0), ("u3", _today_ts(3, -1), 3000, 0, 1, 0)])
+        result = models.route_cost(self.conn, "chat", "test.a", "a-1")
+        self.assertEqual((result["samples"], result["ewma_cost_per_call_usd"]), (2, 1.4))
+
+    def test_score_formula_and_rank_order(self):
+        self._configure({"model.prices": json.dumps({key: {"input_per_1k": rate, "output_per_1k": 0.0} for key, rate in (("test.a|a-1", 0.1), ("test.b|b-1", 0.2), ("test.c|c-1", 0.1), ("test.d|d-1", 0.1))})})
+        self._routes(
+            route_row(provider="test.b", model="b-1", priority=0, weight=1.0),
+            route_row(provider="test.d", model="d-1", priority=1, weight=1.0),
+            route_row(provider="test.c", model="c-1", priority=2, weight=1.0),
+            route_row(provider="test.a", model="a-1", priority=3, weight=1.0),
+        )
+        for provider, model, rows in (
+            ("test.a", "a-1", [("a1", _today_ts(1, -1), 10, 0, 1, 0)]),
+            ("test.b", "b-1", [("b1", _today_ts(1, -1), 10, 0, 1, 0)]),
+            ("test.c", "c-1", [("c1", _today_ts(1, -1), 10, 0, 1, 0), ("c2", _today_ts(2, -1), 10, 0, 0, 0)]),
+            ("test.d", "d-1", [("d1", _today_ts(1, -1), 10, 0, 1, 0)]),
+        ):
+            insert_usage(self.conn, rows, provider=provider, model=model)
+        decision = self.gateway.route("chat")
+        self.assertEqual([c["provider"] for c in decision["candidates"]], ["test.d", "test.a", "test.b", "test.c"])
+        self.assertEqual({c["provider"]: c["score"] for c in decision["candidates"]}, {"test.d": 0.9995, "test.a": 0.9995, "test.b": 0.999, "test.c": 0.7995})
+
+    def test_defaults_reproduce_slice2_priority_order(self):
+        self._routes(
+            route_row(provider="test.a", model="a-1", priority=2),
+            route_row(provider="test.b", model="b-1", priority=1),
+            route_row(provider="test.c", model="c-1", priority=1),
+            route_row(provider="test.remote", model="remote-1", priority=0),
+        )
+        decision = self.gateway.route("chat")
+        self.assertEqual([c["provider"] for c in decision["candidates"]], ["test.remote", "test.b", "test.c", "test.a"])
+        self.assertTrue(all(c["score"] == 0.0 for c in decision["candidates"]))
+        self.assertTrue(all(c["cost"] == {"ewma_cost_per_call_usd": 0.0, "samples": 0, "known": False} for c in decision["candidates"]))
+
+    def test_invalid_cost_weight_and_row_weight_rejected(self):
+        self._routes(route_row(provider="test.a", model="a-1"))
+        for value in ("-0.1", "10.1", "abc"):
+            set_setting(self.conn, "model.route_cost.weight", value)
+            with self.assertRaisesRegex(ValidationError, "model.route_cost.weight"):
+                self.gateway.route("chat")
+            with self.assertRaisesRegex(ValidationError, "model.route_cost.weight"):
+                self.gateway.chat(self.messages, use_cache=False)
+        set_setting(self.conn, "model.route_cost.weight", "0.5")
+        for value in (-0.1, 10.1, "abc"):
+            self._routes(route_row(provider="test.a", model="a-1", weight=value))
+            with self.assertRaisesRegex(ValidationError, "model.routes\\[0\\].*weight"):
+                self.gateway.route("chat")
+            with self.assertRaisesRegex(ValidationError, "model.routes\\[0\\].*weight"):
+                self.gateway.chat(self.messages, use_cache=False)
+        self.assertEqual((self.a.calls, self.b.calls), (0, 0))
+
+    def test_max_cost_and_unknown_price_rejected(self):
+        self._configure({"model.prices": json.dumps({"test.a|a-1": {"input_per_1k": 1.0, "output_per_1k": 0.0}})})
+        insert_usage(self.conn, [("u1", _today_ts(1, -1), 2, 0, 1, 0)])
+        self._routes(route_row(provider="test.a", model="a-1", priority=0, max_cost=0.001))
+        candidate = self.gateway.route("chat")["candidates"][0]
+        self.assertEqual((candidate["selected"], candidate["reason"], candidate["cost"]["ewma_cost_per_call_usd"]), (False, "cost-over-max (usd 0.002 > 0.001)", 0.002))
+        self.assertEqual(self.gateway.route("chat")["fallback"], "static-chain")
+        self._routes(route_row(provider="test.a", model="a-1", priority=0, max_cost=0.003))
+        self.assertTrue(self.gateway.route("chat")["candidates"][0]["selected"])
+        self._routes(route_row(provider="test.b", model="b-1", priority=0, max_cost=0.01))
+        candidate = self.gateway.route("chat")["candidates"][0]
+        self.assertEqual((candidate["selected"], candidate["reason"]), (False, "cost-unknown (no model.prices entry)"))
+        self._routes(route_row(provider="test.b", model="b-1", priority=0, max_cost=0.0))
+        candidate = self.gateway.route("chat")["candidates"][0]
+        self.assertTrue(candidate["selected"])
+        self.assertEqual(candidate["cost"], {"ewma_cost_per_call_usd": 0.0, "samples": 0, "known": False})
+
+    def test_max_latency_ms_enforced_when_health_has_samples(self):
+        seed_usage(self.conn, [(True, 100, False)])
+        self._routes(route_row(provider="test.a", model="a-1", priority=0, max_latency_ms=50))
+        candidate = self.gateway.route("chat")["candidates"][0]
+        self.assertEqual((candidate["selected"], candidate["reason"]), (False, "latency-over-max (ms 100.0 > 50.0)"))
+        self._routes(route_row(provider="test.a", model="a-1", priority=0, max_latency_ms=200))
+        self.assertTrue(self.gateway.route("chat")["candidates"][0]["selected"])
+        self._routes(route_row(provider="test.b", model="b-1", priority=0, max_latency_ms=0.1))
+        candidate = self.gateway.route("chat")["candidates"][0]
+        self.assertEqual((candidate["selected"], candidate["health"]["samples"]), (True, 0))
+
+
+class RouteDegradeTest(_RouteBase):
+    REASON = "daily-token-budget-pct (spent 800 >= 80% of 1000)"
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b, self.remote = (RouteProvider(n, local=n != "test.remote") for n in ("test.a", "test.b", "test.remote"))
+        self.gateway = models.ModelGateway(self.conn, {p.name: p for p in (self.a, self.b, self.remote)})
+
+    def _seed_spend(self, total):
+        insert_usage(self.conn, [("s1", _today_ts(1), total, 0, 1, 0)], task="extract", provider="seed", model="s-1")
+
+    def _metric(self, name):
+        row = self.conn.execute("SELECT value FROM metrics WHERE name = ?", (name,)).fetchone()
+        return None if row is None else row["value"]
+
+    def _audit(self):
+        rows = self.conn.execute("SELECT detail FROM audit WHERE action = 'model.completed' ORDER BY seq").fetchall()
+        return [json.loads(row["detail"]) for row in rows]
+
+    def test_threshold_triggers_degraded_rank_local_then_cheapest(self):
+        self._configure({"model.daily_token_budget": "1000", "model.degrade_at_pct": "80"})
+        self._configure({"model.prices": json.dumps({"test.a|a-1": {"input_per_1k": 1.0, "output_per_1k": 0.0}, "test.b|b-1": {"input_per_1k": 2.0, "output_per_1k": 0.0}, "test.remote|remote-1": {"input_per_1k": 0.1, "output_per_1k": 0.0}})})
+        routes = []
+        for provider, model, priority in (("test.a", "a-1", 5), ("test.b", "b-1", 4), ("test.remote", "remote-1", 0)):
+            insert_usage(self.conn, [("h-{}".format(model), _today_ts(1, -1), 10, 0, 1, 0)], provider=provider, model=model)
+            routes.append(route_row(provider=provider, model=model, priority=priority))
+        self._routes(*routes)
+        self._seed_spend(800)
+        decision = self.gateway.route("chat", now=datetime.now(timezone.utc))
+        self.assertTrue(decision["degraded"])
+        self.assertEqual(decision["degraded_reason"], self.REASON)
+        self.assertEqual((decision["spent_today_tokens"], decision["budget_tokens"]), (800, 1000))
+        self.assertEqual([c["provider"] for c in decision["candidates"]], ["test.a", "test.b", "test.remote"])
+
+    def test_below_threshold_or_unlimited_budget_not_degraded(self):
+        self._configure({"model.daily_token_budget": "1000", "model.degrade_at_pct": "80"})
+        self._routes(
+            route_row(provider="test.remote", model="remote-1", priority=0),
+            route_row(provider="test.b", model="b-1", priority=1),
+            route_row(provider="test.a", model="a-1", priority=2),
+        )
+        insert_usage(self.conn, [("s1", _today_ts(1), 700, 99, 1, 0), ("s2", _today_ts(2), 400, 0, 1, 1), ("s3", _today_ts(3, -1), 500, 0, 1, 0)], task="extract", provider="seed", model="s-1")
+        decision = self.gateway.route("chat")
+        self.assertEqual((decision["degraded"], decision["degraded_reason"], decision["spent_today_tokens"], decision["budget_tokens"]), (False, None, 799, 1000))
+        self.assertEqual([c["provider"] for c in decision["candidates"]], ["test.remote", "test.b", "test.a"])
+        self.assertTrue(all(c["score"] == 0.0 for c in decision["candidates"]))
+        self._configure({"model.daily_token_budget": "0"})
+        decision = self.gateway.route("chat")
+        self.assertEqual((decision["degraded"], decision["degraded_reason"], decision["spent_today_tokens"], decision["budget_tokens"]), (False, None, 799, 0))
+
+    def test_degraded_never_bypasses_filters(self):
+        self._configure({"model.daily_token_budget": "1000", "model.degrade_at_pct": "80", "model.egress": "local_only"})
+        self._seed_spend(800)
+        self._routes(
+            route_row(provider="test.remote", model="remote-1", priority=0),
+            route_row(provider="test.a", model="a-1", priority=1),
+            route_row(provider="test.b", model="b-1", priority=2, max_cost=1.0),
+        )
+        self._set_breaker("chat|test.a|a-1")
+        decision = self.gateway.route("chat")
+        self.assertEqual((decision["degraded"], decision["fallback"]), (True, "static-chain"))
+        by = {c["provider"]: c for c in decision["candidates"]}
+        self.assertTrue(all(not c["selected"] for c in decision["candidates"]))
+        self.assertIn("egress local_only", by["test.remote"]["reason"])
+        self.assertTrue(by["test.a"]["reason"].startswith("breaker-open (retry after "))
+        self.assertEqual(by["test.b"]["reason"], "cost-unknown (no model.prices entry)")
+        self._configure({"model.egress": "allow", "model.route_breaker": ""})
+        decision = self.gateway.route("chat")
+        self.assertTrue(decision["degraded"])
+        by = {c["provider"]: c for c in decision["candidates"]}
+        self.assertEqual([by[k]["selected"] for k in ("test.a", "test.remote", "test.b")], [True, False, False])
+
+    def test_invalid_degrade_at_pct_rejected(self):
+        self._routes(route_row(provider="test.a", model="a-1"))
+        for value in ("0", "101", "abc"):
+            set_setting(self.conn, "model.degrade_at_pct", value)
+            with self.assertRaisesRegex(ValidationError, "model.degrade_at_pct"):
+                self.gateway.route("chat")
+            with self.assertRaisesRegex(ValidationError, "model.degrade_at_pct"):
+                self.gateway.chat(self.messages, use_cache=False)
+        set_setting(self.conn, "model.degrade_at_pct", "80")
+        self.assertEqual(self.a.calls, 0)
+
+    def test_chat_records_degraded_metric_and_audit_fields(self):
+        provider = RouteProvider("test.a", prompt_tokens=100, completion_tokens=200)
+        gateway = models.ModelGateway(self.conn, {"test.a": provider})
+        self._configure({"model.provider": "test.a", "model.model": "a-1", "model.daily_token_budget": "1000", "model.degrade_at_pct": "80"})
+        self._configure({"model.prices": json.dumps({"test.a|a-1": {"input_per_1k": 1.0, "output_per_1k": 2.0}})})
+        self._routes(route_row(provider="test.a", model="a-1", priority=0))
+        self._seed_spend(800)
+        gateway.chat(self.messages, task="chat", use_cache=False)
+        self.assertEqual((self._metric("model.degraded"), self._metric("model.calls")), (1.0, 1.0))
+        self.assertEqual(self._audit(), [{"model": "a-1", "task": "chat", "prompt_tokens": "[REDACTED]", "completion_tokens": "[REDACTED]", "degraded": True, "cost_usd": 0.5}])
+        self._configure({"model.daily_token_budget": "0"})
+        gateway.chat([{"role": "user", "content": "second"}], task="chat", use_cache=False)
+        details = self._audit()
+        self.assertEqual((len(details), details[1]["degraded"], details[1]["cost_usd"]), (2, False, 0.5))
+        set_setting(self.conn, "model.prices", "")
+        gateway.chat([{"role": "user", "content": "third"}], task="chat", use_cache=False)
+        details = self._audit()
+        self.assertEqual((len(details), details[2]["degraded"], details[2]["cost_usd"]), (3, False, None))
+        self._configure({"model.daily_token_budget": "1000"})
+        cached = models.ModelResponse("cached", "test.a", "a-1", cached=True)
+        with mock.patch.object(gateway, "_get_cache", return_value=cached):
+            hit = gateway.chat([{"role": "user", "content": "cached"}], task="chat", use_cache=True)
+        self.assertTrue(hit.cached)
+        self.assertEqual((len(self._audit()), self._metric("model.degraded"), self._metric("model.calls")), (3, 1.0, 3.0))
+
+    def test_route_result_fields_and_cli_explain_and_json(self):
+        self._configure({"model.daily_token_budget": "1000", "model.degrade_at_pct": "80"})
+        self._configure({"model.prices": json.dumps({"test.a|a-1": {"input_per_1k": 1.0, "output_per_1k": 2.0}})})
+        self._routes(route_row(provider="test.a", model="a-1", priority=1, weight=1.0))
+        self._seed_spend(800)
+        decision = self.gateway.route("chat")
+        candidate = decision["candidates"][0]
+        self.assertEqual((decision["degraded"], decision["degraded_reason"], decision["spent_today_tokens"], decision["budget_tokens"]), (True, self.REASON, 800, 1000))
+        self.assertEqual((candidate["score"], candidate["cost"]), (1.0, {"ewma_cost_per_call_usd": 0.0, "samples": 0, "known": True}))
+        self.assertIn("health", candidate)
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        code, _, err = run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        with contextlib.closing(connect(home / "daythread.db")) as cli_conn:
+            set_setting(cli_conn, "model.daily_token_budget", "1000")
+            set_setting(cli_conn, "model.degrade_at_pct", "80")
+            set_setting(cli_conn, "model.prices", json.dumps({"local.echo|echo-1": {"input_per_1k": 1.0, "output_per_1k": 2.0}}))
+            set_setting(cli_conn, "model.routes", json.dumps({"routes": [route_row(provider="local.echo", model="echo-1", priority=1, weight=1.0)]}))
+            insert_usage(cli_conn, [("s1", _today_ts(1), 800, 0, 1, 0)], task="extract", provider="seed", model="s-1")
+        code, out, err = run_cli(["--home", str(home), "model", "route", "--task", "chat", "--explain"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("degraded=true reason={} spent_today_tokens=800 budget_tokens=1000".format(self.REASON), out)
+        self.assertIn("selected: local.echo/echo-1", out)
+        self.assertIn("score=1.0 cost_usd=0.0 known=true", out)
+        self.assertIn("breaker=closed state=closed", out)
+        code, out, err = run_cli(["--home", str(home), "model", "route", "--task", "chat", "--json"])
+        self.assertEqual(code, 0, err)
+        document = json.loads(out)
+        self.assertEqual((document["degraded"], document["degraded_reason"], document["spent_today_tokens"], document["budget_tokens"]), (True, self.REASON, 800, 1000))
+        candidate = document["candidates"][0]
+        self.assertEqual((candidate["score"], candidate["cost"]), (1.0, {"ewma_cost_per_call_usd": 0.0, "samples": 0, "known": True}))
+        for key in ("success_rate", "ewma_latency_ms", "consecutive_failures", "samples", "breaker", "retry_after"):
+            self.assertIn(key, candidate["health"])
+
+
+class RouteBenchTest(unittest.TestCase):
+    def _run(self, *extra):
+        return subprocess.run([sys.executable, "scripts/bench_route.py", "--json", *extra], cwd=ROOT, capture_output=True, text=True, timeout=180)
+
+    @staticmethod
+    def _digest(paths):
+        files = [p for path in paths for p in ([*Path(path).rglob("*")] if Path(path).is_dir() else [Path(path)]) if p.is_file()]
+        return {str(p.relative_to(ROOT)): p.read_bytes() for p in files}
+
+    def test_bench_runs_offline_and_gates_pass(self):
+        watched = [ROOT / "bench", ROOT / ".github" / "workflows" / "bench-gate.yml"]
+        before = self._digest(watched)
+        first, second = self._run(), self._run()
+        self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
+        report = json.loads(first.stdout)
+        self.assertEqual(set(report), {"requests", "seed", "routed_cost_usd", "static_cost_usd", "cost_reduction_pct", "route_ms", "degraded_calls", "fallback_calls", "gate"})
+        self.assertEqual(set(report["gate"]), {"cost_reduction", "route_p95", "passed"})
+        self.assertEqual((report["requests"], report["seed"]), (1000, 0))
+        self.assertTrue(report["cost_reduction_pct"] >= 20.0 and report["route_ms"]["p95"] < 5.0)
+        self.assertIs(report["gate"]["passed"], True)
+        self.assertTrue(report["degraded_calls"] >= 1 and report["routed_cost_usd"] <= report["static_cost_usd"])
+        self.assertEqual(self._digest(watched), before)
+        first_cmp, second_cmp = dict(report), json.loads(second.stdout)
+        self.assertEqual({k: v for k, v in first_cmp.items() if k != "route_ms"}, {k: v for k, v in second_cmp.items() if k != "route_ms"})
+
+    def test_bench_exits_nonzero_when_gate_fails(self):
+        normal = self._run()
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        baseline = json.loads(normal.stdout)
+        baseline.pop("route_ms")
+        self.assertTrue(baseline.pop("gate")["passed"])
+        for flag, key in (("cost", "cost_reduction"), ("latency", "route_p95")):
+            result = self._run("--self-test-fail", flag)
+            self.assertNotEqual(result.returncode, 0)
+            report = json.loads(result.stdout)
+            self.assertEqual((report["gate"][key], report["gate"]["passed"]), (False, False))
+            measured = {k: v for k, v in report.items() if k not in ("gate", "route_ms")}
+            self.assertEqual(measured, baseline)
 
 
 if __name__ == "__main__":

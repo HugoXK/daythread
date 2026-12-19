@@ -60,6 +60,9 @@ DEFAULTS = {
     "model.breaker.failures": "3",
     "model.breaker.cooldown_s": "300",
     "model.route_breaker": "",
+    "model.prices": "",
+    "model.route_cost.weight": "0.5",
+    "model.degrade_at_pct": "80",
     # #317/#654: local runtime (Ollama or llama.cpp). Inert until
     # model.provider=local.ollama|local.llamacpp.
     "model.local.base_url": "http://127.0.0.1:11434",
@@ -1147,6 +1150,7 @@ class ModelGateway:
         if controls.safe_mode_enabled(self.conn):
             egress = "local_only"
         route_settings = _route_runtime_settings(self.conn)
+        cost_settings = _route_cost_settings(self.conn)
         return {
             "provider": _setting(self.conn, "model.provider"),
             "model": _setting(self.conn, "model.model"),
@@ -1167,6 +1171,9 @@ class ModelGateway:
             "breaker_failures": route_settings["failures"],
             "breaker_cooldown_s": route_settings["cooldown_s"],
             "route_breaker": route_settings["breaker"],
+            "prices": cost_settings["prices"],
+            "route_cost_weight": cost_settings["cost_weight"],
+            "degrade_at_pct": cost_settings["degrade_at_pct"],
             "local": {
                 "base_url": _setting(self.conn, "model.local.base_url"),
                 "kind": _setting(self.conn, "model.local.kind"),
@@ -1181,16 +1188,14 @@ class ModelGateway:
             },
         }
 
-    def route(self, task: str, sensitivity: str = "normal") -> Dict[str, Any]:
+    def route(
+        self, task: str, sensitivity: str = "normal", now: Optional[datetime] = None
+    ) -> Dict[str, Any]:
         """Resolve a task route without calling any provider.
 
-        Rows are filtered first (task, known provider, egress/sensitivity and
-        static constraints) and ranked second by ``(priority, provider,
-        model)``.  The result is a plain object the CLI can print: ``task``,
-        every matching row as a candidate with its verdict/reason, and
-        ``fallback`` set to ``"static-chain"`` when no row survived.
+        Rows are filtered then ranked by score or degraded cost order.
         """
-        decision, _pairs = self._routing_decision(task, sensitivity)
+        decision, _pairs = self._routing_decision(task, sensitivity, now=now)
         return decision
 
     def _known_provider_names(self) -> List[str]:
@@ -1332,10 +1337,14 @@ class ModelGateway:
                     label, max_latency_ms
                 )
             )
+        weight_value = _coerce_route_float(
+            row.get("weight", 0.0), "{} weight".format(label), 0.0, 10.0
+        )
         candidate = {
             "provider": provider_name,
             "model": model_name,
             "priority": priority,
+            "weight": weight_value,
             "selected": False,
             "reason": "",
         }
@@ -1389,11 +1398,25 @@ class ModelGateway:
         task: Any,
         sensitivity: str = "normal",
         config: Optional[Dict[str, Any]] = None,
+        now: Optional[datetime] = None,
     ):
         normalized_task = _route_task(task)
         partition = cache_partition(sensitivity)
         config = config or self.config()
+        cost_settings = _route_cost_settings(self.conn)
         rows = self._route_rows()
+        prices = cost_settings["prices"]
+        cost_weight = cost_settings["cost_weight"]
+        window = config.get("route_health_window") or _route_int_setting(
+            self.conn, "model.route_health.window", 1, 500
+        )
+        spent = spent_today_tokens(self.conn, now)
+        budget = int(config["daily_token_budget"])
+        degrade_pct = cost_settings["degrade_at_pct"]
+        degraded = budget > 0 and spent * 100 >= budget * degrade_pct
+        degraded_reason = None if not degraded else (
+            "daily-token-budget-pct (spent {} >= {}% of {})".format(spent, degrade_pct, budget)
+        )
         accepted: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
         for index, row in enumerate(rows):
@@ -1410,6 +1433,18 @@ class ModelGateway:
                 config,
             )
             candidate["health"] = health
+            cost = _route_cost_for_pair(
+                self.conn,
+                normalized_task,
+                candidate["provider"],
+                candidate["model"],
+                prices,
+                window,
+            )
+            candidate["cost"] = cost
+            candidate["score"] = _route_score(
+                candidate["weight"], health, cost, cost_weight
+            )
             if ok:
                 breaker = health["breaker"]
                 if breaker == "open":
@@ -1419,15 +1454,37 @@ class ModelGateway:
                     )
                 elif breaker == "half-open":
                     reason = "half-open probe"
+            if ok:
+                max_cost = float(row.get("max_cost", 0.0))
+                if max_cost > 0 and not cost["known"]:
+                    ok, reason = False, "cost-unknown (no model.prices entry)"
+                elif max_cost > 0 and cost["ewma_cost_per_call_usd"] > max_cost:
+                    ok = False
+                    reason = "cost-over-max (usd {} > {})".format(
+                        cost["ewma_cost_per_call_usd"], max_cost
+                    )
+            if ok:
+                max_latency = float(row.get("max_latency_ms", ROUTE_DEFAULT_MAX_LATENCY_MS))
+                if health["samples"] > 0 and health["ewma_latency_ms"] > max_latency:
+                    ok = False
+                    reason = "latency-over-max (ms {} > {})".format(
+                        health["ewma_latency_ms"], max_latency
+                    )
             candidate["reason"] = reason
             if ok:
                 accepted.append(candidate)
             else:
                 candidate["selected"] = False
                 rejected.append(candidate)
-        accepted.sort(
-            key=lambda item: (item["priority"], item["provider"], item["model"])
-        )
+        accepted.sort(key=lambda item: (
+            (
+                0 if self._provider_is_local_for_config(item["provider"], config) else 1,
+                item["cost"]["ewma_cost_per_call_usd"],
+                item["priority"], item["provider"], item["model"],
+            ) if degraded else (
+                -item["score"], item["priority"], item["provider"], item["model"]
+            )
+        ))
         for index, candidate in enumerate(accepted):
             candidate["selected"] = index == 0
             if index == 0 and candidate["health"]["breaker"] == "half-open":
@@ -1442,6 +1499,10 @@ class ModelGateway:
             "task": normalized_task,
             "candidates": accepted + rejected,
             "fallback": None if accepted else "static-chain",
+            "degraded": degraded,
+            "degraded_reason": degraded_reason,
+            "spent_today_tokens": spent,
+            "budget_tokens": budget,
         }
         pairs = [
             (candidate["provider"], candidate["model"])
@@ -1459,10 +1520,24 @@ class ModelGateway:
         static_pairs = [(config["provider"], config["model"])]
         if config["fallback"]:
             static_pairs.append((config["fallback"], config["model"]))
+        if decision["degraded"]:
+            prices = config["prices"]
+            window = config["route_health_window"]
+            def static_key(pair):
+                provider_name, model_name = pair
+                cost = _route_cost_for_pair(
+                    self.conn, normalized_task, provider_name, model_name,
+                    prices, window,
+                )
+                return (
+                    0 if self._provider_is_local_for_config(provider_name, config) else 1,
+                    cost["ewma_cost_per_call_usd"], provider_name, model_name,
+                )
+            static_pairs.sort(key=static_key)
         for pair in static_pairs:
             if pair not in chain:
                 chain.append(pair)
-        return normalized_task, chain
+        return normalized_task, chain, decision
 
     def chat(
         self,
@@ -1489,7 +1564,8 @@ class ModelGateway:
             and (partition not in SENSITIVE_PARTITIONS
                  or _as_bool(config["cache_allow_sensitive"]))
         )
-        task, chain = self._chat_chain(task, sensitivity, config)
+        task, chain, decision = self._chat_chain(task, sensitivity, config)
+        degraded_call = bool(decision["degraded"])
         errors: List[str] = []
         attempts = max(1, int(config["retry_attempts"]))
         budget_checked = False
@@ -1596,6 +1672,14 @@ class ModelGateway:
                             )
                         obs.incr(self.conn, "model.calls")
                         obs.incr(self.conn, "model.tokens", response.prompt_tokens + response.completion_tokens)
+                        price = config["prices"].get(
+                            "{}|{}".format(provider_name, model_name or response.model)
+                        )
+                        cost_usd = None if price is None else round(
+                            _call_cost_usd(price, response.prompt_tokens, response.completion_tokens), 9
+                        )
+                        if degraded_call:
+                            obs.incr(self.conn, "model.degraded")
                         obs.audit(
                             self.conn,
                             "model.completed",
@@ -1606,6 +1690,8 @@ class ModelGateway:
                                 "task": task,
                                 "prompt_tokens": response.prompt_tokens,
                                 "completion_tokens": response.completion_tokens,
+                                "degraded": degraded_call,
+                                "cost_usd": cost_usd,
                             },
                         )
                         return response
@@ -1639,7 +1725,7 @@ class ModelGateway:
 
     def _check_structured_provider(self, task: str, sensitivity: str, config: Dict[str, Any]) -> None:
         partition = cache_partition(sensitivity)
-        normalized_task, chain = self._chat_chain(task, sensitivity, config)
+        normalized_task, chain, _decision = self._chat_chain(task, sensitivity, config)
         for provider_name, model_name in chain:
             if partition in SENSITIVE_PARTITIONS and not self._provider_is_local_for_config(
                 provider_name, config
@@ -2211,6 +2297,22 @@ def _coerce_route_int(value: Any, key: str, low: int, high: int) -> int:
     return number
 
 
+def _coerce_route_float(value: Any, key: str, low: float, high: float) -> float:
+    number = None
+    try:
+        if not isinstance(value, bool) and isinstance(value, (int, float, str)):
+            number = float(value.strip() if isinstance(value, str) else value)
+    except (OverflowError, ValueError):
+        pass
+    if number is None or not math.isfinite(number) or not low <= number <= high:
+        raise ValidationError(
+            "{} must be a finite number between {} and {}, got {!r}".format(
+                key, low, high, value
+            )
+        )
+    return number
+
+
 def _route_int_setting(conn, key: str, low: int, high: int) -> int:
     return _coerce_route_int(_setting(conn, key), key, low, high)
 
@@ -2312,6 +2414,87 @@ def _route_runtime_settings(conn) -> Dict[str, Any]:
     }
 
 
+def _parse_model_prices(raw: Any) -> Dict[str, tuple]:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, str):
+        try:
+            document = json.loads(raw)
+        except ValueError as exc:
+            raise ValidationError(
+                "model.prices is not valid JSON: {}".format(exc)
+            ) from exc
+    else:
+        document = raw
+    if not isinstance(document, dict):
+        raise ValidationError("model.prices must be a JSON object keyed by provider|model")
+    parsed: Dict[str, tuple] = {}
+    for key, entry in document.items():
+        parts = key.split("|") if isinstance(key, str) else []
+        if len(parts) != 2 or not all(parts):
+            raise ValidationError(
+                "model.prices key {!r} must be provider|model with exactly one '|'".format(key)
+            )
+        if not isinstance(entry, dict):
+            raise ValidationError("model.prices[{!r}] must be an object".format(key))
+        for name in ("input_per_1k", "output_per_1k"):
+            if name not in entry:
+                raise ValidationError("model.prices[{!r}] has no {}".format(key, name))
+        parsed[key] = tuple(
+            _coerce_route_float(
+                entry[name], "model.prices[{!r}].{}".format(key, name), 0.0, math.inf
+            )
+            for name in ("input_per_1k", "output_per_1k")
+        )
+    return parsed
+
+
+def _route_cost_settings(conn) -> Dict[str, Any]:
+    prices = _parse_model_prices(_setting(conn, "model.prices"))
+    cost_weight = _coerce_route_float(
+        _setting(conn, "model.route_cost.weight"),
+        "model.route_cost.weight",
+        0.0,
+        10.0,
+    )
+    degrade_pct = _route_int_setting(conn, "model.degrade_at_pct", 1, 100)
+    return {
+        "prices": prices,
+        "cost_weight": cost_weight,
+        "degrade_at_pct": degrade_pct,
+    }
+
+
+def _call_cost_usd(price: tuple, prompt_tokens: int, completion_tokens: int) -> float:
+    return prompt_tokens / 1000.0 * price[0] + completion_tokens / 1000.0 * price[1]
+
+
+def _route_cost_for_pair(conn, task: str, provider: str, model: str, price_map: Dict[str, tuple], window: int) -> Dict[str, Any]:
+    rows = conn.execute(
+        "SELECT prompt_tokens, completion_tokens FROM model_usage"
+        " WHERE task = ? AND provider = ? AND model = ? AND cached = 0"
+        " ORDER BY ts DESC, id DESC LIMIT ?",
+        (task, provider, model, window),
+    ).fetchall()
+    price = price_map.get("{}|{}".format(provider, model))
+    if price is None:
+        return {"ewma_cost_per_call_usd": 0.0, "samples": len(rows), "known": False}
+    if not rows:
+        return {"ewma_cost_per_call_usd": 0.0, "samples": 0, "known": True}
+    samples = list(reversed(rows))
+    value = _call_cost_usd(price, samples[0]["prompt_tokens"], samples[0]["completion_tokens"])
+    for row in samples[1:]:
+        value = 0.2 * _call_cost_usd(price, row["prompt_tokens"], row["completion_tokens"]) + 0.8 * value
+    return {"ewma_cost_per_call_usd": round(value, 9), "samples": len(samples), "known": True}
+
+
+def _route_score(weight: float, health: Dict[str, Any], cost: Dict[str, Any], cost_weight: float) -> float:
+    score = round(
+        weight * health["success_rate"] - cost_weight * cost["ewma_cost_per_call_usd"], 6
+    )
+    return 0.0 if score == 0 else score
+
+
 def _runtime_config(conn, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if config is None:
         return _route_runtime_settings(conn)
@@ -2398,6 +2581,29 @@ def _breaker_state_for(
     return _breaker_entry_state(
         key, entry, config["breaker_failures"], datetime.now(timezone.utc)
     )
+
+
+def route_cost(conn, task: str, provider: str, model: str, prices: Any = None) -> Dict[str, Any]:
+    """EWMA cost per call for one route key from non-cached usage rows."""
+    raw = _setting(conn, "model.prices") if prices is None else prices
+    return _route_cost_for_pair(
+        conn, _route_task(task), provider, model, _parse_model_prices(raw),
+        _route_int_setting(conn, "model.route_health.window", 1, 500),
+    )
+
+
+def spent_today_tokens(conn, now: Optional[datetime] = None) -> int:
+    """Non-cached tokens recorded on the UTC day of ``now`` (default today)."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    day = moment.astimezone(timezone.utc).date().isoformat()
+    row = conn.execute(
+        "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total"
+        " FROM model_usage WHERE date(ts) = ? AND cached = 0",
+        (day,),
+    ).fetchone()
+    return int(row["total"] or 0)
 
 
 def route_health(
