@@ -618,6 +618,7 @@ def _run_isolated(
         obs.audit(conn, "sandbox.unsupported", actor="agent", target=step_key,
                   detail=obs.redact(detail))
         raise
+    sandbox.note_fallback(conn, plan, step_key, step["tool"])
     proc = subprocess.Popen(
         list(plan.argv),
         stdout=subprocess.PIPE,

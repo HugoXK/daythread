@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from . import sandbox_profile
+from . import obs, sandbox_profile
 from .db import get_setting
 from .errors import SandboxUnsupported, ValidationError
 
@@ -65,6 +65,34 @@ def backend(conn) -> str:
     return str(get_setting(conn, "sandbox.backend", "none") or "none")
 
 
+def fallback(conn) -> str:
+    """The configured fallback backend, or ``none`` when unset.
+
+    Only ``bwrap`` is accepted; an unknown value is refused before any plan
+    exists, even when the selected backend is not ``landlock``.
+    """
+    value = get_setting(conn, "sandbox.fallback", "")
+    if value in ("", "none", "off", None):
+        return "none"
+    if value == "bwrap":
+        return "bwrap"
+    raise ValidationError("unknown sandbox fallback: {}".format(value))
+
+
+def _landlock_fallback_reason(abi: int, mode: str) -> Optional[str]:
+    """Why Landlock cannot enforce the resolved network mode, or ``None``.
+
+    ABI < 1 has no Landlock at all; a declared no-egress profile needs ABI 4
+    (network rules start there).  A host where Landlock is available is never
+    a fallback candidate — the backend's own refusal propagates instead.
+    """
+    if abi < 1:
+        return "landlock ABI {} (<1)".format(abi)
+    if mode == "deny" and abi < 4:
+        return "landlock ABI {} (<4 for declared no egress)".format(abi)
+    return None
+
+
 @dataclass(frozen=True)
 class SandboxPlan:
     """The confinement one isolated step resolved to, for the ledger to keep.
@@ -80,6 +108,10 @@ class SandboxPlan:
     profile: sandbox_profile.SandboxProfile
     profile_sha256: str
     env: Optional[Tuple[Tuple[str, str], ...]] = None
+    # Set only when a configured fallback replaced the selected backend; the
+    # record below stays the six-key block for every other plan.
+    fallback_from: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
     def environment(self) -> Dict[str, str]:
         """The child environment; empty means "inherit the parent's"."""
@@ -88,7 +120,7 @@ class SandboxPlan:
     def record(self) -> Dict[str, Any]:
         """The ``effective_sandbox`` block: the plan, not a claim of enforcement."""
         hosts = self.profile.network_hosts
-        return {
+        block: Dict[str, Any] = {
             "backend": self.backend,
             "profile_sha256": self.profile_sha256,
             "fs_read": len(self.profile.fs_read),
@@ -102,6 +134,10 @@ class SandboxPlan:
                 "max_processes": self.profile.max_processes,
             },
         }
+        if self.fallback_from is not None:
+            block["fallback_from"] = self.fallback_from
+            block["fallback_reason"] = self.fallback_reason
+        return block
 
 
 def _profile_sha256(selected: str, profile: sandbox_profile.SandboxProfile) -> str:
@@ -445,7 +481,7 @@ def wrap_plan(
     home_path = Path(home).resolve()
     selected = backend(conn)
     name = "none" if selected in ("", "none", "off") else selected
-    digest = _profile_sha256(name, resolved)
+    configured_fallback = fallback(conn)
     mode = network_mode(resolved, allow_network)
     if mode == "hosts":
         # No backend here can pin a destination, and bridge/broad egress would
@@ -470,6 +506,20 @@ def wrap_plan(
     temp_path = _step_temp(step_temp, home_path, create=name != "none")
     resolve_paths(resolved.fs_read, home_path, temp_path, "fs_read")
     resolve_paths(resolved.fs_write, home_path, temp_path, "fs_write")
+    fallback_from: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    if name == "landlock" and configured_fallback == "bwrap":
+        from . import sandbox_linux
+
+        reason = _landlock_fallback_reason(sandbox_linux.landlock_abi(), mode)
+        if reason is not None:
+            # The kernel cannot enforce this profile's Landlock dimension.
+            # bwrap must accept the very same profile (``_bwrap`` refuses what
+            # it cannot express) and its refusal propagates; never unwrap.
+            fallback_from = "landlock"
+            fallback_reason = reason
+            name = "bwrap"
+    digest = _profile_sha256(name, resolved)
     if name == "none":
         argv: Tuple[str, ...] = tuple(command)
         env: Optional[Tuple[Tuple[str, str], ...]] = None
@@ -493,7 +543,32 @@ def wrap_plan(
     else:
         raise ValidationError("unknown sandbox backend: {}".format(selected))
     return SandboxPlan(
-        backend=name, argv=argv, profile=resolved, profile_sha256=digest, env=env
+        backend=name, argv=argv, profile=resolved, profile_sha256=digest, env=env,
+        fallback_from=fallback_from, fallback_reason=fallback_reason,
+    )
+
+
+def note_fallback(conn, plan: SandboxPlan, target: str, tool: str) -> None:
+    """Record one proven configured fallback as an audit row and a metric.
+
+    A no-op unless ``plan.fallback_from`` is set; called right after
+    ``wrap_plan`` succeeds and before the child is spawned.
+    """
+    requested = getattr(plan, "fallback_from", None)
+    if requested is None:
+        return
+    obs.incr(conn, "sandbox.fallbacks")
+    obs.audit(
+        conn,
+        "sandbox.fallback",
+        actor="agent",
+        target=target,
+        detail=obs.redact({
+            "requested": requested,
+            "backend": plan.backend,
+            "tool": tool,
+            "reason": plan.fallback_reason,
+        }),
     )
 
 
