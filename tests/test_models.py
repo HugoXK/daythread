@@ -2815,5 +2815,203 @@ class RouteLedgerTest(unittest.TestCase):
         )
 
 
+class RouteMetricsTest(_RouteBase):
+    """#727: chat() emits route-selection, degradation, cost, latency and explain metrics."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = RouteProvider("test.a", prompt_tokens=100, completion_tokens=40)
+        self.b = RouteProvider("test.b", prompt_tokens=50, completion_tokens=10)
+        self.gateway = models.ModelGateway(
+            self.conn,
+            {"test.a": self.a, "test.b": self.b},
+            home=Path(self.tmp.name),
+        )
+        self._configure({
+            "model.provider": "test.a",
+            "model.model": "a-1",
+            "model.prices": json.dumps(
+                {"test.a|a-1": {"input_per_1k": 2.0, "output_per_1k": 4.0}}
+            ),
+        })
+        self.messages = [{"role": "user", "content": "hello"}]
+
+    def _metric(self, name):
+        row = self.conn.execute(
+            "SELECT value FROM metrics WHERE name = ?", (name,)
+        ).fetchone()
+        return None if row is None else row["value"]
+
+    def _route_names(self):
+        return [row["name"] for row in self.conn.execute(
+            "SELECT name FROM metrics WHERE name LIKE 'model.route.%' ORDER BY name"
+        )]
+
+    def _completed_detail(self):
+        row = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'model.completed' "
+            "ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        return json.loads(row["detail"])
+
+    def test_chat_increments_selected_counter_per_resolved_call(self):
+        self._routes(route_row(task="brief", provider="test.a", model="a-1", priority=0))
+        self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual(self._metric("model.route.selected.brief.test.a"), 1.0)
+        self.assertIsNone(self._metric("model.route.degraded"))
+        self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual(self._metric("model.route.selected.brief.test.a"), 2.0)
+
+    def test_degraded_decision_increments_route_degraded(self):
+        self._configure({"model.daily_token_budget": "1000", "model.degrade_at_pct": "80"})
+        self._routes(route_row(task="brief", provider="test.a", model="a-1", priority=0))
+        insert_usage(
+            self.conn,
+            [("s1", _today_ts(1), 800, 0, 1, 0)],
+            task="extract",
+            provider="seed",
+            model="s-1",
+        )
+        response = self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual(response.provider, "test.a")
+        self.assertEqual(self._metric("model.route.degraded"), 1.0)
+        self.assertEqual(self._metric("model.route.selected.brief.test.a"), 1.0)
+
+    def test_success_adds_cost_latency_and_explain_ms(self):
+        self._routes(route_row(task="brief", provider="test.a", model="a-1", priority=0))
+        response = self.gateway.chat(self.messages, task="brief", use_cache=False)
+        detail = self._completed_detail()
+        self.assertEqual(detail["cost_usd"], 0.36)
+        self.assertEqual(self._metric("model.route.cost_usd"), detail["cost_usd"])
+        self.assertGreaterEqual(response.latency_ms, 0.0)
+        self.assertEqual(self._metric("model.route.latency_ms"), response.latency_ms)
+        explain = self._metric("model.route.explain_ms")
+        self.assertGreater(explain, 0.0)
+        self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertGreater(self._metric("model.route.explain_ms"), explain)
+        self.assertGreater(self._metric("model.route.latency_ms"), response.latency_ms)
+
+        cost_before = self._metric("model.route.cost_usd")
+        self._configure({"model.prices": ""})
+        self.gateway.chat(self.messages, task="brief", use_cache=False)
+        self.assertIsNone(self._completed_detail()["cost_usd"])
+        self.assertEqual(self._metric("model.route.cost_usd"), cost_before)
+
+        explain_before = self._metric("model.route.explain_ms")
+        latency_before = self._metric("model.route.latency_ms")
+        self._configure({
+            "model.provider": "test.fail",
+            "model.model": "fail-1",
+            "model.retry_attempts": "1",
+            "model.routes": "",
+        })
+        failing = models.ModelGateway(self.conn, {"test.fail": FailingProvider()})
+        with self.assertRaises(ProviderError):
+            failing.chat(self.messages, task="brief", use_cache=False)
+        self.assertEqual(self._metric("model.route.cost_usd"), cost_before)
+        self.assertEqual(self._metric("model.route.latency_ms"), latency_before)
+        self.assertGreater(self._metric("model.route.explain_ms"), explain_before)
+        self.assertEqual(self._metric("model.route.selected.brief.test.fail"), 1.0)
+
+    def test_cache_hit_counts_selected_and_explain_only(self):
+        if not crypto.HAVE_CRYPTO:
+            self.skipTest("crypto backend unavailable for cache hit")
+        self._routes(route_row(task="brief", provider="test.a", model="a-1", priority=0))
+        first = self.gateway.chat(self.messages, task="brief", use_cache=True)
+        self.assertFalse(first.cached)
+        selected = self._metric("model.route.selected.brief.test.a")
+        explain = self._metric("model.route.explain_ms")
+        cost = self._metric("model.route.cost_usd")
+        latency = self._metric("model.route.latency_ms")
+        second = self.gateway.chat(self.messages, task="brief", use_cache=True)
+        self.assertTrue(second.cached)
+        self.assertEqual(self.a.calls, 1)
+        self.assertEqual(self._metric("model.route.selected.brief.test.a"), selected + 1.0)
+        self.assertGreater(self._metric("model.route.explain_ms"), explain)
+        self.assertEqual(self._metric("model.route.cost_usd"), cost)
+        self.assertEqual(self._metric("model.route.latency_ms"), latency)
+
+    def test_route_and_explain_paths_emit_no_route_metrics(self):
+        self._routes(route_row(task="brief", provider="test.a", model="a-1", priority=0))
+        self.assertEqual(self.gateway.route("brief")["task"], "brief")
+        self.assertEqual(self._route_names(), [])
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        code, _, err = run_cli(["--home", str(home), "init"])
+        self.assertEqual(code, 0, err)
+        cli_conn = connect(home / "daythread.db")
+        try:
+            set_setting(cli_conn, "model.provider", "local.echo")
+            set_setting(cli_conn, "model.model", "echo-1")
+            set_setting(cli_conn, "model.routes", json.dumps({"routes": [
+                route_row(task="brief", provider="local.echo", model="echo-1",
+                          priority=1, weight=1.0),
+            ]}))
+        finally:
+            cli_conn.close()
+        for flag in ("--json", "--explain"):
+            code, _, err = run_cli(
+                ["--home", str(home), "model", "route", "--task", "brief", flag]
+            )
+            self.assertEqual(code, 0, err)
+        cli_conn = connect(home / "daythread.db")
+        try:
+            rows = cli_conn.execute(
+                "SELECT name FROM metrics WHERE name LIKE 'model.route.%'"
+            ).fetchall()
+            self.assertEqual(rows, [])
+        finally:
+            cli_conn.close()
+
+    def test_metric_name_sanitizes_provider_and_never_contains_prompt(self):
+        weird = RouteProvider("test.weird/provider", local=True)
+        gateway = models.ModelGateway(self.conn, {"test.weird/provider": weird})
+        self._configure({
+            "model.provider": "test.weird/provider",
+            "model.model": "w-1",
+            "model.prices": "",
+        })
+        self._routes(route_row(
+            task="brief", provider="test.weird/provider", model="w-1", priority=0
+        ))
+        canary = "PROMPT-CANARY-7f3a"
+        gateway.chat(
+            [{"role": "user", "content": canary}], task="brief", use_cache=False
+        )
+        names = self._route_names()
+        self.assertIn("model.route.selected.brief.test.weird_provider", names)
+        all_names = [row["name"] for row in self.conn.execute(
+            "SELECT name FROM metrics ORDER BY name"
+        )]
+        self.assertTrue(all(canary not in name for name in all_names))
+        self.assertTrue(all(" " not in name and "/" not in name for name in names))
+
+    def test_route_ledger_payload_unchanged(self):
+        self._routes(route_row(task="brief", provider="test.a", model="a-1", priority=0))
+        self.gateway.chat(self.messages, task="brief", use_cache=False)
+        rows = self.conn.execute(
+            "SELECT payload, taint FROM events WHERE source = 'model' "
+            "AND type = 'model.route.selected' ORDER BY rowid"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        payload = json.loads(rows[0]["payload"])
+        self.assertEqual(
+            set(payload),
+            {"task", "provider", "model", "reason", "fallback",
+             "degraded", "degraded_reason", "sensitivity"},
+        )
+        self.assertEqual(payload["provider"], "test.a")
+        self.assertEqual(payload["model"], "a-1")
+        self.assertEqual(rows[0]["taint"], "trusted")
+
+    def test_stream_emits_no_route_metrics_and_keeps_existing_counters(self):
+        self._configure({"model.prices": ""})
+        self._routes(route_row(task="brief", provider="test.a", model="a-1", priority=0))
+        chunks = list(self.gateway.stream(self.messages, task="brief"))
+        self.assertEqual("".join(chunks), "test.a:a-1")
+        self.assertEqual(self._route_names(), [])
+        self.assertEqual(self._metric("model.calls"), 1.0)
+        self.assertEqual(self._metric("model.streams"), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

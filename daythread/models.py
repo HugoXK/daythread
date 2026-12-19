@@ -1737,6 +1737,14 @@ class ModelGateway:
                 "sensitivity": sensitivity,
             },
         )
+        obs.incr(
+            self.conn,
+            "model.route.selected.{}.{}".format(
+                task, _route_metric_segment(provider)
+            ),
+        )
+        if decision["degraded"]:
+            obs.incr(self.conn, "model.route.degraded")
 
     def chat(
         self,
@@ -1765,7 +1773,13 @@ class ModelGateway:
             and (partition not in SENSITIVE_PARTITIONS
                  or _as_bool(config["cache_allow_sensitive"]))
         )
+        explain_started = time.monotonic()
         task, chain, decision = self._chat_chain(task, sensitivity, config)
+        obs.incr(
+            self.conn,
+            "model.route.explain_ms",
+            round((time.monotonic() - explain_started) * 1000.0, 3),
+        )
         if chain:
             self._record_route_selected(task, chain, decision, partition)
         degraded_call = bool(decision["degraded"])
@@ -1931,6 +1945,11 @@ class ModelGateway:
                                 "degraded": bool(degraded_call or degraded),
                                 "cost_usd": cost_usd,
                             },
+                        )
+                        if cost_usd is not None:
+                            obs.incr(self.conn, "model.route.cost_usd", cost_usd)
+                        obs.incr(
+                            self.conn, "model.route.latency_ms", response.latency_ms
                         )
                         return response
                     except _StructuredRefusal:
@@ -3327,6 +3346,10 @@ def _route_task(task: Any) -> str:
             )
         )
     return value
+
+
+def _route_metric_segment(value: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(value))
 
 
 def _validate_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
