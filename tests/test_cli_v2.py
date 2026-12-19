@@ -1,10 +1,16 @@
+import hashlib
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
 
+from daythread import obs
 from daythread.cli import main
+from daythread.db import connect
 
 
 def run_cli(argv):
@@ -120,6 +126,212 @@ class CliV2Test(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("sandbox_linux:", out)
         self.assertIn("hosts=unsupported", out)
+
+
+class RouteConfigAuditTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _set(self, key, value):
+        return run_cli(["--home", str(self.home), "config", "set", key, value])
+
+    def _conn(self):
+        return connect(self.home / "daythread.db")
+
+    def _route_rows(self, conn):
+        return conn.execute(
+            "SELECT * FROM audit WHERE action = 'model.route.updated' ORDER BY seq"
+        ).fetchall()
+
+    def _detail(self, row):
+        return json.loads(row["detail"])
+
+    def test_config_set_route_key_audits_hashes_not_value(self):
+        code, out, err = self._set("model.degrade_at_pct", "70")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "model.degrade_at_pct = 70\n")
+        samples = {
+            "model.provider": "local.echo",
+            "model.fallback": "local.ollama",
+            "model.routes": '{"routes": []}',
+            "model.route_health.window": "20",
+            "model.route_breaker": "local.ollama",
+            "model.breaker.failures": "4",
+            "model.breaker.cooldown_s": "60",
+            "model.prices": '{"local.echo": 0}',
+            "model.route_cost.weight": "0.25",
+            "model.egress": "deny",
+        }
+        for key, value in samples.items():
+            code, out, err = self._set(key, value)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "{} = {}\n".format(key, value))
+        conn = self._conn()
+        try:
+            rows = self._route_rows(conn)
+            self.assertEqual(
+                [row["target"] for row in rows],
+                ["model.degrade_at_pct"] + list(samples),
+            )
+            self.assertEqual(
+                self._detail(rows[0]),
+                {
+                    "changed": True,
+                    "old_sha256": None,
+                    "new_sha256": hashlib.sha256(b"70").hexdigest(),
+                },
+            )
+            for row, value in zip(rows[1:], samples.values()):
+                self.assertEqual(row["actor"], "user")
+                self.assertEqual(
+                    self._detail(row),
+                    {
+                        "changed": True,
+                        "old_sha256": None,
+                        "new_sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(),
+                    },
+                )
+            self.assertTrue(obs.verify_audit(conn)["ok"])
+        finally:
+            conn.close()
+
+    def test_config_set_repeated_route_value_writes_no_audit(self):
+        for _ in range(2):
+            code, out, err = self._set("model.degrade_at_pct", "70")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "model.degrade_at_pct = 70\n")
+        with mock.patch(
+            "daythread.cli.set_setting", side_effect=sqlite3.OperationalError("disk full")
+        ):
+            code, _, _ = self._set("model.fallback", "local.ollama")
+        self.assertNotEqual(code, 0)
+        conn = self._conn()
+        try:
+            rows = self._route_rows(conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["target"], "model.degrade_at_pct")
+            self.assertEqual(
+                conn.execute(
+                    "SELECT value FROM settings WHERE key = 'model.degrade_at_pct'"
+                ).fetchone()["value"],
+                "70",
+            )
+        finally:
+            conn.close()
+
+    def test_config_set_non_route_key_writes_no_route_audit(self):
+        writes = {
+            "budget.max_steps": "9",
+            "model.temperature": "0.5",
+            "model.model": "echo-2",
+            "proactivity.max_per_day": "3",
+            "db.encryption": "plaintext",
+        }
+        for key, value in writes.items():
+            code, out, err = self._set(key, value)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "{} = {}\n".format(key, value))
+        conn = self._conn()
+        try:
+            self.assertEqual(self._route_rows(conn), [])
+            for key, value in writes.items():
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT value FROM settings WHERE key = ?", (key,)
+                    ).fetchone()["value"],
+                    value,
+                )
+        finally:
+            conn.close()
+
+    def test_config_set_route_key_records_previous_hash(self):
+        first = '{"routes": []}'
+        second = '{"routes": [{"task": "brief", "provider": "local.echo", "model": "echo-1"}]}'
+        code, out, err = self._set("model.routes", first)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "model.routes = {}\n".format(first))
+        conn = self._conn()
+        try:
+            before = conn.execute(
+                "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        code, out, err = self._set("model.routes", second)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "model.routes = {}\n".format(second))
+        conn = self._conn()
+        try:
+            rows = self._route_rows(conn)
+            self.assertEqual(len(rows), 2)
+            first_row, second_row = rows
+            first_hash = hashlib.sha256(first.encode("utf-8")).hexdigest()
+            second_hash = hashlib.sha256(second.encode("utf-8")).hexdigest()
+            self.assertEqual(
+                self._detail(first_row),
+                {"changed": True, "old_sha256": None, "new_sha256": first_hash},
+            )
+            self.assertEqual(
+                self._detail(second_row),
+                {"changed": True, "old_sha256": first_hash, "new_sha256": second_hash},
+            )
+            self.assertEqual(second_row["seq"], before["seq"] + 1)
+            self.assertEqual(second_row["prev_hash"], before["hash"])
+            for row in rows:
+                self.assertEqual(row["actor"], "user")
+                self.assertEqual(row["target"], "model.routes")
+            for row in conn.execute("SELECT * FROM audit").fetchall():
+                self.assertNotIn(first, row["detail"] or "")
+                self.assertNotIn(second, row["detail"] or "")
+                self.assertNotIn(first, row["target"] or "")
+                self.assertNotIn(second, row["target"] or "")
+            verdict = obs.verify_audit(conn)
+            self.assertTrue(verdict["ok"], verdict)
+        finally:
+            conn.close()
+
+    def test_config_set_canary_never_in_audit_detail(self):
+        canary = "ROUTE-SECRET-CANARY-9c1e"
+        previous = '{"routes": []}'
+        value = (
+            '{"routes": [{"task": "brief", "provider": "%s", "model": "echo-1"}]}'
+            % canary
+        )
+        code, _, err = self._set("model.routes", previous)
+        self.assertEqual(code, 0, err)
+        code, out, err = self._set("model.routes", value)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "model.routes = {}\n".format(value))
+        self.assertNotIn(canary, err)
+        conn = self._conn()
+        try:
+            rows = self._route_rows(conn)
+            self.assertEqual(len(rows), 2)
+            detail = self._detail(rows[-1])
+            self.assertEqual(set(detail), {"changed", "old_sha256", "new_sha256"})
+            self.assertIs(detail["changed"], True)
+            self.assertEqual(
+                detail["old_sha256"],
+                hashlib.sha256(previous.encode("utf-8")).hexdigest(),
+            )
+            self.assertEqual(
+                detail["new_sha256"],
+                hashlib.sha256(value.encode("utf-8")).hexdigest(),
+            )
+            for row in conn.execute("SELECT * FROM audit").fetchall():
+                for column in row.keys():
+                    self.assertNotIn(canary, str(row[column]))
+            stored = conn.execute(
+                "SELECT value FROM settings WHERE key = 'model.routes'"
+            ).fetchone()["value"]
+            self.assertIn(canary, stored)
+            self.assertTrue(obs.verify_audit(conn)["ok"])
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

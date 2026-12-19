@@ -3141,6 +3141,19 @@ transcript.
 The match is on the final segment, not a substring: `budget.max_tokens` and
 `api.ui_embed_token` are a limit and a switch, not secrets, and stay readable.
 
+`config set` audits changes to the routing settings `model.provider`,
+`model.fallback`, `model.routes`, `model.route_health.window`,
+`model.route_breaker`, `model.breaker.failures`, `model.breaker.cooldown_s`,
+`model.prices`, `model.route_cost.weight`, `model.degrade_at_pct` and
+`model.egress`. A successful write that changes the stored value appends one
+audit row with action `model.route.updated`, actor `user`, target the setting
+key, and detail `{"changed": true, "old_sha256": <hex|null>, "new_sha256":
+<hex>}`. The two hashes are lowercase hex SHA-256 of the previous raw value
+(`null` when the key had no stored value) and the new raw value; the raw
+values never appear in the audit row. Setting the same value again, writing
+any other key (including `db.encryption`), or a failed write appends no
+`model.route.updated` row.
+
 ## Audit chain
 
 Migration v21 gives every `audit` row a `seq`, `prev_hash` and `hash`

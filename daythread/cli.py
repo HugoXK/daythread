@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import secrets
@@ -5620,6 +5621,29 @@ def _is_secret_setting(key: str) -> bool:
     )
 
 
+#: Routing settings whose changes append a ``model.route.updated`` audit row.
+_ROUTE_SETTINGS = frozenset(
+    {
+        "model.provider",
+        "model.fallback",
+        "model.routes",
+        "model.route_health.window",
+        "model.route_breaker",
+        "model.breaker.failures",
+        "model.breaker.cooldown_s",
+        "model.prices",
+        "model.route_cost.weight",
+        "model.degrade_at_pct",
+        "model.egress",
+    }
+)
+
+
+def _route_value_sha256(value: str) -> str:
+    """Lowercase hex SHA-256 of a raw routing setting value."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
 def _config(args: argparse.Namespace, conn, db_path: Optional[Path] = None) -> None:
     if args.config_cmd == "show":
         rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
@@ -5654,7 +5678,24 @@ def _config(args: argparse.Namespace, conn, db_path: Optional[Path] = None) -> N
             else:
                 set_setting(conn, args.key, value)
         else:
+            previous = get_setting(conn, args.key)
             set_setting(conn, args.key, args.value)
+            if args.key in _ROUTE_SETTINGS and previous != args.value:
+                obs.audit(
+                    conn,
+                    "model.route.updated",
+                    actor="user",
+                    target=args.key,
+                    detail={
+                        "changed": True,
+                        "old_sha256": (
+                            None
+                            if previous is None
+                            else _route_value_sha256(previous)
+                        ),
+                        "new_sha256": _route_value_sha256(args.value),
+                    },
+                )
         shown = "[REDACTED]" if _is_secret_setting(args.key) else args.value
         print("{} = {}".format(args.key, shown))
 
