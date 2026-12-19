@@ -330,6 +330,12 @@ Each seeded request compiles with `context.compile_context`, applies `context.ap
 
 `--self-test-fail {budget,citations,injection,latency}` flips one gate verdict after measurement without changing counts and exits non-zero; argparse errors exit `2`. The harness does not measure real provider tokenizers, wall-clock provider latency, or retention/quality of answers.
 
+## OAuth bench (offline harness)
+
+`scripts/bench_oauth.py` is the deterministic 100-cycle OAuth refresh harness (`#715`, slice S7 of `#89`). Run `python3 scripts/bench_oauth.py [--seed 0] [--json]`; it uses a temporary SQLite database and temporary home (never `$HOME`), makes zero network calls and is **outside bench-gate** (no baseline, scenario fixture or workflow change). A rotating fake token endpoint is passed as `connectors._get_token`'s opener and verifies each presented refresh token; every cycle bumps `token_version` by 1 and changes the stored refresh token, and the reuse probe replays the version-1 vault token and expects `oauth.TokenReused`, a disconnected connector row and `connector.token_reused` audit naming `presented_version` and `stored_version`.
+
+Four gates (`latency.p95_ms < 100.0`, `leaks.token_leaks == 0`, `rotation.rotation_ok == 100`, `reuse.reuse_detected == 1`) must all pass for exit `0`; `--self-test-fail {latency,leaks,rotation,reuse}` flips one gate after measurement and exits `1`; argparse errors exit `2`. `--json` prints format `daythread.oauth.bench.v1` with `seed`, `cycles`, `gates` (each gate's `pass` plus `p95_ms`/`limit_ms`, `token_leaks`, `rotation_ok`, `reuse_detected`), `passed` and `self_test_fail`; two runs with the same seed match except `p95_ms`. The harness measures local refresh wall time only and opens no socket.
+
 ## Chaos recovery harness
 
 The chaos/fault-injection harness and its recovery report run in CI through
