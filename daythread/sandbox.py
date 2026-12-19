@@ -247,8 +247,15 @@ def enforceability(
     name = "none" if backend_name in ("", "none", "off") else str(backend_name)
     if name == "none":
         return None
-    if name not in ("sandbox-exec", "docker", "bwrap", "landlock"):
+    if name not in ("sandbox-exec", "docker", "bwrap", "landlock", "job-object"):
         return "unknown sandbox backend: {}".format(backend_name)
+    if name == "job-object":
+        # Host-independent refusal matrix: limits and tree kill only, so any
+        # declared fs/network/env dimension refuses before a spawn. Whether
+        # Windows is actually available is a ``wrap_plan`` concern.
+        from . import sandbox_windows
+
+        return sandbox_windows.refusal(profile)
     hosts = profile.network_hosts
     if hosts:
         return "{} cannot express a host allowlist".format(name)
@@ -474,6 +481,9 @@ def wrap_plan(
     elif name == "landlock":
         argv = tuple(_landlock(command, home_path, temp_path, resolved, allow_network))
         env = _child_env(resolved, home_path, name, temp_path)
+    elif name == "job-object":
+        argv = tuple(_job_object(command, resolved, allow_network))
+        env = _child_env(resolved, home_path, name, temp_path)
     else:
         raise ValidationError("unknown sandbox backend: {}".format(selected))
     return SandboxPlan(
@@ -690,6 +700,36 @@ def docker_args(
         args += ["-e", name]
     args.append(image)
     return args
+
+
+def _job_object(
+    command: List[str],
+    profile: sandbox_profile.SandboxProfile,
+    allow_network: bool,
+) -> List[str]:
+    """Prefix the command with the Windows Job Object launcher.
+
+    The refusal matrix is host-independent and runs before the availability
+    check, so a declared fs/network/env dimension refuses with
+    ``SandboxUnsupported`` everywhere; a baseline profile off Windows raises
+    ``ValidationError`` naming Windows (never falls back to an unconfined run).
+    """
+    from . import sandbox_windows
+
+    refusal = sandbox_windows.refusal(profile, allow_network=allow_network)
+    if refusal:
+        raise SandboxUnsupported(refusal)
+    if platform.system() != "Windows":
+        raise ValidationError("job-object is only available on Windows")
+    encoded = sandbox_windows.encode_spec(sandbox_windows.job_spec(profile))
+    return [
+        sys.executable,
+        "-m",
+        "daythread.sandbox_windows",
+        "--spec",
+        encoded,
+        "--",
+    ] + list(command)
 
 
 def _sandbox_exec(

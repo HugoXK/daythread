@@ -195,5 +195,44 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual((stat.st_uid, stat.st_gid), (os.getuid(), os.getgid()))
 
 
+class SandboxEnforceabilityTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _plan(self, profile, allow_network=True):
+        set_setting(self.conn, "sandbox.backend", "job-object")
+        return sandbox.wrap_plan([sys.executable, "-m", "daythread.tool_runner"],
+                                 self.conn, self.home, profile=profile,
+                                 allow_network=allow_network)
+
+    def test_job_object_backend_refuses_declared_dimensions_and_is_windows_only(self):
+        from daythread.errors import SandboxUnsupported, ValidationError
+        from daythread.sandbox_profile import DEFAULT_PROFILE, SandboxProfile
+
+        limits = SandboxProfile(max_memory_mb=128, max_cpu_seconds=2, max_processes=4)
+        self.assertIsNone(sandbox.enforceability(DEFAULT_PROFILE, "job-object"))
+        self.assertIsNone(sandbox.enforceability(limits, "job-object"))
+        for profile, field in ((SandboxProfile(fs_read=("$HOME",)), "fs_read"),
+                               (SandboxProfile(fs_write=("$HOME",)), "fs_write"),
+                               (SandboxProfile(env_allow=("PATH",)), "env_allow"),
+                               (SandboxProfile(network_hosts=()), "network_hosts")):
+            with self.subTest(field=field):
+                self.assertIn(field, sandbox.enforceability(profile, "job-object"))
+        with mock.patch("daythread.sandbox.platform.system", return_value="Linux"):
+            with self.assertRaises(ValidationError) as caught:
+                self._plan(limits)
+            self.assertIn("Windows", str(caught.exception))
+            with self.assertRaises(SandboxUnsupported) as refused:
+                self._plan(SandboxProfile(fs_read=("$HOME",)))
+            self.assertIn("fs_read", str(refused.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
