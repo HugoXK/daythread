@@ -226,7 +226,6 @@ class SandboxEnforceabilityTest(unittest.TestCase):
         self.assertIsNone(sandbox.enforceability(limits, "job-object"))
         for profile, field in ((SandboxProfile(fs_read=("$HOME",)), "fs_read"),
                                (SandboxProfile(fs_write=("$HOME",)), "fs_write"),
-                               (SandboxProfile(env_allow=("PATH",)), "env_allow"),
                                (SandboxProfile(network_hosts=()), "network_hosts")):
             with self.subTest(field=field):
                 self.assertIn(field, sandbox.enforceability(profile, "job-object"))
@@ -255,7 +254,6 @@ class SandboxEnforceabilityTest(unittest.TestCase):
             limits,
             SandboxProfile(fs_read=("$HOME",)),
             SandboxProfile(fs_write=("$HOME",)),
-            SandboxProfile(env_allow=("PATH",)),
             SandboxProfile(network_hosts=()),
             SandboxProfile(network_hosts=("example.com",)),
         ]
@@ -269,6 +267,25 @@ class SandboxEnforceabilityTest(unittest.TestCase):
                         sandbox_windows.refusal(
                             profile, allow_network=allow_network),
                     )
+
+    def test_job_object_accepts_env_allow_in_plan(self):
+        from daythread.sandbox_profile import SandboxProfile
+
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        self.assertIsNone(sandbox.enforceability(profile, "job-object"))
+        with mock.patch("daythread.sandbox.platform.system", return_value="Windows"), \
+                mock.patch.dict(os.environ, {"DT_TOKEN": "s3cret",
+                                             "DT_CANARY": "no"}, clear=False):
+            plan = self._plan(profile)
+        self.assertEqual(plan.backend, "job-object")
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
+        self.assertNotIn("DT_CANARY", env)
+        self.assertEqual(env["HOME"], str(self.home.resolve()))
+        self.assertEqual(env["TMPDIR"], str((self.home / "tmp").resolve()))
+        allowed = set(sandbox.BASE_ENV) | {
+            "HOME", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "DT_TOKEN"}
+        self.assertTrue(set(env) <= allowed)
 
 
 class SandboxFallbackTest(unittest.TestCase):

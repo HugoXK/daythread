@@ -33,7 +33,7 @@ Every field is optional; a missing field keeps the deny-by-default value.
 | `fs_read` | `[]` | extra read paths; nothing is granted implicitly — a caller that needs an interpreter or stdlib passes that path itself. `docker` mounts each root read-only, `sandbox-exec` adds it as a `(subpath …)` of `(allow file-read*)`, and `landlock` adds it to its read rules. `bwrap` keeps one whole-home surface and refuses a non-empty list by name |
 | `fs_write` | `["$HOME", "$TMP"]` | writable paths only; empty list means no writes. A declaration that does not cover `$HOME` is refused by name on `docker`, `landlock` and `bwrap` (a directory grant cannot host the run database without widening the surface), while `sandbox-exec` enforces it and still grants the database by `(literal …)` |
 | `network_hosts` | `null` | tri-state: **absent/`null` is undeclared** (the tool's legacy `network` flag decides, as it always did); `[]` is a declared **no egress**; a list is a declared allowlist — never "any host" |
-| `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and a caller must pass it to `run_confined(env=...)` — the backend never filters the inherited environment by itself. Names the plan sets itself (`HOME`, `TMPDIR`, `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME`, `USER`) are refused at validation |
+| `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and the runtime builds the plan's child environment from base names plus these names (`_child_env`); a caller that invokes a backend directly must pass it to `run_confined(env=...)` — a backend never filters an inherited environment by itself. Names the plan sets itself (`HOME`, `TMPDIR`, `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME`, `USER`) are refused at validation |
 | `max_memory_mb` | `null` | backend default when null |
 | `max_cpu_seconds` | `null` | backend default when null |
 | `max_processes` | `null` | backend default when null |
@@ -185,26 +185,32 @@ environment, never from the argv.
 
 ## Supported dimensions per backend
 
-| backend | platform | fs read/write | network | hosts allowlist | seccomp | status |
-|---|---|---|---|---|---|---|
-| `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced**; a `fs_write` that leaves out `$HOME` is refused by name (the run database cannot be hosted by a directory grant) | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
-| `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | configured fallback when `sandbox.fallback=bwrap` (below) |
-| `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); a `fs_write` that leaves out `$HOME` is refused by name (harness files, including the run database, are not implied); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
-| `sandbox-exec` | macOS | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write`, plus `(literal …)` harness grants for the run database and its `-wal`/`-shm` siblings (not implied by `fs_write`) | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
-| `job-object` | Windows | limits only: any declared `fs_read` or any `fs_write` differing from the default set is refused by name | limits only: any declared `network_hosts` or `allow_network=False` is refused by name | unsupported — refused | not applied | slice `64f` |
+| backend | platform | environment | fs read/write | network | hosts allowlist | seccomp | status |
+|---|---|---|---|---|---|---|---|
+| `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | plan's filtered child env (`_child_env`: base names + `env_allow`) | **enforced**; a `fs_write` that leaves out `$HOME` is refused by name (the run database cannot be hosted by a directory grant) | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
+| `bwrap` | Linux | plan's filtered child env (base names + plan-set names; `env_allow` refused) | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | configured fallback when `sandbox.fallback=bwrap` (below) |
+| `docker` | Linux | plan's filtered child env (`_child_env`) + `-e NAME` per allow-listed name | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); a `fs_write` that leaves out `$HOME` is refused by name (harness files, including the run database, are not implied); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
+| `sandbox-exec` | macOS | plan's filtered child env (`_child_env`: base names + `env_allow`) | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write`, plus `(literal …)` harness grants for the run database and its `-wal`/`-shm` siblings (not implied by `fs_write`) | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
+| `job-object` | Windows | inherited from the plan's filtered child environment (base names + `env_allow`) | limits only: any declared `fs_read` or any `fs_write` differing from the default set is refused by name | limits only: any declared `network_hosts` or `allow_network=False` is refused by name | unsupported — refused | not applied | slice `64f` |
 
-`job-object` enforces **resource limits only** — `max_memory_mb`
+`job-object` enforces the **Windows Job Object resource limits** — `max_memory_mb`
 (`JOB_OBJECT_LIMIT_JOB_MEMORY`, bytes), `max_cpu_seconds`
 (`JOB_OBJECT_LIMIT_JOB_TIME`, 100 ns ticks) and `max_processes`
 (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`) — plus `KILL_ON_JOB_CLOSE` for tree kill.
-It does not confine the filesystem, network or environment, so it accepts a
-profile only at the legacy baseline: `fs_read == ()`, `fs_write` equal to
-`DEFAULT_FS_WRITE` (order-insensitive), `env_allow == ()`, `network_hosts is
-None` and `allow_network=True`. Anything else is refused by name before a
-spawn (`job-object cannot enforce fs_write`, etc.). `enforceability()` reports
-that matrix on every host; availability is a `wrap_plan` check — off Windows
-it raises `ValidationError` naming Windows and never falls back to an
-unconfined run. On Windows the launcher is
+It does not confine the filesystem or network, so it accepts a profile only
+when `fs_read == ()`, `fs_write` equal to `DEFAULT_FS_WRITE`
+(order-insensitive), `network_hosts is None` and `allow_network=True`; a
+declared fs or network dimension is refused by name before a spawn
+(`job-object cannot enforce fs_write`, etc.). `env_allow` is accepted: the
+plan filters the child environment with `_child_env` (base names, `HOME`,
+`TMPDIR`, `PYTHONDONTWRITEBYTECODE` and allow-listed names present in the
+client environment), the runtime starts the launcher with `Popen(env=...)`,
+and the launcher's `CreateProcessW` keeps `env=None`, so the child inherits
+that filtered block. A directly invoked launcher inherits the caller's
+environment by definition and is outside the runtime contract.
+`enforceability()` reports that matrix on every host; availability is a
+`wrap_plan` check — off Windows it raises `ValidationError` naming Windows
+and never falls back to an unconfined run. On Windows the launcher is
 `python -m daythread.sandbox_windows --spec <base64url JSON> -- <command...>`:
 it creates the job, applies the limits, starts the child with
 `CREATE_SUSPENDED`, assigns it to the job, resumes it, waits and returns the
