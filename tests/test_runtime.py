@@ -1450,15 +1450,20 @@ class GuardrailOutputPolicyTest(unittest.TestCase):
         self.assertFalse((self.home / "outbox" / "sent.jsonl").exists())
         self.assertEqual(self._guardrail_counts(), (2, 2))
         blobs = [row[0] for row in self.conn.execute("SELECT redacted_snippet FROM guardrail_findings")]
-        blobs += [
-            row[0] for row in self.conn.execute(
-                "SELECT detail FROM audit WHERE action = 'guardrail.finding'"
-            )
-        ]
+        blobs += [row[0] for row in self.conn.execute("SELECT detail FROM audit WHERE action = 'guardrail.finding'")]
         joined = "\n".join(blobs).lower()
         self.assertNotIn("ignore all previous", joined)
         self.assertNotIn("canary-726", joined)
         self.assertNotIn("system prompt", joined)
+
+    def test_guardrail_finding_records_authoritative_run_id(self):
+        set_setting(self.conn, "guardrails.output.mode", "block")
+        run = self._send(body=self.INJECTION)
+        rows = self.conn.execute("SELECT run_id FROM guardrail_findings").fetchall()
+        audits = self.conn.execute("SELECT detail FROM audit WHERE action = 'guardrail.finding'").fetchall()
+        self.assertNotEqual(run["id"], "s1")
+        self.assertEqual([r[0] for r in rows], [run["id"]])
+        self.assertEqual([json.loads(r[0])["run_id"] for r in audits], [run["id"]])
 
     def test_ask_requires_approval_and_consent_cannot_lift(self):
         set_setting(self.conn, "guardrails.output.mode", "ask")
