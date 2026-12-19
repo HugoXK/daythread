@@ -470,7 +470,7 @@ _LOCAL_RUNTIME_PROVIDERS = ("local.ollama", "local.llamacpp")
 def _local_provider_error(message: str, failure_class: str) -> ProviderError:
     """A ProviderError carrying the named local transport failure class."""
     error = ProviderError(message)
-    error.failure_class = failure_class or "provider_error"
+    setattr(error, "failure_class", failure_class or "provider_error")
     return error
 
 
