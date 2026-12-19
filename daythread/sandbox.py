@@ -236,13 +236,19 @@ def _run_db_literals(run_db: Path, home: Path) -> List[Path]:
 
 
 def enforceability(
-    profile: sandbox_profile.SandboxProfile, backend_name: str
+    profile: sandbox_profile.SandboxProfile,
+    backend_name: str,
+    *,
+    allow_network: bool = True,
 ) -> Optional[str]:
     """Why a backend would refuse this profile, or ``None`` when it can run it.
 
     Host-independent: the same answer ``wrap_plan`` gives, without spawning or
     probing.  ``dt doctor`` prints it per declared tool so an unenforceable
     declaration is visible before the step that would fail closed.
+    ``allow_network`` mirrors ``wrap_plan``'s argument: the default ``True``
+    keeps existing callers unchanged, and ``job-object`` refuses ``False`` the
+    same way the spawn path does.
     """
     name = "none" if backend_name in ("", "none", "off") else str(backend_name)
     if name == "none":
@@ -255,7 +261,7 @@ def enforceability(
         # Windows is actually available is a ``wrap_plan`` concern.
         from . import sandbox_windows
 
-        return sandbox_windows.refusal(profile)
+        return sandbox_windows.refusal(profile, allow_network=allow_network)
     hosts = profile.network_hosts
     if hosts:
         return "{} cannot express a host allowlist".format(name)

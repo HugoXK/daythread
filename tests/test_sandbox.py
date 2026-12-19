@@ -233,6 +233,38 @@ class SandboxEnforceabilityTest(unittest.TestCase):
                 self._plan(SandboxProfile(fs_read=("$HOME",)))
             self.assertIn("fs_read", str(refused.exception))
 
+    def test_enforceability_forwards_allow_network_to_job_object(self):
+        from daythread import sandbox_windows
+        from daythread.sandbox_profile import DEFAULT_PROFILE, SandboxProfile
+
+        self.assertIsNone(sandbox.enforceability(DEFAULT_PROFILE, "job-object"))
+        denied = sandbox.enforceability(
+            DEFAULT_PROFILE, "job-object", allow_network=False)
+        self.assertIsNotNone(denied)
+        self.assertIn("network", denied)
+        self.assertIn("allow_network=False", denied)
+        limits = SandboxProfile(
+            max_memory_mb=128, max_cpu_seconds=2, max_processes=4)
+        profiles = [
+            DEFAULT_PROFILE,
+            limits,
+            SandboxProfile(fs_read=("$HOME",)),
+            SandboxProfile(fs_write=("$HOME",)),
+            SandboxProfile(env_allow=("PATH",)),
+            SandboxProfile(network_hosts=()),
+            SandboxProfile(network_hosts=("example.com",)),
+        ]
+        for profile in profiles:
+            for allow_network in (True, False):
+                with self.subTest(profile=str(profile),
+                                  allow_network=allow_network):
+                    self.assertEqual(
+                        sandbox.enforceability(
+                            profile, "job-object", allow_network=allow_network),
+                        sandbox_windows.refusal(
+                            profile, allow_network=allow_network),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
