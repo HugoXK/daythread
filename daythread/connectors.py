@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import connector_adapter, connector_governor, controls, net, obs, syncops
+from . import connector_adapter, connector_governor, controls, net, obs, syncops, taint
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import EgressDenied, ProviderError, ValidationError
 
@@ -4269,6 +4269,13 @@ def sync(
                     utc_now(),
                 ),
             )
+            taint.record(
+                conn,
+                "connector_item",
+                item_key,
+                taint.UNTRUSTED,
+                source_event_id=external_id,
+            )
             if seen:
                 updated += 1
             else:
@@ -4291,6 +4298,13 @@ def sync(
             if cursor.rowcount == 0:
                 continue
             inserted += 1
+            taint.record(
+                conn,
+                "connector_item",
+                item_key,
+                taint.UNTRUSTED,
+                source_event_id=external_id,
+            )
         item_id = _det_id("{}:{}".format(connector_id, external_id))
         if kind == "calendar":
             conn.execute(
@@ -4350,6 +4364,13 @@ def sync(
                         payload.get("ts"),
                     ),
                 )
+            taint.record(
+                conn,
+                "message",
+                item_id,
+                taint.UNTRUSTED,
+                source_event_id=external_id,
+            )
         elif kind == "task":
             inserted_task = conn.execute(
                 """
