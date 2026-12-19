@@ -422,6 +422,8 @@ CREATE TABLE events (
 CREATE INDEX idx_events_tenant_ts ON events(tenant_id, ts);
 ```
 
+`events` 只追加，按 `prev_hash`/`hash` 成链。新的 `fact.added` 事件在写入时即对敏感事实脱敏：当 `sensitivity` 为 `health` 或 `secret` 时，`payload.value` 存储 `[redacted: sensitivity=<sensitivity>]`（与 evidence snippet 使用同一占位符），`facts.object` 与 evidence 的既有行为不变；`normal`/`pii` 事件仍写入原值。本变更不重写、不删除也不重算任何已有 `events` 行或哈希链；历史 ledger 的扫描与脱敏由 parent #114 另行跟踪。
+
 ### 5.2 事实
 
 ```sql
