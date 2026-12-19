@@ -2817,10 +2817,12 @@ def ask_tool_loop(
             return result("completed", response.text)
         if turn == max_turns:
             return result("max_turns", response.text or "")
+        # Only the first call gets a tool result; extras are recorded ignored
+        # by propose_tool_call, so keep unmatched ids out of the assistant turn.
         assistant = {
             "role": "assistant",
             "content": response.text or "",
-            "tool_calls": parsed,
+            "tool_calls": parsed[:1],
         }
         first = parsed[0]
         first_name = first.get("name") if isinstance(first.get("name"), str) else ""

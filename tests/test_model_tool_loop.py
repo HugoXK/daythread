@@ -394,6 +394,27 @@ class ToolLoopTest(ToolLoopBase):
             self.assertNotIn(marker, rendered)
         self.assertFalse((self.home / "notes" / "untrusted.md").exists())
 
+    def test_multi_call_reply_keeps_openai_wire_history_consistent(self):
+        set_setting(self.conn, "model.provider", "openai.compatible")
+        requests = []
+        replies = [{"content": "two", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "task.list", "arguments": "{}"}}, {"id": "c2", "type": "function", "function": {"name": "note.write", "arguments": '{"path":"w.md","content":"x"}'}}]}, {"content": "done"}]
+
+        def opener(request):
+            messages = json.loads(request.data)["messages"]
+            requests.append(messages)
+            for i, msg in enumerate(messages):
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    ids = {c["id"] for c in msg["tool_calls"]}
+                    got = {m.get("tool_call_id") for m in messages[i + 1:] if m.get("role") == "tool"}
+                    if ids - got:
+                        raise models.ProviderError("unmatched tool_calls: %r" % sorted(ids - got))
+            return json.dumps({"model": "fake-1", "choices": [{"message": replies.pop(0)}]}).encode()
+
+        provider = models.OpenAICompatibleProvider("https://example.invalid/v1", "k", opener=opener)
+        result = self._loop(provider, names=("task.list", "note.write"))
+        self.assertEqual((result["state"], result["text"], result["turns"], [(r["tool"], r["status"]) for r in self._rows()]), ("completed", "done", 2, [("task.list", "completed"), ("note.write", "ignored")]))
+        self.assertEqual(([c["id"] for m in requests[1] if m["role"] == "assistant" for c in m["tool_calls"]], [m["tool_call_id"] for m in requests[1] if m["role"] == "tool"]), (["c1"], ["c1"]))
+
 
 if __name__ == "__main__":
     unittest.main()

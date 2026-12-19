@@ -1,4 +1,4 @@
-"""Deterministic guardrail scanning, redacted recording, and status (#94 slice 1).
+"""Deterministic guardrail scanning, output policy, redacted recording and status.
 
 Two finding sources share one report. Secret and PII findings come straight from
 `dlp.scan` and keep their exact fields; injection findings come from the
@@ -7,23 +7,31 @@ the matched region, never the matched text.
 
 `record()` writes one row per finding and exactly one `guardrail.finding` audit
 row per finding in a single transaction; a failing audit write rolls the whole
-batch back. `status()` reads counts and the newest rows. This slice reports and
-records only: no runtime gate, no output policy, no canary tokens.
+batch back. `status()` reads counts and the newest rows. `policy()` applies the
+stored output mode (`off`/`warn`/`ask`/`block`) and an expiring per-rule
+allowlist to injection findings only; no canary tokens are added here.
 """
 
 from __future__ import annotations
 
+import json
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, NamedTuple, Pattern, Tuple
 from uuid import uuid4
 
 from . import dlp, obs
-from .db import utc_now
+from .db import get_setting, utc_now
 from .errors import ValidationError
 
 STAGES = ("input", "output")
 ACTIONS = ("block", "redact", "ask", "warn")
 SEVERITIES = ("low", "medium", "high")
+
+OUTPUT_SETTING = "guardrails.output.mode"
+OUTPUT_MODES = ("off", "warn", "ask", "block")
+DEFAULT_OUTPUT_MODE = "ask"
+ALLOWLIST_SETTING = "guardrails.allowlist"
 
 AUDIT_ACTION = "guardrail.finding"
 ACTOR = "guardrail"
@@ -136,6 +144,7 @@ RULES: Tuple[InjectionRule, ...] = (
         ),
     ),
 )
+RULE_IDS = tuple(rule.id for rule in RULES)
 
 
 def _finding_rule(finding: Dict[str, Any]) -> str:
@@ -264,6 +273,62 @@ def _snippet(
     return "".join(pieces)[:SNIPPET_MAX]
 
 
+def _allowlist_entries(conn) -> Dict[str, Tuple[str, datetime]]:
+    """Parse the expiring per-rule allowlist; any malformed entry fails closed."""
+    raw = str(get_setting(conn, ALLOWLIST_SETTING, "") or "").strip()
+    if not raw:
+        return {}
+    try:
+        loaded = json.loads(raw)
+    except ValueError as exc:
+        raise ValidationError("{} must be a JSON object: {}".format(ALLOWLIST_SETTING, exc))
+    if not isinstance(loaded, dict):
+        raise ValidationError("{} must be a JSON object".format(ALLOWLIST_SETTING))
+    entries: Dict[str, Tuple[str, datetime]] = {}
+    for rule_id, expiry in loaded.items():
+        if not isinstance(rule_id, str) or rule_id not in RULE_IDS:
+            raise ValidationError("{} has unknown rule id {!r}".format(ALLOWLIST_SETTING, rule_id))
+        if not isinstance(expiry, str) or not expiry.strip():
+            raise ValidationError("{} rule {!r} needs an ISO-8601 expiry string".format(ALLOWLIST_SETTING, rule_id))
+        try:
+            parsed = datetime.fromisoformat(expiry.strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise ValidationError("{} rule {!r} expiry must be ISO-8601".format(ALLOWLIST_SETTING, rule_id)) from None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValidationError("{} rule {!r} expiry must include a timezone".format(ALLOWLIST_SETTING, rule_id))
+        entries[rule_id] = (expiry, parsed)
+    return entries
+
+
+def policy(conn, text: str, now: Any = None) -> Dict[str, Any]:
+    """Apply the stored output mode and expiring allowlist to injection findings."""
+    raw_mode = get_setting(conn, OUTPUT_SETTING, DEFAULT_OUTPUT_MODE)
+    mode = str(raw_mode if raw_mode is not None else DEFAULT_OUTPUT_MODE).strip().lower()
+    if mode not in OUTPUT_MODES:
+        raise ValidationError("{} must be one of {} (got {!r})".format(OUTPUT_SETTING, ", ".join(OUTPUT_MODES), raw_mode))
+    if mode == "off":
+        return {"mode": "off", "action": "allow", "findings": [], "allowlisted": []}
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise ValidationError("now must be a timezone-aware datetime")
+    allowlist = _allowlist_entries(conn)
+    findings: List[Dict[str, Any]] = []
+    allowlisted: List[Dict[str, Any]] = []
+    for finding in scan(text, "output")["findings"]:
+        if "rule" not in finding:
+            continue  # DLP findings stay with `_dlp_gate`.
+        entry = allowlist.get(finding.get("rule"))
+        if entry is not None and entry[1] > now:
+            kept = dict(finding)
+            kept["allowlisted"] = True
+            kept["expires_at"] = entry[0]
+            allowlisted.append(kept)
+        else:
+            findings.append(finding)
+    action = mode if findings else "allow"
+    return {"mode": mode, "action": action, "findings": findings, "allowlisted": allowlisted}
+
 def record(
     conn,
     findings: Any,
@@ -306,6 +371,8 @@ def record(
     try:
         for finding, kind, severity, start, end in normalized:
             finding_id = uuid4().hex
+            allowlisted = finding.get("allowlisted") is True
+            row_action = "warn" if allowlisted else action
             if text is None:
                 snippet = "[REDACTED:{}]".format(kind)[:SNIPPET_MAX]
             else:
@@ -316,7 +383,7 @@ def record(
                 "stage": stage,
                 "kind": kind,
                 "severity": severity,
-                "action": action,
+                "action": row_action,
                 "redacted_snippet": snippet,
                 "created_at": created_at,
             }
@@ -335,21 +402,25 @@ def record(
                     row["created_at"],
                 ),
             )
+            detail = {
+                "finding_id": finding_id,
+                "stage": stage,
+                "kind": kind,
+                "severity": severity,
+                "action": row_action,
+                "run_id": run_id,
+                "rule": _finding_rule(finding),
+                "span": [start, end],
+            }
+            if allowlisted:
+                detail["allowlisted"] = True
+                detail["expires_at"] = finding.get("expires_at")
             obs.audit(
                 conn,
                 AUDIT_ACTION,
                 actor=ACTOR,
                 target=finding_id,
-                detail={
-                    "finding_id": finding_id,
-                    "stage": stage,
-                    "kind": kind,
-                    "severity": severity,
-                    "action": action,
-                    "run_id": run_id,
-                    "rule": _finding_rule(finding),
-                    "span": [start, end],
-                },
+                detail=detail,
                 commit=False,
             )
             rows.append(row)

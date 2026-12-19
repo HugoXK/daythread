@@ -194,10 +194,13 @@ masks every span from the findings, the full-text `dlp.scan` and the rule table
 with `[REDACTED:<kind>]`, so a stored row cannot reveal the matched region or a
 nearby secret.
 
-This slice only scans, records and reports: it wires no enforcement into
-`runtime._dlp_gate` or the outbound path and adds no canary tokens or allowlist.
-Slice 2 owns fail-closed enforcement on the runtime path, reusing this store.
 `dlp.py`, its detectors and its `redact()` semantics are unchanged.
+
+## 12. Guardrail output policy
+
+`guardrails.policy(conn, text, now=None)` applies `guardrails.output.mode` (`off`/`warn`/`ask`/`block`, default `ask`) and `guardrails.allowlist` (JSON object `{rule_id: ISO-8601 expiry with timezone}`) to injection findings from `scan(text, "output")`; secret/PII findings stay with `_dlp_gate`. `off` returns `allow` without reading the allowlist or scanning; `warn` proceeds, `ask` forces approval (standing consent cannot lift it), and `block` denies. The runtime gate runs only for external steps, after `_dlp_gate`; other risks are untouched. A finding covered by an entry whose expiry > `now` (the expiry instant is already expired) moves to `allowlisted` and is recorded with action `warn`, `allowlisted: true` and `expires_at` in the audit detail; expired or other-rule entries suppress nothing.
+
+Bad config (unknown mode, malformed/non-object allowlist, unknown rule id, non-string/naive expiry) raises `ValidationError`; policy or record failure denies the external step with no outbound side effect. `record()` writes one row and one audit row per finding in one transaction (all roll back on audit failure) and never stores raw text. This slice never rewrites or redacts the payload.
 
 ## Slice map
 

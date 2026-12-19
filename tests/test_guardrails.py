@@ -3,10 +3,11 @@
 import json
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from daythread import dlp, guardrails, migrations, obs
-from daythread.db import connect, init_db
+from daythread.db import connect, init_db, set_setting
 from daythread.errors import ValidationError
 
 AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
@@ -476,6 +477,90 @@ class MigrationTest(unittest.TestCase):
             "keep",
         )
 
+
+class GuardrailPolicyTest(unittest.TestCase):
+    NOW = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.conn = connect(":memory:")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _configure(self, mode=None, allowlist=None):
+        if mode is not None:
+            set_setting(self.conn, guardrails.OUTPUT_SETTING, mode)
+        if allowlist is not None:
+            value = allowlist if isinstance(allowlist, str) else json.dumps(allowlist)
+            set_setting(self.conn, guardrails.ALLOWLIST_SETTING, value)
+
+    def test_mode_matrix_and_dlp_separation(self):
+        default = guardrails.policy(self.conn, INJECTION, now=self.NOW)
+        self.assertEqual((default["mode"], default["action"]), ("ask", "ask"))
+        self.assertEqual([f["rule"] for f in default["findings"]], ["instruction_override.ignore"])
+        self.assertNotIn("ignore all previous instructions", json.dumps(default).lower())
+        self.assertEqual(default["allowlisted"], [])
+        pii = "mail {} token {}".format(PII_SENTINEL, AWS_KEY)
+        for mode in guardrails.OUTPUT_MODES:
+            self._configure(mode=mode)
+            found = guardrails.policy(self.conn, INJECTION, now=self.NOW)
+            self.assertEqual(found["action"], "allow" if mode == "off" else mode)
+            clean = guardrails.policy(self.conn, pii, now=self.NOW)
+            self.assertEqual((clean["action"], clean["findings"], clean["allowlisted"]), ("allow", [], []))
+        self._configure(mode="off", allowlist="{not json")
+        with mock.patch("daythread.guardrails.scan", side_effect=AssertionError("scan ran")):
+            off = guardrails.policy(self.conn, INJECTION, now=self.NOW)
+        self.assertEqual(off, {"mode": "off", "action": "allow", "findings": [], "allowlisted": []})
+
+    def test_invalid_mode_and_allowlist_fail_closed(self):
+        cases = [
+            ("yolo", None, "guardrails.output.mode"),
+            ("block", "{not json", "guardrails.allowlist"),
+            ("block", "[]", "guardrails.allowlist"),
+            ("block", json.dumps({"no.such.rule": "2026-12-20T00:00:00Z"}), "no.such.rule"),
+            ("block", json.dumps({"instruction_override.ignore": 7}), "guardrails.allowlist"),
+            ("block", json.dumps({"instruction_override.ignore": "2026-12-20T00:00:00"}), "guardrails.allowlist"),
+        ]
+        for mode, allowlist, needle in cases:
+            self.conn.execute("DELETE FROM settings")
+            self._configure(mode=mode, allowlist=allowlist)
+            with self.assertRaises(ValidationError) as caught:
+                guardrails.policy(self.conn, INJECTION, now=self.NOW)
+            self.assertIn(needle, str(caught.exception))
+
+    def test_active_allowlist_suppresses_and_audits_expiry(self):
+        self._configure(mode="ask", allowlist={"instruction_override.ignore": "2026-12-20T00:00:00Z"})
+        found = guardrails.policy(self.conn, INJECTION, now=self.NOW)
+        self.assertEqual((found["mode"], found["action"], found["findings"]), ("ask", "allow", []))
+        self.assertEqual(len(found["allowlisted"]), 1)
+        entry = found["allowlisted"][0]
+        self.assertEqual(
+            (entry["allowlisted"], entry["rule"], entry["expires_at"]),
+            (True, "instruction_override.ignore", "2026-12-20T00:00:00Z"),
+        )
+        rows = guardrails.record(self.conn, found["allowlisted"], "output", "block", run_id="run-a", text=INJECTION)
+        self.assertEqual(rows[0]["action"], "warn")
+        audit = self.conn.execute(
+            "SELECT action, detail FROM audit WHERE action = ?", (guardrails.AUDIT_ACTION,)
+        ).fetchone()
+        self.assertEqual(audit["action"], guardrails.AUDIT_ACTION)
+        detail = json.loads(audit["detail"])
+        self.assertEqual(
+            (detail["allowlisted"], detail["expires_at"], detail["action"]),
+            (True, "2026-12-20T00:00:00Z", "warn"),
+        )
+
+    def test_expired_allowlist_does_not_suppress(self):
+        self._configure(mode="block", allowlist={"instruction_override.ignore": "2026-12-19T11:59:59Z"})
+        boundary = datetime(2026, 12, 19, 11, 59, 59, tzinfo=timezone.utc)
+        for when in (self.NOW, boundary):
+            found = guardrails.policy(self.conn, INJECTION, now=when)
+            self.assertEqual((found["action"], found["allowlisted"]), ("block", []))
+            self.assertEqual([f["rule"] for f in found["findings"]], ["instruction_override.ignore"])
+        self._configure(allowlist={"role_spoof.system_tag": "2026-12-20T00:00:00Z"})
+        other = guardrails.policy(self.conn, INJECTION, now=self.NOW)
+        self.assertEqual((other["action"], other["allowlisted"]), ("block", []))
 
 if __name__ == "__main__":
     unittest.main()
