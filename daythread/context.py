@@ -1,22 +1,32 @@
-"""Deterministic context compiler for ``dt ask`` (#662, slice A of #93).
+"""Deterministic context compiler for ``dt ask`` (#662/#663, slices A/B of #93).
 
 Reads existing tables through their public helpers, renders a fixed-priority
-prompt within a token budget and records exactly what was left out.
+prompt within a token budget and records exactly what was left out. Slice B
+adds citable fact/evidence ids, citation post-processing and a persisted
+context manifest keyed by ``context_hash``.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
-from . import memory, models, obs, tasks
-from .db import canonical, get_setting
+from . import evidence, ledger, memory, models, obs, tasks
+from .db import canonical, get_setting, utc_now
 from .errors import ValidationError
 
 SYSTEM_HEADER = "You are Daythread. Use the context below."
+CITATION_INSTRUCTION = (
+    "Cite supporting items with their bracketed id, for example [fact:<id>] "
+    "or [evidence:<id>]. Only cite ids that appear in the context."
+)
+CITATION_RE = re.compile(r"\[(fact|evidence):([A-Za-z0-9_.:-]+)\]")
+EVIDENCE_PER_FACT = 3
 DEFAULT_CONTEXT_WINDOW = 8192
 DEFAULT_MAX_TOKENS = 1024
 MIN_CONTEXT_WINDOW = 256
@@ -25,9 +35,40 @@ DROP_SECTION_ORDER = ("runs", "calendar", "tasks", "facts")
 # error-taxonomy scan reads `"error": "..."` dict literals as error codes.
 UNAVAILABLE_ERROR = "unavailable"
 
+
 def estimate_tokens(text: str) -> int:
     """Conservative heuristic shared with ``models._estimate_tokens``."""
     return max(1, len(text) // 4) if text else 0
+
+
+def apply_citations(
+    text: str, allowed_ids: Optional[List[str]]
+) -> Tuple[str, List[str], List[str]]:
+    """Keep allowed citation tokens, strip invalid ones and report both.
+
+    Citation tokens are ``[fact:<id>]`` or ``[evidence:<id>]`` where ``<id>``
+    matches ``[A-Za-z0-9_.:-]+``. Other bracketed tokens are not citations and
+    stay untouched.
+    """
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    allowed = {str(item) for item in allowed_ids or []}
+    citations: List[str] = []
+    seen_valid = set()
+    invalid = set()
+
+    def replace(match: "re.Match[str]") -> str:
+        token = "{}:{}".format(match.group(1), match.group(2))
+        if token in allowed:
+            if token not in seen_valid:
+                seen_valid.add(token)
+                citations.append(token)
+            return match.group(0)
+        invalid.add(token)
+        return ""
+
+    cleaned = CITATION_RE.sub(replace, text)
+    return cleaned, citations, sorted(invalid)
 
 
 def _int_setting(conn: sqlite3.Connection, key: str, default: str) -> int:
@@ -103,6 +144,30 @@ def _fact_line(fact: Dict[str, Any]) -> str:
     )
 
 
+def _fact_items(conn: sqlite3.Connection, include_sensitive: bool) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    rows = memory.list_facts(conn, include_sensitive=include_sensitive, limit=50)
+    for fact in rows:
+        lines = [_fact_line(fact)]
+        evidence_ids: List[str] = []
+        for row in evidence.for_fact(conn, fact["id"])[:EVIDENCE_PER_FACT]:
+            identifier = "evidence:{}".format(row["id"])
+            lines.append("  [{}] {}".format(identifier, evidence.clip(row.get("snippet") or "")))
+            evidence_ids.append(identifier)
+        items.append(
+            {
+                "id": "fact:{}".format(fact["id"]),
+                "line": "\n".join(lines),
+                "evidence_ids": evidence_ids,
+            }
+        )
+    return items
+
+
+def _row_item(row: Dict[str, Any], builder: Any) -> Dict[str, Any]:
+    return {"id": row["id"], "line": builder(row), "evidence_ids": []}
+
+
 def _task_line(row: Dict[str, Any]) -> str:
     return "- [task:{}] {} (due: {})".format(row["id"], row["title"], row.get("due") or "none")
 
@@ -115,7 +180,22 @@ def _run_line(row: Dict[str, Any]) -> str:
     return "- [run:{}] {} {} {}".format(row["id"], row["tool"], row["state"], row["created_at"])
 
 
-def compile_context(
+def _state(header: str, items: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
+    available = items is not None
+    return {
+        "header": header,
+        "available": available,
+        "header_included": available,
+        "items": list(items or []),
+        "dropped_ids": [],
+    }
+
+
+def _system_prefix() -> str:
+    return SYSTEM_HEADER + "\n" + CITATION_INSTRUCTION
+
+
+def _compile_context(
     conn: sqlite3.Connection,
     text: str,
     *,
@@ -124,18 +204,13 @@ def compile_context(
     budget_tokens: Optional[int] = None,
     include_sensitive: bool = False,
 ) -> Dict[str, Any]:
-    """Compile a deterministic, budgeted context for one request.
-
-    Validation runs before any content table is read.  A retrieval failure in
-    one section degrades the compile instead of raising.
-    """
     budget = _resolve_budget(conn, budget_tokens)
     if not isinstance(task, str) or not task.strip():
         raise ValidationError("task must be a non-empty string")
     if not isinstance(text, str):
         text = "" if text is None else str(text)
     current = _utc(now)
-    request_tokens = estimate_tokens(SYSTEM_HEADER) + estimate_tokens(text)
+    request_tokens = estimate_tokens(_system_prefix()) + estimate_tokens(text)
     if request_tokens > budget:
         raise ValidationError("request exceeds context budget ({} > {})".format(request_tokens, budget))
 
@@ -151,27 +226,29 @@ def compile_context(
             errors.append({"section": name, "error": UNAVAILABLE_ERROR})
             return None
 
-    def _state(header: str, rows: Optional[List[Dict[str, Any]]], builder: Any) -> Dict[str, Any]:
-        available = rows is not None
-        return {
-            "header": header,
-            "available": available,
-            "header_included": available,
-            "items": [{"id": row["id"], "line": builder(row)} for row in rows or []],
-            "dropped_ids": [],
-        }
-
     state = {
         "facts": _state(
             "facts:",
-            retrieve("facts", lambda: memory.list_facts(conn, include_sensitive=include_sensitive, limit=50)),
-            _fact_line,
+            retrieve("facts", lambda: _fact_items(conn, include_sensitive)),
         ),
-        "tasks": _state("tasks:", retrieve("tasks", lambda: tasks.list_tasks(conn, limit=50)), _task_line),
+        "tasks": _state(
+            "tasks:",
+            retrieve(
+                "tasks",
+                lambda: [_row_item(row, _task_line) for row in tasks.list_tasks(conn, limit=50)],
+            ),
+        ),
         "calendar": _state(
-            "calendar:", retrieve("calendar", lambda: _calendar_rows(conn, current)), _event_line
+            "calendar:",
+            retrieve(
+                "calendar",
+                lambda: [_row_item(row, _event_line) for row in _calendar_rows(conn, current)],
+            ),
         ),
-        "runs": _state("runs:", retrieve("runs", lambda: _run_rows(conn)), _run_line),
+        "runs": _state(
+            "runs:",
+            retrieve("runs", lambda: [_row_item(row, _run_line) for row in _run_rows(conn)]),
+        ),
     }
     task_text = "task: {}".format(task)
     task_included = True
@@ -193,7 +270,8 @@ def compile_context(
             rendered = _section_text(name)
             if rendered:
                 parts.append(rendered)
-        return SYSTEM_HEADER if not parts else SYSTEM_HEADER + "\n\n" + "\n".join(parts)
+        prefix = _system_prefix()
+        return prefix if not parts else prefix + "\n\n" + "\n".join(parts)
 
     def _total_tokens() -> int:
         return estimate_tokens(_system_content()) + estimate_tokens(text)
@@ -207,6 +285,9 @@ def compile_context(
             item = data["items"].pop()
             dropped.append({"section": name, "id": item["id"]})
             data["dropped_ids"].append(item["id"])
+            for evidence_id in item.get("evidence_ids", []):
+                dropped.append({"section": name, "id": evidence_id})
+                data["dropped_ids"].append(evidence_id)
         if _total_tokens() > budget and data["header_included"]:
             data["header_included"] = False
             dropped.append({"section": name, "id": None})
@@ -220,6 +301,11 @@ def compile_context(
 
     system_content = _system_content()
     tokens = estimate_tokens(system_content) + estimate_tokens(text)
+    allowed_ids = sorted(
+        identifier
+        for item in state["facts"]["items"]
+        for identifier in [item["id"]] + list(item.get("evidence_ids", []))
+    )
     sections: List[Dict[str, Any]] = [
         {
             "name": "request",
@@ -254,18 +340,6 @@ def compile_context(
 
     messages = [{"role": "system", "content": system_content}, {"role": "user", "content": text}]
     context_hash = hashlib.sha256(canonical({"messages": messages}).encode("utf-8")).hexdigest()
-    detail = {
-        "sections": [section["name"] for section in sections if section["included"]],
-        "tokens": tokens,
-        "budget": budget,
-        "dropped": len(dropped),
-        "degraded": degraded,
-        "context_hash": context_hash,
-    }
-    obs.incr(conn, "context.compiled")
-    obs.incr(conn, "context.tokens", tokens)
-    obs.incr(conn, "context.dropped", len(dropped))
-    obs.audit(conn, "context.compiled", actor="agent", target=task, detail=detail)
     return {
         "messages": messages,
         "sections": sections,
@@ -275,7 +349,65 @@ def compile_context(
         "context_hash": context_hash,
         "degraded": degraded,
         "errors": errors,
+        "allowed_ids": allowed_ids,
     }
+
+
+def _record_observability(
+    conn: sqlite3.Connection,
+    result: Dict[str, Any],
+    task: str,
+    *,
+    citations: Optional[int],
+    invalid_citations: int,
+    manifest_id: Optional[str],
+) -> None:
+    obs.incr(conn, "context.compiled")
+    obs.incr(conn, "context.tokens", result["tokens"])
+    obs.incr(conn, "context.dropped", len(result["dropped"]))
+    if citations is not None:
+        obs.incr(conn, "context.citations", citations)
+        obs.incr(conn, "context.invalid_citations", invalid_citations)
+    detail = {
+        "sections": [section["name"] for section in result["sections"] if section["included"]],
+        "tokens": result["tokens"],
+        "budget": result["budget"],
+        "dropped": len(result["dropped"]),
+        "degraded": result["degraded"],
+        "context_hash": result["context_hash"],
+        "citations": 0 if citations is None else citations,
+        "invalid_citations": 0 if citations is None else invalid_citations,
+        "manifest_id": manifest_id,
+    }
+    obs.audit(conn, "context.compiled", actor="agent", target=task, detail=detail)
+
+
+def compile_context(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    task: str = "chat",
+    now: Optional[Any] = None,
+    budget_tokens: Optional[int] = None,
+    include_sensitive: bool = False,
+) -> Dict[str, Any]:
+    """Compile a deterministic, budgeted context for one request.
+
+    Validation runs before any content table is read.  A retrieval failure in
+    one section degrades the compile instead of raising.
+    """
+    result = _compile_context(
+        conn,
+        text,
+        task=task,
+        now=now,
+        budget_tokens=budget_tokens,
+        include_sensitive=include_sensitive,
+    )
+    _record_observability(
+        conn, result, task, citations=None, invalid_citations=0, manifest_id=None
+    )
+    return result
 
 
 def answer_with_context(
@@ -287,13 +419,78 @@ def answer_with_context(
     sensitivity: str = "normal",
     now: Optional[Any] = None,
     budget_tokens: Optional[int] = None,
+    run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compile context and answer through the gateway without response cache."""
-    compiled = compile_context(conn, text, task=task, now=now, budget_tokens=budget_tokens)
-    response = models.ModelGateway(conn, home=home).chat(
-        compiled["messages"], task=task, use_cache=False, sensitivity=sensitivity
+    """Compile context and answer through the gateway without response cache.
+
+    After a successful reply the answer text is cleaned of invalid citations,
+    one ``context_manifests`` row and one ``context.compiled`` ledger event are
+    written together, and the result carries ``citations``,
+    ``invalid_citations`` and ``manifest_id``.
+    """
+    compiled = _compile_context(
+        conn, text, task=task, now=now, budget_tokens=budget_tokens
     )
-    result = {"text": response.text, "provider": response.provider, "model": response.model}
+    try:
+        response = models.ModelGateway(conn, home=home).chat(
+            compiled["messages"], task=task, use_cache=False, sensitivity=sensitivity
+        )
+    except Exception:
+        _record_observability(
+            conn, compiled, task, citations=None, invalid_citations=0, manifest_id=None
+        )
+        raise
+    cleaned, citations, invalid_ids = apply_citations(response.text, compiled["allowed_ids"])
+    manifest_id = uuid4().hex
+    model_name = "{}:{}".format(response.provider, response.model)
+    payload = {
+        "context_hash": compiled["context_hash"],
+        "model": model_name,
+        "token_budget": compiled["budget"],
+        "sections": [section["name"] for section in compiled["sections"] if section["included"]],
+        "dropped": len(compiled["dropped"]),
+        "degraded": compiled["degraded"],
+        "citations": len(citations),
+        "invalid_citations": len(invalid_ids),
+    }
+    try:
+        with ledger.event_append_lock():
+            conn.execute(
+                "INSERT INTO context_manifests("
+                "id, run_id, model, token_budget, sections_json, dropped_json, "
+                "context_hash, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    manifest_id,
+                    run_id,
+                    model_name,
+                    compiled["budget"],
+                    canonical(compiled["sections"]),
+                    canonical(compiled["dropped"]),
+                    compiled["context_hash"],
+                    utc_now(),
+                ),
+            )
+            ledger.append_event(conn, "model", "context.compiled", payload, commit=False)
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    _record_observability(
+        conn,
+        compiled,
+        task,
+        citations=len(citations),
+        invalid_citations=len(invalid_ids),
+        manifest_id=manifest_id,
+    )
+    result: Dict[str, Any] = {
+        "text": cleaned,
+        "provider": response.provider,
+        "model": response.model,
+        "citations": citations,
+        "invalid_citations": invalid_ids,
+        "manifest_id": manifest_id,
+    }
     for key in ("sections", "dropped", "tokens", "budget", "context_hash", "degraded", "errors"):
         result[key] = compiled[key]
     return result
