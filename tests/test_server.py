@@ -1,3 +1,4 @@
+import io
 import json
 import re
 import tempfile
@@ -5,11 +6,13 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import crypto, receipt, runtime
-from daythread.db import canonical, connect, init_db, utc_now
+from daythread.db import canonical, connect, init_db, set_setting, utc_now
 from daythread.server import ApiServer
 
 
@@ -714,6 +717,139 @@ class ServerTest(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(raw["args"]["password"], credential)
+
+    def test_models_route_returns_decision_without_provider_call(self):
+        conn = connect(self.db_path)
+        try:
+            events_before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            audit_before = conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'model.completed'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        with mock.patch(
+            "daythread.net.fetch", side_effect=AssertionError("provider call")
+        ):
+            status, decision = self.request("GET", "/v1/models/route?task=brief")
+        self.assertEqual(status, 200)
+        self.assertEqual(decision["task"], "brief")
+        self.assertIsInstance(decision["candidates"], list)
+        self.assertEqual(decision["fallback"], "static-chain")
+        for key in (
+            "degraded",
+            "degraded_reason",
+            "spent_today_tokens",
+            "budget_tokens",
+        ):
+            self.assertIn(key, decision)
+        conn = connect(self.db_path)
+        try:
+            events_after = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            audit_after = conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'model.completed'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(events_after, events_before)
+        self.assertEqual(audit_after, audit_before)
+
+    def test_models_route_requires_task_and_valid_sensitivity(self):
+        status, body = self.request("GET", "/v1/models/route")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("task", body["detail"])
+
+        status, body = self.request("GET", "/v1/models/route?task=")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("task", body["detail"])
+
+        status, body = self.request("GET", "/v1/models/route?task=nope")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("nope", body["detail"])
+        for task in ("chat", "brief", "extract", "plan", "classify"):
+            self.assertIn(task, body["detail"])
+
+        status, body = self.request(
+            "GET", "/v1/models/route?task=brief&sensitivity=secretly"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("sensitivity", body["detail"])
+        self.assertIn("secretly", body["detail"])
+        for partition in ("normal", "pii", "health", "secret"):
+            self.assertIn(partition, body["detail"])
+
+    def test_models_route_selected_candidate_matches_cli_decision(self):
+        from daythread.cli import main
+
+        conn = connect(self.db_path)
+        try:
+            set_setting(
+                conn,
+                "model.routes",
+                json.dumps(
+                    {
+                        "routes": [
+                            {
+                                "task": "brief",
+                                "provider": "local.echo",
+                                "model": "echo-1",
+                                "priority": 1,
+                                "weight": 2.0,
+                                "local_only": False,
+                                "max_cost": 0.0,
+                                "max_latency_ms": 500,
+                            }
+                        ]
+                    }
+                ),
+            )
+        finally:
+            conn.close()
+        status, decision = self.request("GET", "/v1/models/route?task=brief")
+        self.assertEqual(status, 200)
+        selected = [item for item in decision["candidates"] if item["selected"]]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["provider"], "local.echo")
+        self.assertEqual(selected[0]["model"], "echo-1")
+        self.assertTrue(selected[0]["reason"])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(
+                [
+                    "--home",
+                    str(self.home),
+                    "--db",
+                    str(self.db_path),
+                    "model",
+                    "route",
+                    "--task",
+                    "brief",
+                    "--json",
+                ]
+            )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(json.loads(out.getvalue()), decision)
+
+    def test_models_route_is_listed_in_openapi(self):
+        status, document = self.request("GET", "/v1/openapi.json")
+        self.assertEqual(status, 200)
+        operation = document["paths"]["/v1/models/route"]["get"]
+        self.assertTrue(operation["summary"])
+        parameters = {item["name"]: item for item in operation["parameters"]}
+        self.assertTrue(parameters["task"]["required"])
+        self.assertEqual(
+            parameters["task"]["schema"]["enum"],
+            ["chat", "brief", "extract", "plan", "classify"],
+        )
+        self.assertFalse(parameters["sensitivity"].get("required", False))
+        self.assertEqual(
+            parameters["sensitivity"]["schema"]["enum"],
+            ["normal", "pii", "health", "secret"],
+        )
+        self.assertEqual(parameters["sensitivity"]["schema"]["default"], "normal")
 
 
 class AuthFailureAuditTest(unittest.TestCase):
