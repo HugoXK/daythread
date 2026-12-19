@@ -35,6 +35,7 @@ from . import (
     connector_trust,
     connectors,
     consent,
+    context,
     controls,
     crypto,
     dlp,
@@ -1422,6 +1423,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="normal",
         help="sensitivity partition the prompt belongs to (default: normal)",
     )
+    ask.add_argument(
+        "--context",
+        action="store_true",
+        help="assemble compiled local context for the ask",
+    )
+    ask.add_argument(
+        "--explain-context",
+        action="store_true",
+        help="print the context plan without calling a provider",
+    )
 
     model = sub.add_parser("model", help="model gateway configuration and usage")
     model_sub = model.add_subparsers(dest="model_cmd", required=True)
@@ -2172,6 +2183,79 @@ def _fail(exc: DaythreadError, args: argparse.Namespace) -> int:
     return exc.exit_code
 
 
+def _ask(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.context and args.explain_context:
+        raise ValidationError("--context and --explain-context cannot be combined")
+    if args.context and args.stream:
+        raise ValidationError("--context and --stream cannot be combined")
+    if args.explain_context and args.stream:
+        raise ValidationError("--explain-context and --stream cannot be combined")
+    if args.context and getattr(args, "schema", None):
+        raise ValidationError("--context and --schema cannot be combined")
+    if args.explain_context:
+        result = context.compile_context(conn, args.text, task=args.task)
+        if args.as_json:
+            _print_json({k: v for k, v in result.items() if k != "messages"})
+        else:
+            _print_context_explain(result)
+        return
+    if args.context:
+        result = context.answer_with_context(
+            conn,
+            home,
+            args.text,
+            task=args.task,
+            sensitivity=args.sensitivity,
+        )
+        if args.as_json:
+            _print_json({k: v for k, v in result.items() if k != "messages"})
+        else:
+            print(result["text"])
+        return
+    if args.stream:
+        for chunk in models.ask_stream(conn, args.text, task=args.task, home=home):
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+        print()
+        return
+    response = models.ask(
+        conn,
+        args.text,
+        task=args.task,
+        use_cache=not args.no_cache,
+        home=home,
+        sensitivity=args.sensitivity,
+    )
+    if args.as_json:
+        _print_json(response.to_dict())
+    else:
+        print(response.text)
+
+
+def _print_context_explain(result: Dict[str, Any]) -> None:
+    print(
+        "budget={} tokens={} degraded={} context_hash={}".format(
+            result["budget"],
+            result["tokens"],
+            str(bool(result["degraded"])).lower(),
+            result["context_hash"],
+        )
+    )
+    for section in result["sections"]:
+        print(
+            "section={} priority={} tokens={} items={} dropped={}".format(
+                section["name"],
+                section["priority"],
+                section["tokens"],
+                section["items"],
+                len(section["dropped_ids"]),
+            )
+        )
+    for item in result["dropped"]:
+        identifier = "null" if item["id"] is None else item["id"]
+        print("dropped: {}:{}".format(item["section"], identifier))
+
+
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:
     cmd = args.cmd
     if cmd == "init":
@@ -2385,26 +2469,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "export":
         _export(args, conn)
     elif cmd == "ask":
-        if args.stream:
-            for chunk in models.ask_stream(
-                conn, args.text, task=args.task, home=home
-            ):
-                sys.stdout.write(chunk)
-                sys.stdout.flush()
-            print()
-        else:
-            response = models.ask(
-                conn,
-                args.text,
-                task=args.task,
-                use_cache=not args.no_cache,
-                home=home,
-                sensitivity=args.sensitivity,
-            )
-            if args.as_json:
-                _print_json(response.to_dict())
-            else:
-                print(response.text)
+        _ask(args, conn, home)
     elif cmd == "model":
         _model(args, conn, home)
     elif cmd == "mcp":

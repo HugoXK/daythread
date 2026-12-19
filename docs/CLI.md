@@ -19,7 +19,7 @@
 | `dt guardrail status [--limit N] [--json]` | counts and recent recorded guardrail findings (redacted) |
 | `dt demo` | seed a demo dataset |
 | `dt brief [--kind morning\|evening] [--length short\|standard\|long] [--deliver]` | structured, cited brief |
-| `dt ask <text> [--stream] [--sensitivity P]` | model gateway (local echo by default) |
+| `dt ask <text> [--stream] [--sensitivity P] [--context] [--explain-context]` | model gateway (local echo by default); `--context` adds budgeted local context (see below) |
 | `dt task list [--json]` | list local tasks |
 | `dt model list\|usage` | model config and usage |
 | `dt model cache stats` / `cache clear [--partition P] [--expired-only]` | inspect or clear the response cache (see below) |
@@ -64,6 +64,57 @@ dt model cache clear --expired-only  # drop only cold rows
 so a cleared entry is re-fetched on the next identical prompt; nothing
 canonical is deleted. A full clear is audited as `model.cache_cleared` with the
 removed count, and the partition is recorded when one was named.
+
+## Context compilation
+
+`dt ask --context <text>` (or `context.compile_context`) assembles a deterministic,
+budgeted prompt from local facts, open tasks, the next two UTC days of calendar
+events and the five most recent runs. The fixed section order and priority is
+`request` (0), `task` (1), `facts` (2), `tasks` (3), `calendar` (4), `runs` (5).
+Facts are ordered by `updated_at DESC, id DESC` and exclude sensitive
+(`secret`/`health`) entries; tasks use the open-task order; calendar events must
+start within `[UTC day start, UTC day start + 2 days)` and are ordered by
+`start, id`; runs are ordered by `created_at DESC, id DESC`. Rendering is
+`- [fact:<id>] <subject_type>:<subject_id> <predicate> = <canonical object>`,
+`- [task:<id>] <title> (due: <due|none>)`, `- [event:<id>] <start> <title>` and
+`- [run:<id>] <tool> <state> <created_at>` under their section header.
+
+The output budget defaults to `model.context_window - model.max_tokens`.
+`model.context_window` defaults to `8192` and must be an integer `>= 256`;
+`model.max_tokens` defaults to `1024` and is the output reserve. A non-positive
+default budget is refused, as is an explicit `budget_tokens` argument that is
+not a positive integer. Validation happens before any table read.
+
+When the prompt exceeds the budget, the lowest-priority content is dropped
+first: items in `runs`, then `calendar`, then `tasks`, then `facts` (last item
+in returned order within a section), then the `task` line. The `request` — the
+fixed safety header plus the user text — is never dropped; if it alone exceeds
+the budget the call fails before any provider call. Each dropped item is
+recorded as `<section>:<item id>`; exhausting a section's items and still
+needing room drops that section's header as `<section>:null`. Empty or
+header-only sections still render their header line (no `none` placeholder)
+and count toward the budget until the whole section is dropped. `facts`,
+`tasks`, `calendar` and `runs` are each read inside a table-error guard: a
+failed read marks the compile `degraded` with `{"section": ..., "error":
+"unavailable"}`, leaves the other sections intact and still audits the compile.
+Audit detail and metrics record section names, token/budget counts, drop count,
+degraded flag and `context_hash`, never fact objects, task/event titles, run
+arguments or the user text.
+
+`dt ask --context` bypasses the model response cache (stale facts are never
+served) and prints only the reply; with root `--json` it prints the result
+object **without** `messages`, so fact objects are never dumped to stdout.
+`--context` cannot be combined with `--explain-context`, `--stream` or
+`--schema`; those conflicts fail before compiling or calling a provider.
+`--no-cache` is accepted with `--context` but changes nothing. `--task` and
+`--sensitivity` pass through.
+
+`dt ask --explain-context` compiles and prints the plan without calling any
+provider: `budget=<n> tokens=<n> degraded=<true|false> context_hash=<hex>`, one
+`section=<name> priority=<p> tokens=<n> items=<n> dropped=<n>` line per section
+in priority order, then `dropped: <section>:<id>` per dropped item (`null` for
+a dropped header; `<id>` for an item). With `--json` it prints the compile
+result object with `messages` omitted.
 
 ## Task model routing
 
