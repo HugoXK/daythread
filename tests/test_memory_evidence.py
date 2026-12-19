@@ -441,5 +441,192 @@ class MigrationRedactionTest(unittest.TestCase):
         self.assertEqual(leaked, 0)
 
 
+class EventPayloadRedactionTest(unittest.TestCase):
+    """New ``fact.added`` events redact sensitive values (#714, #114 slice S5).
+
+    The evidence snippet already stores a placeholder for ``health``/``secret``;
+    the append-only ``events`` ledger used to keep the raw value.  These tests
+    pin the forward-write half: new events carry the placeholder, the fact row
+    stays raw, and historical events are not rewritten.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _fact_added(self):
+        row = self.conn.execute(
+            "SELECT id, source, type, payload, taint, prev_hash, hash FROM events"
+            " WHERE type = 'fact.added' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        return row
+
+    def _payload(self, row):
+        return json.loads(row["payload"])
+
+    def _all_event_payloads(self):
+        return [
+            row["payload"]
+            for row in self.conn.execute("SELECT payload FROM events").fetchall()
+        ]
+
+    def test_new_secret_event_payload_redacts_value(self):
+        raw = "sk-live-CANARY-1234567890"
+        fact = memory.add_fact(
+            self.conn,
+            "person",
+            "u1",
+            "password",
+            raw,
+            sensitivity="secret",
+            taint="untrusted",
+        )
+        row = self._fact_added()
+        payload = self._payload(row)
+        self.assertEqual(payload["value"], "[redacted: sensitivity=secret]")
+        self.assertEqual(payload["predicate"], "password")
+        self.assertEqual(payload["sensitivity"], "secret")
+        self.assertEqual(row["source"], "user")
+        self.assertEqual(row["type"], "fact.added")
+        self.assertEqual(row["taint"], "untrusted")
+        for stored in self._all_event_payloads():
+            self.assertNotIn(raw, stored)
+        self.assertEqual(fact["object"], raw)
+        self.assertEqual(memory.get_fact(self.conn, fact["id"])["object"], raw)
+
+    def test_new_health_event_payload_redacts_value(self):
+        raw = "diagnosed with condition X"
+        memory.add_fact(
+            self.conn, "person", "u1", "diagnosis", raw, sensitivity="health"
+        )
+        row = self._fact_added()
+        payload = self._payload(row)
+        self.assertEqual(payload["value"], "[redacted: sensitivity=health]")
+        self.assertEqual(payload["sensitivity"], "health")
+        for stored in self._all_event_payloads():
+            self.assertNotIn(raw, stored)
+
+    def test_normal_and_pii_event_payload_keeps_value(self):
+        normal_raw = "co-founder"
+        pii_raw = "maya@example.com"
+        memory.add_fact(
+            self.conn, "person", "u1", "role", normal_raw, sensitivity="normal"
+        )
+        payload = self._payload(self._fact_added())
+        self.assertEqual(payload["value"], normal_raw)
+        self.assertEqual(payload["sensitivity"], "normal")
+        memory.add_fact(
+            self.conn, "person", "u1", "email", pii_raw, sensitivity="pii"
+        )
+        payload = self._payload(self._fact_added())
+        self.assertEqual(payload["value"], pii_raw)
+        self.assertEqual(payload["sensitivity"], "pii")
+        self.assertTrue(
+            any(normal_raw in stored for stored in self._all_event_payloads())
+        )
+        self.assertTrue(
+            any(pii_raw in stored for stored in self._all_event_payloads())
+        )
+
+    def test_redaction_does_not_rewrite_existing_ledger_events(self):
+        raw_old = "sk-live-historical-1234567890"
+        old_payload = json.dumps(
+            {
+                "subject_type": "person",
+                "subject_id": "u0",
+                "predicate": "password",
+                "value": raw_old,
+                "sensitivity": "secret",
+                "supersedes": None,
+            }
+        )
+        self.conn.execute(
+            "INSERT INTO events(id, ts, source, type, payload, taint, prev_hash, hash)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "evt-history",
+                "2026-12-01T00:00:00+00:00",
+                "user",
+                "fact.added",
+                old_payload,
+                "trusted",
+                "",
+                "seed-hash",
+            ),
+        )
+        self.conn.commit()
+        before = dict(
+            self.conn.execute(
+                "SELECT payload, hash, prev_hash FROM events WHERE id = 'evt-history'"
+            ).fetchone()
+        )
+        memory.add_fact(
+            self.conn,
+            "person",
+            "u2",
+            "password",
+            "sk-live-new-1234567890",
+            sensitivity="secret",
+        )
+        after = dict(
+            self.conn.execute(
+                "SELECT payload, hash, prev_hash FROM events WHERE id = 'evt-history'"
+            ).fetchone()
+        )
+        self.assertEqual(after, before)
+        self.assertEqual(after["payload"], old_payload)
+        self.assertEqual(after["hash"], "seed-hash")
+        new_row = self._fact_added()
+        self.assertNotEqual(new_row["id"], "evt-history")
+        self.assertEqual(new_row["prev_hash"], "seed-hash")
+
+    def test_event_snippet_for_redacted_fact_has_no_secret(self):
+        secret_raw = "sk-live-CANARY-1234567890"
+        memory.add_fact(
+            self.conn, "person", "u1", "password", secret_raw, sensitivity="secret"
+        )
+        snippet = evidence._event_snippet(self._payload(self._fact_added()))
+        # ``_event_snippet`` renders ``canonical(value)``; canonical JSON-encodes
+        # the placeholder string, hence the existing quotes around it.
+        self.assertEqual(snippet, 'password = "[redacted: sensitivity=secret]"')
+        self.assertIn("[redacted: sensitivity=secret]", snippet)
+        self.assertNotIn(secret_raw, snippet)
+        health_raw = "diagnosed with condition Y"
+        memory.add_fact(
+            self.conn, "person", "u1", "diagnosis", health_raw, sensitivity="health"
+        )
+        snippet = evidence._event_snippet(self._payload(self._fact_added()))
+        self.assertEqual(snippet, 'diagnosis = "[redacted: sensitivity=health]"')
+        self.assertIn("[redacted: sensitivity=health]", snippet)
+        self.assertNotIn(health_raw, snippet)
+
+    def test_secret_fact_object_and_evidence_unchanged(self):
+        raw = "sk-live-CANARY-1234567890"
+        fact = memory.add_fact(
+            self.conn, "person", "u1", "password", raw, sensitivity="secret"
+        )
+        self.assertEqual(fact["object"], raw)
+        self.assertEqual(memory.get_fact(self.conn, fact["id"])["object"], raw)
+        rows = evidence.for_fact(self.conn, fact["id"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["snippet"], "[redacted: sensitivity=secret]")
+        self.assertNotIn(raw, rows[0]["snippet"])
+        primary = self.conn.execute(
+            "SELECT primary_evidence_id FROM facts WHERE id = ?", (fact["id"],)
+        ).fetchone()[0]
+        self.assertEqual(primary, rows[0]["id"])
+        leaked = self.conn.execute(
+            "SELECT COUNT(*) FROM evidence WHERE snippet LIKE ?", ("%" + raw + "%",)
+        ).fetchone()[0]
+        self.assertEqual(leaked, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
