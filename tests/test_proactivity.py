@@ -2392,3 +2392,243 @@ class DigestTest(unittest.TestCase):
         again = json.loads(out)
         self.assertEqual((again["attempted"], again["delivered"]), (0, 0))
         self.assertEqual(runs_path.read_text(encoding="utf-8"), "x")
+
+
+class QuietTravelCliTest(unittest.TestCase):
+    """#716: manage quiet windows and travel periods through helpers and CLI."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.home = Path(self.tmp.name) / "cli-home"
+        code, _, err = _run_cli(["--home", str(self.home), "init"])
+        self.assertEqual(code, 0, err)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _cli(self, argv, as_json=True):
+        prefix = ["--home", str(self.home)] + (["--json"] if as_json else [])
+        return _run_cli(prefix + argv)
+
+    def _rows(self, table, path=None):
+        conn = connect(path or (self.home / "daythread.db"))
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) AS n FROM {}".format(table)
+            ).fetchone()["n"]
+        finally:
+            conn.close()
+
+    def _assert_validation_error(self, argv, needle):
+        code, _, err = self._cli(argv)
+        self.assertNotEqual(code, 0, err)
+        self.assertNotIn("Traceback", err)
+        docs = []
+        for line in err.splitlines():
+            try:
+                docs.append(json.loads(line))
+            except ValueError:
+                pass
+        docs = [d for d in docs if isinstance(d, dict) and d.get("code")]
+        self.assertTrue(docs, err)
+        self.assertEqual(docs[0]["code"], "validation_error")
+        self.assertIn(needle, docs[0]["detail"])
+
+    def test_remove_quiet_window_and_missing_raises(self):
+        first = proactivity.add_quiet_window(
+            self.conn, "2026-12-20T09:00", "2026-12-20T11:00",
+            "America/New_York", "deep work",
+        )
+        second = proactivity.add_quiet_window(
+            self.conn, "2026-12-21T09:00", "2026-12-21T10:00", "UTC", "write"
+        )
+        removed = proactivity.remove_quiet_window(self.conn, first["id"])
+        self.assertEqual(removed, first)
+        self.assertEqual(
+            (removed["start_utc"], removed["end_utc"]),
+            ("2026-12-20T14:00:00Z", "2026-12-20T16:00:00Z"),
+        )
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_quiet_windows(self.conn)],
+            [second["id"]],
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.remove_quiet_window(self.conn, first["id"])
+        self.assertIn(first["id"], str(ctx.exception))
+        for bad in ("", None, "missing-id"):
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.remove_quiet_window(self.conn, bad)
+            self.assertIn(repr(bad), str(ctx.exception))
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_quiet_windows(self.conn)],
+            [second["id"]],
+        )
+        self.assertEqual(self._rows("quiet_windows", self.db_path), 1)
+
+    def test_remove_travel_period_and_missing_raises(self):
+        first = proactivity.add_travel_period(
+            self.conn, "2026-12-21", "2026-12-24", "Asia/Tokyo"
+        )
+        second = proactivity.add_travel_period(
+            self.conn, "2026-12-28", "2026-12-30", "UTC"
+        )
+        removed = proactivity.remove_travel_period(self.conn, first["id"])
+        self.assertEqual(removed, first)
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_travel_periods(self.conn)],
+            [second["id"]],
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.remove_travel_period(self.conn, first["id"])
+        self.assertIn(first["id"], str(ctx.exception))
+        for bad in ("", None, "missing-id"):
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.remove_travel_period(self.conn, bad)
+            self.assertIn(repr(bad), str(ctx.exception))
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_travel_periods(self.conn)],
+            [second["id"]],
+        )
+        self.assertEqual(self._rows("travel_periods", self.db_path), 1)
+
+    def test_cli_quiet_add_list_remove_json_roundtrip(self):
+        code, out, err = self._cli([
+            "proactive", "quiet", "add",
+            "--local-start", "2026-12-20T09:00",
+            "--local-end", "2026-12-20T11:00",
+            "--timezone", "America/New_York", "--reason", "deep work",
+        ])
+        self.assertEqual(code, 0, err)
+        created = json.loads(out)
+        self.assertEqual(
+            set(created), {"id", "start_utc", "end_utc", "timezone", "reason"}
+        )
+        self.assertTrue(created["id"])
+        self.assertEqual(
+            (created["start_utc"], created["end_utc"]),
+            ("2026-12-20T14:00:00Z", "2026-12-20T16:00:00Z"),
+        )
+        self.assertEqual(created["timezone"], "America/New_York")
+        self.assertEqual(created["reason"], "deep work")
+        code, out, err = self._cli(["proactive", "quiet", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [created])
+        code, out, err = self._cli(
+            ["proactive", "quiet", "remove", "--id", created["id"]]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), created)
+        code, out, err = self._cli(["proactive", "quiet", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+        # Human add/list/remove print the id plus start/end/timezone/reason.
+        code, out, err = self._cli([
+            "proactive", "quiet", "add",
+            "--local-start", "2026-12-22T08:00",
+            "--local-end", "2026-12-22T09:00",
+            "--timezone", "UTC", "--reason", "focus",
+        ], as_json=False)
+        self.assertEqual(code, 0, err)
+        item_id = out.split()[0]
+        for needle in ("2026-12-22T08:00:00Z", "2026-12-22T09:00:00Z", "UTC", "focus"):
+            self.assertIn(needle, out)
+        code, out, err = self._cli(
+            ["proactive", "quiet", "list"], as_json=False
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+        self.assertIn("focus", out)
+        code, out, err = self._cli(
+            ["proactive", "quiet", "remove", "--id", item_id], as_json=False
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+
+    def test_cli_travel_add_list_remove_json_roundtrip(self):
+        code, out, err = self._cli([
+            "proactive", "travel", "add",
+            "--start-date", "2026-12-21", "--end-date", "2026-12-24",
+            "--timezone", "Asia/Tokyo",
+        ])
+        self.assertEqual(code, 0, err)
+        created = json.loads(out)
+        self.assertEqual(set(created), {"id", "start_date", "end_date", "timezone"})
+        self.assertTrue(created["id"])
+        self.assertEqual(
+            (created["start_date"], created["end_date"], created["timezone"]),
+            ("2026-12-21", "2026-12-24", "Asia/Tokyo"),
+        )
+        code, out, err = self._cli(["proactive", "travel", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [created])
+        code, out, err = self._cli(
+            ["proactive", "travel", "remove", "--id", created["id"]]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), created)
+        code, out, err = self._cli(["proactive", "travel", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+        # Human add/list/remove print the id plus dates and timezone.
+        code, out, err = self._cli([
+            "proactive", "travel", "add",
+            "--start-date", "2026-12-26", "--end-date", "2026-12-27",
+            "--timezone", "UTC",
+        ], as_json=False)
+        self.assertEqual(code, 0, err)
+        item_id = out.split()[0]
+        for needle in ("2026-12-26", "2026-12-27", "UTC"):
+            self.assertIn(needle, out)
+        code, out, err = self._cli(["proactive", "travel", "list"], as_json=False)
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+        code, out, err = self._cli(
+            ["proactive", "travel", "remove", "--id", item_id], as_json=False
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+
+    def test_cli_quiet_invalid_fields_name_flag_and_write_no_row(self):
+        add = ["proactive", "quiet", "add"]
+        base = ["--local-start", "2026-12-20T09:00", "--local-end", "2026-12-20T11:00"]
+        cases = [
+            (add + base, "--reason"),
+            (add + ["--local-end", "2026-12-20T11:00", "--reason", "x"], "--local-start"),
+            (add + ["--local-start", "2026-12-20T09:00", "--reason", "x"], "--local-end"),
+            (["proactive", "quiet", "remove"], "--id"),
+            (["proactive", "quiet", "bogus"], "bogus"),
+            (["proactive", "quiet"], "subcommand"),
+            (add + base + ["--timezone", "Mars/Olympus", "--reason", "x"], "Mars/Olympus"),
+            (add + ["--local-start", "not-a-date", "--local-end", "2026-12-20T11:00",
+                    "--reason", "x"], "not-a-date"),
+            (add + ["--local-start", "2026-12-20T11:00", "--local-end",
+                    "2026-12-20T09:00", "--reason", "x"], "local_end"),
+            (add + base + ["--reason", ""], "--reason"),
+            (add + base + ["--reason", "   "], "--reason"),
+        ]
+        for argv, needle in cases:
+            self._assert_validation_error(argv, needle)
+        self.assertEqual(self._rows("quiet_windows"), 0)
+
+    def test_cli_travel_invalid_dates_write_no_row(self):
+        add = ["proactive", "travel", "add"]
+        cases = [
+            (add + ["--end-date", "2026-12-24"], "--start-date"),
+            (add + ["--start-date", "2026-12-21"], "--end-date"),
+            (["proactive", "travel", "remove"], "--id"),
+            (["proactive", "travel", "bogus"], "bogus"),
+            (["proactive", "travel"], "subcommand"),
+            (add + ["--start-date", "2026-12-21", "--end-date", "2026-12-24",
+                    "--timezone", "Mars/Olympus"], "Mars/Olympus"),
+            (add + ["--start-date", "2026-12-24", "--end-date", "2026-12-21",
+                    "--timezone", "UTC"], "end_date"),
+            (add + ["--start-date", "2026-13-01", "--end-date", "2026-12-24",
+                    "--timezone", "UTC"], "2026-13-01"),
+        ]
+        for argv, needle in cases:
+            self._assert_validation_error(argv, needle)
+        self.assertEqual(self._rows("travel_periods"), 0)
