@@ -255,31 +255,6 @@ class JobObjectSpecTest(unittest.TestCase):
             fake.captured["command_line"],
             'C:\\Python312\\python.exe -c "print(\\"hi there\\")"',
         )
-        for api in ("SetInformationJobObject", "GetStdHandle",
-                    "AssignProcessToJobObject"):
-            child_created = api == "AssignProcessToJobObject"
-            with self.subTest(api=api):
-                fake = FakeKernel32(fail={api})
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err):
-                    code = sandbox_windows.launch(
-                        ["python", "-c", "print(1)"],
-                        spec,
-                        kernel32=fake,
-                        advapi32=object(),
-                        get_last_error=lambda: 5,
-                    )
-                self.assertNotEqual(code, 0)
-                self.assertIn(api, err.getvalue())
-                self.assertIn("5", err.getvalue())
-                self.assertNotIn("ResumeThread", fake.names())
-                self.assertIn(("CloseHandle", 100), fake.calls)
-                if child_created:
-                    self.assertIn(("TerminateProcess", 200, 1), fake.calls)
-                    self.assertIn("AssignProcessToJobObject", fake.names())
-                else:
-                    self.assertNotIn("CreateProcessW", fake.names())
-                    self.assertNotIn("TerminateProcess", fake.names())
         for which in (-10, -11, -12):
             for bad in (0, -1, ctypes.c_void_p(-1).value):
                 with self.subTest(which=which, bad=bad):
@@ -303,6 +278,68 @@ class JobObjectSpecTest(unittest.TestCase):
                         fake.names().count("GetStdHandle"),
                         { -10: 1, -11: 2, -12: 3 }[which],
                     )
+
+    def test_launcher_win32_failure_matrix_fails_closed_and_cleans_up(self):
+        spec = sandbox_windows.job_spec(
+            SandboxProfile(max_memory_mb=128, max_cpu_seconds=2, max_processes=4)
+        )
+        all_apis = (
+            "CreateJobObjectW",
+            "SetInformationJobObject",
+            "GetStdHandle",
+            "CreateProcessW",
+            "AssignProcessToJobObject",
+            "ResumeThread",
+            "WaitForSingleObject",
+            "GetExitCodeProcess",
+        )
+        post_spawn = (
+            "AssignProcessToJobObject",
+            "ResumeThread",
+            "WaitForSingleObject",
+            "GetExitCodeProcess",
+        )
+        pre_process = ("CreateJobObjectW", "SetInformationJobObject", "GetStdHandle")
+        resumed = ("ResumeThread", "WaitForSingleObject", "GetExitCodeProcess")
+        for api in all_apis:
+            with self.subTest(api=api):
+                fake = FakeKernel32(fail={api})
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = sandbox_windows.launch(
+                        ["python", "-c", "print(1)"],
+                        spec,
+                        kernel32=fake,
+                        advapi32=object(),
+                        get_last_error=lambda: 5,
+                    )
+                self.assertEqual(code, sandbox_windows._LAUNCH_FAILED)
+                self.assertIn(
+                    "sandbox_windows: {} failed (Win32 error 5)".format(api),
+                    err.getvalue(),
+                )
+                names = fake.names()
+                if api in resumed:
+                    self.assertEqual(names.count("ResumeThread"), 1)
+                else:
+                    self.assertNotIn("ResumeThread", names)
+                terminated = [c for c in fake.calls if c[0] == "TerminateProcess"]
+                closed = [c[1] for c in fake.calls if c[0] == "CloseHandle"]
+                if api in post_spawn:
+                    self.assertEqual(terminated, [("TerminateProcess", 200, 1)])
+                    self.assertEqual(closed, [201, 200, 100])
+                else:
+                    self.assertEqual(terminated, [])
+                    expected_closed = [] if api == "CreateJobObjectW" else [100]
+                    self.assertEqual(closed, expected_closed)
+                if api in pre_process:
+                    self.assertNotIn("CreateProcessW", names)
+                if api in pre_process + ("CreateProcessW",):
+                    self.assertNotIn("AssignProcessToJobObject", names)
+                if api == "CreateProcessW":
+                    self.assertEqual(names.count("CreateProcessW"), 1)
+                if api in ("CreateProcessW", "AssignProcessToJobObject"):
+                    self.assertNotIn("ResumeThread", names)
 
 
 class JobObjectPlanTest(unittest.TestCase):
