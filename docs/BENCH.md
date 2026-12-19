@@ -336,6 +336,14 @@ Each seeded request compiles with `context.compile_context`, applies `context.ap
 
 Four gates (`latency.p95_ms < 100.0`, `leaks.token_leaks == 0`, `rotation.rotation_ok == 100`, `reuse.reuse_detected == 1`) must all pass for exit `0`; `--self-test-fail {latency,leaks,rotation,reuse}` flips one gate after measurement and exits `1`; argparse errors exit `2`. `--json` prints format `daythread.oauth.bench.v1` with `seed`, `cycles`, `gates` (each gate's `pass` plus `p95_ms`/`limit_ms`, `token_leaks`, `rotation_ok`, `reuse_detected`), `passed` and `self_test_fail`; two runs with the same seed match except `p95_ms`. The harness measures local refresh wall time only and opens no socket.
 
+## Signal bench (offline harness)
+
+`scripts/bench_signals.py` is the deterministic offline ingest bench for the proactivity signal queue (`#725`, slice 2 of `#99`). Run `python3 scripts/bench_signals.py [--seed 0] [--count 10000] [--json] [--self-test-fail {latency,dedupe,queue}]`; it uses only temporary SQLite databases and a temporary home (never `$HOME`), makes zero network calls, drives `proactivity.ingest_signal` for every timed row, replays `min(1000, count)` rows at `now + 1 s` through the 24 h dedupe window, and checks the default 1,000-row queue cap in a separate fresh database. The harness is **outside bench-gate** (no baseline, scenario fixture or workflow change).
+
+Three gates must all pass for exit `0`: `ingest_ms.p95 < 20.0` (nearest-rank p95 of per-call wall time around `ingest_signal`; `host` is `platform.platform()` and the host-dependent p95 must be quoted with it), `dedupe.rate == 1.0` (every sampled replay returns the original id, rows and `signals.ingested` stay at `count`, `signals.duplicates` grows by the sample count) and `queue` (1,000 pending rows fill the default cap; the 1,001st ingest raises `SignalQueueFullError` with `signal queue is full; retry after drain` and pending/total counts stay 1,000).
+
+`--self-test-fail {latency,dedupe,queue}` flips one gate after measurement without changing counts and exits `1`; argparse errors exit `2`. `--json` prints `format: daythread.bench.signals.v1` with `seed`, `count`, `host`, `ingest_ms` (`p50`/`p95`/`max`), `dedupe` (`sampled`/`matched`/`rate`), `queue` (`cap`/`full_after`/`refused`), `gates` (`latency`/`dedupe`/`queue`) and `passed`; two runs with the same seed agree except `ingest_ms`.
+
 ## Chaos recovery harness
 
 The chaos/fault-injection harness and its recovery report run in CI through
