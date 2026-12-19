@@ -2183,9 +2183,10 @@ for a registered connector: it validates the registered manifest, compares its
 digest to the registry manifest, and exercises the adapter with an injected HTTP
 stub, fixed clock and in-memory database. It opens no socket, creates no home
 and needs no connected row (`--json` also works before `connector`). For
-`local.ics`, `local.maildir` and `local.files` the transport-only cases are
-replaced by `sync_local`, which runs one pass against a temporary fixture and
-never calls the stub. Exit `0` only when every case passes; otherwise exit `1`
+`local.ics`, `local.maildir`, `local.files`, `local.rss`, `local.weather` and
+`local.git` the transport-only cases are replaced by `sync_local`, which runs
+one pass against a temporary fixture and never calls the stub. Exit `0` only
+when every case passes; otherwise exit `1`
 and each failed case is named with its reason. See `docs/CONNECTOR-SDK.md` for
 the cases and the adapter protocol.
 
@@ -2235,9 +2236,10 @@ See `docs/CONNECTOR-SDK.md` for the payload format and trust model.
 
 `local.rss` reads one RSS 2.0 or Atom file and `local.maildir` reads a Maildir
 folder (`cur/`, `new/`). Both are read-only, open no socket, and store items
-only after `connect`. `local.maildir` is served through the `ConnectorAdapter`
-protocol, like `local.ics` and `local.files`; `dt connector test local.maildir`
-runs its offline conformance case set.
+only after `connect`. `local.rss` and `local.maildir` are served through the
+`ConnectorAdapter` protocol, like `local.ics`, `local.files`, `local.weather`
+and `local.git`; `dt connector test local.rss` and `dt connector test
+local.maildir` run their offline conformance case sets.
 
 ```bash
 dt config set connector.local.rss.path "/absolute/path/feed.xml"
@@ -2326,6 +2328,10 @@ dt connector sync local.weather
 dt connector call local.weather list_forecast
 ```
 
+The connector is served through the `ConnectorAdapter` protocol, so `dt
+connector test local.weather` runs its offline `sync_local` case without opening
+a socket.
+
 ### Local Git history (no OAuth)
 
 `local.git` reads the last 100 commits of one local working tree with a fixed
@@ -2349,7 +2355,9 @@ full sha, short sha, author, subject, and the author date in UTC.
 This adapter is an append-only history mirror, not a reconciling one: a
 rewritten history (amend, rebase, force-push) leaves the rows for commits that
 no longer exist, because the window (`-n 100`) cannot prove the whole history
-was seen. A malformed record is skipped rather than failing the pass.
+was seen. A malformed record is skipped rather than failing the pass. The
+connector is served through the `ConnectorAdapter` protocol, so `dt connector
+test local.git` runs its offline `sync_local` case without opening a socket.
 ### GitHub notifications paging
 
 `github.notifications` reads the unread queue, following GitHub's `Link:
