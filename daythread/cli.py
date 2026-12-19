@@ -6063,7 +6063,9 @@ def _doctor_report(conn, home: Path, db_path: Path) -> Dict[str, Any]:
         if sandbox_backend in ("", "none", "off"):
             verdict = "not enforced: backend none: isolation disabled"
         else:
-            reason = sandbox.enforceability(spec.sandbox_profile, sandbox_backend)
+            reason = sandbox.enforceability(
+                spec.sandbox_profile, sandbox_backend,
+                allow_network=getattr(spec, "network", True))
             verdict = "enforceable" if reason is None else "refused: {}".format(reason)
         tools.append({"name": spec.name, "verdict": verdict})
     subscriptions = webhook.list_subscriptions(conn)

@@ -583,6 +583,42 @@ class SandboxWiringTest(unittest.TestCase):
         self.assertIn("sandbox:     bwrap", out.getvalue())
         self.assertIn("sandbox_tools:", out.getvalue())
 
+    def test_doctor_reports_job_object_network_refusal(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from daythread import tools as tools_module
+        from daythread.cli import main
+
+        limits = SandboxProfile(
+            max_memory_mb=128, max_cpu_seconds=2, max_processes=4)
+
+        class _Spec:
+            isolated = True
+
+            def __init__(self, name, network):
+                self.name = name
+                self.network = network
+                self.sandbox_profile = limits
+
+        specs = {
+            "no_network": _Spec("no_network", False),
+            "with_network": _Spec("with_network", True),
+        }
+        set_setting(self.conn, "sandbox.backend", "job-object")
+        out = io.StringIO()
+        with mock.patch.object(tools_module, "TOOLS", specs), \
+                redirect_stdout(out):
+            main(["--home", str(self.home), "doctor"])
+        lines = {line.split()[1]: line
+                 for line in out.getvalue().splitlines()
+                 if line.startswith("sandbox_tool:")}
+        self.assertIn("refused:", lines["no_network"])
+        self.assertIn("allow_network=False", lines["no_network"])
+        self.assertNotIn("enforceable", lines["no_network"])
+        self.assertTrue(
+            lines["with_network"].endswith(" enforceable"), lines["with_network"])
+
 
 if __name__ == "__main__":
     unittest.main()

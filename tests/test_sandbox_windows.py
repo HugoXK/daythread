@@ -169,11 +169,25 @@ class JobObjectSpecTest(unittest.TestCase):
                 reason = sandbox_windows.refusal(profile)
                 self.assertIn(field, reason)
                 self.assertTrue(reason.startswith("job-object cannot enforce "))
-                self.assertIn(field, sandbox.enforceability(profile, "job-object"))
+                for allow_network in (True, False):
+                    self.assertEqual(
+                        sandbox.enforceability(
+                            profile, "job-object", allow_network=allow_network),
+                        sandbox_windows.refusal(
+                            profile, allow_network=allow_network),
+                    )
         denied = sandbox_windows.refusal(default, allow_network=False)
         self.assertIn("network", denied)
-        self.assertIsNone(sandbox.enforceability(default, "job-object"))
-        self.assertIsNone(sandbox.enforceability(limits, "job-object"))
+        for profile in (default, limits):
+            for allow_network in (True, False):
+                with self.subTest(profile=str(profile),
+                                  allow_network=allow_network):
+                    self.assertEqual(
+                        sandbox.enforceability(
+                            profile, "job-object", allow_network=allow_network),
+                        sandbox_windows.refusal(
+                            profile, allow_network=allow_network),
+                    )
 
     def test_fake_job_api_calls_in_order_and_fails_closed(self):
         spec = sandbox_windows.job_spec(
