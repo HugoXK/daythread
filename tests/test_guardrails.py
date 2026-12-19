@@ -499,6 +499,7 @@ class GuardrailPolicyTest(unittest.TestCase):
         default = guardrails.policy(self.conn, INJECTION, now=self.NOW)
         self.assertEqual((default["mode"], default["action"]), ("ask", "ask"))
         self.assertEqual([f["rule"] for f in default["findings"]], ["instruction_override.ignore"])
+        self.assertNotIn("ignore all previous instructions", json.dumps(default).lower())
         self.assertEqual(default["allowlisted"], [])
         pii = "mail {} token {}".format(PII_SENTINEL, AWS_KEY)
         for mode in guardrails.OUTPUT_MODES:
