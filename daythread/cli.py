@@ -5379,8 +5379,11 @@ def _model_local(args: argparse.Namespace, conn) -> None:
             args.exit_code = 1
         return
     health = provider.local_health()
+    degraded_reason = getattr(provider, "last_health_reason", None)
+    status = dict(health)
+    status["degraded_reason"] = degraded_reason
     if args.as_json:
-        _print_json(health)
+        _print_json(status)
     else:
         print("base_url:   {}".format(health["base_url"]))
         print("kind:       {}".format(health.get("kind", "ollama")))
@@ -5388,6 +5391,8 @@ def _model_local(args: argparse.Namespace, conn) -> None:
         print("version:    {}".format(health["version"] or "-"))
         print("model:      {}".format(health["model"] or "-"))
         print("degraded:   {}".format("yes" if health["degraded"] else "no"))
+        if degraded_reason is not None:
+            print("degraded_reason: {}".format(degraded_reason))
     if not health["reachable"]:
         hint = (
             "`llama-server -m <model.gguf>`"

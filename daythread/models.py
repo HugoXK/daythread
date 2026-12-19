@@ -264,6 +264,7 @@ class ModelResponse:
     latency_ms: float = 0.0
     cached: bool = False
     raw: Dict[str, Any] = field(default_factory=dict)
+    degraded: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -274,6 +275,7 @@ class ModelResponse:
             "completion_tokens": self.completion_tokens,
             "latency_ms": self.latency_ms,
             "cached": self.cached,
+            "degraded": self.degraded,
         }
 
 
@@ -462,6 +464,32 @@ def _local_flag(value: Any, default: bool = False) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+_LOCAL_RUNTIME_PROVIDERS = ("local.ollama", "local.llamacpp")
+
+
+def _local_provider_error(message: str, failure_class: str) -> ProviderError:
+    """A ProviderError carrying the named local transport failure class."""
+    error = ProviderError(message)
+    setattr(error, "failure_class", failure_class or "provider_error")
+    return error
+
+
+def _failure_reason(exc: BaseException) -> str:
+    """Class and message of a failure, safe for the model.degraded audit row."""
+    return "{}: {}".format(type(exc).__name__, exc)
+
+
+def _is_local_runtime_provider(name: str, providers: Optional[Dict[str, Any]] = None) -> bool:
+    if name in _LOCAL_RUNTIME_PROVIDERS:
+        return True
+    provider = (providers or {}).get(name)
+    return (
+        provider is not None
+        and bool(getattr(provider, "local", False))
+        and name != "local.echo"
+    )
+
+
 def _validate_local_base_url(base_url: str) -> str:
     """Validate and normalize ``model.local.base_url`` down to an origin."""
     field = "model.local.base_url"
@@ -617,29 +645,32 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
                 allow_hosts=self.allow_hosts,
             )
         except urllib.error.HTTPError as exc:
-            raise ProviderError(
-                "local model endpoint {} returned HTTP {}".format(url, exc.code)
+            raise _local_provider_error(
+                "local model endpoint {} returned HTTP {}".format(url, exc.code),
+                "http_{}".format(exc.code),
             )
         except EgressDenied as exc:
             reason = getattr(exc, "reason", "")
             if reason == "too_many_redirects":
-                raise ProviderError(
+                message = (
                     "local model endpoint {} answered with a redirect; redirects "
                     "are not followed and no second request was made".format(url)
                 )
-            if reason == "response_too_large":
-                raise ProviderError(
+            elif reason == "response_too_large":
+                message = (
                     "local model response from {} exceeds the {} byte cap "
                     "(net.LOOPBACK_MAX_BYTES)".format(url, net.LOOPBACK_MAX_BYTES)
                 )
-            if reason in ("connect_failed", "read_failed", "dns_failed", "timeout"):
-                raise ProviderError(
+            elif reason in ("connect_failed", "read_failed", "dns_failed", "timeout"):
+                message = (
                     "model.local.base_url is unreachable at {}: {}; start the "
                     "runtime with `ollama serve`".format(url, exc)
                 )
-            raise ProviderError(
-                "model.local.base_url request to {} was refused: {}".format(url, exc)
-            )
+            else:
+                message = (
+                    "model.local.base_url request to {} was refused: {}".format(url, exc)
+                )
+            raise _local_provider_error(message, reason or "egress_denied")
 
     # -- payload / model resolution --------------------------------------
 
@@ -681,6 +712,7 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
         return sorted(names)
 
     def local_health(self) -> Dict[str, Any]:
+        self.last_health_reason: Optional[str] = None
         result: Dict[str, Any] = {
             "base_url": self.base_url,
             "reachable": False,
@@ -691,24 +723,45 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
         }
         try:
             data = self._get_json(self.base_url + "/api/version")
-        except ProviderError:
+        except ProviderError as exc:
+            self.last_health_reason = "unreachable: {} at {}".format(
+                getattr(exc, "failure_class", "provider_error"), self.base_url
+            )
             return result
         result["reachable"] = True
         result["version"] = str(data.get("version") or "")
-        try:
-            names = self.list_local_models()
-        except ProviderError:
-            names = []
-            discovery_ok = False
-        else:
-            discovery_ok = True
+        names = self._health_discovery()
         result["model"] = self.model or (names[0] if names else "")
         result["degraded"] = (
-            not discovery_ok
+            not self._health_discovery_ok
             or not names
             or bool(self.model and self.model not in names)
         )
+        if self._health_discovery_ok and not names:
+            self.last_health_reason = "no models discovered at {}".format(
+                self.base_url
+            )
+        elif (
+            self._health_discovery_ok
+            and self.model
+            and self.model not in names
+        ):
+            self.last_health_reason = "configured model {!r} not found at {}".format(
+                self.model, self.base_url
+            )
         return result
+
+    def _health_discovery(self) -> List[str]:
+        try:
+            names = self.list_local_models()
+        except ProviderError as exc:
+            self._health_discovery_ok = False
+            self.last_health_reason = "discovery failed: {} at {}".format(
+                getattr(exc, "failure_class", "provider_error"), self.base_url
+            )
+            return []
+        self._health_discovery_ok = True
+        return names
 
     def _probe_model(self, model: str) -> str:
         # Unlike /chat/completions, a probe honours the explicit request first,
@@ -933,6 +986,7 @@ class LocalLlamaCppProvider(LocalOllamaProvider):
         return sorted(names)
 
     def local_health(self) -> Dict[str, Any]:
+        self.last_health_reason: Optional[str] = None
         result: Dict[str, Any] = {
             "base_url": self.base_url,
             "reachable": False,
@@ -943,25 +997,37 @@ class LocalLlamaCppProvider(LocalOllamaProvider):
         }
         try:
             data = self._get_json(self.base_url + "/health")
-        except ProviderError:
+        except ProviderError as exc:
+            self.last_health_reason = "unreachable: {} at {}".format(
+                getattr(exc, "failure_class", "provider_error"), self.base_url
+            )
             return result
         if str(data.get("status") or "").lower() != "ok":
+            self.last_health_reason = "unreachable: unhealthy at {}".format(
+                self.base_url
+            )
             return result
         result["reachable"] = True
         result["version"] = str(data.get("version") or "")
-        try:
-            names = self.list_local_models()
-        except ProviderError:
-            names = []
-            discovery_ok = False
-        else:
-            discovery_ok = True
+        names = self._health_discovery()
         result["model"] = self.model or (names[0] if names else "")
         result["degraded"] = (
-            not discovery_ok
+            not self._health_discovery_ok
             or not names
             or bool(self.model and self.model not in names)
         )
+        if self._health_discovery_ok and not names:
+            self.last_health_reason = "no models discovered at {}".format(
+                self.base_url
+            )
+        elif (
+            self._health_discovery_ok
+            and self.model
+            and self.model not in names
+        ):
+            self.last_health_reason = "configured model {!r} not found at {}".format(
+                self.model, self.base_url
+            )
         return result
 
 
@@ -1566,6 +1632,15 @@ class ModelGateway:
         )
         task, chain, decision = self._chat_chain(task, sensitivity, config)
         degraded_call = bool(decision["degraded"])
+        primary_local = _is_local_runtime_provider(
+            config["provider"], self.providers
+        ) or (
+            bool(chain)
+            and _is_local_runtime_provider(chain[0][0], self.providers)
+        )
+        local_failed = False
+        failure_from = ""
+        failure_reason = ""
         errors: List[str] = []
         attempts = max(1, int(config["retry_attempts"]))
         budget_checked = False
@@ -1621,6 +1696,12 @@ class ModelGateway:
                         provider_name, retry_after
                     )
                 )
+                if _is_local_runtime_provider(provider_name, self.providers):
+                    local_failed = True
+                    failure_from = provider_name
+                    failure_reason = "ProviderError: breaker-open (retry after {})".format(
+                        retry_after
+                    )
                 continue
             pair_attempts = 1 if breaker_state == "half-open" else attempts
             recorded = False
@@ -1652,6 +1733,14 @@ class ModelGateway:
                                 response_format=response_format,
                             )
                         response.latency_ms = (time.monotonic() - started) * 1000.0
+                        degraded = bool(
+                            config["fallback"]
+                            and provider_name == config["fallback"]
+                            and provider_name != config["provider"]
+                            and errors
+                            and (primary_local or local_failed)
+                        )
+                        response.degraded = degraded
                         self._record_usage(
                             response,
                             task,
@@ -1663,7 +1752,7 @@ class ModelGateway:
                         self._record_budget(
                             response, run_id, step_id, provider=provider_name
                         )
-                        if cacheable:
+                        if cacheable and not degraded:
                             self._set_cache(
                                 cache_key,
                                 response,
@@ -1678,8 +1767,20 @@ class ModelGateway:
                         cost_usd = None if price is None else round(
                             _call_cost_usd(price, response.prompt_tokens, response.completion_tokens), 9
                         )
-                        if degraded_call:
+                        if degraded_call or degraded:
                             obs.incr(self.conn, "model.degraded")
+                        if degraded:
+                            obs.audit(
+                                self.conn,
+                                "model.degraded",
+                                actor="agent",
+                                target=provider_name,
+                                detail={
+                                    "provider_from": failure_from or config["provider"],
+                                    "provider_to": provider_name,
+                                    "reason": failure_reason or "local-primary-failed",
+                                },
+                            )
                         obs.audit(
                             self.conn,
                             "model.completed",
@@ -1690,7 +1791,7 @@ class ModelGateway:
                                 "task": task,
                                 "prompt_tokens": response.prompt_tokens,
                                 "completion_tokens": response.completion_tokens,
-                                "degraded": degraded_call,
+                                "degraded": bool(degraded_call or degraded),
                                 "cost_usd": cost_usd,
                             },
                         )
@@ -1720,6 +1821,10 @@ class ModelGateway:
                 errors.append("{}: {}".format(provider_name, exc))
                 if not recorded:
                     self._record_failure(provider_name, model_name, task, str(exc))
+                if _is_local_runtime_provider(provider_name, self.providers):
+                    local_failed = True
+                    failure_from = provider_name
+                    failure_reason = _failure_reason(exc)
                 obs.incr(self.conn, "model.errors")
         raise ProviderError("all model providers failed: {}".format("; ".join(errors)))
 
@@ -1845,6 +1950,12 @@ class ModelGateway:
         chain = [config["provider"]]
         if config["fallback"] and config["fallback"] not in chain:
             chain.append(config["fallback"])
+        primary_local = _is_local_runtime_provider(
+            config["provider"], self.providers
+        )
+        local_failed = False
+        failure_from = ""
+        failure_reason = ""
         errors: List[str] = []
         for provider_name in chain:
             yielded = False
@@ -1857,6 +1968,12 @@ class ModelGateway:
                         provider_name, retry_after
                     )
                 )
+                if _is_local_runtime_provider(provider_name, self.providers):
+                    local_failed = True
+                    failure_from = provider_name
+                    failure_reason = "ProviderError: breaker-open (retry after {})".format(
+                        retry_after
+                    )
                 continue
             try:
                 provider = self._provider(provider_name, config)
@@ -1907,6 +2024,25 @@ class ModelGateway:
                 obs.incr(self.conn, "model.calls")
                 obs.incr(self.conn, "model.streams")
                 obs.incr(self.conn, "model.tokens", response.prompt_tokens + response.completion_tokens)
+                degraded = bool(
+                    config["fallback"]
+                    and provider_name == config["fallback"]
+                    and provider_name != config["provider"]
+                    and errors
+                    and (primary_local or local_failed)
+                )
+                if degraded:
+                    obs.audit(
+                        self.conn,
+                        "model.degraded",
+                        actor="agent",
+                        target=provider_name,
+                        detail={
+                            "provider_from": failure_from or config["provider"],
+                            "provider_to": provider_name,
+                            "reason": failure_reason or "local-primary-failed",
+                        },
+                    )
                 return
             except _CapabilityRefusal:
                 raise
@@ -1914,6 +2050,10 @@ class ModelGateway:
                 if yielded:
                     raise ProviderError("model stream failed: {}".format(exc))
                 errors.append("{}: {}".format(provider_name, exc))
+                if _is_local_runtime_provider(provider_name, self.providers):
+                    local_failed = True
+                    failure_from = provider_name
+                    failure_reason = _failure_reason(exc)
                 self._record_failure(provider_name, config["model"], task, str(exc))
                 obs.incr(self.conn, "model.errors")
         raise ProviderError("all model providers failed: {}".format("; ".join(errors)))
