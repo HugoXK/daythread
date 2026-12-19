@@ -136,8 +136,6 @@ def refusal(
         return "job-object cannot enforce fs_read"
     if set(profile.fs_write) != set(sandbox_profile.DEFAULT_FS_WRITE):
         return "job-object cannot enforce fs_write"
-    if profile.env_allow:
-        return "job-object cannot enforce env_allow"
     if profile.network_hosts is not None:
         return "job-object cannot enforce network_hosts"
     if not allow_network:

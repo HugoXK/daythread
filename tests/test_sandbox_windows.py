@@ -1,6 +1,7 @@
 import contextlib
 import ctypes
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from unittest import mock
 
 from daythread import sandbox, sandbox_windows
 from daythread.db import connect, init_db, set_setting
-from daythread.errors import ValidationError
+from daythread.errors import SandboxUnsupported, ValidationError
 from daythread.sandbox_profile import SandboxProfile
 
 KILL = sandbox_windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -160,7 +161,6 @@ class JobObjectSpecTest(unittest.TestCase):
             (SandboxProfile(fs_read=("$HOME",)), "fs_read"),
             (SandboxProfile(fs_write=("$HOME",)), "fs_write"),
             (SandboxProfile(fs_write=("$HOME", "$TMP", "$HOME/out")), "fs_write"),
-            (SandboxProfile(env_allow=("PATH",)), "env_allow"),
             (SandboxProfile(network_hosts=()), "network_hosts"),
             (SandboxProfile(network_hosts=("example.com",)), "network_hosts"),
         ]
@@ -188,6 +188,39 @@ class JobObjectSpecTest(unittest.TestCase):
                         sandbox_windows.refusal(
                             profile, allow_network=allow_network),
                     )
+
+    def test_env_allow_is_accepted_by_refusal_matrix(self):
+        allowed = SandboxProfile(env_allow=("DT_TOKEN",))
+        self.assertIsNone(sandbox_windows.refusal(allowed, allow_network=True))
+        self.assertIsNone(sandbox.enforceability(allowed, "job-object"))
+        self.assertIsNone(
+            sandbox_windows.refusal(SandboxProfile(env_allow=("PATH",))))
+        cases = [
+            (SandboxProfile(fs_read=("$HOME",)), "fs_read"),
+            (SandboxProfile(fs_write=("$HOME",)), "fs_write"),
+            (SandboxProfile(network_hosts=()), "network_hosts"),
+            (SandboxProfile(network_hosts=("example.com",)), "network_hosts"),
+        ]
+        for profile, field in cases:
+            with self.subTest(field=field):
+                reason = sandbox_windows.refusal(profile)
+                self.assertIn(field, reason)
+                self.assertTrue(reason.startswith("job-object cannot enforce "))
+                self.assertEqual(
+                    sandbox.enforceability(profile, "job-object"), reason)
+        denied = sandbox_windows.refusal(allowed, allow_network=False)
+        self.assertIn("network", denied)
+        self.assertEqual(
+            sandbox.enforceability(
+                allowed, "job-object", allow_network=False),
+            denied)
+        with mock.patch("daythread.sandbox.shutil.which",
+                        return_value="/usr/bin/bwrap"):
+            with self.assertRaises(SandboxUnsupported) as caught:
+                sandbox._bwrap(
+                    ["echo", "hi"], Path("."),
+                    SandboxProfile(env_allow=("PATH",)), True)
+        self.assertIn("env_allow", str(caught.exception))
 
     def test_fake_job_api_calls_in_order_and_fails_closed(self):
         spec = sandbox_windows.job_spec(
@@ -341,6 +374,22 @@ class JobObjectSpecTest(unittest.TestCase):
                 if api in ("CreateProcessW", "AssignProcessToJobObject"):
                     self.assertNotIn("ResumeThread", names)
 
+    def test_launcher_child_inherits_environment(self):
+        spec = sandbox_windows.job_spec(SandboxProfile())
+        fake = FakeKernel32(exit_code=0)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = sandbox_windows.launch(
+                ["python", "-c", "print(1)"], spec,
+                kernel32=fake, advapi32=object(), get_last_error=lambda: 5)
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        create_calls = [call for call in fake.calls
+                        if call[0] == "CreateProcessW"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertIsNone(create_calls[0][4])
+        self.assertTrue(fake.captured["inherit"])
+
 
 class JobObjectPlanTest(unittest.TestCase):
     def test_wrap_plan_builds_the_job_launcher_on_windows(self):
@@ -366,6 +415,43 @@ class JobObjectPlanTest(unittest.TestCase):
         env = plan.environment()
         self.assertEqual(env["HOME"], str(home.resolve()))
         self.assertEqual(env["TMPDIR"], str((home / "tmp").resolve()))
+
+    def test_wrap_plan_filters_env_including_env_allow(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            conn = connect(home / "db.sqlite")
+            init_db(conn)
+            set_setting(conn, "sandbox.backend", "job-object")
+            with mock.patch.dict(
+                os.environ,
+                {"DT_TOKEN": "s3cret", "DT_CANARY": "no"}, clear=False,
+            ), mock.patch("daythread.sandbox.platform.system",
+                          return_value="Windows"):
+                plan = sandbox.wrap_plan(
+                    [sys.executable, "-m", "daythread.tool_runner", "--db", "x"],
+                    conn, home, profile=profile, allow_network=True)
+                direct = dict(sandbox._child_env(
+                    profile, home, "job-object", home / "tmp"))
+            conn.close()
+        self.assertEqual(plan.backend, "job-object")
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
+        self.assertNotIn("DT_CANARY", env)
+        self.assertEqual(env["HOME"], str(home.resolve()))
+        self.assertEqual(env["TMPDIR"], str((home / "tmp").resolve()))
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+        allowed = set(sandbox.BASE_ENV) | {
+            "HOME", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "DT_TOKEN"}
+        self.assertTrue(set(env) <= allowed)
+        self.assertEqual(direct["DT_TOKEN"], "s3cret")
+        self.assertNotIn("DT_CANARY", direct)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DT_ABSENT", None)
+            absent = dict(sandbox._child_env(
+                SandboxProfile(env_allow=("DT_ABSENT",)), home,
+                "job-object", home / "tmp"))
+        self.assertNotIn("DT_ABSENT", absent)
 
 
 @unittest.skipUnless(

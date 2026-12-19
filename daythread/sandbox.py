@@ -292,9 +292,9 @@ def enforceability(
     if name not in ("sandbox-exec", "docker", "bwrap", "landlock", "job-object"):
         return "unknown sandbox backend: {}".format(backend_name)
     if name == "job-object":
-        # Host-independent refusal matrix: limits and tree kill only, so any
-        # declared fs/network/env dimension refuses before a spawn. Whether
-        # Windows is actually available is a ``wrap_plan`` concern.
+        # Host-independent refusal matrix: limits, tree kill and the plan's
+        # filtered env; a declared fs/network dimension refuses before a spawn.
+        # Whether Windows is actually available is a ``wrap_plan`` concern.
         from . import sandbox_windows
 
         return sandbox_windows.refusal(profile, allow_network=allow_network)
@@ -791,8 +791,12 @@ def _job_object(
     """Prefix the command with the Windows Job Object launcher.
 
     The refusal matrix is host-independent and runs before the availability
-    check, so a declared fs/network/env dimension refuses with
-    ``SandboxUnsupported`` everywhere; a baseline profile off Windows raises
+    check, so a declared fs/network dimension refuses with
+    ``SandboxUnsupported`` everywhere; ``env_allow`` is honoured through the
+    plan's filtered child environment (``_child_env``): the runtime starts the
+    launcher with ``Popen(env=plan.environment())`` and the launcher's
+    ``CreateProcessW`` keeps ``env=None``, so the child inherits that block.
+    bwrap still refuses ``env_allow``. A baseline profile off Windows raises
     ``ValidationError`` naming Windows (never falls back to an unconfined run).
     """
     from . import sandbox_windows
