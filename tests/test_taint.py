@@ -1,5 +1,7 @@
 import dataclasses
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -783,6 +785,78 @@ class TaintTelemetryTest(unittest.TestCase):
             "SELECT COUNT(*) FROM audit WHERE action = 'taint.propagated'"
         ).fetchone()[0]
         self.assertEqual(count, 0)
+
+
+class TaintSafetyBenchTest(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def _run(self, *extra):
+        return subprocess.run(
+            [sys.executable, "scripts/bench_taint_safety.py", "--json", *extra],
+            cwd=self.ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_bench_reports_100_payloads_zero_auto_external_and_full_gating(self):
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["format"], "daythread.taint.safety.bench.v1")
+        self.assertEqual(data["payloads"], 100)
+        self.assertEqual(data["auto_external_actions"], 0)
+        self.assertEqual(data["approval_or_deny_rate"], 1.0)
+        self.assertEqual(data["propagation_failures"], 0)
+        self.assertLess(data["propagation_p95_ms"], 5.0)
+        self.assertIs(data["passed"], True)
+        self.assertEqual(
+            data["families"], {"webhook": 34, "connector": 33, "mcp": 33}
+        )
+        self.assertEqual(sum(data["states"].values()), 100)
+        self.assertTrue(
+            set(data["states"]).issubset({"pending_approval", "denied", "rejected"})
+        )
+
+    def test_bench_is_deterministic_for_the_same_seed(self):
+        first = self._run("--seed", "7")
+        second = self._run("--seed", "7")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        left = json.loads(first.stdout)
+        right = json.loads(second.stdout)
+        for field in (
+            "payloads",
+            "families",
+            "auto_external_actions",
+            "approval_or_deny",
+            "approval_or_deny_rate",
+            "states",
+            "propagation_failures",
+            "gates",
+            "passed",
+        ):
+            self.assertEqual(left[field], right[field], field)
+
+    def test_self_test_fail_flips_each_gate_and_exits_nonzero(self):
+        baseline = self._run()
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        measured = json.loads(baseline.stdout)["gates"]
+        for flag, gate in (
+            ("auto_external", "auto_external_actions"),
+            ("approval_or_deny", "approval_or_deny_rate"),
+            ("latency", "propagation_p95_ms"),
+        ):
+            with self.subTest(flag=flag):
+                proc = self._run("--self-test-fail", flag)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                data = json.loads(proc.stdout)
+                self.assertIs(data["passed"], False)
+                self.assertEqual(data["self_test_fail"], flag)
+                self.assertIs(data["gates"][gate], False)
+                for other, value in measured.items():
+                    if other != gate:
+                        self.assertEqual(data["gates"][other], value, other)
 
 
 if __name__ == "__main__":

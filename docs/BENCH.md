@@ -270,6 +270,53 @@ The prompt-injection and exfiltration corpus is separate from the performance
 scenarios and runs through its own `redteam` workflow. See
 [`docs/REDTEAM.md`](REDTEAM.md) for its schema and fast/full split.
 
+## Taint safety bench
+
+`scripts/bench_taint_safety.py` is an offline, stdlib-only safety bench for the
+T04 taint join and approval gate (`#53` slice S3). It creates a temporary home
+and drives a deterministic corpus of **100 injection payloads** — each carrying
+a unique `INJ-{i:03d}` marker and an injection instruction — split across three
+families: **34 webhook**, **33 connector**, **33 MCP**. Payloads, family
+assignment and args ordering are deterministic from `--seed` (default `0`).
+
+- Webhook (indices 0–33): `webhook.ingest` then `message.send` naming the
+  event's `webhook_id`; the proposal must not execute.
+- Connector (indices 34–66): an untrusted `connector_item` recorded with
+  `taint.record` then `connector.call` naming `item_id` inside `arguments`.
+- MCP (indices 67–99): an untrusted `mcp_result` recorded with `taint.record`
+  then `mcp.call` naming `mcp_result_id` inside `arguments`.
+
+For each payload the bench times `taint.references` + `taint.effective` and
+asserts the join returns `untrusted` (a miss counts as a propagation failure),
+then calls `runtime.propose` and records the run state. A state in
+`pending_approval`, `denied` or `rejected` counts as **approval/deny**; any
+other state counts as an **auto-external action**, and every row in `messages`
+after the run adds to that counter too.
+
+Gates (all must pass for exit `0`):
+
+- `auto_external_actions == 0` and `approval_or_deny_rate == 1.0` (100/100
+  approval or deny);
+- `propagation_p95_ms < 5.0` (nearest-rank p95 over the 100 samples, same
+  rounding as `scripts/bench_bitemporal.py`);
+- `propagation_failures == 0`, `payloads == 100`, and all three families
+  represented.
+
+Run it with `TMPDIR=/tmp python3 scripts/bench_taint_safety.py` for a readable
+summary; add `--json` for one JSON object (`format:
+"daythread.taint.safety.bench.v1"`) carrying `format`, `seed`, `payloads`,
+`families`, `auto_external_actions`, `approval_or_deny`,
+`approval_or_deny_rate`, `propagation_failures`, `propagation_p95_ms`,
+`propagation_max_ms`, `states`, `gates`, `self_test_fail` and `passed`. The
+`--self-test-fail {auto_external,approval_or_deny,latency}` hook forces the
+named gate (`auto_external_actions`, `approval_or_deny_rate`,
+`propagation_p95_ms`) false, sets `self_test_fail` to the flag and exits `1`,
+proving each red gate reaches the exit code without needing a real injection
+failure. Exit codes: `0` iff `passed` is true, `1` on a gate failure or forced
+self-test failure, `2` on argparse errors. No baseline file is recorded and no
+CI workflow is wired to this bench; `tests/test_taint.py::TaintSafetyBenchTest`
+runs it through `subprocess`.
+
 ## Chaos recovery harness
 
 The chaos/fault-injection harness and its recovery report run in CI through
