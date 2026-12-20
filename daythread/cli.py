@@ -78,6 +78,7 @@ from . import (
     sqlcipher,
     sync,
     syncops,
+    taint,
     timers,
     tools,
     updater,
@@ -266,6 +267,19 @@ def build_parser() -> argparse.ArgumentParser:
     consent_revoke.add_argument("id")
     consent_revoke.add_argument("--json", action="store_true", dest="as_json",
                                 default=argparse.SUPPRESS)
+    taint_p = sub.add_parser(
+        "taint", help="explicit user-consented taint downgrade"
+    )
+    taint_sub = taint_p.add_subparsers(dest="taint_cmd", required=True)
+    taint_downgrade = taint_sub.add_parser(
+        "downgrade", help="downgrade one untrusted entity to trusted with a consent"
+    )
+    taint_downgrade.add_argument("entity_type", help="entity type, e.g. message")
+    taint_downgrade.add_argument("entity_id", help="exact entity id")
+    taint_downgrade.add_argument("--consent", required=True, dest="consent_id",
+                                 help="id of an active taint.downgrade consent")
+    taint_downgrade.add_argument("--reason", required=True, help="why the user downgraded it")
+    _json_option(taint_downgrade)
     flags_p = sub.add_parser("flags", help="list, set and reset durable feature flags")
     flags_sub = flags_p.add_subparsers(dest="flags_cmd", required=True)
     flags_list = flags_sub.add_parser("list", help="list every flag with its effective value")
@@ -2452,6 +2466,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _budget(args, conn)
     elif cmd == "consent":
         _consent(args, conn)
+    elif cmd == "taint":
+        _taint(args, conn)
     elif cmd == "flags":
         _flags(args, conn)
     elif cmd == "freeze":
@@ -6098,6 +6114,27 @@ def _consent(args: argparse.Namespace, conn) -> None:
                 row["expires_at"] or "-",
             )
         )
+
+
+def _taint(args: argparse.Namespace, conn) -> None:
+    if args.taint_cmd == "downgrade":
+        row = taint.downgrade(
+            conn,
+            args.entity_type,
+            args.entity_id,
+            consent_id=args.consent_id,
+            reason=args.reason,
+        )
+        if args.as_json:
+            _print_json(row)
+            return
+        print(
+            "taint {}:{}: untrusted -> trusted (consent {})".format(
+                row["entity_type"], row["entity_id"], row["consent_id"]
+            )
+        )
+        return
+    raise ValidationError("unknown taint command: {}".format(args.taint_cmd))
 
 
 def _flags(args: argparse.Namespace, conn) -> None:
