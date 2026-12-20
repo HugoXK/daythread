@@ -12,7 +12,7 @@ from unittest import mock
 
 from daythread import sandbox, sandbox_windows
 from daythread.db import connect, init_db, set_setting
-from daythread.errors import SandboxUnsupported, ValidationError
+from daythread.errors import ValidationError
 from daythread.sandbox_profile import SandboxProfile
 
 KILL = sandbox_windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -216,11 +216,12 @@ class JobObjectSpecTest(unittest.TestCase):
             denied)
         with mock.patch("daythread.sandbox.shutil.which",
                         return_value="/usr/bin/bwrap"):
-            with self.assertRaises(SandboxUnsupported) as caught:
-                sandbox._bwrap(
-                    ["echo", "hi"], Path("."),
-                    SandboxProfile(env_allow=("PATH",)), True)
-        self.assertIn("env_allow", str(caught.exception))
+            wrapped = sandbox._bwrap(
+                ["echo", "hi"], Path("."),
+                SandboxProfile(env_allow=("PATH",)), True)
+        self.assertEqual(wrapped[0], "/usr/bin/bwrap")
+        self.assertFalse([item for item in wrapped
+                          if item == "PATH" or item.startswith("PATH=")])
 
     def test_fake_job_api_calls_in_order_and_fails_closed(self):
         spec = sandbox_windows.job_spec(

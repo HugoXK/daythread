@@ -205,6 +205,50 @@ class SandboxWiringTest(unittest.TestCase):
         # The legacy backend keeps inheriting the parent environment.
         self.assertIsNone(self._plan("none").env)
 
+    def test_bwrap_env_allow_uses_filtered_plan_environment(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        set_setting(self.conn, "sandbox.backend", "bwrap")
+        with mock.patch("daythread.sandbox.shutil.which",
+                        return_value="/usr/bin/bwrap"), \
+                mock.patch.dict(os.environ,
+                                {"DT_TOKEN": "s3cret",
+                                 "DT_CANARY": "must-not-pass",
+                                 "PATH": "/usr/bin:/bin"}, clear=False):
+            plan = sandbox.wrap_plan(
+                ["echo", "hi"], self.conn, self.home, profile=profile)
+        self.assertEqual(plan.backend, "bwrap")
+        self.assertIsNone(sandbox.enforceability(profile, "bwrap"))
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        self.assertEqual(env["HOME"], str(self.home))
+        self.assertIn("TMPDIR", env)
+        self.assertNotIn("DT_CANARY", env)
+        self.assertFalse([item for item in plan.argv
+                          if item.startswith("DT_TOKEN=")])
+        self.assertNotIn("s3cret", repr(plan.argv))
+
+    def test_bwrap_env_allow_canary_not_in_env_or_argv(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        self.assertIsNone(sandbox.enforceability(profile, "bwrap"))
+        with mock.patch.dict(os.environ,
+                             {"DT_TOKEN": "s3cret-canary",
+                              "DT_CANARY": "must-not-pass"}, clear=False):
+            plan = self._plan("bwrap", profile=profile)
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret-canary")
+        self.assertNotIn("DT_CANARY", env)
+        self.assertNotIn("s3cret-canary", repr(plan.argv))
+        self.assertNotIn("must-not-pass", repr(plan.argv))
+        self.assertFalse([item for item in plan.argv
+                          if item.startswith("DT_TOKEN=")])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DT_TOKEN", None)
+            missing = self._plan("bwrap", profile=profile)
+        self.assertNotIn("DT_TOKEN", missing.environment())
+        self.assertFalse([item for item in missing.argv
+                          if item.startswith("DT_TOKEN=")])
+
     def test_docker_emits_the_declared_limits_and_env_names(self):
         # #299 carries the flags; this slice keeps their `-e` spelling and
         # asserts an undeclared profile still carries none of them.
