@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 TRUSTED = "trusted"
@@ -179,6 +180,138 @@ def record(
         """,
         (str(entity_type), str(entity_id), source_event_id, level, stamp),
     )
+
+
+def _clock(value: Any) -> datetime:
+    """Parse an optional ``now`` clock passed to ``downgrade``."""
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def downgrade(
+    conn: sqlite3.Connection,
+    entity_type: str,
+    entity_id: str,
+    *,
+    consent_id: str,
+    reason: str,
+    actor: str = "user",
+    now: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Explicitly downgrade one untrusted entity to trusted (#53 S4).
+
+    This is the one-way, user-controlled exit from the sticky ``untrusted``
+    state: it requires an active standing consent whose action is
+    ``taint.downgrade`` and whose resource is exactly ``<type>:<id>``.  The
+    taint row, the ``taint.downgraded`` audit row and the ``taint.downgrades``
+    metric move in one transaction: either all three land or the row stays
+    untrusted.  Refusals write nothing.
+    """
+    from . import consent, obs
+    from .db import utc_now
+    from .errors import ValidationError
+
+    if not isinstance(entity_type, str) or not entity_type.strip():
+        raise ValidationError("entity_type must be a non-empty string")
+    if not isinstance(entity_id, str) or not entity_id.strip():
+        raise ValidationError("entity_id must be a non-empty string")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError("reason must be a non-empty string")
+    if len(reason) > 500:
+        raise ValidationError("reason is too long (max 500 characters)")
+    if any(ord(char) < 32 or ord(char) == 127 for char in reason):
+        raise ValidationError("reason contains a control character")
+    expected = "{}:{}".format(entity_type, entity_id)
+    row = lookup(conn, entity_type, entity_id)
+    if row is None:
+        raise ValidationError("unknown taint source: {}".format(expected))
+    if row["taint"] != UNTRUSTED:
+        raise ValidationError(
+            "taint source {} is not untrusted; nothing to downgrade".format(expected)
+        )
+    try:
+        grant = consent.get(conn, consent_id)
+    except consent.ConsentError:
+        raise ValidationError(
+            "unknown consent {} for entity {}".format(consent_id, expected)
+        )
+    if now is not None:
+        try:
+            moment = _clock(now)
+        except ValueError:
+            raise ValidationError("now: expected an ISO 8601 timestamp")
+        grant_status = consent.status(grant, now=moment)
+    else:
+        grant_status = grant.get("status")
+    if grant_status != "active":
+        raise ValidationError(
+            "consent {} for entity {} is {}; expected an active taint.downgrade consent".format(
+                consent_id, expected, grant_status
+            )
+        )
+    if grant.get("action") != consent.TAINT_DOWNGRADE:
+        raise ValidationError(
+            "consent {} for entity {} has action {!r}; expected taint.downgrade".format(
+                consent_id, expected, grant.get("action")
+            )
+        )
+    if grant.get("resource") != expected:
+        raise ValidationError(
+            "consent {} for entity {} names resource {!r}; expected {!r}".format(
+                consent_id, expected, grant.get("resource"), expected
+            )
+        )
+    try:
+        cursor = conn.execute(
+            "UPDATE taint_sources SET taint = 'trusted'"
+            " WHERE entity_type = ? AND entity_id = ? AND taint = 'untrusted'",
+            (entity_type, entity_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValidationError(
+                "taint source {} is not untrusted; nothing to downgrade".format(expected)
+            )
+        obs.audit(
+            conn,
+            "taint.downgraded",
+            actor=actor,
+            target=expected,
+            detail={
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "consent_id": consent_id,
+                "previous_taint": UNTRUSTED,
+                "new_taint": TRUSTED,
+                "reason": reason,
+            },
+            commit=False,
+        )
+        metric_row = conn.execute(
+            "SELECT value FROM metrics WHERE name = ?", ("taint.downgrades",)
+        ).fetchone()
+        value = (float(metric_row["value"]) if metric_row else 0.0) + 1.0
+        conn.execute(
+            "INSERT OR REPLACE INTO metrics(name, value, updated_at) VALUES(?, ?, ?)",
+            ("taint.downgrades", value, utc_now()),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    updated = lookup(conn, entity_type, entity_id) or row
+    updated.update(
+        {
+            "consent_id": consent_id,
+            "previous_taint": UNTRUSTED,
+            "new_taint": TRUSTED,
+        }
+    )
+    return updated
 
 
 def lookup(

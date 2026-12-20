@@ -23,6 +23,11 @@ from .db import canonical, get_setting, json_load, utc_now
 from .errors import ValidationError
 
 POLICY_VERSION = 1
+TAINT_DOWNGRADE = "taint.downgrade"
+
+# One-way taint exit resource: an exact "<entity_type>:<entity_id>" entity.
+ENTITY_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+WHITESPACE_RE = re.compile(r"\s")
 
 # action -> the argument that names the resource it reaches.
 RESOURCE_ARG = {
@@ -41,6 +46,7 @@ RESOURCE_ARG = {
     "memory.remember": "text",
     "memory.search": "query",
     "brief.generate": "kind",
+    "taint.downgrade": "entity",
 }
 # action -> resource kind, used to validate that a grant has the right shape.
 RESOURCE_KIND = {
@@ -59,6 +65,7 @@ RESOURCE_KIND = {
     "memory.remember": "text",
     "memory.search": "text",
     "brief.generate": "name",
+    "taint.downgrade": "entity",
 }
 CONNECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/ -]*$")
@@ -130,6 +137,12 @@ def validate_pattern(
         raise ConsentError("resource is too long (max 512 characters)")
     if CONTROL_RE.search(value):
         raise ConsentError("resource contains a control character")
+    if action == TAINT_DOWNGRADE and (
+        allow_wildcard or "*" in value or "?" in value
+    ):
+        raise ConsentError(
+            "taint.downgrade grants require an exact entity; wildcards are not allowed"
+        )
     if REGEX_META_RE.search(value):
         raise ConsentError(
             "resource is glob-only: regex metacharacters such as ( ) [ ] \\ ^ $ + | are refused"
@@ -146,6 +159,25 @@ def validate_pattern(
     if "://" in value or value.startswith("/"):
         raise ConsentError("resource must be a local path or address, not a URL")
     kind = RESOURCE_KIND.get(action, "text")
+    if kind == "entity":
+        if ":" not in value:
+            raise ConsentError(
+                "taint.downgrade resource must be an exact entity <entity_type>:<entity_id>"
+            )
+        entity_type, entity_id = value.split(":", 1)
+        if not ENTITY_TYPE_RE.match(entity_type):
+            raise ConsentError(
+                "taint.downgrade resource entity type must match ^[a-z][a-z0-9_]*$"
+            )
+        if not entity_id:
+            raise ConsentError(
+                "taint.downgrade resource entity id must not be empty"
+            )
+        if WHITESPACE_RE.search(value):
+            raise ConsentError(
+                "taint.downgrade resource must not contain whitespace"
+            )
+        return value
     if kind == "email" and "@" not in value:
         raise ConsentError("resource for {} must look like an address".format(action))
     if kind == "email" and value.count("@") != 1:
@@ -208,9 +240,13 @@ def prepare(
     """Validate a grant and return the column values, without writing."""
     from .tools import TOOLS
 
-    if action not in TOOLS:
+    if action not in TOOLS and action != TAINT_DOWNGRADE:
         raise ConsentError("unknown action {!r}".format(action))
-    if TOOLS[action].risk == "destructive" and not allow_destructive:
+    if (
+        action in TOOLS
+        and TOOLS[action].risk == "destructive"
+        and not allow_destructive
+    ):
         raise ConsentError(
             "{} is destructive or irreversible; pass --allow-destructive to grant it".format(action)
         )

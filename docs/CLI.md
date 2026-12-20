@@ -1615,6 +1615,46 @@ be combined with `--out` or `--json` (it exits 2). `dt ledger <id> --verify`
 keeps its old lines and exit codes; on a migrated database it also prints one
 `checkpoints:` line (see below), which is additive.
 
+### Taint downgrade (`dt taint downgrade`)
+
+```bash
+dt consent grant --action taint.downgrade --resource message:m1 \
+                 --expires-in 1h [--note "reviewed"]
+dt taint downgrade message m1 --consent <id> --reason "user reviewed" [--json]
+```
+
+`untrusted` is sticky in `taint.record`: no propagation, join or sync path
+downgrades an existing row. The only exit is an explicit user action gated by
+an active standing consent. `dt consent grant` accepts the single non-tool
+action `taint.downgrade`; its resource must be an exact
+`<entity_type>:<entity_id>` (split on the first colon, so a result id such as
+`model_output:<run_id>:<step_id>` works). Wildcards, URLs, missing colons,
+empty ids and whitespace are refused, and `--allow-wildcard` is refused for
+this action; tool actions' validation is unchanged.
+
+`dt taint downgrade <entity_type> <entity_id> --consent <id> --reason <text>`
+requires an active consent with action `taint.downgrade` and exactly that
+entity as its resource. Refusals (unknown or already trusted entity, missing,
+revoked, expired, invalidated or mismatched consent, empty or control-character
+reason, over 500 characters) write nothing. An accepted downgrade sets the row
+to `trusted` in one transaction, preserving `source_event_id` and `created_at`,
+and writes exactly one `taint.downgraded` audit row (actor, target
+`<entity_type>:<entity_id>`, detail with `entity_type`, `entity_id`,
+`consent_id`, `previous_taint`, `new_taint` and `reason`) plus one increment of
+the `taint.downgrades` metric; if either write fails the transaction rolls back
+and the row stays `untrusted`. Text output is
+`taint <type>:<id>: untrusted -> trusted (consent <consent_id>)`; `--json`
+prints the updated row fields plus `consent_id`, `previous_taint` and
+`new_taint`. Neither output prints payload content or secrets.
+
+There is no automatic migration or bulk downgrade of existing untrusted rows:
+every `taint_sources` row that is `untrusted` stays `untrusted` until a user
+grants `taint.downgrade` for that exact entity and runs `dt taint downgrade`.
+Re-tainting uses `taint.record` from a new source event, and
+`dt consent revoke <id>` stops future downgrades immediately. Downgrade only
+changes the entity's taint for later joins; it never bypasses policy or
+approval.
+
 ## Durable waits and human tasks
 
 ```bash
@@ -2054,7 +2094,10 @@ Patterns are glob-only (`fnmatch`): `notes/*` is fine, `*` is refused, and a
 wildcard needs `--allow-wildcard`; regex shapes (`(a|b)`, `\d+`, `^start$`) and
 URLs/paths where the tool expects an email, name, or relative path are refused.
 A destructive tool (`shell.run`) needs `--allow-destructive`, which is an
-explicit second decision, not a default. Device-bound grants only match when
+explicit second decision, not a default. The one non-tool action is
+`taint.downgrade`; its resource must be an exact `<entity_type>:<entity_id>`
+with no wildcard, and `--allow-wildcard` is refused (see
+[Taint downgrade](#taint-downgrade-dt-taint-downgrade)). Device-bound grants only match when
 `device.id` is listed in `consent.trusted_devices`, so a copied database cannot
 reuse a laptop's grant.
 

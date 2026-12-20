@@ -79,6 +79,7 @@ DOCUMENTED_JSON_ARGV = [
     ["mcp", "allow", "srv", "--tool", "echo"],
     ["mcp", "trust"],
     ["consent", "revoke", "1"],
+    ["taint", "downgrade", "message", "m1", "--consent", "c1", "--reason", "ok"],
     ["db", "migrate"],
     ["dlp", "scan", "--file", "notes.txt"],
     ["guardrail", "scan", "--file", "notes.txt"],
