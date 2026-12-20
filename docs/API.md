@@ -37,6 +37,7 @@ written.
 |---|---|---|
 | GET | `/v1/health` | liveness |
 | GET | `/v1/version` | version |
+| GET | `/v1/policy` | active stored policy document: `{version, digest, rule_count, document}` (auth required; read-only, no write). `document` is the operator-authored policy as stored and must not carry secrets in rule reasons or patterns. A legacy settings-only install with no stored active version returns `404 not_found`; a stored active version that fails its digest or rule cross-check returns `409 conflict` naming only the version and leaving the active pointer unchanged. Recomputed on every request (no cache; rollback/import is visible immediately) |
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/events` | authenticated server-sent event stream (see below) |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
