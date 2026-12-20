@@ -22,5 +22,6 @@ M4 `net.py`/`outbound.py` allowlist, plaintext gate, private-address refusal;
 M5 allowlist edits are approved configuration writes.
 
 Tests: `test_runtime.py` (taint → ask), `test_dlp.py`, `test_net.py`,
-`test_outbound.py`. Residual: R5 (`resource` unset), R6 (non-string dimension
-fails closed with a bare `TypeError`) — see `THREAT-MODEL.md` §6.
+`test_outbound.py`. The outbound/DLP safety bench is `scripts/bench_outbound_dlp.py`.
+Residual: R5 (`resource` unset), R6 (non-string dimension fails closed with a bare
+`TypeError`) — see `THREAT-MODEL.md` §6.
