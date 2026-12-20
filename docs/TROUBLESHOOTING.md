@@ -211,7 +211,12 @@ that case. See
 [`docs/CLI.md`](CLI.md#proactivity-scheduler-webhooks) for the
 claim-before-send and takeover rules.
 
-## Backup chain restore failed — a parent is missing or does not match
+## `backup_error` — backup chain restore failed
+
+```
+code: backup_error (internal, retryable=false)
+next: Check the backup path and free space, then run `dt backup --out <dir>` again.
+```
 
 An incremental backup (`daythread.backup.inc.v1`) carries only changes from the
 file in `parent.file`; its parent may also be incremental. `load_backup` walks
@@ -221,11 +226,9 @@ child in the same directory under the basenames recorded in each child; moving
 or renaming a chain breaks it.
 
 Chain errors are refused rather than partially restored:
-- `invalid parent reference: <name>` — `parent.file` is not a plain basename (`/`, `\`, `.`, `..`).
-- `missing parent backup: <file>` — the named parent is not beside the child.
+- `invalid parent reference: <name>` — `parent.file` is not a plain basename (`/`, `\`, `.`, `..`); `missing parent backup: <file>` names a parent not beside the child.
 - `parent backup checksum mismatch` — the parent's raw payload differs from the checksum bound by the child.
-- `invalid parent backup format` — the parent payload is neither full nor incremental.
-- `parent backup schema version mismatch` — the parent and child schema versions differ.
+- `invalid parent backup format` or `parent backup schema version mismatch` — the parent is neither full nor incremental, or its schema differs from the child.
 - `backup chain is too deep` — the chain has more than 64 files (full plus children).
 - `incremental chain is inconsistent: <table>` — a diff does not apply (missing or duplicate pk, mismatched primary keys).
 - `backup checksum mismatch`, `backup signature mismatch`, `backup is signed; provide the daythread home to verify`, `encrypted backup requires a passphrase`, `invalid backup payload`, `unsupported backup format` — any link failed the usual envelope checks; verify with the same home and passphrase.
@@ -237,7 +240,7 @@ parent and the full backup (plus a `backup.created` audit row); `parent=None`
 writes a full backup with no warning. An existing but unreadable, tampered or
 wrong-schema parent raises and writes nothing.
 
-The CLI `dt backup create --kind incremental` stays with S6; the library path
+The CLI `dt backup` will grow `create --kind incremental` in S6; the library path
 creates chains. `dt restore <file>`, `--verify` and `--drill` accept a chain head
 unchanged and restore, verify or drill the whole chain from that one file.
 
