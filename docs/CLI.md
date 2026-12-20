@@ -1373,7 +1373,7 @@ dt approve <id> [--scope once|session|standing] [--expires-in 30m|12h|7d]
               [--session ID] [--note TEXT] [--standing JSON]
 dt reject <id> | undo <id> | compensate <id> [--allow-external] [--allow-recipe]
 dt resume <id> [--session ID] | cancel <id>
-dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import
+dt policy show | set <risk> <allow|ask|deny> | lint <file> | explain | export | import | versions | rollback
 ```
 
 `taint=untrusted` forces approval for every non-read step.
@@ -2296,6 +2296,35 @@ transaction, so a document is fully active or not at all. Importing the active
 document is a successful no-op (`policy document already active: version N (no
 change)`), so the history does not fork; bytes already stored under an older
 version re-activate that version instead of duplicating it.
+
+### Versions and rollback
+
+```bash
+dt policy versions
+dt policy rollback [--version N]
+```
+
+`versions` lists stored history read-only (no setting, ledger, audit or metric
+write); a settings-only install reports the empty history. Human mode prints
+`active: version N` (or `active: legacy settings`) then one row per stored
+version, the active one marked `*`, with `created_at`, `created_by` and the
+first 12 hex digits of its digest — never a document body. Both commands accept
+`--json` (before `policy` or after the leaf). For `versions` it prints `{"active":
+<int|null>, "versions": [{"version", "digest", "created_at", "created_by",
+"active"}, ...]}`.
+
+`rollback` re-activates the stored bytes of an older version in the store's one
+transaction (pointer switch, `policy.rollback` ledger event and audit row); it
+creates no new version and never re-parses the active document. With no
+`--version` it targets the highest stored version below the active one;
+`--version N` targets `N`. Human mode prints `<old> -> <new>`, rule count and
+digest prefix; `--json` prints `{"ok": true, "version": <int>, "digest":
+<str>, "rule_count": <int>, "previous_version": <int|null>}`. Refusals (no
+active version, no earlier version, already active, unknown version, stored
+bytes/rules disagreeing) exit `2` as `validation_error` with the active
+pointer, ledger and audit log unchanged; with `--json` stdout is empty and the
+problem document goes to stderr before `error:`. A non-integer `--version`
+exits `2` from argparse.
 
 ## Connectors and skills
 

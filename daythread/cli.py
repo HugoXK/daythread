@@ -1067,6 +1067,12 @@ def build_parser() -> argparse.ArgumentParser:
     pol_export.add_argument("--out", required=True, metavar="PATH")
     pol_import = pol_sub.add_parser("import", help="validate a policy document, then activate it")
     pol_import.add_argument("path", metavar="PATH", help="JSON document, or - for stdin")
+    pol_versions = pol_sub.add_parser("versions", help="list stored policy versions")
+    _json_option(pol_versions)
+    pol_rollback = pol_sub.add_parser("rollback", help="re-activate a stored policy version")
+    pol_rollback.add_argument("--version", type=int, default=None, metavar="N",
+                              help="version to re-activate (default: the one before the active version)")
+    _json_option(pol_rollback)
 
     signal = sub.add_parser("signal", help="ingest and list proactivity signals")
     signal_sub = signal.add_subparsers(dest="signal_cmd", required=True)
@@ -4265,6 +4271,10 @@ def _policy(args: argparse.Namespace, conn) -> None:
         _policy_export(args, conn)
     elif args.policy_cmd == "import":
         _policy_import(args, conn)
+    elif args.policy_cmd == "versions":
+        _policy_versions(args, conn)
+    elif args.policy_cmd == "rollback":
+        _policy_rollback(args, conn)
     elif args.policy_cmd == "lint":
         text = _read_policy_document(args.path)
         try:
@@ -4433,6 +4443,36 @@ def _policy_import(args: argparse.Namespace, conn) -> None:
         return
     print("imported policy version {} ({} rule(s), digest {})".format(
         result["version"], result["rule_count"], result["digest"][:12]))
+
+
+def _policy_versions(args: argparse.Namespace, conn) -> None:
+    """List stored versions read-only: no setting, ledger, audit or metric write."""
+    active = policy_store.active_version(conn)
+    rows = policy_store.versions(conn)
+    if args.as_json:
+        _print_json({"active": active, "versions": [
+            dict(row, active=row["version"] == active) for row in rows]})
+        return
+    print("active: {}".format("legacy settings" if active is None else "version {}".format(active)))
+    if not rows:
+        print("no stored policy versions")
+        return
+    for row in rows:
+        print("{} version {}  created_at={}  created_by={}  digest={}".format(
+            "*" if row["version"] == active else " ", row["version"], row["created_at"],
+            row["created_by"], row["digest"][:12]))
+
+
+def _policy_rollback(args: argparse.Namespace, conn) -> None:
+    """Re-activate stored bytes through the store's single audited transaction."""
+    result = policy_store.rollback(conn, version=args.version, created_by="cli")
+    if args.as_json:
+        _print_json({"ok": True, **result})
+        return
+    previous = result["previous_version"]
+    print("rolled back policy {} -> {} ({} rule(s), digest {})".format(
+        "legacy settings" if previous is None else previous, result["version"],
+        result["rule_count"], result["digest"][:12]))
 
 
 def _signal(args: argparse.Namespace, conn) -> None:

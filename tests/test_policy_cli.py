@@ -19,6 +19,10 @@ DOC = {
          "reason": "external calls are denied"},
     ],
 }
+DOC2 = {"version": 1, "rules": [
+    {"id": "allow.notes", "decision": "allow", "match": {"tool": "note.*"}, "reason": "allow notes"}]}
+DOC3 = {"version": 1, "rules": [
+    {"id": "deny.notes", "decision": "deny", "match": {"tool": "note.*"}, "reason": "deny notes"}]}
 
 
 def run_cli(argv):
@@ -44,6 +48,15 @@ class PolicyCliTest(unittest.TestCase):
         path = self.home / name
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
+
+    def _import(self, name, payload):
+        code, out, err = run_cli(["--home", str(self.home), "policy", "import", str(self._write(name, payload))])
+        self.assertEqual(code, 0, err)
+
+    def _rollback_rows(self):
+        audit = self.conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'policy.rollback'").fetchone()[0]
+        events = self.conn.execute("SELECT COUNT(*) FROM events WHERE type = 'policy.rollback'").fetchone()[0]
+        return policy_store.active_version(self.conn), audit, events
 
     def test_explain_reports_the_winning_rule_and_chain(self):
         policy_store.activate(self.conn, DOC)
@@ -166,6 +179,121 @@ class PolicyCliTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("no active policy document", err)
         self.assertFalse(path.exists())
+
+    def test_policy_versions_lists_stored_versions_and_active(self):
+        self._import("v1.json", DOC)
+        self._import("v2.json", DOC2)
+        rows = policy_store.versions(self.conn)
+        code, out, err = run_cli(["--home", str(self.home), "policy", "versions"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("active: version 2", out)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[1].startswith("  version 1"))
+        self.assertTrue(lines[2].startswith("* version 2"))
+        for row in rows:
+            self.assertIn("created_at={}".format(row["created_at"]), out)
+            self.assertIn("created_by={}".format(row["created_by"]), out)
+            self.assertIn("digest={}".format(row["digest"][:12]), out)
+        code, out, err = run_cli(["--home", str(self.home), "--json", "policy", "versions"])
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["active"], 2)
+        self.assertEqual(result["versions"], [
+            dict(row, active=row["version"] == 2) for row in rows])
+        self.assertTrue(all("document" not in row for row in result["versions"]))
+        fresh = Path(self.tmp.name) / "fresh"
+        fresh.mkdir()
+        code, out, err = run_cli(["--home", str(fresh), "policy", "versions"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("active: legacy settings", out)
+        self.assertIn("no stored policy versions", out)
+        code, out, err = run_cli(["--home", str(fresh), "--json", "policy", "versions"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"active": None, "versions": []})
+
+    def test_policy_rollback_defaults_to_previous_version_and_writes_audit(self):
+        self._import("v1.json", DOC)
+        self._import("v2.json", DOC2)
+        before = self.conn.execute(
+            "SELECT document_json FROM policy_versions WHERE version = 1").fetchone()["document_json"]
+        digest = policy_store.document_digest(DOC)
+        code, out, err = run_cli(["--home", str(self.home), "policy", "rollback"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("2 -> 1", out)
+        self.assertIn("2 rule(s)", out)
+        self.assertIn(digest[:12], out)
+        self.assertEqual(policy_store.active_version(self.conn), 1)
+        audit = self.conn.execute(
+            "SELECT actor, target, detail FROM audit WHERE action = 'policy.rollback'").fetchall()
+        self.assertEqual(len(audit), 1)
+        self.assertEqual((audit[0]["actor"], audit[0]["target"]), ("cli", "1"))
+        detail = json.loads(audit[0]["detail"])
+        self.assertEqual((detail["version"], detail["previous_version"], detail["created_by"]),
+                         (1, 2, "cli"))
+        events = self.conn.execute(
+            "SELECT source, payload FROM events WHERE type = 'policy.rollback'").fetchall()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["source"], "policy")
+        payload = json.loads(events[0]["payload"])
+        self.assertEqual((payload["version"], payload["previous_version"], payload["created_by"]),
+                         (1, 2, "cli"))
+        after = self.conn.execute(
+            "SELECT document_json FROM policy_versions WHERE version = 1").fetchone()["document_json"]
+        self.assertEqual(after, before)
+        self.assertEqual([row["version"] for row in policy_store.versions(self.conn)], [1, 2])
+
+    def test_policy_rollback_explicit_version_and_refusals_exit_2(self):
+        self._import("v1.json", DOC)
+        self._import("v2.json", DOC2)
+        self._import("v3.json", DOC3)
+        code, out, err = run_cli(["--home", str(self.home), "policy", "rollback", "--version", "1"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("3 -> 1", out)
+        self.assertEqual(policy_store.active_version(self.conn), 1)
+        before = self._rollback_rows()
+        for argv, message in [
+            (["policy", "rollback"], "no earlier version"),
+            (["policy", "rollback", "--version", "1"], "already active"),
+            (["policy", "rollback", "--version", "99"], "does not exist"),
+        ]:
+            code, out, err = run_cli(["--home", str(self.home)] + argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn(message, err)
+            self.assertIn("validation_error", err)
+            self.assertEqual(self._rollback_rows(), before, argv)
+        fresh = Path(self.tmp.name) / "legacy"
+        fresh.mkdir()
+        code, out, err = run_cli(["--home", str(fresh), "policy", "rollback"])
+        self.assertEqual(code, 2)
+        self.assertIn("no active policy version", err)
+        with self.assertRaises(SystemExit) as bad:
+            run_cli(["--home", str(self.home), "policy", "rollback", "--version", "abc"])
+        self.assertEqual(bad.exception.code, 2)
+
+    def test_policy_rollback_json_output_and_failure_problem(self):
+        self._import("v1.json", DOC)
+        self._import("v2.json", DOC2)
+        digest = policy_store.document_digest(DOC)
+        code, out, err = run_cli(["--home", str(self.home), "--json", "policy",
+                                  "rollback", "--version", "1"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {
+            "ok": True, "version": 1, "digest": digest,
+            "rule_count": 2, "previous_version": 2})
+        self.assertEqual(policy_store.active_version(self.conn), 1)
+        before = self._rollback_rows()
+        code, out, err = run_cli(["--home", str(self.home), "--json", "policy",
+                                  "rollback", "--version", "99"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        lines = err.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        problem = json.loads(lines[0])
+        self.assertEqual(problem["code"], "validation_error")
+        self.assertTrue(lines[1].startswith("error: "))
+        self.assertIn("policy version 99 does not exist", lines[1])
+        self.assertEqual(self._rollback_rows(), before)
 
 
 if __name__ == "__main__":
