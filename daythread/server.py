@@ -44,6 +44,7 @@ from . import (
     oauth,
     obs,
     paging,
+    policy,
     policy_store,
     proactivity,
     receipt,
@@ -3004,6 +3005,23 @@ def _prometheus(conn: sqlite3.Connection) -> str:
     ).fetchone()[0]
     lines.append("# TYPE daythread_webhook_events_24h gauge")
     lines.append("daythread_webhook_events_24h {}".format(recent))
+    counters = policy.metrics()
+    lines.append("# TYPE daythread_policy_decisions_total counter")
+    for decision in ("allow", "ask", "deny"):
+        lines.append('daythread_policy_decisions_total{{decision="{}"}} {}'.format(decision, counters["decisions"][decision]))
+    lines.append("# TYPE daythread_policy_denials_total counter")
+    lines.append("daythread_policy_denials_total {}".format(counters["denials"]))
+    lines.append("# TYPE daythread_policy_explain_ms summary")
+    lines.append("daythread_policy_explain_ms_count {}".format(counters["explain_count"]))
+    lines.append("daythread_policy_explain_ms_sum {:.3f}".format(counters["explain_ms_sum"]))
+    try:
+        version = policy_store.active_version(conn)
+    except policy_store.PolicyVersionError:
+        version_text = "NaN"
+    else:
+        version_text = str(version) if isinstance(version, int) else "0"
+    lines.append("# TYPE daythread_policy_version gauge")
+    lines.append("daythread_policy_version {}".format(version_text))
     return "\n".join(lines) + "\n"
 
 
