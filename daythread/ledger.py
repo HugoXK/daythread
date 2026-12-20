@@ -20,6 +20,8 @@ from .errors import FencingRejectedError
 CHECKPOINT_FORMAT = "daythread.ledger.checkpoint.v1"
 PROOF_FORMAT = "daythread.ledger.proof.v1"
 ANCHOR_FORMAT = "daythread.ledger.anchor.v1"
+SENSITIVE_SCAN_FORMAT = "daythread.ledger.sensitive-scan.v1"
+_SENSITIVE_SENSITIVITIES = ("health", "secret")
 DEFAULT_CHECKPOINT_EVERY = 256
 LEDGER_KEY_ENV = "DAYTHREAD_LEDGER_KEY"
 SIGNATURE_PREFIX = "hmac-sha256:"
@@ -127,6 +129,39 @@ def append_event(
             "prev_hash": prev_hash,
             "hash": event_hash,
         }
+
+
+def scan_sensitive_events(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Read-only SELECT scan of ``events`` in ``rowid`` order, returning ids,
+    timestamps, sensitivities and counts only; any ``health``/``secret``
+    ``fact.added`` value other than the exact redaction placeholder is plaintext."""
+    counts = dict(scanned_events=0, fact_added_events=0, sensitive_events=0,
+                  redacted_events=0, plaintext_events=0, malformed_events=0)
+    findings, malformed_ids = [], []
+    for event_id, ts, kind, payload in conn.execute("SELECT id, ts, type, payload FROM events ORDER BY rowid"):
+        counts["scanned_events"] += 1
+        if kind != "fact.added":
+            continue
+        counts["fact_added_events"] += 1
+        try:
+            body = json.loads(payload)
+        except (TypeError, ValueError):
+            body = None
+        if not isinstance(body, dict):
+            counts["malformed_events"] += 1
+            malformed_ids.append({"event_id": event_id, "ts": ts})
+            continue
+        sensitivity = body.get("sensitivity")
+        if sensitivity not in _SENSITIVE_SENSITIVITIES:
+            continue
+        counts["sensitive_events"] += 1
+        if body.get("value") != "[redacted: sensitivity={}]".format(sensitivity):
+            counts["plaintext_events"] += 1
+            findings.append({"event_id": event_id, "ts": ts, "sensitivity": sensitivity})
+        else:
+            counts["redacted_events"] += 1
+    return {"format": SENSITIVE_SCAN_FORMAT, **counts, "findings": findings, "malformed_ids": malformed_ids,
+            "clean": counts["plaintext_events"] == 0 and counts["malformed_events"] == 0}
 
 
 @contextlib.contextmanager
