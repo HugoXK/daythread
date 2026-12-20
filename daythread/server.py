@@ -44,6 +44,7 @@ from . import (
     oauth,
     obs,
     paging,
+    policy_store,
     proactivity,
     receipt,
     runtime,
@@ -834,6 +835,30 @@ def _make_handler(
         ) -> Union[Tuple[int, Any], _Tagged]:
             if method == "GET" and path == "/v1/version":
                 return 200, {"version": __version__}
+            if method == "GET" and path == "/v1/policy":
+                version = None
+                try:
+                    version = policy_store.active_version(conn)
+                    if version is None:
+                        raise error_for_code(
+                            "not_found",
+                            "no active policy document exists; legacy risk settings are in effect",
+                        )
+                    digest, rules = policy_store.load_version(conn, version)
+                    document = policy_store.load_document(conn, version)["document"]
+                    return 200, {
+                        "version": version,
+                        "digest": digest,
+                        "rule_count": len(rules),
+                        "document": document,
+                    }
+                except policy_store.PolicyVersionError:
+                    raise error_for_code(
+                        "conflict",
+                        "stored policy version {} failed verification".format(version)
+                        if version is not None
+                        else "the active policy version is unreadable",
+                    )
             if method == "GET" and path == "/v1/openapi.json":
                 return 200, _openapi()
             if method == "GET" and path == "/v1/export":
@@ -3160,6 +3185,27 @@ def _openapi() -> Dict[str, Any]:
         "paths": {
             "/v1/health": {"get": {"summary": "Health check", "security": []}},
             "/v1/version": {"get": {"summary": "Version"}},
+            "/v1/policy": {
+                "get": {
+                    "summary": "Read the active policy document",
+                    "description": (
+                        "Returns `{version, digest, rule_count, document}`: the "
+                        "active stored policy version, the recomputed SHA-256 "
+                        "digest of the stored document, the materialized rule "
+                        "count, and the operator-authored document as stored "
+                        "(no cache; read-only). Legacy settings-only installs "
+                        "answer 404 `not_found`; a stored active version that "
+                        "fails its digest or rule cross-check answers 409 "
+                        "`conflict` naming the version only."
+                    ),
+                    "responses": {
+                        "200": {"description": "{version, digest, rule_count, document}"},
+                        "401": {"description": "Missing or wrong bearer token"},
+                        "404": {"description": "No active policy document (legacy settings)"},
+                        "409": {"description": "Stored active version failed verification"},
+                    },
+                }
+            },
             "/v1/events": {
                 "get": {
                     "summary": "Stream typed events",

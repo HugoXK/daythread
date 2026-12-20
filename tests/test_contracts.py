@@ -53,6 +53,7 @@ class ContractTest(unittest.TestCase):
             "/v1/models",
             "/v1/ask",
             "/v1/metrics",
+            "/v1/policy",
         ):
             self.assertIn(path, paths)
 
