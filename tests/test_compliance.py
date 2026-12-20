@@ -11,7 +11,16 @@ from pathlib import Path
 from unittest import mock
 
 from daythread import cli as cli_module
-from daythread import compliance, crypto, migrations
+from daythread import (
+    compliance,
+    connectors,
+    crypto,
+    mcp,
+    memory,
+    migrations,
+    taint,
+    webhook,
+)
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import NotFoundError, PolicyDeniedError, ValidationError
 
@@ -751,3 +760,274 @@ class BundleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DpiaTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "model.api_key_ref", "SHOULD_NOT_APPEAR")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _seed_egress(self):
+        memory.add_fact(self.conn, "person", "maya", "role", "founder")
+        connectors.connect(self.conn, "mock.gmail", token_ref="secret-ref")
+        subscription = webhook.create_subscription(
+            self.conn, self.home, "ci", provider="microsoft"
+        )
+        mcp.add_server(
+            self.conn,
+            "echo",
+            "python3",
+            ["server.py"],
+            {"TOKEN": "literal"},
+            probe_version=False,
+        )
+        set_setting(self.conn, "model.egress", "local_only")
+        return subscription
+
+    def test_dpia_draft_gathers_inventory_taint_egress_and_mitigations(self):
+        subscription = self._seed_egress()
+        taint.record(self.conn, "webhook", "evt1", "untrusted", source_event_id="e1")
+        self.conn.commit()
+        doc = compliance.dpia(self.conn)
+        self.assertEqual(
+            set(doc),
+            {
+                "format",
+                "generated_at",
+                "schema_version",
+                "data_categories",
+                "taint_sources",
+                "egress_points",
+                "mitigations",
+                "review",
+            },
+        )
+        self.assertEqual(doc["format"], "daythread.compliance.dpia.v1")
+        self.assertEqual(doc["schema_version"], migrations.current_version(self.conn))
+        self.assertTrue(doc["generated_at"])
+        inventory = compliance.inventory(self.conn)
+        expected_categories = []
+        for classification in compliance.INVENTORY_CLASSIFICATIONS:
+            columns = sorted(
+                "{}.{}".format(entry["table"], entry["column"])
+                for entry in inventory["columns"]
+                if entry["classification"] == classification
+            )
+            expected_categories.append(
+                {"classification": classification, "columns": columns}
+            )
+        self.assertEqual(doc["data_categories"], expected_categories)
+        for entry in doc["data_categories"]:
+            self.assertEqual(set(entry), {"classification", "columns"})
+        self.assertEqual(
+            doc["taint_sources"],
+            {
+                "known_types": [
+                    "connector_item",
+                    "connector_result",
+                    "mcp_result",
+                    "message",
+                    "model_output",
+                    "webhook",
+                ],
+                "observed": [
+                    {"entity_type": "webhook", "taint": "untrusted", "count": 1}
+                ],
+            },
+        )
+        egress = doc["egress_points"]
+        self.assertEqual(
+            set(egress), {"settings", "connectors", "webhooks", "mcp_servers"}
+        )
+        self.assertEqual(egress["settings"], {"model.egress": "local_only"})
+        self.assertEqual(
+            egress["connectors"], [{"id": "mock.gmail", "status": "connected"}]
+        )
+        self.assertEqual(
+            egress["webhooks"],
+            [
+                {
+                    "id": subscription["id"],
+                    "source": "ci",
+                    "provider": "microsoft",
+                    "status": "active",
+                }
+            ],
+        )
+        self.assertEqual(
+            egress["mcp_servers"], [{"id": "echo", "status": "configured"}]
+        )
+        for entry in egress["mcp_servers"]:
+            self.assertEqual(set(entry), {"id", "status"})
+        self.assertEqual(doc["mitigations"], compliance._controls())
+        self.assertEqual(
+            [entry["id"] for entry in doc["mitigations"]],
+            [control["id"] for control in compliance._controls()],
+        )
+        self.assertEqual(
+            doc["review"], {"status": "draft", "reviewer": None, "reviewed_at": None}
+        )
+
+    def test_dpia_contains_no_row_values_or_secret_settings(self):
+        fact = memory.add_fact(
+            self.conn, "person", "maya", "secret", "SECRET_FACT_VALUE_9f3a"
+        )
+        mcp.add_server(
+            self.conn,
+            "echo",
+            "python3",
+            ["SECRET_ARG_4c2a"],
+            {"TOKEN": "SECRET_TOKEN_7b1c"},
+            probe_version=False,
+        )
+        set_setting(self.conn, "model.api_key_ref", "SHOULD_NOT_APPEAR")
+        set_setting(self.conn, "otel.token", "SECRET_OTEL_TOKEN_2d8e")
+        taint.record(
+            self.conn,
+            "webhook",
+            "SECRET_ENTITY_5e3d",
+            "untrusted",
+            source_event_id="SECRET_EVENT_6f4e",
+        )
+        self.conn.commit()
+        doc = compliance.dpia(self.conn)
+        rendered = json.dumps(doc, ensure_ascii=False)
+        for needle in (
+            "SECRET_FACT_VALUE_9f3a",
+            "SHOULD_NOT_APPEAR",
+            "SECRET_TOKEN_7b1c",
+            "SECRET_OTEL_TOKEN_2d8e",
+            "SECRET_ARG_4c2a",
+            "SECRET_ENTITY_5e3d",
+            "SECRET_EVENT_6f4e",
+            fact["id"],
+        ):
+            self.assertNotIn(needle, rendered)
+        self.assertNotIn("model.api_key_ref", rendered)
+        self.assertNotIn("otel.token", rendered)
+        for entry in doc["egress_points"]["mcp_servers"]:
+            self.assertEqual(set(entry), {"id", "status"})
+        self.assertEqual(
+            doc["taint_sources"]["observed"],
+            [{"entity_type": "webhook", "taint": "untrusted", "count": 1}],
+        )
+
+    def test_dpia_approval_requires_nonempty_reviewer(self):
+        for kwargs in (
+            {"approve": True},
+            {"approve": True, "reviewer": ""},
+            {"approve": True, "reviewer": "   "},
+            {"approve": True, "reviewer": True},
+        ):
+            with self.assertRaises(ValidationError) as caught:
+                compliance.dpia(self.conn, **kwargs)
+            self.assertEqual(
+                str(caught.exception),
+                "approved DPIA requires a non-empty reviewer",
+            )
+        approved = compliance.dpia(
+            self.conn, approve=True, reviewer="Maya (founder)"
+        )
+        review = approved["review"]
+        self.assertEqual(review["status"], "approved")
+        self.assertEqual(review["reviewer"], "Maya (founder)")
+        self.assertTrue(review["reviewed_at"])
+        self.assertTrue(
+            review["reviewed_at"].endswith("Z")
+            or review["reviewed_at"].endswith("+00:00")
+        )
+        self.assertTrue(approved["generated_at"])
+        trimmed = compliance.dpia(
+            self.conn, approve=True, reviewer="  Maya (founder)  "
+        )
+        self.assertEqual(trimmed["review"]["reviewer"], "Maya (founder)")
+
+    def test_dpia_reviewer_requires_approve(self):
+        for reviewer in ("Maya", ""):
+            with self.assertRaises(ValidationError) as caught:
+                compliance.dpia(self.conn, reviewer=reviewer)
+            self.assertEqual(
+                str(caught.exception), "DPIA reviewer requires approve=True"
+            )
+        draft = compliance.dpia(self.conn, approve=False)
+        self.assertEqual(
+            draft["review"], {"status": "draft", "reviewer": None, "reviewed_at": None}
+        )
+        out = self.home / "dpia.json"
+        with self.assertRaises(ValidationError):
+            compliance.write_dpia(self.conn, out, reviewer="Maya")
+        self.assertFalse(out.exists())
+
+    def test_write_dpia_mode_refusal_and_approval(self):
+        out = self.home / "nested" / "dpia.json"
+        returned = compliance.write_dpia(self.conn, out)
+        self.assertEqual(returned, Path(out))
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        draft = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(draft),
+            {
+                "format",
+                "generated_at",
+                "schema_version",
+                "data_categories",
+                "taint_sources",
+                "egress_points",
+                "mitigations",
+                "review",
+            },
+        )
+        self.assertEqual(draft["format"], "daythread.compliance.dpia.v1")
+        self.assertEqual(
+            draft["review"],
+            {"status": "draft", "reviewer": None, "reviewed_at": None},
+        )
+        fresh = compliance.dpia(self.conn)
+        self.assertEqual(draft["data_categories"], fresh["data_categories"])
+        self.assertEqual(draft["egress_points"], fresh["egress_points"])
+        before = out.read_bytes()
+        with self.assertRaises(ValidationError) as caught:
+            compliance.write_dpia(self.conn, out, approve=True)
+        self.assertEqual(
+            str(caught.exception), "approved DPIA requires a non-empty reviewer"
+        )
+        self.assertEqual(out.read_bytes(), before)
+        missing = self.home / "missing.json"
+        with self.assertRaises(ValidationError):
+            compliance.write_dpia(self.conn, missing, approve=True, reviewer="   ")
+        self.assertFalse(missing.exists())
+        approved_out = self.home / "approved.json"
+        returned = compliance.write_dpia(
+            self.conn, approved_out, approve=True, reviewer="Maya (founder)"
+        )
+        self.assertEqual(returned, Path(approved_out))
+        self.assertEqual(approved_out.stat().st_mode & 0o777, 0o600)
+        approved = json.loads(approved_out.read_text(encoding="utf-8"))
+        self.assertEqual(approved["review"]["status"], "approved")
+        self.assertEqual(approved["review"]["reviewer"], "Maya (founder)")
+        self.assertTrue(approved["review"]["reviewed_at"])
+
+    def test_dpia_fails_closed_on_unclassified_schema(self):
+        self.conn.execute("ALTER TABLE facts ADD COLUMN unclassified_probe TEXT")
+        self.conn.commit()
+        with self.assertRaises(compliance.UnclassifiedSchemaError) as caught:
+            compliance.dpia(self.conn)
+        self.assertIn(
+            "unclassified column: facts.unclassified_probe", str(caught.exception)
+        )
+        out = self.home / "dpia.json"
+        with self.assertRaises(compliance.UnclassifiedSchemaError):
+            compliance.write_dpia(self.conn, out)
+        self.assertFalse(out.exists())
+        existing = self.home / "existing-dpia.json"
+        existing.write_text("keep", encoding="utf-8")
+        with self.assertRaises(compliance.UnclassifiedSchemaError):
+            compliance.write_dpia(self.conn, existing)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "keep")

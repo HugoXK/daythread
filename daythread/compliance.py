@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import __version__, connector_trust, crypto, maintenance, migrations, policy
+from . import __version__, connector_trust, crypto, maintenance, migrations, policy, taint
 from .db import utc_now
 from .errors import ValidationError
 from .syncops import SYNCABLE_TABLES
@@ -18,6 +18,24 @@ from .syncops import SYNCABLE_TABLES
 SENSITIVE = ("token", "secret", "password", "api_key", "cookie")
 
 INVENTORY_CLASSIFICATIONS = ("public", "personal", "sensitive", "secret", "operational")
+
+DPIA_FORMAT = "daythread.compliance.dpia.v1"
+
+_DPIA_EGRESS_SETTINGS = (
+    "model.egress",
+    "model.base_url",
+    "model.local.base_url",
+    "model.local.allow_remote",
+    "audit.sink.enabled",
+    "audit.sink.endpoint",
+    "audit.sink.allow_hosts",
+    "otel.enabled",
+    "otel.endpoint",
+    "otel.allow_hosts",
+    "net.allow_hosts",
+    "net.allow_private",
+    "net.allow_http",
+)
 
 BUNDLE_FORMAT = "daythread.compliance.bundle.v1"
 BUNDLE_EVIDENCE = "evidence.json"
@@ -888,6 +906,140 @@ def write_inventory(conn: sqlite3.Connection, out: Path) -> Path:
     """Write the 0600 inventory; a failed classification writes no file."""
     out = Path(out)
     payload = json.dumps(inventory(conn), ensure_ascii=False, indent=2, sort_keys=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+    return out
+
+
+def _dpia_review(approve: bool, reviewer: Any) -> Dict[str, Any]:
+    if not approve:
+        if reviewer is not None:
+            raise ValidationError("DPIA reviewer requires approve=True")
+        return {"status": "draft", "reviewer": None, "reviewed_at": None}
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise ValidationError("approved DPIA requires a non-empty reviewer")
+    return {
+        "status": "approved",
+        "reviewer": reviewer.strip(),
+        "reviewed_at": utc_now(),
+    }
+
+
+def _dpia_taint_sources(conn: sqlite3.Connection) -> Dict[str, Any]:
+    known = sorted(
+        set(taint.REFERENCE_KEYS.values()) | set(taint.RESULT_ENTITY_TYPES.values())
+    )
+    rows = conn.execute(
+        "SELECT entity_type, taint, COUNT(*) AS count FROM taint_sources "
+        "GROUP BY entity_type, taint ORDER BY entity_type, taint"
+    ).fetchall()
+    return {
+        "known_types": known,
+        "observed": [
+            {
+                "entity_type": row["entity_type"],
+                "taint": row["taint"],
+                "count": int(row["count"]),
+            }
+            for row in rows
+        ],
+    }
+
+
+def _dpia_egress_points(conn: sqlite3.Connection) -> Dict[str, Any]:
+    settings: Dict[str, str] = {}
+    for row in conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall():
+        key = row["key"]
+        lowered = key.lower()
+        if any(marker in lowered for marker in SENSITIVE):
+            continue
+        if key in _DPIA_EGRESS_SETTINGS:
+            settings[key] = row["value"]
+    connectors = [
+        {"id": row["id"], "status": row["status"]}
+        for row in conn.execute("SELECT id, status FROM connectors ORDER BY id").fetchall()
+    ]
+    webhooks = [
+        {
+            "id": row["id"],
+            "source": row["source"],
+            "provider": row["provider"],
+            "status": row["status"],
+        }
+        for row in conn.execute(
+            "SELECT id, source, provider, status FROM webhook_subscriptions ORDER BY id"
+        ).fetchall()
+    ]
+    mcp_servers = [
+        {"id": row["id"], "status": row["status"]}
+        for row in conn.execute(
+            "SELECT id, status FROM mcp_servers ORDER BY id"
+        ).fetchall()
+    ]
+    return {
+        "settings": settings,
+        "connectors": connectors,
+        "webhooks": webhooks,
+        "mcp_servers": mcp_servers,
+    }
+
+
+def dpia(
+    conn: sqlite3.Connection, *, approve: bool = False, reviewer: Any = None
+) -> Dict[str, Any]:
+    """Build the DPIA template from schema metadata and non-value metadata."""
+    review = _dpia_review(approve, reviewer)
+    inventory_doc = inventory(conn)
+    grouped = {classification: [] for classification in INVENTORY_CLASSIFICATIONS}
+    for entry in inventory_doc["columns"]:
+        grouped[entry["classification"]].append(
+            "{}.{}".format(entry["table"], entry["column"])
+        )
+    data_categories = [
+        {
+            "classification": classification,
+            "columns": sorted(grouped[classification]),
+        }
+        for classification in INVENTORY_CLASSIFICATIONS
+    ]
+    mitigations = [
+        {
+            "id": control["id"],
+            "name": control["name"],
+            "status": control["status"],
+            "evidence": list(control["evidence"]),
+        }
+        for control in _controls()
+    ]
+    return {
+        "format": DPIA_FORMAT,
+        "generated_at": utc_now(),
+        "schema_version": migrations.current_version(conn),
+        "data_categories": data_categories,
+        "taint_sources": _dpia_taint_sources(conn),
+        "egress_points": _dpia_egress_points(conn),
+        "mitigations": mitigations,
+        "review": review,
+    }
+
+
+def write_dpia(
+    conn: sqlite3.Connection,
+    out: Path,
+    *,
+    approve: bool = False,
+    reviewer: Any = None,
+) -> Path:
+    """Write the 0600 DPIA; validation and build finish before the file opens."""
+    out = Path(out)
+    payload = json.dumps(
+        dpia(conn, approve=approve, reviewer=reviewer),
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+    )
     out.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:

@@ -57,7 +57,38 @@ registry is reviewed like any other mapping.
 - Model egress can be disabled with `dt config set model.egress local_only`.
 - Webhooks require per-source HMAC secrets and a timestamp replay window.
 
-## 3. Data subject rights (DSAR)
+## 3. DPIA template
+
+`daythread.compliance.dpia(conn, *, approve=False, reviewer=None)` builds a
+Data Protection Impact Assessment (DPIA) template from the schema-derived
+inventory and non-value metadata; `daythread.compliance.write_dpia(conn, out,
+*, approve=False, reviewer=None)` writes the same payload to `out` as `0600`
+JSON (`indent=2, sort_keys=True, ensure_ascii=False`) and returns `Path(out)`.
+The payload has exactly eight top-level fields: `format`
+(`daythread.compliance.dpia.v1`), `generated_at`, `schema_version`,
+`data_categories` (every classification in inventory order, with sorted
+`table.column` names), `taint_sources` (the known entity types and observed
+counts by `entity_type`/`taint`, with no entity or source-event ids),
+`egress_points` (fixed non-sensitive egress settings plus connector, webhook
+and MCP ids/status only; no command, args, env or secret values),
+`mitigations` (the control list in `_controls()` order) and `review`.
+`dpia()` reads the inventory in one call, so an unclassified table or column
+fails closed with `UnclassifiedSchemaError` before any output is written.
+
+The human reviewer gate is explicit: a draft has `review == {"status":
+"draft", "reviewer": null, "reviewed_at": null}` and passing a reviewer
+without `approve=True` raises `ValidationError("DPIA reviewer requires
+approve=True")`. Approval requires `approve=True` and a non-empty string
+reviewer; otherwise `dpia()` and `write_dpia()` raise
+`ValidationError("approved DPIA requires a non-empty reviewer")` and
+`write_dpia()` leaves any existing target byte-identical. An approved review
+records the trimmed reviewer name and a UTC `reviewed_at` timestamp.
+
+Limits: approval is a human attestation recorded as a name, not identity
+verification; the template is not legal advice; there is no CLI yet (`dt
+compliance dpia` stays with follow-up S6) and no signed bundle yet (S5).
+
+## 4. Data subject rights (DSAR)
 
 ```bash
 dt privacy export --subject maya --out maya.json   # includes sensitive + history
@@ -72,7 +103,7 @@ Google/Microsoft/GitHub/Feishu/Lark, model providers, another device paired
 through sync, or previously exported backups. Those must be handled at the
 provider/backup level.
 
-## 4. Retention
+## 5. Retention
 
 ```bash
 dt maintenance stats
@@ -83,7 +114,7 @@ The scheduler maintenance job also prunes according to
 `maintenance.retention_days` and `maintenance.keep_runs`. Pending runs are never
 pruned. Facts are user data and are not pruned automatically.
 
-## 5. Encryption and keys
+## 6. Encryption and keys
 
 - Secrets: AES-256-GCM with a per-device `master.key` (0600).
 - Sync/encrypted backups: scrypt-derived AES-GCM passphrase keys.
@@ -137,7 +168,7 @@ content or legal compliance. Only `evidence.json` is bundled; inventory, DPIA,
 DSAR and retention proofs are not. Verification checks the bundle layout and
 digests; it does not inspect or vouch for the evidence content.
 
-## 6. Access control
+## 7. Access control
 
 - Local API: bearer token in `api_token` (0600), Host allowlist, persistent
   per-token rate limit, loopback default.
@@ -147,7 +178,7 @@ digests; it does not inspect or vouch for the evidence content.
   proposals require approval and default to `taint=untrusted`.
 - Connector write actions: `external` risk, approval required, non-idempotent.
 
-## 7. Logging and monitoring
+## 8. Logging and monitoring
 
 - Audit log: `dt audit`, local SQLite.
 - Metrics: `dt metrics` and Prometheus `/metrics`; Grafana starter dashboard in
@@ -155,7 +186,7 @@ digests; it does not inspect or vouch for the evidence content.
 - Run ledger: `dt ledger <run> --verify` detects tampering.
 - Structured logging is opt-in via `DAYTHREAD_LOG_LEVEL`.
 
-## 8. SOC 2-style control mapping
+## 9. SOC 2-style control mapping
 
 | Control area | Daythread mechanism |
 |---|---|
@@ -166,7 +197,7 @@ digests; it does not inspect or vouch for the evidence content.
 | Data handling | sensitivity filters, DSAR, retention, encryption, encrypted backups |
 | Availability (A1) | atomic leases, resume/cancel, backup/restore, relay ETag conflicts |
 
-## 9. Incident response
+## 10. Incident response
 
 1. **Contain**: stop `dt serve`/relay; rotate `api_token` and relay tokens
    (`dt serve --rotate-token`, update `devices.json`).
@@ -178,7 +209,7 @@ digests; it does not inspect or vouch for the evidence content.
 5. **Notify**: follow applicable law/contracts; provide DSAR export on request.
 6. **Learn**: add a regression test or contract test; update this guide.
 
-## 10. Subprocessors and third parties
+## 11. Subprocessors and third parties
 
 | Provider | Purpose | Default |
 |---|---|---|
@@ -191,7 +222,7 @@ digests; it does not inspect or vouch for the evidence content.
 | MCP servers | optional tools | explicit registration + allowlist |
 | E2EE relay | optional sync | self-hosted |
 
-## 11. Known gaps
+## 12. Known gaps
 
 - No SOC 2/ISO certificate; no formal audit.
 - No HIPAA/BAA; health features are lifestyle support only.
