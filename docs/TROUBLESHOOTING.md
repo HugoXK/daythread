@@ -211,7 +211,7 @@ that case. See
 [`docs/CLI.md`](CLI.md#proactivity-scheduler-webhooks) for the
 claim-before-send and takeover rules.
 
-## `backup_error` — backup chain restore failed
+## Backup chain restore failed — a parent is missing or does not match
 
 ```
 code: backup_error (internal, retryable=false)
@@ -240,8 +240,8 @@ parent and the full backup (plus a `backup.created` audit row); `parent=None`
 writes a full backup with no warning. An existing but unreadable, tampered or
 wrong-schema parent raises and writes nothing.
 
-The CLI `dt backup` will grow `create --kind incremental` in S6; the library path
-creates chains. `dt restore <file>`, `--verify` and `--drill` accept a chain head
+The CLI `create --kind incremental` form of `dt backup` stays with S6; the library
+path creates chains. `dt restore <file>`, `--verify` and `--drill` accept a chain head
 unchanged and restore, verify or drill the whole chain from that one file.
 
 ## When none of the above matches
