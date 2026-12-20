@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -20,6 +21,8 @@ from .errors import BackupError
 
 FORMAT = "daythread.backup.v1"
 ENC_FORMAT = "daythread.backup.enc.v1"
+INCREMENTAL_FORMAT = "daythread.backup.inc.v1"
+MAX_CHAIN_DEPTH = 64
 TABLES = (
     # Parent rows first: restore inserts in this order, so ``facts.entity_id``
     # and the alias/merge foreign keys resolve (#69 slice B).
@@ -141,13 +144,119 @@ def create_backup(
     return path
 
 
-def load_backup(
+def create_incremental_backup(
+    conn: sqlite3.Connection,
+    home: Path,
+    parent: Optional[Path] = None,
+    *,
+    out_dir: Optional[Path] = None,
+    passphrase: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Write an incremental child of ``parent``, or a full backup as fallback."""
+    current = build_payload(conn)
+    if parent is None or not Path(parent).exists():
+        warning = None
+        if parent is not None:
+            warning = "parent backup not found: {}; wrote a full backup".format(parent)
+        path = create_backup(conn, home, out_dir=out_dir, passphrase=passphrase)
+        return {"path": path, "kind": "full", "parent": None, "warning": warning,
+                "changes": {"added": 0, "changed": 0, "removed": 0}, "counts": current["counts"]}
+    parent_path = Path(parent)
+    directory = Path(out_dir) if out_dir else parent_path.parent
+    if directory.resolve() != parent_path.parent.resolve():
+        raise BackupError("parent backup must be in the same directory as the incremental backup")
+    parent_data = load_backup(parent_path, home=home, verify_signature=True, passphrase=passphrase, conn=conn)
+    current_version = migrations.current_version(conn)
+    if parent_data.get("schema_version") != current_version:
+        raise BackupError("backup schema version mismatch: parent v{}, current v{}".format(parent_data.get("schema_version"), current_version))
+    # ``parent.checksum`` binds the immediate parent's own stored payload,
+    # even when that parent is itself an incremental chain head.
+    raw_parent = _load_raw(parent_path, home=home, verify_signature=False, passphrase=passphrase, conn=conn)
+    primary_key: Dict[str, List[str]] = {}
+    added: Dict[str, List[Dict[str, Any]]] = {}
+    changed: Dict[str, List[Dict[str, Any]]] = {}
+    removed: Dict[str, List[Dict[str, Any]]] = {}
+    parent_tables = parent_data.get("tables", {})
+    for table in TABLES:
+        _, keys = _table_shape(conn, table)
+        if not keys:
+            raise BackupError("table {} has no primary key".format(table))
+        primary_key[table] = keys
+        parent_rows = parent_tables.get(table, []) if isinstance(parent_tables, dict) else []
+        if not isinstance(parent_rows, list):
+            raise _chain_error(table)
+        rows_by_key = {}
+        for row in parent_rows:
+            if not isinstance(row, dict) or any(column not in row for column in keys):
+                raise _chain_error(table)
+            rows_by_key[tuple(row[column] for column in keys)] = row
+        added_rows: List[Dict[str, Any]] = []
+        changed_rows: List[Dict[str, Any]] = []
+        seen = set()
+        for row in current["tables"].get(table, []):
+            key = tuple(row[column] for column in keys)
+            seen.add(key)
+            if key not in rows_by_key:
+                added_rows.append(row)
+            elif canonical(row) != canonical(rows_by_key[key]):
+                changed_rows.append(row)
+        added[table] = added_rows
+        changed[table] = changed_rows
+        removed[table] = [{column: row[column] for column in keys}
+                          for key, row in rows_by_key.items() if key not in seen]
+    change_counts = {"added": sum(map(len, added.values())), "changed": sum(map(len, changed.values())),
+                     "removed": sum(map(len, removed.values()))}
+    payload = {"format": INCREMENTAL_FORMAT, "kind": "incremental", "schema_version": current_version,
+               "created_at": utc_now(), "primary_key": primary_key,
+               "parent": {"file": parent_path.name, "checksum": _checksum(raw_parent),
+                          "created_at": raw_parent.get("created_at")},
+               "changes": {"added": added, "changed": changed, "removed": removed},
+               "counts": current["counts"], "change_counts": change_counts}
+    if passphrase:
+        bundle = {"format": ENC_FORMAT, "created_at": utc_now(), **crypto.encrypt(passphrase, canonical(payload).encode("utf-8"))}
+    else:
+        bundle = {"format": FORMAT, "checksum": _checksum(payload), "data": payload}
+        if crypto.HAVE_CRYPTO:
+            bundle["signature_alg"] = "hmac-sha256"
+            bundle["signature"] = _signature(payload, home, conn)
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    attempt = 1
+    while True:
+        suffix = "" if attempt == 1 else "-{}".format(attempt)
+        candidate = directory / "daythread-{}-inc{}.json".format(stamp, suffix)
+        if candidate == parent_path or candidate.exists():
+            attempt += 1
+            continue
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            attempt += 1
+            continue
+        break
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True))
+    obs.audit(conn, "backup.created", actor="user", target=str(candidate),
+              detail={"kind": "incremental", "parent": parent_path.name,
+                      "counts": payload["counts"], "changes": change_counts})
+    return {"path": candidate, "kind": "incremental", "parent": parent_path.name,
+            "warning": None, "changes": change_counts, "counts": payload["counts"]}
+
+
+def _chain_error(table: str) -> BackupError:
+    return BackupError("incremental chain is inconsistent: {}".format(table))
+
+
+def _load_raw(
     path: Path,
     home: Optional[Path] = None,
     verify_signature: bool = True,
     passphrase: Optional[str] = None,
     conn: Optional[sqlite3.Connection] = None,
+    parent: bool = False,
 ) -> Dict[str, Any]:
+    """Read and verify one bundle, without resolving an incremental chain."""
     path = Path(path)
     try:
         bundle = json.loads(path.read_text(encoding="utf-8"))
@@ -165,8 +274,8 @@ def load_backup(
         raise BackupError("unsupported backup format")
     else:
         data = bundle.get("data")
-    if not isinstance(data, dict) or data.get("format") != FORMAT:
-        raise BackupError("invalid backup payload")
+    if not isinstance(data, dict) or data.get("format") not in (FORMAT, INCREMENTAL_FORMAT):
+        raise BackupError("invalid parent backup format" if parent else "invalid backup payload")
     if bundle.get("format") == FORMAT and bundle.get("checksum") != _checksum(data):
         raise BackupError("backup checksum mismatch")
     signature = bundle.get("signature")
@@ -180,6 +289,125 @@ def load_backup(
     if int(data.get("schema_version", 0)) > migrations.LATEST_VERSION:
         raise BackupError("backup was created by a newer schema")
     return data
+
+
+def load_backup(
+    path: Path,
+    home: Optional[Path] = None,
+    verify_signature: bool = True,
+    passphrase: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Dict[str, Any]:
+    path = Path(path)
+    data = _load_raw(path, home=home, verify_signature=verify_signature, passphrase=passphrase, conn=conn)
+    if data.get("format") == FORMAT:
+        return data
+    return _resolve_chain(path, data, home=home, verify_signature=verify_signature, passphrase=passphrase, conn=conn)
+
+
+def _resolve_chain(
+    path: Path,
+    data: Dict[str, Any],
+    *,
+    home: Optional[Path],
+    verify_signature: bool,
+    passphrase: Optional[str],
+    conn: Optional[sqlite3.Connection],
+) -> Dict[str, Any]:
+    current_path, current = Path(path), data
+    links: List[Dict[str, Any]] = []
+    depth = 1
+    while True:
+        parent = current.get("parent")
+        name = parent.get("file") if isinstance(parent, dict) else None
+        if not _plain_basename(name):
+            raise BackupError("invalid parent reference: {}".format(name))
+        depth += 1
+        if depth > MAX_CHAIN_DEPTH:
+            raise BackupError("backup chain is too deep")
+        parent_path = current_path.parent / name
+        if not parent_path.is_file():
+            raise BackupError("missing parent backup: {}".format(name))
+        raw_parent = _load_raw(parent_path, home=home, verify_signature=verify_signature,
+                               passphrase=passphrase, conn=conn, parent=True)
+        if _checksum(raw_parent) != parent.get("checksum"):
+            raise BackupError("parent backup checksum mismatch")
+        if raw_parent.get("schema_version") != current.get("schema_version"):
+            raise BackupError("parent backup schema version mismatch")
+        links.append(current)
+        if raw_parent.get("format") == FORMAT:
+            base = raw_parent
+            break
+        current_path, current = parent_path, raw_parent
+    tables = _merge_chain(base, links)
+    return {"format": FORMAT, "schema_version": data.get("schema_version"),
+            "created_at": data.get("created_at"), "tables": tables,
+            "counts": {table: len(tables[table]) for table in TABLES}}
+
+
+def _plain_basename(name: Any) -> bool:
+    return (
+        isinstance(name, str) and bool(name) and name not in (".", "..")
+        and "/" not in name and "\\" not in name and Path(name).name == name
+    )
+
+
+def _pk_key(row: Dict[str, Any], keys: List[str], table: str) -> tuple:
+    try:
+        key = tuple(row[column] for column in keys)
+        hash(key)
+    except (KeyError, TypeError) as exc:
+        raise _chain_error(table) from exc
+    return key
+
+
+def _merge_chain(base: Dict[str, Any], links: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    base_tables = base.get("tables")
+    if not isinstance(base_tables, dict):
+        raise _chain_error("tables")
+    merged: Dict[str, List[Dict[str, Any]]] = {}
+    for table in TABLES:
+        keys: Optional[List[str]] = None
+        for link in links:
+            primary = link.get("primary_key")
+            columns = primary.get(table) if isinstance(primary, dict) else None
+            if (not isinstance(columns, list) or not columns
+                    or not all(isinstance(column, str) and column for column in columns)
+                    or (keys is not None and columns != keys)):
+                raise _chain_error(table)
+            keys = columns
+        assert keys is not None
+        rows = base_tables.get(table, [])
+        if not isinstance(rows, list):
+            raise _chain_error(table)
+        keyed: Dict[tuple, Dict[str, Any]] = {}
+        for row in rows:
+            if not isinstance(row, dict) or any(column not in row for column in keys):
+                raise _chain_error(table)
+            keyed[_pk_key(row, keys, table)] = dict(row)
+        for link in reversed(links):
+            changes = link.get("changes")
+            if not isinstance(changes, dict):
+                raise _chain_error(table)
+            for change in ("removed", "changed", "added"):
+                section = changes.get(change)
+                entries = section.get(table) if isinstance(section, dict) else None
+                if not isinstance(entries, list):
+                    raise _chain_error(table)
+                for entry in entries:
+                    if not isinstance(entry, dict) or any(column not in entry for column in keys):
+                        raise _chain_error(table)
+                    key = _pk_key(entry, keys, table)
+                    if change == "removed" and key in keyed:
+                        del keyed[key]
+                    elif change == "changed" and key in keyed:
+                        keyed[key] = dict(entry)
+                    elif change == "added" and key not in keyed:
+                        keyed[key] = dict(entry)
+                    else:
+                        raise _chain_error(table)
+        merged[table] = list(keyed.values())
+    return merged
 
 
 def restore_backup(
