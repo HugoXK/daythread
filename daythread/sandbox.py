@@ -302,15 +302,13 @@ def enforceability(
     if hosts:
         return "{} cannot express a host allowlist".format(name)
     limits = declared_limits(profile)
-    if name == "sandbox-exec" or name == "landlock":
+    if name in ("sandbox-exec", "landlock", "bwrap"):
         unless = limits
     elif name == "docker":
         # #300 turned the refused declarations into real flags
         # (``--memory``/``--pids-limit``, one ``-e`` per allowed name); a
         # CPU-time cap still has no ``--cpus`` equivalent and is refused.
         unless = [item for item in limits if item == "max_cpu_seconds"]
-    elif name == "bwrap":
-        unless = limits + (["env_allow"] if profile.env_allow else [])
     else:
         unless = limits
     if unless:
@@ -796,8 +794,9 @@ def _job_object(
     plan's filtered child environment (``_child_env``): the runtime starts the
     launcher with ``Popen(env=plan.environment())`` and the launcher's
     ``CreateProcessW`` keeps ``env=None``, so the child inherits that block.
-    bwrap still refuses ``env_allow``. A baseline profile off Windows raises
-    ``ValidationError`` naming Windows (never falls back to an unconfined run).
+    bwrap accepts ``env_allow`` the same way. A baseline profile off Windows
+    raises ``ValidationError`` naming Windows (never falls back to an unconfined
+    run).
     """
     from . import sandbox_windows
 
@@ -889,11 +888,10 @@ def _bwrap(
             )
         )
     limits = declared_limits(profile)
-    if limits or profile.env_allow:
-        declared = limits + (["env_allow"] if profile.env_allow else [])
+    if limits:
         raise SandboxUnsupported(
             "bwrap cannot express {}; the run is refused rather than silently "
-            "unbounded".format(", ".join(declared))
+            "unbounded".format(", ".join(limits))
         )
     refusal = _legacy_file_refusal(profile, "bwrap")
     if refusal:

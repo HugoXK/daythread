@@ -72,6 +72,42 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("--unshare-net", wrapped)
         self.assertTrue(any(str(self.home.resolve()) in part for part in wrapped))
 
+    def test_bwrap_accepts_env_allow_and_keeps_limit_fs_refusals(self):
+        from daythread.sandbox_profile import SandboxProfile
+
+        env_profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        limits = SandboxProfile(max_memory_mb=128)
+        self.assertIsNone(sandbox.enforceability(env_profile, "bwrap"))
+        self.assertIn("max_memory_mb", sandbox.enforceability(limits, "bwrap"))
+        set_setting(self.conn, "sandbox.backend", "bwrap")
+        with mock.patch("daythread.sandbox.shutil.which",
+                        return_value="/usr/bin/bwrap"):
+            plan = sandbox.wrap_plan(
+                ["echo", "hi"], self.conn, self.home, profile=env_profile)
+            self.assertEqual(plan.backend, "bwrap")
+            with self.assertRaises(SandboxUnsupported) as caught:
+                sandbox.wrap_plan(
+                    ["echo", "hi"], self.conn, self.home, profile=limits)
+            self.assertIn("max_memory_mb", str(caught.exception))
+            narrowed = SandboxProfile(fs_write=("$HOME/out",))
+            with self.assertRaises(SandboxUnsupported) as caught:
+                sandbox.wrap_plan(
+                    ["echo", "hi"], self.conn, self.home, profile=narrowed)
+            self.assertIn("fs_write", str(caught.exception))
+        set_setting(self.conn, "sandbox.backend", "landlock")
+        set_setting(self.conn, "sandbox.fallback", "bwrap")
+        with mock.patch("daythread.sandbox_linux.landlock_abi", return_value=0), \
+                mock.patch("daythread.sandbox.shutil.which",
+                           return_value="/usr/bin/bwrap"):
+            fallback = sandbox.wrap_plan(
+                ["echo", "hi"], self.conn, self.home, profile=env_profile)
+            self.assertEqual(fallback.backend, "bwrap")
+            self.assertEqual(fallback.fallback_from, "landlock")
+            with self.assertRaises(SandboxUnsupported) as caught:
+                sandbox.wrap_plan(
+                    ["echo", "hi"], self.conn, self.home, profile=limits)
+            self.assertIn("max_memory_mb", str(caught.exception))
+
     def test_docker_wrap(self):
         if not shutil.which("docker"):
             self.skipTest("docker is not installed")
@@ -142,6 +178,45 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(run["state"], "completed")
         executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
         self.assertIn("bwrap-sandboxed", executed["payload"]["data"]["stdout"])
+
+    @unittest.skipUnless(HAS_BWRAP, "bwrap is not installed")
+    def test_bwrap_shell_env_allow_runs_in_sandbox(self):
+        from daythread import tools
+        from daythread.sandbox_profile import SandboxProfile
+
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        real_popen = subprocess.Popen
+        bwrap = shutil.which("bwrap")
+        captured = []
+
+        def _popen(args, *pargs, **kwargs):
+            argv = list(args)
+            if argv and argv[0] == bwrap:
+                captured.append(dict(kwargs.get("env") or {}))
+            return real_popen(args, *pargs, **kwargs)
+
+        set_setting(self.conn, "sandbox.backend", "bwrap")
+        with mock.patch.object(tools.TOOLS["shell.run"], "sandbox_profile", profile), \
+                mock.patch.dict(os.environ,
+                                {"DT_TOKEN": "s3cret-canary",
+                                 "DT_CANARY": "must-not-pass"}, clear=False), \
+                mock.patch.object(subprocess, "Popen", side_effect=_popen):
+            run = runtime.propose(
+                self.conn, self.home, "shell.run",
+                {"command": "echo bwrap-env-allow-ok"})
+            run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "completed")
+        executed = [step for step in run["steps"]
+                    if step["kind"] == "executed"][0]
+        self.assertIn("bwrap-env-allow-ok",
+                      executed["payload"]["data"]["stdout"])
+        self.assertEqual(len(captured), 1)
+        env = captured[0]
+        self.assertEqual(env.get("DT_TOKEN"), "s3cret-canary")
+        self.assertNotIn("DT_CANARY", env)
+        allowed = set(sandbox.BASE_ENV) | {
+            "HOME", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "DT_TOKEN"}
+        self.assertTrue(set(env) <= allowed)
 
     @unittest.skipUnless(_sandbox_image_available(), "daythread:latest image is not built")
     def test_docker_shell_runs_in_sandbox(self):
