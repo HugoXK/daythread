@@ -16,7 +16,7 @@ RISKS = ("read", "write", "external", "destructive")
 DECISIONS = ("allow", "ask", "deny")
 
 _metrics_lock = threading.Lock()
-_metrics = {
+_metrics: Dict[str, Any] = {
     "decisions": {"allow": 0, "ask": 0, "deny": 0},
     "denials": 0, "explain_count": 0, "explain_ms_sum": 0.0,
 }
