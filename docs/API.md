@@ -238,6 +238,24 @@ the current process. A connection writes one `api.sse.connected` audit row when
 it is the first stream since start and then every hundredth connection, so the
 chain records that streaming happened without one row per reconnect.
 
+### Policy metrics
+
+`/metrics` also renders four process-wide policy families:
+
+* `daythread_policy_decisions_total` (counter, labelled `decision="allow"`,
+  `"ask"` and `"deny"`) counts successful `policy.evaluate` calls by verdict;
+* `daythread_policy_denials_total` (counter) is the subset of those decisions
+  that were `deny`;
+* `daythread_policy_explain_ms` (summary, `_count` and `_sum` in milliseconds)
+  covers successful `policy.explain` calls;
+* `daythread_policy_version` (gauge) is the active policy version: `0` for a
+  legacy settings-only install and `NaN` when the active version setting is
+  unreadable (the scrape still answers 200).
+
+The decision, denial and explain counters are process-wide: they start at zero on
+every restart and are never persisted or audited. `/v1/metrics` JSON is unchanged
+and carries none of these process counters.
+
 ### `time_range` conflict resolve
 
 `time_range` resolve takes **no boundaries from the caller**: it splits the cluster
