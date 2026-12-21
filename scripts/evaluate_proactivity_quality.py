@@ -8,6 +8,7 @@ error, 2 invalid stream.
 """
 import argparse
 import json
+import math
 import random
 import re
 import shutil
@@ -30,6 +31,8 @@ FEEDBACK_ACTIONS = {"should_interrupt": "accept", "should_wait": "ignore", "shou
 COST_WEIGHTS = {"should_wait": 1.0, "should_never": 3.0}
 EVENT_FIELDS = ("ts", "kind", "source", "payload", "label", "urgency")
 METRIC_KEYS = ("precision_at_anchor", "recall_must", "fp_per_day", "interruption_cost")
+DRIFT_KEYS = ("precision_at_anchor", "recall_must", "fp_per_day", "interruption_cost",
+              "budget_violations", "coverage")
 BOOTSTRAP_RESAMPLES = 2000
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
 MAX_PER_DAY = int(proactivity.DEFAULTS["proactivity.max_per_day"])
@@ -39,6 +42,18 @@ QUIET_END = int(proactivity.DEFAULTS["proactivity.quiet_end"])
 
 class StreamError(ValueError):
     """A stream schema violation."""
+
+
+class BaselineError(ValueError):
+    """A baseline schema violation."""
+
+
+def _is_finite_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _baseline_problem(source, field, reason):
+    return BaselineError("{}: field '{}': {}".format(source, field, reason))
 
 
 def _is_int(value):
@@ -128,6 +143,85 @@ def load_stream(path):
     except (OSError, ValueError) as exc:
         raise StreamError("{}: {}".format(path, exc))
     return validate_stream(doc, str(path))
+
+
+def load_baseline(path):
+    source = str(path)
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BaselineError("{}: {}".format(source, exc))
+    if not isinstance(doc, dict):
+        raise _baseline_problem(source, "<root>", "baseline must be a JSON object")
+    if doc.get("format") != BASELINE_FORMAT:
+        raise _baseline_problem(source, "format", "expected {!r}".format(BASELINE_FORMAT))
+    streams = doc.get("streams")
+    if not isinstance(streams, dict):
+        raise _baseline_problem(source, "streams", "must be an object")
+    for stream_name, stream_entry in streams.items():
+        if not isinstance(stream_entry, dict):
+            raise _baseline_problem(source, "streams.{}".format(stream_name), "must be an object")
+        for strategy in ("static", "bandit"):
+            if strategy not in stream_entry:
+                continue
+            entry = stream_entry[strategy]
+            field = "streams.{}.{}".format(stream_name, strategy)
+            if not isinstance(entry, dict):
+                raise _baseline_problem(source, field, "must be an object")
+            for key in DRIFT_KEYS:
+                if key not in entry:
+                    raise _baseline_problem(source, "{}.{}".format(field, key), "missing metric")
+                if not _is_finite_number(entry[key]):
+                    raise _baseline_problem(source, "{}.{}".format(field, key), "must be a finite number")
+    return doc
+
+
+def baseline_entry(baseline, stream_name, strategy):
+    if strategy not in ("static", "bandit", "both"):
+        raise BaselineError("baseline: unknown strategy {!r}".format(strategy))
+    streams = baseline.get("streams") if isinstance(baseline, dict) else None
+    if not isinstance(streams, dict):
+        raise BaselineError("baseline: field 'streams' must be an object")
+    if stream_name not in streams:
+        raise BaselineError("baseline: unknown stream {!r}".format(stream_name))
+    stream_entry = streams[stream_name]
+    if not isinstance(stream_entry, dict):
+        raise BaselineError("baseline: stream {!r} must be an object".format(stream_name))
+    chosen = ("static", "bandit") if strategy == "both" else (strategy,)
+    entries = {}
+    for name in chosen:
+        if name not in stream_entry:
+            raise BaselineError("baseline: stream {!r} missing strategy {!r}".format(stream_name, name))
+        metrics = stream_entry[name]
+        if not isinstance(metrics, dict):
+            raise BaselineError("baseline: stream {!r} strategy {!r} must be an object".format(stream_name, name))
+        for key in DRIFT_KEYS:
+            if key not in metrics:
+                raise BaselineError("baseline: stream {!r} strategy {!r} missing metric {!r}".format(stream_name, name, key))
+            if not _is_finite_number(metrics[key]):
+                raise BaselineError("baseline: stream {!r} strategy {!r} metric {!r} must be a finite number".format(stream_name, name, key))
+        entries[name] = metrics
+    return entries
+
+
+def _check_tolerance(tolerance):
+    if not _is_finite_number(tolerance) or tolerance < 0:
+        raise BaselineError("drift tolerance must be a non-negative finite number")
+
+
+def drift_for(metrics, baseline_metrics, tolerance):
+    drift = {}
+    for key in DRIFT_KEYS:
+        base = baseline_metrics[key]
+        current = metrics[key]
+        if not _is_finite_number(current):
+            raise BaselineError(
+                "current metric {!r} is undefined or not a finite number".format(key))
+        delta = round(current - base, 6)
+        drift[key] = {"baseline": base, "current": current,
+                      "delta": delta,
+                      "drifted": abs(delta) > tolerance}
+    return drift
 
 
 def _ordered_events(stream):
@@ -262,8 +356,12 @@ def gate_failures(metrics, min_precision, min_recall, max_fp_per_day):
 
 
 def evaluate(stream, strategy="both", seed=0, min_precision=0.95,
-             min_recall=0.9, max_fp_per_day=1.0, replay_check=True):
+             min_recall=0.9, max_fp_per_day=1.0, replay_check=True,
+             baseline=None, drift_tolerance=0.0):
     validate_stream(stream)
+    _check_tolerance(drift_tolerance)
+    if baseline is not None and not isinstance(baseline, dict):
+        baseline = load_baseline(baseline)
     chosen = ("static", "bandit") if strategy == "both" else (strategy,)
     weeks = stream["weeks"]
     strategies, anchors_by, failures = {}, {}, {}
@@ -287,6 +385,16 @@ def evaluate(stream, strategy="both", seed=0, min_precision=0.95,
                             else round(right[key] - left[key], 6)) for key in METRIC_KEYS},
             "ci95": bootstrap_delta(anchors_by["static"], anchors_by["bandit"], weeks, seed),
         }
+    if baseline is not None:
+        entries = baseline_entry(baseline, stream["name"], strategy)
+        result["drift"] = {
+            "tolerance": drift_tolerance,
+            "strategies": {name: drift_for(strategies[name], entries[name], drift_tolerance)
+                           for name in chosen},
+        }
+        for name in chosen:
+            if any(entry["drifted"] for entry in result["drift"]["strategies"][name].values()):
+                failures[name].append("baseline_drift")
     result["gate"] = {"passed": not any(failures.values()),
                       "failures": {name: fails for name, fails in failures.items() if fails}}
     return result, (0 if result["gate"]["passed"] else 1)
@@ -301,16 +409,26 @@ def main(argv=None):
     parser.add_argument("--min-precision", type=float, default=0.95)
     parser.add_argument("--min-recall", type=float, default=0.9)
     parser.add_argument("--max-fp-per-day", type=float, default=1.0)
+    parser.add_argument("--baseline", default=None)
+    parser.add_argument("--drift-tolerance", type=float, default=0.0)
     args = parser.parse_args(argv)
     if not 0 <= args.min_precision <= 1 or not 0 <= args.min_recall <= 1 or args.max_fp_per_day < 0:
         print("gate error: thresholds out of range", file=sys.stderr)
         return 2
+    if not _is_finite_number(args.drift_tolerance) or args.drift_tolerance < 0:
+        print("baseline error: drift tolerance must be a non-negative finite number", file=sys.stderr)
+        return 2
     try:
         stream = load_stream(args.stream)
+        baseline = load_baseline(args.baseline) if args.baseline is not None else None
         result, code = evaluate(stream, args.strategy, args.seed, args.min_precision,
-                                args.min_recall, args.max_fp_per_day)
+                                args.min_recall, args.max_fp_per_day,
+                                baseline=baseline, drift_tolerance=args.drift_tolerance)
     except StreamError as exc:
         print("stream error: {}".format(exc), file=sys.stderr)
+        return 2
+    except BaselineError as exc:
+        print("baseline error: {}".format(exc), file=sys.stderr)
         return 2
     except Exception as exc:
         print("metric error: {}: {}".format(type(exc).__name__, exc), file=sys.stderr)
