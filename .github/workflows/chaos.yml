@@ -48,3 +48,9 @@ jobs:
           path: ${{ runner.temp }}/recovery-report-*.json
           if-no-files-found: error
           retention-days: 14
+      - name: Write recovery summary
+        if: always()
+        env:
+          MODE: ${{ github.event_name == 'pull_request' && 'pr-subset' || 'nightly' }}
+        run: |
+          python3 -m tests.chaos.summary --report "$RUNNER_TEMP/recovery-report-${MODE}.json" --summary "$GITHUB_STEP_SUMMARY"
