@@ -16,8 +16,9 @@ other baseline files are owned by their own runners and are unchanged here.
 - `command`: the informational command that produced the snapshot
 - `streams[stream][static|bandit]`: the six tracked metrics
   `precision_at_anchor`, `recall_must`, `fp_per_day`, `interruption_cost`,
-  `budget_violations`, `coverage`, plus `delta`, `ci95`, `gate`,
-  `replay_identical`
+  `budget_violations`, `coverage`
+- `streams[stream]`: `delta`, `ci95`, `gate`, `replay_identical` at the same
+  level as `static` and `bandit`
 
 The tracked keys are `DRIFT_KEYS` in the runner. `counts` is not tracked,
 because the pinned baseline does not carry it.
@@ -64,9 +65,11 @@ passes (`drifted: false`). When any tracked key in a chosen strategy drifts,
 
 Exit `2` is an input error: a negative or non-finite `--drift-tolerance`, a
 missing or unreadable baseline file, malformed JSON, a wrong `format`, a
-non-mapping `streams`, a stream or chosen strategy missing from the baseline, or
-a missing/boolean/non-numeric/non-finite tracked metric. Each prints
-`baseline error: <message>` on stderr and no report on stdout.
+non-mapping `streams`, a stream or chosen strategy missing from the baseline, a
+missing/boolean/non-numeric/non-finite tracked baseline metric, or a current
+tracked metric that is undefined (for example precision with no deliveries) or
+not a finite number. Each prints `baseline error: <message>` on stderr and no
+report on stdout.
 
 The baseline is a pinned snapshot and is never written or auto-updated by the
 runner or its tests. Refresh it intentionally in its own change by re-recording

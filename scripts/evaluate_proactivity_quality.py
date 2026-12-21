@@ -214,12 +214,12 @@ def drift_for(metrics, baseline_metrics, tolerance):
     for key in DRIFT_KEYS:
         base = baseline_metrics[key]
         current = metrics[key]
-        if current is None:
-            drift[key] = {"baseline": base, "current": None, "delta": None, "drifted": False}
-        else:
-            drift[key] = {"baseline": base, "current": current,
-                          "delta": round(current - base, 6),
-                          "drifted": abs(current - base) > tolerance}
+        if not _is_finite_number(current):
+            raise BaselineError(
+                "current metric {!r} is undefined or not a finite number".format(key))
+        drift[key] = {"baseline": base, "current": current,
+                      "delta": round(current - base, 6),
+                      "drifted": abs(current - base) > tolerance}
     return drift
 
 

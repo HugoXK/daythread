@@ -359,6 +359,26 @@ class BaselineDriftTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out)["gate"]["passed"])
 
+    def test_undefined_current_metric_is_a_baseline_error(self):
+        stream = em.load_stream(CI)
+        silent = [anchor("should_interrupt", "2026-01-%02d" % (day + 1), 9) for day in range(8)]
+        silent += [anchor("should_wait", "2026-01-09", 9), anchor("should_never", "2026-01-09", 10)]
+        doc = _baseline_doc(stream, em.compute_metrics(silent, stream["weeks"]))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(em, "replay", return_value=silent):
+            with self.assertRaises(em.BaselineError) as ctx:
+                em.evaluate(stream, "static", 0, min_precision=0.5, min_recall=0.0,
+                            baseline=doc, drift_tolerance=0.0)
+            self.assertIn("precision_at_anchor", str(ctx.exception))
+            path = _write_baseline(tmp, doc)
+            code, out, err = _cli(["--stream", str(CI), "--strategy", "static", "--json",
+                                   "--min-precision", "0.5", "--min-recall", "0.0",
+                                   "--baseline", str(path)])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("baseline error:", err)
+        self.assertIn("precision_at_anchor", err)
+
     def test_load_baseline_and_entry_errors_name_field(self):
         base = json.loads(BASELINE.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as tmp:
