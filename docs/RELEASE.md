@@ -180,7 +180,10 @@ the 1700-odd tests and `pip install -e` never run under a token that can push.
 signs, runs `scripts/verify_release.py`, prepares the base64 subjects of every
 file in `dist/`, and uploads the artifact. `provenance` calls the pinned SLSA
 generic generator with job-scoped `id-token: write` and `upload-assets: false`
-(no generator job receives `contents: write`); it uploads
+(the job grant includes `contents: write` only because GitHub validates a
+reusable call against every nested job's *declared* permissions, including the
+`upload-assets` job this input leaves skipped; `upload-assets` stays false, so
+no generator job ever writes a Release); it uploads
 `daythread.intoto.jsonl` as its workflow artifact. `sign` downloads the build
 and provenance artifacts, installs pinned cosign, signs `SHA256SUMS` and the
 provenance with GitHub OIDC, and uploads the complete signed tree. `publish`
