@@ -19,9 +19,12 @@ audited, and ported to the Rust/Tauri target without a build toolchain.
 
 ## Status
 
-**v0.24.0 — brand and UI redesign.** Interfaces may still change. The goal is a
-small, correct, auditable core with tests (239 at this milestone, ~78% line
-coverage, 75% gate), not feature breadth.
+**v0.26.0.** Interfaces may still change. The goal is a small, correct,
+auditable core with a large test suite (4,200+ tests under `make test`) and a
+75% line-coverage gate (`.coveragerc`), not feature breadth. The per-release
+schema ledger is [`docs/releases/MIGRATIONS.md`](docs/releases/MIGRATIONS.md);
+open deprecations are indexed in
+[`docs/releases/DEPRECATIONS.md`](docs/releases/DEPRECATIONS.md).
 
 ## What works today
 
@@ -70,16 +73,21 @@ coverage, 75% gate), not feature breadth.
 - **E2EE sync**: passphrase-encrypted bundles, verify/import, plus a
   self-hosted relay (`dt relay serve`) for multi-device push/pull; secrets stay
   device-local and the relay only sees ciphertext.
-- **Daythread Bench v0**: memory insert/search, proactivity, runtime plans, and
-  safety checks in a throwaway home.
+- **Daythread Bench**: eight suites (memory, retrieval, runtime, proactivity,
+  safety, sync, connectors, brief) in a throwaway home, with checked-in
+  baselines under `bench/baselines/` and a CI regression gate.
 - **Local HTTP API**: bearer auth, Host allowlist, persistent per-token rate
   limits, request IDs, pagination, OpenAPI document, facts, runs, approvals,
-  candidates, notifications, connectors, models, ask, signed webhooks, and
-  Prometheus metrics. Binds `127.0.0.1` only.
+  candidates, notifications, connectors, models, ask, policy, consents,
+  commitments, human tasks, DLP scan, signed webhooks, SSE events, and
+  Prometheus metrics. Binds `127.0.0.1` by default; `dt serve --host` can bind
+  another interface, and `api.allowed_hosts` then decides which Host headers
+  are accepted.
 - **Hardening**: atomic run leases, step timeouts, subprocess isolation for
-  external/MCP/connector/shell tools with process-group kill, optional macOS
-  `sandbox-exec`, bubblewrap, or Docker sandbox, retention/pruning, signed/
-  encrypted backups,
+  external/MCP/connector/shell tools with process-group kill, optional
+  `sandbox.backend` (`sandbox-exec` on macOS, `bwrap` or `landlock` on Linux,
+  `job-object` on Windows, `docker` anywhere; the default is `none`),
+  retention/pruning, signed/encrypted backups,
   encrypted model cache, sensitivity filters, MCP command allowlist, OAuth
   revoke/scope checks, relay TLS/retention/device tokens.
 - **Operations**: schema migrations, `doctor`, structured audit log, metrics,
@@ -87,11 +95,14 @@ coverage, 75% gate), not feature breadth.
   smoke, Dockerfile, and CI.
 - **Privacy/DSAR**: per-subject export, soft/hard forget, tombstone purge, and
   audit records.
-- **Dashboard**: `dt ui` serves a loopback dashboard for briefs, approvals,
-  runs, and memory search. The API bearer token is **not** embedded by default
-  (`api.ui_embed_token=0`); opt in with `dt ui --embed-token` or
-  `dt config set api.ui_embed_token 1`, accepting that the token then appears
-  in the page and may be retained in browser history or caches.
+- **Dashboard**: `dt ui` serves a loopback dashboard with Today, proactivity,
+  commitments, approvals, runs (each run recomputes its hash chain on open),
+  conflicts, memory, inbox, tasks, connections, trust and system pages, plus a
+  PWA manifest and an offline page ([`docs/UI.md`](docs/UI.md)). The API bearer
+  token is **not** embedded by default (`api.ui_embed_token=0`); opt in with
+  `dt ui --embed-token` or `dt config set api.ui_embed_token 1`, accepting that
+  the token then appears in the page and may be retained in browser history or
+  caches.
 - **Native shell**: `desktop/` is a SwiftUI macOS app that drives `dt` (Today,
   runs, approve/reject/undo, memory search) and builds an ad-hoc signed `.app`.
 - **Cross-platform shell**: `desktop-tauri/` is a Tauri v2 app (Rust command +
@@ -101,16 +112,68 @@ coverage, 75% gate), not feature breadth.
   manifest, and a signed DSSE/in-toto attestation covering artifacts + SBOM.
 - **Compliance evidence**: `dt compliance evidence` exports controls, settings,
   stats, and known gaps for audits; `dt compliance inventory` writes a
-  schema-derived 0600 data inventory that fails closed on registry drift.
+  schema-derived 0600 data inventory that fails closed on registry drift; and
+  `dt compliance bundle` / `dt compliance verify` write and verify a signed
+  evidence bundle offline.
 - **Sidecar**: `make sidecar` builds a standalone `dt` binary for Tauri.
+- **Policy documents**: versioned policy documents with `dt policy lint`,
+  `explain`, `export`, `import`, `versions` and `rollback`, plus an
+  authenticated `GET /v1/policy` read endpoint.
+- **Egress control**: one deny-by-default outbound guard with `dt net check`,
+  `dt net allowlist` and `dt outbound check`, per-call byte and header budgets,
+  and bounded redirects.
+- **DLP and guardrails**: deterministic secret/PII scanning (`dt dlp scan`) and
+  prompt-injection guardrails (`dt guardrail scan|status`). On a step both gates
+  fail closed: a finding can force `ask` or `deny` (`dlp.mode`,
+  `guardrails.output_mode`, default `ask`), and the approval detail carries a
+  redacted preview instead of the raw payload.
+- **Operational controls**: `dt controls`, `dt freeze` / `dt unfreeze`
+  (`--scope external|proactivity|sync|all`), `dt safe-mode on|off` and
+  `dt flags list|set|reset`. A breaker storm, an authentication-failure burst or
+  a ledger-tamper signal freezes automatically.
+- **Budgets, consent and breakers**: multi-dimensional budgets with a usage
+  ledger (`dt budget show|set`), standing consent (`dt consent grant|list|
+  revoke`, `dt taint downgrade`) and per-tool circuit breakers
+  (`dt breaker list|reset`).
+- **Receipts and proofs**: `dt receipt` for a finished run, and
+  `dt ledger <run> --verify` plus `--checkpoint`, `--proof` and `--anchor` for
+  Merkle checkpoints and inclusion proofs.
+- **Memory depth**: bitemporal reads (`dt fact as-of`), evidence
+  (`dt fact why`), review candidates (`dt fact candidates|accept|reject`), an
+  entity graph (`dt entity list|show|merge|split|alias`), a sensitivity key ring
+  (`dt memory key status|rotate`) and `dt memory reindex`.
+- **Human tasks and commitments**: durable waits (`dt human list|show|answer`)
+  and commitment tracking (`dt commitment list|create|confirm|complete|drop`).
+- **Device identity**: `dt device init|list|show|pair|revoke|trust|forget` — the
+  local Ed25519 identity whose key signs relay writes and signed v2 sync
+  bundles.
+- **Sync depth**: `dt sync status`, `dt sync conflicts` and blob sync
+  (`dt sync blobs`); the relay adds per-device quotas, signed v2 bundles, replay
+  protection, GC and Prometheus metrics (`dt relay status|gc`).
+- **Connector trust**: bundle signatures and trust (`dt connector sign|verify|
+  trust|inspect`), rate governance (`dt connector governor|limits`) and
+  conformance checks (`dt connector validate|test`).
+- **MCP hardening**: server pinning and drift checks (`dt mcp pin|verify|diff`)
+  plus an explicit allow/trust list (`dt mcp allow|trust`).
+- **Model routing**: task-model routing and a local runtime (`dt model route`,
+  `dt model local`), structured output (`dt ask --schema`) and a bounded tool
+  loop (`dt ask --tools`).
+- **Observability**: an opt-in OTLP audit sink (`dt otel enable|status|trace`,
+  `dt audit sink`), Prometheus policy counters, and a performance gate.
+- **Encrypted store**: optional whole-database encryption with `dt db encrypt`
+  and the `sqlcipher` extra; the open fails closed when the driver is absent.
+- **Red team and profiles**: a prompt-injection corpus (`dt redteam`) and
+  reproducible run profiles (`dt profile run`).
+- **Message catalogs**: `dt i18n check` validates the shipped translations.
 
-No telemetry. Network access only happens if you explicitly configure an
-OpenAI-compatible provider or an MCP server.
+No telemetry. Network access happens only for what you configure: a model
+provider, an MCP server, an authorized connector, a sync relay, or the OTLP
+audit sink.
 
 ## Quickstart
 
 ```bash
-cd daythread
+# from the repository root
 python3 -m daythread demo
 python3 -m daythread ask "what should I focus on?"
 python3 -m daythread tick --job morning
@@ -132,8 +195,8 @@ For an isolated install that does not touch a project environment, use pipx or
 uv and pin a release tag:
 
 ```bash
-pipx install "git+https://github.com/HugoXK/daythread.git@v0.25.0"
-uv tool install "git+https://github.com/HugoXK/daythread.git@v0.25.0"
+pipx install "git+https://github.com/HugoXK/daythread.git@v0.26.0"
+uv tool install "git+https://github.com/HugoXK/daythread.git@v0.26.0"
 ```
 
 Upgrade by reinstalling with the new tag, and roll back by pinning the
@@ -157,48 +220,61 @@ dt init
 ## Command map
 
 ```text
-dt init | migrate | doctor | demo | completion bash|zsh|fish
+dt init | db status|verify|migrate|encrypt | doctor | demo | completion bash|zsh|fish
 
-dt fact add|list|show|edit|rm|search|extract|history
+dt fact add|list|show|edit|rm|search|extract|history|why|as-of|candidates|accept|reject
 dt fact pin|unpin|archive|restore|importance|explain-score|decay|archive-stale
 dt fact conflicts|resolve|import
 dt task list|create|done|update
 dt brief [--evening]
 dt plan "<intent>" [--execute] [--file plan.json] [--idempotency-key K] [--taint untrusted]
 dt act <tool> --arg k=v [--idempotency-key K]
-dt runs | show | approve | reject | undo | resume | cancel | ledger
-dt policy show|set
+dt runs [--stale] [--waiting] | show | approve | reject | undo | resume | cancel | compensate
+dt run show|recover|wake | ledger <run> [--verify|--checkpoint|--proof|--anchor]
+dt receipt [--verify]
+dt policy show|set|lint|explain|export|import|versions|rollback
 
-dt ask "<text>" [--task NAME] [--no-cache] [--stream] [--sensitivity P]
-dt model list|usage|cache stats|clear
+dt ask "<text>" [--task NAME] [--no-cache] [--stream] [--sensitivity P] [--schema FILE] [--tools LIST]
+dt model list|usage|route|local|cache stats|clear
 
-dt mcp add|list|remove|tools|call|serve
-dt webhook secret set|rm | webhook sign | webhook events
-dt signal add|list
+dt mcp add|list|remove|tools|call|serve|pin|verify|diff|allow|trust
+dt webhook secret set|rm | webhook sign | webhook events | webhook dlq|replay|renew|sub
+dt signal add|list|show|retry
 dt proactive [--deliver]
 dt candidate list
 dt feedback <candidate-id> accept|ignore|mute
 dt tick [--job morning|evening|maintenance]
 dt daemon [--interval 60] [--max-ticks N]
-dt notifications | scheduler list
+dt notifications [send|flush] | scheduler list
+dt human list|show|answer | commitment list|create|confirm|complete|drop
 
 dt connector list|auth|revoke|connect|disconnect|sync|state|reset|call|items
+dt connector token|secret|governor|sign|verify|inspect|trust|validate|test|limits
 dt skill list|show|install|run|uninstall
 
 dt secret set <name> | list | rm
-dt sync export|import|verify|push|pull|devices [--passphrase-env DAYTHREAD_PASSPHRASE]
+dt keys status|storage
+dt memory key status|rotate | memory reindex
+dt entity list|show|merge|split|alias
+dt device init|list|show|pair|revoke|trust|forget
+dt sync export|import|verify|push|pull|devices|status|conflicts|blobs [--passphrase-env DAYTHREAD_PASSPHRASE]
 dt sync push ... [--if-match ETAG] [--on-conflict fail|pull]
 dt relay serve [--dir DIR] [--port 8788] [--token-env DAYTHREAD_RELAY_TOKEN]
-dt relay devices add|list|remove [--file PATH]
+dt relay devices add|list|remove [--file PATH] | relay status|gc
 dt bench [--facts N] [--runs N]
 
-dt ui [--port 8765] [--no-browser]
+dt controls | freeze [--scope S] | unfreeze [--scope S] --yes | safe-mode on|off
+dt flags list|set|reset
+dt net check|allowlist | outbound check | dlp scan | guardrail scan|status
+dt budget show|set | consent grant|list|revoke | taint downgrade | breaker list|reset
+dt otel enable|status|trace | audit export|sink | profile run | redteam | i18n check
+
+dt ui [--port 8765] [--no-browser] [--embed-token]
 dt config show [--reveal]|set
-dt metrics | audit | export [--format md|json] [--include-sensitive]
+dt metrics | export [--format md|json] [--include-sensitive]
 dt maintenance stats|prune [--older-than N] [--keep-runs N] [--vacuum]
 dt privacy export|forget|purge
-dt compliance evidence [--out FILE]
-dt compliance inventory [--out FILE]
+dt compliance evidence|inventory|bundle|verify
 dt fact list|search ... [--include-sensitive]
 dt backup [--out DIR] [--passphrase-env DAYTHREAD_BACKUP_PASSPHRASE]
 dt restore <file> [--verify | --drill] [--replace] [--trust] [--passphrase-env ...]
@@ -206,6 +282,9 @@ dt update verify --manifest FILE --public-key FILE [--current VERSION --platform
 dt serve [--host 127.0.0.1] [--port 8765] [--print-token] [--rotate-token]
          [--certfile cert.pem --keyfile key.pem]
 ```
+
+The map is a tour, not the contract: `dt --help` and
+[`docs/CLI.md`](docs/CLI.md) carry every command and flag.
 
 ### Examples
 
@@ -380,7 +459,8 @@ dt ui --embed-token
 # Encrypted secrets and E2EE file sync.
 dt secret set OPENAI_KEY            # prompts on a TTY, or pipe stdin
 dt sync export
-DAYTHREAD_PASSPHRASE=... dt sync import ~/.daythread/sync/daythread-sync-*.json --verify
+DAYTHREAD_PASSPHRASE=... dt sync verify ~/.daythread/sync/daythread-sync-*.json
+DAYTHREAD_PASSPHRASE=... dt sync import ~/.daythread/sync/daythread-sync-*.json
 
 # E2EE multi-device relay.
 dt relay serve --port 8788
@@ -427,8 +507,17 @@ CLI (dt) / HTTP API
        ├─ planner.py     normalize / validate / toposort / preview / intents
        ├─ policy.py      read / write / external / destructive → allow / ask / deny
        ├─ tools.py       capabilities, risk tiers, undo recipes, sandbox exec
+       ├─ net.py         deny-by-default egress guard, byte and redirect budgets
+       ├─ controls.py    freeze / safe-mode / flags control plane
+       ├─ policy_store.py versioned policy documents and rollback
+       ├─ dlp.py         deterministic secret/PII scanner
+       ├─ guardrails.py  prompt-injection guardrails, redacted findings store
+       ├─ sensitivity.py per-sensitivity key ring and unlock TTL
+       ├─ receipt.py     verifiable run receipts
+       ├─ otel.py        opt-in OTLP audit sink
        ├─ tool_runner.py subprocess entry point for isolated tools
-       ├─ sandbox.py    macOS sandbox-exec profile for isolated tools
+       ├─ sandbox.py     sandbox backends: sandbox-exec, bwrap, landlock,
+                         job-object, docker
        ├─ ui.py         loopback dashboard HTML
        ├─ memory.py      facts, provenance, history, lifecycle, conflicts, extract
        ├─ memory_import.py Markdown/Obsidian vault import with provenance
@@ -450,8 +539,8 @@ CLI (dt) / HTTP API
   └─ brief.py            morning / evening briefs
   └─ export.py           JSON / Markdown export
   └─ obs.py              audit log, metrics, structured logging
-  └─ server.py           local-only API: auth, rate limits, pagination
-  └─ migrations.py       forward-only schema migrations (v4)
+  └─ server.py           local API: auth, Host allowlist, rate limits, pagination
+  └─ migrations.py       forward-only schema migrations (schema v62)
   └─ errors.py           domain errors with stable HTTP codes
 ```
 
@@ -479,13 +568,22 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/v1/today
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8765/v1/facts?limit=20&offset=0"
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8765/v1/facts/$ID/score"
 curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8765/v1/conflicts"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/v1/policy
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"text":"hello"}' http://127.0.0.1:8765/v1/ask
-curl http://127.0.0.1:8765/v1/openapi.json
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/v1/openapi.json
 ```
 
 The API includes request IDs (`X-Request-Id`), per-token rate limiting
 (`api.rate_limit_per_minute`, default 120), pagination, and stable error codes.
+`GET /v1/openapi.json` documents the whole surface, and
+[`docs/API.md`](docs/API.md) covers auth, pagination, errors, webhooks and the
+`/v1/events` SSE stream.
+
+Everything except `/v1/health`, the `/ui` pages and webhook delivery needs the
+bearer token. The dashboard pages are served before that check, so a
+non-loopback `dt serve --host` exposes them without a token: publish loopback
+only, or put TLS and authentication in front.
 
 ## Safety model
 
@@ -502,13 +600,18 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
   allowlisted, path-restricted, timeout-bounded, and approval-gated.
 - **MCP**: servers are explicitly registered, run without a shell, and tool
   calls are `external` by default.
-- **Local API**: `127.0.0.1` only, bearer token in a `0600` file, rate limited,
-  no CORS.
+- **Local API**: binds `127.0.0.1` by default (`dt serve --host` can bind another
+  interface), bearer token in a `0600` file, Host allowlist
+  (`api.allowed_hosts`), rate limited, no CORS.
 - **Backups**: checksummed, HMAC-signed, optional passphrase AES-GCM
   encryption, versioned, and redact known secrets. `restore --trust` is required
   when the master key is not present.
 - **Taint**: `taint=untrusted` (external agent content, webhooks, email) forces
   approval for every non-read step even if the policy would auto-allow.
+- **Freeze and safe mode**: `dt freeze --scope external|proactivity|sync|all` is
+  a kill switch, and a breaker storm, an authentication-failure burst or a
+  ledger-tamper signal can freeze automatically. Only
+  `dt unfreeze --scope … --yes` and `dt safe-mode off --yes` clear it.
 - **Runtime leases**: only one executor can claim a run; leases expire and are
   released on completion/failure. Every claim bumps `runs.fencing_token`, every
   ledger and idempotency write is conditional on the token this executor holds,
@@ -548,10 +651,9 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
   `net.max_header_bytes` are budgets for **one call**, shared by every redirect hop
   (8 MiB and 64 KiB by default), so a call cannot multiply its allowance by
   redirecting; `net.max_redirects` bounds the hops and both vetted addresses of a
-  host are tried in turn when one refuses the connection. The remaining direct
-  `urlopen` call sites (`models.py`, `oauth.py`, `sync.py`, `connectors.py`) are
-  migrated to the guard in `#142 (c)`; until that lands this bullet describes the
-  guard, not every call in the tree.
+  host are tried in turn when one refuses the connection. Every outbound
+  call in the tree goes through this guard; no direct `urlopen` call sites
+  remain.
 - **Model egress**: `model.egress=local_only` rejects non-local providers;
   retries use bounded exponential backoff; streaming is opt-in.
 - **Webhooks**: generic HMAC-SHA256, Microsoft `clientState` + validation
@@ -570,7 +672,9 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
   `sandbox.backend=docker` runs isolated tools in a read-only container with a
   home mount and configurable network; `sandbox.backend=bwrap` uses Linux
   namespaces with `--unshare-net` for shell tools.
-- **Dashboard**: loopback-only and CSP-protected. By default the bearer token is
+- **Dashboard**: loopback-only under `dt ui` and CSP-protected; the `/ui` pages
+  are served before the bearer check, so a non-loopback `dt serve --host` needs
+  TLS and authentication in front. By default the bearer token is
   not embedded in the page (`api.ui_embed_token=0`); the approval form carries a
   CSRF token derived from it instead. An operator can opt in for a process with
   `dt ui --embed-token` or persistently with
@@ -619,23 +723,31 @@ Coverage includes migrations, memory history/supersede/conflicts/extraction,
 planner validation/cycles, multi-step runtime, retries, resume, budgets,
 proactivity budgets/feedback, connectors, skills, model gateway (providers,
 cache, budgets, fallback), MCP stdio transport, scheduler ticks, backup/restore,
-the HTTP API (auth, pagination, rate limits, request IDs, OpenAPI), and CLI.
+the HTTP API (auth, pagination, rate limits, request IDs, OpenAPI), and CLI,
+plus the egress/DLP, red-team, performance and compliance-bundle suites.
 
 ## Roadmap
 
-1. Feishu sync tokens, provider-specific webhook verification, and enforcement
-   of webhook subscription `--events`/`--expires` (stored, not enforced locally).
-2. Rust daemon + Tauri desktop shell, ported from this reference.
-3. Expand Daythread Bench into a public, reproducible benchmark suite.
-4. Hosted deployment, observability backend, and compliance program.
-5. Linux/Docker sandboxing and cosign/SBOM attestations for releases.
+1. Enforce webhook subscription `--events` at delivery (still stored only);
+   `--expires` now raises renewal warnings but is likewise unenforced.
+2. Port the daemon to Rust. The Tauri shell and the SwiftUI app already drive
+   `dt`.
+3. Publish Daythread Bench as a public, reproducible suite. Eight suites and
+   checked-in baselines already run in CI.
+4. Hosted deployment, observability backend, and a formal compliance program.
+
+Shipped since v0.24.0: Feishu sync cursors and provider-specific webhook
+verification, Linux/Windows/Docker sandbox backends, the Tauri shell, and
+cosign + SLSA provenance for releases.
 
 ## Design
 
 The identity is built around a single **thread from dawn to dusk**: a warm
 sunrise dot, a cool dusk dot, and one arc that connects them. The palette pairs
 `#FFB86B` / `#FF8E72` (dawn) with `#7AA2FF` / `#B28CFF` (dusk) on a deep navy
-canvas. The same tokens drive the web dashboard, Tauri app, and SwiftUI shell.
+canvas. Those tokens drive the Tauri app and the SwiftUI shell; the
+server-rendered dashboard (`dt ui`) uses its own light/dark token set
+([`docs/UI.md`](docs/UI.md)).
 
 Assets: `assets/icon.svg`, `assets/logo.svg`, `assets/logo-mark.svg`,
 `assets/AppIcon.icns`; regenerate with `make icons`.
@@ -657,6 +769,23 @@ Assets: `assets/icon.svg`, `assets/logo.svg`, `assets/logo-mark.svg`,
 - [`docs/REPLAY.md`](docs/REPLAY.md) — inspect and dry-run replay, fail-closed
   rules, side-effect diff
 - [`docs/RELEASE.md`](docs/RELEASE.md) — signing, attestation, sidecar, CI
+- [`docs/UI.md`](docs/UI.md) — dashboard pages, tokens, CSP and CSRF
+- [`docs/POLICY.md`](docs/POLICY.md) — policy engine contract
+- [`docs/SYNC.md`](docs/SYNC.md) — delta sync, cursors and tombstones
+- [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) — threat model and boundaries
+- [`docs/REVIEW.md`](docs/REVIEW.md) — review workflow and risk tiers
+- [`docs/TRACING.md`](docs/TRACING.md) — local tracing and the OTLP sink
+- [`docs/ERRORS.md`](docs/ERRORS.md) — error catalogue
+- [`docs/A11Y.md`](docs/A11Y.md) — dashboard accessibility
+- [`docs/BENCH.md`](docs/BENCH.md) — bench gate
+- [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — performance profiles and gates
+- [`docs/REDTEAM.md`](docs/REDTEAM.md) — red-team corpus
+- [`docs/CONNECTOR-SDK.md`](docs/CONNECTOR-SDK.md) — connector manifest schema
+- [`docs/quickstart.md`](docs/quickstart.md) — tested quickstart
+- [`docs/security/OAUTH.md`](docs/security/OAUTH.md) — OAuth token binding
+- [`docs/security/SANDBOX.md`](docs/security/SANDBOX.md) — sandbox capability manifests
+- [`docs/releases/MIGRATIONS.md`](docs/releases/MIGRATIONS.md) — schema migration ledger
+- [`docs/releases/DEPRECATIONS.md`](docs/releases/DEPRECATIONS.md) — deprecation index
 - [`docs/competitive/2026-11-27-auditable-reversible-execution.md`](docs/competitive/2026-11-27-auditable-reversible-execution.md)
   — capability memo v1.1 (auditable reversible execution; competitor claims
   marked unverified)
