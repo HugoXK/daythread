@@ -706,6 +706,13 @@ class ProvenanceJobTest(unittest.TestCase):
             with_.get("base64-subjects"), "${{ needs.build.outputs.subjects }}"
         )
 
+    def test_generator_compiles_the_builder_from_the_pinned_sha(self):
+        # The prebuilt-builder path accepts only a tag ref and rejects the
+        # 40-hex pin with exit 2 (release run 50808117605, #797). Compiling from
+        # source at the same pinned ref is what the SHA pin requires.
+        with_ = job_named(PROVENANCE).get("with") or {}
+        self.assertIs(with_.get("compile-generator"), True)
+
     def test_generator_job_grants_what_the_reusable_call_is_validated_against(self):
         permissions = job_named(PROVENANCE).get("permissions") or {}
         self.assertEqual(permissions.get("id-token"), "write")
