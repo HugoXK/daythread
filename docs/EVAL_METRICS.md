@@ -193,8 +193,7 @@ For each name in sorted order, `delta` is `round(current - baseline, 6)` and
   "format": "daythread.eval.trend.v1",
   "source": "memory",
   "metrics": {
-    "memory.eval.retrieval.mrr": {"baseline": 0.9199999999999999, "current": 0.9,
-                                   "delta": -0.02, "direction": "down"}
+    "memory.eval.retrieval.mrr": {"baseline": 0.9199999999999999, "current": 0.9, "delta": -0.02, "direction": "down"}
   }
 }
 ```
