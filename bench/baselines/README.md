@@ -56,9 +56,10 @@ For every tracked key the JSON report carries `drift`:
 }
 ```
 
-`delta` is `current - baseline` rounded to 6 decimal places. A metric drifts
-only when `abs(current - baseline) > tolerance`; a delta equal to the tolerance
-passes (`drifted: false`). When any tracked key in a chosen strategy drifts,
+`delta` is `current - baseline` rounded to 6 decimal places. The drift check
+uses that rounded delta: a metric drifts only when `abs(delta) > tolerance`;
+a reported delta equal to the tolerance passes (`drifted: false`). When any
+tracked key in a chosen strategy drifts,
 `baseline_drift` is appended to `gate.failures[<strategy>]`, `gate.passed` is
 `false`, the runner exits `1`, and stderr prints
 `gate failure (<strategy>): ..., baseline_drift`.

@@ -359,6 +359,37 @@ class BaselineDriftTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out)["gate"]["passed"])
 
+    def test_decimal_tolerance_boundary_is_inclusive(self):
+        stream = em.load_stream(CI)
+        anchors = [anchor("should_interrupt", "2026-01-%02d" % day, 9, 1.0, ["signal:mail"])
+                   for day in range(5, 9)]
+        current = em.compute_metrics(anchors, stream["weeks"])
+        self.assertEqual(current["precision_at_anchor"], 1.0)
+        cases = [(0.95, 0.05, 0.05, False), (0.85, 0.15, 0.15, False),
+                 (0.70, 0.30, 0.30, False), (0.949, 0.05, 0.051, True)]
+        for baseline_precision, tolerance, delta, drifted in cases:
+            with self.subTest(baseline=baseline_precision, tolerance=tolerance):
+                doc = _baseline_doc(stream, current, precision=baseline_precision)
+                with mock.patch.object(em, "replay", return_value=anchors):
+                    result, code = em.evaluate(stream, "static", 0, min_precision=0.5,
+                                               min_recall=0.0, baseline=doc,
+                                               drift_tolerance=tolerance)
+                entry = result["drift"]["strategies"]["static"]["precision_at_anchor"]
+                self.assertEqual((entry["baseline"], entry["current"], entry["delta"], entry["drifted"]),
+                                 (baseline_precision, 1.0, delta, drifted))
+                self.assertEqual(code, 1 if drifted else 0)
+                self.assertEqual(result["gate"]["passed"], not drifted)
+                if drifted:
+                    self.assertIn("baseline_drift", result["gate"]["failures"]["static"])
+
+    def test_drift_for_rejects_non_numeric_current(self):
+        baseline = {key: 0.5 for key in em.DRIFT_KEYS}
+        for bad in (None, True, "0.5", float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(em.BaselineError) as ctx:
+                    em.drift_for({**baseline, "precision_at_anchor": bad}, baseline, 0.05)
+                self.assertIn("precision_at_anchor", str(ctx.exception))
+
     def test_undefined_current_metric_is_a_baseline_error(self):
         stream = em.load_stream(CI)
         silent = [anchor("should_interrupt", "2026-01-%02d" % (day + 1), 9) for day in range(8)]

@@ -217,9 +217,10 @@ def drift_for(metrics, baseline_metrics, tolerance):
         if not _is_finite_number(current):
             raise BaselineError(
                 "current metric {!r} is undefined or not a finite number".format(key))
+        delta = round(current - base, 6)
         drift[key] = {"baseline": base, "current": current,
-                      "delta": round(current - base, 6),
-                      "drifted": abs(current - base) > tolerance}
+                      "delta": delta,
+                      "drifted": abs(delta) > tolerance}
     return drift
 
 
