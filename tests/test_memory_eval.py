@@ -9,12 +9,26 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from daythread import memory, migrations
 from scripts import evaluate_memory as em
 
 LABELS = Path(__file__).resolve().parent.parent / "bench" / "labels" / "memory"
 BASELINE = Path(__file__).resolve().parent.parent / "bench" / "baselines" / "memory-quality.json"
+EXPECTED_MEMORY_METRICS = {
+    "memory.eval.extraction.precision": 1.0,
+    "memory.eval.extraction.recall": 1.0,
+    "memory.eval.extraction.f1": 1.0,
+    "memory.eval.retrieval.mrr": 0.9199999999999999,
+    "memory.eval.retrieval.ndcg_at_10": 0.8866911666161255,
+    "memory.eval.retrieval.recall_at_10": 0.9,
+    "memory.eval.conflicts.precision": 1.0,
+    "memory.eval.conflicts.recall": 1.0,
+    "memory.eval.conflicts.f1": 1.0,
+    "memory.eval.deletion.deletion_recall": 1.0,
+    "memory.eval.temporal.temporal_exactness": 1.0,
+}
 
 
 def _conflict_fact(ref, subject_id, value):
@@ -320,6 +334,113 @@ class BaselineDriftTest(unittest.TestCase):
                     self.assertEqual(code, 2)
                     self.assertEqual(out, "")
                     self.assertIn("baseline error:", err)
+
+
+class MetricsExportTest(unittest.TestCase):
+    def _run(self, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = em.main(list(args))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_full_run_exports_closed_flat_document(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.json"
+            code, out, err = self._run(
+                "--json", "--labels", str(LABELS), "--seed", "0",
+                "--metrics-out", str(path))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(json.loads(out)["gate"]["passed"])
+            raw = path.read_text(encoding="utf-8")
+            self.assertTrue(raw.endswith("\n"))
+            doc = json.loads(raw)
+            self.assertEqual(doc, {"format": em.METRICS_FORMAT, "source": "memory",
+                                   "metrics": EXPECTED_MEMORY_METRICS})
+            self.assertEqual(raw, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+            for value in doc["metrics"].values():
+                self.assertNotIsInstance(value, bool)
+                self.assertIsInstance(value, (int, float))
+                self.assertTrue(math.isfinite(value))
+
+    def test_family_subsets_and_json_stdout_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = ("--json", "--labels", str(LABELS), "--family", "retrieval", "--seed", "0")
+            with patch.object(em, "_host", return_value={"loadavg": [0.0, 0.0, 0.0]}):
+                plain_code, plain_out, plain_err = self._run(*base)
+                path = Path(tmp) / "retrieval.json"
+                code, out, err = self._run(*(base + ("--metrics-out", str(path))))
+            self.assertEqual(plain_code, 0, plain_err)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, plain_out)
+            self.assertEqual(err, plain_err)
+            self.assertEqual(sorted(json.loads(path.read_text(encoding="utf-8"))["metrics"]),
+                             sorted(["memory.eval.retrieval.mrr",
+                                     "memory.eval.retrieval.ndcg_at_10",
+                                     "memory.eval.retrieval.recall_at_10"]))
+            path6 = Path(tmp) / "retrieval-temporal.json"
+            code6, _, err6 = self._run(
+                "--json", "--labels", str(LABELS), "--family", "retrieval,temporal",
+                "--seed", "0", "--metrics-out", str(path6))
+            self.assertEqual(code6, 0, err6)
+            self.assertEqual(sorted(json.loads(path6.read_text(encoding="utf-8"))["metrics"]),
+                             sorted(["memory.eval.retrieval.mrr",
+                                     "memory.eval.retrieval.ndcg_at_10",
+                                     "memory.eval.retrieval.recall_at_10",
+                                     "memory.eval.temporal.temporal_exactness"]))
+
+    def test_gate_failing_run_still_exports(self):
+        fake = {
+            "format": em.FORMAT, "seed": 0,
+            "families": {"extraction": {"precision": 1.0, "recall": 1.0, "f1": 1.0,
+                                        "cases": 1, "exact_match": 1, "expected": 1,
+                                        "predicted": 1}},
+            "replay_identical": True,
+            "gate": {"passed": False, "failures": ["deletion_gate"]},
+            "host": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.json"
+            with patch.object(em, "run_evaluation", return_value=(fake, 1)):
+                code, out, err = self._run(
+                    "--json", "--labels", str(LABELS), "--family", "extraction",
+                    "--seed", "0", "--metrics-out", str(path))
+            self.assertEqual(code, 1)
+            self.assertFalse(json.loads(out)["gate"]["passed"])
+            self.assertEqual(err, "")
+            self.assertEqual(sorted(json.loads(path.read_text(encoding="utf-8"))["metrics"]),
+                             sorted(["memory.eval.extraction.precision",
+                                     "memory.eval.extraction.recall",
+                                     "memory.eval.extraction.f1"]))
+
+    def test_unwritable_metrics_path_exits_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing" / "metrics.json"
+            code, out, err = self._run(
+                "--json", "--labels", str(LABELS), "--family", "extraction", "--seed", "0",
+                "--metrics-out", str(path))
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("metrics error:", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_opt_in_and_labels_error_do_not_create_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            before = sorted(path.name for path in directory.iterdir())
+            code, _, err = self._run(
+                "--json", "--labels", str(LABELS), "--family", "extraction", "--seed", "0")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(sorted(path.name for path in directory.iterdir()), before)
+            bad_labels = directory / "bad-labels"
+            bad_labels.mkdir()
+            path = directory / "metrics.json"
+            code, out, err = self._run(
+                "--json", "--labels", str(bad_labels), "--family", "retrieval",
+                "--seed", "0", "--metrics-out", str(path))
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("labels error:", err)
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":

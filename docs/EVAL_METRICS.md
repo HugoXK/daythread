@@ -110,3 +110,59 @@ without writing a JSON result to stdout:
 
 Unknown extra keys inside a family mapping are ignored. A valid baseline exits
 `0` when there are no gate failures (a baseline drift failure exits `1`).
+
+## Flat metrics document (`daythread.eval.metrics.v1`)
+
+`scripts/evaluate_memory.py` can export a flat metric document with
+`--metrics-out PATH`. It is an opt-in report, not a gate: without the flag the
+command's stdout, files, and exit code are unchanged, and the flag never changes
+the eval exit code except when the export itself fails (see below).
+
+```sh
+PYTHONPATH=. python3 scripts/evaluate_memory.py --json \
+  --labels bench/labels/memory --seed 0 \
+  --metrics-out /tmp/memory-metrics.json
+```
+
+The file is UTF-8 JSON with sorted keys and a trailing newline:
+
+```json
+{
+  "format": "daythread.eval.metrics.v1",
+  "source": "memory",
+  "metrics": {
+    "memory.eval.conflicts.f1": 1.0,
+    "memory.eval.conflicts.precision": 1.0,
+    "memory.eval.conflicts.recall": 1.0,
+    "memory.eval.deletion.deletion_recall": 1.0,
+    "memory.eval.extraction.f1": 1.0,
+    "memory.eval.extraction.precision": 1.0,
+    "memory.eval.extraction.recall": 1.0,
+    "memory.eval.retrieval.mrr": 0.9199999999999999,
+    "memory.eval.retrieval.ndcg_at_10": 0.8866911666161255,
+    "memory.eval.retrieval.recall_at_10": 0.9,
+    "memory.eval.temporal.temporal_exactness": 1.0
+  }
+}
+```
+
+The closed name set is the same 11 tracked rate metrics as the baseline drift
+section:
+
+- `memory.eval.extraction.precision`, `.recall`, `.f1`
+- `memory.eval.retrieval.mrr`, `.ndcg_at_10`, `.recall_at_10`
+- `memory.eval.conflicts.precision`, `.recall`, `.f1`
+- `memory.eval.deletion.deletion_recall`
+- `memory.eval.temporal.temporal_exactness`
+
+Every value is a finite JSON number; counts, booleans, and `host` are not
+exported. `--family` limits the document to the selected families' names.
+
+The document is written whenever metrics were produced, before the eval exit
+code is returned, so a gate-failing run (`deletion_gate` or
+`non_deterministic_replay`, exit `1`) still leaves the document for trend tools
+and CI annotations. `--json` stdout is unchanged and the document goes only to
+the file. A labels/input error (`labels error:`, exit `2`) writes no document. An
+unwritable or invalid `--metrics-out` path prints `metrics error: <message>` on
+stderr, exits `2` without a traceback, and takes precedence over an eval gate
+failure.

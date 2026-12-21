@@ -25,6 +25,7 @@ from daythread.db import connect, init_db
 
 FORMAT = "daythread.memory_eval.v1"
 BASELINE_FORMAT = "daythread.memory_eval.baseline.v1"
+METRICS_FORMAT = "daythread.eval.metrics.v1"
 FAMILIES = ("extraction", "retrieval", "conflicts", "deletion", "temporal")
 TRACKED_METRICS = {
     "extraction": ("precision", "recall", "f1"),
@@ -48,6 +49,10 @@ class LabelError(ValueError):
 
 class BaselineError(ValueError):
     """A baseline schema or drift-tolerance violation."""
+
+
+class MetricsError(ValueError):
+    """A metrics-export document or path violation."""
 
 
 def _is_finite_number(value):
@@ -110,6 +115,26 @@ def drift_for(metrics, baseline_families, families, tolerance):
             drift[family][key] = {"baseline": base, "current": current, "delta": delta,
                                   "drifted": abs(delta) > tolerance}
     return drift
+
+
+def metrics_document(result):
+    metrics = {}
+    for family, entries in result["families"].items():
+        for key in TRACKED_METRICS[family]:
+            value = entries.get(key)
+            if not _is_finite_number(value):
+                raise MetricsError("metric {}.{} is not a finite number".format(family, key))
+            metrics["memory.eval.{}.{}".format(family, key)] = value
+    return {"format": METRICS_FORMAT, "source": "memory", "metrics": metrics}
+
+
+def write_metrics(path, result):
+    document = metrics_document(result)
+    try:
+        Path(path).write_text(json.dumps(document, indent=2, sort_keys=True) + "\n",
+                              encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise MetricsError("{}: {}".format(path, exc))
 
 
 def _norm(value):
@@ -585,6 +610,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--baseline", default=None)
     parser.add_argument("--drift-tolerance", type=float, default=0.0)
+    parser.add_argument("--metrics-out", default=None)
     raw = sys.argv[1:] if argv is None else list(argv)
     normalized = []
     index = 0
@@ -616,6 +642,12 @@ def main(argv=None):
     except Exception as exc:  # metric exception: exit 1
         print("metric error: {}: {}".format(type(exc).__name__, exc), file=sys.stderr)
         return 1
+    if args.metrics_out is not None:
+        try:
+            write_metrics(args.metrics_out, result)
+        except MetricsError as exc:
+            print("metrics error: {}".format(exc), file=sys.stderr)
+            return 2
     if args.as_json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
