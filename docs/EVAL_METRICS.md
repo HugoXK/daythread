@@ -170,8 +170,7 @@ failure.
 ## Trend report (`scripts/eval_trend.py`)
 
 `scripts/eval_trend.py` compares two `daythread.eval.metrics.v1` documents. It
-is a report-only tool: no threshold, no gate, and no CI wiring. Both inputs are
-read-only.
+is report-only: no threshold, gate, or CI wiring. Both inputs are read-only.
 
 ```sh
 PYTHONPATH=. python3 scripts/eval_trend.py --baseline /tmp/a.json --current /tmp/b.json --json
@@ -185,22 +184,17 @@ empty or mismatched `source`, missing/mismatched names, non-mapping or empty
 `metrics`, booleans, strings, null, NaN, infinity, and non-dotted names print
 `trend error: <message>` on stderr, exit `2`, and leave stdout empty.
 
-For each name in sorted order, `delta` is
-`round(current - baseline, 6)` and `direction` is `up` when `delta > 0`, `down`
-when `delta < 0`, and `flat` when `delta == 0`. `--json` prints one sorted JSON
-object with a trailing newline:
+For each name in sorted order, `delta` is `round(current - baseline, 6)` and
+`direction` is `up` when `delta > 0`, `down` when `delta < 0`, and `flat` when
+`delta == 0`. `--json` prints one sorted JSON object with a trailing newline:
 
 ```json
 {
   "format": "daythread.eval.trend.v1",
   "source": "memory",
   "metrics": {
-    "memory.eval.retrieval.mrr": {
-      "baseline": 0.9199999999999999,
-      "current": 0.9,
-      "delta": -0.02,
-      "direction": "down"
-    }
+    "memory.eval.retrieval.mrr": {"baseline": 0.9199999999999999, "current": 0.9,
+                                   "delta": -0.02, "direction": "down"}
   }
 }
 ```

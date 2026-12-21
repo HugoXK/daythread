@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Deterministic trend report for `daythread.eval.metrics.v1` documents (#793).
+"""Report-only trend report for `daythread.eval.metrics.v1` documents (#793).
 
-Reads two metrics documents read-only, validates them fail-closed, and reports
-per-metric deltas and directions. This is a report-only tool: it has no
-threshold, gate, or CI wiring. Invalid input prints `trend error: <message>` on
-stderr and exits 2 with no stdout.
+Reads two local documents without modifying them. Invalid input prints
+`trend error: <message>` on stderr and exits 2 with empty stdout.
 """
 
 import argparse
@@ -18,14 +16,12 @@ TREND_FORMAT = "daythread.eval.trend.v1"
 
 
 class TrendError(ValueError):
-    """An input-contract violation."""
+    pass
 
 
 def _is_finite_number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
     try:
-        return math.isfinite(value)
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
     except OverflowError:
         return False
 
@@ -55,49 +51,27 @@ def _load_document(path):
     return source, metrics
 
 
-def _format_number(value):
-    return json.dumps(value, allow_nan=False)
-
-
 def build_trend(baseline_path, current_path):
     baseline_source, baseline_metrics = _load_document(baseline_path)
     current_source, current_metrics = _load_document(current_path)
     if baseline_source != current_source:
-        raise TrendError("source mismatch: {!r} != {!r}".format(
-            baseline_source, current_source))
+        raise TrendError("source mismatch: {!r} != {!r}".format(baseline_source, current_source))
     if set(baseline_metrics) != set(current_metrics):
         missing = sorted(set(baseline_metrics) - set(current_metrics))
         extra = sorted(set(current_metrics) - set(baseline_metrics))
         raise TrendError("metric name sets differ (missing: {}; extra: {})".format(
             ", ".join(missing), ", ".join(extra)))
-
     metrics = {}
     for name in sorted(baseline_metrics):
-        baseline = baseline_metrics[name]
-        current = current_metrics[name]
+        baseline, current = baseline_metrics[name], current_metrics[name]
         difference = current - baseline
         if not _is_finite_number(difference):
             raise TrendError("delta for {!r} is not finite".format(name))
-        delta = round(difference, 6)
-        if delta == 0:
-            delta = 0.0
-        if delta > 0:
-            direction = "up"
-        elif delta < 0:
-            direction = "down"
-        else:
-            direction = "flat"
-        metrics[name] = {
-            "baseline": baseline,
-            "current": current,
-            "delta": delta,
-            "direction": direction,
-        }
-    return {
-        "format": TREND_FORMAT,
-        "source": baseline_source,
-        "metrics": metrics,
-    }
+        delta = round(difference, 6) or 0.0
+        direction = "up" if delta > 0 else "down" if delta < 0 else "flat"
+        metrics[name] = {"baseline": baseline, "current": current,
+                         "delta": delta, "direction": direction}
+    return {"format": TREND_FORMAT, "source": baseline_source, "metrics": metrics}
 
 
 def render_human(document):
@@ -105,14 +79,14 @@ def render_human(document):
     for name in sorted(document["metrics"]):
         entry = document["metrics"][name]
         lines.append("{}: {} -> {} (delta {}, {})".format(
-            name, _format_number(entry["baseline"]), _format_number(entry["current"]),
-            _format_number(entry["delta"]), entry["direction"]))
+            name, json.dumps(entry["baseline"], allow_nan=False),
+            json.dumps(entry["current"], allow_nan=False),
+            json.dumps(entry["delta"], allow_nan=False), entry["direction"]))
     return "\n".join(lines) + "\n"
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        description="Compare two daythread.eval.metrics.v1 documents.")
+    parser = argparse.ArgumentParser(description="Compare two daythread.eval.metrics.v1 documents.")
     parser.add_argument("--baseline", required=True, help="baseline metrics document")
     parser.add_argument("--current", required=True, help="current metrics document")
     parser.add_argument("--json", action="store_true", dest="as_json",
