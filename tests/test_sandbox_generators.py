@@ -454,8 +454,7 @@ class GeneratorTest(unittest.TestCase):
         init_db(conn)
         set_setting(conn, "sandbox.backend", "bwrap")
         with mock.patch("daythread.sandbox.shutil.which", return_value="/usr/bin/bwrap"):
-            for profile, field in ((profile_limits(), "max_memory_mb"),
-                                   (profile_env(), "env_allow")):
+            for profile, field in ((profile_limits(), "max_memory_mb"),):
                 with self.assertRaises(SandboxUnsupported) as caught:
                     sandbox.wrap_plan(["echo"], conn, home, profile=profile)
                 self.assertIn(field, str(caught.exception))

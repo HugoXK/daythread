@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from daythread import cli, errors
+from daythread import cli, errors, migrations
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -794,6 +794,202 @@ class PerformanceDocumentShapeTest(unittest.TestCase):
         section = self._profile_section()
         self.assertNotIn("one list per run", section)
         self.assertNotIn("every run's samples", section)
+
+
+RELEASES = ROOT / "docs" / "releases"
+MIGRATION_LEDGER_COLUMNS = (
+    "| Release | Date (UTC) | From | To | Added | Destructive |"
+)
+UNRELEASED_TABLE_HEADER = "| Version | Name | Destructive |"
+DEPRECATION_COLUMNS = (
+    "| Surface | Item | Deprecated since | Replacement | Removal release | "
+    "Evidence |"
+)
+DEPRECATE_CALL = re.compile(
+    r'_deprecate\(\s*\w+\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)'
+)
+
+
+def _table_cells(line):
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+
+
+def markdown_table_rows(text, header):
+    """Body rows of the first table whose header line is `header`."""
+    wanted = _table_cells(header)
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip().startswith("|") and _table_cells(line) == wanted:
+            rows = []
+            for body in lines[index + 2:]:
+                if not body.strip().startswith("|"):
+                    break
+                rows.append(_table_cells(body))
+            return rows
+    raise AssertionError("no table with header {!r}".format(header))
+
+
+def _release_rows():
+    text = (RELEASES / "MIGRATIONS.md").read_text(encoding="utf-8")
+    columns = _table_cells(MIGRATION_LEDGER_COLUMNS)
+    return [
+        dict(zip(columns, row))
+        for row in markdown_table_rows(text, MIGRATION_LEDGER_COLUMNS)
+    ]
+
+
+def _version_span(cell):
+    match = re.match(r"\s*(\d+)\s*[–-]\s*(\d+)", cell)
+    assert match, "not a version range: {!r}".format(cell)
+    return int(match.group(1)), int(match.group(2))
+
+
+def parse_version_list(cell):
+    """Versions from a cell like `32, 34, 37–55` (single numbers and ranges)."""
+    versions = set()
+    for part in (part.strip() for part in cell.split(",")):
+        if not part or part == "—":
+            continue
+        span = re.fullmatch(r"(\d+)\s*[–-]\s*(\d+)", part)
+        if span:
+            versions.update(range(int(span.group(1)), int(span.group(2)) + 1))
+        else:
+            versions.add(int(part))
+    return versions
+
+
+def deprecation_calls(source):
+    """(command, replacement, removal) for every `_deprecate(...)` call."""
+    return [match.groups() for match in DEPRECATE_CALL.finditer(source)]
+
+
+def deprecation_index_problems(calls, rows):
+    """Mismatches between `_deprecate(...)` calls and Open index rows."""
+    problems = []
+    unmatched = list(rows)
+    for call in calls:
+        matching = [row for row in unmatched if row == call]
+        if len(matching) != 1:
+            problems.append(
+                "call {} has {} matching Open rows".format(call, len(matching))
+            )
+            continue
+        unmatched.remove(matching[0])
+    for row in unmatched:
+        problems.append("Open row has no matching call: {}".format(row))
+    return problems
+
+
+class MigrationNotesTest(unittest.TestCase):
+    """`#128` slice 2: the migration ledger stays tied to the registry."""
+
+    def _text(self):
+        return (RELEASES / "MIGRATIONS.md").read_text(encoding="utf-8")
+
+    def test_release_ledger_chain_matches_the_registry(self):
+        rows = _release_rows()
+        self.assertEqual(
+            [row["Release"] for row in rows],
+            ["v0.24.0", "v0.25.0", "Unreleased"],
+        )
+        for previous, current in zip(rows, rows[1:]):
+            self.assertEqual(previous["To"], current["From"])
+        unreleased = rows[-1]
+        previous_to = int(rows[-2]["To"])
+        self.assertEqual(int(unreleased["To"]), migrations.LATEST_VERSION)
+        start, end = _version_span(unreleased["Added"])
+        self.assertEqual(start, previous_to + 1)
+        self.assertEqual(end, migrations.LATEST_VERSION)
+        expected = {
+            m.version
+            for m in migrations.MIGRATIONS
+            if m.version > previous_to and m.destructive
+        }
+        self.assertEqual(parse_version_list(unreleased["Destructive"]), expected)
+
+    def test_unreleased_table_matches_the_migration_registry(self):
+        rows = markdown_table_rows(self._text(), UNRELEASED_TABLE_HEADER)
+        expected = [
+            [str(m.version), m.name, "yes" if m.destructive else "no"]
+            for m in migrations.MIGRATIONS
+            if m.version > 27
+        ]
+        self.assertEqual(rows, expected)
+        self.assertEqual(len(rows), len(migrations.MIGRATIONS) - 27)
+
+    def test_operator_checklist_names_commands_and_snapshot_rule(self):
+        text = " ".join(self._text().split())
+        for phrase in (
+            "dt backup --out DIR",
+            "dt db status",
+            "dt db migrate --dry-run",
+            "dt db migrate",
+            "dt db verify",
+            "--no-snapshot",
+            "forward-only",
+            "$HOME/backups/pre-migrate-v<from>-to-v<to>-<utc>-<pid>.db",
+            "mode `0600`",
+            "reverting needs a restored copy (`dt restore`), not a downgrade",
+        ):
+            self.assertIn(phrase, text)
+        self.assertIn("docs/CLI.md", text)
+        self.assertIn("../CLI.md#schema-migrations", text)
+
+    def test_published_ledger_pins_the_tag_facts(self):
+        rows = {row["Release"]: row for row in _release_rows()}
+        self.assertEqual(rows["v0.24.0"]["To"], "8")
+        self.assertEqual(rows["v0.25.0"]["From"], "8")
+        self.assertEqual(rows["v0.25.0"]["To"], "27")
+
+
+class DeprecationIndexTest(unittest.TestCase):
+    """`#128` slice 2: the deprecation index mirrors the `_deprecate()` calls."""
+
+    def _text(self):
+        return (RELEASES / "DEPRECATIONS.md").read_text(encoding="utf-8")
+
+    def _open_rows(self):
+        section = self._text().split("## Open deprecations", 1)[1]
+        section = section.split("\n## ", 1)[0]
+        rows = markdown_table_rows(section, DEPRECATION_COLUMNS)
+        return [
+            (row[1].strip("`"), row[3].strip("`"), row[4])
+            for row in rows
+            if row[1] not in ("*none*", "—")
+        ]
+
+    def test_every_deprecate_call_has_a_matching_index_row(self):
+        source = (ROOT / "daythread" / "cli.py").read_text(encoding="utf-8")
+        calls = deprecation_calls(source)
+        self.assertEqual(calls, [("dt migrate", "dt db migrate", "0.30")])
+        rows = self._open_rows()
+        self.assertEqual(deprecation_index_problems(calls, rows), [])
+        self.assertEqual(len(rows), 1)
+
+    def test_index_sections_and_columns_exist(self):
+        text = self._text()
+        self.assertIn("## Open deprecations", text)
+        self.assertIn("## Completed removals", text)
+        self.assertIn(DEPRECATION_COLUMNS, text)
+        completed = text.split("## Completed removals", 1)[1]
+        rows = markdown_table_rows(completed, DEPRECATION_COLUMNS)
+        self.assertEqual(rows, [["—", "*none*", "—", "—", "—", "—"]])
+        self.assertIn("docs/CLI.md", text)
+        self.assertIn("../CLI.md#deprecation-policy", text)
+
+    def test_the_guard_reports_an_unindexed_deprecation(self):
+        calls = [("dt old", "dt new", "0.31")]
+        rows = [("dt migrate", "dt db migrate", "0.30")]
+        problems = deprecation_index_problems(calls, rows)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(any("dt old" in problem for problem in problems))
+        self.assertTrue(any("dt migrate" in problem for problem in problems))
+        self.assertEqual(
+            deprecation_index_problems(
+                [("dt migrate", "dt db migrate", "0.30")], rows
+            ),
+            [],
+        )
 
 
 if __name__ == "__main__":

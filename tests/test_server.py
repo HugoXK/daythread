@@ -1,3 +1,4 @@
+import io
 import json
 import re
 import tempfile
@@ -5,11 +6,13 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from daythread import crypto, receipt, runtime
-from daythread.db import canonical, connect, init_db, utc_now
+from daythread.db import canonical, connect, init_db, set_setting, utc_now
 from daythread.server import ApiServer
 
 
@@ -715,6 +718,139 @@ class ServerTest(unittest.TestCase):
             conn.close()
         self.assertEqual(raw["args"]["password"], credential)
 
+    def test_models_route_returns_decision_without_provider_call(self):
+        conn = connect(self.db_path)
+        try:
+            events_before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            audit_before = conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'model.completed'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        with mock.patch(
+            "daythread.net.fetch", side_effect=AssertionError("provider call")
+        ):
+            status, decision = self.request("GET", "/v1/models/route?task=brief")
+        self.assertEqual(status, 200)
+        self.assertEqual(decision["task"], "brief")
+        self.assertIsInstance(decision["candidates"], list)
+        self.assertEqual(decision["fallback"], "static-chain")
+        for key in (
+            "degraded",
+            "degraded_reason",
+            "spent_today_tokens",
+            "budget_tokens",
+        ):
+            self.assertIn(key, decision)
+        conn = connect(self.db_path)
+        try:
+            events_after = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            audit_after = conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action = 'model.completed'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(events_after, events_before)
+        self.assertEqual(audit_after, audit_before)
+
+    def test_models_route_requires_task_and_valid_sensitivity(self):
+        status, body = self.request("GET", "/v1/models/route")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("task", body["detail"])
+
+        status, body = self.request("GET", "/v1/models/route?task=")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("task", body["detail"])
+
+        status, body = self.request("GET", "/v1/models/route?task=nope")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("nope", body["detail"])
+        for task in ("chat", "brief", "extract", "plan", "classify"):
+            self.assertIn(task, body["detail"])
+
+        status, body = self.request(
+            "GET", "/v1/models/route?task=brief&sensitivity=secretly"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["code"], "validation_error")
+        self.assertIn("sensitivity", body["detail"])
+        self.assertIn("secretly", body["detail"])
+        for partition in ("normal", "pii", "health", "secret"):
+            self.assertIn(partition, body["detail"])
+
+    def test_models_route_selected_candidate_matches_cli_decision(self):
+        from daythread.cli import main
+
+        conn = connect(self.db_path)
+        try:
+            set_setting(
+                conn,
+                "model.routes",
+                json.dumps(
+                    {
+                        "routes": [
+                            {
+                                "task": "brief",
+                                "provider": "local.echo",
+                                "model": "echo-1",
+                                "priority": 1,
+                                "weight": 2.0,
+                                "local_only": False,
+                                "max_cost": 0.0,
+                                "max_latency_ms": 500,
+                            }
+                        ]
+                    }
+                ),
+            )
+        finally:
+            conn.close()
+        status, decision = self.request("GET", "/v1/models/route?task=brief")
+        self.assertEqual(status, 200)
+        selected = [item for item in decision["candidates"] if item["selected"]]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["provider"], "local.echo")
+        self.assertEqual(selected[0]["model"], "echo-1")
+        self.assertTrue(selected[0]["reason"])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(
+                [
+                    "--home",
+                    str(self.home),
+                    "--db",
+                    str(self.db_path),
+                    "model",
+                    "route",
+                    "--task",
+                    "brief",
+                    "--json",
+                ]
+            )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(json.loads(out.getvalue()), decision)
+
+    def test_models_route_is_listed_in_openapi(self):
+        status, document = self.request("GET", "/v1/openapi.json")
+        self.assertEqual(status, 200)
+        operation = document["paths"]["/v1/models/route"]["get"]
+        self.assertTrue(operation["summary"])
+        parameters = {item["name"]: item for item in operation["parameters"]}
+        self.assertTrue(parameters["task"]["required"])
+        self.assertEqual(
+            parameters["task"]["schema"]["enum"],
+            ["chat", "brief", "extract", "plan", "classify"],
+        )
+        self.assertFalse(parameters["sensitivity"].get("required", False))
+        self.assertEqual(
+            parameters["sensitivity"]["schema"]["enum"],
+            ["normal", "pii", "health", "secret"],
+        )
+        self.assertEqual(parameters["sensitivity"]["schema"]["default"], "normal")
+
 
 class AuthFailureAuditTest(unittest.TestCase):
     """#407: rejected credentials persist one row, and never the credential."""
@@ -818,6 +954,197 @@ class AuthFailureAuditTest(unittest.TestCase):
         self.assertEqual(status, 202)
         self.assertEqual(self._rows("ops.auth_failed"), [])
         self.assertEqual(len(self._rows("webhook.ingested")), 1)
+
+
+class ProactivityWindowsApiTest(unittest.TestCase):
+    """#717: HTTP routes for quiet windows and travel periods."""
+
+    QUIET = "/v1/proactivity/quiet_windows"
+    TRAVEL = "/v1/proactivity/travel_periods"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        conn = connect(self.db_path)
+        init_db(conn)
+        conn.close()
+        self.server = ApiServer(self.home, self.db_path, port=0).start()
+        self.token = self.server.token
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    def request(self, method, path, payload=None, auth=True, raw=None):
+        headers = {}
+        if auth:
+            headers["Authorization"] = "Bearer {}".format(self.token)
+        data = None
+        if raw is not None:
+            data = raw
+        elif payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}{}".format(self.server.port, path),
+            data=data,
+            method=method,
+            headers=headers,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            body = exc.read()
+            return exc.code, json.loads(body) if body else {}
+
+    def _quiet_payload(self, **overrides):
+        payload = {
+            "start": "2026-12-20T09:00",
+            "end": "2026-12-20T11:00",
+            "timezone": "America/New_York",
+            "reason": "deep work",
+        }
+        payload.update(overrides)
+        return payload
+
+    def _travel_payload(self, **overrides):
+        payload = {
+            "start_date": "2026-12-21",
+            "end_date": "2026-12-24",
+            "timezone": "Asia/Tokyo",
+        }
+        payload.update(overrides)
+        return payload
+
+    def _assert_validation_problem(self, method, path, field, value=None, **request_kwargs):
+        status, problem = self.request(method, path, **request_kwargs)
+        self.assertEqual(status, 400, problem)
+        self.assertEqual(problem["code"], "validation_error")
+        self.assertIn(field, problem["detail"])
+        if value is not None:
+            self.assertIn(value, problem["detail"])
+        return problem
+
+    def test_quiet_windows_post_get_roundtrip(self):
+        status, items = self.request("GET", self.QUIET)
+        self.assertEqual(status, 200)
+        self.assertEqual(items, [])
+
+        status, item = self.request("POST", self.QUIET, self._quiet_payload())
+        self.assertEqual(status, 201)
+        self.assertIsInstance(item["id"], str)
+        self.assertTrue(item["id"])
+        self.assertEqual(
+            item,
+            {
+                "id": item["id"],
+                "start_utc": "2026-12-20T14:00:00Z",
+                "end_utc": "2026-12-20T16:00:00Z",
+                "timezone": "America/New_York",
+                "reason": "deep work",
+            },
+        )
+        status, items = self.request("GET", self.QUIET)
+        self.assertEqual(status, 200)
+        self.assertEqual(items, [item])
+
+    def test_travel_periods_post_get_roundtrip(self):
+        status, items = self.request("GET", self.TRAVEL)
+        self.assertEqual(status, 200)
+        self.assertEqual(items, [])
+
+        status, item = self.request("POST", self.TRAVEL, self._travel_payload())
+        self.assertEqual(status, 201)
+        self.assertIsInstance(item["id"], str)
+        self.assertTrue(item["id"])
+        self.assertEqual(
+            item,
+            {
+                "id": item["id"],
+                "start_date": "2026-12-21",
+                "end_date": "2026-12-24",
+                "timezone": "Asia/Tokyo",
+            },
+        )
+        status, items = self.request("GET", self.TRAVEL)
+        self.assertEqual(status, 200)
+        self.assertEqual(items, [item])
+
+    def test_quiet_window_validation_errors_return_400(self):
+        cases = []
+        for field in ("start", "end", "timezone", "reason"):
+            missing = self._quiet_payload()
+            del missing[field]
+            cases.append(({"payload": missing}, field, None))
+            cases.append(({"payload": self._quiet_payload(**{field: "   "})}, field, None))
+            cases.append(({"payload": self._quiet_payload(**{field: 7})}, field, None))
+        cases.append(
+            ({"payload": self._quiet_payload(timezone="Mars/Olympus")}, "timezone", "Mars/Olympus")
+        )
+        cases.append(
+            ({"payload": self._quiet_payload(start="not-a-datetime")}, "start", "not-a-datetime")
+        )
+        cases.append(
+            ({"payload": self._quiet_payload(end="not-a-datetime")}, "end", "not-a-datetime")
+        )
+        cases.append(({"payload": self._quiet_payload(end="2026-12-20T09:00")}, "end", None))
+        cases.append(({"payload": self._quiet_payload(reason="x" * 501)}, "reason", "500"))
+        for kwargs, field, value in cases:
+            problem = self._assert_validation_problem("POST", self.QUIET, field, value, **kwargs)
+            self.assertNotIn("local_start", problem["detail"])
+            self.assertNotIn("local_end", problem["detail"])
+            status, items = self.request("GET", self.QUIET)
+            self.assertEqual(status, 200)
+            self.assertEqual(items, [])
+        self._assert_validation_problem("POST", self.QUIET, "object", raw=b"[]")
+
+    def test_travel_period_validation_errors_return_400(self):
+        cases = []
+        for field in ("start_date", "end_date", "timezone"):
+            missing = self._travel_payload()
+            del missing[field]
+            cases.append(({"payload": missing}, field, None))
+            cases.append(({"payload": self._travel_payload(**{field: "   "})}, field, None))
+            cases.append(({"payload": self._travel_payload(**{field: 7})}, field, None))
+        cases.append(
+            ({"payload": self._travel_payload(timezone="Mars/Olympus")}, "timezone", "Mars/Olympus")
+        )
+        cases.append(
+            ({"payload": self._travel_payload(start_date="2026-13-01")}, "start_date", "2026-13-01")
+        )
+        cases.append(
+            (
+                {"payload": self._travel_payload(start_date="2026-12-24", end_date="2026-12-21")},
+                "end_date",
+                "2026-12-21",
+            )
+        )
+        for kwargs, field, value in cases:
+            self._assert_validation_problem("POST", self.TRAVEL, field, value, **kwargs)
+            status, items = self.request("GET", self.TRAVEL)
+            self.assertEqual(status, 200)
+            self.assertEqual(items, [])
+        self._assert_validation_problem("POST", self.TRAVEL, "object", raw=b"[]")
+
+    def test_proactivity_window_routes_listed_in_openapi(self):
+        status, document = self.request("GET", "/v1/openapi.json")
+        self.assertEqual(status, 200)
+        for route in (self.QUIET, self.TRAVEL):
+            self.assertIn(route, document["paths"])
+            for method in ("get", "post"):
+                self.assertIn(method, document["paths"][route])
+                self.assertTrue(document["paths"][route][method]["summary"])
+        for method, path, payload in (
+            ("GET", self.QUIET, None),
+            ("POST", self.QUIET, self._quiet_payload()),
+            ("GET", self.TRAVEL, None),
+            ("POST", self.TRAVEL, self._travel_payload()),
+        ):
+            status, _ = self.request(method, path, payload=payload, auth=False)
+            self.assertEqual(status, 401)
 
 
 if __name__ == "__main__":

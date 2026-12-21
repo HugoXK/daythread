@@ -30,6 +30,7 @@ executable check runs the `ci-ok` head-matrix step against fixture check-runs.
 
 import copy
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -58,6 +59,8 @@ JOBS = [
     "typecheck",
     "docker-sandbox",
     "bwrap-sandbox",
+    # #682: the native Linux Landlock/seccomp leg (no-skip guarded).
+    "landlock-sandbox",
     "sidecar",
     "dependency-audit",
     "security-review",
@@ -70,6 +73,7 @@ CI_OK_NEEDS = [
     "typecheck",
     "docker-sandbox",
     "bwrap-sandbox",
+    "landlock-sandbox",
     "sidecar",
     "dependency-audit",
     "security-review",
@@ -78,7 +82,7 @@ CI_OK_NEEDS = [
 # #533: an `edited` body repair runs only the jobs the body can change; the
 # six heavy jobs skip on `pull_request.edited`, so no 3.9-3.12 matrix or
 # dependency audit starts.
-HEAVY_JOBS = ["test", "typecheck", "docker-sandbox", "bwrap-sandbox", "sidecar", "dependency-audit"]
+HEAVY_JOBS = ["test", "typecheck", "docker-sandbox", "bwrap-sandbox", "landlock-sandbox", "sidecar", "dependency-audit"]
 REPAIR_JOBS = ["security-review", "required-checks"]
 EDIT_SKIP_IF = "github.event_name != 'pull_request' || github.event.action != 'edited'"
 EDIT_REPAIR_IF = "github.event_name == 'pull_request' && github.event.action == 'edited'"
@@ -525,6 +529,62 @@ class GuardTest(unittest.TestCase):
                 with self.assertRaises(AssertionError) as caught:
                     assert_repair_scope(workflow)
                 self.assertIn(needle, str(caught.exception))
+
+    def test_landlock_sandbox_job_runs_the_native_suite_and_fails_on_skips(self):
+        """#682: the native Linux leg runs the ABI-gated suite and fails on a skip."""
+        workflow = load_workflow()
+        job = workflow["jobs"].get("landlock-sandbox")
+        self.assertIsInstance(job, dict, "jobs.landlock-sandbox is missing")
+        self.assertEqual(job.get("runs-on"), "ubuntu-24.04")
+        self.assertEqual(job.get("if"), EDIT_SKIP_IF)
+        steps = job.get("steps")
+        self.assertIsInstance(steps, list)
+        uses = [s.get("uses") for s in steps if isinstance(s, dict) and "uses" in s]
+        reference_uses = [
+            s.get("uses") for s in workflow["jobs"]["test"]["steps"]
+            if isinstance(s, dict) and "uses" in s
+        ]
+        self.assertEqual(uses, reference_uses, "landlock-sandbox must reuse the pinned actions")
+        setup = next(s for s in steps if isinstance(s, dict)
+                     and str(s.get("uses", "")).startswith("actions/setup-python@"))
+        self.assertEqual(setup.get("with", {}).get("python-version"), "3.12")
+        runs = [str(s.get("run", "")) for s in steps if isinstance(s, dict)]
+        suite_idx = next(
+            (i for i, r in enumerate(runs)
+             if "python -m unittest -v tests.test_sandbox_linux" in r),
+            None,
+        )
+        self.assertIsNotNone(suite_idx, "landlock-sandbox has no native suite step")
+        suite_run = runs[suite_idx]
+        self.assertIn("set -o pipefail", suite_run)
+        self.assertIn("tee /tmp/landlock-tests.log", suite_run)
+        guard = [
+            r for r in runs[suite_idx:]
+            if "grep" in r and "skipped" in r and "exit 1" in r
+        ]
+        self.assertTrue(guard, "landlock-sandbox has no no-skip guard after the suite")
+        self.assertIn("/tmp/landlock-tests.log", guard[0])
+        self.assertEqual(workflow["jobs"]["ci-ok"]["needs"], CI_OK_NEEDS)
+        self.assertEqual(
+            CI_OK_NEEDS.index("landlock-sandbox"),
+            CI_OK_NEEDS.index("bwrap-sandbox") + 1,
+        )
+        head = next(
+            s for s in workflow["jobs"]["ci-ok"]["steps"]
+            if isinstance(s, dict) and "check-runs" in str(s.get("run", ""))
+        )
+        script = str(head.get("run", ""))
+        leg_lines = [
+            line.strip() for line in script.splitlines()
+            if line.strip().startswith("for leg in ")
+        ]
+        self.assertEqual(len(leg_lines), 1, "expected one head-matrix legs loop")
+        legs = shlex.split(leg_lines[0][len("for leg in "):-len("; do")])
+        expected_legs = [
+            "test ({})".format(v) for v in ("3.9", "3.10", "3.11", "3.12")
+        ] + HEAVY_JOBS[1:]
+        self.assertIn("landlock-sandbox", legs)
+        self.assertEqual(legs, expected_legs)
 
     def test_ci_ok_repair_reads_the_head_matrix(self):
         """#583: repair ci-ok queries the PR head SHA and needs every head leg green."""

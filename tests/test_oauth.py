@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from daythread import connectors, crypto, oauth
 from daythread.cli import main as cli_main
-from daythread.db import connect, init_db, set_setting
+from daythread.db import connect, get_setting, init_db, set_setting
 from daythread.errors import ProviderError, ValidationError
 
 
@@ -928,6 +929,748 @@ class OAuthRotationTest(unittest.TestCase):
                     pass  # pragma: no cover - must not be reached
         self.assertEqual(caught.exception.connector_id, "google.calendar")
         self.assertIn("no second exchange", str(caught.exception))
+
+
+class CountingOpener:
+    def __init__(self):
+        self.calls = 0
+    def __call__(self, request):
+        self.calls += 1
+        raise AssertionError("unexpected provider call")
+
+
+class OAuthHomeCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        # The CLI resolves --home to daythread.db, so use that filename here.
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "oauth.google.client_id", "client")
+        set_setting(self.conn, "oauth.google.auth_url", "https://example.invalid/auth")
+        set_setting(self.conn, "oauth.google.token_url", "https://example.invalid/token")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def grant(self, opener=None):
+        def on_url(url):
+            params = parse_qs(urlparse(url).query)
+            callback = "{}?code=abc&state={}".format(
+                params["redirect_uri"][0], params["state"][0]
+            )
+            urllib.request.urlopen(callback, timeout=5).read()
+
+        return oauth.authorize(
+            self.conn,
+            self.home,
+            "google.calendar",
+            open_browser=False,
+            timeout=5,
+            on_url=on_url,
+            opener=opener or FakeTokenEndpoint(),
+        )
+
+    def _audit(self, action):
+        return [
+            json.loads(row["detail"])
+            for row in self.conn.execute(
+                "SELECT detail FROM audit WHERE action = ? ORDER BY seq", (action,)
+            )
+        ]
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class OAuthBindingTest(OAuthHomeCase):
+    def test_grant_records_device_binding_and_thumbprint(self):
+        stored = self.grant()
+        thumbprint = oauth.device_thumbprint(self.conn, self.home)
+        self.assertEqual((stored["binding"], stored["binding_kind"]), (thumbprint, "device"))
+        self.assertNotIn("PRIVATE KEY", json.dumps(stored))
+        self.assertIn("oauth.device_key", crypto.SecretVault(self.conn, self.home).names())
+
+    def test_existing_token_without_binding_is_bound_on_refresh(self):
+        token = self.grant()
+        token.pop("binding", None)
+        token.pop("binding_kind", None)
+        token["expires_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        store = oauth.TokenStore(self.conn, self.home)
+        # Write the pre-slice shape directly: save() is the code under test.
+        store.vault.set("oauth.google.calendar", json.dumps(token))
+        self.assertEqual(oauth.token_status(self.conn, self.home, "google.calendar")["binding"], "none")
+        refreshed = connectors._get_token(
+            self.conn, connectors.get_connector("google.calendar"), self.home,
+            opener=FakeTokenEndpoint(),
+        )
+        self.assertEqual(
+            (refreshed["binding"], refreshed["binding_kind"]),
+            (oauth.device_thumbprint(self.conn, self.home), "device"),
+        )
+
+    def test_token_status_reports_binding_and_storage(self):
+        self.grant()
+        status = oauth.token_status(self.conn, self.home, "google.calendar")
+        self.assertEqual(status["binding"], "device")
+        self.assertEqual(status["storage"], crypto.inspect_root_key(self.home)["storage"])
+        self.assertNotIn(
+            oauth.device_thumbprint(self.conn, self.home), json.dumps(status)
+        )
+
+    def test_binding_mismatch_refuses_without_provider_call(self):
+        self.grant()
+        store = oauth.TokenStore(self.conn, self.home)
+        stored = store.load("google.calendar")
+        stored["binding"] = "A" * 43
+        store.vault.set("oauth.google.calendar", json.dumps(stored))
+        self.assertTrue(oauth.token_status(self.conn, self.home, "google.calendar")["binding_mismatch"])
+        opener = CountingOpener()
+        with self.assertRaises(oauth.TokenBindingMismatch) as caught:
+            connectors._get_token(
+                self.conn,
+                connectors.get_connector("google.calendar"),
+                self.home,
+                opener=opener,
+            )
+        self.assertEqual(opener.calls, 0)
+        self.assertIn("dt connector auth google.calendar", str(caught.exception))
+        self.assertIsNone(store.load("google.calendar"))
+        row = self.conn.execute(
+            "SELECT status, error FROM connectors WHERE id = 'google.calendar'"
+        ).fetchone()
+        self.assertEqual(
+            (row["status"], row["error"]), ("disconnected", "token binding mismatch")
+        )
+        rows = [dict(row) for row in self.conn.execute(
+            "SELECT action, actor, target, detail FROM audit WHERE action = 'connector.token_binding_mismatch'"
+        )]
+        self.assertEqual(len(rows), 1)
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual(
+            (rows[0]["actor"], rows[0]["target"], detail["connector"]),
+            ("agent", "google.calendar", "google.calendar"),
+        )
+        self.assertIn("thumbprint_prefix", detail)
+        self.assertNotIn(stored["binding"], rows[0]["detail"])
+
+    def test_missing_crypto_fails_closed_before_network(self):
+        opener = CountingOpener()
+        with mock.patch.object(crypto, "HAVE_CRYPTO", False):
+            with self.assertRaises(crypto.CryptoUnavailable):
+                oauth.authorize(
+                    self.conn,
+                    self.home,
+                    "google.calendar",
+                    open_browser=False,
+                    timeout=5,
+                    on_url=lambda url: None,
+                    opener=opener,
+                )
+            with self.assertRaises(crypto.CryptoUnavailable):
+                oauth.device_thumbprint(self.conn, self.home)
+            with self.assertRaises(crypto.CryptoUnavailable):
+                oauth.dpop_proof(
+                    self.conn, self.home, method="POST",
+                    url="https://example.invalid/token",
+                )
+        self.assertEqual(opener.calls, 0)
+        names = self.conn.execute(
+            "SELECT COUNT(*) FROM secrets WHERE name IN ('oauth.google.calendar', 'oauth.device_key')"
+        ).fetchone()[0]
+        self.assertEqual(names, 0)
+        self.assertFalse((self.home / "master.key").exists())
+        self.assertEqual(crypto.inspect_root_key(self.home)["storage"], "missing")
+
+    def test_status_reports_storage_and_binding_in_text_and_json(self):
+        self.grant()
+        expected_storage = crypto.inspect_root_key(self.home)["storage"]
+        code, out, _ = run_cli(["--home", str(self.home), "connector", "token",
+                               "status", "google.calendar", "--json"])
+        status = json.loads(out)
+        self.assertEqual((code, status["binding"], status["storage"]),
+                         (0, "device", expected_storage))
+        code, text, _ = run_cli(["--home", str(self.home), "connector", "token",
+                                "status", "google.calendar"])
+        self.assertEqual(code, 0)
+        self.assertIn("binding: device", text)
+        self.assertIn("storage: {}".format(expected_storage), text)
+        self.assertNotIn(oauth.device_thumbprint(self.conn, self.home), text)
+        self.assertNotIn("access-123", text)
+
+    def test_token_stays_encrypted_under_fallback_root_key(self):
+        access = "access-" + "A" * 60
+        refresh = "refresh-" + "B" * 60
+
+        def endpoint(request):
+            return json.dumps({**_dpop_response(access, refresh), "token_type": "Bearer"}).encode()
+
+        with mock.patch.object(crypto.keychain, "default_backend", return_value=None):
+            self.grant(opener=endpoint)
+        self.assertEqual(crypto.inspect_root_key(self.home)["storage"], "fallback")
+        blob = b"".join(path.read_bytes() for path in sorted(self.home.glob("daythread.db*")))
+        self.assertNotIn(access.encode("utf-8"), blob)
+        self.assertNotIn(refresh.encode("utf-8"), blob)
+        self.assertNotIn(b"BEGIN PRIVATE KEY", blob)
+        self.assertTrue(self._audit("keys.fallback_used"))
+        code, out, _ = run_cli(["--home", str(self.home), "connector", "token",
+                               "status", "google.calendar", "--json"])
+        status = json.loads(out)
+        self.assertEqual((code, status["binding"], status["storage"]), (0, "device", "fallback"))
+
+
+def _decode_dpop(proof):
+    parts = proof.split(".")
+
+    def decode(part):
+        return json.loads(
+            base64.urlsafe_b64decode((part + "=" * (-len(part) % 4)).encode())
+        )
+
+    return decode(parts[0]), decode(parts[1])
+
+
+def _jwk_thumbprint(jwk):
+    canonical = json.dumps(
+        {key: jwk[key] for key in ("crv", "kty", "x", "y")},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    digest = hashlib.sha256(canonical).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+def _request_headers(request):
+    return {str(key).lower(): str(value) for key, value in request.header_items()}
+
+
+class SequenceOpener:
+    def __init__(self, *responses):
+        self.requests, self.responses = [], list(responses)
+
+    def __call__(self, request):
+        self.requests.append(request)
+        if not self.responses:
+            raise AssertionError("unexpected provider call")
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        if isinstance(response, (bytes, str)):
+            return response if isinstance(response, bytes) else response.encode()
+        return json.dumps(response).encode()
+
+
+def _http_error(url, status, body, headers=None):
+    return urllib.error.HTTPError(
+        url, status, "error", headers or {}, io.BytesIO(json.dumps(body).encode())
+    )
+
+
+def _dpop_response(access="dpop-access", refresh="dpop-refresh"):
+    return {"access_token": access, "refresh_token": refresh,
+            "expires_in": 3600, "token_type": "DPoP"}
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class OAuthDPoPTest(OAuthHomeCase):
+    def setUp(self):
+        super().setUp()
+        set_setting(self.conn, "oauth.google.token_binding", "dpop")
+
+    def stored(self):
+        return oauth.TokenStore(self.conn, self.home).load("google.calendar")
+
+    def expire(self):
+        token = self.stored()
+        token["expires_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).isoformat()
+        oauth.TokenStore(self.conn, self.home).vault.set(
+            "oauth.google.calendar", json.dumps(token)
+        )
+        return token
+
+    def _get_token(self, opener):
+        return connectors._get_token(
+            self.conn, connectors.get_connector("google.calendar"), self.home,
+            opener=opener,
+        )
+
+    def proof(self, request):
+        return _decode_dpop(_request_headers(request)["dpop"])[1]
+
+    def test_dpop_grant_sends_proof_and_binds_jkt(self):
+        opener = SequenceOpener(_dpop_response())
+        self.grant(opener)
+        headers = _request_headers(opener.requests[0])
+        self.assertIn("dpop", headers)
+        self.assertNotIn("authorization", headers)
+        header, payload = _decode_dpop(headers["dpop"])
+        self.assertEqual((header["typ"], header["alg"]), ("dpop+jwt", "ES256"))
+        self.assertEqual(set(header), {"typ", "alg", "jwk"})
+        self.assertEqual(set(header["jwk"]), {"crv", "kty", "x", "y"})
+        thumbprint = oauth.device_thumbprint(self.conn, self.home)
+        self.assertEqual(_jwk_thumbprint(header["jwk"]), thumbprint)
+        self.assertEqual(
+            (payload["htm"], payload["htu"]),
+            ("POST", "https://example.invalid/token"),
+        )
+        self.assertIsInstance(payload["iat"], int)
+        self.assertTrue(payload["jti"])
+        self.assertEqual(set(payload), {"htm", "htu", "iat", "jti"})
+        stored = self.stored()
+        self.assertEqual(
+            (stored["binding_kind"], stored["binding"]), ("dpop", thumbprint)
+        )
+        set_setting(self.conn, "oauth.google.token_binding", "bogus")
+        with self.assertRaisesRegex(ValidationError, "oauth.google.token_binding"):
+            oauth.token_binding_setting(self.conn, "google")
+
+    def test_dpop_refresh_sends_a_fresh_proof(self):
+        grant_opener = SequenceOpener(_dpop_response())
+        self.grant(grant_opener)
+        grant = self.proof(grant_opener.requests[0])
+        self.expire()
+        refresh_opener = SequenceOpener(_dpop_response("access-2", "refresh-2"))
+        refreshed = self._get_token(refresh_opener)
+        refresh = self.proof(refresh_opener.requests[0])
+        self.assertNotEqual(refresh["jti"], grant["jti"])
+        self.assertEqual(refreshed["binding_kind"], "dpop")
+        self.assertEqual(
+            refreshed["binding"], oauth.device_thumbprint(self.conn, self.home)
+        )
+
+    def test_bearer_response_falls_back_with_audit(self):
+        opener = SequenceOpener(
+            {
+                **_dpop_response("bearer-access", "bearer-refresh"),
+                "token_type": "Bearer",
+            }
+        )
+        with self.assertLogs(oauth.LOG, level="WARNING") as logs:
+            self.grant(opener)
+        self.assertTrue(any("returned a bearer token" in line for line in logs.output))
+        self.assertNotIn("bearer-access", "\n".join(logs.output))
+        stored = self.stored()
+        self.assertEqual(stored["binding_kind"], "device")
+        self.assertEqual(
+            stored["binding"], oauth.device_thumbprint(self.conn, self.home)
+        )
+        audits = self._audit("oauth.binding.fallback")
+        self.assertEqual(
+            [audit["reason"] for audit in audits], ["provider_returned_bearer"]
+        )
+
+    def test_dpop_resource_request_uses_dpop_scheme_and_ath(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        token = self.stored()
+        opener = SequenceOpener({})
+        result = connectors._http_json(
+            "https://api.example.invalid/items?page=2",
+            token,
+            opener=opener,
+            method="GET",
+            home=self.home,
+        )
+        self.assertEqual(result, {})
+        headers = _request_headers(opener.requests[0])
+        self.assertEqual(
+            headers["authorization"], "DPoP {}".format(token["access_token"])
+        )
+        header, payload = _decode_dpop(headers["dpop"])
+        expected_ath = base64.urlsafe_b64encode(
+            hashlib.sha256(token["access_token"].encode("ascii")).digest()
+        ).decode("ascii").rstrip("=")
+        self.assertEqual(payload["ath"], expected_ath)
+        self.assertEqual(payload["htm"], "GET")
+        self.assertEqual(payload["htu"], "https://api.example.invalid/items")
+        self.assertEqual(_jwk_thumbprint(header["jwk"]), token["binding"])
+
+    def test_dpop_resource_call_without_home_fails_closed(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        opener = CountingOpener()
+        with self.assertRaises(ValidationError):
+            connectors._http_json(
+                "https://api.example.invalid/items", self.stored(),
+                opener=opener, method="GET",
+            )
+        self.assertEqual(opener.calls, 0)
+
+    def test_dpop_error_keeps_old_token_and_does_not_retry(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        before = self.stored()
+        opener = SequenceOpener(
+            _http_error("https://example.invalid/token", 400, {"error": "invalid_dpop_proof"})
+        )
+        with self.assertRaises(ProviderError):
+            self._get_token(opener)
+        self.assertEqual(len(opener.requests), 1)
+        after = self.stored()
+        self.assertEqual(_stored_version(after), _stored_version(before))
+        self.assertEqual(after["access_token"], before["access_token"])
+        self.assertEqual(after["refresh_token"], before["refresh_token"])
+
+    def test_dpop_retry_attempts_use_fresh_proofs(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        opener = SequenceOpener(
+            _http_error("https://example.invalid/token", 503, {"error": "temporarily_unavailable"}),
+            _dpop_response("access-2", "refresh-2"),
+        )
+        with mock.patch("daythread.oauth.time.sleep", return_value=None):
+            refreshed = self._get_token(opener)
+        self.assertEqual(len(opener.requests), 2)
+        first = self.proof(opener.requests[0])
+        second = self.proof(opener.requests[1])
+        self.assertNotEqual(first["jti"], second["jti"])
+        self.assertGreaterEqual(second["iat"], first["iat"])
+        self.assertEqual(refreshed["access_token"], "access-2")
+
+    def test_dpop_nonce_challenge_retries_once_with_nonce_claim(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            ),
+            _dpop_response("access-2", "refresh-2"),
+        )
+        refreshed = self._get_token(opener)
+        self.assertEqual(len(opener.requests), 2)
+        first = self.proof(opener.requests[0])
+        second = self.proof(opener.requests[1])
+        self.assertNotIn("nonce", first)
+        self.assertEqual(second["nonce"], "nonce-1")
+        self.assertNotEqual(first["jti"], second["jti"])
+        self.assertEqual(refreshed["access_token"], "access-2")
+        stored = self.stored()
+        self.assertEqual(stored["access_token"], "access-2")
+        self.assertEqual(stored["refresh_token"], "refresh-2")
+
+    def test_dpop_nonce_header_lookup_is_case_insensitive(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"dpop-nonce": "nonce-2"},
+            ),
+            _dpop_response("access-2", "refresh-2"),
+        )
+        refreshed = self._get_token(opener)
+        self.assertEqual(len(opener.requests), 2)
+        self.assertEqual(self.proof(opener.requests[1])["nonce"], "nonce-2")
+        self.assertEqual(refreshed["access_token"], "access-2")
+
+    def test_dpop_nonce_without_header_fails_without_retry(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        before = self.stored()
+        for headers in (None, {"DPoP-Nonce": "   "}):
+            opener = SequenceOpener(
+                _http_error(
+                    "https://example.invalid/token",
+                    400,
+                    {"error": "use_dpop_nonce"},
+                    headers=headers,
+                )
+            )
+            with self.assertRaises(ProviderError):
+                self._get_token(opener)
+            self.assertEqual(len(opener.requests), 1)
+            after = self.stored()
+            self.assertEqual(_stored_version(after), _stored_version(before))
+            self.assertEqual(after["access_token"], before["access_token"])
+            self.assertEqual(after["refresh_token"], before["refresh_token"])
+
+    def test_dpop_nonce_retry_is_bounded_to_one(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        before = self.stored()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            ),
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-2"},
+            ),
+        )
+        with mock.patch("daythread.oauth.time.sleep", return_value=None) as sleep:
+            with self.assertRaises(ProviderError):
+                self._get_token(opener)
+        sleep.assert_not_called()
+        self.assertEqual(len(opener.requests), 2)
+        self.assertNotIn("nonce", self.proof(opener.requests[0]))
+        self.assertEqual(self.proof(opener.requests[1])["nonce"], "nonce-1")
+        after = self.stored()
+        self.assertEqual(_stored_version(after), _stored_version(before))
+        self.assertEqual(after["access_token"], before["access_token"])
+        self.assertEqual(after["refresh_token"], before["refresh_token"])
+
+    def test_dpop_nonce_retry_keeps_transient_attempt_budget(self):
+        self.grant(SequenceOpener(_dpop_response()))
+        self.expire()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            ),
+            _http_error(
+                "https://example.invalid/token", 503, {"error": "temporarily_unavailable"}
+            ),
+            _dpop_response("access-2", "refresh-2"),
+        )
+        with mock.patch("daythread.oauth.time.sleep", return_value=None) as sleep:
+            refreshed = self._get_token(opener)
+        self.assertEqual(len(opener.requests), 3)
+        second = self.proof(opener.requests[1])
+        third = self.proof(opener.requests[2])
+        self.assertEqual(second["nonce"], "nonce-1")
+        self.assertEqual(third["nonce"], "nonce-1")
+        self.assertNotEqual(second["jti"], third["jti"])
+        sleep.assert_called_once()
+        self.assertEqual(refreshed["access_token"], "access-2")
+
+    def test_dpop_nonce_challenge_is_ignored_for_device_binding(self):
+        set_setting(self.conn, "oauth.google.token_binding", "device")
+        self.grant(
+            SequenceOpener(
+                {
+                    "access_token": "device-access",
+                    "refresh_token": "device-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+            )
+        )
+        self.expire()
+        before = self.stored()
+        opener = SequenceOpener(
+            _http_error(
+                "https://example.invalid/token",
+                400,
+                {"error": "use_dpop_nonce"},
+                headers={"DPoP-Nonce": "nonce-1"},
+            )
+        )
+        with self.assertRaises(ProviderError):
+            self._get_token(opener)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertNotIn("dpop", _request_headers(opener.requests[0]))
+        after = self.stored()
+        self.assertEqual(_stored_version(after), _stored_version(before))
+        self.assertEqual(after["access_token"], before["access_token"])
+        self.assertEqual(after["refresh_token"], before["refresh_token"])
+
+
+@unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+class OAuthClientSecretTest(OAuthHomeCase):
+    CANONICAL = "oauth.google.client_secret"
+    REF_KEY = "oauth.google.client_secret_ref"
+
+    def _vault(self):
+        return crypto.SecretVault(self.conn, self.home)
+
+    def _set_ref(self, ref):
+        set_setting(self.conn, self.REF_KEY, ref)
+
+    def _secret_audit(self, action):
+        return [
+            (row["target"], row["detail"])
+            for row in self.conn.execute(
+                "SELECT target, detail FROM audit WHERE action = ? ORDER BY seq",
+                (action,),
+            )
+        ]
+
+    def test_get_oauth_config_accepts_only_vault_secret_ref(self):
+        # No ref (and a whitespace-only ref) is a public client.
+        self.assertIsNone(
+            oauth.get_oauth_config(self.conn, "google", [], self.home).client_secret
+        )
+        self._set_ref("   ")
+        self.assertIsNone(
+            oauth.get_oauth_config(self.conn, "google", [], self.home).client_secret
+        )
+        self._vault().set(self.CANONICAL, "vault-secret-value")
+        self._set_ref("secret:" + self.CANONICAL)
+        config = oauth.get_oauth_config(self.conn, "google", [], self.home)
+        self.assertEqual(config.client_secret, "vault-secret-value")
+
+    def test_env_and_plaintext_refs_are_refused_without_echo(self):
+        plaintext = "plaintext-client-secret-abc123"
+        with mock.patch.dict(os.environ, {"GOOGLE_CLIENT_SECRET": "env-secret-value"}):
+            for ref in ("env:GOOGLE_CLIENT_SECRET", plaintext):
+                self._set_ref(ref)
+                with self.assertRaises(ValidationError) as caught:
+                    oauth.get_oauth_config(self.conn, "google", [], self.home)
+                message = str(caught.exception)
+                self.assertIn("google", message)
+                self.assertIn("dt connector secret set google", message)
+                self.assertNotIn(ref, message)
+                self.assertNotIn("env-secret-value", message)
+                self.assertNotIn(plaintext, message)
+
+    def test_missing_vault_secret_refuses_with_migration_hint(self):
+        ref = "secret:" + self.CANONICAL
+        self._set_ref(ref)
+        with self.assertRaises(ValidationError) as caught:
+            oauth.get_oauth_config(self.conn, "google", [], self.home)
+        message = str(caught.exception)
+        self.assertIn("google", message)
+        self.assertIn("dt connector secret set google", message)
+        self.assertNotIn(ref, message)
+        self.assertNotIn(self.CANONICAL, message)
+
+    def test_connector_secret_set_reads_stdin_stores_vault_and_sets_ref(self):
+        value = "  vault client secret  "
+        stream = io.StringIO(value + "\r\nsecond line\n")
+        with mock.patch.dict(os.environ, {"GOOGLE_CLIENT_SECRET": "env-secret-value"}), \
+                mock.patch("sys.stdin", stream):
+            code, out, err = run_cli(
+                ["--home", str(self.home), "connector", "secret", "set", "google"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "stored client secret for google\n")
+        # Exactly one stdin line is consumed; only the trailing CR/LF is stripped.
+        self.assertEqual(stream.readline(), "second line\n")
+        self.assertNotIn(value.strip(), out + err)
+        self.assertNotIn("env-secret-value", out + err)
+        self.assertEqual(self._vault().get(self.CANONICAL), value)
+        self.assertEqual(
+            get_setting(self.conn, self.REF_KEY, ""), "secret:" + self.CANONICAL
+        )
+        rows = self._secret_audit("oauth.client_secret.stored")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "google")
+        self.assertNotIn(value.strip(), rows[0][1])
+        self.assertNotIn("env-secret-value", rows[0][1])
+
+    def test_connector_secret_status_never_prints_secret_or_legacy_ref(self):
+        vault = self._vault()
+        vault.set(self.CANONICAL, "vault-secret-value")
+        vault.set("oauth.google.other_secret", "other-secret-value")
+        cases = (
+            ("", "missing"),
+            ("secret:" + self.CANONICAL, "vault"),
+            ("secret:oauth.google.other_secret", "vault_other"),
+            ("env:GOOGLE_CLIENT_SECRET", "legacy_env"),
+            ("plaintext-ref-secret-value", "legacy_plaintext"),
+        )
+        for ref, expected_kind in cases:
+            self._set_ref(ref)
+            code, out, err = run_cli(
+                ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+            )
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["provider"], "google")
+            self.assertTrue(payload["configured"])
+            self.assertTrue(payload["has_secret"])
+            self.assertEqual(payload["ref_kind"], expected_kind)
+            code, text, err = run_cli(
+                ["--home", str(self.home), "connector", "secret", "status", "google"]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("ref_kind={}".format(expected_kind), text)
+            combined = out + text + err
+            self.assertNotIn("vault-secret-value", combined)
+            self.assertNotIn("other-secret-value", combined)
+            self.assertNotIn("GOOGLE_CLIENT_SECRET", combined)
+            self.assertNotIn("plaintext-ref-secret-value", combined)
+            if ref:
+                self.assertNotIn(ref, combined)
+        vault.delete(self.CANONICAL)
+        self._set_ref("")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertFalse(payload["has_secret"])
+        self.assertEqual(payload["ref_kind"], "missing")
+
+    def test_connector_secret_clear_removes_canonical_entry_and_ref(self):
+        vault = self._vault()
+        vault.set("oauth.google.other_secret", "other-secret-value")
+        vault.set(self.CANONICAL, "vault-secret-value")
+        self._set_ref("secret:oauth.google.other_secret")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["ref_kind"], "vault_other")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "connector", "secret", "clear", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "cleared client secret for google\n")
+        self.assertNotIn("vault-secret-value", out + err)
+        self.assertNotIn("other-secret-value", out + err)
+        self.assertEqual(get_setting(self.conn, self.REF_KEY, ""), "")
+        self.assertNotIn(self.CANONICAL, self._vault().names())
+        self.assertIn("oauth.google.other_secret", self._vault().names())
+        rows = self._secret_audit("oauth.client_secret.cleared")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "google")
+        self.assertNotIn("vault-secret-value", rows[0][1])
+        self.assertNotIn("other-secret-value", rows[0][1])
+        # Second clear is idempotent and still audits the call.
+        code, out, err = run_cli(
+            ["--home", str(self.home), "connector", "secret", "clear", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        rows = self._secret_audit("oauth.client_secret.cleared")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][0], "google")
+        self.assertIn("oauth.google.other_secret", self._vault().names())
+        code, out, err = run_cli(
+            ["--home", str(self.home), "--json", "connector", "secret", "status", "google"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["ref_kind"], "missing")
+
+    def test_connector_secret_rejects_unknown_provider_and_empty_stdin(self):
+        for cmd in ("set", "status", "clear"):
+            with mock.patch("sys.stdin", io.StringIO("some-secret\n")):
+                code, out, err = run_cli(
+                    ["--home", str(self.home), "connector", "secret", cmd, "unknown"]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("unknown OAuth provider: unknown", err)
+            self.assertNotIn("some-secret", out + err)
+        for raw in ("", "\n", "   \n", "x" * 4097 + "\n"):
+            with mock.patch("sys.stdin", io.StringIO(raw)):
+                code, out, err = run_cli(
+                    ["--home", str(self.home), "connector", "secret", "set", "google"]
+                )
+            self.assertEqual(code, 2)
+            self.assertNotIn("x" * 32, out + err)
+            self.assertEqual(get_setting(self.conn, self.REF_KEY, "") or "", "")
+            self.assertNotIn(self.CANONICAL, self._vault().names())
+            self.assertEqual(self._secret_audit("oauth.client_secret.stored"), [])
+        # Exactly 4096 bytes is the accepted boundary.
+        boundary = "y" * 4096
+        with mock.patch("sys.stdin", io.StringIO(boundary + "\n")):
+            code, out, err = run_cli(
+                ["--home", str(self.home), "connector", "secret", "set", "google"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("y" * 32, out + err)
+        self.assertEqual(self._vault().get(self.CANONICAL), boundary)
 
 
 def _stored_version(token):

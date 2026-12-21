@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Docs: `docs/releases/MIGRATIONS.md` is a per-release schema migration ledger
+  (operator checklist, Release ledger, Unreleased migrations table) and
+  `docs/releases/DEPRECATIONS.md` indexes every open deprecation with its
+  replacement and removal release. `docs/releases/README.md` links both pages;
+  `tests/test_docs.py` guards them against `daythread.migrations.MIGRATIONS`
+  and the `_deprecate(...)` calls in `daythread/cli.py`. Risk T1 (documentation
+  only).
+
 - Relay v2 hardening (#81, compatibility slice; no core DB migration):
   `daythread/relay.py` now enforces per-device byte/bundle/rate
   quotas (429 + `Retry-After`), signed writes (Ed25519 over method, path,

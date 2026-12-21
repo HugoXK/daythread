@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 from . import crypto
-from .errors import error_for_code
+from .errors import KeyUnavailable, error_for_code
 
 CURSOR_VERSION = 1
 _CONTEXT = b"daythread.cursor.v1"
@@ -39,9 +39,9 @@ def _unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def _sign(home: Path, body: str) -> str:
+def _sign(home: Path, body: str, conn: Any = None) -> str:
     key = hmac.new(
-        crypto.load_master_key_material(home), _CONTEXT, hashlib.sha256
+        crypto.load_master_key_material(home, conn), _CONTEXT, hashlib.sha256
     ).digest()
     return _b64(hmac.new(key, body.encode("ascii"), hashlib.sha256).digest())
 
@@ -64,6 +64,7 @@ def encode(
     filters: Mapping[str, Any],
     key: Any,
     as_of: Optional[str] = None,
+    conn: Any = None,
 ) -> str:
     payload: Dict[str, Any] = {
         "v": CURSOR_VERSION,
@@ -78,7 +79,7 @@ def encode(
             payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
         ).encode("utf-8")
     )
-    return "{}.{}".format(body, _sign(home, body))
+    return "{}.{}".format(body, _sign(home, body, conn))
 
 
 def decode(
@@ -87,6 +88,7 @@ def decode(
     filters: Mapping[str, Any],
     token: str,
     key_arity: Optional[int] = None,
+    conn: Any = None,
 ) -> Dict[str, Any]:
     """Verify a cursor, or raise ``400 invalid_cursor`` without echoing it.
 
@@ -99,7 +101,7 @@ def decode(
         if not isinstance(token, str) or not token or len(token) > _MAX_TOKEN:
             raise ValueError("bad cursor")
         body, signature = token.split(".", 1)
-        if not hmac.compare_digest(signature, _sign(home, body)):
+        if not hmac.compare_digest(signature, _sign(home, body, conn)):
             raise ValueError("bad signature")
         payload = json.loads(_unb64(body).decode("utf-8"))
         if (
@@ -115,6 +117,8 @@ def decode(
             raise ValueError("bad claims")
         if key_arity is not None and len(key) != key_arity:
             raise ValueError("bad key arity")
+    except KeyUnavailable:
+        raise
     except Exception:  # noqa: BLE001 - every failure is the same refusal
         raise invalid_cursor()
     return payload

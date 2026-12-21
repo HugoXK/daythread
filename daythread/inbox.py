@@ -17,13 +17,8 @@ from . import commitments, human, memory, runtime, tasks
 
 
 def _due_day(value: Any) -> Optional[date]:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
-        return None
+    """The local day a task is due; ``tasks.due_date`` owns the rule (#576)."""
+    return tasks.due_date(value)
 
 
 def _risk_tone(risk: Any) -> str:

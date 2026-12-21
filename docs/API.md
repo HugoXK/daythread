@@ -37,6 +37,7 @@ written.
 |---|---|---|
 | GET | `/v1/health` | liveness |
 | GET | `/v1/version` | version |
+| GET | `/v1/policy` | active stored policy document: `{version, digest, rule_count, document}` (auth required; read-only, no write). `document` is the operator-authored policy as stored and must not carry secrets in rule reasons or patterns. A legacy settings-only install with no stored active version returns `404 not_found`; a stored active version that fails its digest or rule cross-check returns `409 conflict` naming only the version and leaving the active pointer unchanged. Recomputed on every request (no cache; rollback/import is visible immediately) |
 | GET | `/v1/openapi.json` | OpenAPI document |
 | GET | `/v1/events` | authenticated server-sent event stream (see below) |
 | GET | `/v1/today?evening=1&length=standard` | brief plus `brief`, `sections`, `citations`, `degraded` |
@@ -66,6 +67,8 @@ written.
 | GET | `/v1/candidates?status=new` | proactive candidates |
 | POST | `/v1/feedback` | accept/ignore/mute |
 | GET/POST | `/v1/proactivity/report` | weekly transparency report (`week`, `timezone`, `deliver`) |
+| GET/POST | `/v1/proactivity/quiet_windows` | list/add quiet windows: POST body `{"start": "<local ISO>", "end": "<local ISO>", "timezone": "<IANA>", "reason": "<text>"}` returns `201` with the created `{id, start_utc, end_utc, timezone, reason}`; invalid or blank fields answer `400 validation_error` |
+| GET/POST | `/v1/proactivity/travel_periods` | list/add travel periods: POST body `{"start_date": "YYYY-MM-DD", "end_date": "YYYY-MM-DD", "timezone": "<IANA>"}` returns `201` with the created `{id, start_date, end_date, timezone}`; invalid or blank fields answer `400 validation_error` |
 | GET/POST | `/v1/commitments` | list/propose commitments (`sensitivity` on create) |
 | GET | `/v1/commitments/{id}` | one commitment |
 | POST | `/v1/commitments/{id}/confirm\|snooze\|drop\|complete\|followup` | commitment actions (`source` on complete: `user` or `connector`; `system` is internal) |
@@ -75,6 +78,7 @@ written.
 | GET | `/v1/notifications` | scheduler notifications |
 | POST | `/v1/tick` | run a scheduler job |
 | GET | `/v1/models` | model config/usage |
+| GET | `/v1/models/route?task=<task>&sensitivity=<partition>` | read-only route decision (same JSON as `dt model route --json`); `task` required (`chat\|brief\|extract\|plan\|classify`), `sensitivity` optional (`normal\|pii\|health\|secret`, default `normal`); missing/unknown values answer `400 validation_error` naming accepted values; no provider call or event/audit write |
 | POST | `/v1/dlp/scan` | DLP preflight for `{"text": "..."}` (at most 65536 characters): findings carry `kind`, `severity`, `span` and a match digest, never the matched text (see below) |
 | POST | `/v1/ask` | model call (`text`, `task`, `use_cache`) |
 | GET | `/v1/metrics` | JSON metrics |
@@ -123,6 +127,23 @@ anything to a third party - authenticity and remote trust are out of scope.
 Unknown runs return `404`,
 unfinished runs `400`, and error bodies carry no home path or traceback.
 `X-Request-Id` is echoed.
+
+### Model route decision (`/v1/models/route`)
+
+`GET /v1/models/route?task=<task>&sensitivity=<partition>` is the read-only HTTP
+form of `dt model route --task <task> --sensitivity <partition> --json` and
+returns the same decision object. `task` is required and must be one of
+`chat`, `brief`, `extract`, `plan`, `classify`; `sensitivity` defaults to
+`normal` and must be one of `normal`, `pii`, `health`, `secret`. A missing or
+empty `task`, or an unknown `task` or `sensitivity`, answers
+`400 validation_error` naming the accepted values.
+
+The response carries `task`, `candidates` (each with `selected`, `reason`,
+`health`, `cost`, `score`), `fallback`, `degraded`, `degraded_reason`,
+`spent_today_tokens` and `budget_tokens`; with no `model.routes` rows for the
+task, `fallback` is `static-chain`. The handler only builds the gateway and
+computes the decision: it makes no provider or network call and writes no
+event, ledger or `model.completed` audit row.
 
 ### DLP preflight (`/v1/dlp/scan`)
 
@@ -216,6 +237,24 @@ threads that serve every other route. `/metrics` exposes
 the current process. A connection writes one `api.sse.connected` audit row when
 it is the first stream since start and then every hundredth connection, so the
 chain records that streaming happened without one row per reconnect.
+
+### Policy metrics
+
+`/metrics` also renders four process-wide policy families:
+
+* `daythread_policy_decisions_total` (counter, labelled `decision="allow"`,
+  `"ask"` and `"deny"`) counts successful `policy.evaluate` calls by verdict;
+* `daythread_policy_denials_total` (counter) is the subset of those decisions
+  that were `deny`;
+* `daythread_policy_explain_ms` (summary, `_count` and `_sum` in milliseconds)
+  covers successful `policy.explain` calls;
+* `daythread_policy_version` (gauge) is the active policy version: `0` for a
+  legacy settings-only install and `NaN` when the active version setting is
+  unreadable (the scrape still answers 200).
+
+The decision, denial and explain counters are process-wide: they start at zero on
+every restart and are never persisted or audited. `/v1/metrics` JSON is unchanged
+and carries none of these process counters.
 
 ### `time_range` conflict resolve
 

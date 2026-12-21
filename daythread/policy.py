@@ -4,12 +4,32 @@ from __future__ import annotations
 
 import fnmatch
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
+from . import ledger, obs
+
 RISKS = ("read", "write", "external", "destructive")
 DECISIONS = ("allow", "ask", "deny")
+
+_metrics_lock = threading.Lock()
+_metrics: Dict[str, Any] = {
+    "decisions": {"allow": 0, "ask": 0, "deny": 0},
+    "denials": 0, "explain_count": 0, "explain_ms_sum": 0.0,
+}
+
+
+def metrics() -> Dict[str, Any]:
+    """Return a copy of this process's policy counters."""
+    with _metrics_lock:
+        return {
+            "decisions": dict(_metrics["decisions"]),
+            "denials": _metrics["denials"], "explain_count": _metrics["explain_count"],
+            "explain_ms_sum": _metrics["explain_ms_sum"],
+        }
 
 DEFAULTS: Dict[str, str] = {
     "read": "allow",
@@ -38,11 +58,30 @@ def set_policy(conn: sqlite3.Connection, risk: str, decision: str) -> None:
         raise ValueError(
             "unknown decision: {} (expected one of {})".format(decision, ", ".join(DECISIONS))
         )
-    conn.execute(
-        "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
-        ("policy.{}".format(risk), decision),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
+            ("policy.{}".format(risk), decision),
+        )
+        ledger.append_event(
+            conn,
+            "policy",
+            "policy.updated",
+            {"risk": risk, "decision": decision},
+            commit=False,
+        )
+        obs.audit(
+            conn,
+            "policy.updated",
+            actor="user",
+            target="policy.{}".format(risk),
+            detail={"risk": risk, "decision": decision},
+            commit=False,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def decide(conn: sqlite3.Connection, risk: str) -> str:
@@ -409,6 +448,20 @@ def evaluate(
     *,
     legacy: Optional[Mapping[str, str]] = None,
 ) -> Evaluation:
+    verdict = _evaluate(rules, request, legacy=legacy)
+    with _metrics_lock:
+        _metrics["decisions"][verdict.decision] += 1
+        if verdict.decision == "deny":
+            _metrics["denials"] += 1
+    return verdict
+
+
+def _evaluate(
+    rules: Iterable[Rule],
+    request: Request,
+    *,
+    legacy: Optional[Mapping[str, str]] = None,
+) -> Evaluation:
     _validate_risk_value(request.risk, "request.risk")
     compiled = list(rules)
     if legacy is not None:
@@ -472,13 +525,14 @@ def explain(
     is deny-first, so ``selected`` marks the deciding rule even when a more
     specific allow matched first.
     """
+    started = time.monotonic()
     compiled = list(rules)
     if legacy is not None:
         compiled.extend(compile_legacy(legacy))
     verdict = evaluate(compiled, request)
     matched = [rule for rule in compiled if rule.enabled and _matches(rule, request)]
     ordered = sorted(matched, key=_order_key)
-    return {
+    result = {
         "decision": verdict.decision,
         "rule_id": verdict.rule_id,
         "reason": verdict.reason,
@@ -489,6 +543,11 @@ def explain(
             for rule in ordered
         ],
     }
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    with _metrics_lock:
+        _metrics["explain_count"] += 1
+        _metrics["explain_ms_sum"] += elapsed_ms
+    return result
 
 
 # --- Versioned documents (slice c of #50) -----------------------------------

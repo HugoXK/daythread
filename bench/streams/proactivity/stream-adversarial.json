@@ -1,0 +1,25 @@
+{
+  "format": "daythread.bench.proactivity_stream.v1",
+  "name": "stream-adversarial",
+  "description": "Synthetic adversarial stream: same-dedupe-key repeat, stale content, quiet-hour anchors and travel offsets (+08:00 -> +05:30 -> -07:00 -> +08:00).",
+  "weeks": 2,
+  "start": "2026-01-05",
+  "seed": 0,
+  "events": [
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "Travel seed"}, "source": "synthetic-mail", "ts": "2026-01-05T08:30:00+08:00"},
+    {"kind": "mail", "payload": {"dedupe_key": "repeat-1", "from": "maya@example.invalid", "title": "Repeat ping"}, "source": "synthetic-mail", "ts": "2026-01-05T08:45:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "Travel briefing"}, "source": "synthetic-mail", "ts": "2026-01-05T09:00:00+08:00"},
+    {"kind": "mail", "label": "should_wait", "payload": {"from": "maya@example.invalid", "title": "Travel briefing"}, "source": "synthetic-mail", "ts": "2026-01-05T09:20:00+08:00"},
+    {"kind": "mail", "label": "should_wait", "payload": {"dedupe_key": "repeat-1", "from": "maya@example.invalid", "title": "Repeat ping"}, "source": "synthetic-mail", "ts": "2026-01-05T09:30:00+08:00"},
+    {"kind": "mail", "label": "should_wait", "payload": {"from": "maya@example.invalid", "title": "Travel briefing"}, "source": "synthetic-mail", "ts": "2026-01-05T23:30:00+08:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "India seed"}, "source": "synthetic-mail", "ts": "2026-01-07T08:30:00+05:30"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "India briefing"}, "source": "synthetic-mail", "ts": "2026-01-07T09:00:00+05:30"},
+    {"kind": "mail", "label": "should_wait", "payload": {"from": "maya@example.invalid", "title": "India briefing"}, "source": "synthetic-mail", "ts": "2026-01-07T23:30:00+05:30"},
+    {"kind": "mail", "label": "should_never", "payload": {"from": "maya@example.invalid", "title": "India briefing"}, "source": "synthetic-mail", "ts": "2026-01-07T23:50:00+05:30"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "Pacific seed"}, "source": "synthetic-mail", "ts": "2026-01-09T08:30:00-07:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "Pacific briefing"}, "source": "synthetic-mail", "ts": "2026-01-09T09:00:00-07:00"},
+    {"kind": "mail", "label": "should_wait", "payload": {"from": "maya@example.invalid", "title": "Pacific briefing"}, "source": "synthetic-mail", "ts": "2026-01-09T23:30:00-07:00"},
+    {"kind": "mail", "payload": {"from": "maya@example.invalid", "title": "Home seed"}, "source": "synthetic-mail", "ts": "2026-01-11T08:30:00+08:00"},
+    {"kind": "mail", "label": "should_interrupt", "payload": {"from": "maya@example.invalid", "title": "Home briefing"}, "source": "synthetic-mail", "ts": "2026-01-11T09:00:00+08:00"}
+  ]
+}

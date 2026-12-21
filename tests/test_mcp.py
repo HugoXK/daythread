@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -112,7 +113,7 @@ class McpRegistryTest(unittest.TestCase):
         ).fetchall()
 
     def test_v52_migration_adds_pin_columns_and_history_table(self):
-        self.assertEqual(migrations.LATEST_VERSION, 52)
+        self.assertEqual(migrations.LATEST_VERSION, 62)
         columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(mcp_servers)")
         }
@@ -660,6 +661,656 @@ class McpRegistryTest(unittest.TestCase):
         mcp.pin_server(self.conn, "one", version="7.7.7", probe_version=False)
         self.assertEqual(mcp.get_server(self.conn, "one")["version"], "7.7.7")
         self.assertTrue(self._audits("mcp.pinned"))
+
+
+def _child_gone(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    proc_path = Path("/proc/{}/stat".format(pid))
+    while time.monotonic() < deadline:
+        if proc_path.exists():
+            try:
+                state = proc_path.read_text(encoding="utf-8").split(") ")[1][:1]
+            except (OSError, IndexError):
+                state = "?"
+            if state != "Z":
+                time.sleep(0.05)
+                continue
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+            time.sleep(0.05)
+            continue
+        return True
+    return False
+
+
+class McpClientV2Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _add(self, server_id="v2", extra_args=None, limits=None, **kwargs):
+        args = [str(FIXTURE)] + list(extra_args or [])
+        if limits is not None:
+            kwargs["limits"] = limits
+        return mcp.add_server(
+            self.conn, server_id, sys.executable, args, {}, **kwargs
+        )
+
+    def _audits(self, action=None):
+        if action is None:
+            return self.conn.execute("SELECT * FROM audit ORDER BY rowid").fetchall()
+        return self.conn.execute(
+            "SELECT * FROM audit WHERE action = ? ORDER BY rowid", (action,)
+        ).fetchall()
+
+    def _sessions(self):
+        return self.conn.execute(
+            "SELECT * FROM mcp_sessions ORDER BY rowid"
+        ).fetchall()
+
+    def test_progress_ordered_unknown_token_truncated_and_bounded(self):
+        self._add()
+        collected = []
+        result = mcp.call(
+            self.conn,
+            "v2",
+            "progress",
+            {"count": 3, "unknown_token": True, "message": "p"},
+            cwd=self.home,
+            progress=collected.append,
+        )
+        self.assertEqual(result["content"][0]["text"], "progress done")
+        self.assertEqual([entry["seq"] for entry in collected], [1, 2, 3])
+        self.assertEqual([entry["progress"] for entry in collected], [1, 2, 3])
+        self.assertEqual([entry["total"] for entry in collected], [3, 3, 3])
+        self.assertEqual([entry["message"] for entry in collected], ["p 1", "p 2", "p 3"])
+        for entry in collected:
+            self.assertEqual(set(entry), {"seq", "progress", "total", "message"})
+
+        long_msg = []
+        mcp.call(
+            self.conn,
+            "v2",
+            "progress",
+            {"count": 1, "message": "x" * 300},
+            cwd=self.home,
+            progress=long_msg.append,
+        )
+        self.assertEqual(len(long_msg[0]["message"]), 200)
+
+        # Runtime ledger records progress on the executed step with the tool
+        # result unchanged; more than 100 entries keeps the last 100.
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "mcp.call",
+            {"server": "v2", "tool": "progress", "arguments": {"count": 105, "message": "m"}},
+        )
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "completed")
+        executed = [step for step in run["steps"] if step["kind"] == "executed"][0]
+        payload = executed["payload"]
+        self.assertEqual(payload["data"]["result"]["content"][0]["text"], "progress done")
+        progress = payload["progress"]
+        self.assertEqual(progress["dropped"], 5)
+        self.assertEqual(len(progress["entries"]), 100)
+        self.assertEqual(progress["entries"][0]["seq"], 6)
+        self.assertEqual(progress["entries"][-1]["seq"], 105)
+        self.assertEqual(
+            set(progress["entries"][0]),
+            {"seq", "progress", "total", "message"},
+        )
+        session = self._sessions()[-1]
+        stored = json.loads(session["progress_json"])
+        self.assertEqual(stored["dropped"], 5)
+        self.assertEqual(len(stored["entries"]), 100)
+
+    def test_timeout_cancel_and_no_orphans(self):
+        pidfile = self.home / "server.pid"
+        cancel_log = self.home / "cancel.log"
+        self._add(
+            extra_args=[
+                "--ignore-sigterm",
+                "--pidfile",
+                str(pidfile),
+                "--cancel-log",
+                str(cancel_log),
+            ],
+            limits={"timeout_seconds": 0.4},
+        )
+        started = time.monotonic()
+        with self.assertRaises(McpError) as exc:
+            mcp.call(self.conn, "v2", "slow", {"seconds": 30}, cwd=self.home)
+        self.assertIn("MCP call timed out", str(exc.exception))
+        self.assertIn("timed out after 0.4s", str(exc.exception))
+        self.assertLess(time.monotonic() - started, 5.5)
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        self.assertTrue(_child_gone(pid), "timed-out child {} still alive".format(pid))
+        cancelled = [
+            json.loads(line)
+            for line in cancel_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertTrue(cancelled)
+        self.assertEqual(cancelled[0]["reason"], "timeout")
+        session = self._sessions()[-1]
+        self.assertEqual(session["state"], "timed_out")
+
+        # Explicit cancel() is idempotent and the pending call raises cancelled.
+        pidfile.unlink(missing_ok=True)
+        cancel_log.unlink(missing_ok=True)
+        client = mcp.McpStdioClient(
+            [
+                sys.executable,
+                str(FIXTURE),
+                "--ignore-sigterm",
+                "--pidfile",
+                str(pidfile),
+                "--cancel-log",
+                str(cancel_log),
+            ],
+            cwd=self.home,
+            timeout=10,
+        )
+        errors = []
+
+        def _pending():
+            try:
+                client.call_tool("slow", {"seconds": 30})
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        with client:
+            client.initialize()
+            thread = threading.Thread(target=_pending)
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while (
+                client.active_request_id is None or not pidfile.exists()
+            ) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            rid = client.active_request_id
+            self.assertIsNotNone(rid)
+            child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+            client.cancel(rid, reason="test-cancel")
+            client.cancel(rid, reason="test-cancel")
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("cancelled", str(errors[0]))
+            self.assertTrue(
+                _child_gone(child_pid), "cancelled child {} still alive".format(child_pid)
+            )
+            log_rows = [
+                json.loads(line)
+                for line in cancel_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(log_rows), 1)
+            self.assertEqual(log_rows[0]["requestId"], rid)
+            self.assertEqual(log_rows[0]["reason"], "test-cancel")
+
+        # A normal call leaves no child behind.
+        pidfile.unlink(missing_ok=True)
+        mcp.server_tools(self.conn, "v2", cwd=self.home)
+        self.assertTrue(pidfile.exists())
+        normal_pid = int(pidfile.read_text(encoding="utf-8").strip())
+        self.assertTrue(
+            _child_gone(normal_pid), "normal child {} still alive".format(normal_pid)
+        )
+
+    def test_cancel_during_request_write_reports_cancelled(self):
+        client = mcp.McpStdioClient(
+            [sys.executable, str(FIXTURE)], cwd=self.home, timeout=5
+        )
+        fake = mock.Mock()
+        fake.stdin = mock.Mock()
+        fake.stdout = mock.Mock()
+        fake.stderr = None
+        client.proc = fake
+        observed = []
+
+        def racing_write(inner, payload):
+            observed.append(inner.active_request_id)
+            inner.cancel(inner.last_request_id, reason="race")
+            raise McpError("MCP server closed the stream")
+
+        with mock.patch.object(
+            mcp.McpStdioClient, "_write", racing_write
+        ), mock.patch.object(mcp, "_terminate_process_group"):
+            with self.assertRaises(McpError) as exc:
+                client.request(
+                    "tools/call", {"name": "slow", "arguments": {"seconds": 30}}
+                )
+        self.assertEqual(str(exc.exception), "MCP call cancelled")
+        self.assertEqual(observed, [None])
+        self.assertIsNone(client.proc)
+        self.assertIsNone(client.active_request_id)
+
+    def test_runtime_step_timeout_cancels_and_reaps(self):
+        pidfile = self.home / "runtime.pid"
+        cancel_log = self.home / "runtime-cancel.log"
+        self._add(
+            "slow",
+            extra_args=[
+                "--ignore-sigterm",
+                "--pidfile",
+                str(pidfile),
+                "--cancel-log",
+                str(cancel_log),
+            ],
+        )
+        set_setting(self.conn, "runtime.step_timeout_seconds", "0.5")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "mcp.call",
+            {"server": "slow", "tool": "slow", "arguments": {"seconds": 30}},
+        )
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "failed")
+        self.assertIn("timed out", run["error"])
+        self.assertTrue(pidfile.exists())
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        self.assertTrue(_child_gone(pid), "runtime-timed-out child {} alive".format(pid))
+        log_rows = [
+            json.loads(line)
+            for line in cancel_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertTrue(log_rows)
+        session = self._sessions()[-1]
+        self.assertIn(session["state"], ("failed", "timed_out"))
+
+    def test_server_requests_refused_by_default_and_policy(self):
+        response_log = self.home / "response.log"
+        self._add(extra_args=["--response-log", str(response_log)])
+        calls = []
+
+        def handler(method, params):
+            calls.append((method, params))
+            return {"role": "assistant", "content": {"type": "text", "text": "no"}}
+
+        # Disabled by default: handler is never invoked, the wire gets a
+        # JSON-RPC error, the audit records the refusal and the call fails.
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(
+                self.conn,
+                "v2",
+                "sampling",
+                {},
+                cwd=self.home,
+                server_requests=handler,
+            )
+        self.assertEqual(calls, [])
+        self.assertTrue(self._audits("mcp.server_request_refused"))
+        self.assertFalse(self._audits("mcp.server_request_accepted"))
+        reply = json.loads(response_log.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(reply["error"]["code"], -32601)
+        self.assertEqual(self._sessions()[-1]["state"], "failed")
+
+        # Runtime never passes a handler, so even with the setting enabled the
+        # default policy refuses server requests.
+        set_setting(self.conn, "mcp.allow_server_requests", "1")
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "mcp.call",
+            {"server": "v2", "tool": "sampling", "arguments": {}},
+        )
+        run = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(run["state"], "failed")
+        self.assertIn("refused", run["error"])
+        reply = json.loads(response_log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(reply["error"]["code"], -32601)
+
+    def test_server_requests_validation_and_acceptance(self):
+        response_log = self.home / "accepted.log"
+        self._add(extra_args=["--response-log", str(response_log)])
+        set_setting(self.conn, "mcp.allow_server_requests", "1")
+        calls = []
+
+        def sampling_handler(method, params):
+            calls.append(method)
+            return {
+                "role": "assistant",
+                "content": {"type": "text", "text": "answer"},
+            }
+
+        result = mcp.call(
+            self.conn,
+            "v2",
+            "sampling",
+            {},
+            cwd=self.home,
+            server_requests=sampling_handler,
+        )
+        self.assertEqual(result["content"][0]["text"], "server request accepted")
+        self.assertEqual(calls, ["sampling/createMessage"])
+        self.assertTrue(self._audits("mcp.server_request_accepted"))
+        reply = json.loads(response_log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(reply["result"]["role"], "assistant")
+
+        def elicit_handler(method, params):
+            calls.append(method)
+            return {"action": "accept", "content": {"choice": "a"}}
+
+        result = mcp.call(
+            self.conn,
+            "v2",
+            "elicitation",
+            {},
+            cwd=self.home,
+            server_requests=elicit_handler,
+        )
+        self.assertEqual(result["content"][0]["text"], "server request accepted")
+        reply = json.loads(response_log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(reply["result"]["content"], {"choice": "a"})
+
+        # Invalid request: maxTokens over the bound and a prompt secret that
+        # must not reach the handler, audit rows, or the session error.
+        calls.clear()
+        secret_request = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {"type": "text", "text": "PROMPT-SECRET-123"},
+                }
+            ],
+            "maxTokens": 10000,
+        }
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(
+                self.conn,
+                "v2",
+                "sampling",
+                {"request": secret_request},
+                cwd=self.home,
+                server_requests=sampling_handler,
+            )
+        self.assertEqual(calls, [])
+        reply = json.loads(response_log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("maxTokens", self._audits("mcp.server_request_refused")[-1]["detail"])
+
+        huge_schema = {
+            "message": "Pick",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {"p{}".format(i): {"type": "string"} for i in range(21)},
+                "required": ["p0"],
+            },
+        }
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(
+                self.conn,
+                "v2",
+                "elicitation",
+                {"request": huge_schema},
+                cwd=self.home,
+                server_requests=elicit_handler,
+            )
+        bad_required = {
+            "message": "Pick",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {"choice": {"type": "string"}},
+                "required": ["missing"],
+            },
+        }
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(
+                self.conn,
+                "v2",
+                "elicitation",
+                {"request": bad_required},
+                cwd=self.home,
+                server_requests=elicit_handler,
+            )
+        self.assertEqual(calls, [])
+
+        # Invalid handler response is refused and never sent as a result.
+        secret_calls = []
+
+        def bad_response_handler(method, params):
+            secret_calls.append(method)
+            return {"role": "user", "content": "SECRET-RESPONSE"}
+
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(
+                self.conn,
+                "v2",
+                "sampling",
+                {},
+                cwd=self.home,
+                server_requests=bad_response_handler,
+            )
+        self.assertEqual(secret_calls, ["sampling/createMessage"])
+        reply = json.loads(response_log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(
+            json.loads(self._audits("mcp.server_request_refused")[-1]["detail"])["reason"],
+            "invalid_response",
+        )
+
+        # Handler exception: error reply, audit, McpError, no raw text leaked.
+        def boom(method, params):
+            raise RuntimeError("PROMPT-SECRET-123")
+
+        with self.assertRaises(McpError) as exc:
+            mcp.call(
+                self.conn,
+                "v2",
+                "sampling",
+                {},
+                cwd=self.home,
+                server_requests=boom,
+            )
+        self.assertNotIn("PROMPT-SECRET-123", str(exc.exception))
+        self.assertEqual(
+            json.loads(self._audits("mcp.server_request_refused")[-1]["detail"])["reason"],
+            "handler_error",
+        )
+        audit_dump = json.dumps(
+            [
+                row["detail"]
+                for row in self._audits()
+                if row["action"].startswith("mcp.server_request_")
+            ]
+        )
+        self.assertNotIn("PROMPT-SECRET-123", audit_dump)
+        self.assertNotIn("SECRET-RESPONSE", audit_dump)
+        session_dump = json.dumps([dict(row) for row in self._sessions()])
+        self.assertNotIn("PROMPT-SECRET-123", session_dump)
+        self.assertNotIn("SECRET-RESPONSE", session_dump)
+
+    def test_message_bounds_and_setting_validation(self):
+        pidfile = self.home / "huge.pid"
+        self._add(extra_args=["--pidfile", str(pidfile)])
+        set_setting(self.conn, "mcp.max_message_bytes", "16384")
+        self.assertEqual(
+            mcp.call(self.conn, "v2", "echo", {"text": "ok"}, cwd=self.home)[
+                "content"
+            ][0]["text"],
+            "ok",
+        )
+        with self.assertRaises(McpError) as exc:
+            mcp.call(self.conn, "v2", "huge", {"bytes": 40000}, cwd=self.home)
+        self.assertIn("MCP message too large", str(exc.exception))
+        self.assertEqual(self._sessions()[-1]["state"], "failed")
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        self.assertTrue(_child_gone(pid))
+
+        set_setting(self.conn, "mcp.max_message_bytes", "")
+        set_setting(self.conn, "mcp.max_concurrent_calls", "1")
+        started = threading.Event()
+        errors = []
+        result = {}
+
+        def first():
+            worker = connect(self.home / "db.sqlite")
+            try:
+                started.set()
+                result["first"] = mcp.call(
+                    worker, "v2", "slow", {"seconds": 1.0}, cwd=self.home
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                worker.close()
+
+        pidfile.unlink(missing_ok=True)
+        thread = threading.Thread(target=first)
+        thread.start()
+        deadline = time.monotonic() + 4.0
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(pidfile.exists())
+        with mock.patch.object(
+            mcp.subprocess, "Popen", side_effect=AssertionError("child spawned")
+        ):
+            with self.assertRaises(PolicyDeniedError) as exc:
+                mcp.call(self.conn, "v2", "echo", {"text": "x"}, cwd=self.home)
+        self.assertIn("max_concurrency", str(exc.exception))
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            result["first"]["content"][0]["text"], "slow done"
+        )
+        set_setting(self.conn, "mcp.max_concurrent_calls", "")
+
+        for key, bad_values in (
+            ("mcp.max_concurrent_calls", ["0", "-1", "abc", "1.5"]),
+            ("mcp.max_message_bytes", ["0", "-5", "x"]),
+            ("mcp.session_lease_seconds", ["0", "x"]),
+            ("mcp.sampling_max_tokens", ["0", "x"]),
+            ("mcp.allow_server_requests", ["maybe", "2"]),
+        ):
+            for value in bad_values:
+                set_setting(self.conn, key, value)
+                with self.assertRaises(ValidationError, msg="{}={}".format(key, value)):
+                    mcp.call(
+                        self.conn,
+                        "v2",
+                        "echo",
+                        {"text": "x"},
+                        cwd=self.home,
+                    )
+                set_setting(self.conn, key, "")
+        with self.assertRaises(ValidationError):
+            mcp.call(self.conn, "v2", "echo", {"text": "x"}, cwd=self.home, timeout=0)
+
+    def test_sessions_lifecycle_interrupted_and_no_raw_text(self):
+        self._add()
+        secret = "SECRET-ARG-456"
+        mcp.call(self.conn, "v2", "echo", {"text": secret}, cwd=self.home)
+        rows = self._sessions()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["state"], "completed")
+        self.assertIsNotNone(rows[0]["request_id"])
+        self.assertIsNotNone(rows[0]["closed_at"])
+        self.assertIsNone(rows[0]["progress_json"])
+        self.assertNotIn(secret, json.dumps([dict(row) for row in rows]))
+
+        # Every lifecycle closes in a terminal state, even on exceptions.
+        with self.assertRaises(PolicyDeniedError):
+            mcp.call(self.conn, "v2", "missing-tool", {}, cwd=self.home)
+        self.assertEqual(self._sessions()[-1]["state"], "failed")
+        self.assertIn("not exposed", self._sessions()[-1]["error"])
+
+        with mock.patch.object(
+            mcp.McpStdioClient,
+            "call_tool",
+            side_effect=McpError("MCP call cancelled"),
+        ):
+            with self.assertRaises(McpError):
+                mcp.call(self.conn, "v2", "echo", {"text": "x"}, cwd=self.home)
+        self.assertEqual(self._sessions()[-1]["state"], "cancelled")
+
+        timeout_server = self._add(
+            "timeout", limits={"timeout_seconds": 0.3}
+        )
+        self.assertEqual(timeout_server["id"], "timeout")
+        with self.assertRaises(McpError):
+            mcp.call(self.conn, "timeout", "slow", {"seconds": 30}, cwd=self.home)
+        states = [row["state"] for row in self._sessions() if row["server_id"] == "timeout"]
+        self.assertEqual(states, ["timed_out"])
+
+        # server_tools also opens exactly one session per client lifecycle.
+        before = len(self._sessions())
+        mcp.server_tools(self.conn, "v2", cwd=self.home)
+        rows = self._sessions()
+        self.assertEqual(len(rows), before + 1)
+        self.assertEqual(rows[-1]["state"], "completed")
+
+        # A running session older than the lease is marked interrupted on the
+        # next client operation for that server and audited; a fresh one stays.
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        old_started = (now - timedelta(seconds=1000)).isoformat()
+        self.conn.execute(
+            "INSERT INTO mcp_sessions(id, server_id, request_id, state, progress_json,"
+            " started_at, closed_at, error) VALUES('old1', 'v2', NULL, 'running', NULL, ?, NULL, NULL)",
+            (old_started,),
+        )
+        self.conn.execute(
+            "INSERT INTO mcp_sessions(id, server_id, request_id, state, progress_json,"
+            " started_at, closed_at, error) VALUES('fresh1', 'v2', NULL, 'running', NULL, ?, NULL, NULL)",
+            (now.isoformat(),),
+        )
+        self.conn.commit()
+        mcp.call(self.conn, "v2", "echo", {"text": "x"}, cwd=self.home)
+        old = self.conn.execute(
+            "SELECT * FROM mcp_sessions WHERE id = 'old1'"
+        ).fetchone()
+        fresh = self.conn.execute(
+            "SELECT * FROM mcp_sessions WHERE id = 'fresh1'"
+        ).fetchone()
+        self.assertEqual(old["state"], "interrupted")
+        self.assertIsNotNone(old["closed_at"])
+        self.assertEqual(fresh["state"], "running")
+        interrupted = self._audits("mcp.session_interrupted")
+        self.assertEqual(len(interrupted), 1)
+        self.assertEqual(interrupted[0]["target"], "v2")
+        self.assertIn("old1", interrupted[0]["detail"])
+
+    def test_v53_migration_adds_sessions_table(self):
+        table = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mcp_sessions'"
+        ).fetchone()
+        self.assertIsNotNone(table)
+        columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(mcp_sessions)")
+        }
+        self.assertEqual(
+            columns,
+            {
+                "id",
+                "server_id",
+                "request_id",
+                "state",
+                "progress_json",
+                "started_at",
+                "closed_at",
+                "error",
+            },
+        )
+        index = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+            " AND name = 'idx_mcp_sessions_server_state'"
+        ).fetchone()
+        self.assertIsNotNone(index)
 
 
 if __name__ == "__main__":

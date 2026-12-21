@@ -253,6 +253,23 @@ def ingest(
     if len(encoded.encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise ValidationError("webhook payload is too large")
     event_id = uuid4().hex
+    if dedupe_key is not None:
+        existing = conn.execute(
+            "SELECT * FROM webhook_events WHERE source = ? AND dedupe_key = ?",
+            (source, dedupe_key),
+        ).fetchone()
+        if existing is not None:
+            return {
+                "duplicate": True,
+                "event_id": existing["id"],
+                "signal_id": None,
+            }
+    values = payload.get("value") if isinstance(payload.get("value"), list) else None
+    if values:
+        items = [item for item in values if isinstance(item, dict)]
+    else:
+        items = [payload]
+    proactivity.ensure_signal_capacity(conn, len(items))
     cursor = conn.execute(
         """
         INSERT OR IGNORE INTO webhook_events(id, source, dedupe_key, payload, ts, status)
@@ -281,30 +298,65 @@ def ingest(
     taint.record(conn, "webhook", event_id, "untrusted", source_event_id=event_id)
     conn.commit()
     signal_ids = []
-    values = payload.get("value") if isinstance(payload.get("value"), list) else None
-    if values:
-        for index, item in enumerate(values):
-            if not isinstance(item, dict):
-                continue
+    created_ids = []
+    signal_source = "webhook:{}".format(source)
+
+    def _signal_existed(dedupe):
+        window = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        return conn.execute(
+            "SELECT 1 FROM signals WHERE source = ? AND kind = 'event'"
+            " AND dedupe_key = ? AND taint = 'untrusted' AND ts >= ?",
+            (signal_source, dedupe, window),
+        ).fetchone() is not None
+
+    try:
+        if values:
+            for index, item in enumerate(values):
+                if not isinstance(item, dict):
+                    continue
+                item_dedupe = str(item.get("id") or "{}-{}".format(dedupe_key, index))
+                existed = _signal_existed(item_dedupe)
+                signal = proactivity.ingest_signal(
+                    conn,
+                    source=signal_source,
+                    kind="event",
+                    payload=item,
+                    dedupe_key=item_dedupe,
+                    taint="untrusted",
+                )
+                signal_ids.append(signal["id"])
+                if not existed:
+                    created_ids.append(signal["id"])
+        else:
+            existed = _signal_existed(dedupe_key)
             signal = proactivity.ingest_signal(
                 conn,
-                source="webhook:{}".format(source),
+                source=signal_source,
                 kind="event",
-                payload=item,
-                dedupe_key=str(item.get("id") or "{}-{}".format(dedupe_key, index)),
+                payload=payload,
+                dedupe_key=dedupe_key,
                 taint="untrusted",
             )
             signal_ids.append(signal["id"])
-    else:
-        signal = proactivity.ingest_signal(
-            conn,
-            source="webhook:{}".format(source),
-            kind="event",
-            payload=payload,
-            dedupe_key=dedupe_key,
-            taint="untrusted",
+            if not existed:
+                created_ids.append(signal["id"])
+    except Exception:
+        # Any failure while materialising the batch (per-item validation,
+        # queue-full race, unexpected error) must undo the event, taint row
+        # and any signals already committed for the items processed so far.
+        conn.rollback()
+        created_ids = list(dict.fromkeys(created_ids))
+        for signal_id in created_ids:
+            conn.execute("DELETE FROM signals WHERE id = ?", (signal_id,))
+        if created_ids:
+            obs.incr(conn, "signals.ingested", -len(created_ids))
+        conn.execute(
+            "DELETE FROM taint_sources WHERE entity_type = 'webhook' AND entity_id = ?",
+            (event_id,),
         )
-        signal_ids.append(signal["id"])
+        conn.execute("DELETE FROM webhook_events WHERE id = ?", (event_id,))
+        conn.commit()
+        raise
     obs.incr(conn, "webhooks.ingested")
     obs.audit(
         conn,

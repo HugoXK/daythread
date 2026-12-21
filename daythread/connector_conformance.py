@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import urllib.error
 from datetime import datetime, timezone
@@ -243,6 +246,72 @@ def _local_fixture(connector_id: str, root: Path) -> Optional[Path]:
             "# Conformance local note\n\nBody.\n", encoding="utf-8"
         )
         return root
+    if connector_id == "local.rss":
+        path = root / "feed.xml"
+        path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<rss version="2.0"><channel><title>Conformance feed</title>'
+            "<item><title>Conformance local entry</title>"
+            "<link>https://example.com/conformance/1</link>"
+            "<guid>conformance-local-1</guid>"
+            "<description>Offline RSS fixture.</description>"
+            "<pubDate>Mon, 07 Dec 2026 09:30:00 GMT</pubDate>"
+            "</item></channel></rss>\n",
+            encoding="utf-8",
+        )
+        return path
+    if connector_id == "local.weather":
+        path = root / "forecast.json"
+        path.write_text(
+            json.dumps({
+                "location": "Hangzhou",
+                "forecast": [{
+                    "date": "2026-12-09", "high_c": 12.0, "low_c": 4.0,
+                    "condition": "Cloudy", "precip_mm": 0.0,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        return path
+    if connector_id == "local.git":
+        git = shutil.which("git")
+        if not git:
+            raise ProviderError(
+                "git is not installed; local.git conformance fixture cannot run"
+            )
+        repo = root / "repo"
+        repo.mkdir()
+        env = dict(
+            os.environ,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_AUTHOR_DATE="2026-12-09T09:00:00+00:00",
+            GIT_COMMITTER_DATE="2026-12-09T09:00:00+00:00",
+        )
+
+        def run_git(*args: str) -> None:
+            try:
+                subprocess.run(
+                    [git, "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True, env=env,
+                )
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise ProviderError(
+                    "git conformance fixture failed: {}".format(exc)
+                )
+
+        run_git("init", "-q")
+        (repo / "conformance.txt").write_text(
+            "offline git fixture\n", encoding="utf-8"
+        )
+        run_git("add", ".")
+        run_git(
+            "-c", "user.name=Conformance",
+            "-c", "user.email=conformance@example.com",
+            "commit", "-q", "-m", "Conformance local commit",
+        )
+        return repo
     return None
 
 

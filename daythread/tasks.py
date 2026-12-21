@@ -59,6 +59,34 @@ def normalize_due(value: Any) -> Optional[str]:
     return parsed.astimezone(timezone.utc).isoformat()
 
 
+def due_date(value: Any) -> Optional[date]:
+    """The local calendar day a stored due value belongs to (#576 review).
+
+    ``normalize_due`` keeps a date-only value verbatim and normalises a
+    timestamp to a UTC instant, so a reader that wants the day has to apply the
+    same split.  Slicing the first ten characters of an instant returns the UTC
+    day: a task due ``2026-12-15T23:30:00+00:00`` is 07:30 on Dec 16 in
+    Asia/Shanghai and would be counted as "Today" on Dec 15 all evening.  The
+    tile, the badge and the row must all read the day through this helper so
+    they cannot disagree.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if len(text) == 10:
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone().date()
+
+
 def list_tasks(
     conn: sqlite3.Connection,
     status: Optional[str] = None,
@@ -181,12 +209,8 @@ def summary(
             counts["done"] += 1
             continue
         counts["open"] += 1
-        due = str(task.get("due") or "")[:10]
-        if not due:
-            continue
-        try:
-            day = date.fromisoformat(due)
-        except ValueError:
+        day = due_date(task.get("due"))
+        if day is None:
             continue
         if day < moment:
             counts["overdue"] += 1

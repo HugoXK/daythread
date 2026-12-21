@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from . import ledger, policy
+from . import ledger, obs, policy
 
 ACTIVE_VERSION_KEY = "policy.active_version"
 SETTINGS_TABLE = "settings"
@@ -267,6 +267,19 @@ def activate(
             },
             commit=False,
         )
+        obs.audit(
+            conn,
+            "policy.activated",
+            actor=created_by,
+            target=str(version),
+            detail={
+                "version": version,
+                "digest": digest,
+                "rule_count": len(rules),
+                "created_by": created_by,
+            },
+            commit=False,
+        )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -318,6 +331,20 @@ def rollback(
             "policy",
             source,
             {
+                "version": target,
+                "digest": digest,
+                "rule_count": len(rules),
+                "created_by": created_by,
+                "previous_version": current,
+            },
+            commit=False,
+        )
+        obs.audit(
+            conn,
+            "policy.rollback",
+            actor=created_by,
+            target=str(target),
+            detail={
                 "version": target,
                 "digest": digest,
                 "rule_count": len(rules),

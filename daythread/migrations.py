@@ -2901,6 +2901,237 @@ def _migrate_v52(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v53(conn: sqlite3.Connection) -> None:
+    # #86 slice 1: bounded MCP client sessions.  Additive table only; no
+    # existing row is changed and no prompt/result text is stored here.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS mcp_sessions (
+            id            TEXT PRIMARY KEY,
+            server_id     TEXT NOT NULL,
+            request_id    TEXT,
+            state         TEXT NOT NULL,
+            progress_json TEXT,
+            started_at    TEXT NOT NULL,
+            closed_at     TEXT,
+            error         TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_sessions_server_state
+            ON mcp_sessions(server_id, state);
+        """,
+    )
+
+
+def _migrate_v54(conn: sqlite3.Connection) -> None:
+    # #99 slice 1: structured signal envelope and queue states.
+    _add_column(conn, "signals", "subject", "TEXT")
+    _add_column(conn, "signals", "object", "TEXT")
+    _add_column(conn, "signals", "urgency", "REAL")
+    _add_column(conn, "signals", "links_json", "TEXT")
+    _add_column(conn, "signals", "status", "TEXT NOT NULL DEFAULT 'pending'")
+    _add_column(conn, "signals", "error", "TEXT")
+    _add_column(conn, "signals", "attempts", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "signals", "claimed_at", "TEXT")
+    conn.execute(
+        "UPDATE signals SET status = CASE WHEN processed = 1 THEN 'processed' ELSE 'pending' END"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_signals_status_ts ON signals(status, ts)"
+    )
+    _add_column(conn, "candidates", "taint", "TEXT")
+
+
+def _migrate_v55(conn: sqlite3.Connection) -> None:
+    # #98 slice 1: persisted contextual-bandit state.  Arm and weight rows
+    # carry no candidate content; feedback gains nullable arm/reward columns.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS proactivity_arms (
+            arm_id     TEXT PRIMARY KEY,
+            kind       TEXT NOT NULL,
+            bucket     TEXT NOT NULL,
+            channel    TEXT NOT NULL,
+            alpha      REAL NOT NULL,
+            beta       REAL NOT NULL,
+            mean       REAL,
+            variance   REAL,
+            pulls      INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            UNIQUE(kind, bucket, channel)
+        );
+        CREATE TABLE IF NOT EXISTS proactivity_weights (
+            version      INTEGER PRIMARY KEY,
+            weights_json TEXT NOT NULL,
+            created_at   TEXT NOT NULL,
+            active       INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_proactivity_weights_active
+            ON proactivity_weights(active) WHERE active = 1;
+        INSERT OR IGNORE INTO proactivity_weights(version, weights_json, created_at, active)
+        VALUES(1, '{"actionability":0.2,"novelty":0.15,"relevance":0.35,"urgency":0.3}',
+               strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'), 1);
+        CREATE TABLE IF NOT EXISTS proactivity_decisions (
+            candidate_id       TEXT PRIMARY KEY,
+            arm_id             TEXT,
+            kind               TEXT NOT NULL,
+            bucket             TEXT NOT NULL,
+            channel            TEXT NOT NULL,
+            weights_version    INTEGER NOT NULL,
+            contributions_json TEXT NOT NULL,
+            prior_mean         REAL,
+            sampled_value      REAL,
+            formula            TEXT NOT NULL,
+            fallback_reason    TEXT,
+            reset_reason       TEXT,
+            created_at         TEXT NOT NULL
+        );
+        """,
+    )
+    _add_column(conn, "feedback", "arm_id", "TEXT")
+    _add_column(conn, "feedback", "reward", "REAL")
+
+
+def _migrate_v56(conn: sqlite3.Connection) -> None:
+    # #629: per-channel interrupt budgets.  Rebuild budgets with a
+    # (date, channel) key; legacy rows become the desktop counter.
+    conn.execute(
+        """
+        CREATE TABLE budgets_v56 (
+            date     TEXT NOT NULL,
+            channel  TEXT NOT NULL DEFAULT 'desktop',
+            sent     INTEGER NOT NULL DEFAULT 0,
+            max_sent INTEGER NOT NULL DEFAULT 3,
+            PRIMARY KEY (date, channel)
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO budgets_v56(date, channel, sent, max_sent) "
+        "SELECT date, 'desktop', sent, max_sent FROM budgets"
+    )
+    conn.execute("DROP TABLE budgets")
+    conn.execute("ALTER TABLE budgets_v56 RENAME TO budgets")
+
+
+def _migrate_v57(conn: sqlite3.Connection) -> None:
+    # #630: local-time quiet windows and travel periods stored with UTC
+    # instants; additive only, so a revert needs a restored copy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS quiet_windows (
+            id        TEXT PRIMARY KEY,
+            start_utc TEXT NOT NULL,
+            end_utc   TEXT NOT NULL,
+            timezone  TEXT NOT NULL,
+            reason    TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS travel_periods (
+            id         TEXT PRIMARY KEY,
+            start_date TEXT NOT NULL,
+            end_date   TEXT NOT NULL,
+            timezone   TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _migrate_v58(conn: sqlite3.Connection) -> None:
+    # #631: per-UTC-day emergency urgency lane interrupt counter.  Additive
+    # only, so a revert needs a restored copy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS emergency_interrupts (
+            date TEXT PRIMARY KEY,
+            sent INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+
+
+def _migrate_v59(conn: sqlite3.Connection) -> None:
+    # #653: the capabilities a local runtime reports for one model.  The
+    # store is a cache of the last probe, never a substitute for warming the
+    # model; the gateway refuses a prompt it cannot satisfy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS model_capabilities (
+            model      TEXT PRIMARY KEY,
+            caps_json  TEXT NOT NULL,
+            checked_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _migrate_v60(conn: sqlite3.Connection) -> None:
+    # #680: backend-reported sandbox denials.  Additive table only; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS sandbox_violations (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id     TEXT NOT NULL,
+            step_id    TEXT NOT NULL,
+            kind       TEXT NOT NULL,
+            detail     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sandbox_violations_run_step
+            ON sandbox_violations(run_id, step_id);
+        """,
+    )
+
+
+def _migrate_v61(conn: sqlite3.Connection) -> None:
+    # #663: persisted context manifests (#93-B).  Additive table only; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS context_manifests (
+            id            TEXT PRIMARY KEY,
+            run_id        TEXT,
+            model         TEXT NOT NULL,
+            token_budget  INTEGER NOT NULL,
+            sections_json TEXT NOT NULL,
+            dropped_json  TEXT NOT NULL,
+            context_hash  TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_context_manifests_hash
+            ON context_manifests(context_hash);
+        """,
+    )
+
+
+def _migrate_v62(conn: sqlite3.Connection) -> None:
+    # #661: model tool-call routing records (#92-B).  Additive table only; an
+    # older binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS model_tool_calls (
+            id         TEXT PRIMARY KEY,
+            run_id     TEXT,
+            model      TEXT NOT NULL,
+            tool       TEXT NOT NULL,
+            args_hash  TEXT NOT NULL,
+            status     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_tool_calls_run
+            ON model_tool_calls(run_id);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3095,6 +3326,88 @@ MIGRATIONS: Tuple[Migration, ...] = (
         52,
         "MCP server pins and tool schema history",
         _migrate_v52,
+        destructive=True,
+    ),
+    # v53 adds the MCP client session table; a v52 binary does not know it, so
+    # a revert needs a restored copy (#86).
+    Migration(
+        53,
+        "MCP client sessions",
+        _migrate_v53,
+        destructive=True,
+    ),
+    # v54: signal pipeline envelope/status/DLQ columns and candidate taint
+    # (#99).  Additive columns and an index; existing rows are backfilled from
+    # processed so old readers keep working.  A revert needs a restored copy.
+    Migration(
+        54,
+        "signal pipeline envelope, status, DLQ and candidate taint",
+        _migrate_v54,
+        destructive=True,
+    ),
+    # v55: proactivity contextual-bandit arms, weight versions, decision
+    # records and nullable feedback arm/reward columns (#98).  Additive only;
+    # a revert needs a restored copy.
+    Migration(
+        55,
+        "proactivity bandit arms, weights, decisions and feedback columns",
+        _migrate_v55,
+        destructive=True,
+    ),
+    # v56: per-channel interrupt budgets (#629).  Rebuilds budgets with a
+    # (date, channel) primary key and preserves legacy rows as desktop.
+    Migration(
+        56,
+        "per-channel interrupt budgets",
+        _migrate_v56,
+        destructive=True,
+    ),
+    # v57: local-time quiet windows and travel periods (#630).  Additive only;
+    # a revert needs a restored copy.
+    Migration(
+        57,
+        "quiet windows and travel periods",
+        _migrate_v57,
+        destructive=True,
+    ),
+    # v58: per-UTC-day emergency urgency lane interrupt counter (#631).
+    # Additive only; a revert needs a restored copy.
+    Migration(
+        58,
+        "emergency urgency lane interrupt counter",
+        _migrate_v58,
+        destructive=True,
+    ),
+    # v59: per-model local runtime capabilities (#653).  Additive table; an
+    # older binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        59,
+        "model capabilities",
+        _migrate_v59,
+        destructive=True,
+    ),
+    # v60: sandbox backend denials (#680).  Additive table; an older binary
+    # cannot read it, so a revert needs a restored copy.
+    Migration(
+        60,
+        "sandbox violations",
+        _migrate_v60,
+        destructive=True,
+    ),
+    # v61: persisted context manifests (#663, #93-B).  Additive table; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        61,
+        "context manifests",
+        _migrate_v61,
+        destructive=True,
+    ),
+    # v62: model tool-call records and run index (#661, #92-B).  Additive table;
+    # an older binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        62,
+        "model tool calls",
+        _migrate_v62,
         destructive=True,
     ),
 )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -27,11 +28,14 @@ from . import (
     approvals,
     breakers,
     budgets,
+    canary,
     consent,
     controls,
     dlp,
     events,
+    guardrails,
     obs,
+    otel,
     outbound,
     planner,
     policy,
@@ -86,6 +90,15 @@ FINAL_STATES = (
     "compensation_failed",
     "timed_out",
 )
+TOOL_CALL_STATUSES = (
+    "proposed",
+    "pending_approval",
+    "denied",
+    "completed",
+    "refused",
+    "malformed",
+    "ignored",
+)
 # A claim that races another writer is retried a bounded number of times with
 # exponential backoff; after that the caller gets a typed conflict, never a
 # spin on "database is locked".
@@ -103,6 +116,12 @@ def _update_state(
     fencing_token: Optional[int] = None,
 ) -> None:
     now = utc_now()
+    prior = None
+    if state in FINAL_STATES:
+        row = conn.execute(
+            "SELECT state FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        prior = row["state"] if row is not None else None
     if error is None:
         sql = "UPDATE runs SET state = ?, updated_at = ? WHERE id = ?"
         values: List[Any] = [state, now, run_id]
@@ -133,6 +152,8 @@ def _update_state(
         {"run_id": run_id, "state": state},
         commit=not conn.in_transaction,
     )
+    if state in FINAL_STATES and prior not in FINAL_STATES:
+        otel.finish_run(conn, run_id, state, error=error)
 
 
 def _lease_owner() -> str:
@@ -444,6 +465,111 @@ def _drop_step_temp(step_temp: Optional[Path]) -> None:
         shutil.rmtree(str(step_temp), ignore_errors=True)
 
 
+_WINDOWS_LAUNCHER_FAILURE = re.compile(
+    r"sandbox_windows: (\S+) failed \(Win32 error (\d+)\)"
+)
+_LAUNCH_FAILED = 125  # daythread.sandbox_windows._LAUNCH_FAILED
+
+
+def _sandbox_violation(
+    backend: str, tool: str, returncode: int, stderr: str
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Classify only the two backend-reported denial shapes.
+
+    A normal non-zero exit, timeout, empty output, invalid JSON, ``ok:false``,
+    a wrap refusal, or the ``none`` backend is a tool failure, never a
+    violation.
+    """
+    if (
+        backend == "landlock"
+        and hasattr(signal, "SIGSYS")
+        and returncode == -signal.SIGSYS
+    ):
+        return "syscall", {"backend": "landlock", "tool": tool, "signal": "SIGSYS"}
+    if backend == "job-object" and returncode == _LAUNCH_FAILED:
+        for line in stderr.splitlines():
+            match = _WINDOWS_LAUNCHER_FAILURE.fullmatch(line)
+            if match:
+                return "launcher", {
+                    "backend": "job-object",
+                    "tool": tool,
+                    "api": match.group(1),
+                    "win32_error": int(match.group(2)),
+                }
+    return None
+
+
+def _record_sandbox_violation(
+    conn: sqlite3.Connection,
+    run_id: str,
+    step: Dict[str, Any],
+    backend: str,
+    returncode: int,
+    stderr: str,
+) -> None:
+    violation = _sandbox_violation(backend, step["tool"], returncode, stderr)
+    if violation is None:
+        return
+    kind, detail = violation
+    step_key = "{}:{}".format(run_id, step["id"])
+    conn.execute(
+        "INSERT INTO sandbox_violations(run_id, step_id, kind, detail, created_at) "
+        "VALUES(?, ?, ?, ?, ?)",
+        (
+            run_id,
+            step["id"],
+            kind,
+            json.dumps(detail, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+            utc_now(),
+        ),
+    )
+    conn.commit()
+    obs.audit(
+        conn,
+        "sandbox.violation",
+        actor="agent",
+        target=step_key,
+        detail=obs.redact(dict(detail)),
+    )
+    obs.incr(conn, "sandbox.denials.{}".format(kind))
+
+
+def _parse_progress_event(line: str) -> Optional[Dict[str, Any]]:
+    try:
+        payload = json.loads(line)
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and set(payload) == {"daythread_progress"}:
+        entry = payload.get("daythread_progress")
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def _terminate_isolated(proc: subprocess.Popen, grace: float = 2.0) -> None:
+    """Ask the isolated tool to unwind, then kill its group and reap it."""
+    try:
+        if os.name == "posix":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+        else:  # pragma: no cover - Windows
+            proc.terminate()
+    except Exception:  # noqa: BLE001 - best effort cleanup
+        pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+    except Exception:  # noqa: BLE001 - already gone
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
+
 def _run_isolated(
     conn: sqlite3.Connection,
     home: Path,
@@ -452,6 +578,7 @@ def _run_isolated(
     timeout: float,
     allow_network: bool = True,
     profile: Optional[SandboxProfile] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Optional[_IsolatedRun]:
     file_db = _db_file(conn)
     if not file_db:
@@ -502,6 +629,7 @@ def _run_isolated(
         obs.audit(conn, "sandbox.unsupported", actor="agent", target=step_key,
                   detail=obs.redact(detail))
         raise
+    sandbox.note_fallback(conn, plan, step_key, step["tool"])
     proc = subprocess.Popen(
         list(plan.argv),
         stdout=subprocess.PIPE,
@@ -514,13 +642,63 @@ def _run_isolated(
         env=plan.environment() or {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
     obs.incr(conn, "sandbox.starts.{}".format(plan.backend))
+    stdout_lines: List[str] = []
+    stderr_chunks: List[str] = []
+
+    def _read_stdout() -> None:
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                text = raw.rstrip("\n")
+                if not text.strip():
+                    continue
+                entry = _parse_progress_event(text)
+                if entry is not None:
+                    if on_progress is not None:
+                        try:
+                            on_progress(entry)
+                        except Exception:  # noqa: BLE001 - display must not stop the tool
+                            pass
+                    continue
+                stdout_lines.append(text)
+        except Exception:  # noqa: BLE001 - best effort reader
+            pass
+
+    def _read_stderr() -> None:
+        try:
+            assert proc.stderr is not None
+            stderr_chunks.append(proc.stderr.read())
+        except Exception:  # noqa: BLE001 - best effort reader
+            pass
+
+    out_thread = threading.Thread(target=_read_stdout, daemon=True)
+    err_thread = threading.Thread(target=_read_stderr, daemon=True)
+    out_thread.start()
+    err_thread.start()
+    timed_out = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_isolated(proc)
     finally:
         _drop_step_temp(step_temp)
+    out_thread.join(timeout=2)
+    err_thread.join(timeout=2)
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            if stream:
+                stream.close()
+        except Exception:  # noqa: BLE001 - best effort cleanup
+            pass
+    if timed_out:
+        raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
+    stdout = "\n".join(stdout_lines)
+    stderr = "".join(stderr_chunks)
+    _record_sandbox_violation(
+        conn, run_id, step, plan.backend, proc.returncode, stderr
+    )
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError(
@@ -533,12 +711,14 @@ def _run_isolated(
     if not payload.get("ok"):
         raise RuntimeError(payload.get("error", "isolated tool failed"))
     result = payload.get("result") or {}
+    progress = result.get("progress")
     tool_result = ToolResult(
         summary=str(result.get("summary", "")),
         undo=result.get("undo"),
         irreversible=bool(result.get("irreversible", False)),
         no_op=bool(result.get("no_op", False)),
         data=result.get("data") or {},
+        progress=progress if isinstance(progress, dict) else None,
     )
     return _IsolatedRun(result=tool_result, record=plan.record())
 
@@ -619,6 +799,69 @@ def _join_reasons(*parts: Optional[str]) -> str:
     return "; ".join(part for part in parts if part)
 
 
+def _audit_outbound_blocked(
+    conn: sqlite3.Connection, step: Dict[str, Any], detail: Dict[str, Any]
+) -> None:
+    """Append one hash-only audit row for a denied outbound target."""
+    value = detail.get("value")
+    value_sha256 = (
+        hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+        if value is not None
+        else None
+    )
+    obs.audit(
+        conn,
+        "outbound.blocked",
+        actor="agent",
+        target=step["id"],
+        detail={
+            "step_id": step["id"],
+            "tool": step["tool"],
+            "kind": detail.get("kind"),
+            "decision": "deny",
+            "reason": detail.get("reason") or detail.get("error"),
+            "matched": detail.get("matched"),
+            "value_sha256": value_sha256,
+        },
+    )
+
+
+def _outbound_decided(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    effect: Optional[str],
+    detail: Optional[Dict[str, Any]],
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Emit the counter (and deny audit) for one gate decision.
+
+    A telemetry fault fails closed to deny; earlier committed telemetry stays.
+    """
+    if effect is None and detail is None:
+        return None, None
+    decision = "deny" if effect == "deny" else ("ask" if effect == "ask" else "allow")
+    info = detail or {}
+    try:
+        obs.incr(
+            conn,
+            {
+                "allow": "outbound.allowed",
+                "ask": "outbound.asked",
+                "deny": "outbound.blocked",
+            }[decision],
+        )
+        if decision == "deny":
+            _audit_outbound_blocked(conn, step, info)
+    except Exception:
+        return "deny", {
+            "kind": info.get("kind") or None,
+            "value": info.get("value") or None,
+            "decision": "deny",
+            "reason": "outbound telemetry failed",
+            "matched": None,
+        }
+    return effect, detail
+
+
 def _outbound_gate(
     conn: sqlite3.Connection, step: Dict[str, Any]
 ) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
@@ -630,7 +873,9 @@ def _outbound_gate(
             str(step.get("tool") or ""), step.get("args") or {}
         )
     except Exception:
-        return "deny", {"error": "outbound target extraction failed"}
+        return _outbound_decided(
+            conn, step, "deny", {"error": "outbound target extraction failed"}
+        )
     if not target:
         args = step.get("args") or {}
         tool = str(step.get("tool") or "")
@@ -639,31 +884,46 @@ def _outbound_gate(
         # therefore at most ask. `declared_target` reads the same shape
         # `extract_target` does, including `mcp.call`'s nested `arguments`.
         if outbound.declared_target(tool, args):
-            return "ask", {
+            return _outbound_decided(
+                conn,
+                step,
+                "ask",
+                {
+                    "kind": None,
+                    "value": None,
+                    "decision": "ask",
+                    "reason": "unparsable target",
+                    "matched": None,
+                },
+            )
+        return None, None
+    if not isinstance(target, dict):
+        return _outbound_decided(
+            conn,
+            step,
+            "ask",
+            {
                 "kind": None,
                 "value": None,
                 "decision": "ask",
                 "reason": "unparsable target",
                 "matched": None,
-            }
-        return None, None
-    if not isinstance(target, dict):
-        return "ask", {
-            "kind": None,
-            "value": None,
-            "decision": "ask",
-            "reason": "unparsable target",
-            "matched": None,
-        }
+            },
+        )
     kind, value = target.get("kind"), target.get("value")
     if kind is None or value is None:
-        return "ask", {
-            "kind": None,
-            "value": None,
-            "decision": "ask",
-            "reason": "unparsable target",
-            "matched": None,
-        }
+        return _outbound_decided(
+            conn,
+            step,
+            "ask",
+            {
+                "kind": None,
+                "value": None,
+                "decision": "ask",
+                "reason": "unparsable target",
+                "matched": None,
+            },
+        )
     try:
         result = outbound.classify(conn, str(kind), str(value))
     except Exception:
@@ -688,7 +948,57 @@ def _outbound_gate(
         "matched": matched,
     }
     effect = "deny" if decision == "deny" else ("ask" if decision == "ask" else None)
-    return effect, detail
+    return _outbound_decided(conn, step, effect, detail)
+
+
+def _audit_dlp_finding(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    mode: str,
+    finding: Dict[str, Any],
+) -> None:
+    """Append one hash-only audit row for a DLP finding."""
+    obs.audit(
+        conn,
+        "dlp.finding",
+        actor="agent",
+        target=step["id"],
+        detail={
+            "step_id": step["id"],
+            "tool": step["tool"],
+            "mode": mode,
+            "kind": finding.get("kind"),
+            "severity": finding.get("severity"),
+            "span": finding.get("span"),
+            "sha256": finding.get("sha256"),
+            "detector": finding.get("detector"),
+        },
+    )
+
+
+def _dlp_telemetry(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    mode: str,
+    findings: List[Dict[str, Any]],
+) -> bool:
+    """Emit the scan counter and per-finding counters/rows for one gate call.
+
+    Returns False when a telemetry write raised; the caller fails closed.
+    Earlier committed writes are left in place.
+    """
+    try:
+        obs.incr(conn, "dlp.scans")
+        for finding in findings:
+            severity = finding.get("severity")
+            if severity == dlp.SEVERITY_SECRET:
+                obs.incr(conn, "dlp.findings.secret")
+            elif severity == dlp.SEVERITY_PII:
+                obs.incr(conn, "dlp.findings.pii")
+            _audit_dlp_finding(conn, step, mode, finding)
+    except Exception:
+        return False
+    return True
 
 
 def _dlp_gate(
@@ -706,21 +1016,32 @@ def _dlp_gate(
         found = dlp.scan(text)
     except Exception:
         return "deny", {"mode": mode, "error": "dlp scan failed"}
-    if not found["count"]:
+    findings = found["findings"]
+    count = found["count"]
+    if not _dlp_telemetry(conn, step, mode, findings):
+        if findings:
+            return "deny", {
+                "mode": mode,
+                "count": count,
+                "findings": findings,
+                "error": "dlp telemetry failed",
+            }
+        return "deny", {"mode": mode, "error": "dlp telemetry failed"}
+    if not count:
         return None, None
     try:
-        preview = dlp.redact(text, found["findings"])
+        preview = dlp.redact(text, findings)
     except Exception:
         return "deny", {
             "mode": mode,
-            "count": found["count"],
-            "findings": found["findings"],
+            "count": count,
+            "findings": findings,
             "error": "dlp redaction failed",
         }
     detail = {
         "mode": mode,
-        "count": found["count"],
-        "findings": found["findings"],
+        "count": count,
+        "findings": findings,
         "preview": preview,
     }
     if mode == "block":
@@ -730,8 +1051,66 @@ def _dlp_gate(
     return None, detail
 
 
+def _guardrail_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any], spec: Any, run_id: Optional[str] = None
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Apply the guardrail output policy to external steps; fail closed."""
+    if spec.risk != "external":
+        return None, None
+    try:
+        text = _payload_text(step)
+        result = guardrails.policy(conn, text)
+        findings, allowlisted = result["findings"], result["allowlisted"]
+        action, mode = result["action"], result["mode"]
+    except Exception:
+        return "deny", {"error": "guardrail policy failed"}
+    if not findings and not allowlisted:
+        return None, None
+    try:
+        record_action = "warn" if action == "allow" else action
+        guardrails.record(
+            conn,
+            list(findings) + list(allowlisted),
+            "output",
+            record_action,
+            run_id=run_id,
+            text=text,
+        )
+    except Exception:
+        return "deny", {"error": "guardrail record failed"}
+    detail = {"mode": mode, "count": len(findings), "allowlisted": len(allowlisted)}
+    if action in ("block", "ask"):
+        return ("deny" if action == "block" else "ask"), detail
+    return None, detail
+
+
+def _canary_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any], spec: Any, run_id: Optional[str] = None
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    if spec.risk != "external":
+        return None, None
+    try:
+        if canary.mode(conn) == "off":
+            return None, None
+        text = _payload_text(step)
+        findings = canary.find(conn, text)
+    except Exception:
+        return "deny", {"error": "canary check failed"}
+    if not findings:
+        return None, None
+    try:
+        guardrails.record(conn, findings, "output", "block", run_id=run_id, text=text)
+    except Exception:
+        return "deny", {"error": "canary record failed"}
+    return "deny", {"count": len(findings)}
+
+
 def _control_denial(
-    conn: sqlite3.Connection, spec: Any, step: Dict[str, Any]
+    conn: sqlite3.Connection,
+    spec: Any,
+    step: Dict[str, Any],
+    policy_version: Optional[int] = None,
+    trace: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """The safe-mode/kill-switch denial for a step, if one applies.
 
@@ -752,11 +1131,23 @@ def _control_denial(
     except (controls.ControlStateUnavailable, sqlite3.Error) as exc:
         return "controls unreadable: {}".format(exc)
     if safe_mode and spec.risk != "read":
-        raise PolicyDeniedError(
+        reason = (
             "safe mode: local-only allows read-only tools only; {} (risk {}) is denied".format(
                 spec.name, spec.risk
             )
         )
+        _audit_policy_denied(
+            conn,
+            step,
+            {
+                "risk": spec.risk,
+                "rule_id": None,
+                "reason": reason,
+                "policy_version": policy_version,
+            },
+            trace,
+        )
+        raise PolicyDeniedError(reason)
     if step.get("tool") not in CONTROL_SCOPED_TOOLS and spec.risk not in (
         "external",
         "destructive",
@@ -829,11 +1220,63 @@ def _policy_rules(
     return policy.compile_legacy(policy.load_policy(conn)), None, None
 
 
+def _audit_policy_denied(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    item: Dict[str, Any],
+    trace: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Write one audit row for a denied gate step (#50 S1)."""
+    detail: Dict[str, Any] = {
+        "step_id": step["id"],
+        "tool": step["tool"],
+        "risk": item["risk"],
+        "decision": "deny",
+        "rule_id": item.get("rule_id"),
+        "reason": item.get("reason"),
+        "policy_version": item.get("policy_version"),
+    }
+    trace_id = None
+    if trace is not None:
+        trace_id = trace.get("trace_id")
+        if trace.get("run_id") is not None:
+            detail["run_id"] = trace["run_id"]
+    obs.audit(
+        conn,
+        "policy.denied",
+        actor="agent",
+        target=step["id"],
+        detail=detail,
+        trace_id=trace_id,
+    )
+
+
+def _taint_chain(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """#53 S5: the source event behind each joined source, in reference order.
+
+    Only the stored source rows name where the taint came from; payload text,
+    message bodies and tool arguments never enter the chain. Missing
+    references are not sources and stay visible only through ``taint_missing``.
+    """
+    return [
+        {
+            "entity_type": row.get("entity_type"),
+            "entity_id": row.get("entity_id"),
+            "taint": taint_store.normalize(row.get("taint")),
+            "source_event_id": row.get("source_event_id"),
+        }
+        for row in sources
+    ]
+
+
 def _decisions(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
     taint: str = "trusted",
     consult_consent: bool = True,
+    trace: Optional[Dict[str, Any]] = None,
+    count_taint: bool = False,
+    run_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     rules, policy_version, policy_error = _policy_rules(conn)
     items = []
@@ -862,15 +1305,47 @@ def _decisions(
             if step_sources or step_missing or step_taint != taint_store.TRUSTED:
                 item["effective_taint"] = step_taint
                 item["taint_sources"] = taint_store.source_ids(step_sources)
+                item["taint_chain"] = _taint_chain(step_sources)
                 if step_missing:
                     item["taint_missing"] = step_missing
+            if (
+                count_taint
+                and item["decision"] == "deny"
+                and item.get("effective_taint") == taint_store.UNTRUSTED
+            ):
+                obs.incr(conn, "taint.denied")
+            _audit_policy_denied(conn, step, item, trace)
             items.append(item)
             continue
-        verdict = policy.evaluate(rules, request)
+        if trace is None:
+            verdict = policy.evaluate(rules, request)
+        else:
+            attributes = {
+                "run.id": str(trace.get("run_id") or ""),
+                "step.id": str(step["id"]),
+                "policy.risk": request.risk,
+                "taint": step_taint,
+            }
+            with otel.span(
+                conn,
+                "policy.evaluate",
+                trace_id=trace["trace_id"],
+                parent_span_id=trace["parent_span_id"],
+                attributes=attributes,
+            ) as policy_span:
+                verdict = policy.evaluate(rules, request)
+                if policy_span is not None:
+                    policy_span.set_attribute("policy.decision", verdict.decision)
+                    policy_span.set_attribute("policy.rule_id", verdict.rule_id)
         spec = get_tool(step["tool"])
         outbound_effect, outbound_detail = _outbound_gate(conn, step)
         dlp_effect, dlp_detail = _dlp_gate(conn, step)
-        control_reason = _control_denial(conn, spec, step)
+        guardrail_run_id = (trace or {}).get("run_id") or run_id
+        guardrail_effect, guardrail_detail = _guardrail_gate(conn, step, spec, guardrail_run_id)
+        canary_effect, canary_detail = _canary_gate(conn, step, spec, guardrail_run_id)
+        control_reason = _control_denial(
+            conn, spec, step, policy_version=policy_version, trace=trace
+        )
 
         deny_reason = None
         ask_reason = None
@@ -896,6 +1371,22 @@ def _decisions(
                     or "{} finding(s)".format((dlp_detail or {}).get("count", 0))
                 ),
             )
+        if guardrail_effect == "deny":
+            gr_info = guardrail_detail or {}
+            deny_reason = "guardrail block: {}".format(
+                gr_info.get("error") or "{} finding(s)".format(gr_info.get("count", 0))
+            )
+        elif guardrail_effect == "ask":
+            gr_info = guardrail_detail or {}
+            ask_reason = _join_reasons(
+                ask_reason,
+                "guardrail ask: {}".format(
+                    gr_info.get("error") or "{} finding(s)".format(gr_info.get("count", 0))
+                ),
+            )
+        if canary_effect == "deny":
+            info = canary_detail or {}
+            deny_reason = "canary block: {}".format(info.get("error") or "{} finding(s)".format(info.get("count", 0)))
         if control_reason:
             deny_reason = str(control_reason)
 
@@ -947,11 +1438,14 @@ def _decisions(
             reason = _join_reasons(reason, "taint untrusted: untrusted input")
             item["decision"] = "ask"
             item["reason"] = reason
+            if count_taint:
+                obs.incr(conn, "taint.forced_approvals")
         if step_sources or step_missing or step_taint != taint_store.TRUSTED:
             # A clean step keeps the decision shape it shipped with; the taint
             # evidence appears only when the join has something to say.
             item["effective_taint"] = step_taint
             item["taint_sources"] = taint_store.source_ids(step_sources)
+            item["taint_chain"] = _taint_chain(step_sources)
             if step_missing:
                 item["taint_missing"] = step_missing
         if consent_id:
@@ -960,6 +1454,18 @@ def _decisions(
             item["outbound"] = outbound_detail
         if dlp_detail is not None:
             item["dlp"] = dlp_detail
+        if guardrail_detail is not None:
+            item["guardrail"] = guardrail_detail
+        if canary_detail is not None:
+            item["canary"] = canary_detail
+        if item["decision"] == "deny":
+            _audit_policy_denied(conn, step, item, trace)
+        if (
+            count_taint
+            and item["decision"] == "deny"
+            and item.get("effective_taint") == taint_store.UNTRUSTED
+        ):
+            obs.incr(conn, "taint.denied")
         items.append(item)
     return items
 
@@ -1454,6 +1960,7 @@ def propose_plan(
     clock: Optional[Clock] = None,
     on_failure: Optional[str] = None,
     allow_irreversible: bool = False,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     normalized = planner.validate(steps)
     if taint not in ("trusted", "untrusted"):
@@ -1469,7 +1976,12 @@ def propose_plan(
         if existing:
             return get_run(conn, existing["id"])
 
-    decisions = _decisions(conn, normalized, taint)
+    source = id_source or IdSource()
+    run_id = source.run_id()
+    trace_id = source.trace_id()
+    run_meta = otel.begin_run(conn, trace_id)
+    run_trace = otel.trace_from_meta(run_meta, run_id)
+    decisions = _decisions(conn, normalized, taint, trace=run_trace, count_taint=True, run_id=run_id)
     aggregate = _aggregate(decisions)
     # #373: the approval row must say what the join decided, not what the caller
     # declared. `decisions` already carries the per-step join; collapse it once.
@@ -1487,8 +1999,6 @@ def propose_plan(
     # #284: every id and timestamp this row records comes from a source the
     # caller can replace; what was not replaced is stored on the run so a later
     # inspect can say why the ledger is not replayable byte for byte.
-    run_id = (id_source or IdSource()).run_id()
-    trace_id = (id_source or IdSource()).trace_id()
     now = (clock or Clock()).now()
     not_replayable = canonical(uninjected_sources(id_source, clock))
     single = len(normalized) == 1
@@ -1548,19 +2058,22 @@ def propose_plan(
     preview_steps = normalized if not single else None
     if has_dlp and preview_steps is not None:
         preview_steps = _redact_value(preview_steps)
+    proposed_payload = {
+        "tool": tool_name,
+        "args": preview_args,
+        "intent": _redact_text(intent) if intent else intent,
+        "risk": aggregate["risk"],
+        "taint": taint,
+        "steps": preview_steps,
+        "consent_id": decisions[0].get("consent_id") if single else None,
+    }
+    if run_meta is not None:
+        proposed_payload["otel"] = run_meta
     append_step(
         conn,
         run_id,
         "proposed" if single else "plan",
-        {
-            "tool": tool_name,
-            "args": preview_args,
-            "intent": _redact_text(intent) if intent else intent,
-            "risk": aggregate["risk"],
-            "taint": taint,
-            "steps": preview_steps,
-            "consent_id": decisions[0].get("consent_id") if single else None,
-        },
+        proposed_payload,
     )
     append_step(
         conn,
@@ -1613,10 +2126,11 @@ def propose_plan(
     )
 
     if aggregate["state"] == "approved":
-        return execute_run(conn, home, run_id)
+        return execute_run(conn, home, run_id, on_progress=on_progress)
     if aggregate["state"] == "denied":
         obs.incr(conn, "runs.denied")
         append_step(conn, run_id, "denied", {"reason": "policy", "decisions": decisions})
+        otel.finish_run(conn, run_id, "denied")
     else:
         obs.incr(conn, "runs.pending_approval")
     return get_run(conn, run_id)
@@ -1630,6 +2144,7 @@ def propose(
     intent: Optional[str] = None,
     idempotency_key: Optional[str] = None,
     taint: str = "trusted",
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     return propose_plan(
         conn,
@@ -1638,7 +2153,115 @@ def propose(
         intent=intent,
         idempotency_key=idempotency_key,
         taint=taint,
+        on_progress=on_progress,
     )
+
+
+def propose_tool_call(
+    conn: sqlite3.Connection,
+    home: Path,
+    call: Any,
+    *,
+    model: str,
+    allowlist: Any,
+    intent: Optional[str] = None,
+    taint: str = "untrusted",
+) -> Dict[str, Any]:
+    """Record model-returned tool calls and propose at most the first (#661).
+
+    One provider reply may contain several parsed calls.  Every call gets one
+    ``model_tool_calls`` row in provider order; calls after the first are
+    recorded as ``ignored`` and never reach policy.  The first call is routed
+    only through :func:`propose`, so approval and execution stay inside the
+    runtime.  Model output is untrusted by default.  ``proposed`` is written
+    only between row insert and :func:`propose`; a normal return never leaves
+    it behind.
+    """
+    from . import tools as tool_registry
+
+    if isinstance(call, dict):
+        calls = [call]
+    elif isinstance(call, (list, tuple)):
+        calls = list(call)
+    else:
+        calls = []
+    allowed = set()
+    if isinstance(allowlist, (list, tuple)):
+        allowed = {name for name in allowlist if isinstance(name, str)}
+
+    entries: List[Dict[str, Any]] = []
+    first_arguments: Any = None
+    extra = 0
+    for index, item in enumerate(calls):
+        parsed = item if isinstance(item, dict) else {}
+        raw_name = parsed.get("name")
+        name = raw_name if isinstance(raw_name, str) else ""
+        arguments = parsed.get("arguments")
+        if isinstance(arguments, dict):
+            args_hash = hashlib.sha256(
+                canonical(arguments).encode("utf-8")
+            ).hexdigest()
+        else:
+            args_hash = hashlib.sha256(
+                canonical(str(arguments)).encode("utf-8")
+            ).hexdigest()
+        call_id = uuid4().hex
+        created_at = utc_now()
+        if index == 0:
+            first_arguments = arguments
+            if name not in allowed or name not in tool_registry.TOOLS:
+                status = "refused"
+            elif not isinstance(arguments, dict):
+                status = "malformed"
+            else:
+                status = "proposed"
+        else:
+            status = "ignored"
+            extra += 1
+        conn.execute(
+            "INSERT INTO model_tool_calls("
+            "id, run_id, model, tool, args_hash, status, created_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (call_id, None, str(model), name, args_hash, status, created_at),
+        )
+        entries.append({
+            "id": call_id,
+            "run_id": None,
+            "model": str(model),
+            "tool": name,
+            "args_hash": args_hash,
+            "status": status,
+            "created_at": created_at,
+        })
+    conn.commit()
+
+    if entries and entries[0]["status"] == "refused":
+        obs.incr(conn, "model.tool_denials")
+    elif entries and entries[0]["status"] == "malformed":
+        obs.incr(conn, "model.tool_call_malformed")
+    if extra:
+        obs.incr(conn, "model.tool_call_ignored", extra)
+
+    run: Optional[Dict[str, Any]] = None
+    if entries and entries[0]["status"] == "proposed":
+        first = entries[0]
+        run = propose(
+            conn,
+            home,
+            first["tool"],
+            first_arguments,
+            intent=intent or "model tool call: {}".format(first["tool"]),
+            taint=taint,
+        )
+        first["run_id"] = run["id"]
+        first["status"] = run["state"]
+        conn.execute(
+            "UPDATE model_tool_calls SET run_id = ?, status = ? WHERE id = ?",
+            (run["id"], run["state"], first["id"]),
+        )
+        conn.commit()
+        obs.incr(conn, "model.tool_calls")
+    return {"run": run, "calls": entries}
 
 
 def get_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
@@ -1786,6 +2409,7 @@ def approve(
     session_id: Optional[str] = None,
     note: Optional[str] = None,
     clock: Optional[Clock] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     run = get_run(conn, run_id)
     if run["state"] != "pending_approval":
@@ -1813,6 +2437,8 @@ def approve(
         run["plan"]["steps"],
         run.get("taint") or "trusted",
         consult_consent=False,
+        trace=otel.trace_for_run(conn, run_id),
+        run_id=run_id,
     )
     denied = next((item for item in rechecked if item["decision"] == "deny"), None)
     if denied is not None:
@@ -1953,7 +2579,8 @@ def approve(
             "scope": chosen,
         },
     )
-    execute_run(conn, home, run_id, session_id=session_id)
+    otel.record_approval_wait(conn, run_id, "approved")
+    execute_run(conn, home, run_id, session_id=session_id, on_progress=on_progress)
     return get_run(conn, run_id)
 
 
@@ -1966,6 +2593,7 @@ def reject(conn: sqlite3.Connection, run_id: str, approver: str = "user") -> Dic
         approvals.mark_rejected(conn, binding["id"], approver)
         conn.commit()
     append_step(conn, run_id, "rejection", {"approver": approver})
+    otel.record_approval_wait(conn, run_id, "rejected")
     _update_state(conn, run_id, "rejected")
     obs.audit(conn, "run.rejected", actor=approver, target=run_id, trace_id=run.get("trace_id"))
     obs.incr(conn, "approvals.rejected")
@@ -2053,6 +2681,7 @@ def execute_run(
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     clock: Optional[Clock] = None,
     session_id: Optional[str] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     # #284: step timing reads this clock instead of the wall clock directly, so
     # an injected clock makes the recorded step timestamps reproducible.
@@ -2223,6 +2852,7 @@ def execute_run(
                 parallel,
                 _failure_policy(conn),
                 clock,
+                on_progress,
             )
             if failure is not None:
                 return failure
@@ -2358,6 +2988,7 @@ def execute_run(
                         budget,
                         connect_factory=connect_factory,
                         fencing_token=fencing_token,
+                        on_progress=on_progress,
                     )
                     _heartbeat(conn, run_id, owner, fencing_token)
                 except LeaseLostError:
@@ -2672,6 +3303,7 @@ def _execute_parallel(
     max_parallel: int,
     failure_policy: str,
     clock: Optional[Clock] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run ready-set steps concurrently and commit the ledger in canonical order.
 
@@ -2755,6 +3387,7 @@ def _execute_parallel(
                         budget,
                         connect_factory=factory,
                         fencing_token=fencing_token,
+                        on_progress=on_progress,
                     )
                 except BaseException as exc:  # noqa: BLE001 - decision lives here
                     error = exc
@@ -3313,6 +3946,18 @@ def _measured_egress(data: Any) -> Optional[float]:
     return amount
 
 
+def _traced_step(fn):
+    """Keep step-span plumbing out of the large execution function."""
+
+    @functools.wraps(fn)
+    def wrapper(conn, home, run, step, single, *args, **kwargs):
+        with otel.step_scope(conn, run, step, single):
+            return fn(conn, home, run, step, single, *args, **kwargs)
+
+    return wrapper
+
+
+@_traced_step
 def _execute_step(
     conn: sqlite3.Connection,
     home: Path,
@@ -3322,12 +3967,14 @@ def _execute_step(
     budget: Dict[str, Any],
     connect_factory: Optional[Callable[[], sqlite3.Connection]] = None,
     fencing_token: Optional[int] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> _StepCharge:
     """Run one step and return what it measured, so the caller charges it once.
 
     The charge carries the egress the tool reported, the wall clock of the
     attempt that did the work, and whether that duration is an estimate (#280).
     """
+    correlation = otel.step_correlation()
     spec = get_tool(step["tool"])
     # The seconds dimension is bounded during the step, not only before the
     # next one: cap the step's own timeout at what is left in the tightest
@@ -3356,6 +4003,7 @@ def _execute_step(
                 "irreversible": False,
                 "data": replayed,
                 "idempotent_hit": True,
+                **correlation,
             },
             fencing_token=fencing_token,
         )
@@ -3461,7 +4109,13 @@ def _execute_step(
             {"step_id": step["id"], "tool": step["tool"], "attempt": attempt},
             fencing_token=fencing_token,
         )
-        ctx = ToolContext(conn=conn, home=Path(home), run_id=run["id"], idempotency_key=step_key)
+        ctx = ToolContext(
+            conn=conn,
+            home=Path(home),
+            run_id=run["id"],
+            idempotency_key=step_key,
+            on_progress=on_progress,
+        )
         timeout = float(
             step.get("timeout_seconds")
             or get_setting(conn, "runtime.step_timeout_seconds", "60")
@@ -3495,23 +4149,29 @@ def _execute_step(
             with lease:
                 result = None
                 try:
-                    if spec.isolated:
-                        isolated = _run_isolated(
-                            conn,
-                            Path(home),
-                            run["id"],
-                            step,
-                            max(timeout, 0.1),
-                            allow_network=spec.network,
-                            profile=spec.sandbox_profile,
-                        )
-                        if isolated is not None:
-                            result = isolated.result
-                            sandbox_record = isolated.record
-                    if result is None:
-                        result = _run_with_timeout(
-                            spec.handler, ctx, step["args"], max(timeout, 0.1)
-                        )
+                    with otel.span(
+                        conn,
+                        "tool",
+                        attributes={"tool.name": step["tool"]},
+                    ):
+                        if spec.isolated:
+                            isolated = _run_isolated(
+                                conn,
+                                Path(home),
+                                run["id"],
+                                step,
+                                max(timeout, 0.1),
+                                allow_network=spec.network,
+                                profile=spec.sandbox_profile,
+                                on_progress=on_progress,
+                            )
+                            if isolated is not None:
+                                result = isolated.result
+                                sandbox_record = isolated.record
+                        if result is None:
+                            result = _run_with_timeout(
+                                spec.handler, ctx, step["args"], max(timeout, 0.1)
+                            )
                 except _TimerFired as exc:
                     if not capped_by_budget:
                         # The step's own timeout fired: keep the documented
@@ -3611,6 +4271,8 @@ def _execute_step(
             "no_op": bool(result.no_op),
             "data": result.data,
         }
+        if result.progress is not None:
+            payload["progress"] = result.progress
         # #355: keep the joined taint and the entities it came from on the
         # executed step itself, so `dt run show` can print the chain.
         step_taint, step_sources, step_missing = taint_store.effective(
@@ -3620,6 +4282,67 @@ def _execute_step(
         payload["taint_sources"] = taint_store.source_ids(step_sources)
         if step_missing:
             payload["taint_missing"] = step_missing
+        if step_sources or step_missing or step_taint != taint_store.TRUSTED:
+            payload["taint_chain"] = _taint_chain(step_sources)
+        # #53 S2: the final successful execution records its result once, after
+        # any failed or retried attempt, before the step is marked done.  A
+        # write failure is fatal so the step cannot run as trusted.
+        if spec.returns_untrusted:
+            entity_type = taint_store.RESULT_ENTITY_TYPES.get(step["tool"])
+            if entity_type is None:
+                raise RuntimeError(
+                    "tool {} returns untrusted without a result entity type".format(
+                        step["tool"]
+                    )
+                )
+            try:
+                taint_store.record(
+                    conn,
+                    entity_type,
+                    step_key,
+                    taint_store.UNTRUSTED,
+                    source_event_id=step_key,
+                )
+                conn.commit()
+            except sqlite3.Error as exc:
+                append_step(
+                    conn,
+                    run["id"],
+                    "execution_failed" if single else "step.failed",
+                    {
+                        "step_id": step["id"],
+                        "tool": step["tool"],
+                        "attempt": attempt,
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                        "error_class": breakers.NON_RETRYABLE,
+                    },
+                    fencing_token=fencing_token,
+                )
+                obs.incr(conn, "steps.failed")
+                raise
+            payload["result_id"] = step_key
+        final_untrusted = step_taint == taint_store.UNTRUSTED or bool(step_missing)
+        obs.incr(
+            conn,
+            "taint.steps.untrusted" if final_untrusted else "taint.steps.trusted",
+        )
+        if final_untrusted and (step_sources or step_missing):
+            obs.audit(
+                conn,
+                "taint.propagated",
+                actor="agent",
+                target=step_key,
+                detail={
+                    "tool": step["tool"],
+                    "effective_taint": taint_store.UNTRUSTED,
+                    "sources": [
+                        _redact_text(entry) or ""
+                        for entry in taint_store.source_ids(step_sources)
+                    ],
+                    "missing": len(step_missing),
+                },
+            )
         if sandbox_record is not None:
             # Only a step that really ran through a plan carries the block.
             payload["effective_sandbox"] = sandbox_record
@@ -3687,11 +4410,14 @@ def _execute_step(
                     ),
                 )
                 _commit_fenced(cursor, conn, run["id"], fencing_token, "idempotency result")
+        executed_payload = dict(payload)
+        if correlation:
+            executed_payload.update(correlation)
         append_step(
             conn,
             run["id"],
             "executed" if single else "step.succeeded",
-            payload,
+            executed_payload,
             fencing_token=fencing_token,
         )
         obs.incr(conn, "steps.succeeded")

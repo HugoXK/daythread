@@ -619,6 +619,84 @@ class LocalFilesAdapter(_LocalAdapter):
         )
 
 
+class LocalRssAdapter(_LocalAdapter):
+    """Read entries from a local RSS 2.0 or Atom file; no socket."""
+
+    connector_id = "local.rss"
+    ACTIONS = ("list_entries",)
+
+    def _check_path(self, host: Any, path: Path) -> None:
+        host._require_local_feed_file(path, self.connector_id)
+
+    def _run_sync(
+        self, ctx: ConnectorContext, state: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._sync_local_rss(ctx.now(), state=state)
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        return host._action_local_rss_list_entries(
+            ctx.conn, ctx.home, None, args, None
+        )
+
+
+class LocalWeatherAdapter(_LocalAdapter):
+    """Read a local forecast JSON cache; no network or location lookup."""
+
+    connector_id = "local.weather"
+    ACTIONS = ("list_forecast",)
+
+    def _check_path(self, host: Any, path: Path) -> None:
+        host._require_local_feed_file(path, self.connector_id)
+
+    def _run_sync(
+        self, ctx: ConnectorContext, state: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._sync_local_weather(ctx.now(), state=state)
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        return host._action_local_weather_list_forecast(
+            ctx.conn, ctx.home, None, args, None
+        )
+
+
+class LocalGitAdapter(_LocalAdapter):
+    """Read recent commits from a local Git repository; never push or hook."""
+
+    connector_id = "local.git"
+    ACTIONS = ("list_commits",)
+
+    def _check_path(self, host: Any, path: Path) -> None:
+        host._require_local_git_repo(path, self.connector_id)
+
+    def _run_sync(
+        self, ctx: ConnectorContext, state: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._sync_local_git(ctx.now(), state=state)
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        return host._action_local_git_list_commits(
+            ctx.conn, ctx.home, None, args, None
+        )
+
+
 _ADAPTERS: Dict[str, ConnectorAdapter] = {}
 
 
@@ -644,3 +722,6 @@ register_adapter(GitHubNotificationsAdapter())
 register_adapter(LocalIcsAdapter())
 register_adapter(LocalMaildirAdapter())
 register_adapter(LocalFilesAdapter())
+register_adapter(LocalRssAdapter())
+register_adapter(LocalWeatherAdapter())
+register_adapter(LocalGitAdapter())

@@ -5,15 +5,16 @@ import json
 import os
 import re
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from daythread import ledger, memory, runtime, scheduler, ui, webhook
+from daythread import inbox, ledger, memory, runtime, scheduler, tasks, ui, webhook
 from daythread.db import canonical, connect, init_db, set_setting
 from daythread.server import ApiServer
 
@@ -178,6 +179,39 @@ class TodayHero(UiV2Test):
         self.assertIn("No connected sources yet.", body)
         self.assertNotIn("No sources yet.", body)
 
+    def test_agenda_uses_the_local_day_and_links_to_the_row(self):
+        now = datetime.now().astimezone()
+        for index, delta in enumerate((0, 1)):
+            start = (now + timedelta(days=delta)).replace(hour=0, minute=10)
+            self.conn.execute(
+                "INSERT INTO calendar_events(id, title, start, created_at) VALUES(?,?,?,?)",
+                (str(index), "Event " + str(index), start.isoformat(), now.isoformat()),
+            )
+        self.conn.commit()
+        page = ui.today_page(self.conn, "csrf", "nonce")
+        self.assertIn('href="#event-0"', page)
+        self.assertIn('id="event-0"', page)
+        self.assertIn("Event 0", page)
+        self.assertNotIn("Event 1", page)
+
+    def test_inline_capture_and_due_today_summary(self):
+        self._task()
+        self.conn.execute("UPDATE tasks SET due = ?", (datetime.now().date().isoformat(),))
+        self.conn.commit()
+        page = ui.today_page(self.conn, "csrf", "nonce")
+        self.assertIn("1 task due today", page)
+        self.assertNotIn("1 overdue task", page)
+        form = page.split('id="capture"', 1)[1].split("</form>", 1)[0]
+        self.assertIn('name="next" value="/ui"', form)
+        self.assertIn('name="csrf" value="csrf"', form)
+
+    def test_empty_day_has_a_direct_task_action(self):
+        _, _, body = self.get("/ui")
+        self.assertIn('data-action href="/ui/tasks#new-task"', body)
+        self.assertNotIn("Plan the week", body)
+        self.assertIn('id="find-day" aria-haspopup="dialog"', body)
+        self.assertIn('aria-controls="palette-results"', body)
+
     def test_agent_title_carries_the_full_intent(self):
         intent = "send the quarterly deck to every regional lead"
         run = self.pending(intent=intent)
@@ -221,8 +255,8 @@ class Palette(UiV2Test):
         self.assertNotIn("onclick=", body)
         # Both palettes ship in the same stylesheet; dark is a token swap.
         self.assertIn("html[data-theme=dark]", ui._CSS)
-        self.assertIn("--bg:#f4ede1", ui._CSS)
-        self.assertIn("--bg:#14100b", ui._CSS)
+        self.assertIn("--bg:#f6f7f3", ui._CSS)
+        self.assertIn("--bg:#101c1e", ui._CSS)
         self.assertIn("--on-accent:", ui._CSS)
 
     def test_page_embeds_palette_data_and_cmdk(self):
@@ -1090,6 +1124,203 @@ class FactWhy(UiV2Test):
         self.conn.commit()
         self.assertEqual(self.get("/ui/facts/{}".format(fact["id"]))[0], 404)
         self.assertEqual(self.get("/ui/facts")[0], 404)
+
+
+class LocalDayTest(unittest.TestCase):
+    """The local calendar day rules for due values and all-day agenda rows."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.db_path = self.home / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self._tz = os.environ.get("TZ")
+
+    def tearDown(self):
+        if self._tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def set_tz(name):
+        os.environ["TZ"] = name
+        time.tzset()
+
+    def test_near_midnight_utc_due_uses_the_local_day(self):
+        self.set_tz("Asia/Shanghai")
+        due = "2026-12-15T23:30:00+00:00"
+        today = date(2026, 12, 15)
+        self.assertEqual(tasks.due_date(due), date(2026, 12, 16))
+        self.assertEqual(ui._task_when(due, today), "Dec 16")
+        self.assertEqual(ui._task_bucket({"due": due}, today), "upcoming")
+        self.assertEqual(inbox._due_day(due), date(2026, 12, 16))
+        self.assertEqual(ui._task_when("2026-12-15", today), "Today")
+        self.assertEqual(ui._task_bucket({"due": "2026-12-15"}, today), "today")
+        tasks.create_task(self.conn, title="late", due=due)
+        counts = tasks.summary(self.conn, today=today)
+        self.assertEqual(counts["today"], 0)
+        self.assertEqual(counts["upcoming"], 1)
+        self.assertEqual(counts["overdue"], 0)
+
+    def test_all_day_agenda_keeps_the_written_day_west_of_utc(self):
+        self.set_tz("America/New_York")
+        now = datetime.now().astimezone()
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        rows = [
+            (
+                "g",
+                "GOOGLE-ALLDAY-TODAY",
+                today.isoformat(),
+                tomorrow.isoformat(),
+            ),
+            (
+                "i",
+                "ICS-ALLDAY-TODAY",
+                today.isoformat() + "T00:00:00+00:00",
+                tomorrow.isoformat() + "T00:00:00+00:00",
+            ),
+            (
+                "t",
+                "TOMORROW-DATE-ONLY",
+                tomorrow.isoformat(),
+                (tomorrow + timedelta(days=1)).isoformat(),
+            ),
+            (
+                "m",
+                "LOCAL-EARLY-TODAY",
+                now.replace(hour=0, minute=10, second=0, microsecond=0)
+                .astimezone(timezone.utc)
+                .isoformat(),
+                None,
+            ),
+            (
+                "u",
+                "TIMED-MIDNIGHT-UTC-TODAY-LOCAL",
+                tomorrow.isoformat() + "T00:00:00+00:00",
+                tomorrow.isoformat() + "T01:00:00+00:00",
+            ),
+        ]
+        for identifier, title, start, end in rows:
+            self.conn.execute(
+                "INSERT INTO calendar_events(id, title, start, end, created_at)"
+                " VALUES(?,?,?,?,?)",
+                (identifier, title, start, end, now.isoformat()),
+            )
+        self.conn.commit()
+        rows = {row["title"]: row for row in ui.today_view(self.conn)["agenda"]}
+        self.assertIn("GOOGLE-ALLDAY-TODAY", rows)
+        self.assertIn("ICS-ALLDAY-TODAY", rows)
+        self.assertIn("LOCAL-EARLY-TODAY", rows)
+        self.assertIn("TIMED-MIDNIGHT-UTC-TODAY-LOCAL", rows)
+        self.assertNotIn("TOMORROW-DATE-ONLY", rows)
+        self.assertEqual(rows["GOOGLE-ALLDAY-TODAY"]["when"], "All day")
+        self.assertEqual(rows["ICS-ALLDAY-TODAY"]["when"], "All day")
+        self.assertEqual(rows["TIMED-MIDNIGHT-UTC-TODAY-LOCAL"]["when"], "19:00")
+
+    def test_today_page_renders_both_all_day_shapes(self):
+        self.set_tz("America/New_York")
+        now = datetime.now().astimezone()
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        rows = [
+            (
+                "g",
+                "GOOGLE-ALLDAY-TODAY",
+                today.isoformat(),
+                tomorrow.isoformat(),
+            ),
+            (
+                "i",
+                "ICS-ALLDAY-TODAY",
+                today.isoformat() + "T00:00:00+00:00",
+                tomorrow.isoformat() + "T00:00:00+00:00",
+            ),
+        ]
+        for identifier, title, start, end in rows:
+            self.conn.execute(
+                "INSERT INTO calendar_events(id, title, start, end, created_at)"
+                " VALUES(?,?,?,?,?)",
+                (identifier, title, start, end, now.isoformat()),
+            )
+        self.conn.commit()
+        page = ui.today_page(self.conn, "csrf", "nonce")
+        self.assertIn("GOOGLE-ALLDAY-TODAY", page)
+        self.assertIn("ICS-ALLDAY-TODAY", page)
+        self.assertNotIn('href="#event-0"', page)
+        self.assertNotIn('href="#event-1"', page)
+        self.assertIn("All-day events today", page)
+        self.assertNotIn("No upcoming events", page)
+        self.assertNotIn("Your schedule is clear for the rest of today.", page)
+
+
+class ConnectorMarks(UiV2Test):
+    TRIPLES = (
+        ("local.weather", "weather", "Weather"),
+        ("local.files", "files", "Files"),
+        ("local.ics", "ics", "Calendar file"),
+        ("local.maildir", "maildir", "Maildir"),
+        ("local.git", "git", "Git"),
+        ("local.rss", "rss", "RSS / Atom"),
+    )
+
+    def test_six_local_marks_are_wired_distinct_and_labelled(self):
+        marks = {}
+        for connector_id, provider, label in self.TRIPLES:
+            self.assertEqual(ui._CONNECTOR_PROVIDER.get(connector_id), provider)
+            self.assertEqual(ui._PROVIDER_LABEL.get(provider), label)
+            self.assertIn("provider-{}".format(provider), ui._connector_mark(connector_id))
+            mark = ui._CONNECTOR_MARKS.get(provider)
+            self.assertIsInstance(mark, str)
+            self.assertIn('aria-hidden="true"', mark)
+            self.assertIn('focusable="false"', mark)
+            self.assertNotIn("<img", mark)
+            self.assertNotIn(" style=", mark)
+            marks[provider] = mark
+        self.assertEqual(len(set(marks.values())), 6)
+        for mark in marks.values():
+            self.assertNotEqual(mark, ui._CONNECTOR_MARKS["local"])
+        status, _, body = self.get("/ui/connections")
+        self.assertEqual(status, 200)
+        for connector_id, provider, label in self.TRIPLES:
+            card = re.search(
+                r'data-connector="{id}".*?'
+                r'class="provider-mark provider-{provider}".*?'
+                r'<p class="connector-sub">\s*{label} · local\s*</p>'.format(
+                    id=re.escape(connector_id),
+                    provider=re.escape(provider),
+                    label=re.escape(label),
+                ),
+                body,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(card, "missing card/mark/label for {}".format(connector_id))
+
+    def test_unmapped_connector_keeps_local_fallback(self):
+        self.assertEqual(ui._CONNECTOR_PROVIDER.get("local.unknown", "local"), "local")
+        mark = ui._connector_mark("local.unknown")
+        self.assertIn("provider-local", mark)
+        self.assertIn(ui._CONNECTOR_MARKS["local"], mark)
+        card = ui._connector_card(
+            {
+                "id": "local.unknown",
+                "name": "Unknown",
+                "auth": "local",
+                "status": "available",
+            },
+            "csrf",
+            self.conn,
+            0,
+            [],
+        )
+        self.assertIn('data-connector="local.unknown"', card)
+        self.assertIn('class="provider-mark provider-local"', card)
+        self.assertIn("Local · local", card)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,8 @@ from . import (
     oauth,
     obs,
     paging,
+    policy,
+    policy_store,
     proactivity,
     receipt,
     runtime,
@@ -55,7 +57,7 @@ from . import (
     webhook,
 )
 from .db import connect, get_setting, init_db, is_initialized, utc_now
-from .errors import DaythreadError, ValidationError, coerce_error, error_for_code
+from .errors import DaythreadError, PolicyDeniedError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
 # `POST /v1/dlp/scan` is a preflight, not a bulk import: the cap keeps one
@@ -126,10 +128,12 @@ def _if_match_satisfied(supplied: str, current: str) -> bool:
 
 HTML_CONTENT_SECURITY_POLICY = (
     "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-    "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
-    "base-uri 'none'; frame-ancestors 'none'"
+    "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
+    "worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
 FRAME_CONTENT_SECURITY_POLICY = "frame-ancestors 'none'"
+STATIC_CONTENT_SECURITY_POLICY = "default-src 'none'; frame-ancestors 'none'"
+WORKER_CONTENT_SECURITY_POLICY = "default-src 'none'; connect-src 'self'; frame-ancestors 'none'"
 
 
 def _html_csp(nonce: str) -> str:
@@ -410,6 +414,10 @@ def _make_handler(
                             "auto_freeze": {"armed": [], "last": None},
                         }
                     self._json(200, payload, request_id)
+                    return
+                if path in ("/ui/manifest.webmanifest", "/ui/icon.svg", "/ui-sw.js",
+                            "/ui/offline"):
+                    self._handle_ui_pwa(path, method, conn, request_id)
                     return
                 if path == "/ui" and method == "GET":
                     if not _ui_enabled(conn):
@@ -828,6 +836,30 @@ def _make_handler(
         ) -> Union[Tuple[int, Any], _Tagged]:
             if method == "GET" and path == "/v1/version":
                 return 200, {"version": __version__}
+            if method == "GET" and path == "/v1/policy":
+                version = None
+                try:
+                    version = policy_store.active_version(conn)
+                    if version is None:
+                        raise error_for_code(
+                            "not_found",
+                            "no active policy document exists; legacy risk settings are in effect",
+                        )
+                    digest, rules = policy_store.load_version(conn, version)
+                    document = policy_store.load_document(conn, version)["document"]
+                    return 200, {
+                        "version": version,
+                        "digest": digest,
+                        "rule_count": len(rules),
+                        "document": document,
+                    }
+                except policy_store.PolicyVersionError:
+                    raise error_for_code(
+                        "conflict",
+                        "stored policy version {} failed verification".format(version)
+                        if version is not None
+                        else "the active policy version is unreadable",
+                    )
             if method == "GET" and path == "/v1/openapi.json":
                 return 200, _openapi()
             if method == "GET" and path == "/v1/export":
@@ -924,6 +956,7 @@ def _make_handler(
                         fact_filters,
                         cursor,
                         key_arity=4 if q else 2,
+                        conn=conn,
                     )
                     if cursor
                     else None
@@ -976,6 +1009,7 @@ def _make_handler(
                                 entry["fact_id"],
                             ],
                             as_of=moment.isoformat(),
+                            conn=conn,
                         )
                     return _paged_result(page, next_cursor, cursor is not None)
                 before = (cursor_payload or {}).get("k")
@@ -993,7 +1027,7 @@ def _make_handler(
                 if len(rows) > limit and limit:
                     last = rows[limit - 1]
                     next_cursor = paging.encode(
-                        home, "facts", fact_filters, [last["updated_at"], last["id"]]
+                        home, "facts", fact_filters, [last["updated_at"], last["id"]], conn=conn
                     )
                 return _paged_result(rows[:limit], next_cursor, cursor is not None)
             if method == "POST" and path == "/v1/facts":
@@ -1264,7 +1298,7 @@ def _make_handler(
                 stale = query.get("stale", ["0"])[0] in ("1", "true", "yes")
                 run_filters = {"stale": stale}
                 cursor_payload = (
-                    paging.decode(home, "runs", run_filters, cursor)
+                    paging.decode(home, "runs", run_filters, cursor, conn=conn)
                     if cursor
                     else None
                 )
@@ -1283,6 +1317,7 @@ def _make_handler(
                                 "runs",
                                 run_filters,
                                 [rows[limit - 1]["updated_at"], rows[limit - 1]["id"]],
+                                conn=conn,
                             )
                         return _paged_result(
                             [runtime.display_run(item) for item in rows[:limit]],
@@ -1302,7 +1337,7 @@ def _make_handler(
                 if len(rows) > limit and limit:
                     last = rows[limit - 1]
                     next_cursor = paging.encode(
-                        home, "runs", run_filters, [last["created_at"], last["id"]]
+                        home, "runs", run_filters, [last["created_at"], last["id"]], conn=conn
                     )
                 return _paged_result(
                     [runtime.display_run(item) for item in rows[:limit]],
@@ -1480,6 +1515,31 @@ def _make_handler(
                     deliver=str(source.get("deliver", "0")).lower()
                     in ("1", "true", "yes"),
                 )
+            if method == "GET" and path == "/v1/proactivity/quiet_windows":
+                return 200, proactivity.list_quiet_windows(conn)
+            if method == "POST" and path == "/v1/proactivity/quiet_windows":
+                quiet_start = _required_body_field(body, "start")
+                quiet_end = _required_body_field(body, "end")
+                quiet_timezone = _required_body_field(body, "timezone")
+                quiet_reason = _required_body_field(body, "reason")
+                try:
+                    quiet_item = proactivity.add_quiet_window(
+                        conn, quiet_start, quiet_end, quiet_timezone, quiet_reason
+                    )
+                except ValidationError as exc:
+                    raise _renamed_validation_error(
+                        exc, {"local_start": "start", "local_end": "end"}
+                    ) from exc
+                return 201, quiet_item
+            if method == "GET" and path == "/v1/proactivity/travel_periods":
+                return 200, proactivity.list_travel_periods(conn)
+            if method == "POST" and path == "/v1/proactivity/travel_periods":
+                travel_start = _required_body_field(body, "start_date")
+                travel_end = _required_body_field(body, "end_date")
+                travel_timezone = _required_body_field(body, "timezone")
+                return 201, proactivity.add_travel_period(
+                    conn, travel_start, travel_end, travel_timezone
+                )
             if method == "GET" and path == "/v1/commitments":
                 return 200, commitments.list_commitments(
                     conn, status=query.get("status", [None])[0]
@@ -1594,7 +1654,7 @@ def _make_handler(
                     )
                 notification_filters: Dict[str, Any] = {}
                 cursor_payload = (
-                    paging.decode(home, "notifications", notification_filters, cursor)
+                    paging.decode(home, "notifications", notification_filters, cursor, conn=conn)
                     if cursor
                     else None
                 )
@@ -1612,6 +1672,7 @@ def _make_handler(
                         "notifications",
                         notification_filters,
                         [last["ts"], last["id"]],
+                        conn=conn,
                     )
                 return _paged_result(rows[:limit], next_cursor, cursor is not None)
             if method == "POST" and path == "/v1/tick":
@@ -1623,6 +1684,19 @@ def _make_handler(
                 return 200, result
             if method == "GET" and path == "/v1/models":
                 return 200, models.list_models(conn)
+            if method == "GET" and path == "/v1/models/route":
+                task = (query.get("task") or [""])[0]
+                if not task:
+                    raise ValidationError(
+                        "task is required; must be one of {}".format(
+                            ", ".join(models.ROUTE_TASKS)
+                        )
+                    )
+                sensitivity = (query.get("sensitivity") or ["normal"])[0]
+                decision = models.ModelGateway(conn, home=home).route(
+                    task, sensitivity=sensitivity
+                )
+                return 200, decision
             if method == "POST" and path == "/v1/dlp/scan":
                 return 200, _dlp_scan(body)
             if method == "POST" and path == "/v1/ask":
@@ -1769,6 +1843,54 @@ def _make_handler(
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
             self.wfile.write(encoded)
+
+        def _static(
+            self,
+            content_type: str,
+            body: str,
+            request_id: str,
+            content_security_policy: str = STATIC_CONTENT_SECURITY_POLICY,
+        ) -> None:
+            """A constant PWA response: no-store, locked-down CSP, no token."""
+            encoded = body.encode("utf-8")
+            self.send_response(200)
+            for name, value in (("Content-Type", content_type),
+                                ("Content-Length", str(len(encoded))),
+                                ("Cache-Control", "no-store")):
+                self.send_header(name, value)
+            self._send_security_headers(content_security_policy)
+            self.send_header("X-Request-Id", request_id)
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def _handle_ui_pwa(
+            self, path: str, method: str, conn, request_id: str
+        ) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            if method != "GET":
+                self._problem(error_for_code("method_not_allowed"), request_id,
+                              extra_headers={"Allow": "GET"})
+                return
+            static = {"/ui/manifest.webmanifest": ("application/manifest+json; charset=utf-8",
+                                                   ui._PWA_MANIFEST_JSON),
+                      "/ui/icon.svg": ("image/svg+xml; charset=utf-8", ui._PWA_ICON),
+                      "/ui-sw.js": ("application/javascript; charset=utf-8", ui._UI_SW_JS)}
+            if path in static:
+                content_security_policy = (
+                    WORKER_CONTENT_SECURITY_POLICY
+                    if path == "/ui-sw.js"
+                    else STATIC_CONTENT_SECURITY_POLICY
+                )
+                self._static(
+                    *static[path],
+                    request_id=request_id,
+                    content_security_policy=content_security_policy,
+                )
+                return
+            page_nonce = ui.nonce()
+            self._html(200, ui.offline_page(page_nonce), request_id, page_nonce)
 
         def _handle_ui_approval(
             self, path: str, method: str, conn, request_id: str
@@ -2592,6 +2714,18 @@ def _make_handler(
             except ValidationError:
                 reject("invalid_event_id", "invalid_json", verified=True)
                 return
+            except proactivity.SignalQueueFullError:
+                # #99 AC4: a full signal queue is transient backpressure, not
+                # a malformed event, so it is surfaced as 429 without moving
+                # the verified event into the dead-letter queue.
+                self._problem(error_for_code("rate_limited"), request_id)
+                return
+            except PolicyDeniedError:
+                # Other policy refusals (freeze, safe mode) are terminal for
+                # this delivery: keep the verified event in the dead-letter
+                # queue and answer 403 policy_denied rather than 429.
+                reject("policy_denied", "policy_denied", verified=True)
+                return
             except Exception:
                 candidate = str(dedupe) if dedupe else None
                 if candidate and not webhook.EVENT_ID_PATTERN.match(candidate):
@@ -2871,6 +3005,23 @@ def _prometheus(conn: sqlite3.Connection) -> str:
     ).fetchone()[0]
     lines.append("# TYPE daythread_webhook_events_24h gauge")
     lines.append("daythread_webhook_events_24h {}".format(recent))
+    counters = policy.metrics()
+    lines.append("# TYPE daythread_policy_decisions_total counter")
+    for decision in ("allow", "ask", "deny"):
+        lines.append('daythread_policy_decisions_total{{decision="{}"}} {}'.format(decision, counters["decisions"][decision]))
+    lines.append("# TYPE daythread_policy_denials_total counter")
+    lines.append("daythread_policy_denials_total {}".format(counters["denials"]))
+    lines.append("# TYPE daythread_policy_explain_ms summary")
+    lines.append("daythread_policy_explain_ms_count {}".format(counters["explain_count"]))
+    lines.append("daythread_policy_explain_ms_sum {:.3f}".format(counters["explain_ms_sum"]))
+    try:
+        version = policy_store.active_version(conn)
+    except policy_store.PolicyVersionError:
+        version_text = "NaN"
+    else:
+        version_text = str(version) if isinstance(version, int) else "0"
+    lines.append("# TYPE daythread_policy_version gauge")
+    lines.append("daythread_policy_version {}".format(version_text))
     return "\n".join(lines) + "\n"
 
 
@@ -2926,6 +3077,24 @@ def _paged_result(
     if cursor_requested:
         return _Tagged(200, {"items": page, "next_cursor": next_cursor}, headers)
     return _Tagged(200, page, headers)
+
+
+def _required_body_field(body: Dict[str, Any], field: str) -> str:
+    """Return a required non-empty string API field, naming it on failure."""
+    value = body.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError("{} must be a non-empty string".format(field))
+    return value
+
+
+def _renamed_validation_error(
+    exc: ValidationError, names: Dict[str, str]
+) -> ValidationError:
+    """Re-raise a helper ValidationError with API field names in its detail."""
+    message = exc.message
+    for internal, api_name in names.items():
+        message = message.replace(internal, api_name)
+    return ValidationError(message)
 
 
 def _dlp_scan(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -3034,6 +3203,27 @@ def _openapi() -> Dict[str, Any]:
         "paths": {
             "/v1/health": {"get": {"summary": "Health check", "security": []}},
             "/v1/version": {"get": {"summary": "Version"}},
+            "/v1/policy": {
+                "get": {
+                    "summary": "Read the active policy document",
+                    "description": (
+                        "Returns `{version, digest, rule_count, document}`: the "
+                        "active stored policy version, the recomputed SHA-256 "
+                        "digest of the stored document, the materialized rule "
+                        "count, and the operator-authored document as stored "
+                        "(no cache; read-only). Legacy settings-only installs "
+                        "answer 404 `not_found`; a stored active version that "
+                        "fails its digest or rule cross-check answers 409 "
+                        "`conflict` naming the version only."
+                    ),
+                    "responses": {
+                        "200": {"description": "{version, digest, rule_count, document}"},
+                        "401": {"description": "Missing or wrong bearer token"},
+                        "404": {"description": "No active policy document (legacy settings)"},
+                        "409": {"description": "Stored active version failed verification"},
+                    },
+                }
+            },
             "/v1/events": {
                 "get": {
                     "summary": "Stream typed events",
@@ -3179,8 +3369,8 @@ def _openapi() -> Dict[str, Any]:
                     "description": (
                         "Picks a side for one recorded divergence: keep_local "
                         "re-records the local row so the decision propagates, "
-                        "keep_remote applies the peer's payload fields over the local row, "
-                        "merge combines both rival rows field by field. Requires expected_local_version; "
+                        "keep_remote merges the peer's present payload fields "
+                        "over the local row; merge merges a rival_live row per field (LWW by timestamp/device/value hash, tags and aliases union, tombstone wins). Requires expected_local_version; "
                         "409 stale/gone, 403 locked for a sensitive row without "
                         "include_sensitive."
                     ),
@@ -3316,6 +3506,14 @@ def _openapi() -> Dict[str, Any]:
                 "get": {"summary": "Weekly proactivity transparency report"},
                 "post": {"summary": "Build and optionally deliver the weekly report"},
             },
+            "/v1/proactivity/quiet_windows": {
+                "get": {"summary": "List quiet windows"},
+                "post": {"summary": "Add a quiet window"},
+            },
+            "/v1/proactivity/travel_periods": {
+                "get": {"summary": "List travel periods"},
+                "post": {"summary": "Add a travel period"},
+            },
             "/v1/commitments": {
                 "get": {"summary": "List commitments"},
                 "post": {"summary": "Propose a commitment"},
@@ -3339,6 +3537,40 @@ def _openapi() -> Dict[str, Any]:
             },
             "/v1/tick": {"post": {"summary": "Run a scheduler job"}},
             "/v1/models": {"get": {"summary": "Model gateway config and usage"}},
+            "/v1/models/route": {
+                "get": {
+                    "summary": "Explain the model route a task would select",
+                    "description": (
+                        "Read-only route decision: the same object as "
+                        "`dt model route --json`. It resolves the configured "
+                        "`model.routes` rows and the static chain without calling "
+                        "a provider or writing any event or audit row. A missing "
+                        "or empty `task` and an unknown `task` or `sensitivity` "
+                        "answer 400 validation_error naming the accepted values."
+                    ),
+                    "parameters": [
+                        {
+                            "name": "task",
+                            "in": "query",
+                            "required": True,
+                            "schema": {
+                                "type": "string",
+                                "enum": list(models.ROUTE_TASKS),
+                            },
+                        },
+                        {
+                            "name": "sensitivity",
+                            "in": "query",
+                            "required": False,
+                            "schema": {
+                                "type": "string",
+                                "enum": list(memory.SENSITIVITIES),
+                                "default": "normal",
+                            },
+                        },
+                    ],
+                }
+            },
             "/v1/dlp/scan": {
                 "post": {
                     "summary": "DLP preflight: scan text for secrets and PII",

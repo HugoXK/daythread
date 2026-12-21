@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import secrets
@@ -35,6 +36,7 @@ from . import (
     connector_trust,
     connectors,
     consent,
+    context,
     controls,
     crypto,
     dlp,
@@ -56,6 +58,7 @@ from . import (
     notify,
     oauth,
     obs,
+    otel,
     outbound,
     perf,
     planner,
@@ -72,10 +75,13 @@ from . import (
     scheduler,
     sensitivity,
     skills,
+    sqlcipher,
     sync,
     syncops,
+    taint,
     timers,
     tools,
+    updater,
     vectors,
     webhook,
 )
@@ -196,7 +202,13 @@ def build_parser() -> argparse.ArgumentParser:
     db_verify = db_sub.add_parser(
         "verify", help="verify migration checksums and database integrity"
     )
-    for db_command in (db_migrate, db_status, db_verify):
+    db_encrypt = db_sub.add_parser(
+        "encrypt", help="inspect or convert whole-database SQLCipher encryption"
+    )
+    db_encrypt.add_argument("--check", action="store_true", dest="encrypt_check")
+    db_encrypt.add_argument("--to", default=None, dest="encrypt_to")
+    db_encrypt.add_argument("--backup", default=None, dest="encrypt_backup")
+    for db_command in (db_migrate, db_status, db_verify, db_encrypt):
         db_command.add_argument("--json", action="store_true", dest="as_json",
                                 default=argparse.SUPPRESS)
     breaker_p = sub.add_parser("breaker", help="inspect and reset per-tool circuit breakers")
@@ -255,6 +267,19 @@ def build_parser() -> argparse.ArgumentParser:
     consent_revoke.add_argument("id")
     consent_revoke.add_argument("--json", action="store_true", dest="as_json",
                                 default=argparse.SUPPRESS)
+    taint_p = sub.add_parser(
+        "taint", help="explicit user-consented taint downgrade"
+    )
+    taint_sub = taint_p.add_subparsers(dest="taint_cmd", required=True)
+    taint_downgrade = taint_sub.add_parser(
+        "downgrade", help="downgrade one untrusted entity to trusted with a consent"
+    )
+    taint_downgrade.add_argument("entity_type", help="entity type, e.g. message")
+    taint_downgrade.add_argument("entity_id", help="exact entity id")
+    taint_downgrade.add_argument("--consent", required=True, dest="consent_id",
+                                 help="id of an active taint.downgrade consent")
+    taint_downgrade.add_argument("--reason", required=True, help="why the user downgraded it")
+    _json_option(taint_downgrade)
     flags_p = sub.add_parser("flags", help="list, set and reset durable feature flags")
     flags_sub = flags_p.add_subparsers(dest="flags_cmd", required=True)
     flags_list = flags_sub.add_parser("list", help="list every flag with its effective value")
@@ -567,6 +592,32 @@ def build_parser() -> argparse.ArgumentParser:
     key_rotate.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
+
+    keys_p = sub.add_parser(
+        "keys", help="inspect and switch root-key storage (keychain or fallback file)"
+    )
+    keys_sub = keys_p.add_subparsers(dest="keys_cmd", required=True)
+    keys_status = keys_sub.add_parser(
+        "status", help="show root-key storage and per-sensitivity key versions"
+    )
+    _json_option(keys_status)
+    keys_storage = keys_sub.add_parser(
+        "storage",
+        help="copy the existing root key to keychain or master.key (verified readback)",
+        description=(
+            "Copy the existing 32-byte root key to the chosen storage and verify the "
+            "readback. --remove-source deletes the other copy only after verification; "
+            "deleting the last root-key copy is irreversible and makes wrapped secrets "
+            "and sensitivity keys unrecoverable."
+        ),
+    )
+    keys_storage.add_argument("--to", required=True, choices=("keychain", "fallback"))
+    keys_storage.add_argument(
+        "--remove-source",
+        action="store_true",
+        help="delete the other copy after verified readback (irreversible if it was the last copy)",
+    )
+    _json_option(keys_storage)
 
     entity_p = sub.add_parser(
         "entity", help="inspect, merge, and split the entity graph"
@@ -907,6 +958,11 @@ def build_parser() -> argparse.ArgumentParser:
         help='also grant standing consent, e.g. \'{"action":"message.send",'
         '"resource":"maya@example.com","expires_in":"7d"}\'',
     )
+    approve_p.add_argument(
+        "--progress",
+        action="store_true",
+        help="print MCP progress notifications to stderr while the step runs",
+    )
     for name, help_text in (
         ("approve", "approve a pending run"),
         ("reject", "reject a pending run"),
@@ -1011,6 +1067,12 @@ def build_parser() -> argparse.ArgumentParser:
     pol_export.add_argument("--out", required=True, metavar="PATH")
     pol_import = pol_sub.add_parser("import", help="validate a policy document, then activate it")
     pol_import.add_argument("path", metavar="PATH", help="JSON document, or - for stdin")
+    pol_versions = pol_sub.add_parser("versions", help="list stored policy versions")
+    _json_option(pol_versions)
+    pol_rollback = pol_sub.add_parser("rollback", help="re-activate a stored policy version")
+    pol_rollback.add_argument("--version", type=int, default=None, metavar="N",
+                              help="version to re-activate (default: the one before the active version)")
+    _json_option(pol_rollback)
 
     signal = sub.add_parser("signal", help="ingest and list proactivity signals")
     signal_sub = signal.add_subparsers(dest="signal_cmd", required=True)
@@ -1019,15 +1081,65 @@ def build_parser() -> argparse.ArgumentParser:
     signal_add.add_argument("--kind", required=True)
     signal_add.add_argument("--payload", default="{}")
     signal_add.add_argument("--dedupe-key", default=None)
+    signal_add.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
     signal_list = signal_sub.add_parser("list", help="list signals")
     signal_list.add_argument("--unprocessed", action="store_true")
+    signal_list.add_argument(
+        "--status", choices=("pending", "processing", "processed", "dlq"), default=None
+    )
     signal_list.add_argument("--limit", type=int, default=50)
+    signal_list.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    signal_show = signal_sub.add_parser("show", help="show one signal with its payload redacted")
+    signal_show.add_argument("id")
+    signal_show.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    signal_retry = signal_sub.add_parser("retry", help="re-process one dead-lettered signal")
+    signal_retry.add_argument("id")
+    signal_retry.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
 
     proactive = sub.add_parser("proactive", help="score candidates and enforce the interrupt budget")
     proactive.add_argument("--deliver", action="store_true")
     proactive.add_argument(
-        "action", nargs="?", choices=("report",), default=None,
-        help="report: weekly transparency digest",
+        "--channel", choices=proactivity.CHANNELS, default="desktop",
+        help="interrupt budget channel: desktop, email, or im (default desktop)",
+    )
+    proactive.add_argument(
+        "--lane", choices=proactivity.LANES, default="normal",
+        help="urgency lane: normal, high, or emergency (default normal)",
+    )
+    proactive.add_argument(
+        "action", nargs="?", choices=("report", "weights", "explain", "quiet", "travel"),
+        default=None,
+        help=(
+            "report: weekly digest; weights: show/rollback weights; explain: candidate "
+            "scoring; quiet/travel: manage quiet windows or travel periods"
+        ),
+    )
+    proactive.add_argument(
+        "target", nargs="?", default=None,
+        help="candidate id for `explain`, or list|add|remove for `quiet`/`travel`",
+    )
+    proactive.add_argument(
+        "--rollback", type=int, default=None, metavar="VERSION",
+        help="with `weights`: make VERSION the active weights version",
+    )
+    proactive.add_argument("--local-start", default=None, help="`quiet add` local ISO start")
+    proactive.add_argument("--local-end", default=None, help="`quiet add` local ISO end")
+    proactive.add_argument("--start-date", default=None, help="`travel add` start YYYY-MM-DD")
+    proactive.add_argument("--end-date", default=None, help="`travel add` end YYYY-MM-DD")
+    proactive.add_argument("--reason", default=None, help="`quiet add` non-empty reason")
+    proactive.add_argument(
+        "--id", dest="item_id", default=None, help="`quiet`/`travel remove` entry id"
+    )
+    proactive.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
     proactive.add_argument(
         "--week", default="current", help="current, last, or an ISO week such as 2026-W49"
@@ -1165,6 +1277,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
         help="machine-readable output",
     )
+    connector_secret = connector_sub.add_parser(
+        "secret", help="store, inspect, or clear an OAuth client secret in the vault"
+    )
+    connector_secret_sub = connector_secret.add_subparsers(
+        dest="secret_cmd", required=True
+    )
+    connector_secret_set = connector_secret_sub.add_parser(
+        "set", help="read one client-secret line from stdin and store it in the vault"
+    )
+    connector_secret_set.add_argument("provider")
+    connector_secret_status = connector_secret_sub.add_parser(
+        "status", help="report configured, has_secret and ref_kind without printing secrets"
+    )
+    connector_secret_status.add_argument("provider")
+    connector_secret_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS,
+        help="machine-readable output",
+    )
+    connector_secret_clear = connector_secret_sub.add_parser(
+        "clear", help="remove the canonical vault entry and clear the secret ref"
+    )
+    connector_secret_clear.add_argument("provider")
     connector_governor_parser = connector_sub.add_parser(
         "governor", help="explain the rate governor's decision for one connector action"
     )
@@ -1287,6 +1421,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--check", action="store_true", help="exit 1 when the sink is enabled but misconfigured"
     )
 
+    otel_p = sub.add_parser("otel", help="inspect and toggle local tracing")
+    otel_sub = otel_p.add_subparsers(dest="otel_cmd", required=True)
+    otel_status = otel_sub.add_parser(
+        "status", help="show tracing settings, allowlist and counters"
+    )
+    _json_option(otel_status)
+    otel_enable = otel_sub.add_parser("enable", help="enable local tracing")
+    _json_option(otel_enable)
+    otel_disable = otel_sub.add_parser("disable", help="disable local tracing")
+    _json_option(otel_disable)
+    otel_trace = otel_sub.add_parser(
+        "trace", help="print the span tree recorded for a run"
+    )
+    otel_trace.add_argument("run_id")
+    _json_option(otel_trace)
+
     exp = sub.add_parser("export", help="export memory and local state")
     exp.add_argument("--format", choices=("md", "json"), default="md")
     exp.add_argument("--out", default=None, help="write to a file instead of stdout")
@@ -1328,6 +1478,34 @@ def build_parser() -> argparse.ArgumentParser:
         default="normal",
         help="sensitivity partition the prompt belongs to (default: normal)",
     )
+    ask.add_argument(
+        "--context",
+        action="store_true",
+        help="assemble compiled local context for the ask",
+    )
+    ask.add_argument(
+        "--explain-context",
+        action="store_true",
+        help="print the context plan without calling a provider",
+    )
+    ask.add_argument(
+        "--schema",
+        default=None,
+        metavar="PATH",
+        help="validate the reply against a strict JSON Schema file",
+    )
+    ask.add_argument(
+        "--tools",
+        default=None,
+        metavar="NAMES",
+        help="comma-separated registered tools for a bounded tool loop",
+    )
+    ask.add_argument(
+        "--max-turns",
+        default=None,
+        metavar="N",
+        help="maximum model turns for --tools (default: 4, max: 8)",
+    )
 
     model = sub.add_parser("model", help="model gateway configuration and usage")
     model_sub = model.add_subparsers(dest="model_cmd", required=True)
@@ -1342,7 +1520,26 @@ def build_parser() -> argparse.ArgumentParser:
     cache_clear = cache_sub.add_parser("clear", help="delete cached responses")
     cache_clear.add_argument("--partition", default=None, help="only this partition")
     cache_clear.add_argument("--expired-only", action="store_true")
-    model_local = model_sub.add_parser("local", help="local Ollama runtime (discovery and health)")
+    model_route = model_sub.add_parser(
+        "route", help="resolve the configured route for a task"
+    )
+    model_route.add_argument("--task", required=True, help="task to resolve")
+    model_route.add_argument(
+        "--sensitivity",
+        default="normal",
+        help="sensitivity partition the task belongs to (default: normal)",
+    )
+    model_route.add_argument(
+        "--explain",
+        action="store_true",
+        help="print every matching candidate and its accepted/rejected reason",
+    )
+    model_route.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    model_local = model_sub.add_parser(
+        "local", help="local Ollama/llama.cpp runtime (discovery, health, capabilities and pull)"
+    )
     model_local_sub = model_local.add_subparsers(dest="model_local_cmd", required=True)
     model_local_list = model_local_sub.add_parser(
         "list", help="list models served by the local runtime"
@@ -1354,6 +1551,38 @@ def build_parser() -> argparse.ArgumentParser:
         "status", help="check the local runtime, its version and its model"
     )
     model_local_status.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    model_local_caps = model_local_sub.add_parser(
+        "caps", help="probe and show the local model's capabilities"
+    )
+    model_local_caps.add_argument(
+        "--model", default="", help="probe this model (default: configured or first)"
+    )
+    model_local_caps.add_argument(
+        "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
+    )
+    model_local_caps.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        metavar="CAP[,CAP...]",
+        help="fail unless the model reports these capabilities",
+    )
+    model_local_pull = model_local_sub.add_parser(
+        "pull",
+        help="explicitly pull a model into the Ollama runtime (checksum-verified "
+        "when --sha256 is given)",
+    )
+    model_local_pull.add_argument("model")
+    model_local_pull.add_argument(
+        "--sha256",
+        dest="sha256",
+        default=None,
+        metavar="HEX",
+        help="expected digest (bare hex or sha256:<hex>); fail closed on mismatch",
+    )
+    model_local_pull.add_argument(
         "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS
     )
 
@@ -1378,6 +1607,11 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_call.add_argument("tool")
     mcp_call.add_argument("--intent", default=None)
     mcp_call.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE")
+    mcp_call.add_argument(
+        "--progress",
+        action="store_true",
+        help="print MCP progress notifications to stderr while the step runs",
+    )
     mcp_pin = mcp_sub.add_parser("pin", help="pin an MCP server and bind its hashes")
     mcp_pin.add_argument("id")
     mcp_pin.add_argument("--version", default=None, help="operator-supplied server version")
@@ -1451,10 +1685,26 @@ def build_parser() -> argparse.ArgumentParser:
     privacy_purge = privacy_sub.add_parser("purge", help="hard-delete old tombstones")
     privacy_purge.add_argument("--older-than", type=int, default=30)
 
-    compliance_p = sub.add_parser("compliance", help="compliance evidence export")
+    compliance_p = sub.add_parser(
+        "compliance", help="compliance evidence export and data inventory"
+    )
     compliance_sub = compliance_p.add_subparsers(dest="compliance_cmd", required=True)
     compliance_export = compliance_sub.add_parser("evidence")
     compliance_export.add_argument("--out", default=None)
+    compliance_inventory = compliance_sub.add_parser("inventory")
+    compliance_inventory.add_argument("--out", default=None)
+    compliance_bundle = compliance_sub.add_parser(
+        "bundle", help="write a signed evidence bundle"
+    )
+    compliance_bundle.add_argument("--out", required=True)
+    compliance_bundle.add_argument("--key", required=True)
+    _json_option(compliance_bundle)
+    compliance_verify = compliance_sub.add_parser(
+        "verify", help="verify a signed evidence bundle offline"
+    )
+    compliance_verify.add_argument("bundle_dir", metavar="BUNDLE")
+    compliance_verify.add_argument("--public-key", required=True)
+    _json_option(compliance_verify)
 
     maint = sub.add_parser("maintenance", help="retention and database housekeeping")
     maint_sub = maint.add_subparsers(dest="maintenance_cmd", required=True)
@@ -1473,6 +1723,15 @@ def build_parser() -> argparse.ArgumentParser:
     backup_p.add_argument("--out", default=None)
     backup_p.add_argument("--passphrase", default=None)
     backup_p.add_argument("--passphrase-env", default="DAYTHREAD_BACKUP_PASSPHRASE")
+
+    update_p = sub.add_parser("update", help="verify a signed update manifest (offline)")
+    update_sub = update_p.add_subparsers(dest="update_cmd", required=True)
+    update_verify = update_sub.add_parser("verify", help="verify an update manifest")
+    update_verify.add_argument("--manifest", required=True)
+    update_verify.add_argument("--public-key", required=True)
+    update_verify.add_argument("--current", default=None)
+    update_verify.add_argument("--platform", default=None)
+    _json_option(update_verify)
 
     bench_p = sub.add_parser("bench", help="run Daythread Bench in a temp home")
     bench_p.add_argument("--facts", type=int, default=300)
@@ -1515,7 +1774,13 @@ def build_parser() -> argparse.ArgumentParser:
     restore = sub.add_parser("restore", help="restore or verify a backup")
     restore.add_argument("path")
     restore.add_argument("--replace", action="store_true")
-    restore.add_argument("--verify", action="store_true")
+    restore_mode = restore.add_mutually_exclusive_group()
+    restore_mode.add_argument("--verify", action="store_true")
+    restore_mode.add_argument(
+        "--drill",
+        action="store_true",
+        help="restore into an isolated temporary home and verify it",
+    )
     restore.add_argument("--trust", action="store_true", help="skip backup signature verification")
     restore.add_argument("--passphrase", default=None)
     restore.add_argument("--passphrase-env", default="DAYTHREAD_BACKUP_PASSPHRASE")
@@ -1829,6 +2094,54 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _warn_deprecations(args)
+    if args.cmd == "update" and args.update_cmd == "verify":
+        # #108: reading two files and verifying one signature touches no home,
+        # database or socket; stay before the home/database/network boundary.
+        try:
+            return _update_verify(args)
+        except Exception as exc:  # noqa: BLE001 - the CLI boundary never leaks a traceback
+            if getattr(args, "debug", False):
+                traceback.print_exc(file=sys.stderr)
+            return _fail(coerce_error(exc, debug=bool(getattr(args, "debug", False))), args)
+    if args.cmd == "compliance" and args.compliance_cmd == "verify":
+        # #752: verifying a signed evidence bundle reads files and checks a
+        # signature; it touches no home, database or socket.
+        try:
+            result = compliance.verify_bundle(args.bundle_dir, args.public_key)
+            if args.as_json:
+                _print_json(result)
+            else:
+                print(
+                    "bundle verified: {} (evidence.json sha256 {})".format(
+                        result["bundle"], result["files"][0]["sha256"]
+                    )
+                )
+            return 0
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
+        except Exception as exc:  # noqa: BLE001 - the CLI boundary never leaks a traceback
+            if getattr(args, "debug", False):
+                traceback.print_exc(file=sys.stderr)
+            return _fail(
+                coerce_error(exc, debug=bool(getattr(args, "debug", False))), args
+            )
+    if args.cmd == "restore" and getattr(args, "drill", False):
+        # #115: a drill restores into a throwaway home and never opens the live
+        # database; keep it before the home/database/network boundary.
+        try:
+            return _restore_drill(args)
+        except DaythreadError as exc:
+            return _fail(exc, args)
+        except (KeyError, ValueError) as exc:
+            return _fail(coerce_error(exc), args)
+        except Exception as exc:  # noqa: BLE001 - the CLI boundary never leaks a traceback
+            if getattr(args, "debug", False):
+                traceback.print_exc(file=sys.stderr)
+            return _fail(
+                coerce_error(exc, debug=bool(getattr(args, "debug", False))), args
+            )
     if args.cmd == "connector" and args.connector_cmd == "validate":
         # #321: validating a manifest reads one file and nothing else. Going
         # through the normal boundary would create the home directory, open (and
@@ -1898,6 +2211,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     conn = None
     try:
+        if args.cmd == "db" and args.db_cmd == "encrypt":
+            return _db_encrypt(args)
         # Preparing --home/--db is part of the boundary as well: an unwritable
         # home used to escape as a traceback from before this handler (#244).
         if args.cmd in ("serve", "ui"):
@@ -1922,7 +2237,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Inside the handler on purpose: `connect()` maps its own failures to
         # `DaythreadError`, and this is the only place that turns one into an
         # `error:` line instead of a traceback (#205).
-        conn = connect(Path(":memory:")) if ephemeral else connect(db_path)
+        conn = connect(Path(":memory:")) if ephemeral else connect(db_path, home=home)
         # `dt db ...` reports on the database and must not create or migrate it.
         if args.cmd != "db":
             init_db(conn)
@@ -1977,6 +2292,171 @@ def _fail(exc: DaythreadError, args: argparse.Namespace) -> int:
     return exc.exit_code
 
 
+def _ask(args: argparse.Namespace, conn, home: Path) -> None:
+    tools_requested = getattr(args, "tools", None) is not None
+    max_turns_raw = getattr(args, "max_turns", None)
+    if max_turns_raw is not None and not tools_requested:
+        raise ValidationError("--max-turns requires --tools")
+    if tools_requested:
+        if args.stream:
+            raise ValidationError("--tools and --stream cannot be combined")
+        if args.context:
+            raise ValidationError("--tools and --context cannot be combined")
+        if args.explain_context:
+            raise ValidationError("--tools and --explain-context cannot be combined")
+        if getattr(args, "schema", None) is not None:
+            raise ValidationError("--tools and --schema cannot be combined")
+    if getattr(args, "schema", None) is not None:
+        if args.stream:
+            raise ValidationError("--schema and --stream cannot be combined")
+        if args.context:
+            raise ValidationError("--schema and --context cannot be combined")
+        if args.explain_context:
+            raise ValidationError("--schema and --explain-context cannot be combined")
+    if args.context and args.explain_context:
+        raise ValidationError("--context and --explain-context cannot be combined")
+    if args.context and args.stream:
+        raise ValidationError("--context and --stream cannot be combined")
+    if args.explain_context and args.stream:
+        raise ValidationError("--explain-context and --stream cannot be combined")
+    if args.context and getattr(args, "schema", None):
+        raise ValidationError("--context and --schema cannot be combined")
+    if tools_requested:
+        tool_names = [part.strip() for part in args.tools.split(",")]
+        if max_turns_raw is None:
+            max_turns = models.TOOL_LOOP_DEFAULT_MAX_TURNS
+        else:
+            try:
+                max_turns = int(max_turns_raw)
+            except (TypeError, ValueError):
+                raise ValidationError(
+                    "--max-turns must be an integer between 1 and {} (got {!r})".format(
+                        models.TOOL_LOOP_MAX_TURNS, max_turns_raw
+                    )
+                )
+        result = models.ask_tool_loop(
+            conn,
+            home,
+            args.text,
+            tool_names=tool_names,
+            max_turns=max_turns,
+            task=args.task,
+            sensitivity=args.sensitivity,
+        )
+        state = result["state"]
+        if state in ("completed", "pending_approval"):
+            if args.as_json:
+                _print_json(result)
+            elif state == "completed":
+                print(result["text"])
+            else:
+                print("pending approval: run {}".format(result["run_id"]))
+            return
+        if args.as_json:
+            _print_json(result)
+        else:
+            detail = "tool loop ended with state {}".format(state)
+            if result.get("run_id"):
+                detail += " (run {})".format(result["run_id"])
+            print("error: {}".format(detail), file=sys.stderr)
+        args.exit_code = 1
+        return
+    if args.explain_context:
+        result = context.compile_context(conn, args.text, task=args.task)
+        if args.as_json:
+            _print_json({k: v for k, v in result.items() if k != "messages"})
+        else:
+            _print_context_explain(result)
+        return
+    if args.context:
+        result = context.answer_with_context(
+            conn,
+            home,
+            args.text,
+            task=args.task,
+            sensitivity=args.sensitivity,
+        )
+        if args.as_json:
+            _print_json({k: v for k, v in result.items() if k != "messages"})
+        else:
+            print(result["text"])
+        return
+    if args.schema is not None:
+        schema = models.load_schema_file(args.schema)
+        result = models.ask_structured(
+            conn,
+            args.text,
+            schema,
+            task=args.task,
+            home=home,
+            sensitivity=args.sensitivity,
+        )
+        if "response_format" in (result.get("degraded") or []):
+            print(
+                "warning: provider {} does not support response_format; using instruct fallback".format(
+                    result.get("mode_provider") or result.get("provider")
+                ),
+                file=sys.stderr,
+            )
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(json.dumps(result["value"], ensure_ascii=False, sort_keys=True))
+        return
+    if args.stream:
+        for chunk in models.ask_stream(conn, args.text, task=args.task, home=home):
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+        print()
+        return
+    response = models.ask(
+        conn,
+        args.text,
+        task=args.task,
+        use_cache=not args.no_cache,
+        home=home,
+        sensitivity=args.sensitivity,
+    )
+    if args.as_json:
+        _print_json(response.to_dict())
+    else:
+        print(response.text)
+
+
+def _print_context_explain(result: Dict[str, Any]) -> None:
+    print(
+        "budget={} tokens={} degraded={} context_hash={}".format(
+            result["budget"],
+            result["tokens"],
+            str(bool(result["degraded"])).lower(),
+            result["context_hash"],
+        )
+    )
+    for section in result["sections"]:
+        print(
+            "section={} priority={} tokens={} items={} dropped={}".format(
+                section["name"],
+                section["priority"],
+                section["tokens"],
+                section["items"],
+                len(section["dropped_ids"]),
+            )
+        )
+    for item in result["dropped"]:
+        identifier = "null" if item["id"] is None else item["id"]
+        print("dropped: {}:{}".format(item["section"], identifier))
+    print(
+        "taint={} sections_untrusted={} nonce={}".format(
+            result["taint"], len(result["untrusted_sections"]), result["nonce"]
+        )
+    )
+    print(
+        "estimator={} estimator_degraded={}".format(
+            result["estimator"], str(bool(result["estimator_degraded"])).lower()
+        )
+    )
+
+
 def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None:
     cmd = args.cmd
     if cmd == "init":
@@ -1992,6 +2472,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _budget(args, conn)
     elif cmd == "consent":
         _consent(args, conn)
+    elif cmd == "taint":
+        _taint(args, conn)
     elif cmd == "flags":
         _flags(args, conn)
     elif cmd == "freeze":
@@ -2013,13 +2495,15 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "doctor":
         _doctor(conn, home, db_path, as_json=getattr(args, "as_json", False))
     elif cmd == "config":
-        _config(args, conn)
+        _config(args, conn, db_path)
     elif cmd == "demo":
         _demo(conn, home, args)
     elif cmd == "fact":
         _fact(args, conn)
     elif cmd == "memory":
         _memory(args, conn, home)
+    elif cmd == "keys":
+        _keys(args, conn, home)
     elif cmd == "entity":
         _entity(args, conn)
     elif cmd == "task":
@@ -2077,7 +2561,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "run":
         _run_lease_command(args, conn, home)
     elif cmd == "show":
-        _print_run(runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True)
+        _show_run(conn, args.run_id, args.as_json)
     elif cmd == "approve":
         standing = None
         if args.standing:
@@ -2097,6 +2581,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 expires_in=getattr(args, "expires_in", None),
                 session_id=getattr(args, "session", None),
                 note=getattr(args, "note", None),
+                on_progress=_progress_printer if getattr(args, "progress", False) else None,
             ),
             args.as_json,
             steps=True,
@@ -2152,6 +2637,8 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         _skill(args, conn, home)
     elif cmd == "metrics":
         _print_json(obs.snapshot(conn))
+    elif cmd == "otel":
+        _otel(args, conn)
     elif cmd == "audit":
         if getattr(args, "verify", False):
             _audit_verify(args, conn)
@@ -2185,26 +2672,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "export":
         _export(args, conn)
     elif cmd == "ask":
-        if args.stream:
-            for chunk in models.ask_stream(
-                conn, args.text, task=args.task, home=home
-            ):
-                sys.stdout.write(chunk)
-                sys.stdout.flush()
-            print()
-        else:
-            response = models.ask(
-                conn,
-                args.text,
-                task=args.task,
-                use_cache=not args.no_cache,
-                home=home,
-                sensitivity=args.sensitivity,
-            )
-            if args.as_json:
-                _print_json(response.to_dict())
-            else:
-                print(response.text)
+        _ask(args, conn, home)
     elif cmd == "model":
         _model(args, conn, home)
     elif cmd == "mcp":
@@ -2258,13 +2726,28 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "privacy":
         _privacy(args, conn)
     elif cmd == "compliance":
-        out = (
-            Path(args.out).expanduser()
-            if args.out
-            else home / "compliance-evidence.json"
-        )
-        path = compliance.write_evidence(conn, home, out)
-        print("compliance evidence written to {}".format(path))
+        if args.compliance_cmd == "bundle":
+            result = compliance.build_bundle(conn, home, args.out, args.key)
+            if args.as_json:
+                _print_json(result)
+            else:
+                print("compliance bundle written to {}".format(result["bundle"]))
+        elif args.compliance_cmd == "inventory":
+            out = (
+                Path(args.out).expanduser()
+                if args.out
+                else home / "compliance-inventory.json"
+            )
+            path = compliance.write_inventory(conn, out)
+            print("compliance inventory written to {}".format(path))
+        else:
+            out = (
+                Path(args.out).expanduser()
+                if args.out
+                else home / "compliance-evidence.json"
+            )
+            path = compliance.write_evidence(conn, home, out)
+            print("compliance evidence written to {}".format(path))
     elif cmd == "maintenance":
         if args.maintenance_cmd == "stats":
             data = maintenance.stats(conn)
@@ -2313,7 +2796,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
         path = Path(args.path).expanduser()
         if args.verify:
             info = backup.verify_backup(
-                path, home=home, passphrase=_backup_passphrase(args)
+                path, home=home, passphrase=_backup_passphrase(args), conn=conn
             )
             _print_json(info) if args.as_json else print(
                 "backup OK: {} ({} fact(s), schema v{})".format(
@@ -2519,6 +3002,65 @@ def _memory_key(args: argparse.Namespace, conn, home) -> None:
         for row in data["versions"]:
             state = "active" if row["active"] else "retired"
             print("{} v{} {}".format(item, row["version"], state))
+
+
+def _keys(args: argparse.Namespace, conn, home) -> None:
+    if args.keys_cmd == "status":
+        versions = {}
+        for item in sensitivity.SENSITIVITIES:
+            rows = conn.execute(
+                "SELECT version, created_at, retired_at FROM sensitive_keys "
+                "WHERE sensitivity = ? ORDER BY version",
+                (item,),
+            ).fetchall()
+            entries = [
+                {
+                    "version": int(row["version"]),
+                    "created_at": row["created_at"],
+                    "retired_at": row["retired_at"],
+                    "active": row["retired_at"] is None,
+                }
+                for row in rows
+            ]
+            active = next(
+                (entry["version"] for entry in reversed(entries) if entry["active"]),
+                None,
+            )
+            versions[item] = {"active_version": active, "versions": entries}
+        payload = {"root_key": crypto.inspect_root_key(home), "versions": versions}
+        if args.as_json:
+            _print_json(payload)
+            return
+        root = payload["root_key"]
+        print("root key:    {} ({})".format(root["storage"], root["mechanism"]))
+        print(
+            "home key id: {}  fallback file: {}".format(
+                root["home_key_id"], "yes" if root["fallback_file_present"] else "no"
+            )
+        )
+        for item, data in versions.items():
+            print(
+                "{}: active v{} ({} version(s))".format(
+                    item, data["active_version"], len(data["versions"])
+                )
+            )
+        return
+    if args.keys_cmd != "storage":  # pragma: no cover - the parser pins it
+        raise ValidationError("unknown keys command: {}".format(args.keys_cmd))
+    report = crypto.switch_root_key_storage(
+        home, args.to, conn, remove_source=args.remove_source
+    )
+    if args.as_json:
+        _print_json(report)
+        return
+    print(
+        "root key moved from {} to {} ({}), readback verified{}".format(
+            report["from"],
+            report["to"],
+            report["mechanism"],
+            "; source removed" if report["remove_source"] else "",
+        )
+    )
 
 
 def _memory(args: argparse.Namespace, conn, home) -> None:
@@ -3432,6 +3974,78 @@ def _verify_ledger_proof(args: argparse.Namespace, conn, anchor_file: Path) -> N
         )
 
 
+def _otel(args: argparse.Namespace, conn) -> None:
+    command = args.otel_cmd
+    if command in ("enable", "disable"):
+        if command == "enable":
+            otel.enable(conn)
+        else:
+            otel.disable(conn)
+        if getattr(args, "as_json", False):
+            _print_json(otel.status(conn))
+        else:
+            print("tracing {}".format("enabled" if command == "enable" else "disabled"))
+        return
+    if command == "status":
+        document = otel.status(conn)
+        if getattr(args, "as_json", False):
+            _print_json(document)
+            return
+        print("tracing: {}".format("enabled" if document["enabled"] else "disabled"))
+        print("service: {}".format(document["service_name"]))
+        print("allowlist: {}".format(", ".join(document["allowlist"])))
+        print("max_attributes: {}".format(document["max_attributes"]))
+        print("max_attribute_value: {}".format(document["max_attribute_value"]))
+        for name, value in sorted(document["counters"].items()):
+            print("{}: {}".format(name, value))
+        return
+
+    document = otel.trace(conn, args.run_id)
+    if getattr(args, "as_json", False):
+        _print_json(document)
+        return
+    if not document["count"]:
+        print("no spans recorded for run {}".format(args.run_id))
+        return
+    print("run {} trace {} ({} spans)".format(args.run_id, document["trace_id"], document["count"]))
+
+    def walk(node: Dict[str, Any], depth: int) -> None:
+        start = node.get("start_ns") or 0
+        end = node.get("end_ns") or start
+        duration_ms = node.get("duration_ms")
+        if duration_ms is None:
+            duration_ms = max(0.0, (end - start) / 1_000_000.0)
+        print(
+            "{}{} span_id={} parent_span_id={} status={} duration_ms={:.3f}{}".format(
+                "  " * depth,
+                node.get("name"),
+                node.get("span_id"),
+                node.get("parent_span_id") or "-",
+                node.get("status"),
+                duration_ms,
+                " error_class={}".format(node["error_class"])
+                if node.get("error_class")
+                else "",
+            )
+        )
+        attributes = node.get("attributes") or {}
+        if attributes:
+            print(
+                "{}attrs: {}".format(
+                    "  " * (depth + 1),
+                    ", ".join(
+                        "{}={}".format(key, attributes[key])
+                        for key in sorted(attributes)
+                    ),
+                )
+            )
+        for child in node.get("children") or []:
+            walk(child, depth + 1)
+
+    for root in document["spans"]:
+        walk(root, 0)
+
+
 def _audit_verify(args: argparse.Namespace, conn) -> None:
     result = obs.verify_and_record(conn)
     if args.as_json:
@@ -3552,7 +4166,7 @@ def _receipt(args: argparse.Namespace, conn) -> None:
         # A signed document is always JSON: Markdown would have to re-serialise
         # it, and the verifier only reads the JSON form.
         data = receipt.build_approval_receipt(
-            conn, args.run_id, _approval_receipt_key(args)
+            conn, args.run_id, _approval_receipt_key(args, conn)
         )
         text = receipt.to_json(data)
     else:
@@ -3566,10 +4180,10 @@ def _receipt(args: argparse.Namespace, conn) -> None:
             raise ValueError("cannot write receipt: {}".format(exc))
 
 
-def _approval_receipt_key(args: argparse.Namespace) -> bytes:
+def _approval_receipt_key(args: argparse.Namespace, conn=None) -> bytes:
     """The HMAC key for approval receipts, derived from the device master key."""
     home = Path(args.home).expanduser().resolve()
-    return receipt.approval_receipt_key(crypto.load_or_create_master_key(home))
+    return receipt.approval_receipt_key(crypto.load_or_create_master_key(home, conn))
 
 
 def _verify_receipt(args: argparse.Namespace, conn) -> None:
@@ -3592,7 +4206,7 @@ def _verify_receipt(args: argparse.Namespace, conn) -> None:
             raise ValueError("receipt is not valid JSON: {}".format(exc))
         if isinstance(data, dict) and data.get("kind") == "approval-receipt":
             result = receipt.verify_approval_receipt(
-                data, _approval_receipt_key(args)
+                data, _approval_receipt_key(args, conn)
             )
         else:
             result = receipt.verify_receipt(data)
@@ -3657,6 +4271,10 @@ def _policy(args: argparse.Namespace, conn) -> None:
         _policy_export(args, conn)
     elif args.policy_cmd == "import":
         _policy_import(args, conn)
+    elif args.policy_cmd == "versions":
+        _policy_versions(args, conn)
+    elif args.policy_cmd == "rollback":
+        _policy_rollback(args, conn)
     elif args.policy_cmd == "lint":
         text = _read_policy_document(args.path)
         try:
@@ -3827,6 +4445,36 @@ def _policy_import(args: argparse.Namespace, conn) -> None:
         result["version"], result["rule_count"], result["digest"][:12]))
 
 
+def _policy_versions(args: argparse.Namespace, conn) -> None:
+    """List stored versions read-only: no setting, ledger, audit or metric write."""
+    active = policy_store.active_version(conn)
+    rows = policy_store.versions(conn)
+    if args.as_json:
+        _print_json({"active": active, "versions": [
+            dict(row, active=row["version"] == active) for row in rows]})
+        return
+    print("active: {}".format("legacy settings" if active is None else "version {}".format(active)))
+    if not rows:
+        print("no stored policy versions")
+        return
+    for row in rows:
+        print("{} version {}  created_at={}  created_by={}  digest={}".format(
+            "*" if row["version"] == active else " ", row["version"], row["created_at"],
+            row["created_by"], row["digest"][:12]))
+
+
+def _policy_rollback(args: argparse.Namespace, conn) -> None:
+    """Re-activate stored bytes through the store's single audited transaction."""
+    result = policy_store.rollback(conn, version=args.version, created_by="cli")
+    if args.as_json:
+        _print_json({"ok": True, **result})
+        return
+    previous = result["previous_version"]
+    print("rolled back policy {} -> {} ({} rule(s), digest {})".format(
+        "legacy settings" if previous is None else previous, result["version"],
+        result["rule_count"], result["digest"][:12]))
+
+
 def _signal(args: argparse.Namespace, conn) -> None:
     if args.signal_cmd == "add":
         try:
@@ -3846,7 +4494,12 @@ def _signal(args: argparse.Namespace, conn) -> None:
             "signal {} ({}:{})".format(signal["id"][:8], signal["source"], signal["kind"])
         )
     elif args.signal_cmd == "list":
-        signals = proactivity.list_signals(conn, unprocessed=args.unprocessed, limit=args.limit)
+        signals = proactivity.list_signals(
+            conn,
+            unprocessed=args.unprocessed,
+            limit=args.limit,
+            status=getattr(args, "status", None),
+        )
         if args.as_json:
             _print_json(signals)
         else:
@@ -3858,9 +4511,156 @@ def _signal(args: argparse.Namespace, conn) -> None:
                         signal["ts"], signal["source"], signal["kind"], signal["payload"]
                     )
                 )
+    elif args.signal_cmd == "show":
+        envelope = proactivity.get_signal(conn, args.id)
+        redacted = json.loads(dlp.redact(canonical(envelope)))
+        if args.as_json:
+            _print_json(redacted)
+        else:
+            print(json.dumps(redacted, indent=2, sort_keys=True, ensure_ascii=False))
+    elif args.signal_cmd == "retry":
+        envelope = proactivity.retry_signal(conn, args.id)
+        if args.as_json:
+            _print_json(envelope)
+        else:
+            print(
+                "retried signal {} status={}".format(
+                    envelope["id"][:8], envelope["status"]
+                )
+            )
+
+
+def _print_quiet_window(item: Dict[str, Any]) -> None:
+    print(
+        "{}  start={}  end={}  timezone={}  reason={}".format(
+            item["id"], item["start_utc"], item["end_utc"],
+            item["timezone"], item["reason"],
+        )
+    )
+
+
+def _print_travel_period(item: Dict[str, Any]) -> None:
+    print(
+        "{}  start_date={}  end_date={}  timezone={}".format(
+            item["id"], item["start_date"], item["end_date"], item["timezone"]
+        )
+    )
+
+
+def _proactive_quiet_travel(args: argparse.Namespace, conn) -> None:
+    command = args.target
+    if command not in ("list", "add", "remove"):
+        if command is None:
+            raise ValidationError(
+                "`proactive {}` requires a subcommand: list, add, or remove".format(
+                    args.action
+                )
+            )
+        raise ValidationError(
+            "unknown subcommand for `proactive {}`: {!r} "
+            "(expected list, add, or remove)".format(args.action, command)
+        )
+    if args.action == "quiet":
+        if command == "list":
+            items = proactivity.list_quiet_windows(conn)
+        elif command == "add":
+            for flag in ("local_start", "local_end", "reason"):
+                if getattr(args, flag) is None:
+                    raise ValidationError(
+                        "`proactive quiet add` requires --{}".format(
+                            flag.replace("_", "-")
+                        )
+                    )
+            if not args.reason.strip():
+                raise ValidationError("--reason must be non-empty")
+            items = proactivity.add_quiet_window(
+                conn, args.local_start, args.local_end, args.timezone_name,
+                args.reason,
+            )
+        else:
+            if args.item_id is None:
+                raise ValidationError("`proactive quiet remove` requires --id")
+            items = proactivity.remove_quiet_window(conn, args.item_id)
+        if args.as_json:
+            _print_json(items)
+        elif command == "list":
+            for item in items:
+                _print_quiet_window(item)
+        else:
+            _print_quiet_window(items)
+        return
+    if command == "list":
+        items = proactivity.list_travel_periods(conn)
+        if args.as_json:
+            _print_json(items)
+        else:
+            for item in items:
+                _print_travel_period(item)
+        return
+    if command == "add":
+        if args.start_date is None:
+            raise ValidationError("`proactive travel add` requires --start-date")
+        if args.end_date is None:
+            raise ValidationError("`proactive travel add` requires --end-date")
+        item = proactivity.add_travel_period(
+            conn, args.start_date, args.end_date, args.timezone_name
+        )
+    else:
+        if args.item_id is None:
+            raise ValidationError("`proactive travel remove` requires --id")
+        item = proactivity.remove_travel_period(conn, args.item_id)
+    if args.as_json:
+        _print_json(item)
+    else:
+        _print_travel_period(item)
 
 
 def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
+    if args.action in ("quiet", "travel"):
+        _proactive_quiet_travel(args, conn)
+        return
+    if args.action == "weights":
+        if args.rollback is not None:
+            result = proactivity.rollback_weights(conn, args.rollback)
+            if args.as_json:
+                _print_json(result)
+            else:
+                print(
+                    "weights version {} active (rolled back)".format(result["version"])
+                )
+            return
+        result = proactivity.active_weights(conn)
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(
+                "weights version {}  created_at={}  {}".format(
+                    result["version"],
+                    result["created_at"],
+                    json.dumps(result["weights"], sort_keys=True),
+                )
+            )
+        return
+    if args.action == "explain":
+        if not args.target:
+            raise ValidationError("explain requires a candidate id")
+        result = proactivity.explain(conn, args.target)
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(
+                "candidate {}  score={:.3f}  weights_version={}  formula={}".format(
+                    result["candidate_id"],
+                    result["score"],
+                    result["weights_version"],
+                    result["formula"],
+                )
+            )
+            for key in sorted(result["contributions"]):
+                print("  {:<14} {:.6f}".format(key, result["contributions"][key]))
+            if result.get("reset_reason"):
+                print("  reset_reason={}".format(result["reset_reason"]))
+        return
     if args.action == "report":
         report = proactivity.weekly_report(
             conn,
@@ -3874,16 +4674,23 @@ def _proactive(args: argparse.Namespace, conn, home: Path) -> None:
         else:
             print(proactivity.render_report(report))
         return
-    result = proactivity.proactive(conn, deliver=args.deliver)
+    result = proactivity.proactive(
+        conn, deliver=args.deliver, channel=args.channel, lane=args.lane
+    )
     if args.as_json:
         _print_json(result)
         return
     budget = result["budget"]
-    print(
-        "budget: {}/{}  can_interrupt={}  deferred={}".format(
-            budget["sent"], budget["max_sent"], result["can_interrupt"], result.get("deferred", False)
-        )
+    line = "budget: {} {}/{}  can_interrupt={}  deferred={}".format(
+        budget.get("channel", "desktop"),
+        budget["sent"],
+        budget["max_sent"],
+        result["can_interrupt"],
+        result.get("deferred", False),
     )
+    if result["lane"] != "normal":
+        line += " lane={}".format(result["lane"])
+    print(line)
     if not result["candidates"]:
         print("no candidates")
     for item in result["candidates"]:
@@ -4021,6 +4828,42 @@ def _connector_validate(args: argparse.Namespace) -> int:
                 document["version"],
             )
         )
+    return 0
+
+
+def _update_verify(args: argparse.Namespace) -> int:
+    """`dt update verify`: offline manifest verification and artifact selection (#108)."""
+    if (args.current is None) != (args.platform is None):
+        raise ValidationError("--current and --platform must be given together")
+    try:
+        manifest = json.loads(Path(args.manifest).expanduser().read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValidationError("update manifest cannot be read: {}".format(exc)) from None
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError("update manifest is not valid JSON: {}".format(exc)) from None
+    try:
+        public_key = Path(args.public_key).expanduser().read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValidationError("invalid public key: cannot read: {}".format(exc)) from None
+    except UnicodeDecodeError:
+        raise ValidationError("invalid public key: file is not UTF-8 text") from None
+    if args.current is not None:
+        decision = updater.check_update(args.current, manifest, args.platform, public_key)
+        if args.as_json:
+            _print_json({"ok": True, **decision})
+        elif decision["update_available"]:
+            print("update available: {} -> {} for {}".format(
+                args.current, decision["version"], args.platform))
+        else:
+            print("up to date: {} (manifest {})".format(args.current, decision["version"]))
+        return 0
+    verified = updater.verify_manifest(manifest, public_key)
+    if args.as_json:
+        _print_json({"ok": True, "format": verified["format"], "version": verified["version"],
+                     "artifacts": sorted(verified["artifacts"])})
+    else:
+        print("update manifest OK: version {} ({} artifacts)".format(
+            verified["version"], len(verified["artifacts"])))
     return 0
 
 
@@ -4296,9 +5139,95 @@ def _connector_token(args: argparse.Namespace, conn, home: Path) -> None:
             item["expired"], item["token_version"],
         ))
         print("  last_refresh_at: {}".format(item["last_refresh_at"] or "never"))
+        print("  binding: {}  storage: {}".format(item["binding"], item["storage"]))
+        if item["binding_mismatch"]:
+            print("  binding_mismatch: true")
         print("  scopes:          {}".format(", ".join(item["scopes"]) or "none"))
         if item["disconnected_reason"]:
             print("  disconnected:    {}".format(item["disconnected_reason"]))
+
+
+def _oauth_provider_arg(provider: str) -> str:
+    if provider not in oauth.PROVIDERS:
+        raise ValidationError("unknown OAuth provider: {}".format(provider))
+    return provider
+
+
+def _connector_secret(args: argparse.Namespace, conn, home: Path) -> None:
+    provider = _oauth_provider_arg(args.provider)
+    canonical = "oauth.{}.client_secret".format(provider)
+    ref_key = "oauth.{}.client_secret_ref".format(provider)
+    if args.secret_cmd == "set":
+        # One stdin line only, trimmed of its line ending but not whitespace;
+        # the value is never accepted from argv/environment and never echoed.
+        value = sys.stdin.readline().rstrip("\r\n")
+        if not value.strip():
+            raise ValidationError(
+                "client secret for {} is empty; pipe one non-empty line on stdin".format(
+                    provider
+                )
+            )
+        if len(value.encode("utf-8")) > 4096:
+            raise ValidationError(
+                "client secret for {} is longer than 4096 bytes".format(provider)
+            )
+        vault = SecretVault(conn, home)
+        vault.set(canonical, value)
+        set_setting(conn, ref_key, "secret:" + canonical)
+        obs.audit(
+            conn,
+            "oauth.client_secret.stored",
+            actor="user",
+            target=provider,
+            detail={"provider": provider},
+        )
+        print("stored client secret for {}".format(provider))
+    elif args.secret_cmd == "status":
+        vault = SecretVault(conn, home)
+        ref = get_setting(conn, ref_key, "") or ""
+        if not ref.strip():
+            ref_kind = "missing"
+        elif ref == "secret:" + canonical:
+            ref_kind = "vault"
+        elif ref.startswith("secret:"):
+            ref_kind = "vault_other"
+        elif ref.startswith("env:"):
+            ref_kind = "legacy_env"
+        else:
+            ref_kind = "legacy_plaintext"
+        result = {
+            "provider": provider,
+            "configured": bool(
+                get_setting(conn, "oauth.{}.client_id".format(provider), "") or ""
+            ),
+            "has_secret": canonical in vault.names(),
+            "ref_kind": ref_kind,
+        }
+        if args.as_json:
+            _print_json(result)
+        else:
+            print(
+                "{}  configured={}  has_secret={}  ref_kind={}".format(
+                    provider,
+                    result["configured"],
+                    result["has_secret"],
+                    ref_kind,
+                )
+            )
+    elif args.secret_cmd == "clear":
+        vault = SecretVault(conn, home)
+        present = canonical in vault.names()
+        if present:
+            vault.delete(canonical)
+        set_setting(conn, ref_key, "")
+        obs.audit(
+            conn,
+            "oauth.client_secret.cleared",
+            actor="user",
+            target=provider,
+            detail={"provider": provider, "deleted": present},
+        )
+        print("cleared client secret for {}".format(provider))
 
 
 def _connector(args: argparse.Namespace, conn, home: Path) -> None:
@@ -4349,6 +5278,8 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
         print("authorized {} ({} scope(s))".format(args.id, len(requested)))
     elif args.connector_cmd == "token":
         _connector_token(args, conn, home)
+    elif args.connector_cmd == "secret":
+        _connector_secret(args, conn, home)
     elif args.connector_cmd == "revoke":
         result = connectors.revoke(conn, home, args.id)
         if args.as_json:
@@ -4562,6 +5493,68 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
                 ", expired only" if args.expired_only else "",
             )
         )
+    elif args.model_cmd == "route":
+        gateway = models.ModelGateway(conn, home=home)
+        decision = gateway.route(args.task, sensitivity=args.sensitivity)
+        if args.as_json:
+            _print_json(decision)
+            return
+        selected = next(
+            (item for item in decision["candidates"] if item["selected"]), None
+        )
+        if selected is None:
+            config = gateway.config()
+            print(
+                "selected: {}/{} (static chain)".format(
+                    config["provider"], config["model"]
+                )
+            )
+        else:
+            print(
+                "selected: {}/{}".format(
+                    selected["provider"], selected["model"]
+                )
+            )
+        if decision["fallback"]:
+            print("fallback: {}".format(decision["fallback"]))
+        if args.explain:
+            print(
+                "degraded={} reason={} spent_today_tokens={} budget_tokens={}".format(
+                    "true" if decision["degraded"] else "false",
+                    decision["degraded_reason"] or "-",
+                    decision["spent_today_tokens"],
+                    decision["budget_tokens"],
+                )
+            )
+            for index, item in enumerate(decision["candidates"], 1):
+                health = item["health"]
+                cost_known = bool(item["cost"]["known"])
+                cost_display = (
+                    item["cost"]["ewma_cost_per_call_usd"] if cost_known else "unknown"
+                )
+                print(
+                    "candidate {}: {}/{} priority={} selected={} reason={} "
+                    "breaker={} state={} success_rate={:.3f} latency_ms={:.1f} "
+                    "samples={} consecutive_failures={} retry_after={} "
+                    "score={} cost_usd={} known={}".format(
+                        index,
+                        item["provider"],
+                        item["model"],
+                        item["priority"],
+                        "yes" if item["selected"] else "no",
+                        item["reason"],
+                        health["breaker"],
+                        health["breaker"],
+                        health["success_rate"],
+                        health["ewma_latency_ms"],
+                        health["samples"],
+                        health["consecutive_failures"],
+                        health["retry_after"] or "-",
+                        item["score"],
+                        cost_display,
+                        "true" if cost_known else "false",
+                    )
+                )
     elif args.model_cmd == "local":
         _model_local(args, conn)
     elif args.model_cmd == "list":
@@ -4578,6 +5571,15 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
         print("daily_budget:  {}".format(config["daily_token_budget"] or "unlimited"))
         print("usage_today:   {} token(s)".format(data["usage_today"]))
         print("providers:     {}".format(", ".join(data["providers"])))
+        for name, caps in data["capabilities"].items():
+            print(
+                "capabilities={} response_format={} tools={} streaming={}".format(
+                    name,
+                    str(caps["response_format"]).lower(),
+                    str(caps["tools"]).lower(),
+                    str(caps["streaming"]).lower(),
+                )
+            )
     elif args.model_cmd == "usage":
         rows = conn.execute(
             "SELECT * FROM model_usage ORDER BY ts DESC LIMIT ?", (args.limit,)
@@ -4604,8 +5606,37 @@ def _model(args: argparse.Namespace, conn, home: Optional[Path] = None) -> None:
 
 
 def _model_local(args: argparse.Namespace, conn) -> None:
-    """`dt model local list|status`: discovery and health of the local runtime."""
+    """`dt model local list|status|caps|pull`: discovery, health, capabilities and pull."""
     provider = models.local_provider(conn)
+    if args.model_local_cmd == "caps":
+        caps = provider.probe_capabilities(args.model)
+        models.store_capabilities(conn, caps)
+        required = [
+            name.strip()
+            for entry in args.require
+            for name in entry.split(",")
+            if name.strip()
+        ]
+        for name in required:
+            models.require_capability(conn, caps["model"], name)
+        if args.as_json:
+            _print_json(caps)
+        else:
+            print("model:          {}".format(caps["model"]))
+            print("context_length: {}".format(caps["context_length"]))
+            for name in ("streaming", "json_mode", "tool_calling"):
+                print("{}: {}".format(name, "yes" if caps[name] else "no"))
+            print("checked_at:     {}".format(caps["checked_at"]))
+        return
+    if args.model_local_cmd == "pull":
+        result = provider.pull(args.model, sha256_hex=getattr(args, "sha256", None))
+        if args.as_json:
+            _print_json(result)
+        else:
+            print("model:  {}".format(result["model"]))
+            print("digest: {}".format(result.get("digest") or "-"))
+            print("status: {}".format(result.get("status") or "pulled"))
+        return
     if args.model_local_cmd == "list":
         names = provider.list_local_models()
         if args.as_json:
@@ -4614,26 +5645,43 @@ def _model_local(args: argparse.Namespace, conn) -> None:
             for name in names:
                 print(name)
         if not names:
+            if getattr(provider, "kind", "ollama") == "llamacpp":
+                hint = (
+                    "start the runtime with `llama-server -m <model.gguf>` and "
+                    "load a model"
+                )
+            else:
+                hint = "start the runtime with `ollama serve` and pull a model"
             print(
-                "error: no local models at {}; start the runtime with `ollama serve` "
-                "and pull a model".format(provider.base_url),
+                "error: no local models at {}; {}".format(provider.base_url, hint),
                 file=sys.stderr,
             )
             args.exit_code = 1
         return
     health = provider.local_health()
+    degraded_reason = getattr(provider, "last_health_reason", None)
+    status = dict(health)
+    status["degraded_reason"] = degraded_reason
     if args.as_json:
-        _print_json(health)
+        _print_json(status)
     else:
         print("base_url:   {}".format(health["base_url"]))
+        print("kind:       {}".format(health.get("kind", "ollama")))
         print("reachable:  {}".format("yes" if health["reachable"] else "no"))
         print("version:    {}".format(health["version"] or "-"))
         print("model:      {}".format(health["model"] or "-"))
         print("degraded:   {}".format("yes" if health["degraded"] else "no"))
+        if degraded_reason is not None:
+            print("degraded_reason: {}".format(degraded_reason))
     if not health["reachable"]:
+        hint = (
+            "`llama-server -m <model.gguf>`"
+            if health.get("kind") == "llamacpp"
+            else "`ollama serve`"
+        )
         print(
             "error: local runtime at {} is unreachable; start it with "
-            "`ollama serve`".format(health["base_url"]),
+            "{}".format(health["base_url"], hint),
             file=sys.stderr,
         )
         args.exit_code = 1
@@ -4782,6 +5830,7 @@ def _mcp(args: argparse.Namespace, conn, home: Path) -> None:
             "mcp.call",
             {"server": args.id, "tool": args.tool, "arguments": arguments},
             intent=args.intent or "mcp {} {}".format(args.id, args.tool),
+            on_progress=_progress_printer if getattr(args, "progress", False) else None,
         )
         _print_run(run, args.as_json)
 
@@ -4851,7 +5900,41 @@ def _is_secret_setting(key: str) -> bool:
     )
 
 
-def _config(args: argparse.Namespace, conn) -> None:
+#: Routing settings whose changes append a ``model.route.updated`` audit row.
+_ROUTE_SETTINGS = frozenset(
+    {
+        "model.provider",
+        "model.fallback",
+        "model.routes",
+        "model.route_health.window",
+        "model.route_breaker",
+        "model.breaker.failures",
+        "model.breaker.cooldown_s",
+        "model.prices",
+        "model.route_cost.weight",
+        "model.degrade_at_pct",
+        "model.egress",
+    }
+)
+
+#: Proactivity budget settings whose changes append a
+#: ``proactivity.budget.updated`` audit row.
+_BUDGET_SETTINGS = frozenset(
+    {
+        "proactivity.max_per_day",
+        "proactivity.max_per_day.desktop",
+        "proactivity.max_per_day.email",
+        "proactivity.max_per_day.im",
+    }
+)
+
+
+def _config_value_sha256(value: str) -> str:
+    """Lowercase hex SHA-256 of a raw setting value."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _config(args: argparse.Namespace, conn, db_path: Optional[Path] = None) -> None:
     if args.config_cmd == "show":
         rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
         settings = {row["key"]: row["value"] for row in rows}
@@ -4868,7 +5951,57 @@ def _config(args: argparse.Namespace, conn) -> None:
             for key, value in settings.items():
                 print("{:<32} {}".format(key, value))
     elif args.config_cmd == "set":
-        set_setting(conn, args.key, args.value)
+        if args.key == sqlcipher.SETTING:
+            value = sqlcipher.validate_mode(args.value)
+            if db_path is not None:
+                sidecar = sqlcipher.sidecar_path(db_path)
+                previous = sidecar.read_text(encoding="utf-8") if sidecar.exists() else None
+                sqlcipher.write_config(db_path, value)
+                try:
+                    set_setting(conn, args.key, value)
+                except Exception:
+                    if previous is None:
+                        sidecar.unlink()
+                    else:
+                        sidecar.write_text(previous, encoding="utf-8")
+                    raise
+            else:
+                set_setting(conn, args.key, value)
+        else:
+            previous = get_setting(conn, args.key)
+            set_setting(conn, args.key, args.value)
+            if args.key in _ROUTE_SETTINGS and previous != args.value:
+                obs.audit(
+                    conn,
+                    "model.route.updated",
+                    actor="user",
+                    target=args.key,
+                    detail={
+                        "changed": True,
+                        "old_sha256": (
+                            None
+                            if previous is None
+                            else _config_value_sha256(previous)
+                        ),
+                        "new_sha256": _config_value_sha256(args.value),
+                    },
+                )
+            if args.key in _BUDGET_SETTINGS and previous != args.value:
+                obs.audit(
+                    conn,
+                    "proactivity.budget.updated",
+                    actor="user",
+                    target=args.key,
+                    detail={
+                        "changed": True,
+                        "old_sha256": (
+                            None
+                            if previous is None
+                            else _config_value_sha256(previous)
+                        ),
+                        "new_sha256": _config_value_sha256(args.value),
+                    },
+                )
         shown = "[REDACTED]" if _is_secret_setting(args.key) else args.value
         print("{} = {}".format(args.key, shown))
 
@@ -5023,6 +6156,27 @@ def _consent(args: argparse.Namespace, conn) -> None:
         )
 
 
+def _taint(args: argparse.Namespace, conn) -> None:
+    if args.taint_cmd == "downgrade":
+        row = taint.downgrade(
+            conn,
+            args.entity_type,
+            args.entity_id,
+            consent_id=args.consent_id,
+            reason=args.reason,
+        )
+        if args.as_json:
+            _print_json(row)
+            return
+        print(
+            "taint {}:{}: untrusted -> trusted (consent {})".format(
+                row["entity_type"], row["entity_id"], row["consent_id"]
+            )
+        )
+        return
+    raise ValidationError("unknown taint command: {}".format(args.taint_cmd))
+
+
 def _flags(args: argparse.Namespace, conn) -> None:
     if args.flags_cmd == "set":
         row = controls.set_flag(
@@ -5116,6 +6270,47 @@ def _controls(args: argparse.Namespace, conn) -> None:
     print("frozen: {}".format(", ".join(document["frozen"]) or "nothing"))
     flags_on = ", ".join(sorted(document["flags"])) or "none"
     print("flags on: {}".format(flags_on))
+
+
+def _db_encrypt(args: argparse.Namespace) -> int:
+    home = Path(args.home).expanduser().resolve()
+    db_path = Path(args.db).expanduser().resolve() if args.db else home / "daythread.db"
+    check = bool(getattr(args, "encrypt_check", False))
+    to = getattr(args, "encrypt_to", None)
+    backup = getattr(args, "encrypt_backup", None)
+    if check and to:
+        raise ValidationError("--check and --to cannot be combined")
+    if not check and not to:
+        raise ValidationError("use --check or --to sqlcipher|plaintext")
+    if check:
+        if backup:
+            raise ValidationError("--backup is only valid with --to")
+        payload = sqlcipher.check(db_path, home)
+        if args.as_json:
+            _print_json(payload)
+        else:
+            print("driver:     {}".format(payload["driver"]))
+            print("cipher:     {}".format(payload["cipher_version"] or "unavailable"))
+            print("configured: {}".format(payload["configured"]))
+            print("database:   {}".format(payload["database"]))
+            print("ok:         {}".format("yes" if payload["ok"] else "no"))
+        if not payload["ok"]:
+            print(
+                "error: db.encryption check failed: configured={} database={} driver={}".format(
+                    payload["configured"], payload["database"], payload["driver"]
+                ),
+                file=sys.stderr,
+            )
+        return 0 if payload["ok"] else 1
+    payload = sqlcipher.convert(db_path, home, to, backup)
+    if args.as_json:
+        _print_json(payload)
+    else:
+        print("database encryption: {} -> {}".format(payload["from"], payload["to"]))
+        if payload["backup"]:
+            print("verified backup: {}".format(payload["backup"]))
+        print("warning: {}".format(payload["warning"]))
+    return 0
 
 
 def _db(args: argparse.Namespace, conn) -> None:
@@ -5467,7 +6662,9 @@ def _doctor_report(conn, home: Path, db_path: Path) -> Dict[str, Any]:
         if sandbox_backend in ("", "none", "off"):
             verdict = "not enforced: backend none: isolation disabled"
         else:
-            reason = sandbox.enforceability(spec.sandbox_profile, sandbox_backend)
+            reason = sandbox.enforceability(
+                spec.sandbox_profile, sandbox_backend,
+                allow_network=getattr(spec, "network", True))
             verdict = "enforceable" if reason is None else "refused: {}".format(reason)
         tools.append({"name": spec.name, "verdict": verdict})
     subscriptions = webhook.list_subscriptions(conn)
@@ -5810,6 +7007,64 @@ def _secret(args: argparse.Namespace, conn, home: Path) -> None:
     elif args.secret_cmd == "rm":
         vault.delete(args.name)
         print("removed secret {}".format(args.name))
+
+
+def _restore_drill(args: argparse.Namespace) -> int:
+    """Run `dt restore <file> --drill` without touching the live database (#115)."""
+    if args.replace:
+        raise ValidationError("--replace cannot be combined with --drill")
+    home = Path(args.home).expanduser().resolve()
+    if not args.trust:
+        # The signed-bundle check reads the home's master key; keep the same
+        # home resolution as the normal restore path, but never open the DB.
+        home.mkdir(parents=True, exist_ok=True)
+    mem = connect(Path(":memory:"))
+    init_db(mem)
+    live_db = home / "daythread.db"
+    setting = None
+    if live_db.exists():
+        try:
+            ro = sqlite3.connect(live_db.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                row = ro.execute(
+                    "SELECT value FROM settings WHERE key = ?",
+                    (crypto.KEY_STORAGE_SETTING,),
+                ).fetchone()
+                setting = row[0] if row is not None else None
+            finally:
+                ro.close()
+        except sqlite3.Error:
+            setting = None
+    if setting is not None:
+        mem.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)",
+            (crypto.KEY_STORAGE_SETTING, setting),
+        )
+        mem.commit()
+    try:
+        report = backup.drill_backup(
+            Path(args.path).expanduser(),
+            home=home,
+            passphrase=_backup_passphrase(args),
+            verify_signature=not args.trust,
+            conn=mem,
+        )
+    finally:
+        mem.close()
+    if args.as_json:
+        _print_json(report)
+    else:
+        print(
+            "drill OK: created {} schema v{}, {} tables, {} facts, integrity ok, rpo {}s, rto {}s".format(
+                report["created_at"],
+                report["schema_version"],
+                len(report["tables"]),
+                report["facts"],
+                report["rpo_seconds"],
+                report["rto_seconds"],
+            )
+        )
+    return 0
 
 
 def _backup_passphrase(args: argparse.Namespace):
@@ -6678,9 +7933,7 @@ def _run_lease_command(args: argparse.Namespace, conn, home) -> None:
         )
         return
     if args.run_cmd == "show":
-        _print_run(
-            runtime.get_run(conn, args.run_id), args.as_json, steps=True, verbose=True
-        )
+        _show_run(conn, args.run_id, args.as_json)
         return
     recovered = runtime.recover_stale_runs(
         conn, run_id=args.run_id, dry_run=args.dry_run
@@ -6730,15 +7983,109 @@ def _step_extras(step: Dict[str, Any], irreversible: Optional[set] = None) -> st
     return ("  " + "  ".join(extras)) if extras else ""
 
 
+def _progress_printer(entry: Dict[str, Any]) -> None:
+    """Render one MCP progress notification on stderr; stdout stays JSON-only."""
+    value = entry.get("progress")
+    total = entry.get("total")
+    if total is not None:
+        text = "progress: {}/{}".format(value, total)
+    else:
+        text = "progress: {}".format(value)
+    message = entry.get("message")
+    if message:
+        text += " {}".format(message)
+    print(text, file=sys.stderr, flush=True)
+
+
+_SANDBOX_VIOLATION_DETAIL_FIELDS = (
+    "backend", "tool", "signal", "api", "win32_error",
+)
+
+
+def _violation_detail(raw: Any) -> Dict[str, Any]:
+    """Only the allowlisted scalar detail fields; malformed is an empty map."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        key: parsed[key]
+        for key in _SANDBOX_VIOLATION_DETAIL_FIELDS
+        if key in parsed and isinstance(parsed[key], (str, int, float, bool))
+    }
+
+
+def _load_sandbox_violations(conn, run_id: str) -> List[Dict[str, Any]]:
+    """Read a run's recorded sandbox denials for the run view; never writes."""
+    try:
+        rows = conn.execute(
+            "SELECT id, step_id, kind, detail, created_at "
+            "FROM sandbox_violations WHERE run_id = ? ORDER BY id",
+            (run_id,),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        # A pre-v60 database has no such table: show the run as clean. Any
+        # other database error must propagate instead of reading as zero rows.
+        if "no such table: sandbox_violations" in str(exc):
+            return []
+        raise
+    return [
+        {
+            "id": row["id"],
+            "step_id": row["step_id"],
+            "kind": row["kind"],
+            "detail": _violation_detail(row["detail"]),
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+def _render_violation(row: Dict[str, Any]) -> str:
+    detail = row.get("detail") or {}
+    parts = [
+        "[{}]".format(row.get("kind", "")),
+        "step={}".format(row.get("step_id", "")),
+    ]
+    for key in ("backend", "tool"):
+        if key in detail:
+            parts.append("{}={}".format(key, detail[key]))
+    if row.get("kind") == "syscall":
+        if "signal" in detail:
+            parts.append("signal={}".format(detail["signal"]))
+    elif row.get("kind") == "launcher":
+        for key in ("api", "win32_error"):
+            if key in detail:
+                parts.append("{}={}".format(key, detail[key]))
+    parts.append("at={}".format(row.get("created_at", "")))
+    return " ".join(parts)
+
+
+def _show_run(conn, run_id: str, as_json: bool) -> None:
+    """Render one run for `dt show`/`dt run show` with its recorded violations."""
+    _print_run(
+        runtime.get_run(conn, run_id),
+        as_json,
+        steps=True,
+        verbose=True,
+        sandbox_violations=_load_sandbox_violations(conn, run_id),
+    )
+
+
 def _print_run(
     run: Dict[str, Any],
     as_json: bool,
     steps: bool = False,
     verbose: bool = False,
+    sandbox_violations: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     # Every shape this renders comes from the display copy: the human path
     # printed the raw intent and the stored summary, which `--json` masks.
     shown = runtime.display_run(run)
+    if sandbox_violations:
+        shown["sandbox_violations"] = sandbox_violations
     if as_json:
         _print_json(shown)
         return
@@ -6852,6 +8199,21 @@ def _print_run(
                         ),
                     )
                 print("        taint: {} sources={}".format(payload["effective_taint"], detail))
+                for entry in payload.get("taint_chain") or []:
+                    event_id = entry.get("source_event_id")
+                    print(
+                        "        chain: {}:{} event={} taint={}".format(
+                            entry.get("entity_type"),
+                            entry.get("entity_id"),
+                            "-" if event_id is None else event_id,
+                            entry.get("taint"),
+                        )
+                    )
+    violations = run.get("sandbox_violations") or []
+    if violations:
+        print("  violations: {}".format(len(violations)))
+        for row in violations:
+            print("    {}".format(_render_violation(row)))
 
 
 def _render_sandbox(record: Dict[str, Any]) -> str:

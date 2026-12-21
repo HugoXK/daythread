@@ -39,8 +39,13 @@
 # memory.py errors, shifting 819->827, 1565->1573, 1619->1627.  The sixth
 # (380:arg-type) is gone: `assert supersedes is not None` narrows the optional
 # used by the supersede history branch.  Same owner, one entry retired.
-daythread/policy.py:192:override  # owner=HugoXK issue=#66
-daythread/policy.py:211:call-arg  # owner=HugoXK issue=#66
+#
+# 2026-12-18 (#50, PR #641): S1 inserted lines above the two policy.py
+# baselined errors in daythread/policy.py, so the same two pre-existing
+# errors moved down by 21 (192->213, 211->232).  Same owner, same
+# messages; no error was added or fixed here.
+daythread/policy.py:231:override  # owner=HugoXK issue=#66
+daythread/policy.py:250:call-arg  # owner=HugoXK issue=#66
 daythread/memory.py:827:var-annotated  # owner=HugoXK issue=#66
 daythread/memory.py:1573:arg-type  # owner=HugoXK issue=#66
 daythread/memory.py:1573:return-value  # owner=HugoXK issue=#66

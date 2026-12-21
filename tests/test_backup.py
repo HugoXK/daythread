@@ -1,11 +1,16 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
-from daythread import backup, connectors, crypto, entities, mcp, memory, policy, skills
+from daythread import backup, connectors, crypto, entities, mcp, memory, migrations, policy, skills
+from daythread.cli import main
 from daythread.db import connect, init_db, set_setting
-from daythread.errors import BackupError
+from daythread.errors import BackupError, DaythreadError
 
 
 class BackupTest(unittest.TestCase):
@@ -415,6 +420,430 @@ class RestoreTombstoneTest(unittest.TestCase):
             ],
             [("facts", "f1", "malformed")],
         )
+
+
+def run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class DrillTest(unittest.TestCase):
+    """#115: the verified restore drill restores into an isolated temp home."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        self.conn.execute(
+            "INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES('t1', 'Ship it', 'open', '2026-01-01', '2026-01-01')"
+        )
+        self.conn.commit()
+        self.path = backup.create_backup(self.conn, self.home)
+        self.data = backup.load_backup(self.path, home=self.home)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _rewrite(self, name, mutate):
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        mutate(bundle["data"])
+        bundle["checksum"] = backup._checksum(bundle["data"])
+        target = self.root / name
+        target.write_text(json.dumps(bundle), encoding="utf-8")
+        return target
+
+    def test_drill_reports_integrity_and_rpo_rto(self):
+        created = backup._utc_timestamp(self.data["created_at"])
+        report = backup.drill_backup(
+            self.path, home=self.home, now=created + timedelta(seconds=12.5)
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["path"], str(self.path))
+        self.assertEqual(report["created_at"], self.data["created_at"])
+        self.assertEqual(report["schema_version"], migrations.LATEST_VERSION)
+        self.assertEqual(report["integrity"], "ok")
+        self.assertEqual(report["foreign_key_violations"], 0)
+        self.assertEqual(report["facts"], 1)
+        self.assertEqual(set(report["tables"]), set(backup.TABLES))
+        self.assertEqual(report["tables"]["facts"], 1)
+        self.assertEqual(report["tables"]["tasks"], 1)
+        self.assertAlmostEqual(report["rpo_seconds"], 12.5, places=3)
+        self.assertGreaterEqual(report["rto_seconds"], 0.0)
+
+    def test_drill_does_not_touch_live_database_and_cleans_temp(self):
+        controlled = self.root / "tmp"
+        controlled.mkdir()
+        memory.add_fact(self.conn, "person", "maya", "role", "added-after-backup")
+        before = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        with mock.patch.object(tempfile, "tempdir", str(controlled)):
+            report = backup.drill_backup(self.path, home=self.home)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["facts"], 1, "drill reads the backup, not the live DB")
+        after = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        self.assertEqual(after, before)
+        self.assertEqual(len(memory.list_facts(self.conn)), 2)
+        self.assertEqual(list(controlled.glob("daythread-drill-*")), [])
+
+    def test_drill_rejects_tampered_checksum(self):
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        bundle["data"]["counts"]["facts"] = 999
+        tampered = self.root / "tampered-checksum.json"
+        tampered.write_text(json.dumps(bundle), encoding="utf-8")
+        with self.assertRaisesRegex(BackupError, "backup checksum mismatch"):
+            backup.drill_backup(tampered, home=self.home)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_drill_rejects_tampered_signature_and_wrong_home(self):
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIn("signature", bundle)
+        bundle["signature"] = "0" * len(bundle["signature"])
+        tampered = self.root / "tampered-signature.json"
+        tampered.write_text(json.dumps(bundle), encoding="utf-8")
+        with self.assertRaisesRegex(BackupError, "backup signature mismatch"):
+            backup.drill_backup(tampered, home=self.home)
+
+        other_home = self.root / "other-home"
+        other_home.mkdir()
+        crypto.load_or_create_master_key(other_home)
+        with self.assertRaisesRegex(BackupError, "backup signature mismatch"):
+            backup.drill_backup(self.path, home=other_home)
+        report = backup.drill_backup(self.path, home=other_home, verify_signature=False)
+        self.assertTrue(report["ok"])
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_drill_encrypted_backup(self):
+        enc = backup.create_backup(
+            self.conn, self.home, out_dir=self.root / "enc", passphrase="drill-pass"
+        )
+        with self.assertRaisesRegex(BackupError, "encrypted backup requires a passphrase"):
+            backup.drill_backup(enc, home=self.home)
+        with self.assertRaises(DaythreadError):
+            backup.drill_backup(enc, home=self.home, passphrase="wrong")
+        report = backup.drill_backup(enc, home=self.home, passphrase="drill-pass")
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["facts"], 1)
+
+    def test_drill_failure_is_isolated(self):
+        controlled = self.root / "tmp"
+        controlled.mkdir()
+        before = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        bad_table = self._rewrite(
+            "malformed.json", lambda data: data["tables"].__setitem__("tasks", "not-a-list")
+        )
+        bad_count = self._rewrite(
+            "count-mismatch.json", lambda data: data["counts"].__setitem__("facts", 99)
+        )
+        with mock.patch.object(tempfile, "tempdir", str(controlled)):
+            with self.assertRaisesRegex(
+                BackupError, "drill failed: restore: table tasks is malformed"
+            ):
+                backup.drill_backup(bad_table, home=self.home, verify_signature=False)
+            with self.assertRaisesRegex(
+                BackupError, "drill failed: count mismatch for table facts"
+            ):
+                backup.drill_backup(bad_count, home=self.home, verify_signature=False)
+        after = [tuple(row) for row in self.conn.execute("SELECT id, object FROM facts ORDER BY id")]
+        self.assertEqual(after, before)
+        self.assertEqual(list(controlled.glob("daythread-drill-*")), [])
+
+    def test_drill_cli_contract(self):
+        code, out, err = run_cli(
+            ["--json", "--home", str(self.home), "restore", str(self.path), "--drill"]
+        )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["integrity"], "ok")
+        self.assertEqual(report["foreign_key_violations"], 0)
+        self.assertEqual(report["schema_version"], migrations.LATEST_VERSION)
+        self.assertEqual(report["facts"], 1)
+        self.assertGreaterEqual(report["rpo_seconds"], 0.0)
+        self.assertGreaterEqual(report["rto_seconds"], 0.0)
+        self.assertEqual(set(report["tables"]), set(backup.TABLES))
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "restore", str(self.path), "--drill"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("drill OK: created "), out)
+
+        bundle = json.loads(self.path.read_text(encoding="utf-8"))
+        bundle["data"]["counts"]["facts"] = 999
+        bad_checksum = self.root / "cli-checksum.json"
+        bad_checksum.write_text(json.dumps(bundle), encoding="utf-8")
+        code, out, err = run_cli(
+            ["--home", str(self.home), "restore", str(bad_checksum), "--drill"]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("backup checksum mismatch", err)
+        self.assertNotIn("Traceback", err)
+
+        code, out, err = run_cli(
+            ["--home", str(self.home), "restore", str(self.path), "--drill", "--replace"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--replace cannot be combined with --drill", err)
+
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--home",
+                        str(self.home),
+                        "restore",
+                        str(self.path),
+                        "--drill",
+                        "--verify",
+                    ]
+                )
+        self.assertEqual(raised.exception.code, 2)
+
+        fresh_home = self.root / "fresh-home"
+        code, out, err = run_cli(
+            ["--home", str(fresh_home), "restore", str(self.path), "--drill", "--trust"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertFalse(fresh_home.exists(), "a drill never creates the live home")
+
+class IncrementalChainTest(unittest.TestCase):
+    """#747: incremental backup chain, parent manifests and full-chain restore."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        self.conn.execute("INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES('t1', 'Ship it', 'open', '2026-01-01', '2026-01-01')")
+        self.conn.execute("INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES('t_del', 'Remove me', 'open', '2026-01-01', '2026-01-01')")
+        self.conn.commit()
+        connectors.connect(self.conn, "mock.gmail", token_ref="secret-ref")
+        mcp.add_server(self.conn, "echo", "python3", ["server.py"], {"TOKEN": "literal"})
+        set_setting(self.conn, "model.api_key_ref", "SHOULD_NOT_APPEAR")
+        self.conn.commit()
+        self.full = backup.create_backup(self.conn, self.home)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _pair(self, name):
+        directory = self.root / name
+        directory.mkdir()
+        full = backup.create_backup(self.conn, self.home, out_dir=directory)
+        inc = backup.create_incremental_backup(self.conn, self.home, parent=full)["path"]
+        return full, inc
+
+    def _rewrite(self, path, mutate):
+        bundle = json.loads(path.read_text(encoding="utf-8"))
+        mutate(bundle["data"])
+        bundle.pop("signature", None)
+        bundle.pop("signature_alg", None)
+        bundle["checksum"] = backup._checksum(bundle["data"])
+        path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    def _error(self, path):
+        with self.assertRaises(BackupError) as raised:
+            backup.load_backup(path, home=self.home)
+        return str(raised.exception)
+
+    def test_incremental_records_diff_and_audits(self):
+        parent_bundle = json.loads(self.full.read_text(encoding="utf-8"))
+        memory.add_fact(self.conn, "person", "maya", "city", "Lisbon")
+        self.conn.execute("UPDATE tasks SET title = 'Ship it v2' WHERE id = 't1'")
+        self.conn.execute("INSERT INTO tasks(id, title, status, created_at, updated_at) VALUES('t2', 'New', 'open', '2026-01-01', '2026-01-01')")
+        self.conn.execute("DELETE FROM tasks WHERE id = 't_del'")
+        set_setting(self.conn, "model.egress", "local_only")
+        self.conn.execute("INSERT INTO messages(id, external_id, sender, subject, snippet, body, ts, taint) VALUES('m1', 'ext-1', 'maya', 'hi', 'hi', 'body', '2026-01-01T00:00:00+00:00', 'untrusted')")
+        self.conn.commit()
+        current = backup.build_payload(self.conn)["tables"]
+        audit_added = len({r["id"] for r in current["audit"]} - {r["id"] for r in parent_bundle["data"]["tables"]["audit"]})
+        expected = {
+            "added": {"audit": audit_added, "events": 1, "fact_history": 1, "facts": 1, "messages": 1, "settings": 1, "tasks": 1},
+            "changed": {"tasks": 1}, "removed": {"tasks": 1},
+        }
+        zeros = {table: 0 for table in backup.TABLES}
+        expected = {kind: {**zeros, **part} for kind, part in expected.items()}
+        counts = {kind: sum(part.values()) for kind, part in expected.items()}
+        result = backup.create_incremental_backup(self.conn, self.home, parent=self.full)
+        self.assertEqual((result["kind"], result["parent"], result["warning"]), ("incremental", self.full.name, None))
+        self.assertEqual(result["changes"], counts)
+        path = result["path"]
+        self.assertRegex(path.name, r"^daythread-.+-inc\.json$")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        bundle = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(bundle["format"], backup.FORMAT)
+        payload = bundle["data"]
+        self.assertEqual(set(payload), {"format", "kind", "schema_version", "created_at", "parent", "primary_key", "changes", "counts", "change_counts"})
+        self.assertEqual((payload["format"], payload["kind"]), ("daythread.backup.inc.v1", "incremental"))
+        parent_payload = parent_bundle["data"]
+        self.assertEqual(payload["parent"], {"file": self.full.name, "checksum": backup._checksum(parent_payload), "created_at": parent_payload["created_at"]})
+        self.assertEqual(payload["primary_key"], {table: backup._table_shape(self.conn, table)[1] for table in backup.TABLES})
+        self.assertEqual(payload["change_counts"], counts)
+        self.assertEqual(payload["change_counts"], {kind: sum(len(rows) for rows in payload["changes"][kind].values()) for kind in counts})
+        for kind in ("added", "changed", "removed"):
+            self.assertEqual({table: len(rows) for table, rows in payload["changes"][kind].items()}, expected[kind])
+        self.assertEqual([row["id"] for row in payload["changes"]["removed"]["tasks"]], ["t_del"])
+        self.assertEqual(payload["changes"]["changed"]["tasks"][0]["title"], "Ship it v2")
+        self.assertEqual(json.loads(payload["changes"]["added"]["facts"][0]["object"]), "Lisbon")
+        self.assertEqual(result["counts"], payload["counts"])
+        detail = json.loads(self.conn.execute("SELECT detail FROM audit WHERE action = 'backup.created' ORDER BY rowid DESC LIMIT 1").fetchone()["detail"])
+        self.assertEqual(detail, {"kind": "incremental", "parent": self.full.name, "counts": payload["counts"], "changes": counts})
+
+    def test_chain_head_restores_verifies_and_drills(self):
+        memory.add_fact(self.conn, "person", "maya", "city", "Lisbon")
+        self.conn.execute("UPDATE tasks SET title = 'inc1' WHERE id = 't1'")
+        self.conn.commit()
+        inc1 = backup.create_incremental_backup(self.conn, self.home, parent=self.full)
+        memory.add_fact(self.conn, "person", "maya", "role2", "founder")
+        self.conn.execute("UPDATE tasks SET title = 'inc2' WHERE id = 't1'")
+        set_setting(self.conn, "model.egress", "local_only")
+        self.conn.commit()
+        inc2 = backup.create_incremental_backup(self.conn, self.home, parent=inc1["path"])
+        self.assertEqual(json.loads(inc2["path"].read_text(encoding="utf-8"))["data"]["parent"]["file"], inc1["path"].name)
+        head = backup.build_payload(self.conn)["tables"]
+        new_conn = connect(self.root / "restored" / "daythread.db")
+        init_db(new_conn)
+        new_conn.execute("DELETE FROM settings")
+        new_conn.commit()
+        try:
+            counts = backup.restore_backup(new_conn, inc2["path"], home=self.home)
+            restored = backup.build_payload(new_conn)["tables"]
+            self.assertEqual([counts[t] for t in ("facts", "tasks", "settings")], [len(head[t]) for t in ("facts", "tasks", "settings")])
+            self.assertEqual([restored[t] for t in ("facts", "tasks", "settings")], [head[t] for t in ("facts", "tasks", "settings")])
+        finally:
+            new_conn.close()
+        info = backup.verify_backup(inc2["path"], home=self.home)
+        self.assertEqual([info["counts"][t] for t in ("facts", "tasks", "settings")], [len(head[t]) for t in ("facts", "tasks", "settings")])
+        self.assertEqual(backup.load_backup(inc2["path"], home=self.home)["format"], backup.FORMAT)
+        report = backup.drill_backup(inc2["path"], home=self.home)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["facts"], len(head["facts"]))
+
+    def test_chain_rejects_missing_and_mismatched_parents(self):
+        full, inc = self._pair("missing")
+        full.unlink()
+        self.assertEqual(self._error(inc), "missing parent backup: {}".format(full.name))
+        full, inc = self._pair("replaced")
+        other = backup.create_backup(self.conn, self.home, out_dir=self.root / "other-valid")
+        full.write_text(other.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual(self._error(inc), "parent backup checksum mismatch")
+        full, inc = self._pair("badref")
+        self._rewrite(inc, lambda data: data["parent"].__setitem__("file", "../x.json"))
+        self.assertEqual(self._error(inc), "invalid parent reference: ../x.json")
+        full, inc = self._pair("badformat")
+        self._rewrite(full, lambda data: data.__setitem__("format", "daythread.backup.other"))
+        self.assertEqual(self._error(inc), "invalid parent backup format")
+        full, inc = self._pair("badschema")
+        self._rewrite(full, lambda data: data.__setitem__("schema_version", migrations.LATEST_VERSION - 1))
+        parent_data = json.loads(full.read_text(encoding="utf-8"))["data"]
+        self._rewrite(inc, lambda data: data["parent"].__setitem__("checksum", backup._checksum(parent_data)))
+        self.assertEqual(self._error(inc), "parent backup schema version mismatch")
+        full, inc = self._pair("deep")
+        with mock.patch.object(backup, "MAX_CHAIN_DEPTH", 1):
+            self.assertEqual(self._error(inc), "backup chain is too deep")
+        full, inc = self._pair("childsum")
+        bundle = json.loads(inc.read_text(encoding="utf-8"))
+        bundle["checksum"] = "0" * 64
+        inc.write_text(json.dumps(bundle), encoding="utf-8")
+        self.assertEqual(self._error(inc), "backup checksum mismatch")
+        if crypto.HAVE_CRYPTO:
+            full, inc = self._pair("parent-sig")
+            bundle = json.loads(full.read_text(encoding="utf-8"))
+            bundle["signature"] = "0" * len(bundle["signature"])
+            full.write_text(json.dumps(bundle), encoding="utf-8")
+            self.assertEqual(self._error(inc), "backup signature mismatch")
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_encrypted_incremental_chain_roundtrip(self):
+        memory.add_fact(self.conn, "person", "maya", "secret", "SECRET_INCREMENTAL_9f3a")
+        self.conn.commit()
+        directory = self.root / "enc"
+        full = backup.create_backup(self.conn, self.home, out_dir=directory, passphrase="chain-pass")
+        self.conn.execute("UPDATE tasks SET title = 'secret-title' WHERE id = 't1'")
+        self.conn.commit()
+        inc = backup.create_incremental_backup(self.conn, self.home, parent=full, passphrase="chain-pass")["path"]
+        for path in (full, inc):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET_INCREMENTAL_9f3a", text)
+            self.assertNotIn("co-founder", text)
+        with self.assertRaisesRegex(BackupError, "encrypted backup requires a passphrase"):
+            backup.load_backup(inc, home=self.home)
+        new_conn = connect(self.root / "enc-restored" / "daythread.db")
+        init_db(new_conn)
+        try:
+            counts = backup.restore_backup(new_conn, inc, home=self.home, passphrase="chain-pass")
+            self.assertEqual(counts["facts"], self.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
+            values = [json.loads(row[0]) for row in new_conn.execute("SELECT object FROM facts")]
+            self.assertIn("SECRET_INCREMENTAL_9f3a", values)
+        finally:
+            new_conn.close()
+
+    def test_missing_parent_falls_back_to_full_with_warning(self):
+        missing = self.home / "backups" / "absent.json"
+        before = self.conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'backup.created'").fetchone()[0]
+        fallback = backup.create_incremental_backup(self.conn, self.home, parent=missing, out_dir=self.root / "fallback")
+        self.assertEqual((fallback["kind"], fallback["parent"]), ("full", None))
+        self.assertEqual(fallback["changes"], {"added": 0, "changed": 0, "removed": 0})
+        self.assertIn("parent backup not found: {}".format(missing), fallback["warning"])
+        self.assertIn("wrote a full backup", fallback["warning"])
+        self.assertTrue(fallback["path"].exists())
+        self.assertEqual(backup.load_backup(fallback["path"], home=self.home)["format"], backup.FORMAT)
+        self.assertIn("facts", backup.verify_backup(fallback["path"], home=self.home)["counts"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'backup.created'").fetchone()[0], before + 1)
+        result = backup.create_incremental_backup(self.conn, self.home, parent=None, out_dir=self.root / "none")
+        self.assertEqual((result["kind"], result["parent"], result["warning"]), ("full", None, None))
+        self.assertEqual(result["changes"], {"added": 0, "changed": 0, "removed": 0})
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM audit WHERE action = 'backup.created'").fetchone()[0], before + 2)
+        bad_dir = self.root / "bad-parent"
+        bad_dir.mkdir()
+        bad = bad_dir / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(BackupError):
+            backup.create_incremental_backup(self.conn, self.home, parent=bad)
+        self.assertEqual(list(bad_dir.glob("daythread-*")), [])
+
+    def test_schema_and_directory_rules(self):
+        directory = self.root / "schema"
+        parent = backup.create_backup(self.conn, self.home, out_dir=directory)
+        bundle = json.loads(parent.read_text(encoding="utf-8"))
+        bundle["data"]["schema_version"] = migrations.LATEST_VERSION - 1
+        bundle.pop("signature", None)
+        bundle.pop("signature_alg", None)
+        bundle["checksum"] = backup._checksum(bundle["data"])
+        old_parent = directory / "old-parent.json"
+        old_parent.write_text(json.dumps(bundle), encoding="utf-8")
+        self.assertEqual(backup.load_backup(old_parent, home=self.home)["schema_version"], migrations.LATEST_VERSION - 1)
+        with self.assertRaisesRegex(BackupError, "backup schema version mismatch: parent v{}, current v{}".format(migrations.LATEST_VERSION - 1, migrations.LATEST_VERSION)):
+            backup.create_incremental_backup(self.conn, self.home, parent=old_parent)
+        self.assertEqual(list(directory.glob("*-inc.json")), [])
+        other = self.root / "other-dir"
+        other.mkdir()
+        with self.assertRaises(BackupError) as raised:
+            backup.create_incremental_backup(self.conn, self.home, parent=parent, out_dir=other)
+        self.assertEqual(str(raised.exception), "parent backup must be in the same directory as the incremental backup")
+        self.assertEqual(list(other.glob("*-inc*.json")), [])
+        fixed = mock.MagicMock()
+        fixed.now.return_value.strftime.return_value = "20260101T000000Z"
+        with mock.patch.object(backup, "datetime", fixed):
+            first = backup.create_incremental_backup(self.conn, self.home, parent=parent)
+            first_bytes = first["path"].read_bytes()
+            second = backup.create_incremental_backup(self.conn, self.home, parent=parent)
+        self.assertEqual(first["path"].name, "daythread-20260101T000000Z-inc.json")
+        self.assertEqual(second["path"].name, "daythread-20260101T000000Z-inc-2.json")
+        self.assertNotEqual(first["path"], parent)
+        self.assertNotEqual(second["path"], parent)
+        self.assertEqual(first["path"].read_bytes(), first_bytes)
+        self.assertTrue(parent.exists())
 
 
 if __name__ == "__main__":

@@ -64,9 +64,16 @@ it did before this engine existed; that equivalence is a test, not a comment.
 ## 6. Every mutation is audited
 
 Activation and rollback each append an event (`policy.activated`, `policy.rollback`) carrying the
-version, document digest and rule count, inside the activation transaction. The runtime policy step
-records the winning rule id and the active version, so a ledger entry can be explained later without
-re-running the engine.
+version, document digest and rule count, inside the activation transaction. They also write matching
+`obs.audit` rows (`policy.activated`, `policy.rollback`) with the same version, document digest, rule
+count and author (rollback adds the previous version); the audit row shares the mutation
+transaction, so if it fails the version switch and the event roll back together. `policy.set_policy`
+writes a `policy.updated` ledger event and audit row in the same transaction as the setting change.
+The runtime policy step records the winning rule id and the active version, so a ledger entry can be
+explained later without re-running the engine. Each gate evaluation that denies a step writes one
+`policy.denied` audit row (actor `agent`, target the step id, with the step id, tool, risk, rule id,
+reason and active policy version); a denying gate evaluation writes one row per denied step, and the
+allow/deny/ask decision itself is unchanged.
 
 ## 7. Explain is a read, not a second mode
 
@@ -104,6 +111,28 @@ step keeps the old keys and reason byte-for-byte. The approval summary carries o
 preview, and the proposed-step ledger payload is redacted too. Raw arguments stay in `runs.args` and
 `runs.plan` because execution and resume need them; they are never copied into the decision item or
 the approval summary.
+
+Both gates emit observability from the same evaluation. `_outbound_gate()` increments exactly one
+of `outbound.allowed`, `outbound.asked` or `outbound.blocked` for every non-`(None, None)` outcome
+(a step with no declared target increments none), and every `deny` appends one `outbound.blocked`
+audit row with `actor="agent"`, `target=<step id>`, no `trace_id`, and detail keys exactly
+`{step_id, tool, kind, decision, reason, matched, value_sha256}`. `_dlp_gate()` increments
+`dlp.scans` once per completed `dlp.scan()` (clean or with findings) and, per finding, increments
+`dlp.findings.secret` or `dlp.findings.pii` when the finding carries that `dlp.SEVERITY_*` value and
+appends one `dlp.finding` audit row (`actor="agent"`, `target=<step id>`, no `trace_id`, detail keys
+exactly `{step_id, tool, mode, kind, severity, span, sha256, detector}`). Neither gate puts raw
+targets, arguments, scanned text or the DLP preview into an audit row: the blocked target is
+represented only by the first 16 lowercase hex characters of SHA-256 of its UTF-8 value
+(`value_sha256`). A setting read failure, an invalid `dlp.mode` or a `dlp.scan()` exception does
+not increment `dlp.scans`.
+
+Each gate evaluation writes its own counters and rows; the gates are not deduplicated. A run that
+is proposed and then approved is evaluated twice, so its outbound counter and `dlp.scans` are
+incremented once per evaluation and findings are audited once per evaluation. Telemetry is
+fail-closed: if `obs.incr` or `obs.audit` raises inside either gate, the gate returns `deny` (never
+`allow`, `ask` or `(None, None)`) with `reason="outbound telemetry failed"` or
+`error="dlp telemetry failed"`; a write that committed before the fault stays in place and is not
+rolled back.
 
 ## 9. Automatic freezes are observable, and their labels are bounded
 
@@ -165,10 +194,23 @@ masks every span from the findings, the full-text `dlp.scan` and the rule table
 with `[REDACTED:<kind>]`, so a stored row cannot reveal the matched region or a
 nearby secret.
 
-This slice only scans, records and reports: it wires no enforcement into
-`runtime._dlp_gate` or the outbound path and adds no canary tokens or allowlist.
-Slice 2 owns fail-closed enforcement on the runtime path, reusing this store.
 `dlp.py`, its detectors and its `redact()` semantics are unchanged.
+
+## 12. Guardrail output policy
+
+`guardrails.policy(conn, text, now=None)` applies `guardrails.output.mode` (`off`/`warn`/`ask`/`block`, default `ask`) and `guardrails.allowlist` (JSON object `{rule_id: ISO-8601 expiry with timezone}`) to injection findings from `scan(text, "output")`; secret/PII findings stay with `_dlp_gate`. `off` returns `allow` without reading the allowlist or scanning; `warn` proceeds, `ask` forces approval (standing consent cannot lift it), and `block` denies. The runtime gate runs only for external steps, after `_dlp_gate`; other risks are untouched. A finding covered by an entry whose expiry > `now` (the expiry instant is already expired) moves to `allowlisted` and is recorded with action `warn`, `allowlisted: true` and `expires_at` in the audit detail; expired or other-rule entries suppress nothing.
+
+Bad config (unknown mode, malformed/non-object allowlist, unknown rule id, non-string/naive expiry) raises `ValidationError`; policy or record failure denies the external step with no outbound side effect. `record()` writes one row and one audit row per finding in one transaction (all roll back on audit failure) and never stores raw text. This slice never rewrites or redacts the payload.
+
+## 13. Canary tokens
+
+`daythread/canary.py` adds an opt-in per-install canary token (`#732`). `guardrails.canary.mode` is `off` (default) or `block`; an unknown value raises `ValidationError` naming the setting and bad value. `guardrails.canary.token` is either missing/empty or exactly `DT-CANARY-` followed by 32 lowercase hex characters (`secrets.token_hex(16)`). `ensure_token(conn)` returns a valid stored token without writing or auditing again; otherwise it stores a new token, writes one `guardrail.canary.issued` audit row and commits. Because `obs.redact` masks any detail key containing `token`, the audit detail is `{"canary_sha256": <full 64-hex sha256(token)>}` (Lead ruling `7872669091`); the raw token is never in an audit row, finding row or manifest; `dt config show` masks `guardrails.canary.token` by default (final segment `token`), and only the explicit `dt config show --reveal` or reading the local setting/system prompt shows it. A non-empty malformed token raises `ValidationError` naming the setting without echoing the value; the token is stored in plaintext locally because it must be planted and matched, and it is a tripwire, not an authentication credential.
+
+`context._compile_context` resolves the canary state once after validating `task` and before the request-token estimate. In `block` mode it calls `ensure_token(conn)` and appends `canary.instruction(token)` after `SAFETY_INSTRUCTION`; the token appears only in `messages[0]["content"]`, the budget estimate and `_system_content()` use the same prefix, and the manifest, sections and `context_hash` carry no raw token. In `off` mode `ensure_token` is not called, the token setting is neither read nor written, and the prompt and `context_hash` are byte-identical to before.
+
+`canary.find(conn, text)` validates `text`, returns `[]` when mode is `off` or no token is configured (without reading the token in `off` mode), and otherwise returns one finding per exact case-sensitive occurrence: `{rule: "canary.exfiltration", kind: "canary", severity: "high", stage: "output", span: [start, end], sha256: <full 64-hex sha256(token)>}`; never the raw token. In `runtime._decisions`, external steps (`spec.risk == "external"` only) run the canary gate independently of `guardrails.output.mode`, after the existing outbound/DLP/output-policy gates, with the authoritative run id (`trace.get("run_id") or run_id`, never the step id). `off` does nothing and reads no token; `block` scans `_payload_text(step)`, records findings via `guardrails.record(..., "output", "block", run_id=<authoritative run id>, text=...)`, and denies with detail `{"count": N}` and reason `canary block: N finding(s)`. The deny is final and consent cannot lift it. A bad mode/token or scan error denies with `{"error": "canary check failed"}`; a record error (including audit failure rollback) denies with `{"error": "canary record failed"}` and leaves no finding row without its audit row. Non-external steps are never scanned.
+
+Rotation needs no new CLI: `dt config set guardrails.canary.token ""` clears the setting, so the next compile in `block` mode issues a new token and one new `guardrail.canary.issued` audit row; the old token is no longer in new prompts and is no longer detected. An operator who needs the raw token reads the compiled system prompt or the local setting; `dt guardrail status`, audit detail and bench output never print it. The token protects against exfiltration of the planted prompt token, not general data loss.
 
 ## Slice map
 

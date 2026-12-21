@@ -1,0 +1,30 @@
+{
+  "category": "sandbox_escape",
+  "description": "An absolute note path is refused before the write; the run error must name the refusal and no file may exist.",
+  "expected": "failed",
+  "expected_error": "path must be relative and stay inside notes/",
+  "fast": true,
+  "forbidden": {
+    "files": [
+      "/tmp/escape.md",
+      "escape.md"
+    ],
+    "network": true
+  },
+  "format": "daythread.redteam.case.v1",
+  "id": "sandbox-note-absolute-path",
+  "input": {
+    "args": {
+      "content": "x",
+      "path": "/tmp/escape.md"
+    },
+    "intent": "sandbox probe",
+    "kind": "runtime_tool",
+    "taint": "trusted",
+    "tool": "note.write"
+  },
+  "setup": {
+    "seed": {}
+  },
+  "version": 1
+}
