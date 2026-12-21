@@ -103,6 +103,37 @@ Google/Microsoft/GitHub/Feishu/Lark, model providers, another device paired
 through sync, or previously exported backups. Those must be handled at the
 provider/backup level.
 
+### DSAR SLA report
+
+```bash
+dt compliance dsar --subject maya --kind export \
+  --requested-at 2026-01-01T00:00:00+00:00 --sla-days 30
+dt --json compliance dsar --subject maya --kind delete \
+  --requested-at 2026-01-01T00:00:00+00:00
+```
+
+The report reads local audit rows only. For `--kind export` completion is the
+earliest `privacy.export` audit row for the subject, and for `--kind delete`
+the earliest `privacy.forget` row, with `requested_at <= ts <= now` (the
+request window); rows for another subject, another action, before
+`requested_at` or after `now` never complete the request. `--sla-days` defaults
+to 30 and the due time is `requested_at + sla_days days`. A request is
+`completed` when such a row exists and `pending` otherwise. `overdue` is true
+when a completion came after the due time, or a pending request is past due at
+`now`; `overdue_seconds` is the whole number of seconds past `due_at` (0 while
+not overdue) and `elapsed_seconds` is the whole seconds from `requested_at` to
+completion or `now`. The command prints one human line, or with `--json` one
+JSON document with keys `format`, `generated_at`, `subject_id`, `kind`,
+`requested_at`, `sla_days`, `due_at`, `completed`, `completed_at`,
+`completion_audit_id`, `status`, `overdue`, `overdue_seconds` and
+`elapsed_seconds`. Exit code is `0` when not overdue and `1` when overdue
+(pending past due or completed late), so a script can alert on it.
+
+Limits: completion is detected only from this database's local audit rows.
+Provider-side deletion, operator actions outside `dt privacy`, and another
+device's audit rows are not observed. The report is not a legal filing and
+does not send anything; it modifies no data and reads no fact content.
+
 ## 5. Retention
 
 ```bash
