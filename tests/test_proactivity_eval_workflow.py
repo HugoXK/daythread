@@ -22,6 +22,7 @@ STREAM = "${{ github.event_name == 'pull_request' && '%s' || '%s' }}" % (CI, NIG
 REPORT = "$RUNNER_TEMP/proactivity-eval-${MODE}.json"
 CMD = ("PYTHONPATH=. python3 scripts/evaluate_proactivity_quality.py "
        '--stream "$STREAM" --strategy both --seed 0 --json > "{}"'.format(REPORT))
+ANNOTATE = 'python3 scripts/eval_annotate.py --kind proactivity-quality --report "{}"'.format(REPORT)
 UPLOAD_PATH = "${{ runner.temp }}/proactivity-eval-*.json"
 
 
@@ -116,6 +117,20 @@ def problems(workflow):
                 break
             _check(bad, actual == value, "run step {} mapping for {!r} is {!r}, expected {!r}".format(key, event, actual, value))
     _check(bad, run_text == CMD, "run step command does not match the pinned command")
+    annotations = [s for s in steps if "eval_annotate.py" in str(s.get("run", ""))]
+    if len(annotations) != 1:
+        bad.append("expected one annotation run step, got {}".format(len(annotations)))
+    else:
+        note = annotations[0]
+        _check(bad, note.get("name") == "Annotate proactivity eval", "annotation step name must be 'Annotate proactivity eval'")
+        _check(bad, note.get("if") == "always()", "annotation step must run with if: always()")
+        _check(bad, note.get("uses") is None, "annotation step must not add a uses: action")
+        _check(bad, note.get("continue-on-error") in (None, False, "false"), "annotation step masks the exit code with continue-on-error")
+        _check(bad, str(note.get("run", "")).strip() == ANNOTATE, "annotation step command does not match the pinned command")
+        _check(bad, note.get("env") == {"MODE": MODE}, "annotation step must set MODE to the pinned expression")
+        if len(runs) == 1:
+            _check(bad, steps.index(note) > steps.index(runs[0]), "annotation step must follow the evaluation step")
+    _check(bad, len(steps) == 5, "steps must be the original four plus the annotation step")
     uploads = [s for s in steps if _ref(s) == UPLOAD]
     if len(uploads) != 1:
         bad.append("expected one pinned upload-artifact step")
@@ -127,6 +142,8 @@ def problems(workflow):
         _check(bad, "bench/" not in path, "upload step path points under bench/")
         _check(bad, opts.get("name") == "proactivity-eval-report" and path == UPLOAD_PATH, "upload step artifact name/path mismatch")
         _check(bad, opts.get("if-no-files-found") == "error" and str(opts.get("retention-days")) == "14", "upload step must use if-no-files-found: error and retention-days: 14")
+        if len(annotations) == 1:
+            _check(bad, steps.index(annotations[0]) < steps.index(upload), "annotation step must precede the upload step")
     setup = [s for s in steps if _ref(s) == SETUP]
     _check(bad, len(setup) == 1 and str((setup[0].get("with") or {}).get("python-version")) == "3.12", "setup-python step must pin python-version 3.12")
     return bad
@@ -162,6 +179,12 @@ class ProactivityEvalWorkflowTest(unittest.TestCase):
         upload = next(s for s in steps if _ref(s) == UPLOAD)
         self.assertEqual(upload["if"], "always()")
         self.assertEqual(upload["with"], {"name": "proactivity-eval-report", "path": UPLOAD_PATH, "if-no-files-found": "error", "retention-days": "14"})
+        annotate = next(s for s in steps if "eval_annotate.py" in str(s.get("run", "")))
+        self.assertEqual(annotate["name"], "Annotate proactivity eval")
+        self.assertEqual(annotate["if"], "always()")
+        self.assertEqual((annotate["env"], annotate["run"].strip()), ({"MODE": MODE}, ANNOTATE))
+        self.assertNotIn("uses", annotate)
+        self.assertTrue(steps.index(run) < steps.index(annotate) < steps.index(upload))
 
     def test_negative_fixtures_are_rejected(self):
         cases = [
@@ -170,6 +193,7 @@ class ProactivityEvalWorkflowTest(unittest.TestCase):
             ("bench upload", self.text.replace(UPLOAD_PATH, "bench/proactivity-eval-*.json"), "bench/"),
             ("or-true", self.text.replace(CMD, CMD + " || true"), "masks the exit code"),
             ("exit-zero", self.text.replace(CMD, CMD + "; exit 0"), "masks the exit code"),
+            ("annotation command", self.text.replace(ANNOTATE, ANNOTATE.replace("--kind proactivity-quality", "--kind other")), "annotation step command"),
             ("always", self.text.replace("if: always()", "if: success()"), "if: always()"),
             ("write", self.text.replace("  contents: read\n", "  contents: write\n", 1), "write"),
             ("stream", self.text.replace(STREAM, "${{ github.event_name == 'schedule' && '%s' || '%s' }}" % (CI, NIGHTLY)), "STREAM"),

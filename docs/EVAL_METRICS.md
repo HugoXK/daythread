@@ -226,3 +226,26 @@ appended; an unwritable metrics path prints `metrics error: <message>`, exits
 `2`, and leaves the summary unchanged. Without `--metrics` the command's
 stdout, summary and exit code are unchanged. This is report-only; the harness,
 report format and workflow do not change.
+
+## Proactivity CI annotations
+
+`.github/workflows/proactivity-eval.yml` runs
+`python3 scripts/eval_annotate.py --kind proactivity-quality --report "$RUNNER_TEMP/proactivity-eval-${MODE}.json"`
+in an `if: always()` step after evaluation and before artifact upload. It adds no
+action or permission and leaves the runner, gates, report format, artifact, and
+exit codes unchanged.
+
+The renderer accepts only `daythread.proactivity_quality.v1`: non-empty `stream`
+and `strategies` with finite `precision_at_anchor` (nullable), `recall_must`, `fp_per_day`,
+`interruption_cost`, `budget_violations`, and `coverage`, plus a `gate` with boolean
+`passed` and `failures` mapping known strategies to lists of non-empty names; names
+are unrestricted (including `baseline_drift`) and render unchanged. Invalid input
+prints `annotation error: <message>` on stderr, exits `2`, and leaves stdout empty.
+
+Output is deterministic: `::error title=proactivity-eval (<strategy>)::<failure>`
+per failure (sorted strategy, report order), then
+`::notice title=proactivity-eval (<stream> / <strategy>)::... gate=<passed|failed>`
+per sorted strategy. Numbers use JSON number text; missing precision is `null`.
+`%`, CR, and LF become `%25`, `%0D`, `%0A`; titles also escape `:` and `,`.
+A valid report exits `0` even when `gate.passed` is false; annotations do not
+replace the evaluation gate.

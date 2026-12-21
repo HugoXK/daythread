@@ -28,6 +28,11 @@ jobs:
           STREAM: ${{ github.event_name == 'pull_request' && 'bench/streams/proactivity/stream-ci.json' || 'bench/streams/proactivity/stream-8weeks.json' }}
         run: |
           PYTHONPATH=. python3 scripts/evaluate_proactivity_quality.py --stream "$STREAM" --strategy both --seed 0 --json > "$RUNNER_TEMP/proactivity-eval-${MODE}.json"
+      - name: Annotate proactivity eval
+        if: always()
+        env:
+          MODE: ${{ github.event_name == 'pull_request' && 'ci' || 'nightly' }}
+        run: python3 scripts/eval_annotate.py --kind proactivity-quality --report "$RUNNER_TEMP/proactivity-eval-${MODE}.json"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
