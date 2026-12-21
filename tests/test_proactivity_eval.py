@@ -13,6 +13,7 @@ from daythread.db import connect, init_db, set_setting
 from scripts import evaluate_proactivity_quality as em
 
 STREAMS = Path(__file__).resolve().parent.parent / "bench" / "streams" / "proactivity"
+BASELINE = Path(__file__).resolve().parent.parent / "bench" / "baselines" / "proactivity-quality.json"
 CI, FULL, ADV = STREAMS / "stream-ci.json", STREAMS / "stream-8weeks.json", STREAMS / "stream-adversarial.json"
 CANDIDATE_NOW = datetime(2026, 1, 5, 8, tzinfo=timezone.utc)
 
@@ -280,6 +281,230 @@ class ReplayTest(unittest.TestCase):
             em.replay(em.load_stream(CI), "static", 0)
             em.replay(em.load_stream(CI), "bandit", 0)
         self.assertEqual([v for k, v in seen if k == "proactivity.bandit.cold_start"], ["1000000", "0"])
+
+
+def _write_baseline(tmp, doc, name="baseline.json"):
+    path = Path(tmp) / name
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    return path
+
+
+def _drift_anchors():
+    anchors = [anchor("should_interrupt", "2026-01-%02d" % day, 9, 1.0, ["signal:mail"])
+               for day in range(5, 9)]
+    anchors.append(anchor("should_wait", "2026-01-09", 9, 1.0, ["signal:calendar"]))
+    return anchors
+
+
+def _baseline_doc(stream, current, precision=1.0):
+    entry = {key: current[key] for key in em.DRIFT_KEYS}
+    entry["precision_at_anchor"] = precision
+    return {"format": em.BASELINE_FORMAT, "streams": {stream["name"]: {"static": entry}}}
+
+
+class BaselineDriftTest(unittest.TestCase):
+    def test_shipped_baseline_matches_all_streams(self):
+        baseline = em.load_baseline(BASELINE)
+        for path in (CI, FULL, ADV):
+            with self.subTest(stream=path.name):
+                result, code = em.evaluate(em.load_stream(path), "both", 0, replay_check=False,
+                                           baseline=baseline, drift_tolerance=0.0)
+                self.assertEqual(code, 0)
+                self.assertTrue(result["gate"]["passed"])
+                self.assertEqual(result["drift"]["tolerance"], 0.0)
+                for name in ("static", "bandit"):
+                    for key, entry in result["drift"]["strategies"][name].items():
+                        self.assertEqual((entry["delta"], entry["drifted"]), (0.0, False), (name, key))
+
+    def test_baseline_drift_fails_gate_and_cli_with_entry_shape(self):
+        stream = em.load_stream(CI)
+        anchors = _drift_anchors()
+        doc = _baseline_doc(stream, em.compute_metrics(anchors, stream["weeks"]))
+        with mock.patch.object(em, "replay", return_value=anchors):
+            result, code = em.evaluate(stream, "static", 0, min_precision=0.5,
+                                       baseline=doc, drift_tolerance=0.05)
+        self.assertEqual(code, 1)
+        self.assertFalse(result["gate"]["passed"])
+        self.assertIn("baseline_drift", result["gate"]["failures"]["static"])
+        entry = result["drift"]["strategies"]["static"]["precision_at_anchor"]
+        self.assertEqual((entry["baseline"], entry["current"], entry["delta"], entry["drifted"]),
+                         (1.0, 0.8, -0.2, True))
+        self.assertFalse(result["drift"]["strategies"]["static"]["recall_must"]["drifted"])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(em, "replay", return_value=anchors):
+            path = _write_baseline(tmp, doc)
+            code, out, err = _cli(["--stream", str(CI), "--strategy", "static", "--json",
+                                   "--min-precision", "0.5", "--baseline", str(path), "--drift-tolerance", "0.05"])
+        self.assertEqual(code, 1)
+        self.assertIn("gate failure (static): baseline_drift", err)
+        self.assertEqual(json.loads(out)["drift"]["strategies"]["static"]["precision_at_anchor"]["delta"], -0.2)
+
+    def test_tolerance_equality_passes_and_extra_keys_ignored(self):
+        stream = em.load_stream(CI)
+        anchors = _drift_anchors()
+        doc = _baseline_doc(stream, em.compute_metrics(anchors, stream["weeks"]), precision=0.85)
+        doc["extra"] = {"ignored": True}
+        doc["streams"][stream["name"]]["extra_stream_key"] = "ignored"
+        doc["streams"][stream["name"]]["static"]["counts"] = {"anchors": 0}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(em, "replay", return_value=anchors):
+            path = _write_baseline(tmp, doc)
+            result, code = em.evaluate(stream, "static", 0, min_precision=0.5,
+                                       baseline=em.load_baseline(path), drift_tolerance=0.05)
+            self.assertEqual(code, 0)
+            entry = result["drift"]["strategies"]["static"]["precision_at_anchor"]
+            self.assertEqual((entry["baseline"], entry["current"], entry["delta"], entry["drifted"]),
+                             (0.85, 0.8, -0.05, False))
+            self.assertNotIn("baseline_drift", result["gate"]["failures"].get("static", []))
+            code, out, _ = _cli(["--stream", str(CI), "--strategy", "static", "--json",
+                                 "--min-precision", "0.5", "--baseline", str(path), "--drift-tolerance", "0.05"])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["gate"]["passed"])
+
+    def test_decimal_tolerance_boundary_is_inclusive(self):
+        stream = em.load_stream(CI)
+        anchors = [anchor("should_interrupt", "2026-01-%02d" % day, 9, 1.0, ["signal:mail"])
+                   for day in range(5, 9)]
+        current = em.compute_metrics(anchors, stream["weeks"])
+        self.assertEqual(current["precision_at_anchor"], 1.0)
+        cases = [(0.95, 0.05, 0.05, False), (0.85, 0.15, 0.15, False),
+                 (0.70, 0.30, 0.30, False), (0.949, 0.05, 0.051, True)]
+        for baseline_precision, tolerance, delta, drifted in cases:
+            with self.subTest(baseline=baseline_precision, tolerance=tolerance):
+                doc = _baseline_doc(stream, current, precision=baseline_precision)
+                with mock.patch.object(em, "replay", return_value=anchors):
+                    result, code = em.evaluate(stream, "static", 0, min_precision=0.5,
+                                               min_recall=0.0, baseline=doc,
+                                               drift_tolerance=tolerance)
+                entry = result["drift"]["strategies"]["static"]["precision_at_anchor"]
+                self.assertEqual((entry["baseline"], entry["current"], entry["delta"], entry["drifted"]),
+                                 (baseline_precision, 1.0, delta, drifted))
+                self.assertEqual(code, 1 if drifted else 0)
+                self.assertEqual(result["gate"]["passed"], not drifted)
+                if drifted:
+                    self.assertIn("baseline_drift", result["gate"]["failures"]["static"])
+
+    def test_drift_for_rejects_non_numeric_current(self):
+        baseline = {key: 0.5 for key in em.DRIFT_KEYS}
+        for bad in (None, True, "0.5", float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(em.BaselineError) as ctx:
+                    em.drift_for({**baseline, "precision_at_anchor": bad}, baseline, 0.05)
+                self.assertIn("precision_at_anchor", str(ctx.exception))
+
+    def test_undefined_current_metric_is_a_baseline_error(self):
+        stream = em.load_stream(CI)
+        silent = [anchor("should_interrupt", "2026-01-%02d" % (day + 1), 9) for day in range(8)]
+        silent += [anchor("should_wait", "2026-01-09", 9), anchor("should_never", "2026-01-09", 10)]
+        doc = _baseline_doc(stream, em.compute_metrics(silent, stream["weeks"]))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(em, "replay", return_value=silent):
+            with self.assertRaises(em.BaselineError) as ctx:
+                em.evaluate(stream, "static", 0, min_precision=0.5, min_recall=0.0,
+                            baseline=doc, drift_tolerance=0.0)
+            self.assertIn("precision_at_anchor", str(ctx.exception))
+            path = _write_baseline(tmp, doc)
+            code, out, err = _cli(["--stream", str(CI), "--strategy", "static", "--json",
+                                   "--min-precision", "0.5", "--min-recall", "0.0",
+                                   "--baseline", str(path)])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("baseline error:", err)
+        self.assertIn("precision_at_anchor", err)
+
+    def test_load_baseline_and_entry_errors_name_field(self):
+        base = json.loads(BASELINE.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(em.BaselineError) as ctx:
+                em.load_baseline(Path(tmp) / "nope.json")
+            self.assertIn("nope.json", str(ctx.exception))
+            syntax = Path(tmp) / "syntax.json"
+            syntax.write_text("{bad", encoding="utf-8")
+            with self.assertRaises(em.BaselineError) as ctx:
+                em.load_baseline(syntax)
+            self.assertIn("syntax.json", str(ctx.exception))
+            mutations = [
+                ("root", "root", lambda d: [], "<root>"),
+                ("format", "fmt", lambda d: d.update({"format": "wrong"}), "format"),
+                ("streams", "streams", lambda d: d.update({"streams": []}), "streams"),
+                ("stream-map", "stream-map", lambda d: d["streams"].update({"stream-ci": []}), "stream-ci"),
+                ("strategy-map", "strategy-map", lambda d: d["streams"]["stream-ci"].update({"static": []}), "static"),
+                ("missing-metric", "missing-metric", lambda d: d["streams"]["stream-ci"]["static"].pop("coverage"), "coverage"),
+                ("bool-metric", "bool-metric", lambda d: d["streams"]["stream-ci"]["static"].update({"coverage": True}), "coverage"),
+                ("string-metric", "string-metric", lambda d: d["streams"]["stream-ci"]["static"].update({"coverage": "1.0"}), "coverage"),
+                ("nan-metric", "nan-metric", lambda d: d["streams"]["stream-ci"]["static"].update({"coverage": float("nan")}), "coverage"),
+                ("inf-metric", "inf-metric", lambda d: d["streams"]["stream-ci"]["static"].update({"coverage": float("inf")}), "coverage"),
+            ]
+            for label, name, mutate, needle in mutations:
+                with self.subTest(label):
+                    doc = json.loads(json.dumps(base))
+                    if label == "root":
+                        doc = mutate(doc)
+                    else:
+                        mutate(doc)
+                    path = _write_baseline(tmp, doc, name + ".json")
+                    with self.assertRaises(em.BaselineError) as ctx:
+                        em.load_baseline(path)
+                    self.assertIn(needle, str(ctx.exception))
+                    self.assertIn(name + ".json", str(ctx.exception))
+            self.assertEqual(set(em.baseline_entry(base, "stream-ci", "both")), {"static", "bandit"})
+            self.assertEqual(set(em.baseline_entry(base, "stream-ci", "static")), {"static"})
+            for label, mutate, needle in (
+                ("missing stream", lambda d: d["streams"].pop("stream-ci"), "stream-ci"),
+                ("missing bandit", lambda d: d["streams"]["stream-ci"].pop("bandit"), "bandit"),
+            ):
+                with self.subTest(label):
+                    doc = json.loads(json.dumps(base))
+                    mutate(doc)
+                    with self.assertRaises(em.BaselineError) as ctx:
+                        em.baseline_entry(doc, "stream-ci", "both")
+                    self.assertIn(needle, str(ctx.exception))
+            doc = json.loads(json.dumps(base))
+            doc["streams"]["stream-ci"].pop("bandit")
+            self.assertEqual(set(em.baseline_entry(doc, "stream-ci", "static")), {"static"})
+
+    def test_cli_baseline_input_errors_exit_two_without_stdout(self):
+        stream = em.load_stream(CI)
+        anchors = _drift_anchors()
+        good = _baseline_doc(stream, em.compute_metrics(anchors, stream["weeks"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            good_path = _write_baseline(tmp, good, "good.json")
+            missing_stream = json.loads(json.dumps(good))
+            missing_stream["streams"] = {"other": missing_stream["streams"][stream["name"]]}
+            missing_strategy = json.loads(json.dumps(good))
+            missing_strategy["streams"][stream["name"]].pop("static")
+            wrong_format = json.loads(json.dumps(good))
+            wrong_format["format"] = "wrong"
+            bad_metric = json.loads(json.dumps(good))
+            bad_metric["streams"][stream["name"]]["static"]["precision_at_anchor"] = "1.0"
+            syntax = Path(tmp) / "syntax.json"
+            syntax.write_text("{bad", encoding="utf-8")
+            cases = [
+                ("negative tolerance", ["--baseline", str(good_path), "--drift-tolerance", "-0.01"], []),
+                ("nan tolerance", ["--baseline", str(good_path), "--drift-tolerance", "nan"], []),
+                ("inf tolerance", ["--baseline", str(good_path), "--drift-tolerance", "inf"], []),
+                ("missing file", ["--baseline", str(Path(tmp) / "missing.json")], []),
+                ("malformed json", ["--baseline", str(syntax)], []),
+                ("wrong format", ["--baseline", str(_write_baseline(tmp, wrong_format, "format.json"))], []),
+                ("bad metric", ["--baseline", str(_write_baseline(tmp, bad_metric, "metric.json"))], []),
+                ("missing stream", ["--baseline", str(_write_baseline(tmp, missing_stream, "stream.json"))], anchors),
+                ("missing strategy", ["--strategy", "static", "--baseline",
+                                      str(_write_baseline(tmp, missing_strategy, "strategy.json"))], anchors),
+            ]
+            for label, extra, plays in cases:
+                with self.subTest(label), mock.patch.object(em, "replay", return_value=plays):
+                    code, out, err = _cli(["--stream", str(CI), "--json"] + extra)
+                    self.assertEqual(code, 2, (label, err))
+                    self.assertEqual(out, "", label)
+                    self.assertIn("baseline error:", err, label)
+
+    def test_without_baseline_has_no_drift_key_and_cli_unchanged(self):
+        result, code = em.evaluate(em.load_stream(CI), "static", 0, replay_check=False)
+        self.assertEqual(code, 0)
+        self.assertNotIn("drift", result)
+        self.assertEqual(set(result), {"format", "stream", "seed", "weeks", "strategies",
+                                       "replay_identical", "gate"})
+        code, out, _ = _cli(["--stream", str(CI), "--strategy", "static", "--json", "--seed", "0"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("drift", json.loads(out))
 
 
 if __name__ == "__main__":
