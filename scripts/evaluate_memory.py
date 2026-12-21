@@ -24,7 +24,15 @@ from daythread import memory
 from daythread.db import connect, init_db
 
 FORMAT = "daythread.memory_eval.v1"
+BASELINE_FORMAT = "daythread.memory_eval.baseline.v1"
 FAMILIES = ("extraction", "retrieval", "conflicts", "deletion", "temporal")
+TRACKED_METRICS = {
+    "extraction": ("precision", "recall", "f1"),
+    "retrieval": ("mrr", "ndcg_at_10", "recall_at_10"),
+    "conflicts": ("precision", "recall", "f1"),
+    "deletion": ("deletion_recall",),
+    "temporal": ("temporal_exactness",),
+}
 FIXED_NOW = datetime(2026, 6, 1, tzinfo=timezone.utc)
 DEFAULT_LABELS = Path("bench/labels/memory")
 FACT_FIELDS = ("subject_type", "subject_id", "predicate", "value")
@@ -36,6 +44,72 @@ class LabelError(ValueError):
     def __init__(self, file, line, field, reason):
         self.file, self.line, self.field = str(file), int(line), field
         super().__init__("{}:{}: field '{}': {}".format(self.file, self.line, field, reason))
+
+
+class BaselineError(ValueError):
+    """A baseline schema or drift-tolerance violation."""
+
+
+def _is_finite_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _baseline_problem(source, field, reason):
+    return BaselineError("{}: field '{}': {}".format(source, field, reason))
+
+
+def load_baseline(path):
+    source = str(path)
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BaselineError("{}: {}".format(source, exc))
+    if not isinstance(doc, dict):
+        raise _baseline_problem(source, "<root>", "baseline must be a JSON object")
+    if doc.get("format") != BASELINE_FORMAT:
+        raise _baseline_problem(source, "format", "expected {!r}".format(BASELINE_FORMAT))
+    if doc.get("version") != 1 or isinstance(doc.get("version"), bool):
+        raise _baseline_problem(source, "version", "expected 1")
+    families = doc.get("families")
+    if not isinstance(families, dict):
+        raise _baseline_problem(source, "families", "must be an object")
+    unknown = sorted(set(families) - set(FAMILIES))
+    if unknown:
+        raise _baseline_problem(source, "families", "unknown family: " + ", ".join(unknown))
+    missing = [family for family in FAMILIES if family not in families]
+    if missing:
+        raise _baseline_problem(source, "families", "missing family: " + ", ".join(missing))
+    for family in FAMILIES:
+        entry = families[family]
+        if not isinstance(entry, dict):
+            raise _baseline_problem(source, "families.{}".format(family), "must be an object")
+        for key in TRACKED_METRICS[family]:
+            field = "families.{}.{}".format(family, key)
+            if key not in entry:
+                raise _baseline_problem(source, field, "missing metric")
+            if not _is_finite_number(entry[key]):
+                raise _baseline_problem(source, field, "must be a finite number")
+    return doc
+
+
+def _check_tolerance(tolerance):
+    if not _is_finite_number(tolerance) or tolerance < 0:
+        raise BaselineError("drift tolerance must be a non-negative finite number")
+    return float(tolerance)
+
+
+def drift_for(metrics, baseline_families, families, tolerance):
+    drift = {}
+    for family in families:
+        entry = baseline_families[family]
+        drift[family] = {}
+        for key in TRACKED_METRICS[family]:
+            current = metrics[family][key]
+            base = entry[key]
+            delta = round(current - base, 6)
+            drift[family][key] = {"baseline": base, "current": current, "delta": delta,
+                                  "drifted": abs(delta) > tolerance}
+    return drift
 
 
 def _norm(value):
@@ -458,7 +532,7 @@ def _evaluate_once(labels_dir, families, seed):
 
 
 def run_evaluation(labels_dir=DEFAULT_LABELS, families=FAMILIES, seed=0,
-                   replay_check=True, read_paths=None):
+                   replay_check=True, read_paths=None, baseline=None, drift_tolerance=0.0):
     families = tuple(families)
     for family in families:
         if family not in FAMILIES:
@@ -481,9 +555,24 @@ def run_evaluation(labels_dir=DEFAULT_LABELS, families=FAMILIES, seed=0,
         replay_identical = compute() == metrics
         if not replay_identical:
             failures.append("non_deterministic_replay")
+    drift = None
+    tolerance = None
+    if baseline is not None:
+        tolerance = _check_tolerance(drift_tolerance)
+        baseline_families = baseline.get("families") if isinstance(baseline, dict) else None
+        if not isinstance(baseline_families, dict):
+            raise BaselineError("baseline: field 'families' must be an object")
+        for family in families:
+            if family not in baseline_families:
+                raise BaselineError("baseline: missing family '{}'".format(family))
+        drift = drift_for(metrics, baseline_families, families, tolerance)
+        if any(entry["drifted"] for family in drift.values() for entry in family.values()):
+            failures.append("baseline_drift")
     result = {"format": FORMAT, "seed": seed, "families": metrics,
               "replay_identical": replay_identical,
               "gate": {"passed": not failures, "failures": failures}, "host": _host()}
+    if drift is not None:
+        result["drift"] = {"tolerance": tolerance, "families": drift}
     return result, (0 if not failures else 1)
 
 
@@ -494,13 +583,33 @@ def main(argv=None):
     parser.add_argument("--family", default=",".join(FAMILIES),
                         help="comma-separated subset of: " + ", ".join(FAMILIES))
     parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args(argv)
+    parser.add_argument("--baseline", default=None)
+    parser.add_argument("--drift-tolerance", type=float, default=0.0)
+    raw = sys.argv[1:] if argv is None else list(argv)
+    normalized = []
+    index = 0
+    while index < len(raw):
+        if raw[index] == "--drift-tolerance" and index + 1 < len(raw):
+            normalized.append("--drift-tolerance=" + raw[index + 1])
+            index += 2
+        else:
+            normalized.append(raw[index])
+            index += 1
+    args = parser.parse_args(normalized)
     families = tuple(part.strip() for part in args.family.split(",") if part.strip())
     if not families:
         print("labels error: --family must name at least one family", file=sys.stderr)
         return 2
+    baseline = None
     try:
-        result, code = run_evaluation(args.labels, families, args.seed)
+        tolerance = _check_tolerance(args.drift_tolerance)
+        if args.baseline is not None:
+            baseline = load_baseline(args.baseline)
+        result, code = run_evaluation(args.labels, families, args.seed,
+                                      baseline=baseline, drift_tolerance=tolerance)
+    except BaselineError as exc:
+        print("baseline error: {}".format(exc), file=sys.stderr)
+        return 2
     except LabelError as exc:
         print("labels error: {}".format(exc), file=sys.stderr)
         return 2
@@ -515,6 +624,11 @@ def main(argv=None):
         state = "passed" if result["gate"]["passed"] else "failed: " + ",".join(result["gate"]["failures"])
         print("gate: {}".format(state))
         print("host: {}".format(json.dumps(result["host"], sort_keys=True)))
+        if "drift" in result:
+            failed = ["{}.{}".format(family, key)
+                      for family, metrics in result["drift"]["families"].items()
+                      for key, entry in metrics.items() if entry["drifted"]]
+            print("drift: {}".format("failed: " + ",".join(failed) if failed else "passed"))
     return code
 
 

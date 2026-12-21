@@ -1,0 +1,30 @@
+{
+  "format": "daythread.memory_eval.baseline.v1",
+  "version": 1,
+  "git_sha": "1ee5c1eb4976c5ad78d254885af9fc450b1e184f",
+  "seed": 0,
+  "command": "PYTHONPATH=. python3 scripts/evaluate_memory.py --json --labels bench/labels/memory --seed 0",
+  "families": {
+    "extraction": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "retrieval": {
+      "mrr": 0.9199999999999999,
+      "ndcg_at_10": 0.8866911666161255,
+      "recall_at_10": 0.9
+    },
+    "conflicts": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "deletion": {
+      "deletion_recall": 1.0
+    },
+    "temporal": {
+      "temporal_exactness": 1.0
+    }
+  }
+}
