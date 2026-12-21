@@ -166,3 +166,45 @@ the file. A labels/input error (`labels error:`, exit `2`) writes no document. A
 unwritable or invalid `--metrics-out` path prints `metrics error: <message>` on
 stderr, exits `2` without a traceback, and takes precedence over an eval gate
 failure.
+
+## Trend report (`scripts/eval_trend.py`)
+
+`scripts/eval_trend.py` compares two `daythread.eval.metrics.v1` documents. It
+is a report-only tool: no threshold, no gate, and no CI wiring. Both inputs are
+read-only.
+
+```sh
+PYTHONPATH=. python3 scripts/eval_trend.py --baseline /tmp/a.json --current /tmp/b.json --json
+```
+
+Both inputs must be UTF-8 JSON objects with `format`
+`daythread.eval.metrics.v1`, the same non-empty `source`, a non-empty `metrics`
+mapping of dotted names to finite JSON numbers, and equal metric-name sets.
+Missing/unreadable files, malformed JSON, non-object roots, wrong `format`,
+empty or mismatched `source`, missing/mismatched names, non-mapping or empty
+`metrics`, booleans, strings, null, NaN, infinity, and non-dotted names print
+`trend error: <message>` on stderr, exit `2`, and leave stdout empty.
+
+For each name in sorted order, `delta` is
+`round(current - baseline, 6)` and `direction` is `up` when `delta > 0`, `down`
+when `delta < 0`, and `flat` when `delta == 0`. `--json` prints one sorted JSON
+object with a trailing newline:
+
+```json
+{
+  "format": "daythread.eval.trend.v1",
+  "source": "memory",
+  "metrics": {
+    "memory.eval.retrieval.mrr": {
+      "baseline": 0.9199999999999999,
+      "current": 0.9,
+      "delta": -0.02,
+      "direction": "down"
+    }
+  }
+}
+```
+
+Without `--json`, each metric is one line:
+`<name>: <baseline> -> <current> (delta <delta>, <direction>)`. Valid input
+always exits `0`; there is no exit `1`.
