@@ -201,3 +201,28 @@ For each name in sorted order, `delta` is `round(current - baseline, 6)` and
 Without `--json`, each metric is one line:
 `<name>: <baseline> -> <current> (delta <delta>, <direction>)`. Valid input
 always exits `0`; there is no exit `1`.
+
+## Chaos metrics writer (`tests.chaos.summary --metrics`)
+
+The chaos summary command can write one `daythread.eval.metrics.v1` document:
+
+```sh
+python3 -m tests.chaos.summary --report /tmp/recovery-report.json --summary /tmp/summary.md --metrics /tmp/chaos-metrics.json
+```
+
+`format` is `daythread.eval.metrics.v1`, `source` is `chaos`, and `metrics`
+contains exactly these nine finite JSON numbers, sorted by key:
+
+- `chaos.scenarios.total`, `chaos.scenarios.pass`, `chaos.scenarios.fail`
+- `chaos.scenarios.error`, `chaos.scenarios.unsupported`, `chaos.scenarios.quarantined`
+- `chaos.non_pass.total`, `chaos.recovery_ms.max`, `chaos.recovery_ms.mean`
+
+`chaos.non_pass.total` is total minus pass; `chaos.recovery_ms.mean` is rounded
+to 3 places. The document is UTF-8 JSON with `indent=2`, sorted keys and a
+trailing newline. Validation runs first: an invalid report prints
+`report error: <message>` and exits `2` without a metrics file or summary
+change. With a valid report, the metrics file is written before the summary is
+appended; an unwritable metrics path prints `metrics error: <message>`, exits
+`2`, and leaves the summary unchanged. Without `--metrics` the command's
+stdout, summary and exit code are unchanged. This is report-only; the harness,
+report format and workflow do not change.

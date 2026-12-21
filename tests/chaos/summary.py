@@ -8,6 +8,7 @@ stays the gate.
 """
 
 import argparse
+import json
 import re
 import sys
 
@@ -20,10 +21,17 @@ SEVERITY_BY_RESULT = {
 }
 TABLE_HEADER = "| scenario | fault | invariant | result | recovery_ms |"
 TABLE_SEPARATOR = "| --- | --- | --- | --- | --- |"
+METRICS_FORMAT = "daythread.eval.metrics.v1"
+METRICS_SOURCE = "chaos"
+METRICS_RESULTS = ("pass", "fail", "error", "unsupported", "quarantined")
 
 
 class SummaryError(Exception):
     """The step-summary file could not be written."""
+
+
+class MetricsError(Exception):
+    """The chaos metrics document could not be written."""
 
 
 def _ms(value):
@@ -87,6 +95,39 @@ def annotations(report):
     return lines
 
 
+def metrics_document(report):
+    """Return the aggregate ``chaos.*`` metrics in the shared v1 format."""
+    rows = report["rows"]
+    counts = {result: 0 for result in METRICS_RESULTS}
+    for row in rows:
+        counts[row["result"]] += 1
+    total = len(rows)
+    metrics = {
+        "chaos.scenarios.total": total,
+        "chaos.scenarios.pass": counts["pass"],
+        "chaos.scenarios.fail": counts["fail"],
+        "chaos.scenarios.error": counts["error"],
+        "chaos.scenarios.unsupported": counts["unsupported"],
+        "chaos.scenarios.quarantined": counts["quarantined"],
+        "chaos.non_pass.total": total - counts["pass"],
+        "chaos.recovery_ms.max": max(row["recovery_ms"] for row in rows),
+        "chaos.recovery_ms.mean": round(
+            sum(row["recovery_ms"] for row in rows) / total, 3
+        ),
+    }
+    return {"format": METRICS_FORMAT, "source": METRICS_SOURCE, "metrics": metrics}
+
+
+def write_metrics(path, report):
+    """Write the metrics document before the summary is touched."""
+    document = metrics_document(report)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+    except (OSError, ValueError) as exc:
+        raise MetricsError("{}: {}".format(path, exc))
+
+
 def append_summary(path, text):
     """Append ``text`` (UTF-8) to ``path``, preserving any existing content."""
     try:
@@ -105,6 +146,9 @@ def main(argv=None):
     )
     parser.add_argument("--report", required=True, help="path to the recovery report")
     parser.add_argument("--summary", required=True, help="path to $GITHUB_STEP_SUMMARY")
+    parser.add_argument(
+        "--metrics", default=None, help="optional path for the chaos metrics document"
+    )
     args = parser.parse_args(argv)
     from tests.chaos.harness import FAULTS
     from tests.chaos.report import ReportError, load_report
@@ -114,6 +158,12 @@ def main(argv=None):
     except ReportError as exc:
         sys.stderr.write("report error: {}\n".format(exc))
         return 2
+    if args.metrics is not None:
+        try:
+            write_metrics(args.metrics, report)
+        except MetricsError as exc:
+            sys.stderr.write("metrics error: {}\n".format(exc))
+            return 2
     try:
         append_summary(args.summary, render_markdown(report))
     except SummaryError as exc:

@@ -202,6 +202,127 @@ class CliTest(unittest.TestCase):
             self.assertIn("usage:", manual.stderr)
 
 
+class MetricsTest(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-m", "tests.chaos.summary", *args],
+            cwd=str(ROOT), capture_output=True, text=True,
+        )
+
+    def write_report(self, path, rows):
+        path.write_text(json.dumps(make_report(rows)), encoding="utf-8")
+
+    def test_metrics_export_shape_arithmetic_and_opt_in(self):
+        rows = [
+            make_row("p", "pass", 10.0),
+            make_row("f", "fail", 20.5),
+            make_row("u", "unsupported", 5.0),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            report = tmp / "report.json"
+            self.write_report(report, rows)
+            metrics = tmp / "metrics.json"
+            without = self.run_cli(
+                "--report", str(report), "--summary", str(tmp / "without.md")
+            )
+            self.assertEqual(without.returncode, 0, without.stderr)
+            self.assertFalse(metrics.exists())
+            proc = self.run_cli(
+                "--report", str(report), "--summary", str(tmp / "with.md"),
+                "--metrics", str(metrics),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, without.stdout)
+            self.assertEqual(
+                (tmp / "with.md").read_text(encoding="utf-8"),
+                (tmp / "without.md").read_text(encoding="utf-8"),
+            )
+            doc = json.loads(metrics.read_text(encoding="utf-8"))
+            self.assertEqual(doc, {
+                "format": "daythread.eval.metrics.v1",
+                "source": "chaos",
+                "metrics": {
+                    "chaos.non_pass.total": 2,
+                    "chaos.recovery_ms.max": 20.5,
+                    "chaos.recovery_ms.mean": round(35.5 / 3, 3),
+                    "chaos.scenarios.error": 0,
+                    "chaos.scenarios.fail": 1,
+                    "chaos.scenarios.pass": 1,
+                    "chaos.scenarios.quarantined": 0,
+                    "chaos.scenarios.total": 3,
+                    "chaos.scenarios.unsupported": 1,
+                },
+            })
+            self.assertEqual(
+                metrics.read_text(encoding="utf-8"),
+                json.dumps(doc, indent=2, sort_keys=True) + "\n",
+            )
+            extra_report = tmp / "extra.json"
+            self.write_report(extra_report, [
+                make_row("p", "pass", 10.0),
+                make_row("f", "fail", 20.5),
+                make_row("q", "quarantined", 1.0),
+                make_row("e", "error", 2.0),
+            ])
+            extra = tmp / "extra-metrics.json"
+            extra_proc = self.run_cli(
+                "--report", str(extra_report), "--summary", str(tmp / "extra.md"),
+                "--metrics", str(extra),
+            )
+            self.assertEqual(extra_proc.returncode, 0, extra_proc.stderr)
+            metrics2 = json.loads(extra.read_text(encoding="utf-8"))["metrics"]
+            self.assertEqual(metrics2["chaos.scenarios.total"], 4)
+            self.assertEqual(metrics2["chaos.scenarios.quarantined"], 1)
+            self.assertEqual(metrics2["chaos.scenarios.error"], 1)
+            self.assertEqual(metrics2["chaos.non_pass.total"], 3)
+            for value in metrics2.values():
+                self.assertIsInstance(value, (int, float))
+                self.assertNotIsInstance(value, bool)
+
+    def test_invalid_report_writes_no_metrics_and_leaves_summary(self):
+        cases = {
+            "missing": None,
+            "malformed": "{not json",
+            "empty_rows": json.dumps(make_report([])),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for name, payload in cases.items():
+                with self.subTest(name=name):
+                    report = tmp / (name + ".json")
+                    if payload is not None:
+                        report.write_text(payload, encoding="utf-8")
+                    summary = tmp / (name + ".md")
+                    summary.write_text("keep me\n", encoding="utf-8")
+                    metrics = tmp / (name + "-metrics.json")
+                    proc = self.run_cli(
+                        "--report", str(report), "--summary", str(summary),
+                        "--metrics", str(metrics),
+                    )
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertIn("report error:", proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertEqual(summary.read_text(encoding="utf-8"), "keep me\n")
+                    self.assertFalse(metrics.exists())
+
+    def test_unwritable_metrics_path_leaves_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            report = tmp / "report.json"
+            self.write_report(report, [make_row()])
+            summary = tmp / "summary.md"
+            summary.write_text("keep me\n", encoding="utf-8")
+            proc = self.run_cli(
+                "--report", str(report), "--summary", str(summary),
+                "--metrics", str(tmp),
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("metrics error:", proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertEqual(summary.read_text(encoding="utf-8"), "keep me\n")
+
+
 def summary_problems(workflow):
     """Every structural problem in the parsed chaos workflow's summary step."""
     bad = []
