@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import stat
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,10 @@ SENSITIVE = ("token", "secret", "password", "api_key", "cookie")
 INVENTORY_CLASSIFICATIONS = ("public", "personal", "sensitive", "secret", "operational")
 
 DPIA_FORMAT = "daythread.compliance.dpia.v1"
+
+DSAR_FORMAT = "daythread.compliance.dsar.v1"
+DSAR_KINDS = ("export", "delete")
+DEFAULT_DSAR_SLA_DAYS = 30
 
 _DPIA_EGRESS_SETTINGS = (
     "model.egress",
@@ -1045,3 +1050,137 @@ def write_dpia(
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(payload)
     return out
+
+
+def _dsar_iso_utc(value: datetime) -> str:
+    """Render an aware datetime as a UTC second-resolution ISO-8601 string."""
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _parse_dsar_requested_at(value: Any) -> datetime:
+    """Parse a requested_at string; it must carry an explicit timezone."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(
+            "requested_at must be an ISO-8601 timestamp with a timezone"
+        )
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValidationError(
+            "requested_at must be an ISO-8601 timestamp with a timezone"
+        ) from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValidationError(
+            "requested_at must be an ISO-8601 timestamp with a timezone"
+        )
+    return parsed
+
+
+def _parse_dsar_audit_ts(value: Any) -> Optional[datetime]:
+    """Parse an audit row timestamp if it is an aware ISO-8601 string."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def dsar(
+    conn: sqlite3.Connection,
+    *,
+    subject_id: Any,
+    kind: Any,
+    requested_at: Any,
+    sla_days: Any = DEFAULT_DSAR_SLA_DAYS,
+    now: Any = None,
+) -> Dict[str, Any]:
+    """Report the SLA state of one data-subject request from local audit rows.
+
+    Read-only: no audit row is written and no table is changed.  Completion is
+    derived from ``privacy.export`` / ``privacy.forget`` audit rows whose
+    timestamp falls inside ``requested_at <= ts <= now``.
+    """
+    if not isinstance(subject_id, str) or not subject_id.strip():
+        raise ValidationError("subject_id is required")
+    subject = subject_id.strip()
+    if kind not in DSAR_KINDS:
+        raise ValidationError("kind must be export or delete")
+    requested_dt = _parse_dsar_requested_at(requested_at)
+    if now is None:
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    else:
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise ValidationError("now must be an aware datetime")
+        now_dt = now.astimezone(timezone.utc).replace(microsecond=0)
+    if isinstance(sla_days, bool) or not isinstance(sla_days, int) or not (
+        1 <= sla_days <= 365
+    ):
+        raise ValidationError("sla_days must be an integer between 1 and 365")
+    requested_dt = requested_dt.astimezone(timezone.utc).replace(microsecond=0)
+    if requested_dt > now_dt:
+        raise ValidationError("requested_at must not be in the future")
+
+    action = "privacy.export" if kind == "export" else "privacy.forget"
+    rows = conn.execute(
+        "SELECT rowid AS rid, id, ts FROM audit "
+        "WHERE action = ? AND target = ?",
+        (action, subject),
+    ).fetchall()
+    matches: List[Tuple[datetime, int, str]] = []
+    for row in rows:
+        row_dt = _parse_dsar_audit_ts(row["ts"])
+        if row_dt is None:
+            continue
+        if requested_dt <= row_dt <= now_dt:
+            matches.append((row_dt, int(row["rid"]), str(row["id"])))
+    matches.sort(key=lambda item: (item[0], item[1]))
+
+    due_dt = requested_dt + timedelta(days=sla_days)
+    if matches:
+        completed_dt, _, completion_id = matches[0]
+        completed = True
+        completed_at: Optional[str] = _dsar_iso_utc(completed_dt)
+        completion_audit_id: Optional[str] = completion_id
+        overdue = completed_dt > due_dt
+        if overdue:
+            overdue_seconds = int((completed_dt - due_dt).total_seconds())
+        else:
+            overdue_seconds = 0
+        elapsed_seconds = int((completed_dt - requested_dt).total_seconds())
+    else:
+        completed = False
+        completed_at = None
+        completion_audit_id = None
+        overdue = now_dt > due_dt
+        if overdue:
+            overdue_seconds = int((now_dt - due_dt).total_seconds())
+        else:
+            overdue_seconds = 0
+        elapsed_seconds = int((now_dt - requested_dt).total_seconds())
+
+    return {
+        "format": DSAR_FORMAT,
+        "generated_at": _dsar_iso_utc(now_dt),
+        "subject_id": subject,
+        "kind": kind,
+        "requested_at": _dsar_iso_utc(requested_dt),
+        "sla_days": sla_days,
+        "due_at": _dsar_iso_utc(due_dt),
+        "completed": completed,
+        "completed_at": completed_at,
+        "completion_audit_id": completion_audit_id,
+        "status": "completed" if completed else "pending",
+        "overdue": overdue,
+        "overdue_seconds": overdue_seconds,
+        "elapsed_seconds": elapsed_seconds,
+    }

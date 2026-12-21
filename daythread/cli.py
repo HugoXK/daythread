@@ -1705,6 +1705,15 @@ def build_parser() -> argparse.ArgumentParser:
     compliance_verify.add_argument("bundle_dir", metavar="BUNDLE")
     compliance_verify.add_argument("--public-key", required=True)
     _json_option(compliance_verify)
+    compliance_dsar = compliance_sub.add_parser(
+        "dsar", help="report DSAR SLA state from local audit rows"
+    )
+    compliance_dsar.add_argument("--subject", required=True)
+    compliance_dsar.add_argument("--kind", choices=compliance.DSAR_KINDS, required=True)
+    compliance_dsar.add_argument("--requested-at", required=True)
+    compliance_dsar.add_argument(
+        "--sla-days", type=int, default=compliance.DEFAULT_DSAR_SLA_DAYS
+    )
 
     maint = sub.add_parser("maintenance", help="retention and database housekeeping")
     maint_sub = maint.add_subparsers(dest="maintenance_cmd", required=True)
@@ -2732,6 +2741,31 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 _print_json(result)
             else:
                 print("compliance bundle written to {}".format(result["bundle"]))
+        elif args.compliance_cmd == "dsar":
+            report = compliance.dsar(
+                conn,
+                subject_id=args.subject,
+                kind=args.kind,
+                requested_at=args.requested_at,
+                sla_days=args.sla_days,
+            )
+            if args.as_json:
+                _print_json(report)
+            else:
+                print(
+                    "dsar {} {}: status={} overdue={} requested_at={} due_at={} "
+                    "completed_at={}".format(
+                        report["kind"],
+                        report["subject_id"],
+                        report["status"],
+                        "true" if report["overdue"] else "false",
+                        report["requested_at"],
+                        report["due_at"],
+                        report["completed_at"] or "-",
+                    )
+                )
+            if report["overdue"]:
+                args.exit_code = 1
         elif args.compliance_cmd == "inventory":
             out = (
                 Path(args.out).expanduser()
