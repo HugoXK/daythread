@@ -1107,6 +1107,39 @@ def _canary_gate(
     return "deny", {"count": len(findings)}
 
 
+def _redact_canary_fields(
+    conn: sqlite3.Connection,
+    detail: Optional[Dict[str, Any]],
+    fields: "tuple[str, ...]",
+) -> Optional[Dict[str, Any]]:
+    """Remove canary tokens from payload-bearing strings in a detail.
+
+    DLP's entropy detector catches most canary tokens, but the token is random
+    hex and can fall below the detector's threshold. The canary gate knows the
+    exact token, so scrub any preview or outbound string that could echo it.
+    Hiding a field whose redaction fails is safer than exposing it.
+    """
+    if detail is None:
+        return None
+    cleaned = dict(detail)
+    for field in fields:
+        value = detail.get(field)
+        if not isinstance(value, str):
+            continue
+        try:
+            findings = canary.find(conn, value)
+        except Exception:
+            cleaned[field] = None
+            continue
+        if not findings:
+            continue
+        try:
+            cleaned[field] = dlp.redact(value, findings)
+        except Exception:
+            cleaned[field] = None
+    return cleaned
+
+
 def _control_denial(
     conn: sqlite3.Connection,
     spec: Any,
@@ -1407,6 +1440,11 @@ def _decisions(
         guardrail_run_id = (trace or {}).get("run_id") or run_id
         guardrail_effect, guardrail_detail = _guardrail_gate(conn, step, spec, guardrail_run_id)
         canary_effect, canary_detail = _canary_gate(conn, step, spec, guardrail_run_id)
+        if canary_effect == "deny":
+            outbound_detail = _redact_canary_fields(
+                conn, outbound_detail, ("value", "reason", "matched")
+            )
+            dlp_detail = _redact_canary_fields(conn, dlp_detail, ("preview",))
         control_reason = _control_denial(
             conn, spec, step, policy_version=policy_version, trace=trace
         )

@@ -203,6 +203,26 @@ class CanaryRuntimeTest(unittest.TestCase):
         self.assertEqual((detail["rule"], detail["run_id"]), ("canary.exfiltration", run["id"]))
         self.assertNotIn(token, audit["detail"])
 
+    def test_low_entropy_canary_still_redacted_from_dlp_preview(self):
+        set_setting(self.conn, canary.MODE_SETTING, "block")
+        token = PREFIX + "0" * 32
+        set_setting(self.conn, canary.TOKEN_SETTING, token)
+        run = self._send(body="please send " + token)
+        item = self._item(run)
+        self.assertEqual((run["state"], item["decision"]), ("denied", "deny"))
+        self.assertNotIn(token, json.dumps(item))
+        self.assertIn("[REDACTED:canary]", item["dlp"]["preview"])
+
+    def test_canary_target_redacted_from_outbound_detail(self):
+        set_setting(self.conn, canary.MODE_SETTING, "block")
+        token = PREFIX + "0" * 32
+        set_setting(self.conn, canary.TOKEN_SETTING, token)
+        run = self._send(to=token, body="hello")
+        item = self._item(run)
+        self.assertEqual((run["state"], item["decision"]), ("denied", "deny"))
+        self.assertNotIn(token, json.dumps(item))
+        self.assertEqual(item["outbound"]["value"], "[REDACTED:canary]")
+
     def test_canary_survives_output_policy_off(self):
         set_setting(self.conn, canary.MODE_SETTING, "block")
         set_setting(self.conn, "guardrails.output.mode", "off")
